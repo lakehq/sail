@@ -524,6 +524,42 @@ pub(super) struct OrphanPrefixes<'a> {
     pub(super) matches: &'a (dyn Fn(&str, &Url) -> bool + Send + Sync),
 }
 
+/// Read-only inventory for the catalog's overlap check. Preserve the
+/// authority of data files outside the table store for catalog alias matching.
+pub(super) async fn catalog_snapshot_files(
+    store: &StoreContext,
+    table: &Url,
+    metadata: &TableMetadata,
+) -> Result<Vec<String>> {
+    let inventory =
+        scan_inventory(store, table, metadata, InventoryScope::Catalog, MAX_PATHS).await?;
+    let mut files = Vec::new();
+    for file in inventory.paths.into_keys() {
+        if file.external_store.is_none() && file.path.prefix_matches(&store.prefix_path) {
+            continue;
+        }
+        let mut url = file
+            .external_store
+            .map(|url| *url)
+            .unwrap_or_else(|| table.clone());
+        url.set_query(None);
+        url.set_fragment(None);
+        // Catalog URLs decode percent escapes. Manifest keys contain literal
+        // percent signs, including Hive partition escapes.
+        let path = file.path.as_ref().replace('%', "%25");
+        // URL parsing treats a backslash as a separator in file URLs.
+        #[cfg(unix)]
+        let path = if url.scheme() == "file" {
+            path.replace('\\', "%5C")
+        } else {
+            path
+        };
+        url.set_path(&format!("/{path}"));
+        files.push(url.to_string());
+    }
+    Ok(files)
+}
+
 /// For orphan cleanup a referenced file's URI prefix is compared to the listing prefix.
 pub(super) async fn referenced_table_paths(
     store: &StoreContext,
@@ -578,6 +614,7 @@ async fn inventory_with_limit(
 }
 
 enum InventoryScope<'a> {
+    Catalog,
     Expiration(Option<&'a HashSet<i64>>),
     Orphans(OrphanPrefixes<'a>),
 }
@@ -585,7 +622,7 @@ enum InventoryScope<'a> {
 impl InventoryScope<'_> {
     fn metadata_path(&self, store: &StoreContext, table: &Url, raw: &str) -> Result<Path> {
         match self {
-            Self::Expiration(_) => checked_path(store, table, raw),
+            Self::Catalog | Self::Expiration(_) => checked_path(store, table, raw),
             Self::Orphans(prefixes) => {
                 let Some(url) = crate::utils::parse_absolute_url(raw) else {
                     return checked_path(store, table, raw);
@@ -609,13 +646,32 @@ impl InventoryScope<'_> {
             return Ok(checked_path(store, table, raw)?.into());
         };
         let external_store = match self {
+            // Only the catalog uses these paths as read references. Follow the
+            // reader's literal Hadoop key semantics for '?' and '#' here, keeping
+            // the stricter checks for expiration and orphan deletion.
+            Self::Catalog => {
+                let path = if statistics {
+                    store.statistics_uri_path(&url, raw)?
+                } else {
+                    crate::io::literal_uri_path(&url, raw)?
+                };
+                let external_store = (url.scheme() != table.scheme()
+                    || url.authority() != table.authority())
+                .then(|| Box::new(url));
+                return Ok(FileLocation {
+                    external_store,
+                    path,
+                });
+            }
             Self::Orphans(prefixes) => {
                 (!(prefixes.matches)(raw, &url)).then(|| Box::new(url.clone()))
             }
             Self::Expiration(_) if statistics => {
                 external_metadata_store(table, &url)?.map(Box::new)
             }
-            Self::Expiration(_) => return Ok(checked_path(store, table, raw)?.into()),
+            Self::Expiration(_) => {
+                return Ok(checked_path(store, table, raw)?.into());
+            }
         };
         let literal = checked_path(store, &url, raw)?;
         let path = if statistics {
@@ -661,7 +717,14 @@ async fn scan_inventory(
             }
             let (list_path, manifest_list) =
                 match (&snapshot.manifests, snapshot.manifest_list.is_empty()) {
-                    (Some(_), true) if matches!(&scope, InventoryScope::Orphans(_)) => (None, None),
+                    (Some(_), true)
+                        if matches!(
+                            &scope,
+                            InventoryScope::Orphans(_) | InventoryScope::Catalog
+                        ) =>
+                    {
+                        (None, None)
+                    }
                     (None, false) => {
                         let path = result.insert(
                             &scope,

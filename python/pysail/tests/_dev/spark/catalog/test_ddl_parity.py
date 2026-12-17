@@ -17,6 +17,7 @@ import os
 import re
 from decimal import Decimal
 from pathlib import Path
+from urllib.parse import unquote
 
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
@@ -24,6 +25,7 @@ import pyarrow.parquet as pq
 import pytest
 from pyspark.sql import types as spark_types
 
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
 
@@ -1561,6 +1563,74 @@ def test_drop_table_purge_temp_view_only(spark, managed_db, scope, if_exists):
         spark.sql(f"DROP VIEW IF EXISTS {table}")
 
 
+def test_migrate_cannot_claim_another_physical_directory(spark, tmp_path):
+    root = tmp_path / "my warehouse"
+    other = tmp_path / "my%20warehouse" / "t"
+    other.mkdir(parents=True)
+    existing = other / "existing.parquet"
+    pq.write_table(pa.table({"id": [73]}), existing)
+    before = existing.read_bytes()
+    spark.sql(f"CREATE DATABASE migration LOCATION '{_escape(root)}'")
+    try:
+        spark.sql("CREATE TABLE migration.t (id INT) USING parquet")
+        spark.sql("INSERT INTO migration.t VALUES (42)")
+        with pytest.raises(Exception, match="physical location"):
+            spark.sql("CALL system.migrate('migration.t', drop_backup => true)").collect()
+        assert spark.table("migration.t").collect() == [(42,)]
+        spark.sql("DROP TABLE migration.t PURGE")
+        assert existing.read_bytes() == before
+    finally:
+        spark.sql("DROP DATABASE migration CASCADE")
+
+
+@pytest.mark.parametrize("as_select", [False, True])
+@pytest.mark.parametrize(("source", "target"), [("iceberg", "parquet"), ("parquet", "iceberg")])
+def test_replace_cannot_claim_another_physical_directory(spark, tmp_path, source, target, as_select):
+    root = tmp_path / "my warehouse"
+    other = (root if target == "parquet" else tmp_path / "my%20warehouse") / "t"
+    other.mkdir(parents=True)
+    existing = other / "existing.parquet"
+    pq.write_table(pa.table({"id": [42]}), existing)
+    before = existing.read_bytes()
+    spark.sql(f"CREATE DATABASE formats LOCATION '{_escape(root)}'")
+    try:
+        spark.sql(f"CREATE TABLE formats.t (id INT) USING {source}")
+        spark.sql("INSERT INTO formats.t VALUES (1)")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS formats.t (id INT) USING {target}")
+        definition = f"USING {target} AS SELECT 9 AS id" if as_select else f"(id INT) USING {target}"
+        with pytest.raises(Exception, match="physical location"):
+            spark.sql(f"CREATE OR REPLACE TABLE formats.t {definition}")
+        assert spark.table("formats.t").collect() == [(1,)]
+        spark.sql("DROP TABLE formats.t PURGE")
+        assert existing.read_bytes() == before
+    finally:
+        spark.sql("DROP DATABASE formats CASCADE")
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+@pytest.mark.parametrize("writer", ["sql", "v1", "v2"])
+def test_replace_preserves_external_table_ownership(spark, managed_db, tmp_path, fmt, writer):
+    table = f"{managed_db}.external_table"
+    path = tmp_path / "source"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING {fmt} LOCATION '{_escape(path)}'")
+    spark.sql(f"INSERT INTO {table} VALUES (5)")
+    if writer == "sql":
+        spark.sql(f"CREATE OR REPLACE TABLE {table} USING {fmt} AS SELECT 9 AS id")
+    elif writer == "v1":
+        spark.sql("SELECT 9 AS id").write.mode("overwrite").format(fmt).saveAsTable(table)
+    else:
+        spark.sql("SELECT 9 AS id").writeTo(table).using(fmt).createOrReplace()
+    assert spark.table(table).collect() == [(9,)]
+    desc = {r.col_name: r.data_type for r in spark.sql(f"DESCRIBE EXTENDED {table}").collect()}
+    assert desc["Type"] == "EXTERNAL"
+    files = {p: p.read_bytes() for p in path.rglob("*") if p.is_file()}
+    assert files
+    purge = " PURGE" if fmt == "iceberg" else ""
+    spark.sql(f"DROP TABLE {table}{purge}")
+    assert not spark.catalog.tableExists(table)
+    assert {p: p.read_bytes() for p in files} == files
+
+
 @pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
 def test_drop_table_purge_managed_and_external(spark, managed_db, tmp_path, fmt):
     managed = f"{managed_db}.ddl_drop_purge_managed_{fmt}"
@@ -1601,6 +1671,248 @@ def test_drop_table_purge_managed_and_external(spark, managed_db, tmp_path, fmt)
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {managed}")
         spark.sql(f"DROP TABLE IF EXISTS {external}")
+
+
+@pytest.mark.parametrize("scope", ["catalog", "session", "memory_store"])
+@pytest.mark.parametrize("external", [False, True])
+def test_drop_checks_other_memory_catalogs(tmp_path, scope, external):
+    catalogs = '[{name="a", type="memory", initial_database=["default"]}, {name="b", type="memory", initial_database=["default"]}]'
+    env = {"SAIL_CATALOG__LIST": catalogs, "SAIL_CATALOG__DEFAULT_CATALOG": "a"}
+    if scope == "memory_store":
+        env["SAIL_MODE"] = "local"
+    with spark_connect_server(envs=env) as server, spark_session_factory(server.remote) as sessions:
+        first = sessions.create()
+        second = sessions.create() if scope == "session" else first
+        warehouse = "memory:///shared" if scope == "memory_store" else _escape(tmp_path / "shared")
+        other = "a" if scope == "session" else "b"
+        first.sql(f"CREATE DATABASE a.db LOCATION '{warehouse}'")
+        first.sql("CREATE TABLE a.db.t (id INT) USING parquet")
+        second.sql(f"CREATE DATABASE {other}.db LOCATION '{warehouse}'")
+        location = f" LOCATION '{warehouse}/t'" if external else ""
+        second.sql(f"CREATE TABLE {other}.db.t (id INT) USING parquet{location}")
+        second.sql(f"INSERT INTO {other}.db.t VALUES (99)")
+        assert second.table(f"{other}.db.t").collect() == [(99,)]
+        if not external:
+            assert first.table("a.db.t").collect() == []
+        first.sql("DROP TABLE a.db.t")
+        assert second.table(f"{other}.db.t").collect() == [(99,)]
+
+
+@pytest.mark.parametrize("suffix", ["dir space", "中文", "dir%20space"])
+def test_drop_with_iceberg_sibling_preserves_literal_object_keys(spark, managed_db, tmp_path, suffix):
+    table = f"{managed_db}.ordinary"
+    sibling = f"{managed_db}.ice"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING parquet")
+    spark.sql(f"INSERT INTO {table} VALUES (2)")
+    spark.sql(f"CREATE TABLE {sibling} (id INT) USING iceberg LOCATION '{_escape(tmp_path / suffix)}'")
+    spark.sql(f"INSERT INTO {sibling} VALUES (1)")
+    spark.sql(f"DROP TABLE {table}")
+    assert not (tmp_path / "warehouse" / "ordinary").exists()
+    assert spark.table(sibling).collect() == [(1,)]
+
+
+@pytest.mark.parametrize("memory_store", [False, True])
+@pytest.mark.parametrize("directory", ["archive", "altered", "other_store"])
+def test_drop_with_iceberg_snapshot_manifest_directory(tmp_path, memory_store, directory):
+    # Snapshot imports keep the JSON in metadata/ even when the Avro
+    # manifests are written elsewhere. memory:// is local to the runtime.
+    with spark_connect_server(envs={"SAIL_MODE": "local"}) as server, spark_session_factory(server.remote) as sessions:
+        spark = sessions.create()
+        root = "memory:///warehouse" if memory_store else _escape(tmp_path / "warehouse")
+        spark.sql(f"CREATE DATABASE db LOCATION '{root}'")
+        for table in ["source", "other"]:
+            spark.sql(f"CREATE TABLE db.{table} (id INT) USING parquet")
+            spark.sql(f"INSERT INTO db.{table} VALUES (5)")
+        path = "archive"
+        if directory == "other_store":
+            path = (tmp_path / "stats").as_uri() if memory_store else "memory:///stats"
+        spark.sql(f"CALL system.snapshot('db.source', 'db.snap', properties => map('write.metadata.path', '{path}'))")
+        if directory == "altered":
+            spark.sql("ALTER TABLE db.snap SET TBLPROPERTIES ('write.metadata.path'='future')")
+        spark.sql("DROP TABLE db.other")
+        assert not spark.catalog.tableExists("db.other")
+        spark.sql("CREATE TABLE db.other (id INT) USING parquet")
+        assert spark.table("db.other").collect() == []
+        spark.sql("DROP TABLE db.source")
+        assert not spark.catalog.tableExists("db.source")
+        assert spark.table("db.snap").collect() == [(5,)]
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["#2026", "?2026", pytest.param(r"\2026", marks=pytest.mark.skipif(os.name != "posix", reason="POSIX file name"))],
+)
+def test_drop_with_literal_iceberg_snapshot_source(spark, managed_db, tmp_path, suffix):
+    database = f"{managed_db}_source"
+    source = f"{database}.src"
+    snapshot = f"{managed_db}.snap"
+    other = f"{managed_db}.other"
+    path = tmp_path / f"source{suffix}"
+    spark.sql(f"CREATE DATABASE {database} LOCATION '{_escape(path)}'")
+    try:
+        spark.sql(f"CREATE TABLE {source} (id INT) USING parquet")
+        spark.sql(f"INSERT INTO {source} VALUES (101)")
+        spark.sql(f"CALL system.snapshot('{source}', '{snapshot}')")
+        spark.sql(f"CREATE TABLE {other} (id INT) USING parquet")
+        spark.sql(f"INSERT INTO {other} VALUES (301)")
+        spark.sql(f"DROP TABLE {other}")
+        assert not (tmp_path / "warehouse" / "other").exists()
+        spark.sql(f"DROP TABLE {source}")
+        assert list((path / "src").glob("*.parquet"))
+        assert spark.table(snapshot).collect() == [(101,)]
+    finally:
+        spark.sql(f"DROP DATABASE {database} CASCADE")
+
+
+@pytest.mark.parametrize("memory_store", [False, True])
+def test_drop_with_iceberg_location_alias_after_expiration(tmp_path, memory_store):
+    with spark_connect_server(envs={"SAIL_MODE": "local"}) as server, spark_session_factory(server.remote) as sessions:
+        spark = sessions.create()
+        root = "memory:///warehouse" if memory_store else _escape(tmp_path / "warehouse")
+        spark.sql(f"CREATE DATABASE db LOCATION '{root}'")
+        spark.sql("CREATE TABLE db.t (id INT) USING iceberg")
+        spark.sql("INSERT INTO db.t VALUES (71)")
+        spark.sql(f"CREATE TABLE db.alias USING iceberg LOCATION '{root}/t'")
+        spark.sql("INSERT INTO db.t VALUES (95)")
+        result = spark.sql(
+            "CALL system.expire_snapshots('db.t', older_than => TIMESTAMP '2100-01-01', retain_last => 1)"
+        ).collect()
+        assert result[0].deleted_manifest_lists_count == 1
+        spark.sql("CREATE TABLE db.other USING parquet AS SELECT 1 AS id")
+        spark.sql("DROP TABLE db.other")
+        assert not spark.catalog.tableExists("db.other")
+        assert spark.sql("SELECT id FROM db.alias ORDER BY id").collect() == [(71,), (95,)]
+
+
+def test_metadata_only_drop_skips_broken_iceberg_registration_in_other_session(tmp_path):
+    with spark_connect_server(envs={"SAIL_MODE": "local"}) as server, spark_session_factory(server.remote) as sessions:
+        owner, peer = sessions.create(), sessions.create()
+        root = _escape(tmp_path / "owner")
+        owner.sql(f"CREATE DATABASE db LOCATION '{root}'")
+        owner.sql("CREATE TABLE db.t (id INT) USING iceberg")
+        owner.sql("INSERT INTO db.t VALUES (71)")
+        owner.sql(f"CALL system.register_table('db.alias', '{root}/t/metadata/v2.metadata.json')")
+        owner.sql("INSERT INTO db.t VALUES (95)")
+        owner.sql(
+            "CALL system.expire_snapshots('db.t', older_than => TIMESTAMP '2100-01-01', retain_last => 1)"
+        ).collect()
+
+        root = _escape(tmp_path / "peer")
+        peer.sql(f"CREATE DATABASE db LOCATION '{root}'")
+        peer.sql("CREATE TABLE db.empty_table (id INT) USING parquet")
+        peer.sql("CREATE TABLE db.shared USING parquet AS SELECT 12 AS id")
+        peer.sql(f"CREATE TABLE db.keep (id INT) USING parquet LOCATION '{root}/shared'")
+        peer.sql("DROP TABLE db.empty_table")
+        peer.sql("DROP TABLE db.shared PURGE")
+        assert not peer.catalog.tableExists("db.empty_table")
+        assert not peer.catalog.tableExists("db.shared")
+        assert peer.table("db.keep").collect() == [(12,)]
+
+        # Uncertain references must still block physical deletion.
+        peer.sql("CREATE TABLE db.owned USING parquet AS SELECT 13 AS id")
+        with pytest.raises(Exception, match="Cannot verify Iceberg references in another session"):
+            peer.sql("DROP TABLE db.owned")
+        assert peer.table("db.owned").collect() == [(13,)]
+        owner.sql("DROP TABLE db.alias")
+        peer.sql("DROP TABLE db.owned")
+        assert not (tmp_path / "peer" / "owned").exists()
+
+
+@pytest.mark.parametrize("name", ["year end", "year%20end", "年度"])
+def test_drop_with_registered_iceberg_metadata_path(spark, managed_db, tmp_path, name):
+    source = f"{managed_db}.source"
+    registered = f"{managed_db}.registered"
+    other = f"{managed_db}.other"
+    spark.sql(f"CREATE TABLE {source} (id INT) USING iceberg")
+    spark.sql(f"INSERT INTO {source} VALUES (101)")
+    spark.sql(f"DROP TABLE {source}")
+    metadata = tmp_path / "warehouse" / "source" / "metadata"
+    pointer = tmp_path / f"{name}.metadata.json"
+    # A registered table may only keep Avro manifests in the default
+    # directory. The catalog pointer is then the only source of metadata.
+    (metadata / "v2.metadata.json").rename(pointer)
+    for old in [*metadata.glob("*.json"), *metadata.glob("*.text")]:
+        old.rename(tmp_path / old.name)
+    spark.sql(f"CALL system.register_table('{registered}', '{_escape(pointer)}')")
+    spark.sql(f"CREATE TABLE {other} (id INT) USING parquet")
+    spark.sql(f"INSERT INTO {other} VALUES (301)")
+    spark.sql(f"DROP TABLE {other}")
+    assert not (tmp_path / "warehouse" / "other").exists()
+    assert spark.table(registered).collect() == [(101,)]
+
+
+def test_drop_preserves_files_in_previous_iceberg_data_directory(spark, managed_db, tmp_path):
+    table = f"{managed_db}.managed"
+    sibling = f"{managed_db}.ice"
+    directory = tmp_path / "warehouse" / "managed"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING parquet")
+    spark.sql(f"CREATE TABLE {sibling} (id INT) USING iceberg TBLPROPERTIES ('write.data.path'='{_escape(directory)}')")
+    spark.sql(f"INSERT INTO {sibling} VALUES (1)")
+    spark.sql(f"ALTER TABLE {sibling} UNSET TBLPROPERTIES ('write.data.path')")
+    spark.sql(f"INSERT INTO {sibling} VALUES (2)")
+    files = {path: path.read_bytes() for path in directory.rglob("*.parquet")}
+    assert files
+    spark.sql(f"DROP TABLE {table}")
+    assert not spark.catalog.tableExists(table)
+    assert {path: path.read_bytes() for path in files} == files
+    assert sorted(spark.table(sibling).collect()) == [(1,), (2,)]
+
+
+@pytest.mark.parametrize(
+    ("scheme", "name"),
+    [("file", "da\tta"), ("file", "da\nta"), ("file", "da\rta"), (" file", "data"), ("fi\tle", "data")],
+)
+def test_drop_protects_catalog_url_with_ignored_whitespace(spark, managed_db, tmp_path, scheme, name):
+    table = f"{managed_db}.data"
+    alias = f"{managed_db}.alias"
+    root = (tmp_path / "warehouse").as_uri().removeprefix("file:")
+    location = f"{scheme}:{root}/{name}"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING parquet")
+    spark.sql(f"INSERT INTO {table} VALUES (2)")
+    spark.sql(f"CREATE TABLE {alias} (id INT) USING parquet LOCATION '{location}'")
+    assert spark.table(alias).collect() == [(2,)]
+    spark.sql(f"DROP TABLE {table}")
+    assert spark.table(alias).collect() == [(2,)]
+
+
+def test_drop_and_recreate_managed_delta_with_literal_hash(spark, tmp_path):
+    root = tmp_path.as_uri() + "/dir#sub"
+    spark.sql(f"CREATE DATABASE literal_hash LOCATION '{root}'")
+    try:
+        spark.sql("CREATE TABLE literal_hash.t (id INT) USING delta")
+        spark.sql("INSERT INTO literal_hash.t VALUES (2)")
+        assert spark.table("literal_hash.t").collect() == [(2,)]
+        spark.sql("DROP TABLE literal_hash.t")
+        assert not (tmp_path / "dir#sub" / "t").exists()
+        assert not (tmp_path / "dir").exists()
+        spark.sql("CREATE TABLE literal_hash.t (id INT) USING delta")
+        assert spark.table("literal_hash.t").collect() == []
+    finally:
+        spark.sql("DROP DATABASE literal_hash CASCADE")
+
+
+@pytest.fixture
+def memory_store_session():
+    # The in-memory object store cannot share uploads between workers and the driver.
+    with spark_connect_server(envs={"SAIL_MODE": "local"}) as server, spark_session_factory(server.remote) as sessions:
+        yield sessions.create()
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "delta"])
+def test_create_managed_table_rejects_occupied_remote_location(memory_store_session, tmp_path, fmt):
+    spark = memory_store_session
+    database = f"occupied_{fmt}"
+    root = f"memory:///{tmp_path.name}/{database}"
+    path = f"{root}/t"
+    spark.sql(f"CREATE DATABASE {database} LOCATION '{root}'")
+    try:
+        spark.sql("SELECT CASE WHEN id >= 0 THEN 42 END AS id FROM range(1)").write.format(fmt).save(path)
+        with pytest.raises(Exception, match="LOCATION_ALREADY_EXISTS"):
+            spark.sql(f"CREATE TABLE {database}.t (id INT) USING {fmt}")
+        assert not spark.catalog.tableExists(f"{database}.t")
+        assert spark.read.format(fmt).load(path).collect() == [(42,)]
+    finally:
+        spark.sql(f"DROP DATABASE {database} CASCADE")
 
 
 @pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
@@ -1704,7 +2016,8 @@ def test_drop_managed_table_at_symlink_does_not_delete_target(spark, managed_db,
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX symlinks")
-def test_drop_managed_table_preserves_symlink_aliased_via_parent_symlink(spark, managed_db, tmp_path):
+@pytest.mark.parametrize("chained", [False, True])
+def test_drop_managed_table_preserves_symlink_alias(spark, managed_db, tmp_path, chained):
     external_target = tmp_path / "shared_symlink_target"
     external_target.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.table({"id": pa.array([42], type=pa.int32())}), external_target / "part-0.parquet")
@@ -1724,6 +2037,10 @@ def test_drop_managed_table_preserves_symlink_aliased_via_parent_symlink(spark, 
         table_path.symlink_to(external_target, target_is_directory=True)
 
         aliased_loc = warehouse_alias / "shared_link_tbl"
+        if chained:
+            alias = tmp_path / "external_alias"
+            alias.symlink_to(aliased_loc, target_is_directory=True)
+            aliased_loc = alias
         spark.sql(f"CREATE TABLE {alias_tbl} (id INT) USING parquet LOCATION '{_escape(aliased_loc)}'")
 
         spark.sql(f"DROP TABLE {table}")
@@ -1733,6 +2050,26 @@ def test_drop_managed_table_preserves_symlink_aliased_via_parent_symlink(spark, 
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {alias_tbl}")
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="literal question mark in file name")
+@pytest.mark.parametrize("suffix", ["#part", "?part", "%23part", "%3Fpart", " ", "%20"])
+def test_drop_managed_table_preserves_literal_uri_path(spark, managed_db, tmp_path, suffix):
+    table = f"{managed_db}.literal"
+    sibling = tmp_path / "dataset"
+    sibling.mkdir()
+    sentinel = sibling / "keep"
+    sentinel.write_text("other data")
+    location = sibling.as_uri() + suffix
+    spark.sql(f"CREATE TABLE {table} (id INT) USING parquet")
+    spark.sql(f"ALTER TABLE {table} SET LOCATION '{location}'")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    assert spark.table(table).collect() == [(1,)]
+    target = tmp_path / f"dataset{unquote(suffix)}"
+    assert target.is_dir()
+    spark.sql(f"DROP TABLE {table}")
+    assert sentinel.read_text() == "other data"
+    assert not target.exists()
 
 
 def test_drop_managed_table_at_regular_file_location(spark, managed_db, tmp_path):

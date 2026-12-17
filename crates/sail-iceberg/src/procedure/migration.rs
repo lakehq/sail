@@ -166,6 +166,17 @@ pub(crate) async fn execute(
         .transpose()?
         .or_else(|| migrate.then(|| source_url.clone()));
     if let Some(url) = &location {
+        if migrate
+            && !*is_external
+            && manager
+                .session_local_catalog_provider(destination_catalog)
+                .map_err(catalog_error)?
+                .is_some()
+            && !sail_catalog::utils::same_iceberg_storage_location(source_location, url.as_str())
+                .map_err(catalog_error)?
+        {
+            return plan_err!("Migration cannot change a managed table's physical location");
+        }
         check_location(migrate, &source_url, url)?;
     }
     // Spark file-table schemas place partition columns after the data columns, in spec order.

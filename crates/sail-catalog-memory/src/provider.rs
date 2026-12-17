@@ -16,6 +16,7 @@ use sail_catalog::provider::{
     plain_lakehouse_create_table_metadata_requirement,
 };
 use sail_catalog::utils::{
+    IcebergMetadataSource, LocalIcebergMetadata, catalog_url_scheme, iceberg_storage_location,
     normalize_remote_table_location, quote_namespace_if_needed, remote_location_prefix_matches,
     remote_location_store_root, resolve_local_table_dir,
 };
@@ -35,6 +36,36 @@ const GATE_CLEANUP_INTERVAL: u64 = 64;
 
 fn next_generation() -> u64 {
     NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+fn local_iceberg_metadata(
+    dir: &std::path::Path,
+    source: IcebergMetadataSource,
+) -> CatalogResult<Vec<LocalIcebergMetadata>> {
+    use sail_catalog::utils::read_local_iceberg_metadata_properties as read;
+    let default = read(dir, &source.default_directory())?;
+    let mut metadata = Vec::new();
+    if let Some(extra) = source.additional(default.is_some()) {
+        metadata.extend(read(dir, &extra)?);
+    }
+    metadata.extend(default);
+    Ok(metadata)
+}
+
+async fn remote_iceberg_metadata(
+    storage: &dyn ManagedTableDropStorage,
+    location: &str,
+    source: IcebergMetadataSource,
+) -> CatalogResult<Vec<LocalIcebergMetadata>> {
+    let default = storage
+        .read_iceberg_metadata(location, &source.default_directory())
+        .await?;
+    let mut metadata = Vec::new();
+    if let Some(extra) = source.additional(default.is_some()) {
+        metadata.extend(storage.read_iceberg_metadata(location, &extra).await?);
+    }
+    metadata.extend(default);
+    Ok(metadata)
 }
 
 fn same_remote_location(left: &str, right: &str) -> bool {
@@ -149,26 +180,110 @@ fn canonicalize_parent_preserve_leaf(
     }
 }
 
-/// Returns whether `other` traverses or names `symlink_physical` (whose parent is canonicalized
-/// while preserving the final symlink component).
-fn path_traverses_symlink(
+/// Inspect intermediate links as well as the final destination. Canonicalizing
+/// the entire path would hide dependencies on links inside the deleted tree.
+fn traverses_target(
     other: &std::path::Path,
-    symlink_physical: &std::path::Path,
+    target: &std::path::Path,
+    table: bool,
 ) -> CatalogResult<bool> {
-    let stripped = strip_trailing_separators_and_dots(other);
-    for ancestor in stripped.ancestors() {
-        if let Some(canon_leaf) = canonicalize_parent_preserve_leaf(ancestor)?
-            && canon_leaf == symlink_physical
-        {
-            return Ok(true);
+    use std::path::{Component, PathBuf};
+
+    let mut pending = other.to_path_buf();
+    let mut resolved = PathBuf::new();
+    // Bound link expansion even for cycles with a growing suffix.
+    for _ in 0..=64 {
+        let mut parts = pending.components();
+        loop {
+            match parts.next() {
+                None => return Ok(table && target.starts_with(&resolved)),
+                Some(Component::ParentDir) => {
+                    resolved.pop();
+                }
+                Some(Component::Normal(name)) => {
+                    resolved.push(name);
+                    if resolved == target {
+                        return Ok(true);
+                    }
+                    match resolved.symlink_metadata() {
+                        Ok(meta) if meta.is_symlink() => {
+                            let link = resolved.read_link().map_err(|e| {
+                                CatalogError::External(format!(
+                                    "Cannot read table link {}: {e}",
+                                    resolved.display()
+                                ))
+                            })?;
+                            resolved.pop();
+                            pending = link.join(parts.as_path());
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                        Err(e) => {
+                            return Err(CatalogError::External(format!(
+                                "Cannot inspect table reference {}: {e}",
+                                resolved.display()
+                            )));
+                        }
+                    }
+                }
+                Some(part) => resolved.push(part),
+            }
         }
     }
-    Ok(false)
+    Err(CatalogError::InvalidArgument(format!(
+        "Too many symlinks in table reference {}",
+        other.display()
+    )))
+}
+
+fn local_iceberg_references(
+    other_dir: &std::path::Path,
+    source: IcebergMetadataSource,
+    storage: Option<&dyn ManagedTableDropStorage>,
+) -> CatalogResult<Vec<CatalogLocation>> {
+    let mut locations = Vec::new();
+    for meta in local_iceberg_metadata(other_dir, source)? {
+        if let Some(bytes) = &meta.snapshot_metadata {
+            let backend = storage.ok_or_else(|| {
+                CatalogError::NotSupported("Iceberg snapshot discovery requires storage".into())
+            })?;
+            let files = tokio::runtime::Handle::current()
+                .block_on(backend.iceberg_snapshot_files(bytes))?;
+            locations.extend(files.into_iter().map(CatalogLocation::Table));
+        }
+        let meta_base = meta
+            .location
+            .as_deref()
+            .and_then(|loc| {
+                resolve_local_table_dir(loc, "DROP TABLE PURGE")
+                    .ok()
+                    .flatten()
+                    .map(sail_catalog::utils::normalize_local_table_dir)
+            })
+            .unwrap_or_else(|| other_dir.to_path_buf());
+        if let Some(meta_loc) = meta.location {
+            locations.push(CatalogLocation::Table(meta_loc));
+        }
+        for path in sail_catalog::utils::iceberg_protected_paths_from_properties(
+            meta.properties
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+            Some(&meta_base),
+        ) {
+            locations.push(CatalogLocation::Table(path));
+        }
+    }
+    Ok(locations)
 }
 
 /// Renames preserve storage and distinct databases can share a warehouse. Resolve aliases
 /// before deletion, keeping filesystem calls outside DashMap guards.
-fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> CatalogResult<()> {
+fn purge_directory(
+    dir: &std::path::Path,
+    locations: Vec<CatalogLocation>,
+    iceberg_references: impl Iterator<Item = CatalogResult<Vec<CatalogLocation>>>,
+) -> CatalogResult<()> {
     let dir = strip_trailing_separators_and_dots(dir);
     if dir
         .components()
@@ -192,71 +307,67 @@ fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> Ca
     let is_symlink = metadata.file_type().is_symlink();
     let is_file = metadata.is_file();
 
-    let resolve = |path: &std::path::Path| -> CatalogResult<Option<std::path::PathBuf>> {
-        match path.canonicalize() {
-            Ok(path) => Ok(Some(path)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(CatalogError::External(format!(
-                "Cannot resolve table directory {}: {e}",
-                path.display()
-            ))),
-        }
-    };
-    let (actual, symlink_physical) = if is_symlink {
-        let Some(symlink_physical) = canonicalize_parent_preserve_leaf(&dir)? else {
-            return Ok(());
-        };
-        (None, Some(symlink_physical))
-    } else {
-        let Some(actual) = resolve(&dir)? else {
-            return Ok(());
-        };
-        let cwd = std::env::current_dir()
-            .and_then(std::fs::canonicalize)
-            .map_err(|e| {
-                CatalogError::External(format!("Cannot resolve working directory: {e}"))
-            })?;
-        if actual.parent().is_none() || cwd.starts_with(&actual) {
+    let Some(mut physical) = canonicalize_parent_preserve_leaf(&dir)? else {
+        if dir.parent().is_none() {
             return Err(CatalogError::InvalidArgument(format!(
                 "Unsafe DROP TABLE PURGE location: {}",
                 dir.display()
             )));
         }
-        (Some(actual), None)
+        return Ok(());
     };
-    for location in locations {
-        // Database warehouses normally contain the target. A table containing the
-        // target can own files inside it, such as Delta logs or Iceberg data.
-        let (location, table) = match location {
-            CatalogLocation::Database(path) => (path, false),
-            CatalogLocation::Table(path) => (path, true),
-        };
-        let overlaps = |target: &std::path::Path, other: &std::path::Path| {
-            other.starts_with(target) || (table && target.starts_with(other))
-        };
-        let Some(other) = sail_catalog::utils::resolve_purge_reference(&location)? else {
-            continue;
-        };
-        // File listings collapse parent segments before following symlinks.
-        // Protect both that path and the physical directory of the registration.
-        let normalized = other
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-            .then(|| sail_catalog::utils::normalize_local_table_dir(other.clone()));
-        for path in normalized.iter().chain(std::iter::once(&other)) {
-            if overlaps(&dir, path) {
-                return Ok(());
-            }
-            if let Some(actual) = actual.as_deref()
-                && resolve(path)?.is_some_and(|p| overlaps(actual, &p))
-            {
-                return Ok(());
-            }
-            if let Some(symlink_physical) = symlink_physical.as_deref()
-                && (path_traverses_symlink(path, symlink_physical)?
-                    || (table && resolve(path)?.is_some_and(|p| symlink_physical.starts_with(&p))))
-            {
-                return Ok(());
+    if !is_symlink {
+        physical = dir.canonicalize().map_err(|e| {
+            CatalogError::External(format!(
+                "Cannot resolve table directory {}: {e}",
+                dir.display()
+            ))
+        })?;
+        let cwd = std::env::current_dir()
+            .and_then(std::fs::canonicalize)
+            .map_err(|e| {
+                CatalogError::External(format!("Cannot resolve working directory: {e}"))
+            })?;
+        if cwd.starts_with(&physical) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Unsafe DROP TABLE PURGE location: {}",
+                dir.display()
+            )));
+        }
+    }
+    // Only load other Iceberg inventories if the target exists and the
+    // registered locations do not already require preserving it.
+    for batch in std::iter::once(Ok(locations)).chain(iceberg_references) {
+        for location in batch? {
+            // Database warehouses normally contain the target. A table containing the
+            // target can own files inside it, such as Delta logs or Iceberg data.
+            let (location, table) = match location {
+                CatalogLocation::Database(path) => (path, false),
+                CatalogLocation::Table(path) => (path, true),
+            };
+            let overlaps = |target: &std::path::Path, other: &std::path::Path| {
+                other.starts_with(target) || (table && target.starts_with(other))
+            };
+            let Some(other) = sail_catalog::utils::resolve_purge_reference(&location)? else {
+                continue;
+            };
+            // File listings collapse parent segments before following symlinks.
+            // Protect both that path and the physical directory of the registration.
+            let normalized = other
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+                .then(|| sail_catalog::utils::normalize_local_table_dir(other.clone()));
+            for path in normalized.iter().chain(std::iter::once(&other)) {
+                if overlaps(&dir, path) {
+                    return Ok(());
+                }
+                // Canonicalization also accounts for platform-specific path prefixes
+                // and case normalization that component-wise link traversal misses.
+                if traverses_target(path, &physical, table)?
+                    || path.canonicalize().is_ok_and(|p| overlaps(&physical, &p))
+                {
+                    return Ok(());
+                }
             }
         }
     }
@@ -289,6 +400,49 @@ struct ReservedLocation {
     catalog_owned: bool,
 }
 
+/// Server-wide coordination for session-local catalogs that can reference
+/// the same storage. Registrations never keep a catalog or session alive.
+#[derive(Default)]
+pub struct MemoryCatalogLocations {
+    gate: Arc<RwLock<()>>,
+    providers: DashMap<u64, std::sync::Weak<MemoryCatalogProvider>>,
+}
+
+pub struct MemoryCatalogSession {
+    locations: Arc<MemoryCatalogLocations>,
+    id: u64,
+}
+
+impl MemoryCatalogLocations {
+    pub fn session(self: &Arc<Self>) -> MemoryCatalogSession {
+        self.providers
+            .retain(|_, provider| provider.strong_count() != 0);
+        MemoryCatalogSession {
+            locations: self.clone(),
+            id: next_generation(),
+        }
+    }
+}
+
+impl MemoryCatalogSession {
+    pub fn register(&self, mut provider: MemoryCatalogProvider) -> Arc<MemoryCatalogProvider> {
+        provider.location_gate = self.locations.gate.clone();
+        provider.shared_locations = Some((self.locations.clone(), self.id));
+        let provider = Arc::new(provider);
+        self.locations
+            .providers
+            .insert(provider.generation, Arc::downgrade(&provider));
+        provider
+    }
+}
+
+struct LocationSource {
+    own: bool,
+    same_session: bool,
+    databases: Arc<DashMap<Namespace, MemoryDatabase>>,
+    reservations: Arc<DashMap<u64, ReservedLocation>>,
+}
+
 /// An in-memory catalog provider.
 pub struct MemoryCatalogProvider {
     name: String,
@@ -298,6 +452,7 @@ pub struct MemoryCatalogProvider {
     gate_acquisitions: AtomicU64,
     // Take before namespace and table locks when installing a location or checking aliases.
     location_gate: Arc<RwLock<()>>,
+    shared_locations: Option<(Arc<MemoryCatalogLocations>, u64)>,
     reserved_locations: Arc<DashMap<u64, ReservedLocation>>,
     namespace_gates: DashMap<Namespace, Arc<RwLock<()>>>,
     table_gates: DashMap<(Namespace, String), Arc<RwLock<()>>>,
@@ -333,11 +488,42 @@ impl MemoryCatalogProvider {
             generation: next_generation(),
             gate_acquisitions: AtomicU64::new(0),
             location_gate: Arc::default(),
+            shared_locations: None,
             reserved_locations: Arc::new(DashMap::new()),
             namespace_gates: DashMap::new(),
             table_gates: DashMap::new(),
             default_namespace: initial_database,
         }
+    }
+
+    fn location_sources(&self, location: &str) -> Vec<LocationSource> {
+        let source = |provider: &Self, same_session| LocationSource {
+            own: self.generation == provider.generation,
+            same_session,
+            databases: provider.databases.clone(),
+            reservations: provider.reserved_locations.clone(),
+        };
+        let mut sources = vec![source(self, true)];
+        if let Some((shared, session)) = &self.shared_locations {
+            // memory:// is backed by the session's own runtime registry.
+            let private_store = catalog_url_scheme(location)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("memory"));
+            for entry in shared.providers.iter() {
+                if *entry.key() == self.generation {
+                    continue;
+                }
+                if let Some(peer) = entry.upgrade() {
+                    let same_session = peer
+                        .shared_locations
+                        .as_ref()
+                        .is_some_and(|(_, id)| id == session);
+                    if same_session || !private_store {
+                        sources.push(source(&peer, same_session));
+                    }
+                }
+            }
+        }
+        sources
     }
 
     fn cleanup_idle_gates(&self) {
@@ -664,21 +850,49 @@ impl CatalogProvider for MemoryCatalogProvider {
     ) -> CatalogResult<Option<ManagedLocationReservation>> {
         let _location = self.location_gate.write().await;
         let mut locations = HashSet::new();
-        for db in self.databases.iter() {
-            for status in db.tables.values() {
-                let Some(location) = status.kind.location() else {
-                    continue;
-                };
-                if (reserve || db.key() == database) && same_remote_location(location, candidate) {
+        for source in self.location_sources(candidate) {
+            for db in source.databases.iter() {
+                for status in db.tables.values() {
+                    let Some(location) = status.kind.location() else {
+                        continue;
+                    };
+                    if (reserve || (source.own && db.key() == database))
+                        && same_remote_location(location, candidate)
+                    {
+                        return Ok(None);
+                    }
+                    let Some(dir) = empty_dir else {
+                        continue;
+                    };
+                    // An empty file source scans the working directory.
+                    let location = if location.is_empty() { "." } else { location };
+                    // A registered table may use a location that cannot be resolved
+                    // locally. Only the requested CREATE location must be valid.
+                    let Ok(Some(path)) = resolve_local_table_dir(location, "CREATE TABLE") else {
+                        continue;
+                    };
+                    let path = sail_catalog::utils::normalize_local_table_dir(path);
+                    if path == dir {
+                        return Ok(None);
+                    }
+                    locations.insert(path);
+                }
+            }
+            for entry in source.reservations.iter() {
+                let reserved = entry.value();
+                if (reserve || (source.own && &reserved.database == database))
+                    && same_remote_location(&reserved.location, candidate)
+                {
                     return Ok(None);
                 }
                 let Some(dir) = empty_dir else {
                     continue;
                 };
-                // An empty file source scans the working directory.
-                let location = if location.is_empty() { "." } else { location };
-                // A registered table may use a location that cannot be resolved
-                // locally. Only the requested CREATE location must be valid.
+                let location = if reserved.location.is_empty() {
+                    "."
+                } else {
+                    reserved.location.as_str()
+                };
                 let Ok(Some(path)) = resolve_local_table_dir(location, "CREATE TABLE") else {
                     continue;
                 };
@@ -688,30 +902,6 @@ impl CatalogProvider for MemoryCatalogProvider {
                 }
                 locations.insert(path);
             }
-        }
-        for entry in self.reserved_locations.iter() {
-            let reserved = entry.value();
-            if (reserve || &reserved.database == database)
-                && same_remote_location(&reserved.location, candidate)
-            {
-                return Ok(None);
-            }
-            let Some(dir) = empty_dir else {
-                continue;
-            };
-            let location = if reserved.location.is_empty() {
-                "."
-            } else {
-                reserved.location.as_str()
-            };
-            let Ok(Some(path)) = resolve_local_table_dir(location, "CREATE TABLE") else {
-                continue;
-            };
-            let path = sail_catalog::utils::normalize_local_table_dir(path);
-            if path == dir {
-                return Ok(None);
-            }
-            locations.insert(path);
         }
         if let Some(dir) = empty_dir.filter(|_| !locations.is_empty()) {
             // A symlink can alias the table itself under a different name, not
@@ -1063,11 +1253,11 @@ impl CatalogProvider for MemoryCatalogProvider {
         enum DropStorageTarget {
             Local {
                 dir: std::path::PathBuf,
-                is_iceberg: bool,
+                iceberg: Option<IcebergMetadataSource>,
             },
             Remote {
                 location: String,
-                is_iceberg: bool,
+                iceberg: Option<IcebergMetadataSource>,
             },
         }
 
@@ -1123,10 +1313,19 @@ impl CatalogProvider for MemoryCatalogProvider {
                         } else {
                             "DROP TABLE"
                         };
+                        let iceberg =
+                            is_iceberg.then(|| IcebergMetadataSource::from_properties(properties));
+                        let physical;
+                        let location = if is_iceberg {
+                            physical = iceberg_storage_location(location)?;
+                            &physical
+                        } else {
+                            location
+                        };
                         match resolve_local_table_dir(location, operation)? {
                             Some(dir) => Some(DropStorageTarget::Local {
                                 dir: sail_catalog::utils::normalize_local_table_dir(dir),
-                                is_iceberg,
+                                iceberg,
                             }),
                             None => {
                                 if storage.is_none() {
@@ -1139,7 +1338,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                                 } else {
                                     Some(DropStorageTarget::Remote {
                                         location: location.clone(),
-                                        is_iceberg,
+                                        iceberg,
                                     })
                                 }
                             }
@@ -1164,7 +1363,8 @@ impl CatalogProvider for MemoryCatalogProvider {
             drop_target
         };
         match drop_target {
-            DropStorageTarget::Local { dir, is_iceberg } => {
+            DropStorageTarget::Local { dir, iceberg } => {
+                let sources = self.location_sources("");
                 let databases = self.databases.clone();
                 let reserved_locations = self.reserved_locations.clone();
                 let database = database.clone();
@@ -1173,105 +1373,95 @@ impl CatalogProvider for MemoryCatalogProvider {
                     let _guards = purge_guards;
                     // Revalidate Iceberg GC policy under the exclusive location and namespace
                     // locks so concurrent ALTER/RENAME/REPLACE cannot race with directory removal.
-                    if is_iceberg && dir.exists() {
-                        if let Some(meta) =
-                            sail_catalog::utils::read_local_iceberg_metadata_properties(&dir)?
-                        {
-                            if meta
-                                .properties
-                                .get("gc.enabled")
+                    if let Some(source) = iceberg {
+                        let metadata = local_iceberg_metadata(&dir, source)?;
+                        if metadata.is_empty() && dir.join("metadata").exists() {
+                            return Err(CatalogError::InvalidArgument(
+                                "Cannot verify Iceberg GC policy".into(),
+                            ));
+                        }
+                        for meta in metadata {
+                            if meta.properties.get("gc.enabled")
                                 .is_some_and(|value| !value.eq_ignore_ascii_case("true"))
                             {
                                 return Err(CatalogError::InvalidArgument(
                                     "Cannot purge Iceberg table: GC is disabled".into(),
                                 ));
                             }
-                        } else if dir.join("metadata").exists() {
-                            return Err(CatalogError::InvalidArgument(
-                                "Cannot verify Iceberg GC policy".into(),
-                            ));
                         }
                     }
                     let mut locations = Vec::new();
-                    for db in databases.iter() {
-                        locations.extend(
-                            db.status
-                                .location
-                                .iter()
-                                .cloned()
-                                .map(CatalogLocation::Database),
-                        );
-                        for (name, status) in &db.tables {
-                            if db.key() == &database && name == &table {
-                                continue;
-                            }
-                            if let TableKind::Table {
-                                format,
-                                location,
-                                properties,
-                                ..
-                            } = &status.kind
-                            {
-                                if let Some(location) = location {
-                                    locations.push(CatalogLocation::Table(location.to_owned()));
+                    let mut iceberg_tables = Vec::new();
+                    for source in sources {
+                        for db in source.databases.iter() {
+                            locations.extend(
+                                db.status
+                                    .location
+                                    .iter()
+                                    .cloned()
+                                    .map(CatalogLocation::Database),
+                            );
+                            for (name, status) in &db.tables {
+                                if source.own && db.key() == &database && name == &table {
+                                    continue;
                                 }
-                                let other_dir = location.as_deref().and_then(|loc| {
-                                    resolve_local_table_dir(loc, "DROP TABLE PURGE")
-                                        .ok()
-                                        .flatten()
-                                        .map(sail_catalog::utils::normalize_local_table_dir)
-                                });
-                                for path in
-                                    sail_catalog::utils::iceberg_protected_paths_from_properties(
-                                        properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-                                        other_dir.as_deref(),
-                                    )
+                                if let TableKind::Table {
+                                    format,
+                                    location,
+                                    properties,
+                                    ..
+                                } = &status.kind
                                 {
-                                    locations.push(CatalogLocation::Table(path));
-                                }
-                                if format.eq_ignore_ascii_case("iceberg")
-                                    && let Some(other_dir) = other_dir.as_deref()
-                                    && let Ok(Some(meta)) =
-                                        sail_catalog::utils::read_local_iceberg_metadata_properties(
-                                            other_dir,
-                                        )
-                                {
-                                    let meta_base = meta
-                                        .location
-                                        .as_deref()
-                                        .and_then(|loc| {
-                                            resolve_local_table_dir(loc, "DROP TABLE PURGE")
-                                                .ok()
-                                                .flatten()
-                                                .map(sail_catalog::utils::normalize_local_table_dir)
-                                        })
-                                        .unwrap_or_else(|| other_dir.to_path_buf());
-                                    if let Some(meta_loc) = meta.location {
-                                        locations.push(CatalogLocation::Table(meta_loc));
+                                    if let Some(location) = location {
+                                        locations.push(CatalogLocation::Table(location.to_owned()));
                                     }
+                                    let physical = location.as_deref().filter(|_| format.eq_ignore_ascii_case("iceberg"))
+                                        .map(iceberg_storage_location).transpose()?;
+                                    if let Some(path) = &physical {
+                                        locations.push(CatalogLocation::Table(path.clone()));
+                                    }
+                                    let other_dir = physical.as_deref().or(location.as_deref()).and_then(|loc| {
+                                        resolve_local_table_dir(loc, "DROP TABLE PURGE")
+                                            .ok()
+                                            .flatten()
+                                            .map(sail_catalog::utils::normalize_local_table_dir)
+                                    });
                                     for path in
                                         sail_catalog::utils::iceberg_protected_paths_from_properties(
-                                            meta.properties
-                                                .iter()
-                                                .map(|(k, v)| (k.as_str(), v.as_str())),
-                                            Some(&meta_base),
+                                            properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                                            other_dir.as_deref(),
                                         )
                                     {
                                         locations.push(CatalogLocation::Table(path));
                                     }
+                                    if format.eq_ignore_ascii_case("iceberg")
+                                        && let Some(other_dir) = other_dir.as_deref()
+                                    {
+                                        iceberg_tables.push((
+                                            other_dir.to_owned(),
+                                            IcebergMetadataSource::from_properties(properties),
+                                            source.same_session,
+                                        ));
+                                    }
+                                } else if let Some(location) = status.kind.location() {
+                                    locations.push(CatalogLocation::Table(location.to_owned()));
                                 }
-                            } else if let Some(location) = status.kind.location() {
-                                locations.push(CatalogLocation::Table(location.to_owned()));
+                            }
+                        }
+                        for entry in source.reservations.iter() {
+                            let reserved = entry.value();
+                            if !source.own || reserved.database != database || reserved.table != table {
+                                locations.push(CatalogLocation::Table(reserved.location.clone()));
                             }
                         }
                     }
-                    for entry in reserved_locations.iter() {
-                        let reserved = entry.value();
-                        if reserved.database != database || reserved.table != table {
-                            locations.push(CatalogLocation::Table(reserved.location.clone()));
-                        }
-                    }
-                    purge_directory(&dir, locations)?;
+                    let iceberg_references = iceberg_tables.into_iter().map(|(other_dir, source, same_session)| {
+                        local_iceberg_references(&other_dir, source, storage.as_deref())
+                            .map_err(|error| if same_session { error } else {
+                                CatalogError::External("Cannot verify Iceberg references in another session".into())
+                            })
+                    });
+                    purge_directory(&dir, locations, iceberg_references)?;
                     if let Some(mut db) = databases.get_mut(&database) {
                         db.changed(&table);
                         db.tables.remove(&table);
@@ -1286,10 +1476,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                 .await
                 .map_err(|e| CatalogError::External(format!("DROP TABLE task failed: {e}")))?
             }
-            DropStorageTarget::Remote {
-                location,
-                is_iceberg,
-            } => {
+            DropStorageTarget::Remote { location, iceberg } => {
                 let target_norm = normalize_remote_table_location(&location).ok_or_else(|| {
                     CatalogError::InvalidArgument(format!("Unsafe DROP TABLE location: {location}"))
                 })?;
@@ -1298,6 +1485,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                         "missing storage backend for remote DROP TABLE".into(),
                     ));
                 };
+                let sources = self.location_sources(&location);
                 let databases = self.databases.clone();
                 let reserved_locations = self.reserved_locations.clone();
                 let database = database.clone();
@@ -1307,18 +1495,17 @@ impl CatalogProvider for MemoryCatalogProvider {
                 // while remote storage cleanup is still in flight.
                 tokio::spawn(async move {
                     let _guards = purge_guards;
-                    if is_iceberg
-                        && let Some(meta) = storage.read_iceberg_metadata(&location).await?
-                        && meta
-                            .properties
-                            .get("gc.enabled")
-                            .is_some_and(|value| !value.eq_ignore_ascii_case("true"))
-                    {
-                        return Err(CatalogError::InvalidArgument(
-                            "Cannot purge Iceberg table: GC is disabled".into(),
-                        ));
+                    if let Some(source) = iceberg {
+                        for meta in remote_iceberg_metadata(storage.as_ref(), &location, source).await? {
+                            if meta.properties.get("gc.enabled")
+                                .is_some_and(|value| !value.eq_ignore_ascii_case("true"))
+                            {
+                                return Err(CatalogError::InvalidArgument(
+                                    "Cannot purge Iceberg table: GC is disabled".into(),
+                                ));
+                            }
+                        }
                     }
-
                     let check_remote_overlap = |other_loc: &str, is_table: bool| -> bool {
                         normalize_remote_table_location(other_loc).is_some_and(|other| {
                             remote_location_prefix_matches(&target_norm, &other)
@@ -1331,58 +1518,67 @@ impl CatalogProvider for MemoryCatalogProvider {
                     let (locations, other_remote_iceberg_tables) = {
                         let mut locations = Vec::new();
                         let mut other_remote_iceberg_tables = Vec::new();
-                        for db in databases.iter() {
-                            locations.extend(
-                                db.status
-                                    .location
-                                    .iter()
-                                    .cloned()
-                                    .map(CatalogLocation::Database),
-                            );
-                            for (name, status) in &db.tables {
-                                if db.key() == &database && name == &table {
-                                    continue;
-                                }
-                                if let TableKind::Table {
-                                    format,
-                                    location: other_loc,
-                                    properties,
-                                    ..
-                                } = &status.kind
-                                {
-                                    if let Some(other_loc) = other_loc {
-                                        locations.push(CatalogLocation::Table(other_loc.to_owned()));
-                                        if format.eq_ignore_ascii_case("iceberg")
-                                            && let Some(other_norm) =
-                                                normalize_remote_table_location(other_loc)
-                                        {
-                                            let same_store =
-                                                remote_location_store_root(&target_norm).is_some()
-                                                    && remote_location_store_root(&target_norm)
-                                                        == remote_location_store_root(&other_norm);
-                                            other_remote_iceberg_tables
-                                                .push((other_loc.to_owned(), same_store));
-                                        }
+                        for source in sources {
+                            for db in source.databases.iter() {
+                                locations.extend(
+                                    db.status
+                                        .location
+                                        .iter()
+                                        .cloned()
+                                        .map(CatalogLocation::Database),
+                                );
+                                for (name, status) in &db.tables {
+                                    if source.own && db.key() == &database && name == &table {
+                                        continue;
                                     }
-                                    for path in
-                                        sail_catalog::utils::iceberg_protected_paths_from_remote_properties(
-                                            properties
-                                                .iter()
-                                                .map(|(k, v)| (k.as_str(), v.as_str())),
-                                            other_loc.as_deref(),
-                                        )
+                                    if let TableKind::Table {
+                                        format,
+                                        location: other_loc,
+                                        properties,
+                                        ..
+                                    } = &status.kind
                                     {
-                                        locations.push(CatalogLocation::Table(path));
+                                        if let Some(other_loc) = other_loc {
+                                            locations.push(CatalogLocation::Table(other_loc.to_owned()));
+                                            let physical = format.eq_ignore_ascii_case("iceberg")
+                                                .then(|| iceberg_storage_location(other_loc)).transpose()?;
+                                            if let Some(path) = &physical {
+                                                locations.push(CatalogLocation::Table(path.clone()));
+                                            }
+                                            let other_loc = physical.as_ref().unwrap_or(other_loc);
+                                            // Do not issue requests to another session's stores.
+                                            if source.same_session && format.eq_ignore_ascii_case("iceberg")
+                                                && let Some(other_norm) =
+                                                    normalize_remote_table_location(other_loc)
+                                            {
+                                                let same_store =
+                                                    remote_location_store_root(&target_norm).is_some()
+                                                        && remote_location_store_root(&target_norm)
+                                                            == remote_location_store_root(&other_norm);
+                                                let source = IcebergMetadataSource::from_properties(properties);
+                                                other_remote_iceberg_tables.push((other_loc.to_owned(), same_store, source));
+                                            }
+                                        }
+                                        for path in
+                                            sail_catalog::utils::iceberg_protected_paths_from_remote_properties(
+                                                properties
+                                                    .iter()
+                                                    .map(|(k, v)| (k.as_str(), v.as_str())),
+                                                other_loc.as_deref(),
+                                            )
+                                        {
+                                            locations.push(CatalogLocation::Table(path));
+                                        }
+                                    } else if let Some(other_loc) = status.kind.location() {
+                                        locations.push(CatalogLocation::Table(other_loc.to_owned()));
                                     }
-                                } else if let Some(other_loc) = status.kind.location() {
-                                    locations.push(CatalogLocation::Table(other_loc.to_owned()));
                                 }
                             }
-                        }
-                        for entry in reserved_locations.iter() {
-                            let reserved = entry.value();
-                            if reserved.database != database || reserved.table != table {
-                                locations.push(CatalogLocation::Table(reserved.location.clone()));
+                            for entry in source.reservations.iter() {
+                                let reserved = entry.value();
+                                if !source.own || reserved.database != database || reserved.table != table {
+                                    locations.push(CatalogLocation::Table(reserved.location.clone()));
+                                }
                             }
                         }
                         (locations, other_remote_iceberg_tables)
@@ -1408,32 +1604,33 @@ impl CatalogProvider for MemoryCatalogProvider {
                             |join_set: &mut tokio::task::JoinSet<(
                                 String,
                                 bool,
-                                CatalogResult<Option<sail_catalog::utils::LocalIcebergMetadata>>,
+                                CatalogResult<Vec<LocalIcebergMetadata>>,
                             )>,
                              other_loc: String,
                              same_store: bool,
+                             source: IcebergMetadataSource,
                              storage: Arc<dyn ManagedTableDropStorage>| {
                                 join_set.spawn(async move {
-                                    let res = storage.read_iceberg_metadata(&other_loc).await;
+                                    let res = remote_iceberg_metadata(storage.as_ref(), &other_loc, source).await;
                                     (other_loc, same_store, res)
                                 });
                             };
 
                         for _ in 0..MAX_CONCURRENT_METADATA_READS {
-                            let Some((other_loc, same_store)) = pending.next() else {
+                            let Some((other_loc, same_store, source)) = pending.next() else {
                                 break;
                             };
-                            spawn_read(&mut join_set, other_loc, same_store, Arc::clone(&storage));
+                            spawn_read(&mut join_set, other_loc, same_store, source, Arc::clone(&storage));
                         }
 
-                        while let Some(joined) = join_set.join_next().await {
+                        'reads: while let Some(joined) = join_set.join_next().await {
                             let (other_loc, same_store, meta_res) = joined.map_err(|e| {
                                 CatalogError::External(format!(
                                     "DROP TABLE Iceberg metadata check failed: {e}"
                                 ))
                             })?;
                             match meta_res {
-                                Ok(Some(meta)) => {
+                                Ok(metadata) => for meta in metadata {
                                     let meta_base = meta.location.as_deref().unwrap_or(&other_loc);
                                     let meta_overlaps = meta
                                         .location
@@ -1447,24 +1644,29 @@ impl CatalogProvider for MemoryCatalogProvider {
                                         )
                                         .iter()
                                         .any(|path| check_remote_overlap(path, true));
-                                    if meta_overlaps {
+                                    let files_overlap = if !meta_overlaps && same_store
+                                        && let Some(bytes) = &meta.snapshot_metadata {
+                                        storage.iceberg_snapshot_files(bytes).await?.iter()
+                                            .any(|path| check_remote_overlap(path, true))
+                                    } else { false };
+                                    if meta_overlaps || files_overlap {
                                         has_overlap = true;
                                         join_set.abort_all();
-                                        break;
+                                        break 'reads;
                                     }
                                 }
-                                Ok(None) => {}
                                 Err(err) if same_store => {
                                     join_set.abort_all();
                                     return Err(err);
                                 }
                                 Err(_) => {}
                             }
-                            if let Some((next_loc, next_same_store)) = pending.next() {
+                            if let Some((next_loc, next_same_store, source)) = pending.next() {
                                 spawn_read(
                                     &mut join_set,
                                     next_loc,
                                     next_same_store,
+                                    source,
                                     Arc::clone(&storage),
                                 );
                             }
@@ -1884,9 +2086,11 @@ mod tests {
             async fn read_iceberg_metadata(
                 &self,
                 location: &str,
+                _source: &sail_catalog::utils::IcebergMetadataSource,
             ) -> CatalogResult<Option<sail_catalog::utils::LocalIcebergMetadata>> {
                 if self.gc_disabled_locations.iter().any(|loc| loc == location) {
                     Ok(Some(sail_catalog::utils::LocalIcebergMetadata {
+                        snapshot_metadata: None,
                         location: Some(location.to_string()),
                         properties: HashMap::from([("gc.enabled".into(), "false".into())]),
                     }))
@@ -2063,9 +2267,11 @@ mod tests {
             async fn read_iceberg_metadata(
                 &self,
                 location: &str,
+                _source: &sail_catalog::utils::IcebergMetadataSource,
             ) -> CatalogResult<Option<sail_catalog::utils::LocalIcebergMetadata>> {
                 Ok(self.metadata_by_location.get(location).map(|meta| {
                     sail_catalog::utils::LocalIcebergMetadata {
+                        snapshot_metadata: None,
                         location: meta.location.clone(),
                         properties: meta.properties.clone(),
                     }
@@ -2093,6 +2299,7 @@ mod tests {
             metadata_by_location: HashMap::from([(
                 "abfs://container@acct/wh/iceberg_ext".to_string(),
                 sail_catalog::utils::LocalIcebergMetadata {
+                    snapshot_metadata: None,
                     location: Some("abfs://container@acct/wh/iceberg_ext".to_string()),
                     properties: HashMap::from([(
                         "write.data.path".to_string(),
@@ -2201,6 +2408,7 @@ mod tests {
             async fn read_iceberg_metadata(
                 &self,
                 location: &str,
+                _source: &sail_catalog::utils::IcebergMetadataSource,
             ) -> CatalogResult<Option<sail_catalog::utils::LocalIcebergMetadata>> {
                 self.metadata_reads.fetch_add(1, Ordering::Relaxed);
                 if location == self.fail_location {

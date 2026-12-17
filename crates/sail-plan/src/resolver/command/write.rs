@@ -1054,6 +1054,7 @@ impl PlanResolver<'_> {
                     }
                     let has_table_properties = !table_properties.is_empty();
                     let write_options_had_location = requested_location.is_some();
+                    let mut is_external = table_is_external || write_options_had_location;
                     let replace_table_properties =
                         is_table_replace.then(|| table_properties.clone());
                     sink_info.options.insert(
@@ -1087,12 +1088,34 @@ impl PlanResolver<'_> {
                                     "relocating an existing table during replacement",
                                 ));
                             }
+                            if is_replace && let Some(existing) = &resolved_info {
+                                super::catalog::table::validate_managed_replacement(
+                                    &existing.status.kind,
+                                    &write_format,
+                                )?;
+                            }
+                            // Reusing an external table's storage does not transfer
+                            // ownership to the catalog when LOCATION is omitted.
+                            is_external |= resolved_info.as_ref().is_some_and(|resolved| {
+                                matches!(
+                                    &resolved.status.kind,
+                                    TableKind::Table {
+                                        is_external: true,
+                                        ..
+                                    }
+                                )
+                            });
                             (location.clone(), None)
                         } else if let Some(requested) = requested_location.clone() {
                             (requested, None)
                         } else {
                             let default_target = spec::ObjectName::from(catalog_table.clone());
-                            self.resolve_default_table_location(&default_target).await?
+                            self.resolve_default_table_location(
+                                &default_target,
+                                &write_format,
+                                is_replace,
+                            )
+                            .await?
                         };
                     sink_info.options.push(OptionLayer::OptionList {
                         items: vec![("path".to_string(), table_location.clone())],
@@ -1203,7 +1226,7 @@ impl PlanResolver<'_> {
                         cluster_by: cluster_by.clone(),
                         mode: create_mode,
                         properties,
-                        is_external: table_is_external || write_options_had_location,
+                        is_external,
                         is_write_precondition: true,
                     };
                     let data_source = self

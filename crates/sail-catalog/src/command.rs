@@ -911,6 +911,7 @@ impl CatalogCommand {
                     prepare_table_storage_credentials_eviction(ctx, manager, &table);
                 let drop_storage: std::sync::Arc<dyn crate::provider::ManagedTableDropStorage> =
                     std::sync::Arc::new(RuntimeManagedTableDropStorage {
+                        registry: ctx.extension::<DataSourceRegistry>().ok(),
                         runtime_env: ctx.runtime_env(),
                     });
                 if cache_scope.is_some() || cred_eviction.is_some() {
@@ -3190,6 +3191,7 @@ struct DescribeFunctionRow {
 }
 
 struct RuntimeManagedTableDropStorage {
+    registry: Option<std::sync::Arc<DataSourceRegistry>>,
     runtime_env: std::sync::Arc<datafusion::execution::runtime_env::RuntimeEnv>,
 }
 
@@ -3198,26 +3200,48 @@ impl crate::provider::ManagedTableDropStorage for RuntimeManagedTableDropStorage
     async fn read_iceberg_metadata(
         &self,
         location: &str,
+        source: &crate::utils::IcebergMetadataSource,
     ) -> CatalogResult<Option<crate::utils::LocalIcebergMetadata>> {
+        let Some(path) = source.remote_path(location)? else {
+            return Ok(None);
+        };
         let resolved =
-            sail_object_store::resolve_object_store_path(self.runtime_env.as_ref(), location)
+            sail_object_store::resolve_object_store_path(self.runtime_env.as_ref(), &path)
                 .map_err(|e| {
                     CatalogError::External(format!(
                         "DROP TABLE cannot resolve table location {location}: {e}"
                     ))
                 })?;
-        crate::utils::read_remote_iceberg_metadata_properties(resolved.store(), resolved.prefix())
-            .await
+        crate::utils::read_remote_iceberg_metadata_properties(
+            resolved.store(),
+            resolved.prefix(),
+            source,
+        )
+        .await
+    }
+
+    async fn iceberg_snapshot_files(&self, metadata: &[u8]) -> CatalogResult<Vec<String>> {
+        let registry = self.registry.as_ref().ok_or_else(|| {
+            CatalogError::Internal(
+                "missing data source registry for Iceberg snapshot discovery".into(),
+            )
+        })?;
+        Ok(registry
+            .get_lake_source("iceberg")?
+            .external_snapshot_files(&self.runtime_env, metadata)
+            .await?)
     }
 
     async fn delete_table_location(&self, location: &str) -> CatalogResult<()> {
-        let resolved =
-            sail_object_store::resolve_object_store_path(self.runtime_env.as_ref(), location)
-                .map_err(|e| {
-                    CatalogError::External(format!(
-                        "DROP TABLE cannot resolve table location {location}: {e}"
-                    ))
-                })?;
+        let resolved = sail_object_store::resolve_object_store_path(
+            self.runtime_env.as_ref(),
+            &crate::utils::catalog_literal_url(location),
+        )
+        .map_err(|e| {
+            CatalogError::External(format!(
+                "DROP TABLE cannot resolve table location {location}: {e}"
+            ))
+        })?;
         if resolved.prefix().as_ref().is_empty() {
             return Err(CatalogError::InvalidArgument(format!(
                 "Unsafe DROP TABLE location: {location}"

@@ -54,6 +54,16 @@ use table::{ProcedureTable, load_current_metadata};
 use crate::datasource::predicate::Predicate;
 use crate::lake_source::IcebergLakeSource;
 
+pub(crate) async fn external_snapshot_files(
+    runtime: &datafusion::execution::runtime_env::RuntimeEnv,
+    metadata: &crate::spec::TableMetadata,
+) -> Result<Vec<String>> {
+    let url = sail_data_source::parse_absolute_directory_url(&metadata.location)
+        .ok_or_else(|| datafusion_common::plan_datafusion_err!("Invalid Iceberg table location"))?;
+    let store = crate::io::StoreContext::new(runtime.object_store_registry.get_store(&url)?, &url)?;
+    expire_snapshots::catalog_snapshot_files(&store, &url, metadata).await
+}
+
 #[async_trait]
 impl LakeProcedureProvider for IcebergLakeSource {
     fn resolve_procedure(&self, namespace: &[String], name: &str) -> LakeProcedureResolution {

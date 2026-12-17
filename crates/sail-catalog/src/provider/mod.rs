@@ -48,7 +48,14 @@ pub trait ManagedTableDropStorage: Send + Sync {
     async fn read_iceberg_metadata(
         &self,
         location: &str,
+        source: &crate::utils::IcebergMetadataSource,
     ) -> CatalogResult<Option<crate::utils::LocalIcebergMetadata>>;
+
+    async fn iceberg_snapshot_files(&self, _metadata: &[u8]) -> CatalogResult<Vec<String>> {
+        Err(CatalogError::NotSupported(
+            "Iceberg snapshot discovery is unavailable".into(),
+        ))
+    }
 
     async fn delete_table_location(&self, location: &str) -> CatalogResult<()>;
 }
