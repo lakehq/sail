@@ -1295,14 +1295,8 @@ pub(crate) async fn plan_delta_write(
                 "[DELTA_DATA_CHANGE_FALSE] Cannot change table metadata with dataChange=false"
             );
         }
-        if snapshot_is_catalog_managed
-            && !lakehouse_planning_context
-                .and_then(|context| context.delta.as_ref())
-                .is_some_and(|state| state.data_reorganization_allowed)
-        {
-            return plan_err!(
-                "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] dataChange=false requires DATA_REORGANIZATION permission from the managing catalog"
-            );
+        if snapshot_is_catalog_managed {
+            crate::table::check_layout_write_permission(lakehouse_planning_context)?;
         }
         if matches!(mode, PhysicalSinkMode::Append) {
             // Append ignores overwriteSchema and does not plan an overwrite predicate.

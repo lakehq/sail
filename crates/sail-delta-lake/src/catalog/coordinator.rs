@@ -67,6 +67,7 @@ impl DeltaCatalogManagedTable {
 pub(crate) struct DeltaCatalogCommitCoordinator<'a, C: SessionExtensionAccessor + ?Sized> {
     context: &'a C,
     lakehouse_table: &'a LakehouseExecutionContext,
+    rearrange_only: bool,
 }
 
 impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a, C> {
@@ -74,7 +75,13 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         Self {
             context,
             lakehouse_table,
+            rearrange_only: false,
         }
+    }
+
+    pub(crate) fn with_rearrange_only(mut self, rearrange_only: bool) -> Self {
+        self.rearrange_only = rearrange_only;
+        self
     }
 
     /// Requests the ratified commits of the table from the catalog.
@@ -358,6 +365,22 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         loop {
             let response = match resolved.take() {
                 Some(response) => response,
+                // Rebase a layout rewrite only with a grant from the new write snapshot.
+                // Reconciliation of a possibly ratified commit still uses the regular lookup.
+                None if self.rearrange_only => {
+                    let fresh = crate::table::refresh_layout_write_context(
+                        self.context,
+                        self.lakehouse_table.clone(),
+                    )
+                    .await?;
+                    crate::table::check_layout_write_permission(Some(&fresh))
+                        .map_err(NonRetryableError::wrap)?;
+                    fresh.delta.and_then(|state| state.commits).ok_or_else(|| {
+                        DataFusionError::Plan(
+                            "Missing catalog commits for Delta layout rewrite".into(),
+                        )
+                    })?
+                }
                 None => self.get_ratified_commits(1, None).await?,
             };
             let latest_version = if conflict.is_some()

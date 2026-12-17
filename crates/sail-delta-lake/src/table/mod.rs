@@ -782,6 +782,20 @@ where
     })
 }
 
+pub(crate) fn check_layout_write_permission(
+    context: Option<&LakehouseExecutionContext>,
+) -> Result<()> {
+    if !context
+        .and_then(|context| context.delta.as_ref())
+        .is_some_and(|state| state.data_reorganization_allowed)
+    {
+        return datafusion_common::plan_err!(
+            "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] dataChange=false requires DATA_REORGANIZATION permission from the managing catalog"
+        );
+    }
+    Ok(())
+}
+
 /// A layout rewrite must take its maintenance grant and its write snapshot from the
 /// same catalog response. Refreshing only the commits could retain a revoked grant.
 pub(crate) async fn refresh_layout_write_context<C>(

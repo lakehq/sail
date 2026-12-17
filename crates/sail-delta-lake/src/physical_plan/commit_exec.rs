@@ -1169,6 +1169,7 @@ impl ExecutionPlan for DeltaCommitExec {
                         commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
                     let staged =
                         DeltaCatalogCommitCoordinator::new(context.as_ref(), lakehouse_context)
+                            .with_rearrange_only(commit_context.rearrange_only)
                             .commit_actions(
                                 table,
                                 &log_store,
