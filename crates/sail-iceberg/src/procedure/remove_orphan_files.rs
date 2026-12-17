@@ -26,7 +26,9 @@ use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
 use crate::io::StoreContext;
 use crate::lake_source::metadata_location_from_properties;
 use crate::spec::TableMetadata;
-use crate::table::metadata_loader::{is_pending_hint, load_registered_metadata};
+use crate::table::metadata_loader::{
+    is_pending_hint, load_registered_metadata, parse_metadata_file_name,
+};
 
 // [CREDIT]: https://github.com/apache/iceberg/blob/212aa894e919ff9fdf89160da4aadcbe6858ac01/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/DeleteOrphanFilesSparkAction.java#L94-L112
 const STREAM_RESULT_SAMPLE_SIZE: usize = 20_000;
@@ -417,13 +419,9 @@ pub(super) async fn execute(
         },
     )
     .await?;
-    reachable.insert(
-        store
-            .prefix_path
-            .clone()
-            .join("metadata")
-            .join("version-hint.text"),
-    );
+    let metadata_dir = store.prefix_path.clone().join("metadata");
+    let hint = metadata_dir.clone().join("version-hint.text");
+    reachable.insert(hint.clone());
     if pointer.raw.is_none() {
         reachable.insert(pointer.path.clone());
     }
@@ -452,8 +450,8 @@ pub(super) async fn execute(
         None => listed_candidates(url, &store, &metadata, &prefix, &reachable, cutoff).await?,
     };
     // An explicit file inventory can include hidden markers of in-flight hint writes.
-    let metadata_dir = store.prefix_path.clone().join("metadata");
     candidates.retain(|c| !reachable.contains(&c.path) && !is_pending_hint(&c.path, &metadata_dir));
+    protect_hadoop_versions(&store, &metadata_dir, &hint, &pointer.path, &mut candidates).await?;
     if let Some(conflict) = candidates.iter().find(|c| conflicts.contains(&c.path))
         && mismatch == "ERROR"
     {
@@ -492,6 +490,57 @@ pub(super) async fn execute(
         invocation.procedure.schema(),
         vec![Arc::new(StringArray::from(paths))],
     )?)
+}
+
+async fn protect_hadoop_versions(
+    store: &StoreContext,
+    metadata_dir: &Path,
+    hint: &Path,
+    current: &Path,
+    candidates: &mut Vec<Candidate>,
+) -> Result<()> {
+    let hadoop_version = |path: &Path| {
+        let name = path.filename()?;
+        if !name.starts_with('v') || path.parent().as_ref() != Some(metadata_dir) {
+            return None;
+        }
+        Some(parse_metadata_file_name(name)?.version)
+    };
+    // A catalog may point at a UUID file or an earlier version than the
+    // highest object in the directory. Only protect paths up to its head.
+    let Some(head) = hadoop_version(current) else {
+        return Ok(());
+    };
+    let version = |c: &Candidate| hadoop_version(&c.path).filter(|v| *v <= head);
+    if !candidates.iter().any(|c| version(c).is_some()) {
+        return Ok(());
+    }
+
+    // Check reservations before reading the hint. A delayed Create can publish
+    // an older version just before its marker disappears, even when the caller's
+    // file_list_view omitted that marker.
+    let mut objects = store.base.list(Some(metadata_dir));
+    while let Some(object) = objects.try_next().await? {
+        if is_pending_hint(&object.location, metadata_dir) {
+            candidates.retain(|c| version(c).is_none());
+            return Ok(());
+        }
+    }
+    let bytes = match store.base.get(hint).await {
+        Ok(object) => object.bytes().await?,
+        Err(object_store::Error::NotFound { .. }) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    // Hadoop follows each consecutive version from a numeric hint, including
+    // files that have already left the metadata log.
+    if let Some(first) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| text.lines().next())
+        .and_then(|line| line.trim().parse::<i32>().ok())
+    {
+        candidates.retain(|c| version(c).is_none_or(|v| v < first));
+    }
+    Ok(())
 }
 
 async fn delete_candidates(
@@ -1280,6 +1329,7 @@ mod tests {
                     old_ts,
                 ),
                 (Path::from("table/metadata/orphan.metadata.json"), old_ts),
+                (Path::from("table/metadata/v9.metadata.json"), old_ts),
             ])),
         });
         let base: Arc<dyn ObjectStore> = aged.clone();
@@ -1335,6 +1385,7 @@ mod tests {
             "data/recent-orphan.parquet",
             "metadata/00000-prev.metadata.json",
             "metadata/orphan.metadata.json",
+            "metadata/v9.metadata.json",
         ] {
             store
                 .prefixed
@@ -1459,6 +1510,12 @@ mod tests {
             CommitAuthority::IcebergMetadataLocationCas
         );
 
+        // A leftover numeric hint cannot make a higher, uncommitted version live.
+        store
+            .inner
+            .put(&Path::from("table/metadata/version-hint.text"), "1".into())
+            .await
+            .expect("put stale hint");
         // dry_run = true identifies orphan data + orphan metadata files without deleting them.
         let dry = execute(
             &ctx,
@@ -1474,6 +1531,7 @@ mod tests {
             vec![
                 "s3://bucket/table/data/orphan.parquet",
                 "s3://bucket/table/metadata/orphan.metadata.json",
+                "s3://bucket/table/metadata/v9.metadata.json",
             ]
         );
         assert!(
@@ -1506,6 +1564,7 @@ mod tests {
             vec![
                 "s3://bucket/table/data/orphan.parquet",
                 "s3://bucket/table/metadata/orphan.metadata.json",
+                "s3://bucket/table/metadata/v9.metadata.json",
             ]
         );
         assert!(

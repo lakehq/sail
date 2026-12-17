@@ -70,6 +70,41 @@ def test_remove_orphan_files(spark, table):
     assert spark.read.format("iceberg").load(str(path)).first().id == 2
 
 
+def test_remove_orphan_files_preserves_hadoop_discovery_chain(spark, table):
+    name, path = table
+    metadata = path / "metadata"
+    hint = metadata / "version-hint.text"
+    spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('write.metadata.previous-versions-max'='1')")
+    # Simulate a writer paused just before creating its v2 hint.
+    marker = metadata / ".pending-hint-11111111-1111-1111-1111-111111111111"
+    marker.touch()
+    hint.unlink()
+    for value in range(3):
+        spark.sql(f"INSERT INTO {name} VALUES ({value})")
+    files = [metadata / f"v{i}.metadata.json" for i in range(1, 6)]
+    for file in files:
+        os.utime(file, (OLD, OLD))
+    assert not hint.exists()
+    # A supplied inventory need not include the marker itself.
+    spark.createDataFrame([(str(file),) for file in files], ["file_path"]).selectExpr(
+        "file_path", "TIMESTAMP '2000-01-01' AS last_modified"
+    ).createOrReplaceTempView("old_versions")
+    try:
+        assert remove(spark, name, ", file_list_view => 'old_versions'") == []
+    finally:
+        spark.catalog.dropTempView("old_versions")
+
+    # Once v2 becomes visible, Hadoop needs every version from v2 through v5.
+    hint.write_text("2")
+    marker.unlink()
+    assert remove(spark, name) == [files[0]]
+    assert all(file.exists() for file in files[1:])
+    spark.sql(f"INSERT INTO {name} VALUES (3)")
+    assert hint.read_text() == "6"
+    assert remove(spark, name) == files[1:4]
+    assert sorted(spark.table(name).collect()) == [(0,), (1,), (2,), (3,)]
+
+
 def test_remove_orphan_files_keeps_dv_referenced_only_by_noncurrent_snapshot(spark, table):
     from pysail.testing._dev.spark.steps.iceberg import _find_latest_metadata
 
