@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import struct
 import threading
 import urllib.parse
 from datetime import date
@@ -17,7 +18,7 @@ from pyiceberg.schema import Schema
 from pyiceberg.table import StaticTable
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
-from pyiceberg.types import BooleanType, IntegerType, LongType, NestedField, StringType, StructType
+from pyiceberg.types import BooleanType, FloatType, IntegerType, LongType, NestedField, StringType, StructType
 from pyspark.sql import functions as F  # noqa: N812
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
@@ -864,6 +865,91 @@ def test_iceberg_predicate_overwrite_all_null_float_file(spark, tmp_path):
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_iceberg_float_widened_negative_nan_scan_and_overwrite(spark, sql_catalog):
+    identifier = "default.float_widened_neg_nan"
+    table_name = "iceberg_float_widened_neg_nan"
+    table = sql_catalog.create_table(
+        identifier=identifier,
+        schema=Schema(
+            NestedField(1, "id", IntegerType(), required=False),
+            NestedField(2, "f", FloatType(), required=False),
+        ),
+    )
+    try:
+        table.append(
+            pa.table(
+                {
+                    "id": pa.array([1, 2], type=pa.int32()),
+                    "f": pa.array([1.0, 2.0], type=pa.float32()),
+                }
+            )
+        )
+        snap = table.current_snapshot()
+        mf = snap.manifests(table.io)[0]
+        entry = mf.fetch_manifest_entry(table.io)[0]
+        old = entry.data_file
+        entry.data_file = PyIcebergDataFile.from_args(
+            content=old.content,
+            file_path=old.file_path,
+            file_format=old.file_format,
+            partition=old.partition,
+            record_count=old.record_count,
+            file_size_in_bytes=old.file_size_in_bytes,
+            column_sizes=dict(old.column_sizes or {}),
+            value_counts=dict(old.value_counts or {}),
+            null_value_counts=dict(old.null_value_counts or {}),
+            nan_value_counts={2: 0},
+            lower_bounds=dict(old.lower_bounds or {}),
+            upper_bounds=dict(old.upper_bounds or {}),
+            key_metadata=old.key_metadata,
+            split_offsets=old.split_offsets,
+            equality_ids=old.equality_ids,
+            sort_order_id=old.sort_order_id,
+            spec_id=old.spec_id,
+        )
+        with write_manifest(
+            format_version=2,
+            spec=table.spec(),
+            schema=table.schema(),
+            output_file=table.io.new_output(mf.manifest_path),
+            snapshot_id=snap.snapshot_id,
+            avro_compression="deflate",
+        ) as writer:
+            writer.add_entry(entry)
+
+        location = escape_sql_string_literal(table.location())
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+        spark.sql(f"CREATE TABLE {table_name} USING iceberg LOCATION '{location}'")
+
+        neg_nan = struct.unpack(">d", bytes.fromhex("fff8000000000000"))[0]
+        pos_nan = float("nan")
+        df = spark.table(table_name)
+
+        assert [r.id for r in df.filter(F.col("f") < F.lit(neg_nan)).orderBy("id").collect()] == []
+        assert df.filter(F.col("f") < F.lit(neg_nan)).count() == 0
+        assert [r.id for r in df.filter(F.col("f") > F.lit(neg_nan)).orderBy("id").collect()] == [1, 2]
+        assert df.filter(F.col("f") > F.lit(neg_nan)).count() == 2
+        assert [r.id for r in df.filter(F.col("f") < F.lit(pos_nan)).orderBy("id").collect()] == [1, 2]
+        assert [r.id for r in df.filter(F.col("f") > F.lit(pos_nan)).orderBy("id").collect()] == []
+
+        # f < -NaN matches 0 rows and must preserve existing rows when appending replacement.
+        spark.createDataFrame([(3, 3.0)], schema="id INT, f FLOAT").writeTo(table_name).overwrite(
+            F.col("f") < F.lit(neg_nan)
+        )
+        assert [r.id for r in spark.table(table_name).orderBy("id").collect()] == [1, 2, 3]
+
+        # f > -NaN matches all finite rows in the first file (nan_value_counts = 0),
+        # while the Sail-written second file has unknown nan_value_counts and fails partial match
+        # until we filter strictly to the first file's range.
+        spark.createDataFrame([(4, 4.0)], schema="id INT, f FLOAT").writeTo(table_name).overwrite(
+            (F.col("f") > F.lit(neg_nan)) & (F.col("id") <= 2)
+        )
+        assert [r.id for r in spark.table(table_name).orderBy("id").collect()] == [3, 4]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+        sql_catalog.drop_table(identifier)
 
 
 def test_iceberg_predicate_overwrite_preserves_null_rows_on_not_equal(spark, tmp_path):

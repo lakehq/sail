@@ -521,6 +521,8 @@ fn source_field<'a>(
                     Type::Primitive(PrimitiveType::Decimal { precision, scale }),
                     DataType::Decimal128(p2, s2),
                 ) if *s2 >= 0
+                    && u32::from(*p2) >= (*s2 as u32)
+                    && *precision >= *scale
                     && u32::from(*p2) >= *precision
                     && (*s2 as u32) >= *scale
                     && u32::from(*p2) - (*s2 as u32) >= *precision - *scale =>
@@ -559,7 +561,12 @@ fn predicate_scalar_to_literal(
         }
         (Type::Primitive(PrimitiveType::Float), ScalarValue::Float64(Some(value))) => {
             if value.is_nan() {
-                Ok(PrimitiveLiteral::Float(OrderedFloat(f32::NAN)))
+                let nan = if value.is_sign_negative() {
+                    -f32::NAN
+                } else {
+                    f32::NAN
+                };
+                Ok(PrimitiveLiteral::Float(OrderedFloat(nan)))
             } else {
                 let narrowed = *value as f32;
                 if f64::from(narrowed) == *value {
@@ -2054,5 +2061,109 @@ mod tests {
         );
         assert!(eq_x.file(&file, None).may_match());
         assert!(!eq_x.file_all_match(&file, None));
+    }
+
+    #[test]
+    fn widened_float_cast_preserves_nan_sign_for_total_order() -> datafusion_common::Result<()> {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use datafusion::arrow::array::{Float32Array, as_boolean_array};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::prelude::SessionContext;
+        use datafusion_common::ToDFSchema;
+        use datafusion_expr::cast;
+
+        use crate::spec::{DataContentType, DataFileFormat, Datum};
+
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::optional(1, "f", Type::Primitive(PrimitiveType::Float)).into(),
+            ])
+            .build()
+            .expect("schema");
+        let arrow = Arc::new(crate::datasource::type_converter::iceberg_schema_to_arrow(
+            &schema,
+        )?);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&arrow),
+            vec![Arc::new(Float32Array::from(vec![1.0f32, 2.0f32]))],
+        )?;
+        let file = DataFile {
+            content: DataContentType::Data,
+            file_path: "data/f.parquet".to_string(),
+            file_format: DataFileFormat::Parquet,
+            partition: vec![],
+            record_count: 2,
+            file_size_in_bytes: 100,
+            column_sizes: HashMap::new(),
+            value_counts: HashMap::from([(1, 2)]),
+            null_value_counts: HashMap::from([(1, 0)]),
+            nan_value_counts: HashMap::from([(1, 0)]),
+            lower_bounds: HashMap::from([(
+                1,
+                Datum::new(PrimitiveType::Float, PrimitiveLiteral::Float(1.0.into())),
+            )]),
+            upper_bounds: HashMap::from([(
+                1,
+                Datum::new(PrimitiveType::Float, PrimitiveLiteral::Float(2.0.into())),
+            )]),
+            block_size_in_bytes: None,
+            key_metadata: None,
+            split_offsets: vec![],
+            equality_ids: vec![],
+            sort_order_id: None,
+            first_row_id: None,
+            partition_spec_id: 0,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        };
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+        let pos_nan = f64::from_bits(0x7ff8_0000_0000_0000);
+        for value in [pos_nan, neg_nan] {
+            for op in [
+                Operator::Eq,
+                Operator::NotEq,
+                Operator::Lt,
+                Operator::LtEq,
+                Operator::Gt,
+                Operator::GtEq,
+            ] {
+                let expr = Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(cast(col("f"), DataType::Float64)),
+                    op,
+                    Box::new(lit(value)),
+                ));
+                let expected = SessionContext::new()
+                    .state()
+                    .create_physical_expr(expr.clone(), &arrow.clone().to_dfschema()?)?
+                    .evaluate(&batch)?
+                    .into_array(batch.num_rows())?;
+                let pred = Predicate::new(&schema, &expr);
+                assert!(pred.supported(), "op={op:?} value={value:?}");
+                let decoded: Predicate =
+                    serde_json::from_slice(&serde_json::to_vec(&pred).expect("encode"))
+                        .expect("decode");
+                let truth = decoded.file(&file, None);
+                let all_match = decoded.file_all_match(&file, None);
+                let rows: Vec<bool> = as_boolean_array(expected.as_ref())
+                    .iter()
+                    .flatten()
+                    .collect();
+                assert_eq!(rows.len(), 2);
+                if rows.iter().any(|&v| v) {
+                    assert!(truth.may_match(), "pruned matching rows: {op:?} {value:?}");
+                } else {
+                    assert!(!truth.may_match(), "failed to prune: {op:?} {value:?}");
+                }
+                assert_eq!(
+                    all_match,
+                    rows.iter().all(|&v| v),
+                    "all_match mismatch: {op:?} {value:?}"
+                );
+            }
+        }
+        Ok(())
     }
 }
