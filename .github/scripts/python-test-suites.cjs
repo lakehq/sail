@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const CHECKLIST_MARKER = "<!-- python-test-selection -->";
+const TEMPLATE_PATH = path.join(__dirname, "../pull_request_template.md");
 const DESCRIPTION_START_RE = /^[ \t]*<!--\s*python-test-selection\s*-->[ \t]*$/;
 const DESCRIPTION_END_RE =
   /^[ \t]*<!--\s*\/\s*python-test-selection\s*-->[ \t]*$/;
@@ -79,6 +80,12 @@ function extractDescriptionSelectionText(body) {
 function parseDescriptionSuiteChoices(body, suites) {
   const section = extractDescriptionSelectionText(body);
   if (!section) return {};
+  // A PR can add or remove suites before the scheduled template refresh.
+  const template = extractDescriptionSelectionText(
+    fs.readFileSync(TEMPLATE_PATH, "utf8"),
+  );
+  if (section.trim() === template.trim()) return {};
+  const defaults = parseSuiteChoices(template);
   const choices = {};
   const checkboxes = /^- \[([ xX])\] `([^`\r\n]+)`(?:\s|$)/gm;
   for (const [, checked, pattern] of section.matchAll(checkboxes)) {
@@ -88,7 +95,7 @@ function parseDescriptionSuiteChoices(body, suites) {
     const matches = suites.filter(({ name }) =>
       wildcard ? name.startsWith(prefix) : name === pattern,
     );
-    if (enabled && !matches.length) {
+    if (enabled && !matches.length && !Object.hasOwn(defaults, pattern)) {
       throw new Error(`No Python test suites match "${pattern}"`);
     }
     for (const { name } of matches) {
@@ -164,6 +171,25 @@ function writeSuiteReport({ context, suites, choices, reportPath }) {
   fs.writeFileSync(reportPath, report);
 }
 
+function renderSuiteCheckbox(name, enabled) {
+  return `- [${enabled.has(name) ? "x" : " "}] \`${name}\``;
+}
+
+function renderSuiteTemplate(suites) {
+  const template = fs.readFileSync(TEMPLATE_PATH, "utf8");
+  const start = template.indexOf(CHECKLIST_MARKER);
+  const end = template.indexOf("<!-- /python-test-selection -->");
+  if (start < 0 || end <= start) throw new Error("Invalid PR template markers");
+
+  const enabled = new Set(resolveSuiteChoices(suites, "pull_request", {}));
+  const lines = suites.map(({ name }) => renderSuiteCheckbox(name, enabled));
+  return [
+    template.slice(0, start + CHECKLIST_MARKER.length),
+    ...lines,
+    template.slice(end),
+  ].join("\n");
+}
+
 function renderSuiteChecklist(suites, run, selectedSuites) {
   const enabled = new Set(selectedSuites);
   const activeSuites = selectedSuites
@@ -171,7 +197,7 @@ function renderSuiteChecklist(suites, run, selectedSuites) {
     .join(" ");
   const lines = suites.map(
     ({ name, test_count }) =>
-      `- [${enabled.has(name) ? "x" : " "}] \`${name}\` (${test_count} ${test_count === 1 ? "test" : "tests"})`,
+      `${renderSuiteCheckbox(name, enabled)} (${test_count} ${test_count === 1 ? "test" : "tests"})`,
   );
   return [
     CHECKLIST_MARKER,
@@ -208,15 +234,17 @@ function renderSuiteChecklist(suites, run, selectedSuites) {
   ].join("\n");
 }
 
+function readInventory(inventoryPath) {
+  return validateInventory(JSON.parse(fs.readFileSync(inventoryPath, "utf8")));
+}
+
 async function preparePythonTestSuites({
   github,
   context,
   inventoryPath,
   reportPath,
 }) {
-  const suites = validateInventory(
-    JSON.parse(fs.readFileSync(inventoryPath, "utf8")),
-  );
+  const suites = readInventory(inventoryPath);
   const overrides = await readSuiteChoices({ github, context, suites });
   const choices = resolveSuiteChoices(suites, context.eventName, overrides);
   writeSuiteReport({ context, suites, choices, reportPath });
@@ -226,6 +254,8 @@ async function preparePythonTestSuites({
 module.exports = {
   resolveSuiteChoices,
   validateInventory,
+  readInventory,
+  renderSuiteTemplate,
   parseSuiteChoices,
   parseDescriptionSuiteChoices,
   renderSuiteChecklist,

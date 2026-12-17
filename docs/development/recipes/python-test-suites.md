@@ -36,9 +36,10 @@ Removed suites disappear from the checklist.
 
 ### Selecting Suites in the Pull Request Description
 
-The pull request template includes an optional selection block.
-Leave it empty or omit it to use the defaults.
-Before the **Python Test Selection** checklist is published, maintainers (`OWNER`, `MEMBER`, or `COLLABORATOR`) can override the defaults by adding checkboxes between the markers in their pull request description.
+The pull request template lists the discovered suites under **Python test suites (optional)**.
+Leave the checklist unchanged or omit it to use the current CI defaults.
+Maintainers (`OWNER`, `MEMBER`, or `COLLABORATOR`) can change the checkboxes before opening a pull request to customize the first build.
+If you create a pull request without the template, you can include just the overrides in the description.
 
 ```markdown
 <!-- python-test-selection -->
@@ -48,8 +49,9 @@ Before the **Python Test Selection** checklist is published, maintainers (`OWNER
 ```
 
 Each checked entry enables that suite and each unchecked entry disables it, while unlisted suites keep their defaults.
-If a checked name or pattern matches no discovered suites, the selection step fails so that a typo cannot silently skip the requested tests.
-You can also use trailing `*` wildcards (applied in order) to select a group or run only specific suites:
+CI ignores removed suites still listed in the template, but a checked name or pattern that otherwise matches no suites fails the selection step.
+Rules apply from top to bottom, so later matches override earlier ones.
+To select only a few suites, replace the prefilled list with a trailing `*` wildcard followed by the suites you want.
 
 ```markdown
 <!-- python-test-selection -->
@@ -60,6 +62,13 @@ You can also use trailing `*` wildcards (applied in order) to select a group or 
 ```
 
 Once a build publishes the checklist, CI reads only the checklist and ignores the selection block in the description.
+
+### Keeping the Template Up to Date
+
+The scheduled Build workflow on `main` uses the discovered suite names and pull request defaults to refresh the list between the markers in `.github/pull_request_template.md`.
+When the list changes, the workflow opens or updates a single pull request for review.
+Changes to test counts alone do not trigger an update.
+The repository must allow GitHub Actions to create pull requests.
 
 ## Testing Across PySpark Versions
 
