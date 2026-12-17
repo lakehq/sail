@@ -328,7 +328,9 @@ mod tests {
         );
 
         let v2_checkpoint_without_json = vec![
-            meta("_delta_log/00000000000000000010.checkpoint.01950000-0000-7000-8000-000000000001.parquet"),
+            meta(
+                "_delta_log/00000000000000000010.checkpoint.01950000-0000-7000-8000-000000000001.parquet",
+            ),
             commit_meta(11),
             commit_meta(12),
             commit_meta(14),
@@ -347,7 +349,11 @@ mod tests {
     fn retained_history_rejects_gaps_and_unreplayable_prefixes() {
         for (label, entries, target) in [
             ("empty", vec![], 0),
-            ("missing_zero_without_checkpoint", vec![commit_meta(1), commit_meta(2)], 2),
+            (
+                "missing_zero_without_checkpoint",
+                vec![commit_meta(1), commit_meta(2)],
+                2,
+            ),
             (
                 "missing_commit_after_checkpoint",
                 vec![checkpoint_meta(10), commit_meta(12), commit_meta(13)],
@@ -386,7 +392,9 @@ mod tests {
             (
                 "incomplete_multipart_checkpoint",
                 vec![
-                    meta("_delta_log/00000000000000000010.checkpoint.0000000001.0000000002.parquet"),
+                    meta(
+                        "_delta_log/00000000000000000010.checkpoint.0000000001.0000000002.parquet",
+                    ),
                     commit_meta(11),
                     commit_meta(12),
                 ],
