@@ -486,14 +486,23 @@ fn source_field<'a>(
                     .filter(|field| schema.field_path_by_id(field.id).is_some())
             }),
         Expr::ScalarFunction(function) if function.func.inner().is::<GetFieldFunc>() => {
-            let [parent, Expr::Literal(value, _)] = function.args.as_slice() else {
+            let [parent, field_names @ ..] = function.args.as_slice() else {
                 return None;
             };
-            let parent = source_field(schema, parent)?;
-            let Type::Struct(children) = parent.field_type.as_ref() else {
+            if field_names.is_empty() {
                 return None;
-            };
-            children.field_by_name(scalar_string(value)?)
+            }
+            let mut field = source_field(schema, parent)?;
+            for name_expr in field_names {
+                let Expr::Literal(value, _) = name_expr else {
+                    return None;
+                };
+                let Type::Struct(children) = field.field_type.as_ref() else {
+                    return None;
+                };
+                field = children.field_by_name(scalar_string(value)?)?;
+            }
+            Some(field)
         }
         Expr::Cast(cast) => {
             let field = source_field(schema, &cast.expr)?;
@@ -696,12 +705,23 @@ struct Domain {
 
 impl Domain {
     fn file(file: &DataFile, id: i32, primitive: &PrimitiveType) -> Self {
-        let nulls = file.null_value_counts.get(&id).copied();
-        let nans = if floating(primitive) {
-            file.nan_value_counts.get(&id).copied()
-        } else {
+        let value_count = file.value_counts.get(&id).copied();
+        let raw_nulls = file.null_value_counts.get(&id).copied();
+        let all_null = file.record_count > 0
+            && raw_nulls.is_some_and(|count| {
+                count >= file.record_count && value_count.is_none_or(|vc| count >= vc)
+            });
+        let raw_nans = if all_null || !floating(primitive) {
             Some(0)
+        } else {
+            file.nan_value_counts.get(&id).copied()
         };
+        let all_nan = file.record_count > 0
+            && raw_nans.is_some_and(|count| {
+                count >= file.record_count && value_count.is_none_or(|vc| count >= vc)
+            });
+        let nulls = if all_nan { Some(0) } else { raw_nulls };
+        let nans = raw_nans;
         // Row-level primitive fields have at most one value per row, including
         // nulls under optional structs. Repeated list/map leaves are never bound.
         let ordinary = nulls
@@ -1838,5 +1858,121 @@ mod tests {
                 )
                 .may_match()
         );
+    }
+
+    #[test]
+    fn multi_level_get_field_binds_nested_struct_and_boolean_leaves() {
+        use std::sync::Arc;
+
+        use datafusion::functions::core::get_field;
+
+        use crate::spec::StructType;
+
+        let schema = Schema::builder()
+            .with_fields([NestedField::optional(
+                1,
+                "s",
+                Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
+                    2,
+                    "inner",
+                    Type::Struct(StructType::new(vec![
+                        Arc::new(NestedField::optional(
+                            3,
+                            "b",
+                            Type::Primitive(PrimitiveType::String),
+                        )),
+                        Arc::new(NestedField::optional(
+                            4,
+                            "flag",
+                            Type::Primitive(PrimitiveType::Boolean),
+                        )),
+                    ])),
+                ))])),
+            )
+            .into()])
+            .build()
+            .expect("schema");
+
+        let str_expr = get_field()
+            .call(vec![col("s"), lit("inner"), lit("b")])
+            .eq(lit("x"));
+        assert_eq!(
+            Predicate::new(&schema, &str_expr),
+            Predicate::Leaf {
+                id: 3,
+                primitive: PrimitiveType::String,
+                operation: Operation::Eq(PrimitiveLiteral::String("x".to_string())),
+                nested: true,
+            }
+        );
+
+        let bool_expr = get_field().call(vec![col("s"), lit("inner"), lit("flag")]);
+        assert_eq!(
+            Predicate::new(&schema, &bool_expr),
+            Predicate::Leaf {
+                id: 4,
+                primitive: PrimitiveType::Boolean,
+                operation: Operation::Eq(PrimitiveLiteral::Boolean(true)),
+                nested: true,
+            }
+        );
+    }
+
+    #[test]
+    fn all_null_and_all_nan_float_files_prove_exact_domain_without_complementary_counts() {
+        use std::collections::HashMap;
+
+        use crate::spec::{DataContentType, DataFileFormat};
+
+        let base_file = DataFile {
+            content: DataContentType::Data,
+            file_path: "data/f.parquet".to_string(),
+            file_format: DataFileFormat::Parquet,
+            partition: vec![],
+            record_count: 2,
+            file_size_in_bytes: 100,
+            column_sizes: HashMap::new(),
+            value_counts: HashMap::from([(1, 2)]),
+            null_value_counts: HashMap::new(),
+            nan_value_counts: HashMap::new(),
+            lower_bounds: HashMap::new(),
+            upper_bounds: HashMap::new(),
+            block_size_in_bytes: None,
+            key_metadata: None,
+            split_offsets: vec![],
+            equality_ids: vec![],
+            sort_order_id: None,
+            first_row_id: None,
+            partition_spec_id: 0,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        };
+
+        // All-NULL double file without nan_value_counts still proves IS NULL.
+        let mut all_null = base_file.clone();
+        all_null.null_value_counts.insert(1, 2);
+        let is_null = Predicate::leaf(1, &PrimitiveType::Double, Operation::IsNull);
+        assert!(is_null.file_all_match(&all_null, None));
+        let eq_zero = Predicate::leaf(
+            1,
+            &PrimitiveType::Double,
+            Operation::Eq(PrimitiveLiteral::Double(0.0.into())),
+        );
+        assert!(!eq_zero.file(&all_null, None).may_match());
+
+        // All-NaN double file without null_value_counts still proves IS NAN and != 0.0.
+        let mut all_nan = base_file.clone();
+        all_nan.nan_value_counts.insert(1, 2);
+        let is_nan = Predicate::leaf(1, &PrimitiveType::Double, Operation::IsNan);
+        assert!(is_nan.file_all_match(&all_nan, None));
+        assert!(eq_zero.clone().negate().file_all_match(&all_nan, None));
+        assert!(!is_null.file(&all_nan, None).may_match());
+
+        // Partial-NULL double file without nan_value_counts remains conservative.
+        let mut partial_null = base_file;
+        partial_null.null_value_counts.insert(1, 1);
+        assert!(!is_null.file_all_match(&partial_null, None));
+        assert!(eq_zero.file(&partial_null, None).may_match());
     }
 }

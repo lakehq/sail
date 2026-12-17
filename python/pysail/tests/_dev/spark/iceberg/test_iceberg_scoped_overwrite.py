@@ -187,6 +187,10 @@ def test_iceberg_predicate_overwrite_unpartitioned_strict_partial_and_unsupporte
             (F.col("id") == 1) & (F.col("val") == F.lit(None)),
             (F.col("id") == 1) | (F.col("val") == F.lit(None)),
             (F.col("id") == 1) & (F.col("id") < F.lit(None)),
+            (F.col("id") == 1) | (F.col("val") == F.expr("try_cast(NULL AS STRING)")),
+            (F.col("id") == 1) & (F.col("val") == F.expr("try_cast(NULL AS STRING)")),
+            (F.col("id") == 1) | (F.col("val") == F.expr("CASE WHEN FALSE THEN 'a' ELSE NULL END")),
+            F.col("val").isin(None, None),
         ]:
             with pytest.raises(Exception, match="Cannot convert overwrite condition"):
                 spark.createDataFrame([(1, "a")], schema=schema).writeTo(table_name).overwrite(bad_cond)
@@ -215,6 +219,22 @@ def test_iceberg_predicate_overwrite_unpartitioned_strict_partial_and_unsupporte
         # lit(False) replaces nothing; lit(True) replaces all files.
         spark.createDataFrame([(40, "keep")], schema=schema).writeTo(table_name).overwrite(F.lit(False))
         assert len(spark.table(table_name).collect()) == 6
+
+        # Constant-folded NULL predicates: lit(None).isNotNull() / False & (val == NULL) replace nothing,
+        # while lit(None).isNull() / True | (val == NULL) replace all files (matches Spark Iceberg).
+        spark.createDataFrame([(41, "keep2")], schema=schema).writeTo(table_name).overwrite(F.lit(None).isNotNull())
+        spark.createDataFrame([(42, "keep3")], schema=schema).writeTo(table_name).overwrite(
+            F.lit(False) & (F.col("val") == F.lit(None))
+        )
+        assert len(spark.table(table_name).collect()) == 8
+
+        spark.createDataFrame([(90, "fold_true")], schema=schema).writeTo(table_name).overwrite(F.lit(None).isNull())
+        assert [(r.id, r.val) for r in spark.table(table_name).orderBy("id").collect()] == [(90, "fold_true")]
+
+        spark.createDataFrame([(95, "or_true")], schema=schema).writeTo(table_name).overwrite(
+            F.lit(True) | (F.col("val") == F.lit(None))
+        )
+        assert [(r.id, r.val) for r in spark.table(table_name).orderBy("id").collect()] == [(95, "or_true")]
 
         spark.createDataFrame([(100, "only")], schema=schema).writeTo(table_name).overwrite(F.lit(True))
         rows = [(r.id, r.val) for r in spark.table(table_name).orderBy("id").collect()]
@@ -687,6 +707,67 @@ def test_iceberg_predicate_overwrite_nested_struct_fields(spark, tmp_path):
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {dotted_table}")
+
+    # Multi-level nested struct fields (s.inner.b and bare boolean s.inner.flag).
+    deep_table = "iceberg_pred_ow_struct_deep"
+    deep_loc = tmp_path / deep_table
+    spark.sql(f"DROP TABLE IF EXISTS {deep_table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {deep_table} (id INT, s STRUCT<inner: STRUCT<b: STRING, flag: BOOLEAN>>)
+        USING iceberg
+        PARTITIONED BY (s.inner.b, s.inner.flag)
+        LOCATION '{escape_sql_string_literal(str(deep_loc))}'
+        """
+    )
+    try:
+        spark.sql(
+            """
+            SELECT * FROM VALUES
+              (1, named_struct('inner', named_struct('b', 'x', 'flag', true))),
+              (2, named_struct('inner', named_struct('b', 'y', 'flag', false)))
+            AS t(id, s)
+            """
+        ).writeTo(deep_table).append()
+        spark.sql("SELECT 3 AS id, named_struct('inner', named_struct('b', 'x', 'flag', false)) AS s").writeTo(
+            deep_table
+        ).overwrite(F.col("s.inner.b") == "x")
+        assert [(r.id, r.s.inner.b, r.s.inner.flag) for r in spark.table(deep_table).orderBy("id").collect()] == [
+            (2, "y", False),
+            (3, "x", False),
+        ]
+        spark.sql("SELECT 4 AS id, named_struct('inner', named_struct('b', 'z', 'flag', true)) AS s").writeTo(
+            deep_table
+        ).overwrite(~F.col("s.inner.flag"))
+        assert [(r.id, r.s.inner.b, r.s.inner.flag) for r in spark.table(deep_table).orderBy("id").collect()] == [
+            (4, "z", True),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {deep_table}")
+
+
+def test_iceberg_predicate_overwrite_all_null_float_file(spark, tmp_path):
+    table_name = "iceberg_pred_ow_all_null_double"
+    location = tmp_path / table_name
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id INT, d DOUBLE)
+        USING iceberg
+        LOCATION '{escape_sql_string_literal(str(location))}'
+        """
+    )
+    try:
+        schema = "id INT, d DOUBLE"
+        spark.createDataFrame([(1, None), (2, None)], schema=schema).coalesce(1).writeTo(table_name).append()
+        spark.createDataFrame([(3, 3.5)], schema=schema).coalesce(1).writeTo(table_name).append()
+        spark.createDataFrame([(9, 9.0)], schema=schema).writeTo(table_name).overwrite(F.col("d").isNull())
+        assert [(r.id, r.d) for r in spark.table(table_name).orderBy("id").collect()] == [
+            (3, 3.5),
+            (9, 9.0),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 
 def test_iceberg_predicate_overwrite_preserves_null_rows_on_not_equal(spark, tmp_path):

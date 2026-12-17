@@ -488,8 +488,7 @@ impl IcebergScan {
             .build();
         let simplifier = ExprSimplifier::new(context).with_max_cycles(10);
         let coerced = simplifier.coerce(condition.clone(), &df_schema)?;
-        let disallowed_null = expr_contains_disallowed_null_literal(&coerced);
-        let simplified = simplifier.simplify(coerced)?;
+        let simplified = simplify_overwrite_expr(&simplifier, coerced)?;
         let data_type = simplified.get_type(&df_schema)?;
         if !matches!(data_type, DataType::Boolean | DataType::Null) {
             return plan_err!(
@@ -499,7 +498,7 @@ impl IcebergScan {
         let predicate = Predicate::new(&self.schema, &simplified);
         if !predicate.supported()
             || matches!(predicate, Predicate::Constant(None))
-            || disallowed_null
+            || expr_contains_disallowed_null_literal(&simplified)
         {
             return plan_err!(
                 "Cannot convert overwrite condition to Iceberg predicate: {simplified}"
@@ -1880,50 +1879,117 @@ fn is_null_literal_expr(expr: &Expr) -> bool {
     }
 }
 
-fn expr_contains_disallowed_null_literal(expr: &Expr) -> bool {
+fn expr_contains_mixed_null_in_list(expr: &Expr) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+    let mut found = false;
+    let _ = expr.apply(|node| {
+        if let Expr::InList(list) = node
+            && list.list.iter().any(is_null_literal_expr)
+            && list.list.iter().any(|item| !is_null_literal_expr(item))
+        {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
+/// Simplify an overwrite condition while keeping `IN` lists that mix null and
+/// non-null items intact; otherwise DataFusion expands short lists into
+/// `col = v OR col = NULL`, which is indistinguishable from an explicit
+/// disallowed `col = NULL` comparison.
+fn simplify_overwrite_expr(simplifier: &ExprSimplifier, expr: Expr) -> Result<Expr> {
     match expr {
-        Expr::Alias(alias) => expr_contains_disallowed_null_literal(&alias.expr),
+        Expr::Alias(mut alias) => {
+            alias.expr = Box::new(simplify_overwrite_expr(simplifier, *alias.expr)?);
+            Ok(Expr::Alias(alias))
+        }
+        Expr::InList(mut list) => {
+            list.expr = Box::new(simplify_overwrite_expr(simplifier, *list.expr)?);
+            list.list = list
+                .list
+                .into_iter()
+                .map(|item| simplify_overwrite_expr(simplifier, item))
+                .collect::<Result<Vec<_>>>()?;
+            if list.list.iter().any(is_null_literal_expr)
+                && list.list.iter().any(|item| !is_null_literal_expr(item))
+            {
+                Ok(Expr::InList(list))
+            } else {
+                simplifier.simplify(Expr::InList(list))
+            }
+        }
+        Expr::Not(inner) => {
+            let inner = simplify_overwrite_expr(simplifier, *inner)?;
+            if expr_contains_mixed_null_in_list(&inner) {
+                Ok(Expr::Not(Box::new(inner)))
+            } else {
+                simplifier.simplify(Expr::Not(Box::new(inner)))
+            }
+        }
+        Expr::BinaryExpr(mut binary)
+            if matches!(
+                binary.op,
+                datafusion::logical_expr::Operator::And | datafusion::logical_expr::Operator::Or
+            ) =>
+        {
+            binary.left = Box::new(simplify_overwrite_expr(simplifier, *binary.left)?);
+            binary.right = Box::new(simplify_overwrite_expr(simplifier, *binary.right)?);
+            if expr_contains_mixed_null_in_list(&binary.left)
+                || expr_contains_mixed_null_in_list(&binary.right)
+            {
+                Ok(Expr::BinaryExpr(binary))
+            } else {
+                simplifier.simplify(Expr::BinaryExpr(binary))
+            }
+        }
+        other => simplifier.simplify(other),
+    }
+}
+
+fn expr_contains_disallowed_null_literal(expr: &Expr) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+    match expr {
         Expr::Literal(value, _) => value.is_null(),
-        Expr::BinaryExpr(binary) => {
+        Expr::BinaryExpr(binary)
             if matches!(
                 binary.op,
                 datafusion::logical_expr::Operator::IsDistinctFrom
                     | datafusion::logical_expr::Operator::IsNotDistinctFrom
-            ) {
-                let left_null = is_null_literal_expr(&binary.left);
-                let right_null = is_null_literal_expr(&binary.right);
-                if left_null && right_null {
-                    return false;
-                }
-                if left_null {
-                    return expr_contains_disallowed_null_literal(&binary.right);
-                }
-                if right_null {
-                    return expr_contains_disallowed_null_literal(&binary.left);
-                }
+            ) =>
+        {
+            let left_disallowed = !is_null_literal_expr(&binary.left)
+                && expr_contains_disallowed_null_literal(&binary.left);
+            let right_disallowed = !is_null_literal_expr(&binary.right)
+                && expr_contains_disallowed_null_literal(&binary.right);
+            left_disallowed || right_disallowed
+        }
+        Expr::InList(list) => {
+            if expr_contains_disallowed_null_literal(&list.expr) {
+                return true;
             }
-            expr_contains_disallowed_null_literal(&binary.left)
-                || expr_contains_disallowed_null_literal(&binary.right)
+            if !list.list.is_empty() && list.list.iter().all(is_null_literal_expr) {
+                return true;
+            }
+            list.list.iter().any(|item| {
+                !is_null_literal_expr(item) && expr_contains_disallowed_null_literal(item)
+            })
         }
-        Expr::Not(inner)
-        | Expr::IsTrue(inner)
-        | Expr::IsNotTrue(inner)
-        | Expr::IsFalse(inner)
-        | Expr::IsNotFalse(inner)
-        | Expr::IsNull(inner)
-        | Expr::IsNotNull(inner) => expr_contains_disallowed_null_literal(inner),
-        Expr::InList(list) => expr_contains_disallowed_null_literal(&list.expr),
-        Expr::Between(between) => {
-            expr_contains_disallowed_null_literal(&between.expr)
-                || expr_contains_disallowed_null_literal(&between.low)
-                || expr_contains_disallowed_null_literal(&between.high)
+        _ => {
+            let mut disallowed = false;
+            let _ = expr.apply_children(|child| {
+                if expr_contains_disallowed_null_literal(child) {
+                    disallowed = true;
+                    Ok(TreeNodeRecursion::Stop)
+                } else {
+                    Ok(TreeNodeRecursion::Continue)
+                }
+            });
+            disallowed
         }
-        Expr::Like(like) => {
-            expr_contains_disallowed_null_literal(&like.expr)
-                || expr_contains_disallowed_null_literal(&like.pattern)
-        }
-        Expr::Cast(cast) => expr_contains_disallowed_null_literal(&cast.expr),
-        _ => false,
     }
 }
 
