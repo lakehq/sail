@@ -444,6 +444,15 @@ pub async fn read_remote_iceberg_metadata_properties(
     ))
 }
 
+/// Returns the canonical `scheme://authority` prefix of a normalized remote location
+/// produced by [`normalize_remote_table_location`].
+pub fn remote_location_store_root(normalized: &str) -> Option<&str> {
+    let scheme_end = normalized.find("://")?;
+    let rest = &normalized[scheme_end + 3..];
+    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    Some(&normalized[..scheme_end + 3 + auth_end])
+}
+
 /// Checks whether normalized remote location `candidate` equals `prefix` or is
 /// nested underneath `prefix` on a path-segment boundary.
 pub fn remote_location_prefix_matches(prefix: &str, candidate: &str) -> bool {

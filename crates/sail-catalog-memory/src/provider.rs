@@ -17,7 +17,7 @@ use sail_catalog::provider::{
 };
 use sail_catalog::utils::{
     normalize_remote_table_location, quote_namespace_if_needed, remote_location_prefix_matches,
-    resolve_local_table_dir,
+    remote_location_store_root, resolve_local_table_dir,
 };
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, DatabaseStatus, ManagedLocationReservation, TableColumnStatus,
@@ -1319,9 +1319,16 @@ impl CatalogProvider for MemoryCatalogProvider {
                         ));
                     }
 
+                    let check_remote_overlap = |other_loc: &str, is_table: bool| -> bool {
+                        normalize_remote_table_location(other_loc).is_some_and(|other| {
+                            remote_location_prefix_matches(&target_norm, &other)
+                                || (is_table && remote_location_prefix_matches(&other, &target_norm))
+                        })
+                    };
+
                     // Collect other catalog locations before awaiting remote I/O so
                     // DashMap guards are never held across an await point.
-                    let (mut locations, other_remote_iceberg_tables) = {
+                    let (locations, other_remote_iceberg_tables) = {
                         let mut locations = Vec::new();
                         let mut other_remote_iceberg_tables = Vec::new();
                         for db in databases.iter() {
@@ -1346,15 +1353,25 @@ impl CatalogProvider for MemoryCatalogProvider {
                                     if let Some(other_loc) = other_loc {
                                         locations.push(CatalogLocation::Table(other_loc.to_owned()));
                                         if format.eq_ignore_ascii_case("iceberg")
-                                            && normalize_remote_table_location(other_loc).is_some()
+                                            && let Some(other_norm) =
+                                                normalize_remote_table_location(other_loc)
                                         {
-                                            other_remote_iceberg_tables.push(other_loc.to_owned());
+                                            let same_store =
+                                                remote_location_store_root(&target_norm).is_some()
+                                                    && remote_location_store_root(&target_norm)
+                                                        == remote_location_store_root(&other_norm);
+                                            other_remote_iceberg_tables
+                                                .push((other_loc.to_owned(), same_store));
                                         }
                                     }
-                                    for path in sail_catalog::utils::iceberg_protected_paths_from_remote_properties(
-                                        properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-                                        other_loc.as_deref(),
-                                    ) {
+                                    for path in
+                                        sail_catalog::utils::iceberg_protected_paths_from_remote_properties(
+                                            properties
+                                                .iter()
+                                                .map(|(k, v)| (k.as_str(), v.as_str())),
+                                            other_loc.as_deref(),
+                                        )
+                                    {
                                         locations.push(CatalogLocation::Table(path));
                                     }
                                 } else if let Some(other_loc) = status.kind.location() {
@@ -1371,38 +1388,89 @@ impl CatalogProvider for MemoryCatalogProvider {
                         (locations, other_remote_iceberg_tables)
                     };
 
-                    // Inspect other remote Iceberg tables' storage metadata outside DashMap
-                    // guards to protect out-of-root `location` and `write.data.path` /
-                    // `write.metadata.path` references not duplicated in catalog properties.
-                    for other_loc in other_remote_iceberg_tables {
-                        if let Ok(Some(meta)) = storage.read_iceberg_metadata(&other_loc).await {
-                            let meta_base = meta.location.as_deref().unwrap_or(&other_loc);
-                            if let Some(meta_loc) = meta.location.as_deref() {
-                                locations.push(CatalogLocation::Table(meta_loc.to_owned()));
-                            }
-                            for path in
-                                sail_catalog::utils::iceberg_protected_paths_from_remote_properties(
-                                    meta.properties
-                                        .iter()
-                                        .map(|(k, v)| (k.as_str(), v.as_str())),
-                                    Some(meta_base),
-                                )
-                            {
-                                locations.push(CatalogLocation::Table(path));
-                            }
-                        }
-                    }
-
-                    let has_overlap = locations.iter().any(|loc| {
+                    let mut has_overlap = locations.iter().any(|loc| {
                         let (other_loc, is_table) = match loc {
                             CatalogLocation::Database(p) => (p.as_str(), false),
                             CatalogLocation::Table(p) => (p.as_str(), true),
                         };
-                        normalize_remote_table_location(other_loc).is_some_and(|other| {
-                            remote_location_prefix_matches(&target_norm, &other)
-                                || (is_table && remote_location_prefix_matches(&other, &target_norm))
-                        })
+                        check_remote_overlap(other_loc, is_table)
                     });
+
+                    // Only read other remote Iceberg tables' storage metadata when catalog
+                    // registrations did not already establish an overlap. Use bounded
+                    // concurrency and fail closed if a sibling Iceberg table on the same
+                    // canonical store cannot be read.
+                    if !has_overlap && !other_remote_iceberg_tables.is_empty() {
+                        const MAX_CONCURRENT_METADATA_READS: usize = 8;
+                        let mut pending = other_remote_iceberg_tables.into_iter();
+                        let mut join_set = tokio::task::JoinSet::new();
+                        let spawn_read =
+                            |join_set: &mut tokio::task::JoinSet<(
+                                String,
+                                bool,
+                                CatalogResult<Option<sail_catalog::utils::LocalIcebergMetadata>>,
+                            )>,
+                             other_loc: String,
+                             same_store: bool,
+                             storage: Arc<dyn ManagedTableDropStorage>| {
+                                join_set.spawn(async move {
+                                    let res = storage.read_iceberg_metadata(&other_loc).await;
+                                    (other_loc, same_store, res)
+                                });
+                            };
+
+                        for _ in 0..MAX_CONCURRENT_METADATA_READS {
+                            let Some((other_loc, same_store)) = pending.next() else {
+                                break;
+                            };
+                            spawn_read(&mut join_set, other_loc, same_store, Arc::clone(&storage));
+                        }
+
+                        while let Some(joined) = join_set.join_next().await {
+                            let (other_loc, same_store, meta_res) = joined.map_err(|e| {
+                                CatalogError::External(format!(
+                                    "DROP TABLE Iceberg metadata check failed: {e}"
+                                ))
+                            })?;
+                            match meta_res {
+                                Ok(Some(meta)) => {
+                                    let meta_base = meta.location.as_deref().unwrap_or(&other_loc);
+                                    let meta_overlaps = meta
+                                        .location
+                                        .as_deref()
+                                        .is_some_and(|loc| check_remote_overlap(loc, true))
+                                        || sail_catalog::utils::iceberg_protected_paths_from_remote_properties(
+                                            meta.properties
+                                                .iter()
+                                                .map(|(k, v)| (k.as_str(), v.as_str())),
+                                            Some(meta_base),
+                                        )
+                                        .iter()
+                                        .any(|path| check_remote_overlap(path, true));
+                                    if meta_overlaps {
+                                        has_overlap = true;
+                                        join_set.abort_all();
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) if same_store => {
+                                    join_set.abort_all();
+                                    return Err(err);
+                                }
+                                Err(_) => {}
+                            }
+                            if let Some((next_loc, next_same_store)) = pending.next() {
+                                spawn_read(
+                                    &mut join_set,
+                                    next_loc,
+                                    next_same_store,
+                                    Arc::clone(&storage),
+                                );
+                            }
+                        }
+                    }
+
                     if !has_overlap {
                         storage.delete_table_location(&location).await?;
                     }
@@ -2110,6 +2178,151 @@ mod tests {
             deleted.is_empty(),
             "expected all protected remote locations to be skipped, deleted: {deleted:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drop_table_with_storage_fails_closed_on_same_store_iceberg_error_and_short_circuits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use sail_catalog::error::{CatalogError, CatalogResult};
+        use sail_catalog::provider::ManagedTableDropStorage;
+
+        struct FailingIcebergStorage {
+            fail_location: String,
+            metadata_reads: AtomicUsize,
+            deleted: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ManagedTableDropStorage for FailingIcebergStorage {
+            async fn read_iceberg_metadata(
+                &self,
+                location: &str,
+            ) -> CatalogResult<Option<sail_catalog::utils::LocalIcebergMetadata>> {
+                self.metadata_reads.fetch_add(1, Ordering::Relaxed);
+                if location == self.fail_location {
+                    Err(CatalogError::External("transient storage error".into()))
+                } else {
+                    Ok(None)
+                }
+            }
+
+            async fn delete_table_location(&self, location: &str) -> CatalogResult<()> {
+                self.deleted
+                    .lock()
+                    .map_err(|_| CatalogError::Internal("lock poisoned".into()))?
+                    .push(location.to_string());
+                Ok(())
+            }
+        }
+
+        let db = Namespace::try_from(vec!["default".to_string()])?;
+
+        // 1. Same-store sibling Iceberg metadata failure fails closed without deleting or dropping.
+        let provider = MemoryCatalogProvider::new(
+            "mem".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        );
+        let mut target_opts =
+            make_table_options("abfss://container@acct/wh/target".to_string(), false);
+        target_opts.format = "delta".to_string();
+        provider.create_table(&db, "target", target_opts).await?;
+
+        let mut broken_same_store =
+            make_table_options("wasbs://container@acct/wh/broken_iceberg".to_string(), true);
+        broken_same_store.format = "iceberg".to_string();
+        provider
+            .create_table(&db, "broken_iceberg", broken_same_store)
+            .await?;
+
+        let storage = Arc::new(FailingIcebergStorage {
+            fail_location: "wasbs://container@acct/wh/broken_iceberg".to_string(),
+            metadata_reads: AtomicUsize::new(0),
+            deleted: Mutex::new(Vec::new()),
+        });
+        let err = provider
+            .drop_table_with_storage(
+                &db,
+                "target",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+                Some(Arc::clone(&storage) as Arc<dyn ManagedTableDropStorage>),
+            )
+            .await;
+        assert!(
+            matches!(&err, Err(e) if e.to_string().contains("transient storage error")),
+            "expected same-store error to fail closed, got: {err:?}"
+        );
+        assert!(provider.get_table(&db, "target").await.is_ok());
+        assert!(
+            storage
+                .deleted
+                .lock()
+                .map_err(|_| CatalogError::Internal("lock poisoned".into()))?
+                .is_empty()
+        );
+
+        // 2. When catalog registrations already overlap, remote Iceberg metadata is not read.
+        provider
+            .create_table(
+                &db,
+                "target_alias",
+                make_table_options("abfss://container@acct/wh/target/".to_string(), true),
+            )
+            .await?;
+        let reads_before = storage.metadata_reads.load(Ordering::Relaxed);
+        provider
+            .drop_table_with_storage(
+                &db,
+                "target",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+                Some(Arc::clone(&storage) as Arc<dyn ManagedTableDropStorage>),
+            )
+            .await?;
+        assert_eq!(storage.metadata_reads.load(Ordering::Relaxed), reads_before);
+        assert!(
+            storage
+                .deleted
+                .lock()
+                .map_err(|_| CatalogError::Internal("lock poisoned".into()))?
+                .is_empty()
+        );
+
+        // 3. Different-store Iceberg metadata failure does not block dropping active-store tables.
+        let mut other_store_target =
+            make_table_options("s3://other-bucket/wh/managed".to_string(), false);
+        other_store_target.format = "delta".to_string();
+        provider
+            .create_table(&db, "other_store_managed", other_store_target)
+            .await?;
+        provider
+            .drop_table_with_storage(
+                &db,
+                "other_store_managed",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+                Some(Arc::clone(&storage) as Arc<dyn ManagedTableDropStorage>),
+            )
+            .await?;
+        assert_eq!(
+            *storage
+                .deleted
+                .lock()
+                .map_err(|_| CatalogError::Internal("lock poisoned".into()))?,
+            vec!["s3://other-bucket/wh/managed".to_string()]
+        );
+
         Ok(())
     }
 
