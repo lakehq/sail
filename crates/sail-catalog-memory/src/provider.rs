@@ -83,12 +83,18 @@ struct RemoteIcebergCheck {
     storage: Option<Arc<dyn ManagedTableDropStorage>>,
 }
 
+enum RemoteOverlap {
+    Confirmed,
+    Disjoint,
+    Unknown,
+}
+
 impl RemoteIcebergCheck {
-    async fn overlaps(self, target: String) -> CatalogResult<bool> {
+    async fn overlap(self, target: String) -> CatalogResult<RemoteOverlap> {
         // Never use the dropping session's credentials to inspect a peer's table
         // or return its storage errors (which may contain private paths).
         let Some(storage) = self.storage else {
-            return Ok(true);
+            return Ok(RemoteOverlap::Unknown);
         };
         let sanitize = |err| {
             if self.same_session {
@@ -100,7 +106,9 @@ impl RemoteIcebergCheck {
         let metadata =
             match remote_iceberg_metadata(storage.as_ref(), &self.location, self.source).await {
                 Ok(metadata) => metadata,
-                Err(_) if !self.same_store => return Ok(false),
+                // Even another bucket can retain statistics under the target.
+                // Allow catalog removal, but never infer safety from a failed read.
+                Err(_) if !self.same_store => return Ok(RemoteOverlap::Unknown),
                 Err(err) => return Err(sanitize(err)),
             };
         let overlaps = |path: &str| remote_overlap(&target, path, true);
@@ -116,7 +124,7 @@ impl RemoteIcebergCheck {
                 .iter()
                 .any(|path| overlaps(path))
             {
-                return Ok(true);
+                return Ok(RemoteOverlap::Confirmed);
             }
             // Retained statistics may live outside the table's own store.
             if let Some(bytes) = &meta.snapshot_metadata {
@@ -124,15 +132,15 @@ impl RemoteIcebergCheck {
                     Ok(files) => files,
                     // An incomplete inventory in a different store must not
                     // block the catalog drop. Preserve the directory instead.
-                    Err(_) if !self.same_store => return Ok(true),
+                    Err(_) if !self.same_store => return Ok(RemoteOverlap::Unknown),
                     Err(err) => return Err(sanitize(err)),
                 };
                 if files.iter().any(|path| overlaps(path)) {
-                    return Ok(true);
+                    return Ok(RemoteOverlap::Confirmed);
                 }
             }
         }
-        Ok(false)
+        Ok(RemoteOverlap::Disjoint)
     }
 }
 
@@ -1680,18 +1688,30 @@ impl CatalogProvider for MemoryCatalogProvider {
                         let mut pending = other_remote_iceberg_tables.into_iter();
                         let mut join_set = tokio::task::JoinSet::new();
                         for check in pending.by_ref().take(MAX_CONCURRENT_METADATA_READS) {
-                            join_set.spawn(check.overlaps(target_norm.clone()));
+                            join_set.spawn(check.overlap(target_norm.clone()));
                         }
+                        // An unreadable cross-store table protects the directory but
+                        // must not mask a same-store error that prevents catalog removal.
+                        let mut failure = None;
                         while let Some(joined) = join_set.join_next().await {
-                            if joined.map_err(|_| CatalogError::External(
+                            match joined.map_err(|_| CatalogError::External(
                                 "DROP TABLE Iceberg metadata check failed".into()
-                            ))?? {
-                                has_overlap = true;
-                                break;
+                            ))? {
+                                Ok(RemoteOverlap::Confirmed) => {
+                                    has_overlap = true;
+                                    failure = None;
+                                    break;
+                                }
+                                Ok(RemoteOverlap::Disjoint) => {}
+                                Ok(RemoteOverlap::Unknown) => has_overlap = true,
+                                Err(err) => failure = Some(err),
                             }
                             if let Some(check) = pending.next() {
-                                join_set.spawn(check.overlaps(target_norm.clone()));
+                                join_set.spawn(check.overlap(target_norm.clone()));
                             }
+                        }
+                        if let Some(err) = failure {
+                            return Err(err);
                         }
                     }
 
@@ -2400,7 +2420,23 @@ mod tests {
             )
             .await?;
 
+        provider
+            .create_table(
+                &db,
+                "azure_managed",
+                make_table_options("abfss://c@acct.dfs.core.windows.net/wh/t".into(), false),
+            )
+            .await?;
+        provider
+            .create_table(
+                &db,
+                "azure_alias",
+                make_table_options("az://c/wh/t".into(), true),
+            )
+            .await?;
+
         for name in [
+            "azure_managed",
             "shared_from_meta",
             "shared_from_prop",
             "scheme_aliased",
@@ -2453,6 +2489,9 @@ mod tests {
                 _source: &sail_catalog::utils::IcebergMetadataSource,
             ) -> CatalogResult<Option<sail_catalog::utils::LocalIcebergMetadata>> {
                 self.metadata_reads.fetch_add(1, Ordering::Relaxed);
+                if location == "s3://unreachable/table" {
+                    return Err(CatalogError::External("unavailable bucket".into()));
+                }
                 if location == "s3://unrelated/iceberg" {
                     return Ok(Some(sail_catalog::utils::LocalIcebergMetadata {
                         snapshot_metadata: Some(vec![]),
@@ -2461,6 +2500,7 @@ mod tests {
                     }));
                 }
                 if location == self.fail_location {
+                    tokio::task::yield_now().await;
                     Err(CatalogError::External("transient storage error".into()))
                 } else {
                     Ok(None)
@@ -2525,6 +2565,28 @@ mod tests {
                 .is_empty()
         );
 
+        // A faster cross-store failure must not hide the same-store error.
+        let mut unreachable = make_table_options("s3://unreachable/table".into(), true);
+        unreachable.format = "iceberg".into();
+        provider
+            .create_table(&db, "unreachable", unreachable)
+            .await?;
+        let err = provider
+            .drop_table_with_storage(
+                &db,
+                "target",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+                Some(storage.clone()),
+            )
+            .await;
+        assert!(
+            matches!(err, Err(CatalogError::External(message)) if message == "transient storage error")
+        );
+        assert!(provider.get_table(&db, "target").await.is_ok());
+
         // 2. When catalog registrations already overlap, remote Iceberg metadata is not read.
         provider
             .create_table(
@@ -2572,14 +2634,22 @@ mod tests {
                 Some(Arc::clone(&storage) as Arc<dyn ManagedTableDropStorage>),
             )
             .await?;
-        assert_eq!(
-            *storage
+        assert!(
+            provider
+                .get_table(&db, "other_store_managed")
+                .await
+                .is_err()
+        );
+        assert!(
+            storage
                 .deleted
                 .lock()
-                .map_err(|_| CatalogError::Internal("lock poisoned".into()))?,
-            vec!["s3://other-bucket/wh/managed".to_string()]
+                .map_err(|_| CatalogError::Internal("lock poisoned".into()))?
+                .is_empty()
         );
 
+        // Isolate the inventory failure below from the metadata failure above.
+        let provider = MemoryCatalogProvider::new("mem".into(), db.clone(), None);
         // Readable metadata with an unavailable cross-store inventory allows
         // catalog removal but cannot prove it is safe to delete any files.
         let mut incomplete = make_table_options("s3://unrelated/iceberg".into(), true);
@@ -2604,13 +2674,12 @@ mod tests {
             )
             .await?;
         assert!(provider.get_table(&db, "keep").await.is_err());
-        assert_eq!(
+        assert!(
             storage
                 .deleted
                 .lock()
                 .map_err(|_| CatalogError::Internal("lock poisoned".into()))?
-                .len(),
-            1
+                .is_empty()
         );
 
         // A peer's failed check uses its own backend and must not expose its error.

@@ -659,6 +659,38 @@ pub fn remote_location_store_root(normalized: &str) -> Option<&str> {
 /// Checks whether normalized remote location `candidate` equals `prefix` or is
 /// nested underneath `prefix` on a path-segment boundary.
 pub fn remote_location_prefix_matches(prefix: &str, candidate: &str) -> bool {
+    // A short Azure URL such as az://c uses the account configured for its
+    // runtime. Across sessions we cannot prove which account that is. Only
+    // relax overlap checks, never the identity used for storage operations.
+    fn azure_parts(location: &str) -> Option<(&str, Option<&str>, &str)> {
+        let rest = location.strip_prefix("abfs://")?;
+        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        // The Azure builder reads host_str(), which omits the URL port.
+        let authority = match authority.rsplit_once(':') {
+            Some((host, port)) if port.parse::<u16>().is_ok() => host,
+            _ => authority,
+        };
+        let (container, account) = match authority.split_once('@') {
+            Some((container, account)) => (container, Some(account)),
+            None => (authority, None),
+        };
+        Some((container, account, path))
+    }
+    let (prefix, candidate) = match (azure_parts(prefix), azure_parts(candidate)) {
+        (Some((a, account_a, left)), Some((b, account_b, right))) => {
+            // Short URLs put the container in the normalized host, while the
+            // explicit form preserves the case of a Fabric workspace name.
+            let same_container = match (account_a, account_b) {
+                (Some(x), Some(y)) => x == y && a == b,
+                _ => a.eq_ignore_ascii_case(b),
+            };
+            if !same_container {
+                return false;
+            }
+            (left, right)
+        }
+        _ => (prefix, candidate),
+    };
     candidate == prefix
         || candidate
             .strip_prefix(prefix)
@@ -909,6 +941,40 @@ mod tests {
                 normalize_remote_table_location(unrelated).as_deref(),
                 Some("s3://bucket/wh/t")
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn azure_overlap_with_an_implicit_account() -> Result<(), Box<dyn std::error::Error>> {
+        let normalize = |s: &str| normalize_remote_table_location(s).ok_or("invalid URL");
+        let table = normalize("abfss://c@acct.dfs.core.windows.net/wh/t")?;
+        for alias in ["az://c", "az://c:443", "abfs://c", "azure://c", "adl://c"] {
+            let implicit = normalize(&format!("{alias}/wh/t"))?;
+            assert!(remote_location_prefix_matches(&table, &implicit));
+            assert!(remote_location_prefix_matches(
+                &implicit,
+                &format!("{table}/data")
+            ));
+            assert!(!remote_location_prefix_matches(
+                &table,
+                &format!("{implicit}2")
+            ));
+            assert!(!remote_location_prefix_matches(
+                &format!("{table}/data"),
+                &implicit
+            ));
+        }
+        assert!(remote_location_prefix_matches(
+            &normalize("az://MyWorkspace:443/wh/t")?,
+            &normalize("abfss://MyWorkspace@onelake.dfs.fabric.microsoft.com/wh/t")?,
+        ));
+        for other in [
+            "az://other/wh/t",
+            "abfs://c@another.dfs.core.windows.net/wh/t",
+            "s3://c/wh/t",
+        ] {
+            assert!(!remote_location_prefix_matches(&table, &normalize(other)?));
         }
         Ok(())
     }

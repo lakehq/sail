@@ -496,23 +496,33 @@ impl Inventory {
         max_paths: usize,
     ) -> Result<Path> {
         let path = scope.metadata_path(store, url, raw)?;
-        self.record(path.clone().into(), entry, max_paths)?;
+        self.record(scope, store, path.clone().into(), entry, max_paths)?;
         Ok(path)
     }
 
     fn record(
         &mut self,
-        path: FileLocation,
+        scope: &InventoryScope<'_>,
+        store: &StoreContext,
+        file: FileLocation,
         entry: InventoryEntry,
         max_paths: usize,
     ) -> Result<()> {
-        if self.paths.len() >= max_paths && !self.paths.contains_key(&path) {
+        // The catalog already protects the table directory. Internal manifests
+        // still need to be read, but only external references count toward the limit.
+        if matches!(scope, InventoryScope::Catalog)
+            && file.external_store.is_none()
+            && file.path.prefix_matches(&store.prefix_path)
+        {
+            return Ok(());
+        }
+        if self.paths.len() >= max_paths && !self.paths.contains_key(&file) {
             return plan_err!(
                 "Iceberg garbage collection exceeds the coordinator inventory limit of {max_paths} physical paths"
             );
         }
         self.paths
-            .entry(path)
+            .entry(file)
             .and_modify(|existing| existing.selected |= entry.selected)
             .or_insert(entry);
         Ok(())
@@ -535,9 +545,6 @@ pub(super) async fn catalog_snapshot_files(
         scan_inventory(store, table, metadata, InventoryScope::Catalog, MAX_PATHS).await?;
     let mut files = Vec::new();
     for file in inventory.paths.into_keys() {
-        if file.external_store.is_none() && file.path.prefix_matches(&store.prefix_path) {
-            continue;
-        }
         let mut url = file
             .external_store
             .map(|url| *url)
@@ -781,7 +788,14 @@ async fn scan_inventory(
                     InventoryEntry { kind: 3, selected },
                     max_paths,
                 )?;
-                if !manifests.insert(path.clone()) {
+                // Catalog scans can visit more internal paths than the inventory
+                // limit. Bound both caches and keep reading uncached metadata.
+                let seen = if manifests.len() < max_paths {
+                    !manifests.insert(path.clone())
+                } else {
+                    manifests.contains(&path)
+                };
+                if seen {
                     continue;
                 }
                 let bytes = store.base.get(&path).await?.bytes().await?;
@@ -803,6 +817,8 @@ async fn scan_inventory(
                         };
                         // Deletion vectors share physical Puffin containers: offsets are not identities.
                         result.record(
+                            &scope,
+                            store,
                             scope.location(store, url, &entry.data_file.file_path, false)?,
                             InventoryEntry { kind, selected },
                             max_paths,
@@ -813,7 +829,9 @@ async fn scan_inventory(
             if !selected {
                 result.specs.extend(&specs);
             }
-            if let Some(path) = list_path {
+            if let Some(path) = list_path
+                && lists.len() < max_paths
+            {
                 lists.insert(path, specs);
             }
         }
@@ -835,7 +853,13 @@ async fn scan_inventory(
                 );
             }
             let file = scope.location(store, url, raw, true)?;
-            result.record(file, InventoryEntry { kind: 5, selected }, max_paths)?;
+            result.record(
+                &scope,
+                store,
+                file,
+                InventoryEntry { kind: 5, selected },
+                max_paths,
+            )?;
         }
     }
     // Bound the global union before discarding unselected paths.
