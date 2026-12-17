@@ -2161,6 +2161,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 operation_json,
                 partition_value_columns_json,
                 operation_mode,
+                random_prefix_length,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -2196,6 +2197,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         row_index_column,
                         operation_mode,
                         version,
+                        random_prefix_length,
                         partition_value_columns,
                         operation,
                     ),
@@ -4041,6 +4043,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 path_column: dv_rows_writer_exec.path_column().to_string(),
                 row_index_column: dv_rows_writer_exec.row_index_column().to_string(),
                 version: dv_rows_writer_exec.version(),
+                random_prefix_length: dv_rows_writer_exec.random_prefix_length(),
                 operation_json,
                 partition_value_columns_json: dv_rows_writer_exec
                     .partition_value_columns()
@@ -9121,6 +9124,7 @@ mod tests {
                     "row_index",
                     operation_mode,
                     42,
+                    7,
                     None,
                     None,
                 ),
@@ -9134,6 +9138,7 @@ mod tests {
                     plan_datafusion_err!("decoded plan is not DeletionVectorRowsWriterExec")
                 })?;
             assert_eq!(writer.operation_mode(), operation_mode);
+            assert_eq!(writer.random_prefix_length(), 7);
         }
         Ok(())
     }

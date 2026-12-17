@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from urllib.parse import unquote
@@ -154,7 +155,10 @@ def test_cdf_update_delete_merge(spark, tmp_path, deletion_vectors, column_mappi
         assert cdc
         for action in cdc:
             assert action["dataChange"] is False
-            assert action["path"].startswith("_change_data/")
+            if column_mapping == "none":
+                assert action["path"].startswith("_change_data/")
+            else:
+                assert re.fullmatch(r"[A-Za-z0-9]{2}/cdc-[^/]+\.parquet", action["path"])
             filename = path / unquote(action["path"])
             assert filename.stat().st_size == action["size"]
             assert "_change_type" in pq.ParquetFile(filename).schema_arrow.names

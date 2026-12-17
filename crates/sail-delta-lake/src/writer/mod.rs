@@ -34,6 +34,7 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
 use partitioning::partition_ranges;
+use rand::distr::{Alphanumeric, SampleString};
 use sail_common::utils::hive_partition::escape_path_name;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
 use stats::{FloatStatBounds, StatsSelection, create_add_with_float_bounds};
@@ -73,9 +74,68 @@ impl PartitionsExt for IndexMap<String, ScalarValue> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RandomPrefix {
+    length: u32,
+    max_length: u32,
+}
+
+impl RandomPrefix {
+    pub(crate) fn new(scheme: &str, length: u32) -> Self {
+        // The prefix is one ASCII path component. Bound allocations by NAME_MAX
+        // on local filesystems and the http::Uri length limit for remote stores.
+        // Individual stores can enforce tighter limits on the complete key.
+        let max_length = match scheme {
+            "file" => 255,
+            _ => u32::from(u16::MAX) - 1,
+        };
+        Self { length, max_length }
+    }
+
+    pub(crate) fn generate(self) -> DeltaResult<String> {
+        if self.length > self.max_length {
+            return Err(DeltaTableError::generic(format!(
+                "delta.randomPrefixLength {} exceeds the maximum path prefix length of {} bytes",
+                self.length, self.max_length
+            )));
+        }
+        Ok(Alphanumeric.sample_string(&mut rand::rng(), self.length as usize))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FileLayout {
+    pub random_prefix: RandomPrefix,
+    pub change_data: bool,
+}
+
+impl FileLayout {
+    // Generate the directory per file, including rollovers within the same partition.
+    pub(crate) fn relative_path(
+        self,
+        partition_segments: &[String],
+        file_name: String,
+    ) -> DeltaResult<String> {
+        if self.random_prefix.length > 0 {
+            return Ok(format!("{}/{file_name}", self.random_prefix.generate()?));
+        }
+        let mut path = String::new();
+        if self.change_data {
+            path.push_str("_change_data/");
+        }
+        for segment in partition_segments {
+            path.push_str(segment);
+            path.push('/');
+        }
+        path.push_str(&file_name);
+        Ok(path)
+    }
+}
+
 /// Configuration for the DeltaWriter
 #[derive(Debug, Clone)]
 pub struct WriterConfig {
+    pub(crate) layout: FileLayout,
     /// Schema of the delta table
     pub table_schema: ArrowSchemaRef,
     /// Logical column names the table is partitioned by (used for metadata/actions)
@@ -124,6 +184,7 @@ impl WriterConfig {
         });
 
         Self {
+            layout: FileLayout::default(),
             table_schema,
             partition_columns,
             physical_partition_columns,
@@ -345,6 +406,7 @@ impl DeltaWriter {
 
         let config = PartitionWriterConfig::new(
             self.table_path.clone(),
+            self.config.layout,
             file_schema,
             partition_values,
             self.config.writer_properties.clone(),
@@ -382,6 +444,7 @@ impl DeltaWriter {
 /// Configuration for partition writers
 #[derive(Debug, Clone)]
 pub struct PartitionWriterConfig {
+    layout: FileLayout,
     /// Table root path
     pub table_path: Path,
     /// Schema of the data written to disk
@@ -401,8 +464,9 @@ pub struct PartitionWriterConfig {
 }
 
 impl PartitionWriterConfig {
-    pub fn new(
+    fn new(
         table_path: Path,
+        layout: FileLayout,
         file_schema: ArrowSchemaRef,
         partition_values: IndexMap<String, ScalarValue>,
         writer_properties: WriterProperties,
@@ -410,10 +474,15 @@ impl PartitionWriterConfig {
         write_batch_size: usize,
         variant_shredding: VariantShreddingConfig,
     ) -> Self {
-        let partition_segments = partition_values.hive_partition_segments();
+        let partition_segments = if layout.random_prefix.length == 0 {
+            partition_values.hive_partition_segments()
+        } else {
+            vec![]
+        };
 
         Self {
             table_path,
+            layout,
             file_schema,
             partition_segments,
             partition_values,
@@ -909,16 +978,20 @@ impl PartitionWriter {
             Compression::LZ4_RAW => ".lz4raw",
         };
 
+        let kind = if self.config.layout.change_data {
+            "cdc"
+        } else {
+            "part"
+        };
         let file_name = format!(
-            "part-{:05}-{}-c000{}.parquet",
+            "{kind}-{:05}-{}-c000{}.parquet",
             self.part_counter, self.writer_id, compression_suffix
         );
 
-        let relative_path = if self.config.partition_segments.is_empty() {
-            file_name.clone()
-        } else {
-            format!("{}/{}", self.config.partition_segments.join("/"), file_name)
-        };
+        let relative_path = self
+            .config
+            .layout
+            .relative_path(&self.config.partition_segments, file_name)?;
 
         let table_root = self.config.table_path.as_ref();
         let full_str = if table_root.is_empty() {
@@ -1163,9 +1236,18 @@ mod tests {
     use parquet_variant_json::VariantToJson;
 
     use super::variant_shredding::VariantShreddingConfig;
-    use super::{DeltaWriter, WriterConfig};
+    use super::{DeltaWriter, RandomPrefix, WriterConfig};
     use crate::deletion_vector::z85::z85_decode;
     use crate::spec::{DataSkippingNumIndexedCols, DeltaError as DeltaTableError};
+
+    #[test]
+    fn random_prefix_limits_follow_storage_scheme() -> Result<(), DeltaTableError> {
+        assert_eq!(RandomPrefix::new("file", 255).generate()?.len(), 255);
+        assert!(RandomPrefix::new("file", 256).generate().is_err());
+        assert_eq!(RandomPrefix::new("memory", 512).generate()?.len(), 512);
+        assert!(RandomPrefix::new("memory", 65_535).generate().is_err());
+        Ok(())
+    }
 
     fn make_batch(values: Vec<i32>, parts: Vec<&str>) -> Result<RecordBatch, DeltaTableError> {
         let schema = Arc::new(Schema::new(vec![

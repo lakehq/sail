@@ -7415,6 +7415,7 @@ dependencies = [
  "parquet-variant-compute",
  "parquet-variant-json",
  "percent-encoding",
+ "rand 0.10.5",
  "roaring",
  "sail-build-scripts",
  "sail-cache",

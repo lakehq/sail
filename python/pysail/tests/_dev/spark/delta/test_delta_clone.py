@@ -1333,7 +1333,7 @@ def test_clone_refresh_skips_vacuumed_historical_files_in_cdf_footer_check(spark
         spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source}")
 
         # Remove locally written historical data files as VACUUM would.
-        local_parquet = list((tmp_path / "dest").glob("*.parquet"))
+        local_parquet = [p for p in (tmp_path / "dest").rglob("*.parquet") if "_delta_log" not in p.parts]
         assert local_parquet
         for file in local_parquet:
             file.unlink()
