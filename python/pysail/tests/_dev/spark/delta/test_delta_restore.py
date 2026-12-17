@@ -472,11 +472,14 @@ def test_restore_with_deletion_vectors(spark, tmp_path):
 
 # [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSuiteBase.scala#L431-L474
 @pytest.mark.parametrize("mode", ["name", "id"])
-def test_restore_with_column_mapping_and_cdf(spark, tmp_path, mode):
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_restore_with_column_mapping_and_cdf(spark, tmp_path, mode, partitioned):
     name = "delta_restore_cm_cdf"
     path = tmp_path / "restore_cm_cdf"
+    partition_clause = "PARTITIONED BY (val) " if partitioned else ""
     spark.sql(
         f"CREATE TABLE {name} (id BIGINT, val STRING) USING delta "
+        f"{partition_clause}"
         f"TBLPROPERTIES ('delta.columnMapping.mode' = '{mode}', 'delta.enableChangeDataFeed' = 'true') "
         f"LOCATION '{escape_sql_string_literal(str(path))}'"
     )
@@ -503,7 +506,10 @@ def test_restore_with_column_mapping_and_cdf(spark, tmp_path, mode):
         assert cdf == [Row(id=2, val="b", _change_type="delete")]
 
         # Including v3 puts the logical rename inside the requested range.
-        with pytest.raises(Exception, match="incompatible schema at version 3"):
+        expected_error = (
+            "incompatible partition schema at version 3" if partitioned else "incompatible schema at version 3"
+        )
+        with pytest.raises(Exception, match=expected_error):
             spark.sql(f"SELECT * FROM table_changes('{name}', 3, 4)").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")

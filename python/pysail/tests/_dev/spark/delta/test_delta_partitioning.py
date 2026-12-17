@@ -546,3 +546,22 @@ def test_show_delta_partitions_comparison_casts(spark, tmp_path, ansi, spec, exp
     spark.sql(f"INSERT INTO {table} VALUES (1,1,3.14),(2,NULL,NULL)").collect()  # noqa: S608
     with _settings(spark, **{"spark.sql.ansi.enabled": ansi}):
         assert spark.sql(f"SHOW PARTITIONS {table} PARTITION ({spec})").collect() == expected
+
+
+@pytest.mark.parametrize("ansi", ["true", "false"])
+def test_show_delta_partitions_binary_hive_default_literal(spark, tmp_path, ansi):
+    path = tmp_path / "binary_default_marker"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    marker = "__HIVE_DEFAULT_PARTITION__"
+    spark.sql(f"CREATE TABLE {table} (id INT, b BINARY) USING delta PARTITIONED BY (b)").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, CAST('abc' AS BINARY)), (2, NULL)").collect()  # noqa: S608
+    with _settings(spark, **{"spark.sql.ansi.enabled": ansi}):
+        # The quoted Hive marker is literal binary data, not a null marker.
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (b='{marker}')").collect() == []
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (b=NULL)").collect() == [Row(None)]
+    spark.sql(f"INSERT INTO {table} VALUES (3, CAST('{marker}' AS BINARY))").collect()  # noqa: S608
+    with _settings(spark, **{"spark.sql.ansi.enabled": ansi}):
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (b='{marker}')").collect() == [
+            Row(bytearray(marker.encode("utf-8")))
+        ]
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (b=NULL)").collect() == [Row(None)]

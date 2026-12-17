@@ -799,8 +799,24 @@ fn validate_cdf_schema(
     let version = historical.version();
     // Inferred deletes must use the old file layout too: partition values
     // recovered from the wrong set of partition keys can silently become NULL.
-    if has_rows && historical.metadata().partition_columns() != read.metadata().partition_columns()
-    {
+    // For removed files on mapped tables, RESTORE can undo a partition column
+    // rename without changing physical partition keys (column IDs and types
+    // are still validated below).
+    let partition_columns_match = match source {
+        CdfSchemaSource::RemovedFiles => {
+            let old_keys = historical.physical_partition_columns();
+            let read_keys = read.physical_partition_columns();
+            old_keys.len() == read_keys.len()
+                && old_keys
+                    .iter()
+                    .zip(read_keys.iter())
+                    .all(|(old, new)| old.physical_name == new.physical_name)
+        }
+        CdfSchemaSource::InRange { .. } => {
+            historical.metadata().partition_columns() == read.metadata().partition_columns()
+        }
+    };
+    if has_rows && !partition_columns_match {
         return plan_err!(
             "Change data feed cannot read incompatible partition schema at version {version}"
         );

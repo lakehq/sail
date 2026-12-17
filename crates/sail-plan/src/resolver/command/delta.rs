@@ -172,7 +172,12 @@ impl PlanResolver<'_> {
             column
         };
         let literal = if comparison_type.is_string() {
-            ScalarValue::Utf8(Some(text))
+            ScalarValue::Utf8(Some(text)).cast_to(comparison_type)?
+        } else if matches!(
+            comparison_type,
+            DataType::Binary | DataType::BinaryView | DataType::LargeBinary
+        ) {
+            ScalarValue::Binary(Some(text.into_bytes())).cast_to(comparison_type)?
         } else if text == DEFAULT_PARTITION_NAME && ansi {
             return Err(PlanError::invalid(format!(
                 "[CAST_INVALID_INPUT] Cannot cast '{text}' to {comparison_type}"

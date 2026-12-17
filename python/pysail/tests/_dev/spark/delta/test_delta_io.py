@@ -4487,8 +4487,19 @@ def test_delta_registration_compares_cluster_columns_and_properties(spark, tmp_p
     for clause in ("", "CLUSTER BY (v)", properties):
         with pytest.raises(Exception, match="DELTA_CREATE_TABLE_WITH_DIFFERENT_CLUSTERING"):
             spark.sql(f"{definition} {clause}").collect()
-    with pytest.raises(Exception, match="DELTA_CREATE_TABLE_WITH_DIFFERENT_PROPERTY"):
-        spark.sql(f"{definition} CLUSTER BY (id)").collect()
-    spark.sql(f"{definition} CLUSTER BY (id) {properties}").collect()
-    assert _tree(path) == before
+    for cluster_clause in ("CLUSTER BY (id)", "CLUSTER BY (ID)"):
+        with pytest.raises(Exception, match="DELTA_CREATE_TABLE_WITH_DIFFERENT_PROPERTY"):
+            spark.sql(f"{definition} {cluster_clause}").collect()
+        spark.sql(f"{definition} {cluster_clause} {properties}").collect()
+        assert _tree(path) == before
+    name = _table_name("mapped_cluster_reg")
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} USING delta CLUSTER BY (ID) "
+            f"LOCATION '{escape_sql_string_literal(str(path))}' {properties}"
+        ).collect()
+        assert _tree(path) == before
+        assert spark.table(name).collect() == [Row(1, 2)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
     assert spark.table(table).collect() == [Row(1, 2)]

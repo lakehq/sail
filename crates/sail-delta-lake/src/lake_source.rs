@@ -3934,11 +3934,17 @@ fn validate_existing_delta_create_table_properties(
 ) -> Result<()> {
     // Spark's catalog includes CLUSTER BY in the properties, while the Delta log
     // stores the logical paths in a separate domain, mapped to physical names.
-    let existing_cluster_by = crate::clustering::is_liquid_clustered(snapshot)
-        .then(|| crate::clustering::extract_logical_clustering_columns(snapshot))
-        .transpose()
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let clustering_matches = cluster_by == existing_cluster_by.as_deref();
+    let existing_is_clustered = crate::clustering::is_liquid_clustered(snapshot);
+    let clustering_matches = match cluster_by {
+        Some(requested) => {
+            existing_is_clustered
+                && crate::clustering::validate_existing_table_clustering(
+                    snapshot, requested, false,
+                )
+                .is_ok()
+        }
+        None => !existing_is_clustered,
+    };
     if has_schema && !clustering_matches {
         return plan_err!(
             "[DELTA_CREATE_TABLE_WITH_DIFFERENT_CLUSTERING] The specified clustering columns do not match the existing Delta table at {path}"
@@ -3958,7 +3964,7 @@ fn validate_existing_delta_create_table_properties(
             && !key.eq_ignore_ascii_case("delta.ignoreProtocolDefaults")
     });
     let mut existing = snapshot.metadata().configuration().clone();
-    if existing_cluster_by.is_some() {
+    if existing_is_clustered {
         existing.retain(|key, _| {
             !key.eq_ignore_ascii_case("delta.feature.clustering")
                 && !key.eq_ignore_ascii_case("delta.feature.domainMetadata")
