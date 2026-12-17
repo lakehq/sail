@@ -55,6 +55,7 @@ pub(crate) enum PutFault {
     LostAck,
     LostAckUnreadable,
     Pause,
+    PauseWithoutConditionalUpdate { lose_ack: bool },
     PauseAfterWrite,
 }
 
@@ -81,6 +82,23 @@ pub(crate) struct TestStore {
 }
 
 impl TestStore {
+    /// Verify the reservation lifecycle separately from deletions of table artifacts.
+    #[expect(clippy::expect_used)]
+    pub fn artifact_deletes(&self, url: &url::Url, expected_markers: usize) -> Vec<Path> {
+        let dir = crate::utils::url_to_object_path(url)
+            .expect("table path")
+            .join("metadata");
+        let (markers, artifacts): (Vec<_>, Vec<_>) = self
+            .deletes
+            .lock()
+            .expect("deletes")
+            .iter()
+            .cloned()
+            .partition(|path| crate::table::metadata_loader::is_pending_hint(path, &dir));
+        assert_eq!(markers.len(), expected_markers);
+        artifacts
+    }
+
     pub fn new(inner: Arc<dyn ObjectStore>) -> Self {
         Self {
             inner,
@@ -144,9 +162,17 @@ impl ObjectStore for TestStore {
                     source: Box::new(std::io::Error::other("injected Create collision")),
                 });
             }
-            Some(PutFault::Pause) => {
+            Some(PutFault::PauseWithoutConditionalUpdate { .. })
+                if matches!(opts.mode, object_store::PutMode::Update(_)) =>
+            {
+                return Err(object_store::Error::NotImplemented {
+                    operation: "conditional update".into(),
+                    implementer: self.to_string(),
+                });
+            }
+            Some(PutFault::Pause | PutFault::PauseWithoutConditionalUpdate { .. }) => {
                 self.paused.notify_one();
-                std::future::pending::<()>().await;
+                self.resume.notified().await;
             }
             _ => {}
         }
@@ -155,7 +181,14 @@ impl ObjectStore for TestStore {
             self.paused.notify_one();
             self.resume.notified().await;
         }
-        if matches!(fault, Some(PutFault::LostAck | PutFault::LostAckUnreadable)) {
+        if matches!(
+            fault,
+            Some(
+                PutFault::LostAck
+                    | PutFault::LostAckUnreadable
+                    | PutFault::PauseWithoutConditionalUpdate { lose_ack: true }
+            )
+        ) {
             return Err(injected_error("injected lost acknowledgement"));
         }
         Ok(result)

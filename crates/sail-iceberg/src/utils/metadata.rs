@@ -12,6 +12,18 @@ pub async fn metadata_files_for_version(
     store_ctx: &StoreContext,
     version: i32,
 ) -> Result<Vec<String>> {
+    Ok(metadata_files_from_version(store_ctx, version)
+        .await?
+        .into_iter()
+        .filter_map(|(v, file)| (v == version).then_some(file))
+        .collect())
+}
+
+/// Retention may have removed the exact version a delayed writer is targeting.
+pub(crate) async fn metadata_files_from_version(
+    store_ctx: &StoreContext,
+    version: i32,
+) -> Result<Vec<(i32, String)>> {
     let prefix = object_store::path::Path::from("metadata");
     let mut stream = store_ctx.prefixed.list(Some(&prefix));
     let mut matches = Vec::new();
@@ -23,8 +35,10 @@ pub async fn metadata_files_for_version(
         let (Some(part), None) = (parts.next(), parts.next()) else {
             continue;
         };
-        if metadata_file_version_from_path(part.as_ref()) == Some(version) {
-            matches.push(meta.location.to_string());
+        if let Some(v) = metadata_file_version_from_path(part.as_ref())
+            && v >= version
+        {
+            matches.push((v, meta.location.to_string()));
         }
     }
     Ok(matches)

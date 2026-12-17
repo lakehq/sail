@@ -1011,6 +1011,42 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
+        Statement::InsertIntoReplaceOn {
+            with,
+            name,
+            target_alias,
+            by_name,
+            on,
+            query,
+            source_alias,
+            ..
+        } => {
+            let (_, condition) = *on;
+            let source = condition.text();
+            let mut input = from_ast_with_clause(from_ast_query(query)?, with)?;
+            if let Some((_, alias)) = source_alias {
+                input = spec::QueryPlan::new(spec::QueryNode::TableAlias {
+                    input: Box::new(input),
+                    name: alias.value.into(),
+                    columns: vec![],
+                });
+            }
+            let node = spec::CommandNode::InsertInto {
+                input: Box::new(input),
+                table: from_ast_object_name(name)?,
+                mode: spec::InsertMode::ReplaceOn {
+                    condition: Box::new(spec::ExprWithSource {
+                        expr: from_ast_expression(condition)?,
+                        source: Some(source),
+                    }),
+                    target_alias: target_alias.map(|(_, name)| name.value.into()),
+                    by_name: by_name.is_some(),
+                },
+                partition: vec![],
+                if_not_exists: false,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
         Statement::InsertIntoReplaceUsing {
             with,
             name,

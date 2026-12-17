@@ -606,7 +606,7 @@ def test_replace_as_select_applies_the_column_mapping_mode(spark: SparkSession, 
         if mode is None:
             assert not any(key.startswith("delta.columnMapping.") for key in metadata["configuration"])
             assert all(physical is None for physical, _, _ in mapping.values())
-            data_columns = {"id": "id", "point": "point"}
+            data_columns = {"id": "id", "point": "point", "grp": "grp"}
             nested_columns = ["x", "y"]
         else:
             assert metadata["configuration"]["delta.columnMapping.mode"] == mode
@@ -619,7 +619,7 @@ def test_replace_as_select_applies_the_column_mapping_mode(spark: SparkSession, 
             assert int(metadata["configuration"]["delta.columnMapping.maxColumnId"]) == max(ids)
             used_ids |= ids
             used_names |= names
-            data_columns = {"id": mapping["id"][0], "point": mapping["point"][0]}
+            data_columns = {name: mapping[name][0] for name in ("id", "point", "grp")}
             nested_columns = [mapping["point"][2][name][0] for name in ["x", "y"]]
             assert all(set(add["partitionValues"]) == {mapping["grp"][0]} for add in adds)
         for add in adds:
@@ -763,7 +763,7 @@ def test_replace_as_select_with_a_new_schema_assigns_new_column_mapping(spark: S
     (add,) = _actions(actions, "add")
     assert add["partitionValues"] == {mapping["part"][0]: "7"}
     schema = pq.read_schema(location / unquote(add["path"]))
-    assert schema.names == [mapping["id"][0], mapping["val"][0]]
+    assert schema.names == [mapping["id"][0], mapping["val"][0], mapping["part"][0]]
     assert [field.name for field in schema.field(mapping["val"][0]).type] == [mapping["val"][2]["z"][0]]
 
     # The statement without the property leaves the table without column mapping.

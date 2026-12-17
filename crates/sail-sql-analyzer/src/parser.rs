@@ -14,7 +14,8 @@ use sail_sql_parser::options::ParserOptions;
 use sail_sql_parser::parser::{
     create_data_type_parser, create_expression_parser, create_interval_literal_parser,
     create_named_expression_parser, create_object_name_parser, create_parser,
-    create_qualified_wildcard_parser, create_sort_order_parser,
+    create_qualified_wildcard_parser, create_replace_on_expression_parser,
+    create_sort_order_parser,
 };
 use sail_sql_parser::token::{Punctuation, Token};
 
@@ -85,6 +86,10 @@ pub fn parse_data_type(s: &str) -> SqlResult<DataType> {
 
 pub fn parse_expression(s: &str) -> SqlResult<Expr> {
     parse!(s, create_expression_parser)
+}
+
+pub fn parse_replace_on_expression(s: &str) -> SqlResult<Expr> {
+    parse!(s, create_replace_on_expression_parser)
 }
 
 /// Ignores SQL comments and decodes string literals for native configuration settings.

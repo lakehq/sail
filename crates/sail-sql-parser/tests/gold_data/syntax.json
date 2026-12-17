@@ -11195,6 +11195,43 @@
                         "nonTerminal": "ObjectName"
                       },
                       {
+                        "nonTerminal": "Option(Tuple(Option(Keyword(As)), Identifier))"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(By), Keyword(Name)))"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Replace)"
+                      },
+                      {
+                        "nonTerminal": "Box(Tuple(Keyword(On), Expression))"
+                      },
+                      {
+                        "nonTerminal": "Query"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Option(Keyword(As)), Identifier))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Option(WithClause)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Insert)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Into)"
+                      },
+                      {
+                        "nonTerminal": "Option(Keyword(Table))"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
                         "nonTerminal": "Option(Tuple(Keyword(By), Keyword(Name)))"
                       },
                       {

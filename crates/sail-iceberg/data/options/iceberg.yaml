@@ -1165,10 +1165,36 @@
   scopes: [write]
   origins:
     - type: table_property
-      keys:
-        - write.metadata.compression-codec
-        - write.metadata.previous-versions-max
-        - write.metadata.delete-after-commit.enabled
+      keys: [write.metadata.compression-codec]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+# Retention is evaluated against the candidate table properties at commit time.
+- key: write_metadata_previous_versions_max
+  description: Number of previous metadata versions to retain in the metadata log (minimum one).
+  default:
+    value: "100"
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.metadata.previous-versions-max]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_metadata_delete_after_commit_enabled
+  description: Delete metadata files removed from the log after a successful commit.
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.metadata.delete-after-commit.enabled]
       case_sensitive: true
       parser: crate::options::parsers::parse_string
 
