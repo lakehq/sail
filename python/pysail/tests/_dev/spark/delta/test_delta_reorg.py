@@ -80,18 +80,25 @@ def test_reorg_purge_deletion_vectors_by_partition(spark, tmp_path):
     config = _effective(path, "metaData")["configuration"]
     row_id = config["delta.rowTracking.materializedRowIdColumnName"]
     version = config["delta.rowTracking.materializedRowCommitVersionColumnName"]
-    physical = _parquet(path, add)
-    assert set(physical.column_names) == {"id", row_id, version}
-    assert sorted((r["id"], r[row_id], r[version]) for r in physical.to_pylist()) == [
-        (r.id, r.row_id, r.row_commit_version) for r in original if r.id in (0, 2)
-    ]
+
+    def check_partition(add, part):
+        physical = _parquet(path, add)
+        assert add["partitionValues"] == {"part": part}
+        partition = {"part": part} if "part" in physical.column_names else {}
+        assert physical.sort_by("id").to_pylist() == [
+            {"id": r.id, row_id: r.row_id, version: r.row_commit_version, **partition}
+            for r in original
+            if r.part == part and r.id not in (1, 4)
+        ]
+
+    check_partition(add, "x")
     assert spark.sql(purge).first().metrics.numFilesRemoved == 0
     assert max(_commits(path)) == 4
     assert spark.sql(f"REORG TABLE {table} APPLY (PURGE)").first().metrics.numFilesRemoved == 1
     info, add, remove = _rewrite(path, 5)
     assert info["operationParameters"]["predicate"] == "[]"
     assert remove["path"] == vectors["y"].path
-    assert sorted(_parquet(path, add)["id"].to_pylist()) == [3, 5]
+    check_partition(add, "y")
     assert all(row.deletionVector is None for row in _active_files(path))
     assert spark.sql(f"{query} ORDER BY id").collect() == expected
     assert spark.sql(f"{query} VERSION AS OF 1 ORDER BY id").collect() == original
