@@ -93,17 +93,16 @@ pub struct DeltaCommitContext {
     /// Whether the statement read its own target table at the current snapshot.
     #[serde(default)]
     pub reads_target_table: bool,
+    /// The writer declares that the file actions only rearrange existing data.
+    #[serde(default)]
+    pub rearrange_only: bool,
 }
 
 impl DeltaCommitContext {
     pub fn from_snapshot(snapshot: &DeltaSnapshot) -> Self {
         Self {
             base_snapshot: Some(DeltaSnapshotContext::from_snapshot(snapshot)),
-            identity_columns_to_track: Vec::new(),
-            identity_writer_partitions: None,
-            transaction: None,
-            domain_metadata_actions: Vec::new(),
-            reads_target_table: false,
+            ..Default::default()
         }
     }
 

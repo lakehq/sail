@@ -359,11 +359,22 @@ impl PlanResolver<'_> {
 }
 
 /// Visit expressions in this scope, without entering subqueries.
-pub(super) fn visit_expression(expr: &spec::Expr, visit: &mut impl FnMut(&spec::Expr)) {
+pub(in crate::resolver) fn visit_expression(
+    expr: &spec::Expr,
+    visit: &mut impl FnMut(&spec::Expr),
+) {
+    visit_expression_with_lambda_scope(expr, false, &mut |expr, _| visit(expr));
+}
+
+pub(in crate::resolver) fn visit_expression_with_lambda_scope(
+    expr: &spec::Expr,
+    in_lambda: bool,
+    visit: &mut impl FnMut(&spec::Expr, bool),
+) {
     visit_expression_in_scope(expr, &mut |expr| {
-        visit(expr);
+        visit(expr, in_lambda);
         if let spec::Expr::LambdaFunction { function, .. } = expr {
-            visit_expression(function, visit);
+            visit_expression_with_lambda_scope(function, true, visit);
         }
     });
 }

@@ -667,6 +667,32 @@ def test_delta_io_replace_where_constraint_selection(spark, tmp_path, predicate,
 
 
 @pytest.mark.usefixtures("replace_where_check")
+def test_delta_io_replace_where_session_timestamp(spark, tmp_path):
+    path = tmp_path / "replace_where_timestamp"
+    with _settings(spark, **{"spark.sql.session.timeZone": "America/Los_Angeles"}):
+        # Spark moves a missing local time forward and chooses the earlier instant of an overlap.
+        rows = spark.sql(
+            """
+            SELECT * FROM VALUES
+              (TIMESTAMP_NTZ '2024-03-10 02:30:00', TIMESTAMP '2024-03-10 03:30:00-07:00', 1),
+              (TIMESTAMP_NTZ '2024-11-03 01:30:00', TIMESTAMP '2024-11-03 01:30:00-07:00', 2),
+              (TIMESTAMP_NTZ '2024-11-03 01:30:00', TIMESTAMP '2024-11-03 01:30:00-08:00', 3)
+            AS input(wall, instant, id)
+            """
+        )
+        rows.write.format("delta").save(str(path))
+        source = spark.read.format("delta").load(str(path))
+        before = _delta_commits(path)
+        with pytest.raises(Exception, match="DELTA_REPLACE_WHERE_MISMATCH"):
+            _conditional_overwrite(spark, source.where("id = 3"), path, None, "path", "wall = instant")
+        assert _delta_commits(path) == before
+
+        replacement = source.where("id < 3").selectExpr("wall", "instant", "id + 10 AS id")
+        _conditional_overwrite(spark, replacement, path, None, "path", "wall = instant")
+        assert spark.read.format("delta").load(str(path)).select("id").orderBy("id").collect() == [(3,), (11,), (12,)]
+
+
+@pytest.mark.usefixtures("replace_where_check")
 @pytest.mark.parametrize(
     ("columns", "expected_v", "omittable"),
     [

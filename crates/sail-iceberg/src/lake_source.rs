@@ -148,6 +148,7 @@ impl DataSource for IcebergLakeSource {
         };
         let SinkInfo {
             identity_columns_to_track: _,
+            delta_append_predicate: _,
             input,
             sql_insert,
             mode,

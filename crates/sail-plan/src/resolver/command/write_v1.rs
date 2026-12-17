@@ -110,6 +110,30 @@ impl PlanResolver<'_> {
             Ok(write_mode)
         };
 
+        let save_type = if is_delta_source
+            && (replace_matching.is_some() || Self::is_delta_layout_write(&builder.options))
+            && let SaveType::Table {
+                table,
+                save_method: TableSaveMethod::SaveAsTable,
+            } = &save_type
+            && let Some(path) = self
+                .ctx
+                .extension::<CatalogManager>()?
+                .delta_table_path(table.parts())
+                .await?
+        {
+            if let Some(requested) = find_write_option(&builder.options, "path")
+                && !same_write_location("delta", requested, path)?
+            {
+                return Err(PlanError::invalid(format!(
+                    "[DELTA_AMBIGUOUS_PATHS_IN_CREATE_TABLE] Cannot specify conflicting paths `{path}` and `{requested}`"
+                )));
+            }
+            SaveType::Path(path.to_string())
+        } else {
+            save_type
+        };
+
         match save_type {
             SaveType::Path(location) => {
                 let mode = to_write_mode(mode, replace_matching)?;
@@ -156,42 +180,14 @@ impl PlanResolver<'_> {
                         });
                 }
                 Some(SaveMode::Overwrite) => {
-                    if let Some(mode) = replace_matching {
-                        if is_delta_source
-                            && let Some(path) = self
-                                .ctx
-                                .extension::<CatalogManager>()?
-                                .delta_table_path(table.parts())
-                                .await?
-                        {
-                            if let Some(requested) = find_write_option(&builder.options, "path")
-                                && !same_write_location("delta", requested, path)?
-                            {
-                                return Err(PlanError::invalid(format!(
-                                    "[DELTA_AMBIGUOUS_PATHS_IN_CREATE_TABLE] Cannot specify conflicting paths `{path}` and `{requested}`"
-                                )));
-                            }
-                            builder = builder
-                                .with_target(WriteTarget::DataSource)
-                                .with_format("delta".to_string())
-                                .with_mode(mode)
-                                .with_options(vec![("path".to_string(), path.to_string())]);
-                        } else {
-                            builder = builder
-                                .with_target(WriteTarget::Table {
-                                    table,
-                                    column_match: WriteColumnMatch::ByName,
-                                })
-                                .with_mode(mode);
-                        }
-                    } else {
-                        builder = builder
-                            .with_target(WriteTarget::Table {
-                                table,
-                                column_match: WriteColumnMatch::ByName,
-                            })
-                            .with_mode(WriteMode::SaveAsTableOverwrite { replace_where });
-                    }
+                    let mode = replace_matching
+                        .unwrap_or(WriteMode::SaveAsTableOverwrite { replace_where });
+                    builder = builder
+                        .with_target(WriteTarget::Table {
+                            table,
+                            column_match: WriteColumnMatch::ByName,
+                        })
+                        .with_mode(mode);
                 }
             },
             SaveType::Table {
@@ -204,30 +200,16 @@ impl PlanResolver<'_> {
                         error_if_absent: true,
                     },
                 };
-                if mode.is_replace_matching()
-                    && let Some(path) = self
-                        .ctx
-                        .extension::<CatalogManager>()?
-                        .delta_table_path(table.parts())
-                        .await?
-                {
-                    return Box::pin(self.resolve_insert_into_delta_path(
+                return self
+                    .resolve_dataframe_insert(
                         input,
-                        path,
+                        table,
                         mode,
-                        vec![],
                         WriteColumnMatch::ByPosition,
                         builder,
                         state,
-                    ))
+                    )
                     .await;
-                }
-                builder = builder
-                    .with_target(WriteTarget::Table {
-                        table,
-                        column_match: WriteColumnMatch::ByPosition,
-                    })
-                    .with_mode(mode);
             }
         };
         Box::pin(self.resolve_write_with_builder(input, builder, state)).await

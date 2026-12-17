@@ -859,6 +859,141 @@ def test_clustered_and_row_tracking_create_request_domain_metadata(
         unity_fault_proxy.reset()
 
 
+@pytest.mark.parametrize("granted_loads", [0, 1], ids=["resolution", "planning-refresh"])
+def test_managed_layout_rechecks_maintenance_permission(
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+    granted_loads: int,
+) -> None:
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.layout"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    source = spark.sql("SELECT 1 AS id")
+
+    def rewrite() -> None:
+        source.write.mode("overwrite").option("dataChange", False).insertInto(table)
+
+    rewrite()
+    assert _delta_api_table(unity_rest_url, table)["latest-table-version"] == 2
+    location = _location_to_path(_table_location(spark, table))
+    before = _tree(location)
+
+    def revoke(_record, status, headers, body):
+        nonlocal granted_loads
+        if granted_loads:
+            granted_loads -= 1
+            return status, headers, body
+        data = json.loads(body)
+        data["allowed-maintenance-operations"].remove("DATA_REORGANIZATION")
+        return status, headers, json.dumps(data).encode()
+
+    unity_fault_proxy.reset()
+    try:
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "GET",
+                lambda p: p.startswith("/delta/v1/") and urlsplit(p).path.endswith("/tables/layout"),
+                "response_transform",
+                response_transform=revoke,
+                remaining=None,
+            )
+        )
+        with pytest.raises(Exception, match="DATA_REORGANIZATION"):
+            rewrite()
+        assert all(request.method != "POST" for request in unity_fault_proxy.records("main"))
+        assert _tree(location) == before
+        assert _delta_api_table(unity_rest_url, table)["latest-table-version"] == 2
+    finally:
+        unity_fault_proxy.reset()
+
+
+@pytest.mark.parametrize(
+    ("mode", "outcome"),
+    [("append", "revoked"), ("overwrite", "revoked"), ("overwrite", "allowed"), ("overwrite", "ratified")],
+)
+def test_managed_layout_permission_after_commit_conflict(
+    spark: SparkSession,
+    remote: str,
+    unity_rest_url: str,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+    mode: str,
+    outcome: str,
+) -> None:
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.layout_retry"
+    spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING delta PARTITIONED BY (p)")
+    spark.sql(f"INSERT INTO {table} VALUES (1, 1), (2, 2)")
+    location = _location_to_path(_table_location(spark, table))
+    source = spark.sql("SELECT 1 AS id, 1 AS p")
+    loads = []
+
+    def rewrite() -> None:
+        source.write.mode(mode).options(dataChange=False, replaceWhere="p = 1").insertInto(table)
+
+    def matches(path):
+        return path.startswith("/delta/v1/") and urlsplit(path).path.endswith("/tables/layout_retry")
+
+    def grant(_record, status, headers, body):
+        data = json.loads(body)
+        loads.append(data["latest-table-version"])
+        if loads[-1] >= 2 and outcome != "allowed":
+            data["allowed-maintenance-operations"].remove("DATA_REORGANIZATION")
+        return status, headers, json.dumps(data).encode()
+
+    unity_fault_proxy.reset()
+    try:
+        unity_fault_proxy.add_rule(
+            FaultRule("main", "GET", matches, "response_transform", response_transform=grant, remaining=None)
+        )
+        with spark_session_factory(remote) as sessions:
+            if outcome == "ratified":
+                # The catalog already accepted this rewrite. Losing its reply must not cause a second commit.
+                rule = FaultRule(
+                    "main",
+                    "POST",
+                    matches,
+                    "forward_then_respond",
+                    status=500,
+                    body=delta_error_bytes("InternalServerError", 500, "lost commit reply"),
+                    remaining=None,
+                )
+            else:
+                other = sessions.create()
+                rule = FaultRule(
+                    "main",
+                    "POST",
+                    matches,
+                    "before_forward",
+                    callback=lambda: other.sql(f"INSERT INTO {table} VALUES (3, 3)").collect(),
+                )
+            unity_fault_proxy.add_rule(rule)
+            if outcome == "revoked":
+                with pytest.raises(Exception, match="DATA_REORGANIZATION"):
+                    rewrite()
+            else:
+                rewrite()
+        assert 2 in loads
+        if outcome != "ratified":
+            assert any(r.status == 409 for r in unity_fault_proxy.records("main"))
+    finally:
+        unity_fault_proxy.reset()
+
+    latest = 3 if outcome == "allowed" else 2
+    assert _delta_api_table(unity_rest_url, table)["latest-table-version"] == latest
+    assert _published_versions(location) == list(range(latest + 1))
+    assert len(_staged_delta_commit_files(location, 2)) == 1
+    assert len(_staged_delta_commit_files(location, 3)) == int(outcome == "allowed")
+    rows = [(1, 1), (2, 2)] if outcome == "ratified" else [(1, 1), (2, 2), (3, 3)]
+    assert _rows(spark, f"SELECT * FROM {table} ORDER BY id") == rows
+
+
 # [CREDIT]: https://github.com/delta-io/delta/blob/035a78fc860be37e7e42b793a54cf096665603ee/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeCompactionSuite.scala#L664-L681
 @pytest.mark.parametrize(
     ("properties", "clause"),

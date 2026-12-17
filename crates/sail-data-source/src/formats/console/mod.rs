@@ -52,6 +52,7 @@ impl DataSource for ConsoleDataSource {
             lakehouse_table: _,
             sql_insert: _,
             identity_columns_to_track: _,
+            delta_append_predicate: _,
             snapshot_pins: _,
             overwrite_static_partition: _,
             catalog_commit: _,

@@ -357,6 +357,16 @@ impl<'a> PlannerContext<'a> {
             operation_override,
             table_definition_replace,
         )?;
+        if !self.options().data_change {
+            if !context.schema_actions.is_empty()
+                || !context.commit_context.domain_metadata_actions.is_empty()
+            {
+                return plan_err!(
+                    "[DELTA_DATA_CHANGE_FALSE] Cannot change table metadata with dataChange=false"
+                );
+            }
+            context.commit_context.rearrange_only = true;
+        }
         self.configure_write_commit(&mut context.commit_context);
         // Validate the effective write target before `DeltaWriterExec` writes any Parquet files.
         let (effective_protocol, effective_metadata) = context.effective_protocol_and_metadata();
