@@ -26,7 +26,7 @@ use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
 use crate::io::StoreContext;
 use crate::lake_source::metadata_location_from_properties;
 use crate::spec::TableMetadata;
-use crate::table::metadata_loader::load_registered_metadata;
+use crate::table::metadata_loader::{is_pending_hint, load_registered_metadata};
 
 // [CREDIT]: https://github.com/apache/iceberg/blob/212aa894e919ff9fdf89160da4aadcbe6858ac01/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/DeleteOrphanFilesSparkAction.java#L94-L112
 const STREAM_RESULT_SAMPLE_SIZE: usize = 20_000;
@@ -451,7 +451,9 @@ pub(super) async fn execute(
         Some(input) => view_candidates(input, &prefixes, url, &store, &prefix, cutoff).await?,
         None => listed_candidates(url, &store, &metadata, &prefix, &reachable, cutoff).await?,
     };
-    candidates.retain(|c| !reachable.contains(&c.path));
+    // An explicit file inventory can include hidden markers of in-flight hint writes.
+    let metadata_dir = store.prefix_path.clone().join("metadata");
+    candidates.retain(|c| !reachable.contains(&c.path) && !is_pending_hint(&c.path, &metadata_dir));
     if let Some(conflict) = candidates.iter().find(|c| conflicts.contains(&c.path))
         && mismatch == "ERROR"
     {

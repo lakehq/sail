@@ -20,6 +20,7 @@ const METADATA_COMPRESSION_PROPERTY: &str = "write.metadata.compression-codec";
 const METADATA_COMPRESSION_NONE: &str = "none";
 const METADATA_COMPRESSION_GZIP: &str = "gzip";
 const VERSION_HINT_PATH: &str = "metadata/version-hint.text";
+const PENDING_HINT_PREFIX: &str = ".pending-hint-";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum MetadataFileCodec {
@@ -183,6 +184,13 @@ pub(crate) fn encode_metadata_file(path: &str, data: &[u8]) -> io::Result<Vec<u8
     }
 }
 
+pub(crate) fn is_pending_hint(path: &ObjectPath, metadata_dir: &ObjectPath) -> bool {
+    path.filename()
+        .and_then(|name| name.strip_prefix(PENDING_HINT_PREFIX))
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        && path.parent().as_ref() == Some(metadata_dir)
+}
+
 /// The hint is optional, but Hadoop readers require the indicated file to exist.
 pub(crate) async fn write_version_hint(store: &crate::io::StoreContext, hint: &str) -> bool {
     match try_write_version_hint(store, hint).await {
@@ -213,7 +221,7 @@ async fn try_write_version_hint(store: &crate::io::StoreContext, hint: &str) -> 
             .await
             .map(|files| files.into_iter().map(|(v, _)| v).max())
     };
-    match target.get(&path).await {
+    let replace = match target.get(&path).await {
         Ok(current) => {
             let observed = UpdateVersion {
                 e_tag: current.meta.e_tag.clone(),
@@ -230,33 +238,68 @@ async fn try_write_version_hint(store: &crate::io::StoreContext, hint: &str) -> 
             let mode = PutMode::Update(observed);
             match target.put_opts(&path, payload.into(), mode.into()).await {
                 Ok(_) => return Ok(true),
-                Err(Error::NotImplemented { .. } | Error::NotSupported { .. }) => {
-                    // Local filesystems lack conditional updates. Hadoop can
-                    // discover the latest version by listing if the hint is absent.
-                    target.delete(&path).await?;
-                }
+                Err(Error::NotImplemented { .. } | Error::NotSupported { .. }) => true,
                 Err(error) => return Err(error.into()),
             }
         }
-        Err(Error::NotFound { .. }) => {}
+        Err(Error::NotFound { .. }) => false,
         Err(error) => return Err(error.into()),
-    }
-    // Resolve the version after removing the old hint. Create cannot overwrite
-    // a concurrent writer that fills the gap while this write is in flight.
-    let Some(latest) = latest_version().await? else {
-        return Ok(false);
     };
-    let value = Bytes::from(latest.to_string());
+
+    // A delayed Create can fill a later gap after retention evicts its target.
+    // Reserve the gap before deleting the hint or choosing a version, including
+    // when the hint was already absent. Contenders commit but skip cleanup.
+    use futures::TryStreamExt;
+    let metadata = ObjectPath::from("metadata");
+    let marker = metadata
+        .clone()
+        .join(format!("{PENDING_HINT_PREFIX}{}", uuid::Uuid::new_v4()));
     target
-        .put_opts(&path, value.clone().into(), PutMode::Create.into())
+        .put_opts(&marker, Bytes::new().into(), PutMode::Create.into())
         .await?;
-    // The hint may have been created and removed again during our Create.
-    // Leave it absent if our write filled that later gap with an obsolete version.
-    if latest_version().await? != Some(latest) && target.get(&path).await?.bytes().await? == value {
-        target.delete(&path).await?;
-        return Ok(false);
+    let mut unresolved = false;
+    let result = async {
+        let mut objects = target.list(Some(&metadata));
+        let mut reserved = false;
+        while let Some(object) = objects.try_next().await? {
+            if object.location == marker {
+                reserved = true;
+            } else if is_pending_hint(&object.location, &metadata) {
+                return Ok(false);
+            }
+        }
+        if !reserved {
+            return Ok(false);
+        }
+        if replace {
+            target.delete(&path).await?;
+        }
+        let Some(latest) = latest_version().await? else {
+            return Ok(false);
+        };
+        let value = Bytes::from(latest.to_string());
+        match target
+            .put_opts(&path, value.clone().into(), PutMode::Create.into())
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(Error::AlreadyExists { .. }) => Ok(false),
+            Err(error) => {
+                // An unconfirmed request could still complete after a timeout.
+                unresolved = true;
+                if target.get(&path).await?.bytes().await? == value {
+                    unresolved = false;
+                }
+                Err(error.into())
+            }
+        }
     }
-    Ok(true)
+    .await;
+    if !unresolved {
+        // A delayed delete cannot release a different writer's reservation.
+        target.delete(&marker).await?;
+    }
+    result
 }
 
 /// A metastore's metadata pointer may live on a different object store than the table data.

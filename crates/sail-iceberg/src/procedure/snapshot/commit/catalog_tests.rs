@@ -1239,15 +1239,16 @@ async fn bootstrap_pointer_errors_preserve_publication_style_and_artifacts() {
                 .expect("stream")
                 .try_collect::<Vec<_>>()
                 .await;
+            let hint_reservations = usize::from(hadoop && !empty_table_exists);
             // Both Hadoop mirror updates and UUID catalog CAS commits retry a single conflict.
             if matches!(fault, CasFault::Conflicts(1)) {
                 result.expect("commit published after a retry");
                 assert_eq!(catalog.attempts.load(Ordering::SeqCst), 2);
                 if hadoop {
-                    assert!(store.deletes.lock().expect("deletes").is_empty());
+                    assert!(store.artifact_deletes(&url, hint_reservations).is_empty());
                 } else {
                     // UUID CAS conflict cleans up the unpublished metadata and manifest list.
-                    assert!(!store.deletes.lock().expect("deletes").is_empty());
+                    assert!(!store.artifact_deletes(&url, hint_reservations).is_empty());
                 }
                 assert_ne!(*catalog.pointer.lock().expect("pointer"), old_pointer);
                 continue;
@@ -1263,7 +1264,7 @@ async fn bootstrap_pointer_errors_preserve_publication_style_and_artifacts() {
                 1
             };
             assert_eq!(catalog.attempts.load(Ordering::SeqCst), attempts);
-            assert!(store.deletes.lock().expect("deletes").is_empty());
+            assert!(store.artifact_deletes(&url, hint_reservations).is_empty());
 
             // The classifier must retain the exact typed provider failure through the wrapper.
             let source = match &error {
@@ -1346,8 +1347,8 @@ async fn bootstrap_pointer_errors_preserve_publication_style_and_artifacts() {
                 .await
                 .expect("manifest list");
             assert!(manifests.entries().is_empty());
-            // Empty commits publish a list, metadata and advisory hint, without cleanup.
-            assert_eq!(store.puts.load(Ordering::SeqCst), 3);
+            // A new Hadoop hint also needs a temporary reservation.
+            assert_eq!(store.puts.load(Ordering::SeqCst), 3 + hint_reservations);
             assert_eq!(objects.len(), 3 + usize::from(empty_table_exists));
             reader
                 .prefixed

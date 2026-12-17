@@ -124,13 +124,21 @@ def test_remove_orphan_files_from_view(spark, table):
     spark.sql(f"INSERT INTO {name} VALUES (10)")
     live = spark.table(f"{name}.files").first().file_path
     files = [path / name for name in ("included", "omitted", "recent")]
+    marker = path / "metadata" / ".pending-hint-11111111-1111-1111-1111-111111111111"
     outside = path.with_name(path.name + "-other") / "other"
     outside.parent.mkdir()
-    for p in [*files, outside]:
+    for p in [*files, outside, marker]:
         p.touch()
         os.utime(p, (OLD, OLD))
     spark.createDataFrame(
-        [(str(files[0]), False), (str(files[0]), False), (str(files[2]), True), (live, False), (str(outside), False)],
+        [
+            (str(files[0]), False),
+            (str(files[0]), False),
+            (str(files[2]), True),
+            (live, False),
+            (str(outside), False),
+            (str(marker), False),
+        ],
         ["file_path", "recent"],
     ).selectExpr(
         "file_path", "IF(recent, current_timestamp(), TIMESTAMP '2000-01-01') AS last_modified"
@@ -140,7 +148,7 @@ def test_remove_orphan_files_from_view(spark, table):
         assert remove(spark, name, args + ", dry_run => true") == [files[0]]
         assert remove(spark, name, args + ", stream_results => true") == [files[0]]
         assert not files[0].exists()
-        assert all(p.is_file() for p in [*files[1:], outside])
+        assert all(p.is_file() for p in [*files[1:], outside, marker])
         assert spark.read.format("iceberg").load(str(path)).first().id == 10
         spark.sql("CREATE OR REPLACE TEMP VIEW orphan_inventory AS SELECT 'bad' AS file_path, 1 AS last_modified")
         with pytest.raises(PySparkException, match="timestamp last_modified"):

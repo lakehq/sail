@@ -54,6 +54,7 @@ pub struct BootstrapResult {
     pub metadata_file: String,
     /// Full metadata file URI or location published to the catalog.
     pub metadata_location: String,
+    pub(crate) expired: ExpiredMetadata,
 }
 
 struct PreparedMetadataVersion {
@@ -134,14 +135,15 @@ async fn publish_metadata_version(
             return Err(conflict());
         }
     }
-    // Unique bootstrap files are staged for a later catalog operation.
-    if publication.write_hint(store_ctx).await
-        && matches!(publication.style(), MetadataFileStyle::Versioned(_))
-    {
-        expired.delete(store_ctx).await;
-    }
+    // A versioned file can still be awaiting catalog registration.
+    let expired = if publication.write_hint(store_ctx).await {
+        expired
+    } else {
+        ExpiredMetadata::default()
+    };
 
     Ok(BootstrapResult {
+        expired,
         table_metadata,
         metadata_file: publication.path().to_string(),
         metadata_location: publication.location().to_string(),
@@ -652,7 +654,12 @@ pub async fn bootstrap_first_snapshot(
             return Err(error);
         }
     };
-    publish_metadata_version(store_ctx, prepared_metadata, Some(prepared_snapshot)).await
+    let mut result =
+        publish_metadata_version(store_ctx, prepared_metadata, Some(prepared_snapshot)).await?;
+    if persist_strategy == PersistStrategy::NewVersion {
+        std::mem::take(&mut result.expired).delete(store_ctx).await;
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

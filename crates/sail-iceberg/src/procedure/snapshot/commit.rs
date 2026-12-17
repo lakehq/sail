@@ -1214,8 +1214,8 @@ mod tests {
             .await
             .expect("exact readback resolves publication");
         assert_eq!(output.num_rows(), 1);
-        assert_eq!(injected.puts.load(Ordering::SeqCst), 4);
-        assert!(injected.deletes.lock().expect("deletes").is_empty());
+        assert_eq!(injected.puts.load(Ordering::SeqCst), 5);
+        assert!(injected.artifact_deletes(&url, 1).is_empty());
         let reader = StoreContext::new(injected.inner.clone(), &url).expect("reader");
         let bytes = reader
             .prefixed

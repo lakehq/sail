@@ -112,7 +112,7 @@ pub(crate) enum MetadataWriteOutcome {
 
 /// Only Sail-authored metadata is subject to client-side retention. REST catalogs
 /// apply updates and maintain their own log and files.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct ExpiredMetadata {
     table_uuid: Option<uuid::Uuid>,
     files: Vec<(Path, i64)>,
@@ -196,6 +196,16 @@ impl ExpiredMetadata {
             table_uuid: metadata.table_uuid,
             files,
         })
+    }
+
+    pub(crate) fn after_publication(
+        self,
+        store: StoreContext,
+    ) -> Option<sail_common_datafusion::lakesource::LakeSourcePostCommit> {
+        if self.files.is_empty() {
+            return None;
+        }
+        Some(Box::pin(async move { self.delete(&store).await }))
     }
 
     /// Call only after publication, including any catalog pointer update, succeeds.
@@ -306,10 +316,6 @@ impl MetadataFileCommit {
             style,
             version_hint,
         })
-    }
-
-    pub(crate) fn style(&self) -> MetadataFileStyle {
-        self.style
     }
 
     pub(crate) fn path(&self) -> &Path {

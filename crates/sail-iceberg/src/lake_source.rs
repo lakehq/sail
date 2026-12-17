@@ -673,6 +673,7 @@ impl LakeSource for IcebergLakeSource {
         let metadata_location = bootstrap.metadata_location;
 
         Ok(LakeSourceCreateTableResult {
+            post_commit: bootstrap.expired.after_publication(store_ctx),
             iceberg_display: Some(Box::new(crate::catalog_support::table_display(
                 &bootstrap.table_metadata,
             )?)),

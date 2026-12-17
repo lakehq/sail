@@ -110,3 +110,23 @@ def test_path_cleanup_preserves_independent_catalog_pointer(spark, sql_catalog):
         assert {p.name for p in pointer.parent.glob("v*.metadata.json")} == {"v2.metadata.json", "v3.metadata.json"}
     finally:
         sql_catalog.drop_table(name)
+
+
+def test_schema_replacement_cleans_up_after_catalog_publication(spark, table):
+    spark.sql("INSERT INTO retention VALUES (1)")
+    directory = table / "metadata"
+    previous = directory / "v2.metadata.json"
+    original = previous.read_bytes()
+    location = escape_sql_string_literal(str(table))
+    spark.sql(
+        f"REPLACE TABLE retention (replacement STRING) USING iceberg LOCATION '{location}' "
+        f"TBLPROPERTIES ('{MAX}'='1', '{DELETE}'='true')"
+    )
+    assert spark.table("retention").schema.simpleString() == "struct<replacement:string>"
+    assert spark.table("retention").collect() == []
+    assert {p.name for p in directory.glob("*.metadata.json")} == {"v2.metadata.json", "v3.metadata.json"}
+    assert previous.read_bytes() == original
+    metadata = json.loads((directory / "v3.metadata.json").read_bytes())
+    assert metadata["metadata-log"] == [
+        {"timestamp-ms": json.loads(original)["last-updated-ms"], "metadata-file": previous.as_uri()}
+    ]
