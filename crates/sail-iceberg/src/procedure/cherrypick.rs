@@ -14,7 +14,7 @@ use super::snapshot::operation::{
     snapshot_change_batch,
 };
 use crate::io::{ManifestReadBudget, StoreContext, load_snapshot_manifest_list_with_budget};
-use crate::operations::snapshot::assign_parent_row_ids;
+use crate::operations::snapshot::assign_manifest_row_ids;
 use crate::operations::write::partition::build_partition_dir;
 use crate::spec::delete_index::PartitionKey;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
@@ -201,7 +201,7 @@ pub(super) async fn prepare(
         snapshot = snapshot.with_parent_snapshot_id(parent);
     }
     if let Some(start) = replay.context.first_row_id {
-        let next = assign_parent_row_ids(&mut replay.manifests, start)
+        let next = assign_manifest_row_ids(&mut replay.manifests, start)
             .map_err(DataFusionError::Execution)?;
         snapshot = snapshot
             .with_first_row_id(start)

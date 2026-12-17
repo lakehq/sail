@@ -148,4 +148,6 @@ See the [batch example](./examples#change-data-feed).
 | Structured Streaming reads  | :construction:     | —                                                            |
 | Structured Streaming writes | :construction:     | —                                                            |
 
-For tables with the `catalogManaged` protocol feature, `REORG TABLE` requires the catalog to grant `DATA_REORGANIZATION` permission. Review `VACUUM ... DRY RUN` before deleting files needed by historical reads.
+For tables with the `catalogManaged` protocol feature, `REORG TABLE` requires the catalog to grant `DATA_REORGANIZATION` permission, and `VACUUM` must use the table name. Both `FULL` and `LITE` require an explicit `DATA_CLEANUP` grant and the latest ratified commits from the catalog, including for `DRY RUN`. A dry run returns candidate paths without changing data, history, or vacuum progress.
+
+Review `VACUUM ... DRY RUN` before deleting files needed by historical reads. Sail rechecks catalog permissions and the table version before each deletion batch. These checks and file deletion are separate operations. Keep the retention period longer than concurrent transactions and avoid restoring expired files during cleanup.

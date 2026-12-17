@@ -87,7 +87,16 @@ pub(crate) fn file_scan_logical_names(
     scan_config: &DeltaScanConfig,
     file_schema: &SchemaRef,
 ) -> Vec<String> {
-    let physical_to_logical = physical_to_logical_name_map(snapshot);
+    let mut physical_to_logical = physical_to_logical_name_map(snapshot);
+    if let Some(tracking) = &scan_config.row_tracking_columns {
+        let properties = snapshot.table_properties();
+        if let Some(id) = properties.materialized_row_id_column_name() {
+            physical_to_logical.insert(id.to_owned(), tracking.row_id.clone());
+        }
+        if let Some(version) = properties.materialized_row_commit_version_column_name() {
+            physical_to_logical.insert(version.to_owned(), tracking.commit_version.clone());
+        }
+    }
     let mut names = file_schema
         .fields()
         .iter()
@@ -247,7 +256,18 @@ pub async fn build_file_scan_config(
         Some(schema) => schema,
         None => Arc::new(snapshot.schema().clone()),
     };
-    let config = scan_config.clone();
+    let mut config = scan_config.clone();
+    // A materialized tracking column can have the same physical name as a
+    // generated path or row index. The scan restores logical names by position.
+    if let Some(tracking) = &mut config.row_tracking_columns {
+        let unique = |name: &str| super::RowTrackingScanColumns::unique_column(snapshot, name, &[]);
+        if let Some(path) = &mut config.file_column_name {
+            *path = unique(path);
+        }
+        if config.row_index_column_name.is_some() {
+            tracking.row_index = unique(&tracking.row_index);
+        }
+    }
     let partition_columns_mapped = snapshot.physical_partition_columns();
     let physical_to_logical = physical_to_logical_name_map(snapshot);
     let logical_file_schema = logical_file_schema_for_scan(

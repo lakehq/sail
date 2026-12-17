@@ -169,9 +169,7 @@ pub(crate) async fn plan(
     if is_clustered && filter.is_some() {
         return plan_err!("OPTIMIZE WHERE is not supported on liquid-clustered tables");
     }
-    let row_tracking_cols = RowTrackingScanColumns::enabled(&snapshot)
-        .then(|| RowTrackingScanColumns::names(&snapshot))
-        .transpose()?;
+    let row_tracking_cols = RowTrackingScanColumns::rewrite_columns(&snapshot)?;
     let zorder_logical_cols = resolved_zorder
         .iter()
         .map(|col| col.logical_path.clone())
@@ -440,27 +438,11 @@ pub(crate) async fn plan(
                 .map_err(|e| DeltaError::generic(e.to_string()))?,
         );
     }
-    writer_options.materialized_row_tracking_columns = row_tracking_cols.clone();
     let schema = snapshot.input_schema()?;
-    let scan_output_schema = if let Some((ref row_id_col, ref commit_ver_col)) = row_tracking_cols {
-        let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
-        fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
-            row_id_col,
-            datafusion::arrow::datatypes::DataType::Int64,
-            true,
-        )));
-        fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
-            commit_ver_col,
-            datafusion::arrow::datatypes::DataType::Int64,
-            true,
-        )));
-        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
-    } else {
-        schema.clone()
-    };
     let mut scan_config = scan_config;
-    scan_config.row_tracking_columns =
-        row_tracking_cols.map(|columns| RowTrackingScanColumns::new(&snapshot, columns));
+    let scan_output_schema =
+        scan_config.enable_row_tracking(&snapshot, &schema, &row_tracking_cols);
+    writer_options.materialized_row_tracking_columns = row_tracking_cols;
     let operation = rewrite_operation(invocation, &zorder_column_names, &clustering_column_names)?;
     let write_context = prepare_delta_write_context(
         snapshot.table_url(),
