@@ -8494,6 +8494,7 @@ mod tests {
                             "s3.secret-access-key": s3_sk,
                             "s3.session-token": s3_tok,
                             "s3.session-token-expires-at-ms": s3_exp,
+                            "expiration-time": s3_exp,
                             "adls.sas-token.acct.dfs.core.windows.net": sas,
                             "adls.sas-token-expires-at-ms.acct.dfs.core.windows.net": sas_exp,
                             "gcs.oauth2.token": gcs,
@@ -8670,7 +8671,7 @@ mod tests {
 
         let oauth = crate::OAuthCatalogCredentials::try_new(crate::OAuthOptions {
             token_url: crate::resolve_oauth_token_url(&server.uri(), None).unwrap(),
-            client_id: "cid".to_string(),
+            client_id: Some("cid".to_string()),
             client_secret: secrecy::SecretString::from("csec".to_string()),
             scope: None,
             audience: None,
@@ -8732,7 +8733,7 @@ mod tests {
 
         let oauth = crate::OAuthCatalogCredentials::try_new(crate::OAuthOptions {
             token_url: crate::resolve_oauth_token_url(&server.uri(), None).unwrap(),
-            client_id: "cid".to_string(),
+            client_id: Some("cid".to_string()),
             client_secret: secrecy::SecretString::from("csec".to_string()),
             scope: None,
             audience: None,
@@ -8758,5 +8759,127 @@ mod tests {
         let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
         let result = catalog.get_database(&namespace).await.unwrap();
         assert_eq!(result.database, vec!["db1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn commit_table_sends_fixed_content_length_without_chunked_encoding() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "overrides": {},
+                "defaults": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let commit_saw_content_length = Arc::new(AtomicUsize::new(0));
+        let commit_saw_chunked = Arc::new(AtomicUsize::new(0));
+        let cl_clone = commit_saw_content_length.clone();
+        let chunked_clone = commit_saw_chunked.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/PUBLIC/tables/TEST%5FTABLE"))
+            .respond_with(move |req: &Request| {
+                if req.headers.contains_key("content-length") {
+                    cl_clone.fetch_add(1, Ordering::SeqCst);
+                }
+                if req.headers.contains_key("transfer-encoding") {
+                    chunked_clone.fetch_add(1, Ordering::SeqCst);
+                }
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(
+                    body["requirements"][0],
+                    serde_json::json!({
+                        "type": "assert-ref-snapshot-id",
+                        "ref": "main",
+                        "snapshot-id": null
+                    })
+                );
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "metadata-location": "s3://bucket/table/metadata/v2.metadata.json",
+                    "metadata": {
+                        "format-version": 2,
+                        "table-uuid": "11111111-2222-3333-4444-555555555555",
+                        "location": "s3://bucket/table",
+                        "last-sequence-number": 0,
+                        "last-updated-ms": 1_700_000_000_000_i64,
+                        "last-column-id": 1,
+                        "current-schema-id": 0,
+                        "schemas": [{
+                            "type": "struct",
+                            "schema-id": 0,
+                            "fields": [{"id": 1, "name": "id", "required": true, "type": "int"}]
+                        }],
+                        "default-spec-id": 0,
+                        "partition-specs": [{"spec-id": 0, "fields": []}],
+                        "last-partition-id": 999,
+                        "default-sort-order-id": 0,
+                        "sort-orders": [{"order-id": 0, "fields": []}],
+                        "properties": {}
+                    }
+                }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let catalog = IcebergRestCatalogProvider::new(
+            "horizon".to_string(),
+            IcebergRestCatalogOptions {
+                credentials: Arc::new(sail_catalog::credentials::EmptyCatalogCredentials),
+                properties: HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.uri())]),
+                sigv4: None,
+                vended_credentials: false,
+            },
+        )
+        .unwrap();
+
+        let namespace = Namespace::try_from(vec!["PUBLIC".to_string()]).unwrap();
+        let context =
+            sail_common_datafusion::catalog::LakehouseExecutionContext::catalog_table_context(
+                sail_common_datafusion::catalog::CatalogProviderId("horizon".to_string()),
+                vec![
+                    "horizon".to_string(),
+                    "PUBLIC".to_string(),
+                    "TEST_TABLE".to_string(),
+                ],
+                sail_common_datafusion::catalog::CatalogTableIdentity {
+                    table_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+                    table_uri: Some("s3://bucket/table".to_string()),
+                },
+                sail_common_datafusion::catalog::LakehouseOperation::Write,
+                sail_common_datafusion::catalog::LakehouseFormat::Iceberg,
+                sail_common_datafusion::catalog::LakehouseAuthority::CatalogAuthoritative {
+                    lifecycle: sail_common_datafusion::catalog::TableLifecycle::Managed,
+                    pointer: sail_common_datafusion::catalog::MetadataPointerAuthority::IcebergRest,
+                    commit: sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit,
+                },
+                ScanAuthority::ClientLakeSource,
+            );
+        let outcome = catalog
+            .commit_lakehouse_table(
+                &namespace,
+                "TEST_TABLE",
+                LakehouseCommitRequest {
+                    context,
+                    format: "iceberg".to_string(),
+                    requirements: vec![serde_json::json!({
+                        "type": "assert-ref-snapshot-id",
+                        "ref": "main",
+                        "snapshot-id": null
+                    })],
+                    updates: vec![serde_json::json!({
+                        "action": "set-properties",
+                        "updates": {"k": "v"}
+                    })],
+                    payload: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, LakehouseCommitOutcome::Committed { .. }));
+        assert_eq!(commit_saw_content_length.load(Ordering::SeqCst), 1);
+        assert_eq!(commit_saw_chunked.load(Ordering::SeqCst), 0);
     }
 }

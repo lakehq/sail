@@ -410,7 +410,7 @@ fn iceberg_rest_credentials(
     }
 
     match (auth.oauth_client_id, auth.oauth_client_secret) {
-        (Some(client_id), Some(client_secret)) => {
+        (client_id, Some(client_secret)) => {
             if has_bearer {
                 return Err(CatalogError::InvalidArgument(
                     "Iceberg REST catalog OAuth options cannot be combined with \
@@ -422,7 +422,7 @@ fn iceberg_rest_credentials(
                 resolve_oauth_token_url(uri, auth.oauth_server_uri.map(String::as_str))?;
             let credentials = OAuthCatalogCredentials::try_new(OAuthOptions {
                 token_url,
-                client_id: client_id.clone(),
+                client_id: client_id.cloned(),
                 client_secret: client_secret.clone(),
                 scope: auth.oauth_scope.cloned(),
                 audience: auth.oauth_audience.cloned(),
@@ -430,22 +430,21 @@ fn iceberg_rest_credentials(
             })?;
             return Ok(Arc::new(credentials));
         }
+        (Some(_), None) => {
+            return Err(CatalogError::InvalidArgument(
+                "Iceberg REST catalog option 'oauth_client_id' requires \
+                 'oauth_client_secret'"
+                    .to_string(),
+            ));
+        }
         (None, None) => {
             if has_oauth_aux {
                 return Err(CatalogError::InvalidArgument(
                     "Iceberg REST catalog OAuth options ('oauth_server_uri', 'oauth_scope', \
-                     'oauth_audience', 'oauth_resource') require both 'oauth_client_id' and \
-                     'oauth_client_secret'"
+                     'oauth_audience', 'oauth_resource') require 'oauth_client_secret'"
                         .to_string(),
                 ));
             }
-        }
-        _ => {
-            return Err(CatalogError::InvalidArgument(
-                "Iceberg REST catalog options 'oauth_client_id' and 'oauth_client_secret' \
-                 must be set together"
-                    .to_string(),
-            ));
         }
     }
 
@@ -679,6 +678,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(credentials.scheme(), "Bearer");
+
+        let horizon_pat = SecretString::from("ver:1-hint:abc:secret-token".to_string());
+        let horizon_scope = "session:role:DATA_ENGINEER".to_string();
+        let secret_only = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                oauth_client_secret: Some(&horizon_pat),
+                oauth_scope: Some(&horizon_scope),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(secret_only.scheme(), "Bearer");
     }
 
     #[tokio::test]
@@ -699,7 +711,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(&missing_secret, CatalogError::InvalidArgument(msg) if msg.contains("must be set together")),
+            matches!(&missing_secret, CatalogError::InvalidArgument(msg) if msg.contains("requires 'oauth_client_secret'")),
             "unexpected error: {missing_secret:?}"
         );
 
@@ -712,7 +724,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(&orphan_server_uri, CatalogError::InvalidArgument(msg) if msg.contains("require both")),
+            matches!(&orphan_server_uri, CatalogError::InvalidArgument(msg) if msg.contains("require 'oauth_client_secret'")),
             "unexpected error: {orphan_server_uri:?}"
         );
 
@@ -731,6 +743,20 @@ mod tests {
             "unexpected error: {with_bearer:?}"
         );
 
+        let secret_only_with_bearer = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                bearer_access_token: Some(&token),
+                oauth_client_secret: Some(&client_secret),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&secret_only_with_bearer, CatalogError::InvalidArgument(msg) if msg.contains("cannot be combined")),
+            "unexpected error: {secret_only_with_bearer:?}"
+        );
+
         let with_basic = iceberg_rest_credentials(
             TEST_CATALOG_URI,
             IcebergRestAuthConfig {
@@ -745,6 +771,21 @@ mod tests {
         assert!(
             matches!(&with_basic, CatalogError::InvalidArgument(msg) if msg.contains("cannot be combined")),
             "unexpected error: {with_basic:?}"
+        );
+
+        let secret_only_with_basic = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                oauth_client_secret: Some(&client_secret),
+                username: Some(&username),
+                password: Some(&password),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&secret_only_with_basic, CatalogError::InvalidArgument(msg) if msg.contains("cannot be combined")),
+            "unexpected error: {secret_only_with_basic:?}"
         );
     }
 }

@@ -921,13 +921,14 @@ pub enum OneLakeApi {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IcebergRestOAuthConfig {
-    /// OAuth 2.0 client ID for the client credentials flow. Must be set
-    /// together with `oauth_client_secret` and cannot be combined with
-    /// bearer token or HTTP Basic options.
+    /// Optional OAuth 2.0 client ID for the client credentials flow. Requires
+    /// `oauth_client_secret`. Omit for secret-only OAuth endpoints such as
+    /// Snowflake Horizon Catalog.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth_client_id: Option<String>,
-    /// OAuth 2.0 client secret for the client credentials flow. Must be set
-    /// together with `oauth_client_id`.
+    /// OAuth 2.0 client secret for the client credentials flow, or a
+    /// secret-only credential such as a Snowflake Horizon Programmatic Access
+    /// Token. Cannot be combined with bearer token or HTTP Basic options.
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_optional_secret"

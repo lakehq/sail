@@ -32,7 +32,7 @@ const TOKEN_PARSE_ERROR_MESSAGE: &str = "Failed to parse OAuth token response";
 #[derive(Clone)]
 pub struct OAuthOptions {
     pub token_url: String,
-    pub client_id: String,
+    pub client_id: Option<String>,
     pub client_secret: SecretString,
     pub scope: Option<String>,
     pub audience: Option<String>,
@@ -229,7 +229,11 @@ impl OAuthCatalogCredentials {
             ))
         })?;
         validate_http_url(&parsed, "oauth_server_uri")?;
-        if options.client_id.trim().is_empty() {
+        if options
+            .client_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
             return Err(CatalogError::InvalidArgument(
                 "Iceberg REST catalog option 'oauth_client_id' must not be empty".to_string(),
             ));
@@ -261,11 +265,11 @@ impl OAuthCatalogCredentials {
     async fn fetch_token(&self) -> CatalogResult<(String, Option<Instant>)> {
         let secret = self.options.client_secret.expose_secret();
         let secrets = [secret];
-        let mut params = vec![
-            ("grant_type", "client_credentials"),
-            ("client_id", self.options.client_id.as_str()),
-            ("client_secret", secret),
-        ];
+        let mut params = vec![("grant_type", "client_credentials")];
+        if let Some(client_id) = self.options.client_id.as_deref() {
+            params.push(("client_id", client_id));
+        }
+        params.push(("client_secret", secret));
         if let Some(scope) = self
             .options
             .scope
@@ -502,7 +506,7 @@ mod tests {
     fn test_options(token_url: String) -> OAuthOptions {
         OAuthOptions {
             token_url,
-            client_id: "test-client".to_string(),
+            client_id: Some("test-client".to_string()),
             client_secret: SecretString::from("test-secret-12345".to_string()),
             scope: None,
             audience: None,
@@ -576,7 +580,7 @@ mod tests {
     fn debug_output_redacts_secrets_and_url_userinfo() {
         let options = OAuthOptions {
             token_url: "https://user:urlpass@idp.example.com/token?api_key=querysecret".to_string(),
-            client_id: "my-client".to_string(),
+            client_id: Some("my-client".to_string()),
             client_secret: SecretString::from("my-super-secret".to_string()),
             scope: Some("catalog".to_string()),
             audience: None,
@@ -859,5 +863,67 @@ mod tests {
             empty_creds.retrieve().await,
             Err(CatalogError::External(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn secret_only_oauth_omits_client_id_and_preserves_colons() {
+        let server = MockServer::start().await;
+        let saw_client_id = Arc::new(AtomicUsize::new(0));
+        let saw_client_id_clone = saw_client_id.clone();
+        Mock::given(method("POST"))
+            .and(path("/polaris/api/catalog/v1/oauth/tokens"))
+            .and(header("accept", "application/json"))
+            .and(body_string_contains("grant_type=client_credentials"))
+            .and(body_string_contains(
+                "client_secret=ver%3A1-hint%3Aabc%3Apat-secret",
+            ))
+            .and(body_string_contains("scope=session%3Arole%3ADATA_ENGINEER"))
+            .respond_with(move |req: &Request| {
+                let body = std::str::from_utf8(&req.body).unwrap_or("");
+                if body.contains("client_id=") {
+                    saw_client_id_clone.fetch_add(1, Ordering::SeqCst);
+                }
+                assert!(req.headers.contains_key("content-length"));
+                assert!(!req.headers.contains_key("transfer-encoding"));
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "horizon-tok-1",
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let options = OAuthOptions {
+            token_url: resolve_oauth_token_url(
+                &format!("{}/polaris/api/catalog", server.uri()),
+                None,
+            )
+            .unwrap(),
+            client_id: None,
+            client_secret: SecretString::from("ver:1-hint:abc:pat-secret".to_string()),
+            scope: Some("session:role:DATA_ENGINEER".to_string()),
+            audience: None,
+            resource: None,
+        };
+        let credentials = OAuthCatalogCredentials::try_new(options).unwrap();
+        let debug = format!("{credentials:?}");
+        assert!(!debug.contains("pat-secret"), "{debug}");
+        assert_eq!(
+            credentials.retrieve().await.unwrap(),
+            Some("horizon-tok-1".to_string())
+        );
+        assert_eq!(saw_client_id.load(Ordering::SeqCst), 0);
+
+        let blank_id = OAuthCatalogCredentials::try_new(OAuthOptions {
+            token_url: format!("{}/polaris/api/catalog/v1/oauth/tokens", server.uri()),
+            client_id: Some("   ".to_string()),
+            client_secret: SecretString::from("pat-secret".to_string()),
+            scope: None,
+            audience: None,
+            resource: None,
+        });
+        assert!(matches!(blank_id, Err(CatalogError::InvalidArgument(_))));
     }
 }

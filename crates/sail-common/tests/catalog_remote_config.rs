@@ -342,4 +342,51 @@ fn test_iceberg_rest_oauth_config_deserializes_and_redacts_secret() {
     .unwrap_err();
     assert!(unknown_catalog_err.to_string().contains("unknown field"));
     assert!(unknown_catalog_err.to_string().contains("bogus_option"));
+
+    let secret_only: CatalogType = toml::from_str(
+        r#"
+            type = "iceberg-rest"
+            name = "horizon"
+            uri = "https://org-acct.snowflakecomputing.com/polaris/api/catalog"
+            warehouse = "ICEBERG_TEST_DB"
+            oauth_client_secret = "ver:1-hint:abc:secret-pat"
+            oauth_scope = "session:role:DATA_ENGINEER"
+            vended_credentials = true
+        "#,
+    )
+    .expect("secret-only OAuth Iceberg REST config should deserialize from TOML");
+
+    match &secret_only {
+        CatalogType::IcebergRest {
+            oauth,
+            warehouse,
+            vended_credentials,
+            ..
+        } => {
+            assert_eq!(warehouse.as_deref(), Some("ICEBERG_TEST_DB"));
+            assert_eq!(oauth.oauth_client_id, None);
+            assert_eq!(
+                oauth
+                    .oauth_client_secret
+                    .as_ref()
+                    .map(ExposeSecret::expose_secret),
+                Some("ver:1-hint:abc:secret-pat")
+            );
+            assert_eq!(
+                oauth.oauth_scope.as_deref(),
+                Some("session:role:DATA_ENGINEER")
+            );
+            assert!(*vended_credentials);
+        }
+        other => panic!("unexpected catalog type: {other:?}"),
+    }
+
+    let serialized_secret_only =
+        toml::Table::try_from(&secret_only).expect("secret-only config should serialize to TOML");
+    assert_eq!(
+        serialized_secret_only.get("oauth_client_secret"),
+        Some(&toml::Value::String("[REDACTED]".to_string()))
+    );
+    assert!(!serialized_secret_only.contains_key("oauth_client_id"));
+    assert!(!serialized_secret_only.to_string().contains("secret-pat"));
 }

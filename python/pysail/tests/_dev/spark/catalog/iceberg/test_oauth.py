@@ -50,6 +50,8 @@ class _CatalogRequest:
     method: str
     path: str
     authorization: str | None
+    content_length: str | None = None
+    transfer_encoding: str | None = None
 
 
 class _MockOAuthServer:
@@ -156,7 +158,16 @@ class _OAuthCatalogProxy:
                     return
 
                 auth = self.headers.get("Authorization")
-                if not parent.record_and_validate_catalog_request(self.command, self.path, req_path, auth):
+                content_length = self.headers.get("Content-Length")
+                transfer_encoding = self.headers.get("Transfer-Encoding")
+                if not parent.record_and_validate_catalog_request(
+                    self.command,
+                    self.path,
+                    req_path,
+                    auth,
+                    content_length=content_length,
+                    transfer_encoding=transfer_encoding,
+                ):
                     payload = json.dumps(
                         {
                             "error": {
@@ -217,9 +228,20 @@ class _OAuthCatalogProxy:
         raw_path: str,
         req_path: str,
         auth: str | None,
+        *,
+        content_length: str | None = None,
+        transfer_encoding: str | None = None,
     ) -> bool:
         with self._lock:
-            self.catalog_requests.append(_CatalogRequest(command, raw_path, auth))
+            self.catalog_requests.append(
+                _CatalogRequest(
+                    command,
+                    raw_path,
+                    auth,
+                    content_length=content_length,
+                    transfer_encoding=transfer_encoding,
+                )
+            )
         return self._validate_bearer(command, req_path, auth)
 
     @property
@@ -665,11 +687,79 @@ def test_iceberg_deprecated_oauth_access_token_alias(
         proxy.close()
 
 
+def test_iceberg_oauth_secret_only_horizon_style(
+    warm_iceberg_rest_endpoint: str,
+    seaweedfs_host_endpoint: str,
+) -> None:
+    """Secret-only OAuth (Horizon PAT style) omits client_id, preserves colons, and sends Content-Length commits."""
+    pat_secret = "ver:1-hint:abc:horizon-pat-secret"
+    expected_scope = "session:role:DATA_ENGINEER"
+    issued_token = "horizon-access-token-1"
+
+    def _issue_token(req: _OAuthTokenRequest) -> tuple[int, str, bytes, dict[str, str]]:
+        assert req.form.get("grant_type") == "client_credentials"
+        assert "client_id" not in req.form
+        assert req.form.get("client_secret") == pat_secret
+        assert req.form.get("scope") == expected_scope
+        assert "content-length" in req.headers
+        assert "transfer-encoding" not in req.headers
+        payload = json.dumps(
+            {
+                "access_token": issued_token,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }
+        ).encode("utf-8")
+        return 200, "application/json", payload, {}
+
+    proxy = _OAuthCatalogProxy(
+        warm_iceberg_rest_endpoint,
+        token_handler=_issue_token,
+        validate_bearer=lambda _m, _p, auth: auth == f"Bearer {issued_token}",
+    )
+    ns = f"HORIZON_NS_{uuid.uuid4().hex[:8].upper()}"
+    table = f"sail.{ns}.TEST_TABLE"
+    try:
+        catalog_list = (
+            f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", '
+            f'oauth_client_secret="{pat_secret}", oauth_scope="{expected_scope}"}}]'
+        )
+        with (
+            isolated_spark_connect_server(mode="local", envs=_s3_envs(seaweedfs_host_endpoint, catalog_list)) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            try:
+                spark.sql(f"CREATE NAMESPACE sail.{ns}")
+                spark.sql(f"CREATE TABLE {table} (id INT, name STRING) USING iceberg")
+                spark.sql(f"INSERT INTO {table} VALUES (1, 'alpha'), (2, 'beta')")  # noqa: S608
+                rows = [
+                    (r.id, r.name)
+                    for r in spark.sql(f"SELECT id, name FROM {table} ORDER BY id").collect()  # noqa: S608
+                ]
+                assert rows == [(1, "alpha"), (2, "beta")]
+
+                assert len(proxy.oauth_requests) == 1
+                post_requests = [r for r in proxy.catalog_requests if r.method == "POST"]
+                assert post_requests
+                assert all(r.content_length is not None and r.transfer_encoding is None for r in post_requests), (
+                    post_requests
+                )
+            finally:
+                spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns} CASCADE")
+    finally:
+        proxy.close()
+
+
 @pytest.mark.parametrize(
     ("extra_options", "expected_pattern"),
     [
-        ('oauth_client_id="only-id"', r"must be set together"),
-        ('oauth_server_uri="https://auth.example.com/token"', r"require both"),
+        ('oauth_client_id="only-id"', r"requires 'oauth_client_secret'"),
+        ('oauth_server_uri="https://auth.example.com/token"', r"require 'oauth_client_secret'"),
+        (
+            'oauth_client_secret="pat-only", bearer_access_token="tok"',
+            r"cannot be combined",
+        ),
         (
             'oauth_client_id="cid", oauth_client_secret="csec", oauth_access_token="legacy"',
             r"cannot be combined",
