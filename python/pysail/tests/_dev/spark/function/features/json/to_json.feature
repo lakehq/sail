@@ -301,3 +301,17 @@ Feature: to_json
       Then query result
         | arr_result     | map_result               |
         | [-0.50,12.50]  | {"-0.50":12.500000000}   |
+
+    Scenario: to_json uses Spark scientific notation for small DECIMAL values
+      When query
+        """
+        SELECT
+          to_json(named_struct('d', CAST(0 AS DECIMAL(10, 6)))) AS zero_s6,
+          to_json(named_struct('d', CAST(0 AS DECIMAL(10, 9)))) AS zero_s9,
+          to_json(named_struct('d', CAST('0.000000001' AS DECIMAL(10, 9)))) AS one_s9,
+          to_json(named_struct('d', CAST('0.00000123' AS DECIMAL(10, 8)))) AS plain_boundary,
+          to_json(named_struct('d', CAST('-0.000000123' AS DECIMAL(10, 9)))) AS sci_neg
+        """
+      Then query result
+        | zero_s6        | zero_s9    | one_s9     | plain_boundary   | sci_neg        |
+        | {"d":0.000000} | {"d":0E-9} | {"d":1E-9} | {"d":0.00000123} | {"d":-1.23E-7} |

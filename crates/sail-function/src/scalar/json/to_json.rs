@@ -660,27 +660,37 @@ fn format_date(days: i32, format: &DateTimeFormat) -> String {
         .unwrap_or_else(|| days.to_string())
 }
 
+/// Formats a DECIMAL value using Java `BigDecimal.toString()` rules (matching Spark's
+/// `JacksonGenerator`): plain fixed-point notation when `scale >= 0` and the adjusted
+/// exponent `(digits.len() - 1) - scale >= -6`; scientific notation (`E`) otherwise
+/// (including negative scales, which always use `E+`).
 fn format_decimal(value: i128, scale: i8) -> String {
     let sign = if value < 0 { "-" } else { "" };
     let digits = value.unsigned_abs().to_string();
+    let adjusted = (digits.len() as i64 - 1) - i64::from(scale);
 
-    if scale == 0 {
-        return format!("{sign}{digits}");
-    }
-    if scale < 0 {
-        if value == 0 {
-            return "0".to_string();
+    if scale >= 0 && adjusted >= -6 {
+        if scale == 0 {
+            return format!("{sign}{digits}");
         }
-        let zeros = i32::from(scale).unsigned_abs() as usize;
-        return format!("{sign}{digits}{}", "0".repeat(zeros));
-    }
-
-    let scale = scale as usize;
-    if digits.len() <= scale {
-        format!("{sign}0.{}{digits}", "0".repeat(scale - digits.len()))
+        let scale = scale as usize;
+        if digits.len() <= scale {
+            format!("{sign}0.{}{digits}", "0".repeat(scale - digits.len()))
+        } else {
+            let split = digits.len() - scale;
+            format!("{sign}{}.{}", &digits[..split], &digits[split..])
+        }
     } else {
-        let split = digits.len() - scale;
-        format!("{sign}{}.{}", &digits[..split], &digits[split..])
+        let exp_sign = if adjusted >= 0 { "+" } else { "" };
+        if digits.len() == 1 {
+            format!("{sign}{digits}E{exp_sign}{adjusted}")
+        } else {
+            format!(
+                "{sign}{}.{}E{exp_sign}{adjusted}",
+                &digits[..1],
+                &digits[1..]
+            )
+        }
     }
 }
 
@@ -896,9 +906,24 @@ mod tests {
         );
         assert_eq!(format_decimal(-42, 0), "-42");
         assert_eq!(format_decimal(0, 0), "0");
-        assert_eq!(format_decimal(5, -2), "500");
-        assert_eq!(format_decimal(-5, -2), "-500");
-        assert_eq!(format_decimal(0, -2), "0");
+        // Boundary around adjusted exponent = -6 (Java BigDecimal.toString() rule)
+        assert_eq!(format_decimal(0, 6), "0.000000");
+        assert_eq!(format_decimal(0, 7), "0E-7");
+        assert_eq!(format_decimal(0, 9), "0E-9");
+        assert_eq!(format_decimal(1, 6), "0.000001");
+        assert_eq!(format_decimal(1, 7), "1E-7");
+        assert_eq!(format_decimal(1, 9), "1E-9");
+        assert_eq!(format_decimal(-1, 9), "-1E-9");
+        assert_eq!(format_decimal(123, 8), "0.00000123");
+        assert_eq!(format_decimal(10, 8), "1.0E-7");
+        assert_eq!(format_decimal(123, 9), "1.23E-7");
+        assert_eq!(format_decimal(-123, 9), "-1.23E-7");
+        assert_eq!(format_decimal(1, 38), "1E-38");
+        // Negative scale uses scientific notation with E+
+        assert_eq!(format_decimal(5, -2), "5E+2");
+        assert_eq!(format_decimal(-5, -2), "-5E+2");
+        assert_eq!(format_decimal(123, -2), "1.23E+4");
+        assert_eq!(format_decimal(0, -2), "0E+2");
         assert_eq!(
             format_decimal(i128::MAX, 38),
             "1.70141183460469231731687303715884105727"
@@ -975,6 +1000,22 @@ mod tests {
             json_string(&map_to_json(&map_arr, 0, &ToJsonOptions::default())?)?,
             r#"{"-0.50":12.500000000}"#
         );
+
+        // Small decimals requiring Java BigDecimal scientific notation
+        let sci_col = Arc::new(
+            Decimal128Array::from(vec![Some(0_i128), Some(1_i128), Some(-123_i128)])
+                .with_precision_and_scale(10, 9)?,
+        );
+        let sci_struct = StructArray::try_new(
+            Fields::from(vec![Field::new("d", sci_col.data_type().clone(), true)]),
+            vec![sci_col as ArrayRef],
+            None,
+        )?;
+        let sci_expected = [r#"{"d":0E-9}"#, r#"{"d":1E-9}"#, r#"{"d":-1.23E-7}"#];
+        for (i, exp) in sci_expected.iter().enumerate() {
+            let val = struct_to_json(&sci_struct, i, &ToJsonOptions::default())?;
+            assert_eq!(json_string(&val)?, *exp);
+        }
         Ok(())
     }
 }
