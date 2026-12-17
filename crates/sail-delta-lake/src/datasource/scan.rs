@@ -816,7 +816,8 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
     for field in file_schema.fields() {
         let field_name = field.name();
         let bound = |value| {
-            if stats.tight_bounds {
+            // Even a tight Delta string bound may be a truncated prefix or a padded maximum.
+            if stats.tight_bounds && !field.data_type().is_string() {
                 Precision::Exact(value)
             } else {
                 Precision::Inexact(value)
@@ -1142,6 +1143,30 @@ mod tests {
             rewrite_data_file_location(&root, "file:///source/a.parquet").unwrap(),
             Path::from("source/a.parquet")
         );
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used)]
+    fn string_prefix_bounds_are_inexact_even_without_deletions() {
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+        let add = Add {
+            stats: Some(
+                r#"{"numRecords":1,"minValues":{"s":"ab"},"maxValues":{"s":"ab\u007f"},"nullCount":{"s":0}}"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let stats = stats_for_add(&add, &schema).unwrap().unwrap();
+        let column = &stats.column_statistics[0];
+        assert_eq!(
+            column.min_value,
+            Precision::Inexact(ScalarValue::from("ab"))
+        );
+        assert_eq!(
+            column.max_value,
+            Precision::Inexact(ScalarValue::from("ab\x7f"))
+        );
+        assert_eq!(column.null_count, Precision::Exact(0));
     }
 
     #[test]

@@ -783,6 +783,13 @@ impl DeltaWriterExec {
                 stats_excluded_columns,
                 variant_shredding,
             )
+            .with_parquet_settings(
+                options.writer_version(&table_properties)?,
+                crate::writer::stats::string_prefix_length(
+                    &table_properties,
+                    options.session_string_prefix_length.as_deref(),
+                )?,
+            )
             .with_materialized_partition_columns(materialize_partitions)
             .with_selected_stats_columns(selected_stats_columns);
 

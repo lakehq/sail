@@ -31,7 +31,7 @@ use object_store::path::Path;
 use parquet::arrow::AsyncArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
 use partitioning::partition_ranges;
 use sail_common::utils::hive_partition::escape_path_name;
@@ -92,6 +92,7 @@ pub struct WriterConfig {
     pub write_batch_size: usize,
     /// Number of indexed columns for statistics
     pub num_indexed_cols: DataSkippingNumIndexedCols,
+    pub string_prefix_length: usize,
     /// Specific columns to collect stats from (overrides `num_indexed_cols`)
     pub stats_columns: Option<Vec<ColumnName>>,
     /// Pre-computed Delta-schema-level physical stats columns and min/max eligibility.
@@ -132,11 +133,34 @@ impl WriterConfig {
             target_file_size,
             write_batch_size,
             num_indexed_cols,
+            string_prefix_length: stats::DEFAULT_STRING_PREFIX_LENGTH,
             stats_columns,
             selected_stats_columns: None,
             stats_excluded_columns,
             variant_shredding,
         }
+    }
+
+    pub(crate) fn with_parquet_settings(
+        mut self,
+        version: WriterVersion,
+        string_prefix_length: usize,
+    ) -> Self {
+        self.string_prefix_length = string_prefix_length;
+        // Delta derives its bounds from the footer. Preserve up to two prefixes
+        // of UTF-16 units (at most 3 UTF-8 bytes each) and a lookahead character.
+        let limit = string_prefix_length.saturating_mul(6).saturating_add(4);
+        let truncate = self
+            .writer_properties
+            .statistics_truncate_length()
+            .map(|n| n.max(limit));
+        self.writer_properties = self
+            .writer_properties
+            .into_builder()
+            .set_writer_version(version)
+            .set_statistics_truncate_length(truncate)
+            .build();
+        self
     }
 
     /// Configure pre-computed Delta physical statistics columns and min/max eligibility.
@@ -360,6 +384,7 @@ impl DeltaWriter {
             self.config.stats_columns.clone(),
             self.config.stats_excluded_columns.clone(),
         )?;
+        writer.string_prefix_length = self.config.string_prefix_length;
         if let Some(selected_stats_columns) = self.config.selected_stats_columns.clone() {
             writer = writer.with_selected_stats_columns(selected_stats_columns);
         }
@@ -439,6 +464,7 @@ pub struct PartitionWriter {
     part_counter: usize,
     files_written: Vec<Add>,
     num_indexed_cols: DataSkippingNumIndexedCols,
+    string_prefix_length: usize,
     stats_columns: Option<Vec<ColumnName>>,
     selected_stats_columns: Option<Vec<SelectedStatsColumn>>,
     stats_excluded_columns: HashSet<String>,
@@ -470,6 +496,7 @@ impl PartitionWriter {
             part_counter: 0,
             files_written: Vec::new(),
             num_indexed_cols,
+            string_prefix_length: stats::DEFAULT_STRING_PREFIX_LENGTH,
             stats_columns,
             selected_stats_columns: None,
             stats_excluded_columns,
@@ -942,6 +969,7 @@ impl PartitionWriter {
     ) -> Result<Add, DeltaTableError> {
         let selection = StatsSelection {
             num_indexed_cols: self.num_indexed_cols,
+            string_prefix_length: self.string_prefix_length,
             stats_columns: &self.stats_columns,
             selected_stats_columns: self.selected_stats_columns.as_deref(),
             stats_excluded_columns: &self.stats_excluded_columns,

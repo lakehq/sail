@@ -3186,6 +3186,9 @@ fn delta_create_table_metadata_configuration(
     let mut configuration = canonicalize_and_validate_table_properties(
         options.into_iter().filter_map(|(key, value)| {
             let opt_key = key.strip_prefix("option.")?;
+            if opt_key.eq_ignore_ascii_case(crate::options::PARQUET_WRITER_VERSION) {
+                return Some((crate::options::PARQUET_WRITER_VERSION.to_string(), value));
+            }
             let routed = route_table_property_key(opt_key).or_else(|| {
                 required_properties
                     .keys()
@@ -3195,6 +3198,14 @@ fn delta_create_table_metadata_configuration(
             Some((routed, value))
         }),
     )?;
+    // CREATE TABLE records the original OPTIONS key alongside the writer property.
+    // A CTAS writer option only applies to the initial write.
+    if let Some(value) = configuration.get(crate::options::PARQUET_WRITER_VERSION) {
+        configuration.insert(
+            format!("option.{}", crate::options::PARQUET_WRITER_VERSION),
+            value.clone(),
+        );
+    }
     merge_explicit_table_properties(
         &mut configuration,
         canonicalize_and_validate_table_properties(properties)?,
