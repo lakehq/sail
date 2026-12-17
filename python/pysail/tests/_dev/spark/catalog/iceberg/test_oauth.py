@@ -720,13 +720,7 @@ def test_iceberg_oauth_secret_only_horizon_style(
     expected_scope = "session:role:DATA_ENGINEER"
     issued_token = "horizon-access-token-1"
 
-    def _issue_token(req: _OAuthTokenRequest) -> tuple[int, str, bytes, dict[str, str]]:
-        assert req.form.get("grant_type") == "client_credentials"
-        assert "client_id" not in req.form
-        assert req.form.get("client_secret") == pat_secret
-        assert req.form.get("scope") == expected_scope
-        assert "content-length" in req.headers
-        assert "transfer-encoding" not in req.headers
+    def _issue_token(_req: _OAuthTokenRequest) -> tuple[int, str, bytes, dict[str, str]]:
         payload = json.dumps(
             {
                 "access_token": issued_token,
@@ -764,6 +758,14 @@ def test_iceberg_oauth_secret_only_horizon_style(
                 assert rows == [(1, "alpha"), (2, "beta")]
 
                 assert len(proxy.oauth_requests) == 1
+                oauth_req = proxy.oauth_requests[0]
+                assert oauth_req.form == {
+                    "grant_type": "client_credentials",
+                    "client_secret": pat_secret,
+                    "scope": expected_scope,
+                }
+                assert "content-length" in oauth_req.headers
+                assert "transfer-encoding" not in oauth_req.headers
                 post_requests = [r for r in proxy.catalog_requests if r.method == "POST"]
                 assert post_requests
                 assert all(r.content_length is not None and r.transfer_encoding is None for r in post_requests), (

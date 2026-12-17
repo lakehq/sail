@@ -592,7 +592,7 @@ fn form_urlencoded_decode(raw: &str) -> String {
         .into_owned()
 }
 
-fn is_sensitive_query_param(key: &str) -> bool {
+pub fn is_sensitive_query_param(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
     if matches!(
         lower.as_str(),

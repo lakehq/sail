@@ -5,14 +5,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use percent_encoding::percent_decode_str;
 use reqwest::header::{ACCEPT, HeaderValue, USER_AGENT};
 use reqwest::{Client, Method, Response, StatusCode};
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::openapi::{
-    PreparedErrorResponse, REDACTED, SensitiveSecret, extend_raw_secrets, extend_url_secrets,
-    non_empty_json_str, prepare_error_response, read_error_body, sanitize_reqwest_error,
-    sanitize_url, scrub_text_with_secrets, truncate_error_message,
+    PreparedErrorResponse, REDACTED, SensitiveSecret, collect_request_secrets, extend_raw_secrets,
+    extend_url_secrets, finalize_secrets, is_sensitive_query_param, non_empty_json_str,
+    prepare_error_response, read_error_body, sanitize_reqwest_error, sanitize_url,
+    scrub_text_with_secrets, truncate_error_message,
 };
 use sail_common::utils::http::SAIL_USER_AGENT;
 use secrecy::{ExposeSecret, SecretString};
@@ -190,7 +192,10 @@ impl TokenCache {
                     && let Some(expiry) = cached.expires_at
                     && now < expiry
                 {
-                    cached.refresh_at = Some((now + REFRESH_RETRY_DELAY).min(expiry));
+                    let retry_at = now
+                        .checked_add(REFRESH_RETRY_DELAY)
+                        .map_or(expiry, |retry_at| retry_at.min(expiry));
+                    cached.refresh_at = Some(retry_at);
                     return Ok(cached.token.clone());
                 }
                 return Err(error);
@@ -330,18 +335,26 @@ impl OAuthCatalogCredentials {
         }
 
         let started_at = Instant::now();
-        let response = self
+        let request = self
             .client
             .request(Method::POST, &self.options.token_url)
             .header(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_JSON))
             .header(USER_AGENT, HeaderValue::from_static(SAIL_USER_AGENT))
             .form(&params)
-            .send()
-            .await
-            .map_err(|e| token_request_error(e, &self.options.token_url, &secrets))?;
+            .build()
+            .map_err(|e| token_request_error(e, &self.options.token_url, &secrets, &[]))?;
+        let request_secrets = collect_request_secrets(&request);
+        let response = self.client.execute(request).await.map_err(|e| {
+            token_request_error(e, &self.options.token_url, &secrets, &request_secrets)
+        })?;
 
-        let token_response =
-            parse_token_response(response, &self.options.token_url, &secrets).await?;
+        let token_response = parse_token_response(
+            response,
+            &self.options.token_url,
+            &secrets,
+            &request_secrets,
+        )
+        .await?;
 
         if token_response.access_token.trim().is_empty() {
             return Err(CatalogError::External(
@@ -386,13 +399,91 @@ impl CatalogCredentials for OAuthCatalogCredentials {
     }
 }
 
-fn collect_oauth_secrets(endpoints: &[&str], raw_secrets: &[&str]) -> Vec<SensitiveSecret> {
-    let mut secrets = Vec::new();
+fn collect_oauth_secrets(
+    endpoints: &[&str],
+    raw_secrets: &[&str],
+    request_secrets: &[SensitiveSecret],
+) -> Vec<SensitiveSecret> {
+    let mut secrets = request_secrets.to_vec();
     for &endpoint in endpoints {
         extend_url_secrets(endpoint, &mut secrets);
     }
     extend_raw_secrets(raw_secrets, &mut secrets);
+    finalize_secrets(&mut secrets);
     secrets
+}
+
+fn form_urlencoded_decode(raw: &str) -> String {
+    let plus_replaced = raw.replace('+', " ");
+    percent_decode_str(&plus_replaced)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+fn can_safely_scrub_raw_secret(raw: &str) -> bool {
+    if raw.is_empty() {
+        return true;
+    }
+    if SensitiveSecret::standalone(raw).is_none() {
+        return false;
+    }
+    if let Ok(decoded) = percent_decode_str(raw).decode_utf8()
+        && !decoded.is_empty()
+        && SensitiveSecret::standalone(decoded.as_ref()).is_none()
+    {
+        return false;
+    }
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && trimmed != raw {
+        if SensitiveSecret::standalone(trimmed).is_none() {
+            return false;
+        }
+        if let Ok(decoded) = percent_decode_str(trimmed).decode_utf8()
+            && !decoded.is_empty()
+            && SensitiveSecret::standalone(decoded.as_ref()).is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn can_safely_scrub_url_secrets(endpoint: &str) -> bool {
+    let Ok(url) = Url::parse(endpoint) else {
+        return true;
+    };
+    if !can_safely_scrub_raw_secret(url.username()) {
+        return false;
+    }
+    if let Some(password) = url.password()
+        && !can_safely_scrub_raw_secret(password)
+    {
+        return false;
+    }
+    if let Some(query) = url.query() {
+        for segment in query.split('&') {
+            let Some((raw_key, raw_val)) = segment.split_once('=') else {
+                continue;
+            };
+            let key_decoded = form_urlencoded_decode(raw_key);
+            if !is_sensitive_query_param(&key_decoded) && !is_sensitive_query_param(raw_key) {
+                continue;
+            }
+            if !can_safely_scrub_raw_secret(raw_val) {
+                return false;
+            }
+            let form_decoded = form_urlencoded_decode(raw_val);
+            if !form_decoded.is_empty() && SensitiveSecret::standalone(&form_decoded).is_none() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn can_safely_scrub_oauth_secrets(endpoints: &[&str], raw_secrets: &[&str]) -> bool {
+    raw_secrets.iter().all(|s| can_safely_scrub_raw_secret(s))
+        && endpoints.iter().all(|e| can_safely_scrub_url_secrets(e))
 }
 
 fn replace_unsanitized_endpoints(text: &str, endpoints: &[&str]) -> String {
@@ -406,9 +497,14 @@ fn replace_unsanitized_endpoints(text: &str, endpoints: &[&str]) -> String {
     sanitized
 }
 
-fn scrub_oauth_text(text: &str, endpoints: &[&str], raw_secrets: &[&str]) -> String {
+fn scrub_oauth_text(
+    text: &str,
+    endpoints: &[&str],
+    raw_secrets: &[&str],
+    request_secrets: &[SensitiveSecret],
+) -> String {
     let scrubbed = replace_unsanitized_endpoints(text, endpoints);
-    let secrets = collect_oauth_secrets(endpoints, raw_secrets);
+    let secrets = collect_oauth_secrets(endpoints, raw_secrets, request_secrets);
     let scrubbed = scrub_text_with_secrets(&scrubbed, &secrets);
     truncate_error_message(&scrubbed)
 }
@@ -448,10 +544,16 @@ fn token_request_error(
     error: reqwest::Error,
     endpoint_url: &str,
     raw_secrets: &[&str],
+    request_secrets: &[SensitiveSecret],
 ) -> TokenFetchError {
     let transient = error.is_timeout() || error.is_connect() || error.is_request();
     let error = sanitize_reqwest_error(error);
-    let message = scrub_oauth_text(&error.to_string(), &[endpoint_url], raw_secrets);
+    let message = scrub_oauth_text(
+        &error.to_string(),
+        &[endpoint_url],
+        raw_secrets,
+        request_secrets,
+    );
     let error = CatalogError::External(format!("Failed to fetch OAuth token: {message}"));
     if transient {
         TokenFetchError::Transient(error)
@@ -464,11 +566,12 @@ async fn read_bounded_body(
     mut response: Response,
     endpoints: &[&str],
     raw_secrets: &[&str],
+    request_secrets: &[SensitiveSecret],
 ) -> Result<Vec<u8>, TokenFetchError> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| {
         let e = sanitize_reqwest_error(e);
-        let message = scrub_oauth_text(&e.to_string(), endpoints, raw_secrets);
+        let message = scrub_oauth_text(&e.to_string(), endpoints, raw_secrets, request_secrets);
         TokenFetchError::Transient(CatalogError::External(format!(
             "Failed to read OAuth token response: {message}"
         )))
@@ -488,6 +591,7 @@ async fn parse_token_response(
     response: Response,
     endpoint_url: &str,
     raw_secrets: &[&str],
+    request_secrets: &[SensitiveSecret],
 ) -> Result<OAuthTokenResponse, TokenFetchError> {
     let status = response.status();
     let response_url = response.url().as_str().to_string();
@@ -495,12 +599,9 @@ async fn parse_token_response(
     if !status.is_success() {
         // The shared scrubber skips short standalone secrets. In that case no
         // server-supplied text is safe to include, even the OAuth error code.
-        let summary = if raw_secrets
-            .iter()
-            .all(|s| SensitiveSecret::standalone(*s).is_some())
-        {
+        let summary = if can_safely_scrub_oauth_secrets(&endpoints, raw_secrets) {
             let body = read_error_body(response).await;
-            let secrets = collect_oauth_secrets(&endpoints, raw_secrets);
+            let secrets = collect_oauth_secrets(&endpoints, raw_secrets, request_secrets);
             let prepared = prepare_error_response(&body, false, &secrets);
             format_oauth_error_summary(&prepared, &endpoints)
         } else {
@@ -514,6 +615,7 @@ async fn parse_token_response(
             StatusCode::UNAUTHORIZED => CatalogError::Unauthorized(detail),
             StatusCode::FORBIDDEN => CatalogError::Forbidden(detail),
             StatusCode::TOO_MANY_REQUESTS => CatalogError::RateLimited(detail),
+            StatusCode::REQUEST_TIMEOUT => CatalogError::External(detail),
             status if status.is_client_error() => CatalogError::InvalidArgument(detail),
             _ => CatalogError::External(detail),
         };
@@ -531,7 +633,7 @@ async fn parse_token_response(
         );
     }
 
-    let bytes = read_bounded_body(response, &endpoints, raw_secrets).await?;
+    let bytes = read_bounded_body(response, &endpoints, raw_secrets, request_secrets).await?;
     serde_json::from_slice(&bytes)
         .map_err(|_| CatalogError::External(TOKEN_PARSE_ERROR_MESSAGE.to_string()).into())
 }
@@ -549,8 +651,24 @@ fn jwt_expiry(token: &str) -> Option<Instant> {
 
     let decoded = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
-    let exp_secs = value.get("exp")?.as_u64()?;
-    let exp_time = UNIX_EPOCH.checked_add(Duration::from_secs(exp_secs))?;
+    let exp = value.get("exp")?;
+    let exp_duration = if let Some(secs) = exp.as_u64() {
+        Duration::from_secs(secs)
+    } else if let Some(secs) = exp.as_f64() {
+        if !secs.is_finite() {
+            return None;
+        }
+        if secs <= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::try_from_secs_f64(secs).ok()?
+        }
+    } else if exp.as_i64().is_some_and(|secs| secs < 0) {
+        Duration::ZERO
+    } else {
+        return None;
+    };
+    let exp_time = UNIX_EPOCH.checked_add(exp_duration)?;
     let remaining = exp_time
         .duration_since(SystemTime::now())
         .unwrap_or(Duration::ZERO);
@@ -1098,5 +1216,198 @@ mod tests {
             resource: None,
         });
         assert!(matches!(blank_id, Err(CatalogError::InvalidArgument(_))));
+    }
+
+    #[tokio::test]
+    async fn redacts_basic_auth_from_token_url_userinfo_in_errors() {
+        let server = MockServer::start().await;
+        let basic_payload = base64::engine::general_purpose::STANDARD.encode("user:urlpass");
+        let basic_payload_clone = basic_payload.clone();
+        Mock::given(method("POST"))
+            .and(path("/userinfo-error"))
+            .respond_with(move |_req: &Request| {
+                ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                    "error": "invalid_client",
+                    "error_description": format!(
+                        "Rejected Basic {basic_payload_clone} ({basic_payload_clone})"
+                    )
+                }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut url = Url::parse(&format!("{}/userinfo-error", server.uri())).unwrap();
+        url.set_username("user").unwrap();
+        url.set_password(Some("urlpass")).unwrap();
+        let credentials = OAuthCatalogCredentials::try_new(test_options(url.into())).unwrap();
+        let err = credentials.retrieve().await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CatalogError::Unauthorized(msg)
+                    if msg.contains("invalid_client")
+                        && msg.contains(REDACTED)
+                        && !msg.contains(&basic_payload)
+                        && !msg.contains("urlpass")
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn omits_error_details_for_unscrubbable_short_secret_variants() {
+        let server = MockServer::start().await;
+
+        // Padded and percent-encoded short secrets whose raw form is >= 4 bytes.
+        for (endpoint, raw_secret, echoed) in [
+            ("/padded-short", " Q9x ", "Q9x"),
+            ("/encoded-short", "%51%39%78", "Q9x"),
+        ] {
+            let echoed_owned = echoed.to_string();
+            Mock::given(method("POST"))
+                .and(path(endpoint))
+                .respond_with(move |_req: &Request| {
+                    ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "error": format!("invalid_{echoed_owned}"),
+                        "error_description": format!("Rejected {echoed_owned}")
+                    }))
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let mut options = test_options(format!("{}{endpoint}", server.uri()));
+            options.client_secret = SecretString::from(raw_secret.to_string());
+            let credentials = OAuthCatalogCredentials::try_new(options).unwrap();
+            let err = credentials.retrieve().await.unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    CatalogError::InvalidArgument(msg)
+                        if msg == "OAuth token request failed with status 400 Bad Request"
+                            && !msg.contains(echoed)
+                ),
+                "unexpected error for {endpoint}: {err:?}"
+            );
+        }
+
+        // Short password in token URL userinfo.
+        Mock::given(method("POST"))
+            .and(path("/short-url-pass"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": "invalid_client",
+                "error_description": "Rejected pw"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut short_pass_url = Url::parse(&format!("{}/short-url-pass", server.uri())).unwrap();
+        short_pass_url.set_username("user").unwrap();
+        short_pass_url.set_password(Some("pw")).unwrap();
+        let credentials =
+            OAuthCatalogCredentials::try_new(test_options(short_pass_url.into())).unwrap();
+        let err = credentials.retrieve().await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CatalogError::Unauthorized(msg)
+                    if msg == "OAuth token request failed with status 401 Unauthorized"
+                        && !msg.contains("pw")
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // Short sensitive query parameter vs benign short query parameter.
+        Mock::given(method("POST"))
+            .and(path("/short-query-secret"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_request",
+                "error_description": "Bad key Q9x"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let credentials = OAuthCatalogCredentials::try_new(test_options(format!(
+            "{}/short-query-secret?api_key=Q9x",
+            server.uri()
+        )))
+        .unwrap();
+        let err = credentials.retrieve().await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CatalogError::InvalidArgument(msg)
+                    if msg == "OAuth token request failed with status 400 Bad Request"
+                        && !msg.contains("Q9x")
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/benign-short-query"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_scope",
+                "error_description": "Unknown scope"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let credentials = OAuthCatalogCredentials::try_new(test_options(format!(
+            "{}/benign-short-query?v=1",
+            server.uri()
+        )))
+        .unwrap();
+        let err = credentials.retrieve().await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CatalogError::InvalidArgument(msg)
+                    if msg.contains("invalid_scope: Unknown scope")
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_timeout_maps_to_external_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/timeout"))
+            .respond_with(ResponseTemplate::new(408).set_body_json(serde_json::json!({
+                "error": "temporarily_unavailable"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let credentials =
+            OAuthCatalogCredentials::try_new(test_options(format!("{}/timeout", server.uri())))
+                .unwrap();
+        let err = credentials.retrieve().await.unwrap_err();
+        assert!(
+            matches!(&err, CatalogError::External(msg) if msg.contains("408")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn jwt_expiry_supports_numeric_date_floats() {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let future_payload =
+            URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"test","exp":{}.5}}"#, now_secs + 600));
+        let future_jwt = format!("{header}.{future_payload}.sig");
+        let expiry = jwt_expiry(&future_jwt).unwrap();
+        assert!(expiry > Instant::now());
+
+        let past_payload =
+            URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"test","exp":{}.5}}"#, now_secs - 60));
+        let past_jwt = format!("{header}.{past_payload}.sig");
+        let past_expiry = jwt_expiry(&past_jwt).unwrap();
+        assert!(past_expiry <= Instant::now());
     }
 }
