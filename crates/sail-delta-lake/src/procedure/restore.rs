@@ -25,7 +25,7 @@ use crate::spec::{
     Add, CLUSTERING_DOMAIN_NAME, ClusteringDomain, ColumnMappingMode, CommitAction, DeltaError,
     DeltaOperation, LogicalFileKey, RemoveOptions, TransactionError, logical_file_key,
 };
-use crate::table::{DeltaTable, find_commit_for_timestamp};
+use crate::table::{DeltaTable, find_commit_for_timestamp, resolved_delta_catalog_context};
 use crate::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 
 pub(super) async fn execute(
@@ -127,7 +127,7 @@ pub(super) async fn execute(
         .await?;
     let target_snapshot = table.snapshot()?;
     let catalog_target = if current_snapshot.protocol().is_catalog_managed() {
-        let Some(lakehouse) = crate::table::catalog_managed_commit_context(lakehouse) else {
+        let Some(lakehouse) = resolved_delta_catalog_context(lakehouse) else {
             return plan_err!(
                 "catalog-managed Delta writes require a managed catalog table reference"
             );

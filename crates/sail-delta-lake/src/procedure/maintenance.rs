@@ -404,8 +404,7 @@ pub(super) fn validate_snapshot(
         } else if invocation.procedure.name == "restore" {
             // RESTORE changes data. The catalog authorizes the commit, independently
             // of the grants to reorganize files or delete expired data.
-            let Some(lakehouse) = crate::table::catalog_managed_commit_context(lakehouse_table)
-            else {
+            let Some(lakehouse) = resolved_delta_catalog_context(lakehouse_table) else {
                 return plan_err!(
                     "catalog-managed Delta writes require a managed catalog table reference"
                 );
@@ -667,8 +666,33 @@ mod tests {
         granted.table_identity.table_uri = Some("memory:///other/".to_string());
         assert!(validate_snapshot(&snapshot, &vacuum_inv, Some(&granted)).is_err());
 
+        let mut fallback_context = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("unity".to_string()),
+            vec!["unity".into(), "db".into(), "t".into()],
+            CatalogTableIdentity {
+                table_id: Some("table-id-1".to_string()),
+                table_uri: Some(url.to_string()),
+            },
+            LakehouseOperation::Maintenance,
+            LakehouseFormat::Delta,
+            LakehouseAuthority::CatalogRegistered {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::StorageDiscovery,
+                commit: CommitAuthority::Filesystem,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        let unregistered_filesystem = fallback_context.clone();
+        fallback_context.delta = Some(DeltaCatalogState {
+            catalog_managed: DeltaCatalogManaged::No,
+            ..Default::default()
+        });
+        let mut fallback_missing_id = fallback_context.clone();
+        fallback_missing_id.table_identity.table_id = None;
+
         let restore = make_invocation(crate::spec::inspection::DeltaCommandType::Restore);
         assert!(validate_snapshot(&snapshot, &restore, Some(&catalog_context)).is_err());
+        assert!(validate_snapshot(&snapshot, &restore, Some(&fallback_context)).is_err());
         for latest_table_version in [-1, 0, 1] {
             let ratified = DeltaSnapshot::try_new(
                 log_store.as_ref(),
@@ -685,10 +709,18 @@ mod tests {
             .await?;
             if latest_table_version == 1 {
                 assert!(validate_snapshot(&ratified, &restore, Some(&catalog_context)).is_err());
+                assert!(validate_snapshot(&ratified, &restore, Some(&fallback_context)).is_err());
                 continue;
             }
             validate_snapshot(&ratified, &restore, Some(&catalog_context))?;
-            for context in [None, Some(&missing_id), Some(&granted)] {
+            validate_snapshot(&ratified, &restore, Some(&fallback_context))?;
+            for context in [
+                None,
+                Some(&missing_id),
+                Some(&granted),
+                Some(&unregistered_filesystem),
+                Some(&fallback_missing_id),
+            ] {
                 assert!(validate_snapshot(&ratified, &restore, context).is_err());
             }
         }

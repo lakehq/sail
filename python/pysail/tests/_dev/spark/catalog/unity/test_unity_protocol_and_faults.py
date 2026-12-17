@@ -1140,6 +1140,64 @@ def test_managed_restore_conflict_does_not_rebase(
         unity_fault_proxy.reset()
 
 
+def test_managed_restore_protocol_fallback_when_catalog_reports_filesystem(
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.restore_fallback"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    spark.sql(f"INSERT OVERWRITE {table} VALUES (2)")
+    location = _location_to_path(_table_location(spark, table))
+    (original,) = _actions(_delta_commit_actions(location, 1), "add")
+    (replacement,) = _actions(_delta_commit_actions(location, 2), "add")
+    _delta_commit_file(location, 2).unlink()
+
+    def strip_cm_prop(
+        _record: RecordedRequest,
+        status: int,
+        headers: dict[str, str],
+        body: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        if status == 200 and body:
+            data = json.loads(body.decode("utf-8"))
+            if isinstance(data.get("properties"), dict):
+                data["properties"].pop("delta.feature.catalogManaged", None)
+            meta = data.get("metadata")
+            if isinstance(meta, dict) and isinstance(meta.get("properties"), dict):
+                meta["properties"].pop("delta.feature.catalogManaged", None)
+            return status, headers, json.dumps(data).encode("utf-8")
+        return status, headers, body
+
+    unity_fault_proxy.reset()
+    try:
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="main",
+                method="GET",
+                path_predicate=lambda p: urlsplit(p).path.endswith(f"/tables/{DEFAULT_CATALOG}.{table}")
+                or ("/delta/v1/" in p and urlsplit(p).path.endswith("/tables/restore_fallback")),
+                action="response_transform",
+                response_transform=strip_cm_prop,
+                remaining=None,
+            )
+        )
+        (metrics,) = spark.sql(f"RESTORE TABLE {table} TO VERSION AS OF 1").collect()
+        assert tuple(metrics) == (original["size"], 1, 1, 1, replacement["size"], original["size"])
+        assert _rows(spark, f"SELECT id FROM {table}") == [(1,)]
+        assert _published_versions(location) == [0, 1, 2, 3]
+        assert _unity_delta_commit_info(unity_rest_url, table, 3)
+        (staged,) = _staged_delta_commit_files(location, 3)
+        assert staged.read_bytes() == _delta_commit_file(location, 3).read_bytes()
+        assert _delta_api_table(unity_rest_url, table)["latest-table-version"] == 3
+    finally:
+        unity_fault_proxy.reset()
+
+
 @pytest.mark.parametrize("granted_loads", [0, 1], ids=["resolution", "planning-refresh"])
 def test_managed_layout_rechecks_maintenance_permission(
     spark: SparkSession,
