@@ -33,6 +33,7 @@ use crate::spec::inspection::{
 };
 
 mod maintenance;
+mod managed;
 pub(crate) mod optimize;
 mod reorg;
 mod restore;

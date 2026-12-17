@@ -10,10 +10,12 @@ use datafusion::common::{Result, exec_err, plan_err};
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
+use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
 use url::Url;
 
-use super::{optional_i64, optional_timestamp_micros};
+use super::{managed, optional_i64, optional_timestamp_micros};
+use crate::catalog::coordinator::DeltaCatalogCommitCoordinator;
 use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::delta_log::LogStoreRef;
 use crate::physical_plan::merge_identity_high_water_marks;
@@ -28,6 +30,7 @@ use crate::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 
 pub(super) async fn execute(
     session: &dyn Session,
+    lakehouse: Option<&LakehouseExecutionContext>,
     current_snapshot: Arc<DeltaSnapshot>,
     log_store: LogStoreRef,
     invocation: &LakeProcedureInvocation,
@@ -107,6 +110,7 @@ pub(super) async fn execute(
         return Ok(RecordBatch::new_empty(invocation.procedure.schema()));
     }
 
+    managed::verify_commit_sizes(&current_snapshot, &log_store).await?;
     table.load_version(target_version)
         .await
         .map_err(|err| {
@@ -122,6 +126,17 @@ pub(super) async fn execute(
         .check_time_travel_retention(session.config(), &current_snapshot)
         .await?;
     let target_snapshot = table.snapshot()?;
+    let catalog_target = if current_snapshot.protocol().is_catalog_managed() {
+        let Some(lakehouse) = crate::table::catalog_managed_commit_context(lakehouse) else {
+            return plan_err!(
+                "catalog-managed Delta writes require a managed catalog table reference"
+            );
+        };
+        let table = managed::validate_catalog_identity(target_snapshot, lakehouse, "RESTORE")?;
+        Some((lakehouse, table))
+    } else {
+        None
+    };
 
     // [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L106-L139
     let current_cm_mode = current_snapshot.effective_column_mapping_mode();
@@ -290,24 +305,36 @@ pub(super) async fn execute(
     .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
     .collect();
 
-    let commit = CommitBuilder::from(
-        CommitProperties::from_session_config(session.config())?
-            .with_operation_metrics(commit_metrics),
-    )
     // The file diff is valid only for the exact snapshot it was computed against.
-    .with_max_retries(0)
-    .with_actions(actions)
-    .build(Some(current_snapshot), log_store, operation)
-    .await;
-    if matches!(
-        commit,
-        Err(DeltaError::Transaction(
-            TransactionError::MaxCommitAttempts(_)
-        ))
-    ) {
-        return exec_err!("Cannot RESTORE because the table changed concurrently");
+    let properties = CommitProperties::from_session_config(session.config())?
+        .with_operation_metrics(commit_metrics)
+        .with_max_retries(0);
+    if let Some((lakehouse, table)) = catalog_target {
+        DeltaCatalogCommitCoordinator::new(&session, lakehouse)
+            .commit_actions(
+                &table,
+                &log_store,
+                current_snapshot,
+                &actions,
+                &operation,
+                properties,
+            )
+            .await?;
+    } else {
+        let commit = CommitBuilder::from(properties)
+            .with_actions(actions)
+            .build(Some(current_snapshot), log_store, operation)
+            .await;
+        if matches!(
+            commit,
+            Err(DeltaError::Transaction(
+                TransactionError::MaxCommitAttempts(_)
+            ))
+        ) {
+            return exec_err!("Cannot RESTORE because the table changed concurrently");
+        }
+        commit?;
     }
-    commit?;
 
     build_metrics_batch(
         invocation,
@@ -562,6 +589,7 @@ mod tests {
         let s2 = load_latest(&log_store).await?;
         let batch = execute(
             &session,
+            None,
             s2,
             log_store.clone(),
             &make_invocation(Some(1), None),
@@ -578,6 +606,7 @@ mod tests {
         // v4: RESTORE TO VERSION AS OF 2 (restore after restore)
         let batch = execute(
             &session,
+            None,
             s3,
             log_store.clone(),
             &make_invocation(Some(2), None),
@@ -593,6 +622,7 @@ mod tests {
         // RESTORE TO CURRENT VERSION (4) -> true no-op (no new commit)
         let batch = execute(
             &session,
+            None,
             s4,
             log_store.clone(),
             &make_invocation(Some(4), None),
@@ -656,6 +686,7 @@ mod tests {
 
         let result = execute(
             &session,
+            None,
             read_snapshot,
             log_store.clone(),
             &make_invocation(Some(1), None),
@@ -720,6 +751,7 @@ mod tests {
         let s1 = load_latest(&log_store).await?;
         execute(
             &session,
+            None,
             s1,
             log_store.clone(),
             &make_invocation(Some(0), None),
@@ -797,6 +829,7 @@ mod tests {
         let s2 = load_latest(&log_store).await?;
         let batch = execute(
             &session,
+            None,
             s2,
             log_store.clone(),
             &make_invocation(None, Some(v1_ts_ms * 1000)),
@@ -946,6 +979,7 @@ mod tests {
         let s2 = load_latest(&log_store).await?;
         let batch = execute(
             &session,
+            None,
             s2,
             log_store.clone(),
             &make_invocation(Some(1), None),
@@ -1006,6 +1040,7 @@ mod tests {
         let err = expect_err(
             execute(
                 &session,
+                None,
                 s2.clone(),
                 log_store.clone(),
                 &make_invocation(Some(-1), None),
@@ -1019,6 +1054,7 @@ mod tests {
         let err = expect_err(
             execute(
                 &session,
+                None,
                 s2.clone(),
                 log_store.clone(),
                 &make_invocation(Some(99), None),
@@ -1032,6 +1068,7 @@ mod tests {
         let err = expect_err(
             execute(
                 &session,
+                None,
                 s2.clone(),
                 log_store.clone(),
                 &make_invocation(None, None),
@@ -1049,6 +1086,7 @@ mod tests {
         let err = expect_err(
             execute(
                 &session,
+                None,
                 s2.clone(),
                 log_store.clone(),
                 &make_invocation(Some(1), Some(1_700_000_000_000_000)),
@@ -1066,6 +1104,7 @@ mod tests {
         let err = expect_err(
             execute(
                 &session,
+                None,
                 s2.clone(),
                 log_store.clone(),
                 &make_invocation(None, Some(0)),
@@ -1084,6 +1123,7 @@ mod tests {
         let err = expect_err(
             execute(
                 &session,
+                None,
                 s2.clone(),
                 log_store.clone(),
                 &make_invocation(Some(1), None),
@@ -1100,6 +1140,7 @@ mod tests {
         )]);
         let batch = execute(
             &session,
+            None,
             s2,
             log_store.clone(),
             &make_invocation(Some(1), None),
@@ -1227,6 +1268,7 @@ mod tests {
         let s3 = load_latest(&log_store).await?;
         let batch = execute(
             &session,
+            None,
             s3,
             log_store.clone(),
             &make_invocation(Some(2), None),
@@ -1365,6 +1407,7 @@ mod tests {
         // but must fail with concurrent-change error rather than returning a no-op.
         let result = execute(
             &session,
+            None,
             stale_s1,
             log_store.clone(),
             &make_invocation(None, Some(1_700_000_150_000_000)),

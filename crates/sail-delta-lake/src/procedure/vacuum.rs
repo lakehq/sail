@@ -92,7 +92,7 @@ pub(super) async fn execute(
         .timestamp_millis()
         .checked_sub(retention)
         .ok_or_else(|| DeltaError::generic("VACUUM retention timestamp overflow"))?;
-    managed::verify_commit_sizes(&snapshot, &log_store).await?;
+    crate::procedure::managed::verify_commit_sizes(&snapshot, &log_store).await?;
     let mut protected = protected_files(&snapshot, cutoff)?;
     // A ratified change file can be older than the commit that introduced it.
     if !lite && let Some(catalog) = &snapshot.load_config().catalog_managed_commits {
@@ -839,7 +839,7 @@ mod tests {
         .unwrap();
         store.put(&commit_path(1), info.into()).await.unwrap();
         store.put(&staged, actions.into()).await.unwrap();
-        managed::verify_commit_sizes(&snapshot, &log_store)
+        crate::procedure::managed::verify_commit_sizes(&snapshot, &log_store)
             .await
             .unwrap();
         let mut protected = HashSet::new();
