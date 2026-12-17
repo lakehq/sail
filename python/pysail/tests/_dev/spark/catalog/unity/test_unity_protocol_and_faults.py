@@ -805,12 +805,14 @@ def test_clustered_and_row_tracking_create_request_domain_metadata(
         unity_fault_proxy.reset()
 
 
+@pytest.mark.parametrize("granted_loads", [0, 1], ids=["resolution", "planning-refresh"])
 def test_managed_layout_rechecks_maintenance_permission(
     spark: SparkSession,
     unity_rest_url: str,
     unity_fault_proxy: UnityFaultProxy,
     unity_uses_delta_api: bool,  # noqa: FBT001
     database: str,
+    granted_loads: int,
 ) -> None:
     _require_v1(unity_uses_delta_api)
     table = f"{database}.layout"
@@ -827,6 +829,10 @@ def test_managed_layout_rechecks_maintenance_permission(
     before = _tree(location)
 
     def revoke(_record, status, headers, body):
+        nonlocal granted_loads
+        if granted_loads:
+            granted_loads -= 1
+            return status, headers, body
         data = json.loads(body)
         data["allowed-maintenance-operations"].remove("DATA_REORGANIZATION")
         return status, headers, json.dumps(data).encode()

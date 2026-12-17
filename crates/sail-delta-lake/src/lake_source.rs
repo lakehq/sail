@@ -1108,7 +1108,16 @@ pub(crate) async fn plan_delta_write(
                 )
                 && existing_catalog_managed_commit_context(Some(&context)).is_some() =>
         {
-            Some(crate::table::refresh_catalog_managed_commits(&ctx, context).await?)
+            if !delta_options.data_change
+                && context
+                    .delta
+                    .as_ref()
+                    .is_some_and(|state| state.data_reorganization_allowed)
+            {
+                Some(crate::table::refresh_layout_write_context(&ctx, context).await?)
+            } else {
+                Some(crate::table::refresh_catalog_managed_commits(&ctx, context).await?)
+            }
         }
         context => context,
     };
