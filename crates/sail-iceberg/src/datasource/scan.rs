@@ -487,7 +487,9 @@ impl IcebergScan {
             .with_query_execution_start_time(session.execution_props().query_execution_start_time)
             .build();
         let simplifier = ExprSimplifier::new(context).with_max_cycles(10);
-        let simplified = simplifier.simplify(simplifier.coerce(condition.clone(), &df_schema)?)?;
+        let coerced = simplifier.coerce(condition.clone(), &df_schema)?;
+        let disallowed_null = expr_contains_disallowed_null_literal(&coerced);
+        let simplified = simplifier.simplify(coerced)?;
         let data_type = simplified.get_type(&df_schema)?;
         if !matches!(data_type, DataType::Boolean | DataType::Null) {
             return plan_err!(
@@ -495,7 +497,10 @@ impl IcebergScan {
             );
         }
         let predicate = Predicate::new(&self.schema, &simplified);
-        if !predicate.supported() || matches!(predicate, Predicate::Constant(None)) {
+        if !predicate.supported()
+            || matches!(predicate, Predicate::Constant(None))
+            || disallowed_null
+        {
             return plan_err!(
                 "Cannot convert overwrite condition to Iceberg predicate: {simplified}"
             );
@@ -1862,6 +1867,63 @@ impl IcebergScan {
         );
 
         Ok(scan_exec)
+    }
+}
+
+fn is_null_literal_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Alias(alias) => is_null_literal_expr(&alias.expr),
+        Expr::Cast(cast) => is_null_literal_expr(&cast.expr),
+        Expr::TryCast(cast) => is_null_literal_expr(&cast.expr),
+        Expr::Literal(value, _) => value.is_null(),
+        _ => false,
+    }
+}
+
+fn expr_contains_disallowed_null_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Alias(alias) => expr_contains_disallowed_null_literal(&alias.expr),
+        Expr::Literal(value, _) => value.is_null(),
+        Expr::BinaryExpr(binary) => {
+            if matches!(
+                binary.op,
+                datafusion::logical_expr::Operator::IsDistinctFrom
+                    | datafusion::logical_expr::Operator::IsNotDistinctFrom
+            ) {
+                let left_null = is_null_literal_expr(&binary.left);
+                let right_null = is_null_literal_expr(&binary.right);
+                if left_null && right_null {
+                    return false;
+                }
+                if left_null {
+                    return expr_contains_disallowed_null_literal(&binary.right);
+                }
+                if right_null {
+                    return expr_contains_disallowed_null_literal(&binary.left);
+                }
+            }
+            expr_contains_disallowed_null_literal(&binary.left)
+                || expr_contains_disallowed_null_literal(&binary.right)
+        }
+        Expr::Not(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner) => expr_contains_disallowed_null_literal(inner),
+        Expr::InList(list) => expr_contains_disallowed_null_literal(&list.expr),
+        Expr::Between(between) => {
+            expr_contains_disallowed_null_literal(&between.expr)
+                || expr_contains_disallowed_null_literal(&between.low)
+                || expr_contains_disallowed_null_literal(&between.high)
+        }
+        Expr::Like(like) => {
+            expr_contains_disallowed_null_literal(&like.expr)
+                || expr_contains_disallowed_null_literal(&like.pattern)
+        }
+        Expr::Cast(cast) => expr_contains_disallowed_null_literal(&cast.expr),
+        _ => false,
     }
 }
 

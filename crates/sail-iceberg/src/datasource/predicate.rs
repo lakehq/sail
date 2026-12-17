@@ -245,6 +245,9 @@ impl Predicate {
                 }
             }
             Expr::ScalarFunction(function) => {
+                if function.func.inner().is::<GetFieldFunc>() {
+                    return Self::boolean_field(schema, expr);
+                }
                 let Some(field) = function
                     .args
                     .first()
@@ -310,22 +313,24 @@ impl Predicate {
                     predicate
                 }
             }
-            Expr::Column(_) => {
-                let Some(field) = source_field(schema, expr) else {
-                    return Self::Unknown;
-                };
-                if field.field_type.as_ref() == &Type::Primitive(PrimitiveType::Boolean) {
-                    Self::schema_leaf(
-                        schema,
-                        field.id,
-                        &PrimitiveType::Boolean,
-                        Operation::Eq(PrimitiveLiteral::Boolean(true)),
-                    )
-                } else {
-                    Self::Unknown
-                }
-            }
+            Expr::Column(_) | Expr::Cast(_) => Self::boolean_field(schema, expr),
             _ => Self::Unknown,
+        }
+    }
+
+    fn boolean_field(schema: &Schema, expr: &Expr) -> Self {
+        let Some(field) = source_field(schema, expr) else {
+            return Self::Unknown;
+        };
+        if field.field_type.as_ref() == &Type::Primitive(PrimitiveType::Boolean) {
+            Self::schema_leaf(
+                schema,
+                field.id,
+                &PrimitiveType::Boolean,
+                Operation::Eq(PrimitiveLiteral::Boolean(true)),
+            )
+        } else {
+            Self::Unknown
         }
     }
 
@@ -473,8 +478,13 @@ fn source_field<'a>(
     match expr {
         Expr::Alias(alias) => source_field(schema, &alias.expr),
         Expr::Column(column) => schema
+            .as_struct()
             .field_by_name(&column.name)
-            .filter(|field| schema.field_path_by_id(field.id).is_some()),
+            .or_else(|| {
+                schema
+                    .field_by_name(&column.name)
+                    .filter(|field| schema.field_path_by_id(field.id).is_some())
+            }),
         Expr::ScalarFunction(function) if function.func.inner().is::<GetFieldFunc>() => {
             let [parent, Expr::Literal(value, _)] = function.args.as_slice() else {
                 return None;
@@ -766,11 +776,13 @@ impl Domain {
         }
         if self.nan {
             // Counts and partition equality do not preserve NaN sign/payload.
-            // Row comparisons use totalOrder, so neither comparison outcome
-            // can be excluded for this part of the domain.
+            // Row comparisons use totalOrder, so order comparisons and NaN equality
+            // cannot exclude either outcome, whereas equality with a non-NaN value
+            // is always false.
             result = result.union(match operation {
                 Operation::IsNull => Truth::FALSE,
                 Operation::IsNan => Truth::TRUE,
+                Operation::Eq(value) if !nan(value) => Truth::FALSE,
                 _ => Truth::TRUE.union(Truth::FALSE),
             });
         }
@@ -1690,5 +1702,141 @@ mod tests {
         part_file.partition_spec_id = 1;
         part_file.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Int(1)))];
         assert!(pred.file_all_match(&part_file, Some(&spec)));
+    }
+
+    #[test]
+    fn dotted_top_level_column_binds_before_nested_struct_path() {
+        use std::sync::Arc;
+
+        use datafusion::functions::core::get_field;
+
+        use crate::spec::StructType;
+
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::optional(1, "s.a", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(
+                    2,
+                    "s",
+                    Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
+                        3,
+                        "a",
+                        Type::Primitive(PrimitiveType::Int),
+                    ))])),
+                )
+                .into(),
+            ])
+            .build()
+            .expect("schema");
+
+        let top_level = Predicate::new(&schema, &col(r#""s.a""#).eq(lit(1i32)));
+        assert_eq!(
+            top_level,
+            Predicate::Leaf {
+                id: 1,
+                primitive: PrimitiveType::Int,
+                operation: Operation::Eq(PrimitiveLiteral::Int(1)),
+                nested: false,
+            }
+        );
+
+        let nested = Predicate::new(
+            &schema,
+            &get_field().call(vec![col("s"), lit("a")]).eq(lit(1i32)),
+        );
+        assert_eq!(
+            nested,
+            Predicate::Leaf {
+                id: 3,
+                primitive: PrimitiveType::Int,
+                operation: Operation::Eq(PrimitiveLiteral::Int(1)),
+                nested: true,
+            }
+        );
+    }
+
+    #[test]
+    fn nested_boolean_struct_field_converts_to_boolean_leaf() {
+        use std::sync::Arc;
+
+        use datafusion::functions::core::get_field;
+
+        use crate::spec::StructType;
+
+        let schema = Schema::builder()
+            .with_fields([NestedField::optional(
+                1,
+                "s",
+                Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
+                    2,
+                    "flag",
+                    Type::Primitive(PrimitiveType::Boolean),
+                ))])),
+            )
+            .into()])
+            .build()
+            .expect("schema");
+
+        let expr = get_field().call(vec![col("s"), lit("flag")]);
+        let pred = Predicate::new(&schema, &expr);
+        assert_eq!(
+            pred,
+            Predicate::Leaf {
+                id: 2,
+                primitive: PrimitiveType::Boolean,
+                operation: Operation::Eq(PrimitiveLiteral::Boolean(true)),
+                nested: true,
+            }
+        );
+        assert!(pred.supported());
+    }
+
+    #[test]
+    fn nan_domain_excludes_non_nan_equality_and_proves_inequality() {
+        let nan_only = Domain {
+            lower: None,
+            upper: None,
+            null: false,
+            nan: true,
+            ordinary: false,
+        };
+        assert_eq!(
+            nan_only.evaluate(
+                &Operation::Eq(PrimitiveLiteral::Double(0.0.into())),
+                &PrimitiveType::Double,
+            ),
+            Truth::FALSE
+        );
+        assert_eq!(
+            nan_only
+                .evaluate(
+                    &Operation::Eq(PrimitiveLiteral::Double(0.0.into())),
+                    &PrimitiveType::Double,
+                )
+                .not(),
+            Truth::TRUE
+        );
+        assert_eq!(
+            nan_only.evaluate(
+                &Operation::Eq(PrimitiveLiteral::Double(f64::NAN.into())),
+                &PrimitiveType::Double,
+            ),
+            Truth::TRUE.union(Truth::FALSE)
+        );
+        let mixed_nan = Domain {
+            lower: Some(PrimitiveLiteral::Double(10.0.into())),
+            upper: Some(PrimitiveLiteral::Double(10.0.into())),
+            null: false,
+            nan: true,
+            ordinary: true,
+        };
+        assert!(
+            !mixed_nan
+                .evaluate(
+                    &Operation::Eq(PrimitiveLiteral::Double(0.0.into())),
+                    &PrimitiveType::Double,
+                )
+                .may_match()
+        );
     }
 }

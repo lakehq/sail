@@ -179,9 +179,17 @@ def test_iceberg_predicate_overwrite_unpartitioned_strict_partial_and_unsupporte
         with pytest.raises(Exception, match="must evaluate to boolean"):
             spark.createDataFrame([(1, "a")], schema=schema).writeTo(table_name).overwrite(F.col("id"))
 
-        # Equality with SQL NULL fails cleanly (matches Spark Iceberg).
-        with pytest.raises(Exception, match="Cannot convert overwrite condition"):
-            spark.createDataFrame([(1, "a")], schema=schema).writeTo(table_name).overwrite(F.col("val") == F.lit(None))
+        # Equality and compound comparisons with SQL NULL fail cleanly (matches Spark Iceberg).
+        for bad_cond in [
+            F.col("val") == F.lit(None),
+            F.col("val") != F.lit(None),
+            F.col("id") < F.lit(None),
+            (F.col("id") == 1) & (F.col("val") == F.lit(None)),
+            (F.col("id") == 1) | (F.col("val") == F.lit(None)),
+            (F.col("id") == 1) & (F.col("id") < F.lit(None)),
+        ]:
+            with pytest.raises(Exception, match="Cannot convert overwrite condition"):
+                spark.createDataFrame([(1, "a")], schema=schema).writeTo(table_name).overwrite(bad_cond)
 
         spark.createDataFrame([(1, "a"), (2, "b"), (3, "c")], schema=schema).coalesce(1).writeTo(table_name).append()
         file_1_to_3 = _live_data_file_paths(location)
@@ -516,9 +524,9 @@ def test_iceberg_predicate_overwrite_compound_casts_schema_evo_and_nulls(spark, 
             schema=schema,
         ).writeTo(table_name).append()
 
-        # Case-insensitive column name + IN predicate replaces A and B, preserves C and NULL.
+        # Case-insensitive column name + IN predicate (including NULL element) replaces A and B, preserves C and NULL.
         spark.createDataFrame([(10, "A", "new_a")], schema=schema).writeTo(table_name).overwrite(
-            F.col("CAT").isin("A", "B")
+            F.col("CAT").isin("A", "B", None)
         )
         assert [(r.id, r.cat, r.val) for r in spark.table(table_name).orderBy("id").collect()] == [
             (3, "C", "z"),
@@ -625,6 +633,60 @@ def test_iceberg_predicate_overwrite_nested_struct_fields(spark, tmp_path):
         assert [(r.id, r.s.a) for r in spark.table(part_table).orderBy("id").collect()] == [(2, 2), (3, 1)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {part_table}")
+
+    # Partitioned by nested boolean struct field: bare F.col("s.flag") and ~F.col("s.flag") work.
+    bool_table = "iceberg_pred_ow_struct_bool"
+    bool_loc = tmp_path / bool_table
+    spark.sql(f"DROP TABLE IF EXISTS {bool_table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {bool_table} (id INT, s STRUCT<flag: BOOLEAN>)
+        USING iceberg
+        PARTITIONED BY (s.flag)
+        LOCATION '{escape_sql_string_literal(str(bool_loc))}'
+        """
+    )
+    try:
+        spark.sql(
+            "SELECT * FROM VALUES (1, named_struct('flag', true)), (2, named_struct('flag', false)) AS t(id, s)"
+        ).writeTo(bool_table).append()
+        spark.sql("SELECT 3 AS id, named_struct('flag', true) AS s").writeTo(bool_table).overwrite(F.col("s.flag"))
+        assert [(r.id, r.s.flag) for r in spark.table(bool_table).orderBy("id").collect()] == [
+            (2, False),
+            (3, True),
+        ]
+        spark.sql("SELECT 4 AS id, named_struct('flag', false) AS s").writeTo(bool_table).overwrite(~F.col("s.flag"))
+        assert [(r.id, r.s.flag) for r in spark.table(bool_table).orderBy("id").collect()] == [
+            (3, True),
+            (4, False),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {bool_table}")
+
+    # Dotted top-level column `s.a` must not bind to nested struct field s.a.
+    dotted_table = "iceberg_pred_ow_dotted_top"
+    dotted_loc = tmp_path / dotted_table
+    spark.sql(f"DROP TABLE IF EXISTS {dotted_table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {dotted_table} (`s.a` INT, s STRUCT<a: INT>)
+        USING iceberg
+        PARTITIONED BY (s.a)
+        LOCATION '{escape_sql_string_literal(str(dotted_loc))}'
+        """
+    )
+    try:
+        spark.sql("SELECT 10 AS `s.a`, named_struct('a', 1) AS s").writeTo(dotted_table).append()
+        spark.sql("SELECT 20 AS `s.a`, named_struct('a', 2) AS s").writeTo(dotted_table).append()
+        # Top-level `s.a` values are 10 and 20, so `s.a` == 1 matches nothing and must preserve both rows.
+        spark.sql("SELECT 99 AS `s.a`, named_struct('a', 1) AS s").writeTo(dotted_table).overwrite(F.col("`s.a`") == 1)
+        assert [(r["s.a"], r.s.a) for r in spark.table(dotted_table).orderBy("`s.a`").collect()] == [
+            (10, 1),
+            (20, 2),
+            (99, 1),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dotted_table}")
 
 
 def test_iceberg_predicate_overwrite_preserves_null_rows_on_not_equal(spark, tmp_path):
