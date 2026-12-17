@@ -385,6 +385,54 @@ mod tests {
     // SPDX-SnippetEnd
 
     #[test]
+    fn test_drop_feature() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        for (name, suffix) in [
+            ("feature", ""),
+            ("'feature'", " TRUNCATE HISTORY"),
+            ("`feature`", ""),
+        ] {
+            let sql = format!("ALTER TABLE db.feature DROP FEATURE {name}{suffix}");
+            assert_eq!(
+                from_ast_statement(parse_one_statement(&sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".into(),
+                    procedure: "drop_feature".into(),
+                    target: LakehouseCommandTarget::Table(ObjectName::from(["db", "feature"])),
+                    arguments: vec![
+                        (
+                            "feature".into(),
+                            Expr::Literal(Literal::Utf8 {
+                                value: Some("feature".into())
+                            })
+                        ),
+                        (
+                            "truncate_history".into(),
+                            Expr::Literal(Literal::Boolean {
+                                value: Some(!suffix.is_empty())
+                            })
+                        ),
+                    ],
+                })),
+            );
+        }
+        for sql in [
+            "ALTER TABLE t DROP FEATURE",
+            "ALTER TABLE t DROP FEATURE deletionVectors TRUNCATE",
+            "ALTER TABLE t DROP FEATURE deletionVectors HISTORY",
+            "ALTER TABLE t DROP FEATURE a, b",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_restore_statement() -> SqlResult<()> {
         use sail_common::spec::{
             CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,

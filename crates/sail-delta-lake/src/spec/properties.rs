@@ -265,6 +265,9 @@ impl TableProperties {
     }
 }
 
+pub(crate) const CHECKPOINT_PROTECTION_VERSION: &str =
+    "delta.requireCheckpointProtectionBeforeVersion";
+
 fn starts_with_ascii_ignore_case(s: &str, prefix: &str) -> bool {
     s.as_bytes()
         .get(..prefix.len())
@@ -451,6 +454,9 @@ pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str>
         "delta.isolationlevel" | "isolation_level" | "isolationlevel" => {
             Some("delta.isolationLevel")
         }
+        "delta.dropfeaturetruncatehistory.retentionduration" => {
+            Some("delta.dropFeatureTruncateHistory.retentionDuration")
+        }
         "delta.logretentionduration" | "log_retention_duration" | "logretentionduration" => {
             Some("delta.logRetentionDuration")
         }
@@ -595,6 +601,7 @@ fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> Del
         "delta.columnMapping.mode" => ColumnMappingMode::try_from(value).map(|_| ()),
         "delta.dataSkippingStatsColumns" => ColumnName::parse_column_name_list(value).map(|_| ()),
         "delta.deletedFileRetentionDuration"
+        | "delta.dropFeatureTruncateHistory.retentionDuration"
         | "delta.logRetentionDuration"
         | "delta.setTransactionRetentionDuration" => {
             parse_interval(value).map(|_| ()).ok_or_else(|| {
@@ -721,7 +728,7 @@ fn parse_non_negative_i64(s: &str) -> Option<i64> {
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta-kernel-rs/blob/f105333a003232d7284f1a8f06cca3b6d6b232a9/kernel/src/table_properties/deserialize.rs#L142-L146
-fn parse_interval(s: &str) -> Option<Duration> {
+pub(crate) fn parse_interval(s: &str) -> Option<Duration> {
     let lower = s.trim().to_ascii_lowercase();
     let mut parts = lower.split_whitespace().peekable();
     if parts.peek() == Some(&"interval") {

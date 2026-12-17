@@ -472,6 +472,12 @@ impl OperationMetrics {
             | DeltaOperation::ClusterBy { .. }
             | DeltaOperation::Optimize { .. }
             | DeltaOperation::Reorg { .. }
+            | DeltaOperation::DropFeature { .. }
+            | DeltaOperation::UnsetFeatureProperties { .. }
+            | DeltaOperation::EmptyCommit {}
+            | DeltaOperation::DeletionVectorTombstones {}
+            | DeltaOperation::DomainMetadataCleanup { .. }
+            | DeltaOperation::RowTrackingUnbackfill {}
             | DeltaOperation::VacuumStart { .. }
             | DeltaOperation::VacuumEnd {} => {}
         }
@@ -1192,6 +1198,17 @@ fn validate_pre_mutation(
             "Upgrading an existing Delta table to catalogManaged is not supported".to_string(),
         ));
     }
+    let key = crate::spec::properties::CHECKPOINT_PROTECTION_VERSION;
+    if !matches!(
+        operation,
+        DeltaOperation::DropFeature { .. } | DeltaOperation::UnsetFeatureProperties { .. }
+    ) && metadata.configuration().get(key)
+        != read_snapshot.and_then(|snapshot| snapshot.metadata().configuration().get(key))
+    {
+        return Err(DeltaError::generic(
+            "Cannot change the checkpoint protection version",
+        ));
+    }
     let schema = metadata.parse_schema()?;
     PROTOCOL.check_can_write_timestamp_ntz_to_protocol(protocol, &schema)?;
     PROTOCOL.check_can_write_variant_to_protocol(protocol, &schema)?;
@@ -1209,8 +1226,16 @@ fn validate_pre_mutation(
     }
 
     row_tracking::validate_row_tracking(read_snapshot, protocol, metadata, &schema, operation)?;
-    row_tracking::validate_untracked_files_removed(read_snapshot, actions, protocol, metadata)?;
-    row_tracking::validate_no_manual_row_tracking_domain(actions)?;
+    row_tracking::validate_untracked_files_replaced(read_snapshot, actions, protocol, metadata)?;
+    if !matches!(
+        operation,
+        DeltaOperation::DropFeature {
+            feature: TableFeature::RowTracking,
+            ..
+        } | DeltaOperation::DomainMetadataCleanup { .. }
+    ) {
+        row_tracking::validate_no_manual_row_tracking_domain(actions)?;
+    }
 
     let existing_schema = read_snapshot
         .map(|snapshot| snapshot.metadata().parse_schema())
@@ -1437,6 +1462,11 @@ impl CommitProperties {
 
     pub(crate) fn max_retries(&self) -> usize {
         self.max_retries
+    }
+
+    pub(crate) fn without_checkpoint(mut self) -> Self {
+        self.create_checkpoint = false;
+        self
     }
 
     pub(crate) fn create_checkpoint(&self) -> bool {
@@ -2264,6 +2294,17 @@ impl PostCommit {
 
         if self.version < 0 {
             return None;
+        }
+
+        // Both unbackfill and RESTORE can re-add active files with new row
+        // tracking metadata. Counting them again would inflate later checksums.
+        if matches!(
+            self.data.operation,
+            DeltaOperation::RowTrackingUnbackfill {}
+        ) || (matches!(self.data.operation, DeltaOperation::Restore { .. })
+            && protocol.supports_writer_feature(&TableFeature::RowTracking))
+        {
+            return self.build_full_checksum_fallback().await;
         }
 
         // Compute delta from commit actions.

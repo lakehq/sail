@@ -87,10 +87,10 @@ pub(super) fn validate_no_manual_row_tracking_domain(actions: &[CommitAction]) -
     Ok(())
 }
 
-/// Verifies at commit time that enabling row tracking on an existing table removes every active
+/// Verifies at commit time that enabling row tracking removes or replaces every active
 /// untracked file from `read_snapshot` (requiring `require_files` to be loaded so the check
 /// cannot silently pass against an unloaded file list).
-pub(super) fn validate_untracked_files_removed(
+pub(super) fn validate_untracked_files_replaced(
     read_snapshot: Option<&Arc<DeltaSnapshot>>,
     actions: &[CommitAction],
     protocol: &Protocol,
@@ -113,19 +113,24 @@ pub(super) fn validate_untracked_files_removed(
                 .to_string(),
         ));
     }
-    let removed_keys: HashSet<LogicalFileKey> = actions
+    let replaced_keys: HashSet<LogicalFileKey> = actions
         .iter()
         .filter_map(|action| match action {
             CommitAction::Remove(remove) => Some(logical_file_key(
                 &remove.path,
                 remove.deletion_vector.as_ref(),
             )),
+            CommitAction::Add(add)
+                if add.base_row_id.is_some() && add.default_row_commit_version.is_some() =>
+            {
+                Some(logical_file_key(&add.path, add.deletion_vector.as_ref()))
+            }
             _ => None,
         })
         .collect();
     let has_remaining_untracked_file = snapshot.adds().iter().any(|add| {
         (add.base_row_id.is_none() || add.default_row_commit_version.is_none())
-            && !removed_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
+            && !replaced_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
     });
     if has_remaining_untracked_file {
         return Err(DeltaError::Unsupported(
@@ -174,7 +179,15 @@ pub(super) fn assign_row_tracking(
         .unwrap_or(MISSING_ROW_ID_HIGH_WATER_MARK);
     RowTrackingDomain::try_new(committed_high_water_mark)?;
 
-    let mut high_water_mark = committed_high_water_mark;
+    // Dropping row tracking removes its domain. RESTORE may bring back files
+    // with IDs already assigned, including ranges above the current watermark.
+    let mut high_water_mark = match operation {
+        DeltaOperation::Restore {
+            row_id_high_water_mark: Some(restored),
+            ..
+        } => committed_high_water_mark.max(*restored),
+        _ => committed_high_water_mark,
+    };
     let mut adds_new_rows = false;
     for action in actions.iter_mut() {
         let CommitAction::Add(add) = action else {
@@ -298,6 +311,13 @@ pub(crate) fn validate_row_tracking(
     }
     if let Some(snapshot) = read_snapshot
         && supports_row_tracking(snapshot.protocol())
+        && !matches!(
+            operation,
+            DeltaOperation::DropFeature {
+                feature: TableFeature::RowTracking,
+                ..
+            }
+        )
     {
         for key in [
             MATERIALIZED_ROW_ID_COLUMN_NAME_KEY,
@@ -325,7 +345,7 @@ pub(crate) fn validate_row_tracking(
         || matches!(operation, DeltaOperation::Clone { .. });
     if let Some(snapshot) = read_snapshot
         && !replaces_or_overwrites_table
-        // RESTORE can re-enable tracking. validate_untracked_files_removed still
+        // RESTORE can re-enable tracking. validate_untracked_files_replaced still
         // verifies every file that survives the restore has tracking metadata.
         && !matches!(operation, DeltaOperation::Restore { .. })
         && supported

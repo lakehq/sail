@@ -28,6 +28,7 @@ pub(crate) enum DeltaCommandType {
     Vacuum,
     Optimize,
     Reorg,
+    DropFeature,
     Restore,
 }
 
@@ -39,6 +40,7 @@ impl DeltaCommandType {
             Self::Vacuum,
             Self::Optimize,
             Self::Reorg,
+            Self::DropFeature,
             Self::Restore,
         ]
         .into_iter()
@@ -52,6 +54,7 @@ impl DeltaCommandType {
             Self::Vacuum => "vacuum",
             Self::Optimize => "optimize",
             Self::Reorg => "reorg",
+            Self::DropFeature => "drop_feature",
             Self::Restore => "restore",
         }
     }

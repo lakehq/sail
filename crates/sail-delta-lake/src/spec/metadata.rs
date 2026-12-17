@@ -114,6 +114,18 @@ impl Metadata {
         &self.partition_columns
     }
 
+    // Checkpoint versions belong to a log. Neither replacement definitions nor
+    // snapshots from a different log or time can supply the current boundary.
+    pub(crate) fn with_checkpoint_protection_from(mut self, current: Option<&Self>) -> Self {
+        let key = crate::spec::properties::CHECKPOINT_PROTECTION_VERSION;
+        if let Some(version) = current.and_then(|metadata| metadata.configuration.get(key)) {
+            self.configuration.insert(key.to_owned(), version.clone());
+        } else {
+            self.configuration.remove(key);
+        }
+        self
+    }
+
     pub(crate) fn for_clone(&self, target: Option<&Self>) -> Self {
         let mut configuration = self.configuration.clone();
         configuration.remove("delta.inCommitTimestampEnablementVersion");
@@ -132,6 +144,7 @@ impl Metadata {
             configuration,
             ..self.clone()
         }
+        .with_checkpoint_protection_from(target)
     }
 
     pub fn with_table_id(self, table_id: String) -> Metadata {
