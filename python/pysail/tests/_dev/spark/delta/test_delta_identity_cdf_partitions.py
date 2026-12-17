@@ -71,15 +71,16 @@ def test_identity_merge_cdf_partition_revisits(spark, identity_table, deletion_v
             cdc = action["cdc"]
             assert set(cdc["partitionValues"]) == {"p"}
             file = pq.ParquetFile(path / unquote(cdc["path"]))
+            assert file.schema_arrow.names == ["id", "k", "v", "_change_type", "p"]
             if cdc["partitionValues"]["p"] is None:
                 # Empty task sentinels suppress Add/Remove-based CDC inference.
                 assert file.metadata.num_rows == 0
-                assert file.schema_arrow.names == ["id", "k", "v", "p", "_change_type"]
                 continue
             p = int(cdc["partitionValues"]["p"])
             assert p in (10, 20)
-            assert file.schema_arrow.names == ["id", "k", "v", "_change_type"]
-            physical.extend((row["id"], row["k"], row["v"], p, row["_change_type"]) for row in file.read().to_pylist())
+            for row in file.read().to_pylist():
+                assert row["p"] == p
+                physical.append((row["id"], row["k"], row["v"], row["p"], row["_change_type"]))
         assert sorted(physical) == expected
     finally:
         spark.sql("RESET datafusion.execution.batch_size").collect()

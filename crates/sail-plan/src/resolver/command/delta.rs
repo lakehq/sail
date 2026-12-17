@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
@@ -199,32 +200,107 @@ impl PlanResolver<'_> {
         }
     }
 
+    pub(super) fn delta_schema_options(
+        options: &[OptionLayer],
+        mode: &WriteMode,
+    ) -> PlanResult<(bool, bool)> {
+        let merge = Self::resolve_boolean_write_option(options, &["mergeSchema", "merge_schema"])?
+            .unwrap_or(false);
+        let overwrite =
+            Self::resolve_boolean_write_option(options, &["overwriteSchema", "overwrite_schema"])?
+                .unwrap_or(false);
+        if !overwrite
+            || matches!(
+                mode,
+                WriteMode::TruncateIf { .. }
+                    | WriteMode::SaveAsTableOverwrite {
+                        replace_where: Some(_)
+                    }
+            )
+        {
+            return Ok((merge, false));
+        }
+        // Layout writes can specify both options because the Delta planner rejects
+        // any actual schema change. Append ignores overwriteSchema altogether.
+        if Self::resolve_boolean_write_option(options, &["dataChange", "data_change"])?
+            == Some(false)
+        {
+            return Ok((merge, !matches!(mode, WriteMode::Append { .. })));
+        }
+        if merge {
+            return Err(PlanError::invalid(
+                "Cannot specify both mergeSchema and overwriteSchema options",
+            ));
+        }
+        Ok((false, true))
+    }
+
+    /// Resolve names before assignment casts and the retained-row union. DataFusion
+    /// struct casts match exact names and can otherwise replace a child with null.
+    pub(super) fn align_delta_layout_columns(
+        input: LogicalPlan,
+        target: &Schema,
+        column_match: &WriteColumnMatch,
+    ) -> PlanResult<LogicalPlan> {
+        let by_name = matches!(column_match, WriteColumnMatch::ByName);
+        let stored = target
+            .fields()
+            .iter()
+            .map(|field| (spark_case_insensitive_name_key(field.name()), field))
+            .collect::<HashMap<_, _>>();
+        let mut changed = false;
+        let mut expressions = Vec::with_capacity(input.schema().fields().len());
+        for (i, (column, field)) in input
+            .schema()
+            .columns()
+            .into_iter()
+            .zip(input.schema().fields())
+            .enumerate()
+        {
+            let mut value = col(column);
+            let target = if by_name {
+                stored
+                    .get(&spark_case_insensitive_name_key(field.name()))
+                    .copied()
+            } else {
+                target.fields().get(i)
+            };
+            if let Some(target) = target {
+                let normalized = layout_nested_type(field, target, by_name)?;
+                let name = if by_name { target.name() } else { field.name() };
+                if &normalized != field.data_type() {
+                    value = ScalarUDF::from(StructRename::new(normalized))
+                        .call(vec![value])
+                        .alias(name);
+                    changed = true;
+                } else if name != field.name() {
+                    value = value.alias(name);
+                    changed = true;
+                }
+            }
+            expressions.push(value);
+        }
+        if !changed {
+            return Ok(input);
+        }
+        Ok(LogicalPlanBuilder::new(input)
+            .project(expressions)?
+            .build()?)
+    }
+
     pub(super) async fn rewrite_data_source_delta_table_features(
         &self,
         input: LogicalPlan,
         format: &str,
-        mode: &WriteMode,
+        mode: &mut WriteMode,
         info: &mut SinkInfo,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         if !is_delta_format(format) {
             return Ok(input);
         }
-        let overwrite_schema = Self::resolve_boolean_write_option(
-            &info.options,
-            &["overwriteSchema", "overwrite_schema"],
-        )?
-        .unwrap_or(false);
-        let merge_schema =
-            Self::resolve_boolean_write_option(&info.options, &["mergeSchema", "merge_schema"])?
-                .unwrap_or(false);
-        let effective_overwrite_schema =
-            overwrite_schema && !matches!(mode, WriteMode::TruncateIf { .. });
-        if merge_schema && effective_overwrite_schema {
-            return Err(PlanError::invalid(
-                "Cannot specify both mergeSchema and overwriteSchema options",
-            ));
-        }
+        let (merge_schema, effective_overwrite_schema) =
+            Self::delta_schema_options(&info.options, mode)?;
         if effective_overwrite_schema
             && !matches!(
                 mode,
@@ -328,6 +404,12 @@ impl PlanResolver<'_> {
                 .await;
         }
 
+        let input = if Self::is_delta_layout_write(&info.options) {
+            Self::align_delta_layout_columns(input, &metadata.schema, &WriteColumnMatch::ByName)?
+        } else {
+            input
+        };
+
         let partition_columns: Vec<String> = metadata
             .partition_by
             .as_ref()
@@ -374,7 +456,7 @@ impl PlanResolver<'_> {
                 || column.default.is_some()
                 || column.identity.is_some()
         });
-        if !matches!(mode, WriteMode::ReplaceUsing { .. })
+        if !mode.is_replace_matching()
             && !has_column_expressions
             && !Self::plan_has_default_column_value(&input)?
             && constraints.is_empty()
@@ -395,7 +477,7 @@ impl PlanResolver<'_> {
             properties: metadata.properties,
             write_options: vec![],
         };
-        self.validate_replace_using(
+        self.validate_replace_matching(
             mode,
             &input,
             &WriteColumnMatch::ByName,
@@ -403,7 +485,10 @@ impl PlanResolver<'_> {
             info.sql_insert,
             merge_schema,
         )?;
-        let input = self.align_replace_using_columns(
+        let input = self
+            .resolve_replace_on(mode, input, &WriteColumnMatch::ByName, &table_info, state)
+            .await?;
+        let input = self.align_replace_matching_columns(
             input,
             mode,
             &WriteColumnMatch::ByName,
@@ -423,8 +508,8 @@ impl PlanResolver<'_> {
                 )
                 .await;
         }
-        let table_info = if merge_schema && matches!(mode, WriteMode::ReplaceUsing { .. }) {
-            self.extend_replace_using_schema(
+        let table_info = if merge_schema && mode.is_replace_matching() {
+            self.extend_replace_matching_schema(
                 &table_info,
                 input.schema(),
                 &WriteColumnMatch::ByName,
@@ -438,7 +523,7 @@ impl PlanResolver<'_> {
                 &WriteColumnMatch::ByName,
                 &table_info,
             )?);
-        let input = if matches!(mode, WriteMode::ReplaceUsing { .. })
+        let input = if mode.is_replace_matching()
             && input.schema().fields().len() < table_info.columns.len()
         {
             Box::pin(self.rewrite_write_input_with_column_expressions(
@@ -997,7 +1082,7 @@ impl PlanResolver<'_> {
     // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/main/scala/org/apache/spark/sql/delta/DeltaInsertCastSupport.scala#L397-L413
     /// Return conversions for which an Arrow cast would compare or store a different
     /// value. Leave ordinary casts to the shared insert alignment.
-    pub(super) fn replace_using_cast(
+    pub(super) fn replace_matching_cast(
         &self,
         value: Expr,
         from_field: &Field,
@@ -1018,7 +1103,7 @@ impl PlanResolver<'_> {
         let zone = &self.config.session_timezone;
         let invalid = |kind: &str| {
             PlanError::analysis(format!(
-                "[DATATYPE_MISMATCH.CAST_{kind}] Cannot cast {from} to {to} for REPLACE USING"
+                "[DATATYPE_MISMATCH.CAST_{kind}] Cannot cast {from} to {to} for REPLACE USING or REPLACE ON"
             ))
         };
         if to_variant {
@@ -1087,7 +1172,7 @@ impl PlanResolver<'_> {
                     } else {
                         Arc::clone(s)
                     };
-                    let child = match self.replace_using_cast(child.clone(), &child_source, t)? {
+                    let child = match self.replace_matching_cast(child.clone(), &child_source, t)? {
                         Some(converted) => {
                             changed = true;
                             cast(converted, t.data_type().clone())
@@ -1122,7 +1207,7 @@ impl PlanResolver<'_> {
                     parameter.clone(),
                     Some(Arc::clone(s)),
                 ));
-                let Some(body) = self.replace_using_cast(element, s, t)? else {
+                let Some(body) = self.replace_matching_cast(element, s, t)? else {
                     return Ok(None);
                 };
                 let transformed = Expr::HigherOrderFunction(HigherOrderFunction::new(
@@ -1143,7 +1228,7 @@ impl PlanResolver<'_> {
                     DataType::List(Arc::clone(t)),
                     to_field.is_nullable(),
                 );
-                let Some(converted) = self.replace_using_cast(entries, &s_list, &t_list)? else {
+                let Some(converted) = self.replace_matching_cast(entries, &s_list, &t_list)? else {
                     return Ok(None);
                 };
                 let last_win = self.config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
@@ -1455,9 +1540,61 @@ fn can_cast_to_variant(field: &Field, in_list: bool) -> bool {
     }
 }
 
+// Preserve input order, types and nullability. Only field names change before
+// the normal write path validates types and reorders by name.
+fn layout_nested_type(source: &Field, target: &Field, by_name: bool) -> PlanResult<DataType> {
+    let from = source.data_type();
+    let to = target.data_type();
+    if from == to || is_variant_storage_field(source) || is_variant_storage_field(target) {
+        return Ok(from.clone());
+    }
+    let child = |s: &Field, t: &Field| -> PlanResult<Arc<Field>> {
+        let data_type = layout_nested_type(s, t, by_name)?;
+        Ok(Arc::new(
+            s.clone().with_name(t.name()).with_data_type(data_type),
+        ))
+    };
+    match (from, to) {
+        (DataType::Struct(src), DataType::Struct(dst)) => {
+            if !by_name && src.len() != dst.len() {
+                return Err(PlanError::invalid(
+                    "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Nested field count mismatch",
+                ));
+            }
+            let mut names = std::collections::HashSet::new();
+            let mut fields = Vec::with_capacity(src.len());
+            for (i, s) in src.iter().enumerate() {
+                let t = if by_name {
+                    dst.iter().find(|t| spark_case_insensitive_name_eq(s.name(), t.name()))
+                } else {
+                    dst.get(i)
+                }.ok_or_else(|| PlanError::invalid(format!(
+                    "[DELTA_DATA_CHANGE_FALSE] Cannot add nested field `{}` with dataChange=false", s.name()
+                )))?;
+                if !names.insert(t.name()) {
+                    return Err(PlanError::invalid(format!(
+                        "[DELTA_DUPLICATE_COLUMNS_FOUND] Duplicate nested field `{}`",
+                        t.name()
+                    )));
+                }
+                fields.push(child(s, t)?);
+            }
+            Ok(DataType::Struct(fields.into()))
+        }
+        (DataType::List(s), DataType::List(t) | DataType::LargeList(t)) => {
+            Ok(DataType::List(child(s, t)?))
+        }
+        (DataType::LargeList(s), DataType::List(t) | DataType::LargeList(t)) => {
+            Ok(DataType::LargeList(child(s, t)?))
+        }
+        (DataType::Map(s, sorted), DataType::Map(t, _)) => Ok(DataType::Map(child(s, t)?, *sorted)),
+        _ => Ok(from.clone()),
+    }
+}
+
 /// Construct the insertion type in source order. DataFusion struct casts
 /// match by name and can discard extra fields, so check arity before casting.
-pub(super) fn replace_using_nested_type(
+pub(super) fn replace_matching_nested_type(
     target: &Field,
     source: &Field,
     column_match: &WriteColumnMatch,
@@ -1476,13 +1613,13 @@ pub(super) fn replace_using_nested_type(
         (true, true) => return Ok(source_type.clone()),
         (true, false) if !can_cast_to_variant(source, false) => {
             return Err(PlanError::analysis(format!(
-                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast {source_type} to VARIANT for REPLACE USING"
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast {source_type} to VARIANT for REPLACE USING or REPLACE ON"
             )));
         }
         (true, false) => return Ok(target_type.clone()),
         (false, true) if target_type.is_nested() => {
             return Err(PlanError::analysis(format!(
-                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast VARIANT to {target_type} for REPLACE USING"
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast VARIANT to {target_type} for REPLACE USING or REPLACE ON"
             )));
         }
         (false, true) => return Ok(target_type.clone()),
@@ -1490,8 +1627,15 @@ pub(super) fn replace_using_nested_type(
     }
     let by_name = matches!(column_match, WriteColumnMatch::ByName);
     let child = |t: &Field, s: &Field| -> PlanResult<Arc<Field>> {
-        let data_type =
-            replace_using_nested_type(t, s, column_match, key, cast_keys, merge_schema, widening)?;
+        let data_type = replace_matching_nested_type(
+            t,
+            s,
+            column_match,
+            key,
+            cast_keys,
+            merge_schema,
+            widening,
+        )?;
         let nullable = s.is_nullable() || t.is_nullable();
         let field = if is_variant_storage_field(t) != is_variant_storage_field(s) {
             t.clone().with_nullable(nullable).with_data_type(data_type)
@@ -1507,7 +1651,7 @@ pub(super) fn replace_using_nested_type(
         (DataType::Struct(left), DataType::Struct(right)) => {
             if (!by_name || cast_keys) && right.len() < left.len() {
                 return Err(PlanError::analysis(
-                    "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough nested fields for REPLACE USING",
+                    "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough nested fields for REPLACE USING or REPLACE ON",
                 ));
             }
             if key && left.len() != right.len() {
@@ -1529,7 +1673,7 @@ pub(super) fn replace_using_nested_type(
                         Some(t) => child(t, s),
                         None if merge_schema && !key => Ok(Arc::new(nullable_query_field(s))),
                         None => Err(PlanError::analysis(format!(
-                            "[DELTA_METADATA_MISMATCH] Unexpected nested field `{}` for REPLACE USING",
+                            "[DELTA_METADATA_MISMATCH] Unexpected nested field `{}` for REPLACE USING or REPLACE ON",
                             s.name()
                         ))),
                     }
@@ -1544,7 +1688,7 @@ pub(super) fn replace_using_nested_type(
                 })
             {
                 return Err(PlanError::analysis(
-                    "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough nested fields for REPLACE USING",
+                    "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough nested fields for REPLACE USING or REPLACE ON",
                 ));
             }
             if key

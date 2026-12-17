@@ -29,7 +29,7 @@ pub struct DeltaWriterExecOptions {
     #[serde(default)]
     pub change_data_row_tags: bool,
     #[serde(default)]
-    pub replace_using: bool,
+    pub replace_matching: bool,
     #[serde(default)]
     pub merge_on_read: bool,
     #[serde(default)]
@@ -51,8 +51,8 @@ pub struct DeltaWriterExecOptions {
     pub clustering_zorder_by: Option<String>,
     #[serde(default)]
     pub enforce_v1_required_properties: bool,
-    /// Materialized row tracking column names `(row_id_col, row_commit_version_col)` to write
-    /// into output Parquet files (excluded from Delta data-skipping stats).
+    /// Input aliases for the row ID and commit version to materialize. The writer
+    /// obtains their physical Parquet names from the pinned table metadata.
     #[serde(default)]
     pub materialized_row_tracking_columns: Option<(String, String)>,
 }
@@ -67,7 +67,7 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
             row_level_command: None,
             merge_change_data_preimage: None,
             change_data_row_tags: false,
-            replace_using: false,
+            replace_matching: false,
             merge_on_read: false,
             overwrite_schema: options.overwrite_schema,
             replace_where: options.replace_where,
@@ -88,9 +88,11 @@ impl DeltaWriterExecOptions {
     pub(super) fn is_metric_column(&self, name: &str) -> bool {
         match name {
             OPERATION_COLUMN => {
-                self.row_level_command.is_some() || self.change_data_row_tags || self.replace_using
+                self.row_level_command.is_some()
+                    || self.change_data_row_tags
+                    || self.replace_matching
             }
-            crate::datasource::PATH_COLUMN => self.replace_using,
+            crate::datasource::PATH_COLUMN => self.replace_matching,
             MERGE_SOURCE_METRIC_COLUMN => self.row_level_command == Some(RowLevelCommand::Merge),
             _ => false,
         }

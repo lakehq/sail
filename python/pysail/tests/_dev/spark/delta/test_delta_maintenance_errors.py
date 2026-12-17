@@ -19,7 +19,7 @@ from pysail.tests._dev.spark.delta.utils import (
 
 _NATIVE_REJECTION = (
     r"(?i)(not implemented|not supported|unsupported|parse error|parser error|syntax error"
-    r"|^invalid argument: found (?:REORG|GENERATE|FEATURE|USING) "
+    r"|^invalid argument: found (?:GENERATE|FEATURE|USING) "
     r"at \d+:\d+ expected [^\n]+$)"
 )
 
@@ -36,7 +36,8 @@ _NATIVE_REJECTION = (
         pytest.param("WHERE", "(?i)(parse|syntax|expected)", id="missing-predicate"),
     ],
 )
-def test_optimize_invalid_predicate_preserves_table(spark, semantic_table, suffix, error):
+@pytest.mark.parametrize("command", ["OPTIMIZE {name} {suffix}", "REORG TABLE {name} {suffix} APPLY (PURGE)"])
+def test_rewrite_invalid_predicate_preserves_table(spark, semantic_table, command, suffix, error):
     name, path = semantic_table
     for _ in range(2):
         spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, NULL)").collect()  # noqa: S608
@@ -44,7 +45,7 @@ def test_optimize_invalid_predicate_preserves_table(spark, semantic_table, suffi
     schema = spark.table(name).schema
     before = _tree(path)
     with pytest.raises(Exception, match=error):
-        spark.sql(f"OPTIMIZE {name} {suffix}").collect()
+        spark.sql(command.format(name=name, suffix=suffix)).collect()
     assert _tree(path) == before
     assert spark.table(name).schema == schema
     assert spark.table(name).orderBy("id").collect() == rows
@@ -154,14 +155,11 @@ def test_history_invalid_limits_preserve_table(spark, semantic_table, limit, err
 
 
 # [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L23-L79
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/DeltaReorgSuite.scala#L42-L117
 # [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaGenerateSymlinkManifestSuite.scala#L54-L139
 # [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaProtocolVersionSuite.scala#L3134-L3190
 @pytest.mark.parametrize(
     "command",
     [
-        pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
-        pytest.param("REORG TABLE {target} WHERE part = 'a' APPLY (PURGE)", id="reorg-partition"),
         pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
         pytest.param("GENERATE invalid_mode FOR TABLE {target}", id="generate-invalid-mode"),
         pytest.param("ALTER TABLE {target} DROP FEATURE deletionVectors", id="drop-feature"),
@@ -187,13 +185,11 @@ def test_unsupported_native_maintenance_preserves_state(spark, semantic_table, c
     assert spark.read.format("delta").option("versionAsOf", 1).load(str(path)).orderBy("id").collect() == rows[:2]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/DeltaReorgSuite.scala#L75-L117
 @pytest.mark.integration
 @pytest.mark.parametrize("mapping", ["none", "name"])
 @pytest.mark.parametrize(
     "command",
     [
-        pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
         pytest.param("ALTER TABLE {target} DROP FEATURE deletionVectors TRUNCATE HISTORY", id="drop-feature"),
         pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
     ],
@@ -314,7 +310,6 @@ def test_clone_missing_source_does_not_create_state(spark, semantic_table, tmp_p
 @pytest.mark.parametrize(
     "command",
     [
-        pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
         pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
         pytest.param("ALTER TABLE {target} DROP FEATURE deletionVectors", id="drop-feature"),
     ],
@@ -332,7 +327,9 @@ def test_unsupported_native_missing_target_does_not_create_state(spark, semantic
 
 
 # [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L98-L140
-@pytest.mark.parametrize("command", ["DESCRIBE DETAIL", "DESCRIBE HISTORY"])
+@pytest.mark.parametrize(
+    "command", ["DESCRIBE DETAIL {target}", "DESCRIBE HISTORY {target}", "REORG TABLE {target} APPLY (PURGE)"]
+)
 @pytest.mark.parametrize("kind", ["missing", "parquet"])
 def test_delta_inspection_invalid_target_protects_source(spark, tmp_path, command, kind):
     path = tmp_path / kind
@@ -341,7 +338,7 @@ def test_delta_inspection_invalid_target_protects_source(spark, tmp_path, comman
     before = _tree(tmp_path)
     exists = path.exists()
     with pytest.raises(Exception, match=r"(?i)(not.*delta|delta.*not|not supported|no.*log|not found|does not exist)"):
-        spark.sql(f"{command} delta.`{path}`").collect()
+        spark.sql(command.format(target=f"delta.`{path}`")).collect()
     assert _tree(tmp_path) == before
     assert path.exists() == exists
     if kind == "parquet":
@@ -384,6 +381,7 @@ def test_sync_identity_rejection_preserves_high_watermark(spark, tmp_path, keywo
         pytest.param("DESCRIBE DETAIL {target}", id="detail"),
         pytest.param("DESCRIBE HISTORY {target}", id="history"),
         pytest.param("OPTIMIZE {target}", id="optimize"),
+        pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
         pytest.param("VACUUM {target}", id="vacuum"),
         pytest.param(
             "ALTER TABLE {target} SET TBLPROPERTIES ('shadowing.marker' = 'changed')",

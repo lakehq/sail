@@ -116,6 +116,17 @@ pub(crate) async fn plan_delta_scan(
         Arc::clone(&full_logical_schema)
     };
 
+    // A touched-file or row-index branch can prune both rewrite columns.
+    if config.file_metadata.is_empty()
+        && let Some(tracking) = &config.row_tracking_columns
+        && logical_schema.column_with_name(&tracking.row_id).is_none()
+        && logical_schema
+            .column_with_name(&tracking.commit_version)
+            .is_none()
+    {
+        config.row_tracking_columns = None;
+    }
+
     let (scan_projection, projection_prefix_len) = if let Some(used_columns) = projection {
         let mut scan_projection = used_columns.clone();
         let filter_expr = conjunction(filters.iter().cloned());

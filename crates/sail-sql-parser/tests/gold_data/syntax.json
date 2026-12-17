@@ -4644,6 +4644,14 @@
               }
             },
             {
+              "name": "Keyword(Apply)",
+              "node": {
+                "terminal": {
+                  "keyword": "APPLY"
+                }
+              }
+            },
+            {
               "name": "Keyword(Array)",
               "node": {
                 "terminal": {
@@ -6288,6 +6296,14 @@
               "node": {
                 "terminal": {
                   "keyword": "RENAME"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Reorg)",
+              "node": {
+                "terminal": {
+                  "keyword": "REORG"
                 }
               }
             },
@@ -10585,6 +10601,28 @@
                   {
                     "sequence": [
                       {
+                        "nonTerminal": "Keyword(Reorg)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Table)"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "Option(WhereClause)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Apply)"
+                      },
+                      {
+                        "nonTerminal": "Tuple(Operator(LeftParenthesis), Keyword(Purge), Operator(RightParenthesis))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
                         "nonTerminal": "Keyword(Vacuum)"
                       },
                       {
@@ -11136,6 +11174,43 @@
                       },
                       {
                         "nonTerminal": "Query"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Option(WithClause)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Insert)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Into)"
+                      },
+                      {
+                        "nonTerminal": "Option(Keyword(Table))"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Option(Keyword(As)), Identifier))"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(By), Keyword(Name)))"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Replace)"
+                      },
+                      {
+                        "nonTerminal": "Box(Tuple(Keyword(On), Expression))"
+                      },
+                      {
+                        "nonTerminal": "Query"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Option(Keyword(As)), Identifier))"
                       }
                     ]
                   },
@@ -13068,6 +13143,22 @@
                   },
                   {
                     "nonTerminal": "Option(Tuple(Operator(Comma), IntegerLiteral))"
+                  },
+                  {
+                    "nonTerminal": "Operator(RightParenthesis)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(Operator(LeftParenthesis), Keyword(Purge), Operator(RightParenthesis))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Operator(LeftParenthesis)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(Purge)"
                   },
                   {
                     "nonTerminal": "Operator(RightParenthesis)"

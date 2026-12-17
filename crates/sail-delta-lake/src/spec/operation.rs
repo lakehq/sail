@@ -45,6 +45,11 @@ pub enum WriteOverwriteScope {
     FullTable,
     /// Replaces only a subset of rows (`replaceWhere`, `DataFrameWriterV2.overwrite(condition)`).
     Partial,
+    /// Replaces rows that match any source row under a user predicate.
+    ReplaceOn {
+        condition: String,
+        touched_files: std::collections::HashSet<String>,
+    },
     /// Replaces matching keys. Each writer reports the files it rewrote to the committer.
     ReplaceUsing {
         columns: String,
@@ -89,6 +94,9 @@ pub enum DeltaOperation {
         z_order_by: Vec<String>,
         #[serde(default)]
         cluster_by: Vec<String>,
+    },
+    Reorg {
+        predicate: Option<String>,
     },
     VacuumStart {
         retention_check_enabled: bool,
@@ -189,6 +197,7 @@ impl DeltaOperation {
             Self::Clone { .. } => "CLONE",
             Self::Convert { .. } => "CONVERT",
             Self::Optimize { .. } => "OPTIMIZE",
+            Self::Reorg { .. } => "REORG",
             Self::VacuumStart { .. } => "VACUUM START",
             Self::VacuumEnd { .. } => "VACUUM END",
             Self::ReplaceColumns { .. } => "REPLACE COLUMNS",
@@ -269,6 +278,14 @@ impl DeltaOperation {
                 insert_json(&mut parameters, "clusterBy", cluster_by)?;
                 insert_opt(&mut parameters, "auto", Some(false));
             }
+            Self::Reorg { predicate } => {
+                insert_json(
+                    &mut parameters,
+                    "predicate",
+                    &predicate.iter().collect::<Vec<_>>(),
+                )?;
+                insert_opt(&mut parameters, "applyPurge", Some(true));
+            }
             Self::VacuumStart {
                 retention_check_enabled,
                 specified_retention_millis,
@@ -329,6 +346,9 @@ impl DeltaOperation {
                 predicate,
                 overwrite_scope,
             } => {
+                if let Some(WriteOverwriteScope::ReplaceOn { condition, .. }) = overwrite_scope {
+                    parameters.insert("replaceOnCond".to_string(), condition.clone());
+                }
                 if let Some(WriteOverwriteScope::ReplaceUsing { columns, .. }) = overwrite_scope {
                     parameters.insert("replaceUsingCols".to_string(), format!("({columns})"));
                 }
@@ -413,7 +433,13 @@ impl DeltaOperation {
         self.operation_parameters_string_map().map(|parameters| {
             parameters
                 .into_iter()
-                .map(|(key, value)| (key, Value::String(value)))
+                .map(|(key, value)| {
+                    if matches!(self, Self::Reorg { .. }) && key == "applyPurge" {
+                        (key, Value::Bool(true))
+                    } else {
+                        (key, Value::String(value))
+                    }
+                })
                 .collect()
         })
     }
@@ -447,6 +473,7 @@ impl DeltaOperation {
             self,
             Self::FileSystemCheck {}
                 | Self::Optimize { .. }
+                | Self::Reorg { .. }
                 | Self::VacuumStart { .. }
                 | Self::VacuumEnd {}
         )
@@ -456,6 +483,11 @@ impl DeltaOperation {
         CommitInfo {
             operation: Some(self.name().into()),
             operation_parameters: self.operation_parameters().ok(),
+            info: if matches!(self, Self::Reorg { .. }) {
+                HashMap::from([("dataChange".to_string(), Value::Bool(false))])
+            } else {
+                HashMap::new()
+            },
             // FIXME: use a proper engine name
             engine_info: Some(format!("sail-delta-lake:{}", env!("CARGO_PKG_VERSION"))),
             ..Default::default()

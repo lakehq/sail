@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::catalog::Session;
-use datafusion::common::{Result, not_impl_err, plan_err};
+use datafusion::common::{DataFusionError, Result, not_impl_err, plan_err};
 use datafusion::execution::TaskContext;
 use datafusion_expr::{Extension, LogicalPlan};
 use sail_common_datafusion::lakeprocedure::{
@@ -44,6 +44,7 @@ use arguments::{
 };
 use descriptor::IcebergProcedureType;
 pub(crate) use logical::IcebergProcedureNode;
+pub(crate) use manifest::read_entries as read_manifest_for_rewrite;
 pub use rewrite_data_files::RewriteDataFilesPlan;
 use rewrite_data_files::plan_rewrite_data_files;
 pub(crate) use rewrite_data_files::{RewriteDataFilesRunNode, RewriteDataFilesScanNode};
@@ -62,6 +63,29 @@ pub(crate) async fn external_snapshot_files(
         .ok_or_else(|| datafusion_common::plan_datafusion_err!("Invalid Iceberg table location"))?;
     let store = crate::io::StoreContext::new(runtime.object_store_registry.get_store(&url)?, &url)?;
     expire_snapshots::catalog_snapshot_files(&store, &url, metadata).await
+}
+
+pub(crate) fn is_fatal_partial_progress_error(error: &DataFusionError) -> bool {
+    match error {
+        DataFusionError::Internal(_)
+        | DataFusionError::NotImplemented(_)
+        | DataFusionError::ResourcesExhausted(_) => true,
+        DataFusionError::External(source) => {
+            source
+                .downcast_ref::<sail_common_datafusion::error::CommitStateUnknownError>()
+                .is_some()
+                || source
+                    .downcast_ref::<sail_catalog::error::CatalogError>()
+                    .is_some_and(|err| {
+                        matches!(
+                            err,
+                            sail_catalog::error::CatalogError::CommitStateUnknown(_)
+                        )
+                    })
+        }
+        DataFusionError::Context(_, inner) => is_fatal_partial_progress_error(inner),
+        _ => false,
+    }
 }
 
 #[async_trait]

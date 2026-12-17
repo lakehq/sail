@@ -1036,6 +1036,7 @@ message DeltaCommitContext {
   optional string transaction_json = 4;
   bool reads_target_table = 5;
   optional string domain_metadata_actions_json = 6;
+  bool rearrange_only = 7;
 }
 
 message DeltaWriteContext {
@@ -1677,6 +1678,7 @@ message IcebergRewriteExecNode {
   bytes input = 1;
   // Group partition indices assigned to each sequential worker task.
   repeated IcebergRewriteGroupAssignment assignments = 2;
+  bool partial_progress = 3;
 }
 
 message IcebergRewriteGroupAssignment {

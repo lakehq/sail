@@ -5,6 +5,7 @@
 # Semantic coverage: Apache Iceberg 1.11.0 TestRewriteDataFilesAction
 # testBinPackWithV2PositionDeletes, testBinPackWithDVs, testBinPackWithDeleteAllData,
 # removeDanglingDVsFromDeleteManifest and testRewriteDataFilesPreservesLineage.
+import os
 from itertools import pairwise
 
 import pyarrow as pa
@@ -217,6 +218,237 @@ def test_rewrite_preserves_omitted_identity_partition_values(spark, sql_catalog,
         sql_catalog.drop_table(f"default.{name}")
 
 
+# Apache Iceberg 1.12.0 TestRewriteDataFilesAction partial progress and failure cases.
+@pytest.mark.parametrize("max_failed", [None, 0, 1], ids=["atomic", "strict", "tolerated"])
+def test_rewrite_failure_preserves_published_groups_and_live_deletes(spark, tmp_path, max_failed):
+    name = "rewrite_progress_failure"
+    spark.sql(f"""CREATE TABLE {name} (id INT, p INT) USING iceberg PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}'
+        TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read')""")
+    try:
+        for part in (1, 2, 3):
+            spark.sql(f"INSERT INTO {name} VALUES ({part}, {part}), ({part + 10}, {part})")
+            spark.sql(f"INSERT INTO {name} VALUES ({part + 20}, {part})")
+        spark.sql(f"DELETE FROM {name} WHERE id = 2")
+        before = _find_latest_metadata(tmp_path)
+        old = _data_entries(tmp_path)
+        deletes = _delete_files(tmp_path)
+        assert len(deletes) == 1
+        middle = {file for file, entry in old.items() if entry.data_file.partition[0] == 2}
+        assert len(middle) == 2
+        options = {"rewrite-all": "true", "max-concurrent-file-group-rewrites": "1", "remove-dangling-deletes": "true"}
+        if max_failed is not None:
+            options.update({"partial-progress.enabled": "true", "partial-progress.max-failed-commits": str(max_failed)})
+        # With one lane the sorted groups run in partition order. Fail the middle read
+        # after the first writer has finished, then restore it for independent readback.
+        missing = _local_file_path(min(middle))
+        saved = missing.read_bytes()
+        missing.unlink()
+        try:
+            if max_failed == 1:
+                result = _rewrite(spark, name, options)
+                size = sum(old[file].data_file.file_size_in_bytes for file in old.keys() - middle)
+                assert tuple(result) == (4, 2, size, 2, 0)
+            else:
+                pattern = "1 rewrite commits failed.*maximum allowed failures of 0" if max_failed == 0 else missing.name
+                with pytest.raises(Exception, match=pattern):
+                    _rewrite(spark, name, options)
+        finally:
+            missing.write_bytes(saved)
+
+        after = _find_latest_metadata(tmp_path)
+        new = _data_entries(tmp_path)
+        if max_failed is None:
+            assert after == before
+            assert new == old
+        else:
+            snapshots = after["snapshots"][len(before["snapshots"]) :]
+            assert len(snapshots) == 2
+            assert new.keys() & old.keys() == middle
+            assert len(new.keys() - old.keys()) == 2
+            for parent, snapshot in pairwise([_current_snapshot(before), *snapshots]):
+                assert snapshot["parent-snapshot-id"] == parent["snapshot-id"]
+                assert snapshot["summary"]["operation"] == "replace"
+                assert snapshot["summary"]["deleted-data-files"] == "2"
+                rows = spark.sql(f"SELECT id FROM {name} VERSION AS OF {snapshot['snapshot-id']} ORDER BY id")
+                assert [row.id for row in rows.collect()] == [1, 3, 11, 12, 13, 21, 22, 23]
+        assert _delete_files(tmp_path) == deletes
+
+        referenced = {_local_file_path(file) for file in old.keys() | new.keys()} | {
+            _local_file_path(file["file_path"]) for file in deletes
+        }
+        abandoned = set(tmp_path.rglob("*.parquet")) - referenced
+        if max_failed is None:
+            # Every failed task attempt can leave a completed first group for orphan cleanup.
+            assert abandoned
+            for file in abandoned:
+                assert sorted(pq.ParquetFile(file).read()["id"].to_pylist()) == [1, 11, 21]
+        for file in referenced | abandoned:
+            os.utime(file, (946684800, 946684800))
+        removed = spark.sql(f"CALL system.remove_orphan_files('{name}')").collect()
+        assert {_local_file_path(row.orphan_file_location) for row in removed} == abandoned
+        assert set(tmp_path.rglob("*.parquet")) == referenced
+        assert [row.id for row in spark.table(name).orderBy("id").collect()] == [1, 3, 11, 12, 13, 21, 22, 23]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("limit", ["partial-progress.max-commits", "partial-progress.max-failed-commits"])
+def test_rewrite_rejects_out_of_range_progress_limits_before_writing(spark, tmp_path, limit):
+    name = "rewrite_progress_limit"
+    spark.sql(f"""CREATE TABLE {name} (id INT) USING iceberg
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}'""")
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1), (2)")
+        before = _find_latest_metadata(tmp_path)
+        files = set(tmp_path.rglob("*.parquet"))
+        options = {"rewrite-all": "true", "partial-progress.enabled": "true", limit: str(2**31)}
+        with pytest.raises(Exception, match=limit):
+            _rewrite(spark, name, options)
+        assert _find_latest_metadata(tmp_path) == before
+        assert set(tmp_path.rglob("*.parquet")) == files
+        options[limit] = str(2**31 - 1)
+        assert _rewrite(spark, name, options).rewritten_data_files_count == len(files)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_rewrite_partial_progress_counts_shortfall_from_rounding(spark, tmp_path):
+    # Iceberg 1.12.0 compares successful commits with min(groups, max commits).
+    # Four groups with a limit of three produce two successful batches and a shortfall of one.
+    name = "rewrite_uneven_batches"
+    spark.sql(f"""CREATE TABLE {name} (id INT, p INT) USING iceberg PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}'""")
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 1), (2, 2), (3, 3), (4, 4)")
+        before = _find_latest_metadata(tmp_path)
+        options = {
+            "rewrite-all": "true",
+            "partial-progress.enabled": "true",
+            "partial-progress.max-commits": "3",
+            "partial-progress.max-failed-commits": "0",
+        }
+        with pytest.raises(Exception, match=r"1 rewrite commits failed.*maximum allowed failures of 0"):
+            _rewrite(spark, name, options)
+        snapshots = _find_latest_metadata(tmp_path)["snapshots"][len(before["snapshots"]) :]
+        assert [s["summary"]["deleted-data-files"] for s in snapshots] == ["2", "2"]
+        assert spark.table(name).orderBy("id").collect() == [(1, 1), (2, 2), (3, 3), (4, 4)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_rewrite_partial_progress_branch_commits_and_sequences(spark, tmp_path, version):
+    name = "rewrite_progress_branch"
+    spark.sql(f"""CREATE TABLE {name} (id INT, p INT) USING iceberg PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}' TBLPROPERTIES ('format-version'='{version}')""")
+    try:
+        for part in (1, 2, 3):
+            for value in (part, part + 10):
+                spark.sql(f"INSERT INTO {name} VALUES ({value}, {part})")
+        spark.sql(f"ALTER TABLE {name} CREATE BRANCH audit RETAIN 7 DAYS")
+        before = _find_latest_metadata(tmp_path)
+        old = _data_entries(tmp_path)
+        options = {"partial-progress.enabled": "true", "partial-progress.max-commits": "0", "rewrite-all": "true"}
+        with pytest.raises(Exception, match=r"partial-progress\.max-commits"):
+            _rewrite(spark, f"{name}.branch_audit", options)
+        assert _find_latest_metadata(tmp_path) == before
+        options.update({"partial-progress.max-commits": "2", "partial-progress.max-failed-commits": "0"})
+        result = _rewrite(spark, f"{name}.branch_audit", options)
+        assert tuple(result) == (6, 3, sum(entry.data_file.file_size_in_bytes for entry in old.values()), 0, 0)
+        after = _find_latest_metadata(tmp_path)
+        assert after["current-snapshot-id"] == before["current-snapshot-id"]
+        assert _data_entries(tmp_path) == old
+        snapshots = after["snapshots"][len(before["snapshots"]) :]
+        assert [s["summary"]["deleted-data-files"] for s in snapshots] == ["4", "2"]
+        assert after["refs"] == {
+            **before["refs"],
+            "audit": {**before["refs"]["audit"], "snapshot-id": snapshots[-1]["snapshot-id"]},
+        }
+        io = WindowsLocalPyArrowFileIO()
+        expected = [(1, 1), (2, 2), (3, 3), (11, 1), (12, 2), (13, 3)]
+        for parent, snapshot in pairwise([_current_snapshot(before), *snapshots]):
+            assert snapshot["parent-snapshot-id"] == parent["snapshot-id"]
+            rows = []
+            for manifest in read_manifest_list(_pyarrow_input_file(io, snapshot["manifest-list"])):
+                for entry in manifest.fetch_manifest_entry(io):
+                    file = entry.data_file
+                    rows.extend(
+                        (row["id"], row["p"])
+                        for row in pq.ParquetFile(_local_file_path(file.file_path)).read().to_pylist()
+                    )
+                    if entry.snapshot_id == snapshot["snapshot-id"]:
+                        assert entry.file_sequence_number == snapshot["sequence-number"]
+                        assert entry.sequence_number == (
+                            snapshot["sequence-number"]
+                            if version == FORMAT_VERSION_WITH_ROW_LINEAGE
+                            else before["last-sequence-number"]
+                        )
+            assert sorted(rows) == expected
+        assert spark.table(f"{name}.branch_audit").orderBy("id").collect() == expected
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("cleanup_only", [False, True])
+def test_rewrite_removes_dangling_equality_delete_only_on_target_branch(spark, sql_catalog, cleanup_only):
+    name = "rewrite_dangling"
+    table = sql_catalog.create_table(
+        f"default.{name}", Schema(NestedField(1, "id", LongType()), NestedField(2, "p", LongType()))
+    )
+    try:
+        global_spec = table.spec()
+        with table.update_spec() as update:
+            update.add_identity("p")
+        table.append(pa.table({"id": [7, 8, 7, 8], "p": [1, 1, 2, 2]}))
+        path = _append_equality_delete_snapshot(table, pa.table({"id": [7]}), [1], partition_spec=global_spec)
+        spark.sql(f"CREATE TABLE {name} USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'")
+        spark.sql(f"ALTER TABLE {name} CREATE BRANCH audit")
+        before = _find_latest_metadata(path)
+        deletes = _delete_files(path)
+        assert len(deletes) == 1
+
+        def rewrite(part, cleanup):
+            return spark.sql(f"""CALL system.rewrite_data_files(
+                table => '{name}', branch => 'audit', where => 'p = {part}',
+                options => map('rewrite-all', 'true', 'remove-dangling-deletes', '{str(cleanup).lower()}'))""").first()
+
+        # Both entries share a manifest. The first one already keeps the global delete live.
+        manifests = _current_manifest_list(before)["manifests"]
+        assert [m["added-files-count"] for m in manifests if m["content"] == "data"] == [2]
+        assert tuple(rewrite(3, True)) == (0, 0, 0, 0, 0)
+        assert _find_latest_metadata(path) == before
+
+        first = rewrite(1, True)
+        assert first.rewritten_data_files_count == 1
+        assert first.removed_delete_files_count == 0
+        expected = [(8, 1), (8, 2)]
+        assert spark.table(f"{name}.branch_audit").orderBy("p").collect() == expected
+        second = rewrite(2, not cleanup_only)
+        assert second.rewritten_data_files_count == 1
+        if cleanup_only:
+            assert second.removed_delete_files_count == 0
+            assert tuple(rewrite(3, True)) == (0, 0, 0, 0, 1)
+        else:
+            assert second.removed_delete_files_count == 1
+        after = _find_latest_metadata(path)
+        assert len(after["snapshots"]) == len(before["snapshots"]) + 3
+        assert after["current-snapshot-id"] == before["current-snapshot-id"]
+        cleanup = after["snapshots"][-1]
+        assert cleanup["snapshot-id"] == after["refs"]["audit"]["snapshot-id"]
+        assert cleanup["summary"]["operation"] == "replace"
+        assert cleanup["summary"]["removed-equality-deletes"] == "1"
+        assert cleanup["summary"]["total-delete-files"] == "0"
+        assert _delete_files(path) == deletes
+        assert spark.table(name).orderBy("p").collect() == expected
+        assert spark.table(f"{name}.branch_audit").orderBy("p").collect() == expected
+        assert tuple(rewrite(3, True)) == (0, 0, 0, 0, 0)
+        assert _find_latest_metadata(path) == after
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+        sql_catalog.drop_table(f"default.{name}")
+
+
 @pytest.mark.parametrize("files_per_group", [1, 2])
 def test_rewrite_thresholds_apply_after_group_size_limit(spark, tmp_path, files_per_group):
     name = "rewrite_group_thresholds"
@@ -389,7 +621,8 @@ def test_rewrite_applies_equality_deletes_by_id_and_scope(spark, sql_catalog, sc
 
 
 @pytest.mark.parametrize("version", [2, 3])
-def test_rewrite_all_deleted_file_commits_removal_and_then_is_noop(spark, tmp_path, version):
+@pytest.mark.parametrize("partial", ["false", "true"])
+def test_rewrite_all_deleted_file_commits_removal_and_then_is_noop(spark, tmp_path, version, partial):
     name = "rewrite_empty_survivors"
     path = tmp_path / name
     spark.sql(f"""CREATE TABLE {name} (id BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'
@@ -403,12 +636,13 @@ def test_rewrite_all_deleted_file_commits_removal_and_then_is_noop(spark, tmp_pa
         before = _find_latest_metadata(path)
         removed = _removed_delete_count(_delete_files(path), old_files)
         assert removed == 1
-        result = _rewrite(spark, name)
+        options = {"rewrite-all": "true", "partial-progress.enabled": partial}
+        result = _rewrite(spark, name, options)
         after = _assert_rewrite_commit(path, before, old_files, result, removed)
         assert result.added_data_files_count == 0
         assert _data_entries(path) == {}
         assert spark.table(name).collect() == []
-        assert tuple(_rewrite(spark, name)) == (0, 0, 0, 0, 0)
+        assert tuple(_rewrite(spark, name, options)) == (0, 0, 0, 0, 0)
         assert _find_latest_metadata(path) == after
         historical = spark.read.format("iceberg").option("snapshot-id", original["current-snapshot-id"]).load(str(path))
         assert [row.id for row in historical.orderBy("id").collect()] == list(range(0, 20, 2))
@@ -416,7 +650,8 @@ def test_rewrite_all_deleted_file_commits_removal_and_then_is_noop(spark, tmp_pa
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
-def test_rewrite_selected_files_preserves_shared_puffin_siblings(spark, tmp_path):
+@pytest.mark.parametrize("cleanup", ["false", "true"])
+def test_rewrite_selected_files_preserves_shared_puffin_siblings(spark, tmp_path, cleanup):
     name = "rewrite_shared_puffin"
     path = tmp_path / name
     spark.sql(f"""CREATE TABLE {name} (id BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'
@@ -456,6 +691,7 @@ def test_rewrite_selected_files_preserves_shared_puffin_siblings(spark, tmp_path
                 "min-file-size-bytes": str(cutoff),
                 "target-file-size-bytes": str(cutoff + 1),
                 "max-file-size-bytes": str(cutoff * 10),
+                "remove-dangling-deletes": cleanup,
                 "min-input-files": "1",
             },
         )
@@ -638,6 +874,45 @@ def test_partial_rewrite_respects_shared_global_equality_delete_sequences(spark,
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
         sql_catalog.drop_table(f"default.{name}")
+
+
+@pytest.mark.parametrize("fail_group", [False, True])
+def test_partial_progress_preserves_row_ids_across_first_v3_rewrite(spark, tmp_path, fail_group):
+    name = "rewrite_progress_upgrade"
+    spark.sql(f"""CREATE TABLE {name} (id INT, p INT) USING iceberg PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}' TBLPROPERTIES ('format-version'='2')""")
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 1), (2, 2), (3, 3)")
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('format-version'='3')")
+        options = {
+            "rewrite-all": "true",
+            "partial-progress.enabled": "true",
+            "partial-progress.max-failed-commits": "0",
+        }
+        before = _find_latest_metadata(tmp_path)
+        data = _local_file_path(next(iter(_data_entries(tmp_path))))
+        if fail_group:
+            saved = data.read_bytes()
+            data.unlink()
+        try:
+            result = _rewrite(spark, name, options)
+        finally:
+            if fail_group:
+                data.write_bytes(saved)
+        assert result.failed_data_files_count == int(fail_group)
+        assert result.rewritten_data_files_count == 3 - int(fail_group)
+        first = _find_latest_metadata(tmp_path)
+        lineage = _current_row_lineage(tmp_path)
+        # The first v3 commit assigns row IDs even to files that it does not replace.
+        # Groups planned without IDs must publish together to avoid reassigning them.
+        assert {row_id for row_id, _ in lineage.values()} == {0, 1, 2}
+        assert len(first["snapshots"]) == len(before["snapshots"]) + 1
+        _rewrite(spark, name, options)
+        assert len(_find_latest_metadata(tmp_path)["snapshots"]) == len(first["snapshots"]) + len(lineage)
+        assert _current_row_lineage(tmp_path) == lineage
+        assert spark.table(name).orderBy("id").collect() == [(1, 1), (2, 2), (3, 3)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
 def test_first_v3_partial_rewrite_assigns_untouched_legacy_lineage_then_preserves_it(spark, tmp_path):

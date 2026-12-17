@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -15,10 +16,11 @@ use crate::io::StoreContext;
 use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::{MetadataLog, SnapshotLog, TableMetadata, TableUpdate};
 use crate::table::metadata_loader::{
-    MetadataFileCodec, encode_metadata_file, relative_metadata_location, table_metadata_location,
-    write_version_hint,
+    MetadataFileCodec, encode_metadata_file, load_metadata_file_bytes,
+    metadata_file_version_from_path, metadata_location_to_object_path, relative_metadata_location,
+    table_metadata_location, write_version_hint,
 };
-use crate::utils::metadata::metadata_files_for_version;
+use crate::utils::metadata::metadata_files_from_version;
 
 /// A refreshed pointer may refer to a different table created under the same name.
 /// Check the bound identity before following an alias or preparing a new commit.
@@ -108,6 +110,126 @@ pub(crate) enum MetadataWriteOutcome {
     Conflict,
 }
 
+/// Only Sail-authored metadata is subject to client-side retention. REST catalogs
+/// apply updates and maintain their own log and files.
+#[derive(Debug, Default)]
+pub(crate) struct ExpiredMetadata {
+    table_uuid: Option<uuid::Uuid>,
+    files: Vec<(Path, i64)>,
+}
+
+impl ExpiredMetadata {
+    /// The candidate already includes its immediate predecessor. Always keep it,
+    /// even when the configured limit is zero or negative.
+    fn trim(
+        table_url: &Url,
+        metadata: &mut TableMetadata,
+        version: i32,
+        style: MetadataFileStyle,
+    ) -> Result<Self> {
+        const MAX: &str = "write.metadata.previous-versions-max";
+        const DELETE: &str = "write.metadata.delete-after-commit.enabled";
+        if metadata.metadata_log.is_empty() {
+            return Ok(Self::default());
+        }
+        let limit = metadata
+            .properties
+            .get(MAX)
+            .map(|value| {
+                value.parse::<i32>().map_err(|_| {
+                    DataFusionError::Plan(format!("Invalid Iceberg {MAX} value: {value}"))
+                })
+            })
+            .transpose()?
+            .unwrap_or(100)
+            .max(1) as usize;
+        let count = metadata.metadata_log.len().saturating_sub(limit);
+        if count == 0 {
+            return Ok(Self::default());
+        }
+        if !metadata
+            .properties
+            .get(DELETE)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        {
+            metadata.metadata_log.drain(..count);
+            return Ok(Self::default());
+        }
+        // Path writes can start from a catalog file without advancing its pointer.
+        // Registering a Hadoop table also leaves its versioned files discoverable.
+        let versioned_directory = match style {
+            MetadataFileStyle::Versioned(_) => {
+                Some(crate::utils::url_to_object_path(table_url)?.join("metadata"))
+            }
+            MetadataFileStyle::Unique => None,
+        };
+        // Distinct URI spellings can refer to the same retained object.
+        let retained = metadata.metadata_log[count..]
+            .iter()
+            .map(|entry| metadata_location_to_object_path(&entry.metadata_file))
+            .collect::<Result<HashSet<_>>>();
+        let files = metadata
+            .metadata_log
+            .drain(..count)
+            .filter_map(|entry| {
+                let location = &entry.metadata_file;
+                let url = crate::utils::parse_absolute_url(location)
+                    .or_else(|| crate::utils::file_url_from_absolute_path(location))?;
+                if !crate::physical_plan::write_location::same_store(&url, table_url)
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                    || metadata_file_version_from_path(location)? >= version
+                {
+                    return None;
+                }
+                let path = metadata_location_to_object_path(location).ok()?;
+                let versioned = path.filename()?.starts_with('v');
+                let owned = match &versioned_directory {
+                    Some(dir) => versioned && path.parent().as_ref() == Some(dir),
+                    None => !versioned,
+                };
+                (owned && !retained.as_ref().ok()?.contains(&path))
+                    .then_some((path, entry.timestamp_ms))
+            })
+            .collect();
+        Ok(Self {
+            table_uuid: metadata.table_uuid,
+            files,
+        })
+    }
+
+    pub(crate) fn after_publication(
+        self,
+        store: StoreContext,
+    ) -> Option<sail_common_datafusion::lakesource::LakeSourcePostCommit> {
+        if self.files.is_empty() {
+            return None;
+        }
+        Some(Box::pin(async move { self.delete(&store).await }))
+    }
+
+    /// Call only after publication, including any catalog pointer update, succeeds.
+    /// A stale log or an inaccessible file must not compromise the committed table.
+    pub(crate) async fn delete(self, store: &StoreContext) {
+        let Some(uuid) = self.table_uuid else { return };
+        for (path, timestamp_ms) in self.files {
+            let result: Result<()> = async {
+                let bytes = load_metadata_file_bytes(&store.base, path.as_ref()).await?;
+                let previous = TableMetadata::from_json(&bytes)
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                if previous.table_uuid == Some(uuid) && previous.last_updated_ms == timestamp_ms {
+                    store.base.delete(&path).await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                log::warn!("Failed to clean up expired Iceberg metadata {path}: {error}");
+            }
+        }
+    }
+}
+
 /// A prepared metadata object. Catalog pointer publication remains the caller's responsibility.
 pub(crate) struct MetadataFileCommit {
     path: Path,
@@ -120,6 +242,17 @@ pub(crate) struct MetadataFileCommit {
 }
 
 impl MetadataFileCommit {
+    pub(crate) fn prepare_update(
+        table_url: &Url,
+        metadata: &mut TableMetadata,
+        version: i32,
+        style: MetadataFileStyle,
+    ) -> Result<(Self, ExpiredMetadata)> {
+        let expired = ExpiredMetadata::trim(table_url, metadata, version, style)?;
+        let publication = Self::prepare(table_url, metadata, version, style)?;
+        Ok((publication, expired))
+    }
+
     pub(crate) fn prepare(
         table_url: &Url,
         metadata: &TableMetadata,
@@ -219,7 +352,7 @@ impl MetadataFileCommit {
         if matches!(self.style, MetadataFileStyle::Unique) {
             return Ok(false);
         }
-        Ok(!metadata_files_for_version(store, self.version)
+        Ok(!metadata_files_from_version(store, self.version)
             .await?
             .is_empty())
     }
@@ -274,29 +407,48 @@ impl MetadataFileCommit {
             }
         }
         if matches!(self.style, MetadataFileStyle::Versioned(_)) {
-            let version_files = metadata_files_for_version(store, self.version)
-                .await
-                .map_err(|error| {
-                    DataFusionError::External(Box::new(CommitStateUnknownError::with_source(
-                        format!(
-                            "created {} but could not check concurrent metadata publication",
-                            self.path
-                        ),
-                        error,
-                    )))
-                })?;
-            if version_files.iter().any(|file| file != self.path.as_ref()) {
-                // Successful versioned Create is already discoverable by readers. Neither
-                // this metadata nor its referenced files can safely be removed or retried.
-                return Err(DataFusionError::External(Box::new(
-                    CommitStateUnknownError::from(format!(
-                        "created {} but found concurrent metadata for version {}",
-                        self.path, self.version
-                    )),
-                )));
-            }
+            self.confirm_versioned_write(store).await.map_err(|error| {
+                DataFusionError::External(Box::new(CommitStateUnknownError::with_source(
+                    format!("could not confirm metadata publication at {}", self.path),
+                    error,
+                )))
+            })?;
         }
         Ok(MetadataWriteOutcome::Written)
+    }
+
+    async fn confirm_versioned_write(&self, store: &StoreContext) -> Result<()> {
+        let files = metadata_files_from_version(store, self.version).await?;
+        let mut matching = files.iter().filter(|(v, _)| *v == self.version);
+        if matching.next().map(|(_, path)| path.as_str()) != Some(self.path.as_ref())
+            || matching.next().is_some()
+        {
+            return datafusion_common::exec_err!(
+                "Missing or ambiguous Iceberg metadata version {}",
+                self.version
+            );
+        }
+
+        // A delayed Create can reuse a key evicted by a later commit. Only a
+        // successor that still references this file establishes publication.
+        if let Some((version, path)) = files.iter().max_by_key(|(v, _)| *v)
+            && *version > self.version
+        {
+            let bytes = load_metadata_file_bytes(&store.prefixed, path).await?;
+            let latest = TableMetadata::from_json(&bytes)
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            if !latest
+                .metadata_log
+                .iter()
+                .any(|entry| entry.metadata_file == self.location)
+            {
+                return datafusion_common::exec_err!(
+                    "Iceberg metadata version {version} does not retain {}",
+                    self.location
+                );
+            }
+        }
+        Ok(())
     }
 
     /// A pointer error cannot make an already discoverable versioned Create retryable.
@@ -305,11 +457,13 @@ impl MetadataFileCommit {
             .catalog_publication_error(self.path.as_ref(), error)
     }
 
-    pub(crate) async fn write_hint(&self, store: &StoreContext) {
-        if self.use_base {
-            return;
-        }
-        write_version_hint(&store.prefixed, &self.version_hint).await;
+    /// Hadoop readers follow an existing hint one version at a time. If the
+    /// hint stays stale, preserve that chain even though the commit succeeded.
+    /// Catalog-managed unique files do not rely on the hint.
+    pub(crate) async fn write_hint(&self, store: &StoreContext) -> bool {
+        self.use_base
+            || write_version_hint(store, &self.version_hint).await
+            || matches!(self.style, MetadataFileStyle::Unique)
     }
 }
 
@@ -464,6 +618,88 @@ mod tests {
 
     use super::*;
     use crate::operations::replacement_test_support::{ReplacementFault, ReplacementStore};
+
+    #[test]
+    fn default_retention_logs_one_hundred_previous_versions_without_deleting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let url = Url::parse("memory:///table/")?;
+        let mut metadata = crate::operations::bootstrap::empty_table_metadata(
+            &url,
+            crate::spec::Schema::builder().build()?,
+            crate::spec::PartitionSpec::unpartitioned_spec(),
+            &[],
+        )?;
+        metadata.metadata_log = (1..=101)
+            .map(|n| MetadataLog {
+                timestamp_ms: n,
+                metadata_file: format!("memory:///table/metadata/v{n}.metadata.json"),
+            })
+            .collect();
+        let style = MetadataFileStyle::Versioned(BaseMetadataCodec::capture(None)?);
+        let expired = ExpiredMetadata::trim(&url, &mut metadata, 102, style)?;
+        assert!(expired.files.is_empty());
+        assert_eq!(metadata.metadata_log.len(), 100);
+        assert_eq!(metadata.metadata_log[0].timestamp_ms, 2);
+        assert_eq!(metadata.metadata_log[99].timestamp_ms, 101);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_protects_retained_aliases_and_unrelated_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let table = Url::parse("memory://bucket/table/")?;
+        let base = Arc::new(crate::io::test_store::TestStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let store = StoreContext::new(base.clone(), &table)?;
+        let mut metadata = crate::operations::bootstrap::empty_table_metadata(
+            &table,
+            crate::spec::Schema::builder().build()?,
+            crate::spec::PartitionSpec::unpartitioned_spec(),
+            &[
+                ("write.metadata.previous-versions-max".into(), "1".into()),
+                (
+                    "write.metadata.delete-after-commit.enabled".into(),
+                    "true".into(),
+                ),
+            ],
+        )?;
+        let mut foreign = metadata.clone();
+        foreign.table_uuid = Some(uuid::Uuid::new_v4());
+        for n in 1..=5 {
+            let path = Path::from(format!("table/metadata/v{n}.metadata.json"));
+            let stored = if n == 1 { &foreign } else { &metadata };
+            base.put(&path, stored.to_json()?.into()).await?;
+        }
+        let external = Path::from("another/metadata/v3.metadata.json");
+        base.put(&external, metadata.to_json()?.into()).await?;
+        metadata.metadata_log = [
+            "memory://bucket/another/metadata/v3.metadata.json", // outside this table root
+            "memory://bucket/table/metadata/v1.metadata.json",   // another table
+            "memory://other/table/metadata/v2.metadata.json",    // same key on a different store
+            "memory://bucket/table/metadata/v3.metadata.json",   // expired
+            "memory://bucket/table/metadata/v4.metadata.json",   // alias of the retained file
+            "memory://bucket/table/metadata/v5.metadata.json",   // current version
+            "memory://bucket/table/./metadata/v4.metadata.json",
+        ]
+        .map(|location| MetadataLog {
+            metadata_file: location.to_string(),
+            timestamp_ms: metadata.last_updated_ms,
+        })
+        .to_vec();
+        let catalog =
+            ExpiredMetadata::trim(&table, &mut metadata.clone(), 5, MetadataFileStyle::Unique)?;
+        assert!(catalog.files.is_empty());
+        let style = MetadataFileStyle::Versioned(BaseMetadataCodec::capture(None)?);
+        ExpiredMetadata::trim(&table, &mut metadata, 5, style)?
+            .delete(&store)
+            .await;
+        assert_eq!(
+            *base.deletes.lock().map_err(|e| e.to_string())?,
+            vec![Path::from("table/metadata/v3.metadata.json")]
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     #[expect(clippy::expect_used)]

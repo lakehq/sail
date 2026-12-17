@@ -14,7 +14,8 @@ use sail_sql_parser::options::ParserOptions;
 use sail_sql_parser::parser::{
     create_data_type_parser, create_expression_parser, create_interval_literal_parser,
     create_named_expression_parser, create_object_name_parser, create_parser,
-    create_qualified_wildcard_parser, create_sort_order_parser,
+    create_qualified_wildcard_parser, create_replace_on_expression_parser,
+    create_sort_order_parser,
 };
 use sail_sql_parser::token::{Punctuation, Token};
 
@@ -85,6 +86,10 @@ pub fn parse_data_type(s: &str) -> SqlResult<DataType> {
 
 pub fn parse_expression(s: &str) -> SqlResult<Expr> {
     parse!(s, create_expression_parser)
+}
+
+pub fn parse_replace_on_expression(s: &str) -> SqlResult<Expr> {
+    parse!(s, create_replace_on_expression_parser)
 }
 
 /// Ignores SQL comments and decodes string literals for native configuration settings.
@@ -328,6 +333,56 @@ mod tests {
         }
         Ok(())
     }
+
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/io/delta/sql/parser/DeltaSqlParserSuite.scala#L243-L293
+    #[test]
+    fn test_reorg_purge() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        let predicate = "reorg = 1 AND apply = 2 AND purge = 3";
+        for (target, name) in [
+            (
+                "delta.`/path/to/tbl`",
+                ObjectName::from(["delta", "/path/to/tbl"]),
+            ),
+            ("apply", ObjectName::bare("apply")),
+            ("purge", ObjectName::bare("purge")),
+            ("reorg", ObjectName::bare("reorg")),
+        ] {
+            let sql = format!("REORG TABLE {target} WHERE {predicate} APPLY (PURGE)");
+            assert_eq!(
+                from_ast_statement(parse_one_statement(&sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".to_string(),
+                    procedure: "reorg".to_string(),
+                    target: LakehouseCommandTarget::Table(name),
+                    arguments: vec![(
+                        "predicate".into(),
+                        Expr::Literal(Literal::Utf8 {
+                            value: Some(predicate.into()),
+                        })
+                    )],
+                })),
+            );
+        }
+        for sql in [
+            "REORG t APPLY (PURGE)",
+            "REORG TABLE t",
+            "REORG TABLE t APPLY PURGE",
+            "REORG TABLE t APPLY (PURGE) WHERE id = 1",
+            "REORG TABLE t APPLY (UPGRADE UNIFORM)",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+    // SPDX-SnippetEnd
 
     #[test]
     fn test_restore_statement() -> SqlResult<()> {

@@ -380,7 +380,7 @@
       keys:
         - replace_where
         - replaceWhere
-      parser: crate::options::parsers::parse_optional_string
+      parser: crate::options::parsers::parse_explicit_string
 
 - key: txn_app_id
   description: |
@@ -483,8 +483,12 @@
 
 - key: data_change
   description: |
-    Set to `false` to indicate that the write operation only rearranges data.
-  supported: false
+    Set to `false` to indicate that the write only rearranges existing data.
+    These file actions are excluded from the change data feed.
+  default:
+    value: "true"
+    parser: crate::options::parsers::parse_bool
+  supported: true
   rust_type: bool
   scopes:
     - write
@@ -569,7 +573,10 @@
 
 - key: write_partition_columns
   description: |
-    An option to control if delta will write partition columns to data files.
+    Internal Delta Spark writer option. User-provided values are ignored.
+    Use the `delta.writePartitionColumnsToParquet` table property to opt out of
+    materializing partition columns. The `materializePartitionColumns` writer
+    feature requires materialization regardless of the property.
   supported: false
   rust_type: bool
   scopes:

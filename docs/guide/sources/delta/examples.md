@@ -82,7 +82,7 @@ replacement = spark.createDataFrame([(2025, 3.0)], "year INT, value FLOAT")
 replacement.writeTo("metrics").overwritePartitions()
 ```
 
-The 2024 partition remains unchanged. For path-based writes, use `.mode("overwrite").option("partitionOverwriteMode", "dynamic")`. Do not combine the dynamic partition overwrite option with `replaceWhere`, `replaceUsing`, or `overwriteSchema`.
+The 2024 partition remains unchanged. For path-based writes, use `.mode("overwrite").option("partitionOverwriteMode", "dynamic")`. Do not combine the dynamic partition overwrite option with `replaceWhere`, `replaceUsing`, `replaceOn`, or `overwriteSchema`.
 
 ## Replace Rows by Key
 
@@ -108,6 +108,37 @@ Keys can include partition columns, data columns, or both. For multiple columns,
 Each key must exist by name in both the source and target. For positional inserts, supply every target column and keep each key in the same position in both schemas. Sail validates the source schema even when the query returns no rows. A valid empty SQL insert leaves the table unchanged and creates no Delta commit.
 
 SQL inserts and `insertInto` compare keys after casting to the target types. For `save` and `saveAsTable`, supply columns by name with compatible Delta types. Omit the `partitionOverwriteMode` writer option and leave `dataChange` enabled when using `replaceUsing`. For `insertInto` on a partitioned table, keep `spark.sql.sources.partitionOverwriteMode` set to `static`.
+
+## Replace Rows Matching a Source Condition
+
+Use `replaceOn` to compare each target row with incoming rows. For example, the following write replaces a user only when both IDs match and the name has changed. It also inserts every incoming row, including duplicates and rows that match no target.
+
+::: code-group
+
+```python [Python]
+updates = spark.createDataFrame([(2, "Robert"), (3, "Carol")], "id INT, name STRING")
+(
+    updates.alias("s")
+    .write.format("delta")
+    .mode("overwrite")
+    .option("targetAlias", "t")
+    .option("replaceOn", "t.id = s.id AND t.name <> s.name")
+    .save("file:///tmp/sail/users")
+)
+```
+
+```sql [SQL]
+INSERT INTO users AS t REPLACE ON t.id = s.id AND t.name <> s.name
+SELECT * FROM VALUES (2, 'Robert'), (3, 'Carol') AS s(id, name);
+```
+
+:::
+
+Qualify columns that exist on both sides. Use `<=>` when two null values should match. Each matching target row is deleted once, even when several incoming rows match it. An empty source leaves all target rows unchanged.
+
+The condition uses the original column names from each input. If case-sensitive analysis is enabled, match the spelling on each side, even when Delta assigns the incoming fields by name ignoring case. Use parentheses when calling functions such as `current_date()` so the name cannot be mistaken for a column.
+
+Use a deterministic condition without aggregates, window functions, or subqueries. Leave `dataChange` enabled and omit `partitionOverwriteMode`, `overwriteSchema`, `replaceWhere`, and `replaceUsing` from this write.
 
 ## Schema Evolution
 
@@ -258,6 +289,16 @@ VACUUM users LITE DRY RUN;
 `LITE` reads the Delta log to find removed data files, obsolete deletion vectors, and change data files. It leaves untracked files and empty directories in place. A LITE dry run can report paths already deleted from storage because it uses the recorded actions. If the required log history has expired, review `VACUUM users FULL DRY RUN` before running `VACUUM users FULL`.
 
 Check the retention period before deleting files. Time travel and CDF reads can no longer use historical files after they are deleted. `OPTIMIZE` supports compaction. The `ZORDER` and `FULL` options are unsupported.
+
+### Purging deleted data
+
+`REORG TABLE ... APPLY (PURGE)` rewrites current files that contain rows masked by deletion vectors or columns dropped from the table schema. To limit the rewrite to specific partitions, use a `WHERE` clause that references only partition columns. For example, this command checks the 2025 partition of the `metrics` table.
+
+```sql
+REORG TABLE metrics WHERE year = 2025 APPLY (PURGE);
+```
+
+Omit `WHERE` to check the whole table. If no files need rewriting, the command leaves the table version unchanged. A rewrite preserves row IDs and commit versions when row tracking is enabled and produces no change feed rows. Historical snapshots can still read the original files until `VACUUM` removes them after the retention period.
 
 ## Column Mapping
 

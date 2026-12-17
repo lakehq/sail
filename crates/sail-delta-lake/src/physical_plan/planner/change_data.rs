@@ -80,6 +80,7 @@ pub(super) fn build_change_data_writer(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     validate_change_data_input(&input)?;
     options.change_data = true;
+    options.materialized_row_tracking_columns = None;
     options.row_level_command = None;
     let input = prepare_delta_writer_input(input, partition_columns, None)?;
     Ok(Arc::new(DeltaWriterExec::new(

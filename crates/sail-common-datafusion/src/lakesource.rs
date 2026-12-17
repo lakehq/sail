@@ -77,6 +77,9 @@ pub struct LakeSourceCloneOptions {
     pub properties: Vec<(String, String)>,
 }
 
+/// Best-effort storage maintenance to run only after successful publication.
+pub type LakeSourcePostCommit = futures::future::BoxFuture<'static, ()>;
+
 /// A validated clone snapshot and its deferred storage publication.
 /// Preparation must not mutate storage. Publication must never delete shared data.
 pub struct LakeSourceClone {
@@ -84,7 +87,7 @@ pub struct LakeSourceClone {
     pub metadata: LakeSourceMetadata,
     pub publish: futures::future::BoxFuture<'static, Result<()>>,
     /// Best-effort storage maintenance to run after successful publication.
-    pub post_commit: futures::future::BoxFuture<'static, ()>,
+    pub post_commit: LakeSourcePostCommit,
 }
 
 /// Information needed by a lake source to convert an existing Parquet table
@@ -109,7 +112,7 @@ pub struct LakeSourceConvertToDelta {
     pub metadata: LakeSourceMetadata,
     pub publish: futures::future::BoxFuture<'static, Result<()>>,
     /// Best-effort storage maintenance to run after successful publication.
-    pub post_commit: futures::future::BoxFuture<'static, ()>,
+    pub post_commit: LakeSourcePostCommit,
 }
 
 /// A column definition used when catalog DDL asks a lake source to create
@@ -191,8 +194,10 @@ impl LakeSourceCreateTableInfo {
 }
 
 /// Storage metadata created by a lake source before catalog registration.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Default)]
 pub struct LakeSourceCreateTableResult {
+    /// Best-effort storage maintenance to run only after catalog publication succeeds.
+    pub post_commit: Option<LakeSourcePostCommit>,
     pub iceberg_display: Option<Box<crate::catalog::iceberg::IcebergTableDisplay>>,
     pub properties: Vec<(String, String)>,
     /// Authoritative schema and partitioning when registering an existing table.
