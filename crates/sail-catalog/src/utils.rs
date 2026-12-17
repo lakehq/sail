@@ -192,7 +192,7 @@ pub fn normalize_remote_table_location(location: &str) -> Option<String> {
     if url.scheme().eq_ignore_ascii_case("file") {
         return None;
     }
-    let (scheme, authority) = sail_common_datafusion::catalog::canonical_storage_key(&url);
+    let (scheme, authority) = sail_object_store::canonical_object_store_key(&url);
     let mut segments: Vec<String> = Vec::new();
     for raw in url.path().split('/') {
         let decoded = percent_encoding::percent_decode_str(raw)
@@ -221,6 +221,7 @@ pub fn normalize_remote_table_location(location: &str) -> Option<String> {
     Some(normalized)
 }
 
+#[derive(Debug)]
 pub struct LocalIcebergMetadata {
     pub location: Option<String>,
     pub properties: std::collections::HashMap<String, String>,
@@ -361,65 +362,86 @@ pub async fn read_remote_iceberg_metadata_properties(
 
     let meta_prefix = table_prefix.clone().join("metadata");
     let meta_depth = meta_prefix.parts().count();
-    let mut best: Option<(i32, String, object_store::path::Path, IcebergMetadataCodec)> = None;
-    let mut stream = store.list(Some(&meta_prefix));
-    loop {
-        match stream.try_next().await {
-            Ok(Some(meta)) => {
-                if !meta.location.prefix_matches(&meta_prefix) {
-                    continue;
-                }
-                if meta.location.parts().count() != meta_depth + 1 {
-                    continue;
-                }
-                let Some(file_name) = meta.location.filename() else {
-                    continue;
-                };
-                let Some((version, codec)) = parse_iceberg_metadata_file_name(file_name) else {
-                    continue;
-                };
-                let replace = match &best {
-                    None => true,
-                    Some((best_ver, best_name, _, _)) => {
-                        version > *best_ver
-                            || (version == *best_ver && file_name > best_name.as_str())
+    for attempt in 0..2 {
+        let mut saw_metadata_entries = false;
+        let mut best: Option<(i32, String, object_store::path::Path, IcebergMetadataCodec)> = None;
+        let mut stream = store.list(Some(&meta_prefix));
+        loop {
+            match stream.try_next().await {
+                Ok(Some(meta)) => {
+                    if !meta.location.prefix_matches(&meta_prefix) {
+                        continue;
                     }
-                };
-                if replace {
-                    best = Some((version, file_name.to_owned(), meta.location, codec));
+                    saw_metadata_entries = true;
+                    if meta.location.parts().count() != meta_depth + 1 {
+                        continue;
+                    }
+                    let Some(file_name) = meta.location.filename() else {
+                        continue;
+                    };
+                    let Some((version, codec)) = parse_iceberg_metadata_file_name(file_name) else {
+                        continue;
+                    };
+                    let replace = match &best {
+                        None => true,
+                        Some((best_ver, best_name, _, _)) => {
+                            version > *best_ver
+                                || (version == *best_ver && file_name > best_name.as_str())
+                        }
+                    };
+                    if replace {
+                        best = Some((version, file_name.to_owned(), meta.location, codec));
+                    }
+                }
+                Ok(None) => break,
+                Err(object_store::Error::NotFound { .. }) => {
+                    return if attempt == 0 {
+                        Ok(None)
+                    } else {
+                        Err(CatalogError::InvalidArgument(
+                            "Cannot verify Iceberg GC policy".into(),
+                        ))
+                    };
+                }
+                Err(e) => {
+                    return Err(CatalogError::External(format!(
+                        "failed to list Iceberg metadata under {meta_prefix}: {e}"
+                    )));
                 }
             }
-            Ok(None) => break,
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        }
+
+        let Some((_, _, path, codec)) = best else {
+            return if saw_metadata_entries || attempt > 0 {
+                Err(CatalogError::InvalidArgument(
+                    "Cannot verify Iceberg GC policy".into(),
+                ))
+            } else {
+                Ok(None)
+            };
+        };
+        let label = path.to_string();
+        let raw = match store.get(&path).await {
+            Ok(result) => result
+                .bytes()
+                .await
+                .map_err(|e| {
+                    CatalogError::External(format!("failed to read Iceberg metadata {label}: {e}"))
+                })?
+                .to_vec(),
+            Err(object_store::Error::NotFound { .. }) if attempt == 0 => continue,
             Err(e) => {
                 return Err(CatalogError::External(format!(
-                    "failed to list Iceberg metadata under {meta_prefix}: {e}"
+                    "failed to read Iceberg metadata {label}: {e}"
                 )));
             }
-        }
+        };
+        let bytes = decode_iceberg_metadata_bytes(raw, codec, &label)?;
+        return Ok(Some(parse_iceberg_metadata_json(&bytes, &label)?));
     }
-
-    let Some((_, _, path, codec)) = best else {
-        return Ok(None);
-    };
-    let label = path.to_string();
-    let raw = match store.get(&path).await {
-        Ok(result) => result
-            .bytes()
-            .await
-            .map_err(|e| {
-                CatalogError::External(format!("failed to read Iceberg metadata {label}: {e}"))
-            })?
-            .to_vec(),
-        Err(object_store::Error::NotFound { .. }) => return Ok(None),
-        Err(e) => {
-            return Err(CatalogError::External(format!(
-                "failed to read Iceberg metadata {label}: {e}"
-            )));
-        }
-    };
-    let bytes = decode_iceberg_metadata_bytes(raw, codec, &label)?;
-    Ok(Some(parse_iceberg_metadata_json(&bytes, &label)?))
+    Err(CatalogError::InvalidArgument(
+        "Cannot verify Iceberg GC policy".into(),
+    ))
 }
 
 /// Checks whether normalized remote location `candidate` equals `prefix` or is
@@ -477,4 +499,197 @@ where
         }
     }
     paths
+}
+
+/// Extract out-of-root Iceberg data/metadata paths referenced by remote table properties,
+/// resolving relative paths against `table_location` using the Iceberg writer's URL rules.
+pub fn iceberg_protected_paths_from_remote_properties<'a, I>(
+    properties: I,
+    table_location: Option<&str>,
+) -> Vec<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let base_url = table_location
+        .and_then(|loc| url::Url::parse(loc).ok())
+        .map(|mut url| {
+            if !url.path().ends_with('/') {
+                url.set_path(&format!("{}/", url.path()));
+            }
+            url
+        });
+    let mut paths = Vec::new();
+    for (key, value) in properties {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("write.data.path")
+            || key.eq_ignore_ascii_case("write.folder-storage.path")
+            || key.eq_ignore_ascii_case("write.metadata.path")
+            || key.eq_ignore_ascii_case("metadata_location")
+            || key.eq_ignore_ascii_case("previous_metadata_location")
+        {
+            if has_url_scheme(trimmed) {
+                paths.push(trimmed.to_owned());
+            } else if let Some(base) = &base_url {
+                let normalized = trimmed.replace('\\', "/");
+                if let Ok(joined) = base.join(&normalized) {
+                    paths.push(joined.to_string());
+                } else {
+                    paths.push(trimmed.to_owned());
+                }
+            } else {
+                paths.push(trimmed.to_owned());
+            }
+        }
+    }
+    paths
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn normalize_remote_table_location_unifies_store_scheme_aliases() {
+        assert_eq!(
+            normalize_remote_table_location("wasbs://container@acct/wh/table/"),
+            normalize_remote_table_location("abfss://container@acct/wh/table")
+        );
+        assert_eq!(
+            normalize_remote_table_location("wasb://container@acct/wh/table"),
+            normalize_remote_table_location("abfs://container@acct/wh/table")
+        );
+        assert_eq!(
+            normalize_remote_table_location("s3a://bucket/wh/table"),
+            normalize_remote_table_location("s3://bucket/wh/table")
+        );
+        assert_eq!(
+            normalize_remote_table_location("gcs://bucket/wh/table"),
+            normalize_remote_table_location("gs://bucket/wh/table")
+        );
+    }
+
+    #[test]
+    fn iceberg_protected_paths_from_remote_properties_resolves_relative_paths() {
+        let props = [
+            ("write.data.path", "../shared"),
+            ("write.metadata.path", "custom_meta"),
+            ("write.folder-storage.path", "s3://bucket/elsewhere"),
+        ];
+        let paths = iceberg_protected_paths_from_remote_properties(
+            props,
+            Some("s3://bucket/wh/iceberg_tbl"),
+        );
+        assert_eq!(
+            paths,
+            vec![
+                "s3://bucket/wh/shared".to_string(),
+                "s3://bucket/wh/iceberg_tbl/custom_meta".to_string(),
+                "s3://bucket/elsewhere".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_remote_iceberg_metadata_does_not_treat_missing_get_as_absent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fmt;
+
+        use async_trait::async_trait;
+        use futures::stream::{self, BoxStream};
+        use object_store::path::Path as ObjectPath;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+
+        #[derive(Debug)]
+        struct VanishingMetadataStore;
+
+        impl fmt::Display for VanishingMetadataStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "VanishingMetadataStore")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for VanishingMetadataStore {
+            async fn put_opts(
+                &self,
+                _location: &ObjectPath,
+                _payload: PutPayload,
+                _opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                unimplemented!()
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                _location: &ObjectPath,
+                _opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                unimplemented!()
+            }
+
+            async fn get_opts(
+                &self,
+                location: &ObjectPath,
+                _options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                Err(object_store::Error::NotFound {
+                    path: location.to_string(),
+                    source: "vanished".into(),
+                })
+            }
+
+            fn delete_stream(
+                &self,
+                _locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+            ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+                unimplemented!()
+            }
+
+            fn list(
+                &self,
+                _prefix: Option<&ObjectPath>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                Box::pin(stream::iter(vec![Ok(ObjectMeta {
+                    location: ObjectPath::from("wh/tbl/metadata/v1.metadata.json"),
+                    last_modified: Default::default(),
+                    size: 10,
+                    e_tag: None,
+                    version: None,
+                })]))
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                _prefix: Option<&ObjectPath>,
+            ) -> object_store::Result<ListResult> {
+                unimplemented!()
+            }
+
+            async fn copy_opts(
+                &self,
+                _from: &ObjectPath,
+                _to: &ObjectPath,
+                _options: CopyOptions,
+            ) -> object_store::Result<()> {
+                unimplemented!()
+            }
+        }
+
+        let store: Arc<dyn ObjectStore> = Arc::new(VanishingMetadataStore);
+        let result =
+            read_remote_iceberg_metadata_properties(&store, &ObjectPath::from("wh/tbl")).await;
+        assert!(
+            result.is_err(),
+            "expected error when listed Iceberg metadata disappears before GET, got: {result:?}"
+        );
+        Ok(())
+    }
 }

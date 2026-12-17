@@ -109,25 +109,67 @@ enum CatalogLocation {
     Table(String),
 }
 
-fn strip_trailing_separators(path: &std::path::Path) -> std::path::PathBuf {
-    if path.parent().is_none() {
-        return path.to_path_buf();
+fn strip_trailing_separators_and_dots(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        if component == Component::CurDir {
+            continue;
+        }
+        out.push(component.as_os_str());
     }
-    let trimmed = path
-        .to_string_lossy()
-        .trim_end_matches(std::path::is_separator)
-        .to_string();
-    if trimmed.is_empty() {
-        path.to_path_buf()
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
     } else {
-        std::path::PathBuf::from(trimmed)
+        out
     }
+}
+
+/// Resolves the parent directory canonically while preserving the final path component
+/// so a trailing symlink itself is not followed.
+fn canonicalize_parent_preserve_leaf(
+    path: &std::path::Path,
+) -> CatalogResult<Option<std::path::PathBuf>> {
+    let stripped = strip_trailing_separators_and_dots(path);
+    let Some(file_name) = stripped.file_name() else {
+        return Ok(None);
+    };
+    let parent = match stripped.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    match parent.canonicalize() {
+        Ok(canon_parent) => Ok(Some(canon_parent.join(file_name))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(CatalogError::External(format!(
+            "Cannot resolve parent directory {}: {e}",
+            parent.display()
+        ))),
+    }
+}
+
+/// Returns whether `other` traverses or names `symlink_physical` (whose parent is canonicalized
+/// while preserving the final symlink component).
+fn path_traverses_symlink(
+    other: &std::path::Path,
+    symlink_physical: &std::path::Path,
+) -> CatalogResult<bool> {
+    let stripped = strip_trailing_separators_and_dots(other);
+    for ancestor in stripped.ancestors() {
+        if let Some(canon_leaf) = canonicalize_parent_preserve_leaf(ancestor)?
+            && canon_leaf == symlink_physical
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Renames preserve storage and distinct databases can share a warehouse. Resolve aliases
 /// before deletion, keeping filesystem calls outside DashMap guards.
 fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> CatalogResult<()> {
-    let dir = strip_trailing_separators(dir);
+    let dir = strip_trailing_separators_and_dots(dir);
     if dir
         .components()
         .any(|part| part == std::path::Component::ParentDir)
@@ -160,8 +202,11 @@ fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> Ca
             ))),
         }
     };
-    let actual = if is_symlink {
-        None
+    let (actual, symlink_physical) = if is_symlink {
+        let Some(symlink_physical) = canonicalize_parent_preserve_leaf(&dir)? else {
+            return Ok(());
+        };
+        (None, Some(symlink_physical))
     } else {
         let Some(actual) = resolve(&dir)? else {
             return Ok(());
@@ -177,7 +222,7 @@ fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> Ca
                 dir.display()
             )));
         }
-        Some(actual)
+        (Some(actual), None)
     };
     for location in locations {
         // Database warehouses normally contain the target. A table containing the
@@ -199,13 +244,17 @@ fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> Ca
             .any(|part| part == std::path::Component::ParentDir)
             .then(|| sail_catalog::utils::normalize_local_table_dir(other.clone()));
         for path in normalized.iter().chain(std::iter::once(&other)) {
-            if overlaps(&dir, path)
-                || actual.as_deref().is_some_and(|actual| {
-                    resolve(path)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|p| overlaps(actual, &p))
-                })
+            if overlaps(&dir, path) {
+                return Ok(());
+            }
+            if let Some(actual) = actual.as_deref()
+                && resolve(path)?.is_some_and(|p| overlaps(actual, &p))
+            {
+                return Ok(());
+            }
+            if let Some(symlink_physical) = symlink_physical.as_deref()
+                && (path_traverses_symlink(path, symlink_physical)?
+                    || (table && resolve(path)?.is_some_and(|p| symlink_physical.starts_with(&p))))
             {
                 return Ok(());
             }
@@ -1270,10 +1319,11 @@ impl CatalogProvider for MemoryCatalogProvider {
                         ));
                     }
 
-                    // Collect other catalog locations before awaiting remote deletion so
+                    // Collect other catalog locations before awaiting remote I/O so
                     // DashMap guards are never held across an await point.
-                    let locations = {
+                    let (mut locations, other_remote_iceberg_tables) = {
                         let mut locations = Vec::new();
+                        let mut other_remote_iceberg_tables = Vec::new();
                         for db in databases.iter() {
                             locations.extend(
                                 db.status
@@ -1287,6 +1337,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                                     continue;
                                 }
                                 if let TableKind::Table {
+                                    format,
                                     location: other_loc,
                                     properties,
                                     ..
@@ -1294,15 +1345,16 @@ impl CatalogProvider for MemoryCatalogProvider {
                                 {
                                     if let Some(other_loc) = other_loc {
                                         locations.push(CatalogLocation::Table(other_loc.to_owned()));
+                                        if format.eq_ignore_ascii_case("iceberg")
+                                            && normalize_remote_table_location(other_loc).is_some()
+                                        {
+                                            other_remote_iceberg_tables.push(other_loc.to_owned());
+                                        }
                                     }
-                                    for path in
-                                        sail_catalog::utils::iceberg_protected_paths_from_properties(
-                                            properties
-                                                .iter()
-                                                .map(|(k, v)| (k.as_str(), v.as_str())),
-                                            None,
-                                        )
-                                    {
+                                    for path in sail_catalog::utils::iceberg_protected_paths_from_remote_properties(
+                                        properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                                        other_loc.as_deref(),
+                                    ) {
                                         locations.push(CatalogLocation::Table(path));
                                     }
                                 } else if let Some(other_loc) = status.kind.location() {
@@ -1316,8 +1368,30 @@ impl CatalogProvider for MemoryCatalogProvider {
                                 locations.push(CatalogLocation::Table(reserved.location.clone()));
                             }
                         }
-                        locations
+                        (locations, other_remote_iceberg_tables)
                     };
+
+                    // Inspect other remote Iceberg tables' storage metadata outside DashMap
+                    // guards to protect out-of-root `location` and `write.data.path` /
+                    // `write.metadata.path` references not duplicated in catalog properties.
+                    for other_loc in other_remote_iceberg_tables {
+                        if let Ok(Some(meta)) = storage.read_iceberg_metadata(&other_loc).await {
+                            let meta_base = meta.location.as_deref().unwrap_or(&other_loc);
+                            if let Some(meta_loc) = meta.location.as_deref() {
+                                locations.push(CatalogLocation::Table(meta_loc.to_owned()));
+                            }
+                            for path in
+                                sail_catalog::utils::iceberg_protected_paths_from_remote_properties(
+                                    meta.properties
+                                        .iter()
+                                        .map(|(k, v)| (k.as_str(), v.as_str())),
+                                    Some(meta_base),
+                                )
+                            {
+                                locations.push(CatalogLocation::Table(path));
+                            }
+                        }
+                    }
 
                     let has_overlap = locations.iter().any(|loc| {
                         let (other_loc, is_table) = match loc {
@@ -1899,6 +1973,250 @@ mod tests {
             *deleted,
             vec!["memory://bucket/warehouse/managed_tbl".to_string()]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drop_table_with_storage_protects_remote_iceberg_metadata_relative_paths_and_scheme_aliases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        use sail_catalog::error::{CatalogError, CatalogResult};
+        use sail_catalog::provider::ManagedTableDropStorage;
+
+        struct MetadataMockStorage {
+            deleted: Mutex<Vec<String>>,
+            metadata_by_location: HashMap<String, sail_catalog::utils::LocalIcebergMetadata>,
+        }
+
+        #[async_trait::async_trait]
+        impl ManagedTableDropStorage for MetadataMockStorage {
+            async fn read_iceberg_metadata(
+                &self,
+                location: &str,
+            ) -> CatalogResult<Option<sail_catalog::utils::LocalIcebergMetadata>> {
+                Ok(self.metadata_by_location.get(location).map(|meta| {
+                    sail_catalog::utils::LocalIcebergMetadata {
+                        location: meta.location.clone(),
+                        properties: meta.properties.clone(),
+                    }
+                }))
+            }
+
+            async fn delete_table_location(&self, location: &str) -> CatalogResult<()> {
+                self.deleted
+                    .lock()
+                    .map_err(|_| CatalogError::Internal("lock poisoned".into()))?
+                    .push(location.to_string());
+                Ok(())
+            }
+        }
+
+        let provider = MemoryCatalogProvider::new(
+            "mem".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        );
+        let db = Namespace::try_from(vec!["default".to_string()])?;
+
+        let storage = Arc::new(MetadataMockStorage {
+            deleted: Mutex::new(Vec::new()),
+            metadata_by_location: HashMap::from([(
+                "abfs://container@acct/wh/iceberg_ext".to_string(),
+                sail_catalog::utils::LocalIcebergMetadata {
+                    location: Some("abfs://container@acct/wh/iceberg_ext".to_string()),
+                    properties: HashMap::from([(
+                        "write.data.path".to_string(),
+                        "../shared_from_meta".to_string(),
+                    )]),
+                },
+            )]),
+        });
+
+        // 1. Managed table whose location is referenced via another Iceberg table's
+        //    storage metadata relative `write.data.path = "../shared_from_meta"`.
+        let mut shared_from_meta = make_table_options(
+            "abfss://container@acct/wh/shared_from_meta".to_string(),
+            false,
+        );
+        shared_from_meta.format = "delta".to_string();
+        provider
+            .create_table(&db, "shared_from_meta", shared_from_meta)
+            .await?;
+
+        let mut iceberg_ext =
+            make_table_options("abfs://container@acct/wh/iceberg_ext".to_string(), true);
+        iceberg_ext.format = "iceberg".to_string();
+        provider
+            .create_table(&db, "iceberg_ext", iceberg_ext)
+            .await?;
+
+        // 2. Managed table whose location is referenced via catalog property relative path.
+        let mut shared_from_prop =
+            make_table_options("s3://bucket/wh/shared_from_prop".to_string(), false);
+        shared_from_prop.format = "delta".to_string();
+        provider
+            .create_table(&db, "shared_from_prop", shared_from_prop)
+            .await?;
+
+        let mut iceberg_prop_ref =
+            make_table_options("s3://bucket/wh/iceberg_prop_ref".to_string(), true);
+        iceberg_prop_ref.format = "iceberg".to_string();
+        iceberg_prop_ref.properties.push((
+            "write.data.path".to_string(),
+            "../shared_from_prop".to_string(),
+        ));
+        provider
+            .create_table(&db, "iceberg_prop_ref", iceberg_prop_ref)
+            .await?;
+
+        // 3. Managed table aliased via wasbs:// vs abfss:// scheme alias.
+        let mut alias_scheme_managed = make_table_options(
+            "abfss://container@acct/wh/scheme_aliased".to_string(),
+            false,
+        );
+        alias_scheme_managed.format = "delta".to_string();
+        provider
+            .create_table(&db, "scheme_aliased", alias_scheme_managed)
+            .await?;
+        provider
+            .create_table(
+                &db,
+                "scheme_aliased_ext",
+                make_table_options("wasbs://container@acct/wh/scheme_aliased".to_string(), true),
+            )
+            .await?;
+
+        for name in ["shared_from_meta", "shared_from_prop", "scheme_aliased"] {
+            provider
+                .drop_table_with_storage(
+                    &db,
+                    name,
+                    DropTableOptions {
+                        if_exists: false,
+                        purge: false,
+                    },
+                    Some(Arc::clone(&storage) as Arc<dyn ManagedTableDropStorage>),
+                )
+                .await?;
+        }
+
+        let deleted = storage
+            .deleted
+            .lock()
+            .map_err(|_| CatalogError::Internal("lock poisoned".into()))?;
+        assert!(
+            deleted.is_empty(),
+            "expected all protected remote locations to be skipped, deleted: {deleted:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_trailing_separators_and_dots_preserves_non_utf8_and_strips_dot_suffix() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+
+        let raw = Path::new(OsStr::from_bytes(b"/tmp/dir_\xff/link/./"));
+        let stripped = super::strip_trailing_separators_and_dots(raw);
+        assert_eq!(stripped.as_os_str().as_bytes(), b"/tmp/dir_\xff/link");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drop_table_preserves_symlink_target_with_trailing_dot_and_parent_alias()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "sail-drop-symlink-edge-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let warehouse = base.join("warehouse");
+        let warehouse_alias = base.join("warehouse_alias");
+        let target_dot = base.join("target_dot");
+        let target_shared = base.join("target_shared");
+        for dir in [&warehouse, &target_dot, &target_shared] {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(target_dot.join("keep.txt"), b"dot")?;
+        std::fs::write(target_shared.join("keep.txt"), b"shared")?;
+        symlink(&warehouse, &warehouse_alias)?;
+
+        let link_dot = warehouse.join("link_dot");
+        let link_shared = warehouse.join("link_shared");
+        symlink(&target_dot, &link_dot)?;
+        symlink(&target_shared, &link_shared)?;
+
+        let provider = MemoryCatalogProvider::new(
+            "mem".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        );
+        let db = Namespace::try_from(vec!["default".to_string()])?;
+
+        // 1. Trailing `/.` on a symlinked managed table location must unlink only the symlink.
+        provider
+            .create_table(
+                &db,
+                "t_dot",
+                make_table_options(format!("{}/.", link_dot.display()), false),
+            )
+            .await?;
+        provider
+            .drop_table(
+                &db,
+                "t_dot",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+            )
+            .await?;
+        assert!(!link_dot.is_symlink());
+        assert!(target_dot.join("keep.txt").exists());
+
+        // 2. Another table registered through `/warehouse_alias/link_shared` must prevent
+        //    unlinking the shared symlink `/warehouse/link_shared`.
+        provider
+            .create_table(
+                &db,
+                "t_shared_managed",
+                make_table_options(link_shared.to_string_lossy().into_owned(), false),
+            )
+            .await?;
+        provider
+            .create_table(
+                &db,
+                "t_shared_alias",
+                make_table_options(
+                    warehouse_alias
+                        .join("link_shared")
+                        .to_string_lossy()
+                        .into_owned(),
+                    true,
+                ),
+            )
+            .await?;
+        provider
+            .drop_table(
+                &db,
+                "t_shared_managed",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+            )
+            .await?;
+        assert!(link_shared.is_symlink());
+        assert!(target_shared.join("keep.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }
 

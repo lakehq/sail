@@ -12,7 +12,8 @@ pub use path::{
     parse_local_object_store_path, parse_object_store_location, resolve_object_store_path,
 };
 pub use registry::{
-    AmbientObjectStoreFallback, DynamicObjectStoreRegistry, StoreWithMultipart, store_base_url,
+    AmbientObjectStoreFallback, DynamicObjectStoreRegistry, StoreWithMultipart,
+    canonical_object_store_key, canonical_object_store_scheme, store_base_url,
 };
 pub use vended::{
     CanonicalPlace, ColdReadRouteToken, DescendantReadChild, FailedNotIssuedRoute,

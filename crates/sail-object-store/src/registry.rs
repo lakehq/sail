@@ -443,16 +443,31 @@ pub(crate) fn rewrite_url_scheme(url: &Url, target_scheme: &str) -> Option<Url> 
     Url::parse(&format!("{target_scheme}{rest}")).ok()
 }
 
+/// Normalizes storage URL scheme aliases to the canonical scheme used by
+/// `object_store` builders (`s3a`/`s3n` -> `s3`, `gcs` -> `gs`,
+/// `abfss`/`wasb`/`wasbs` -> `abfs`).
+pub fn canonical_object_store_scheme(scheme: &str) -> std::borrow::Cow<'_, str> {
+    let canonical = canonical_storage_scheme(scheme);
+    match canonical.as_ref() {
+        "wasb" => std::borrow::Cow::Borrowed("abfs"),
+        _ => canonical,
+    }
+}
+
+/// Returns the canonical `(scheme, authority)` identity used by the object-store
+/// registry when resolving equivalent store aliases.
+pub fn canonical_object_store_key(url: &Url) -> (String, String) {
+    let scheme = canonical_object_store_scheme(url.scheme()).into_owned();
+    let authority = url.authority().to_string();
+    (scheme, authority)
+}
+
 /// Rewrites storage URL scheme aliases into a scheme understood by `object_store`
 /// builders (`s3a`/`s3n` -> `s3`, `gcs` -> `gs`, `abfss` -> `abfs`,
 /// `wasb`/`wasbs` -> `abfs`). Returns `None` when the URL scheme already matches.
 pub(crate) fn canonical_object_store_url(url: &Url) -> Option<Url> {
-    let canonical = canonical_storage_scheme(url.scheme());
-    let target = match canonical.as_ref() {
-        "wasb" => "abfs",
-        other => other,
-    };
-    rewrite_url_scheme(url, target)
+    let target = canonical_object_store_scheme(url.scheme());
+    rewrite_url_scheme(url, target.as_ref())
 }
 
 fn without_multipart(store: impl ObjectStore) -> StoreWithMultipart {

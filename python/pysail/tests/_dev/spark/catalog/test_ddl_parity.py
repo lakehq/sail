@@ -1703,6 +1703,38 @@ def test_drop_managed_table_at_symlink_does_not_delete_target(spark, managed_db,
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlinks")
+def test_drop_managed_table_preserves_symlink_aliased_via_parent_symlink(spark, managed_db, tmp_path):
+    external_target = tmp_path / "shared_symlink_target"
+    external_target.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"id": pa.array([42], type=pa.int32())}), external_target / "part-0.parquet")
+
+    warehouse_alias = tmp_path / "warehouse_parent_alias"
+    warehouse_alias.symlink_to(tmp_path / "warehouse", target_is_directory=True)
+
+    table = f"{managed_db}.shared_link_tbl"
+    alias_tbl = f"{managed_db}.shared_link_ext"
+    table_path = tmp_path / "warehouse" / "shared_link_tbl"
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING parquet")
+        if table_path.exists():
+            import shutil
+
+            shutil.rmtree(table_path)
+        table_path.symlink_to(external_target, target_is_directory=True)
+
+        aliased_loc = warehouse_alias / "shared_link_tbl"
+        spark.sql(f"CREATE TABLE {alias_tbl} (id INT) USING parquet LOCATION '{_escape(aliased_loc)}'")
+
+        spark.sql(f"DROP TABLE {table}")
+        assert not spark.catalog.tableExists(table)
+        assert table_path.is_symlink()
+        assert spark.table(alias_tbl).collect() == [(42,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {alias_tbl}")
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_drop_managed_table_at_regular_file_location(spark, managed_db, tmp_path):
     single_file = tmp_path / "single_table_file.parquet"
     single_file.write_bytes(b"placeholder")
