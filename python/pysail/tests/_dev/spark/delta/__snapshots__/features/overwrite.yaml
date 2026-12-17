@@ -3,6 +3,7 @@
 name: "test_conditional_overwrite_can_replace_all_rows_replace_where_id__cast0_as_bigint"
 data:
   clientVersion: sail-delta-lake.x.x.x
+  dataChange: true
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
   isolationLevel: Serializable
@@ -29,6 +30,7 @@ data:
 name: "test_conditional_overwrite_keeps_nonmatching_rows_replace_where"
 data:
   clientVersion: sail-delta-lake.x.x.x
+  dataChange: true
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
   isolationLevel: Serializable
@@ -61,11 +63,12 @@ data:
         UnionExec
           DeltaWriterExec(table_path=file://<tmp>/delta_overwrite/)
             UnionExec
-              ProjectionExec: expr=[CAST(CAST(#3@0 AS Int64) AS Int64;N) as id, CAST(#4@1 AS Utf8;N) as category, CAST(CAST(#5@2 AS Int64) AS Int64;N) as value]
-                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                  ProjectionExec: expr=[column1@0 as #3, column2@1 as #4, column3@2 as #5]
-                    FilterExec: CASE WHEN (column2@1 = A) IS NOT DISTINCT FROM true THEN 1 ELSE CAST(raise_error([DELTA_REPLACE_WHERE_MISMATCH] Written data does not conform to partial table overwrite condition or constraint 'category = 'A' '.) AS Int8) END = 1
-                      DataSourceExec: partitions=1, partition_sizes=[1]
+              ProjectionExec: expr=[CAST(id@0 AS Int64;N) as id, CAST(category@1 AS Utf8;N) as category, CAST(value@2 AS Int64;N) as value]
+                FilterExec: CASE WHEN (category@1 = A) IS NOT DISTINCT FROM true THEN 1 ELSE CAST(raise_error([DELTA_REPLACE_WHERE_MISMATCH] Written data does not conform to partial table overwrite condition or constraint 'category = 'A' '.) AS Int8) END = 1
+                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                    BarrierExec
+                      ProjectionExec: expr=[CAST(column1@0 AS Int64) as id, column2@1 as category, CAST(column3@2 AS Int64) as value]
+                        DataSourceExec: partitions=1, partition_sizes=[1]
               FilterExec: (category@1 = A) IS DISTINCT FROM true
                 DeltaScanByAddsExec(table_path=file://<tmp>/delta_overwrite/, version=1, projection=None, limit=None, pushdown=false)
                   DeltaDiscoveryExec(table_path=file://<tmp>/delta_overwrite/)
@@ -96,11 +99,12 @@ data:
         UnionExec
           DeltaWriterExec(table_path=file://<tmp>/delta_overwrite/)
             UnionExec
-              ProjectionExec: expr=[CAST(CAST(#3@0 AS Int64) AS Int64;N) as id, CAST(#4@1 AS Utf8;N) as category, CAST(CAST(#5@2 AS Int64) AS Int64;N) as value]
-                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                  ProjectionExec: expr=[column1@0 as #3, column2@1 as #4, column3@2 as #5]
-                    FilterExec: CASE WHEN (column1@0 >= 0) IS NOT DISTINCT FROM true THEN 1 ELSE CAST(raise_error([DELTA_REPLACE_WHERE_MISMATCH] Written data does not conform to partial table overwrite condition or constraint 'id >= CAST ( 0 AS BIGINT ) '.) AS Int8) END = 1
-                      DataSourceExec: partitions=1, partition_sizes=[1]
+              ProjectionExec: expr=[CAST(id@0 AS Int64;N) as id, CAST(category@1 AS Utf8;N) as category, CAST(value@2 AS Int64;N) as value]
+                FilterExec: CASE WHEN (id@0 >= CAST(0 AS Int64)) IS NOT DISTINCT FROM true THEN 1 ELSE CAST(raise_error([DELTA_REPLACE_WHERE_MISMATCH] Written data does not conform to partial table overwrite condition or constraint 'id >= CAST ( 0 AS BIGINT ) '.) AS Int8) END = 1
+                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                    BarrierExec
+                      ProjectionExec: expr=[CAST(column1@0 AS Int64) as id, column2@1 as category, CAST(column3@2 AS Int64) as value]
+                        DataSourceExec: partitions=1, partition_sizes=[1]
               FilterExec: (id@0 >= CAST(0 AS Int64)) IS DISTINCT FROM true
                 DeltaScanByAddsExec(table_path=file://<tmp>/delta_overwrite/, version=1, projection=None, limit=None, pushdown=false)
                   DeltaDiscoveryExec(table_path=file://<tmp>/delta_overwrite/)
