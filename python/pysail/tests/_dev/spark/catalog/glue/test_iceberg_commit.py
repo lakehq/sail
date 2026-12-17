@@ -1786,7 +1786,8 @@ def test_glue_invalid_table_does_not_redirect_to_branch(spark, moto_endpoint, tm
 
 
 @pytest.mark.parametrize("directory", ["meta files", "meta%20files"])
-def test_glue_local_metadata_uri(spark, moto_endpoint, tmp_path, directory):
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_glue_local_metadata_uri(spark, moto_endpoint, tmp_path, directory, cleanup):
     from pyiceberg.table import StaticTable
 
     name = "local_metadata_uri"
@@ -1800,11 +1801,20 @@ def test_glue_local_metadata_uri(spark, moto_endpoint, tmp_path, directory):
         )
         spark.sql(f"INSERT INTO {table} VALUES (1)")
         spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('custom.flag' = 'true')")
+        assert len(list(metadata.glob("*.metadata.json"))) == 3
+        previous = _metadata_location(moto_endpoint, "test_db", name)
+        spark.sql(
+            f"ALTER TABLE {table} SET TBLPROPERTIES ('write.metadata.previous-versions-max'='1', "
+            f"'write.metadata.delete-after-commit.enabled'='{str(cleanup).lower()}')"
+        )
         pointer = _metadata_location(moto_endpoint, "test_db", name)
         # Iceberg publishes Hadoop paths with literal spaces and percent escapes.
         reference = StaticTable.from_metadata(pointer)
         assert reference.scan().to_arrow().to_pylist() == [{"id": 1}]
-        assert len(list(metadata.glob("*.metadata.json"))) == 3
+        assert [e.metadata_file for e in reference.metadata.metadata_log] == [previous]
+        assert _glue_parameters(moto_endpoint, "test_db", name)["previous_metadata_location"] == previous
+        assert len(list(metadata.glob("*.metadata.json"))) == (2 if cleanup else 4)
+        assert (metadata / _metadata_filename(previous)).is_file()
         assert len(list(metadata.glob("*.avro"))) == 2
         assert spark.table(table).collect() == [(1,)]
     finally:

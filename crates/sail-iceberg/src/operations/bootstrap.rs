@@ -14,8 +14,8 @@ use url::Url;
 use crate::io::StoreContext;
 use crate::operations::helpers::format_version_for_schema;
 use crate::operations::metadata_commit::{
-    BaseMetadataCodec, MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome,
-    PreviousMetadataFile, previous_metadata_log_entry,
+    BaseMetadataCodec, ExpiredMetadata, MetadataFileCommit, MetadataFileStyle,
+    MetadataWriteOutcome, PreviousMetadataFile, previous_metadata_log_entry,
 };
 use crate::operations::{PreparedSnapshotCommit, SnapshotProducer, Transaction};
 use crate::physical_plan::commit::IcebergCommitInfo;
@@ -54,11 +54,13 @@ pub struct BootstrapResult {
     pub metadata_file: String,
     /// Full metadata file URI or location published to the catalog.
     pub metadata_location: String,
+    pub(crate) expired: ExpiredMetadata,
 }
 
 struct PreparedMetadataVersion {
     table_metadata: TableMetadata,
     publication: MetadataFileCommit,
+    expired: ExpiredMetadata,
 }
 
 fn initial_metadata_version(metadata_style: NewTableMetadataStyle) -> i32 {
@@ -70,7 +72,7 @@ fn initial_metadata_version(metadata_style: NewTableMetadataStyle) -> i32 {
 
 fn prepare_metadata_version(
     table_url: &Url,
-    table_metadata: TableMetadata,
+    mut table_metadata: TableMetadata,
     version: i32,
     metadata_style: NewTableMetadataStyle,
     base_codec: BaseMetadataCodec,
@@ -79,10 +81,12 @@ fn prepare_metadata_version(
         NewTableMetadataStyle::Hadoop => MetadataFileStyle::Versioned(base_codec),
         NewTableMetadataStyle::Uuid => MetadataFileStyle::Unique,
     };
-    let publication = MetadataFileCommit::prepare(table_url, &table_metadata, version, style)?;
+    let (publication, expired) =
+        MetadataFileCommit::prepare_update(table_url, &mut table_metadata, version, style)?;
     Ok(PreparedMetadataVersion {
         table_metadata,
         publication,
+        expired,
     })
 }
 
@@ -94,6 +98,7 @@ async fn publish_metadata_version(
     let PreparedMetadataVersion {
         table_metadata,
         publication,
+        expired,
     } = prepared;
     let conflict = || {
         DataFusionError::Plan(
@@ -130,9 +135,15 @@ async fn publish_metadata_version(
             return Err(conflict());
         }
     }
-    publication.write_hint(store_ctx).await;
+    // A versioned file can still be awaiting catalog registration.
+    let expired = if publication.write_hint(store_ctx).await {
+        expired
+    } else {
+        ExpiredMetadata::default()
+    };
 
     Ok(BootstrapResult {
+        expired,
         table_metadata,
         metadata_file: publication.path().to_string(),
         metadata_location: publication.location().to_string(),
@@ -643,7 +654,12 @@ pub async fn bootstrap_first_snapshot(
             return Err(error);
         }
     };
-    publish_metadata_version(store_ctx, prepared_metadata, Some(prepared_snapshot)).await
+    let mut result =
+        publish_metadata_version(store_ctx, prepared_metadata, Some(prepared_snapshot)).await?;
+    if persist_strategy == PersistStrategy::NewVersion {
+        std::mem::take(&mut result.expired).delete(store_ctx).await;
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
