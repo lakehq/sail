@@ -125,7 +125,7 @@ def test_unity_managed_delta_optimize_liquid_clustering(
     assert rows == [(1, "a"), (2, "b"), (5, "e"), (10, "j")]
 
 
-def test_unity_managed_delta_optimize_path_rejected_and_vacuum_unsupported(spark: SparkSession, database: str) -> None:
+def test_unity_managed_delta_maintenance_path_rejected(spark: SparkSession, database: str) -> None:
     table = f"{database}.managed_guard"
     spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
     spark.sql(f"INSERT INTO {table} VALUES (1)")
@@ -135,8 +135,8 @@ def test_unity_managed_delta_optimize_path_rejected_and_vacuum_unsupported(spark
     with pytest.raises(Exception, match="managed catalog table reference"):
         spark.sql(f"OPTIMIZE delta.`{location}`").collect()
 
-    with pytest.raises(Exception, match="Delta vacuum is not supported for catalog-managed tables"):
-        spark.sql(f"VACUUM {table} DRY RUN").collect()
+    with pytest.raises(Exception, match="managed catalog table reference"):
+        spark.sql(f"VACUUM delta.`{location}` DRY RUN").collect()
 
 
 def test_unity_external_delta_optimize(spark: SparkSession, unity_storage_root: Path, database: str) -> None:

@@ -44,7 +44,7 @@ use crate::datasource::predicate::Predicate;
 use crate::io::deletion_vector::{DeletionVector, DeletionVectorEncoder, read_deletion_vector};
 use crate::io::{ManifestReadBudget, StoreContext};
 use crate::lake_source::{IcebergReadPurpose, load_iceberg_read_table};
-use crate::operations::snapshot::{CreatedPathCleanup, assign_parent_row_ids};
+use crate::operations::snapshot::{CreatedPathCleanup, assign_manifest_row_ids};
 use crate::operations::write::arrow_parquet::ArrowParquetWriter;
 use crate::operations::write::base_writer::DataFileWriter;
 use crate::options::session_snapshot_properties;
@@ -1913,7 +1913,7 @@ impl RewritePositionDeleteFiles {
             if start < 0 {
                 return exec_err!("Invalid negative next-row-id in v3 table metadata");
             }
-            let next = assign_parent_row_ids(&mut data_manifests, start)
+            let next = assign_manifest_row_ids(&mut data_manifests, start)
                 .map_err(DataFusionError::Execution)?;
             (Some(start), next - start)
         } else {

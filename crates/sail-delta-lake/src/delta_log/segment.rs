@@ -120,6 +120,12 @@ impl<'a> LogSegmentResolver<'a> {
                         ))
                     })?;
                     meta.location = path;
+                    // A missing modification timestamp need not discard a known size.
+                    if let Ok(size) = u64::try_from(commit.file_size)
+                        && size > 0
+                    {
+                        meta.size = size;
+                    }
                     meta
                 }
             };

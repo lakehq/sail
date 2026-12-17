@@ -44,6 +44,7 @@ use arguments::{
 };
 use descriptor::IcebergProcedureType;
 pub(crate) use logical::IcebergProcedureNode;
+pub(crate) use manifest::read_entries as read_manifest_for_rewrite;
 pub use rewrite_data_files::RewriteDataFilesPlan;
 use rewrite_data_files::plan_rewrite_data_files;
 pub(crate) use rewrite_data_files::{RewriteDataFilesRunNode, RewriteDataFilesScanNode};

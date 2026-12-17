@@ -84,6 +84,14 @@ Across the supported format versions, Sail reads and writes table metadata, trac
 | Table and partition statistics file generation           | :white_check_mark: | `compute_table_stats` writes distinct-count sketches for primitive columns. `compute_partition_stats` writes partition statistics and can reuse them from an ancestor snapshot. Query planning does not use these files. |
 | Snapshot/reference history                               | :white_check_mark: | Preserves history and reads existing refs.                                                                                                                                                                               |
 
+### Metadata Retention
+
+Sail keeps at least one previous metadata file in the log. Set `write.metadata.previous-versions-max` to change the limit and `write.metadata.delete-after-commit.enabled` to `true` to delete files when they leave the log. Cleanup is best effort and waits for catalog publication when required.
+
+For path tables, Sail uses temporary `metadata/.pending-hint-<uuid>` files to coordinate creation of `version-hint.text` among Sail writers. This requires consistent directory listings. Avoid concurrent writes from clients that do not participate in this coordination when cleanup is enabled.
+
+A crash or an unconfirmed write can leave a marker behind. New commits can still succeed, but Sail may skip hint updates and retain extra metadata files. Before removing a marker, stop all writers and confirm that no outstanding storage request can still complete. Verify the latest metadata version and remove a stale hint so Hadoop readers can rediscover the latest file by listing the directory. Then remove the abandoned marker and resume writes.
+
 ### Metadata Tables
 
 Query with SQL or `spark.table()`, for example `SELECT * FROM users.snapshots`.

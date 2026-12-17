@@ -31,7 +31,7 @@ use crate::table::metadata_loader::{
     load_registered_metadata, metadata_file_version_from_path,
     metadata_location_to_object_path_string,
 };
-use crate::utils::metadata::metadata_files_for_version;
+use crate::utils::metadata::metadata_files_from_version;
 
 const MAX_PROCEDURE_COMMIT_RETRIES: usize = 5;
 
@@ -520,7 +520,7 @@ pub(crate) async fn commit_snapshot_operation(
                 DataFusionError::Execution("Iceberg metadata version overflow".into())
             })?;
             if !use_metadata_location_fallback
-                && !metadata_files_for_version(&store_context, next_version)
+                && !metadata_files_from_version(&store_context, next_version)
                     .await?
                     .is_empty()
             {
@@ -540,10 +540,11 @@ pub(crate) async fn commit_snapshot_operation(
             } else {
                 MetadataFileStyle::Versioned(base_codec)
             };
-            MetadataFileCommit::prepare(table_url, &metadata, next_version, style).map(Some)
+            MetadataFileCommit::prepare_update(table_url, &mut metadata, next_version, style)
+                .map(Some)
         }
         .await;
-        let prepared_metadata = match local_preparation {
+        let (prepared_metadata, expired) = match local_preparation {
             Ok(Some(prepared_metadata)) => prepared_metadata,
             Ok(None) => {
                 cleanup.cleanup().await;
@@ -612,7 +613,9 @@ pub(crate) async fn commit_snapshot_operation(
             return Err(prepared_metadata.catalog_publication_error(error));
         }
         cleanup.disarm();
-        prepared_metadata.write_hint(&store_context).await;
+        if prepared_metadata.write_hint(&store_context).await {
+            expired.delete(&store_context).await;
+        }
         return finish_expiration(
             ctx,
             table_url,
@@ -1211,8 +1214,8 @@ mod tests {
             .await
             .expect("exact readback resolves publication");
         assert_eq!(output.num_rows(), 1);
-        assert_eq!(injected.puts.load(Ordering::SeqCst), 4);
-        assert!(injected.deletes.lock().expect("deletes").is_empty());
+        assert_eq!(injected.puts.load(Ordering::SeqCst), 5);
+        assert!(injected.artifact_deletes(&url, 1).is_empty());
         let reader = StoreContext::new(injected.inner.clone(), &url).expect("reader");
         let bytes = reader
             .prefixed

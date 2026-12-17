@@ -203,11 +203,8 @@ pub(super) fn assign_row_tracking(
     }
 
     if enabled {
-        // Rows that an operation copies to a new file get fresh row IDs, since the
-        // materialized row tracking columns are not written. A partial overwrite
-        // (such as `replaceWhere`) may copy the rows of the removed files that do not
-        // match the predicate. Operations that drop all old rows without copying
-        // (such as `REPLACE TABLE` and full/dynamic overwrites) preserve row tracking.
+        // DML materializes the existing IDs of surviving rows, even when
+        // the containing file receives a fresh range of default IDs.
         let copies_rows = adds_new_rows
             && actions
                 .iter()
@@ -218,6 +215,17 @@ pub(super) fn assign_row_tracking(
                     operation,
                     DeltaOperation::DynamicPartitionOverwrite { .. }
                         | DeltaOperation::Optimize { .. }
+                        | DeltaOperation::Update { .. }
+                        | DeltaOperation::Delete { .. }
+                        | DeltaOperation::Merge { .. }
+                        | DeltaOperation::Write {
+                            overwrite_scope: Some(
+                                crate::spec::WriteOverwriteScope::Partial
+                                    | crate::spec::WriteOverwriteScope::ReplaceUsing { .. }
+                                    | crate::spec::WriteOverwriteScope::ReplaceOn { .. }
+                            ),
+                            ..
+                        }
                 ));
         if let Some(info) = actions.iter_mut().find_map(|action| match action {
             CommitAction::CommitInfo(info) => Some(info),
@@ -460,7 +468,7 @@ mod tests {
             2,
             &DeltaOperation::Update { predicate: None },
         )?;
-        assert_eq!(preserved_tag(&actions).as_deref(), Some("false"));
+        assert_eq!(preserved_tag(&actions).as_deref(), Some("true"));
         Ok(())
     }
 

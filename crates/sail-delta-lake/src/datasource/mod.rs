@@ -6,14 +6,16 @@
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::stats::{ColumnStatistics, Statistics};
 use datafusion::datasource::object_store::ObjectStoreUrl;
 pub use sail_common_datafusion::datasource::MERGE_FILE_COLUMN as PATH_COLUMN;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::datasource::file_metadata::FileMetadataField;
 use crate::options::DeltaLogReplayStrategy;
 use crate::snapshot::SnapshotPruningStats;
 use crate::spec::{Add, DeltaError as DeltaTableError, DeltaResult};
@@ -247,7 +249,7 @@ impl DeltaScanConfigBuilder {
 pub struct DeltaScanConfig {
     /// Selected children of Spark's hidden file metadata struct.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) file_metadata: Vec<file_metadata::FileMetadataField>,
+    pub(crate) file_metadata: Vec<FileMetadataField>,
     /// Include the source path for each record
     pub file_column_name: Option<String>,
     /// Include the file-local row index for each record.
@@ -274,6 +276,41 @@ pub struct DeltaScanConfig {
     pub(crate) row_tracking_columns: Option<RowTrackingScanColumns>,
 }
 
+impl DeltaScanConfig {
+    /// Rewrites carry the effective tracking values alongside the data columns.
+    pub(crate) fn enable_row_tracking(
+        &mut self,
+        snapshot: &DeltaSnapshot,
+        schema: &SchemaRef,
+        columns: &Option<(String, String)>,
+    ) -> SchemaRef {
+        if let Some(names) = columns {
+            let mut tracking = RowTrackingScanColumns::new(snapshot, names.clone());
+            // The DV writer and the default row ID calculation share one physical index.
+            if let Some(index) = &self.row_index_column_name {
+                tracking.row_index.clone_from(index);
+            }
+            self.row_tracking_columns = Some(tracking);
+        }
+        with_row_tracking_fields(schema, columns)
+    }
+
+    pub(crate) fn file_constants_name(&self) -> &str {
+        self.row_tracking_columns
+            .as_ref()
+            .map_or(file_metadata::METADATA, |tracking| &tracking.file_constants)
+    }
+
+    /// The scan preserves FileMetadataField::ALL order. Row-dependent fields
+    /// follow the file constants and are assembled after reading Parquet.
+    pub(crate) fn file_constants(&self) -> &[FileMetadataField] {
+        let end = self
+            .file_metadata
+            .partition_point(|field| !field.is_row_tracking());
+        &self.file_metadata[..end]
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RowTrackingScanColumns {
     pub row_id: String,
@@ -281,30 +318,119 @@ pub(crate) struct RowTrackingScanColumns {
     pub base_row_id: String,
     pub default_commit_version: String,
     pub row_index: String,
+    pub file_constants: String,
+}
+
+pub(crate) fn with_row_tracking_fields(
+    schema: &SchemaRef,
+    columns: &Option<(String, String)>,
+) -> SchemaRef {
+    let Some((id, version)) = columns else {
+        return Arc::clone(schema);
+    };
+    let mut fields = schema.fields().to_vec();
+    fields.extend([id, version].map(|name| Arc::new(Field::new(name, DataType::Int64, true))));
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
 impl RowTrackingScanColumns {
-    pub fn new(snapshot: &DeltaSnapshot, (row_id, commit_version): (String, String)) -> Self {
-        // Scan projection matches physical and logical names. Both namespaces must
-        // keep user data distinct from the file metadata used to compute row IDs.
+    pub(crate) fn rewrite_columns(
+        snapshot: &DeltaSnapshot,
+    ) -> datafusion::common::Result<Option<(String, String)>> {
+        Self::rewrite_columns_for_write(snapshot, &[])
+    }
+
+    /// Schema evolution can add a user column with the same name as an
+    /// internal alias. Reserve incoming names as well as the stored schema.
+    pub(crate) fn rewrite_columns_for_write(
+        snapshot: &DeltaSnapshot,
+        write_fields: &[FieldRef],
+    ) -> datafusion::common::Result<Option<(String, String)>> {
+        if !Self::enabled(snapshot) {
+            return Ok(None);
+        }
+        // Physical names can coincide with operation tags and other internal
+        // fields, or contain dots. Keep them out of expression resolution.
+        Self::names(snapshot)?;
+        let unique = |base| Self::unique_column(snapshot, base, write_fields);
+        Ok(Some((
+            unique("__sail_delta_row_id"),
+            unique("__sail_delta_row_commit_version"),
+        )))
+    }
+
+    pub(crate) fn enabled(snapshot: &DeltaSnapshot) -> bool {
+        snapshot
+            .protocol()
+            .supports_writer_feature(&crate::spec::TableFeature::RowTracking)
+            && snapshot.table_properties().enable_row_tracking()
+            && !snapshot.table_properties().row_tracking_suspended()
+    }
+
+    pub(crate) fn names(snapshot: &DeltaSnapshot) -> datafusion::common::Result<(String, String)> {
+        Self::physical_names(snapshot.table_properties())
+    }
+
+    pub(crate) fn physical_names(
+        props: &crate::spec::TableProperties,
+    ) -> datafusion::common::Result<(String, String)> {
+        let (Some(row_id), Some(commit_version)) = (
+            props.materialized_row_id_column_name(),
+            props.materialized_row_commit_version_column_name(),
+        ) else {
+            return datafusion::common::plan_err!(
+                "Row tracking is enabled but materialized row tracking column names are missing from table properties"
+            );
+        };
+        Ok((row_id.to_string(), commit_version.to_string()))
+    }
+
+    /// Rewrites read both columns directly. A metadata projection can request either one.
+    pub(crate) fn projected<'a>(
+        &'a self,
+        metadata: &'a [FileMetadataField],
+    ) -> impl Iterator<Item = (FileMetadataField, &'a str)> {
+        [
+            (FileMetadataField::RowId, self.row_id.as_str()),
+            (
+                FileMetadataField::RowCommitVersion,
+                self.commit_version.as_str(),
+            ),
+        ]
+        .into_iter()
+        .filter(move |(field, _)| metadata.is_empty() || metadata.contains(field))
+    }
+
+    // Scan projection matches physical and logical names. Keep temporary
+    // columns distinct from both user data and the materialized columns.
+    fn unique_column(snapshot: &DeltaSnapshot, base: &str, write_fields: &[FieldRef]) -> String {
         let mode = snapshot.effective_column_mapping_mode();
-        let unique = |base: &str| {
-            let mut name = base.to_string();
-            while name == row_id
-                || name == commit_version
-                || snapshot.schema().fields().iter().any(|field| {
-                    field.name() == &name
+        let props = snapshot.table_properties();
+        let mut name = base.to_string();
+        while props.materialized_row_id_column_name() == Some(name.as_str())
+            || props.materialized_row_commit_version_column_name() == Some(name.as_str())
+            || snapshot
+                .schema()
+                .fields()
+                .iter()
+                .chain(write_fields)
+                .any(|field| {
+                    field.name().eq_ignore_ascii_case(&name)
                         || crate::schema::arrow_field_physical_name(field, mode) == name
                 })
-            {
-                name.push('_');
-            }
-            name
-        };
+        {
+            name.push('_');
+        }
+        name
+    }
+
+    pub fn new(snapshot: &DeltaSnapshot, (row_id, commit_version): (String, String)) -> Self {
+        let unique = |base| Self::unique_column(snapshot, base, &[]);
         Self {
             base_row_id: unique("__sail_delta_rt_base_row_id"),
             default_commit_version: unique("__sail_delta_rt_default_commit_version"),
             row_index: unique("__sail_delta_rt_row_index"),
+            file_constants: unique(file_metadata::METADATA),
             row_id,
             commit_version,
         }

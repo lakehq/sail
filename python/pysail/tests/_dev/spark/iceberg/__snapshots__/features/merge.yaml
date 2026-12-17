@@ -54,27 +54,6 @@ data:
 name: "test_explain_hashes_partitioned_merge_intents_by_iceberg_transforms.1"
 data:
   manifests:
-  - added-files-count: 1
-    added-rows-count: 1
-    added-snapshot-id: <snapshot-id>
-    content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
-    existing-files-count: 0
-    existing-rows-count: 0
-    key-metadata: null
-    manifest-length: <bytes>
-    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
-    min-sequence-number: 1
-    partition-spec-id: 0
-    partitions:
-    - contains-nan: false
-      contains-null: false
-      lower-bound: !!binary |
-        C00AAA==
-      upper-bound: !!binary |
-        C00AAA==
-    sequence-number: 1
   - added-files-count: 2
     added-rows-count: 2
     added-snapshot-id: <snapshot-id>
@@ -96,6 +75,27 @@ data:
       upper-bound: !!binary |
         DE0AAA==
     sequence-number: 2
+  - added-files-count: 1
+    added-rows-count: 1
+    added-snapshot-id: <snapshot-id>
+    content: data
+    deleted-files-count: 0
+    deleted-rows-count: 0
+    existing-files-count: 0
+    existing-rows-count: 0
+    key-metadata: null
+    manifest-length: <bytes>
+    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
+    min-sequence-number: 1
+    partition-spec-id: 0
+    partitions:
+    - contains-nan: false
+      contains-null: false
+      lower-bound: !!binary |
+        C00AAA==
+      upper-bound: !!binary |
+        C00AAA==
+    sequence-number: 1
   - added-files-count: 1
     added-rows-count: 1
     added-snapshot-id: <snapshot-id>
@@ -187,6 +187,27 @@ data:
 name: "test_explain_keeps_merge_metadata_scans_constant_across_target_files.1"
 data:
   manifests:
+  - added-files-count: 3
+    added-rows-count: 3
+    added-snapshot-id: <snapshot-id>
+    content: data
+    deleted-files-count: 0
+    deleted-rows-count: 0
+    existing-files-count: 0
+    existing-rows-count: 0
+    key-metadata: null
+    manifest-length: <bytes>
+    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
+    min-sequence-number: 4
+    partition-spec-id: 0
+    partitions:
+    - contains-nan: false
+      contains-null: false
+      lower-bound: !!binary |
+        AQAAAA==
+      upper-bound: !!binary |
+        AwAAAA==
+    sequence-number: 4
   - added-files-count: 1
     added-rows-count: 1
     added-snapshot-id: <snapshot-id>
@@ -198,16 +219,16 @@ data:
     key-metadata: null
     manifest-length: <bytes>
     manifest-path: file://<root>/metadata/manifest-<uuid>.avro
-    min-sequence-number: 1
+    min-sequence-number: 3
     partition-spec-id: 0
     partitions:
     - contains-nan: false
       contains-null: false
       lower-bound: !!binary |
-        AQAAAA==
+        AwAAAA==
       upper-bound: !!binary |
-        AQAAAA==
-    sequence-number: 1
+        AwAAAA==
+    sequence-number: 3
   - added-files-count: 1
     added-rows-count: 1
     added-snapshot-id: <snapshot-id>
@@ -240,28 +261,7 @@ data:
     key-metadata: null
     manifest-length: <bytes>
     manifest-path: file://<root>/metadata/manifest-<uuid>.avro
-    min-sequence-number: 3
-    partition-spec-id: 0
-    partitions:
-    - contains-nan: false
-      contains-null: false
-      lower-bound: !!binary |
-        AwAAAA==
-      upper-bound: !!binary |
-        AwAAAA==
-    sequence-number: 3
-  - added-files-count: 3
-    added-rows-count: 3
-    added-snapshot-id: <snapshot-id>
-    content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
-    existing-files-count: 0
-    existing-rows-count: 0
-    key-metadata: null
-    manifest-length: <bytes>
-    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
-    min-sequence-number: 4
+    min-sequence-number: 1
     partition-spec-id: 0
     partitions:
     - contains-nan: false
@@ -269,8 +269,8 @@ data:
       lower-bound: !!binary |
         AQAAAA==
       upper-bound: !!binary |
-        AwAAAA==
-    sequence-number: 4
+        AQAAAA==
+    sequence-number: 1
   - added-files-count: 3
     added-rows-count: 3
     added-snapshot-id: <snapshot-id>
@@ -454,27 +454,6 @@ data:
 name: "test_merge_writes_overwrite_metadata_with_data_and_positiondelete_manifests.1"
 data:
   manifests:
-  - added-files-count: 5
-    added-rows-count: 5
-    added-snapshot-id: <snapshot-id>
-    content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
-    existing-files-count: 0
-    existing-rows-count: 0
-    key-metadata: null
-    manifest-length: <bytes>
-    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
-    min-sequence-number: 1
-    partition-spec-id: 0
-    partitions:
-    - contains-nan: false
-      contains-null: false
-      lower-bound: !!binary |
-        ZGVsZXRl
-      upper-bound: !!binary |
-        dXBkYXRl
-    sequence-number: 1
   - added-files-count: 3
     added-rows-count: 3
     added-snapshot-id: <snapshot-id>
@@ -496,6 +475,27 @@ data:
       upper-bound: !!binary |
         dXBkYXRl
     sequence-number: 2
+  - added-files-count: 5
+    added-rows-count: 5
+    added-snapshot-id: <snapshot-id>
+    content: data
+    deleted-files-count: 0
+    deleted-rows-count: 0
+    existing-files-count: 0
+    existing-rows-count: 0
+    key-metadata: null
+    manifest-length: <bytes>
+    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
+    min-sequence-number: 1
+    partition-spec-id: 0
+    partitions:
+    - contains-nan: false
+      contains-null: false
+      lower-bound: !!binary |
+        ZGVsZXRl
+      upper-bound: !!binary |
+        dXBkYXRl
+    sequence-number: 1
   - added-files-count: 4
     added-rows-count: 4
     added-snapshot-id: <snapshot-id>

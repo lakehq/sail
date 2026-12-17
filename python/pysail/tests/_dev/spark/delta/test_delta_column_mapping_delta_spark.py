@@ -415,3 +415,36 @@ def test_read_and_append_after_column_mapping_upgrade(delta_jvm_spark, spark, tm
     reader.range(1, 2).write.format("delta").mode("append").save(str(path))
     for session in (writer, reader):
         assert session.sql(f"SELECT id FROM {identifier} ORDER BY id").collect() == [(0,), (1,)]
+
+
+@pytest.mark.spark(version=">=4.2", reason="Delta Spark 4.4 added the materializePartitionColumns writer feature")
+@pytest.mark.parametrize("creator", ["sail", "delta-spark"])
+def test_mapped_partition_materialization_across_writers(delta_jvm_spark, spark, tmp_path, creator):
+    path = tmp_path / "partition_upgrade"
+    identifier = f"delta.`{escape_sql_identifier(str(path))}`"
+    first, second = (spark, delta_jvm_spark) if creator == "sail" else (delta_jvm_spark, spark)
+    first.sql(
+        f"CREATE TABLE {identifier} (id INT, part STRING) USING DELTA PARTITIONED BY (part) "
+        "TBLPROPERTIES ('delta.columnMapping.mode'='name', 'delta.writePartitionColumnsToParquet'='false')"
+    ).collect()
+    metadata = _latest_metadata(path)
+    physical_id = _physical_name(metadata, "id")
+    physical_part = _physical_name(metadata, "part")
+    expected = []
+    for index, (writer, materialized) in enumerate([(first, False), (second, True), (first, True), (spark, False)]):
+        if index == 1:
+            writer.sql(
+                f"ALTER TABLE {identifier} SET TBLPROPERTIES ('delta.enableMaterializePartitionColumnsFeature'='true')"
+            ).collect()
+        if index == 3:
+            delta_jvm_spark.sql(f"ALTER TABLE {identifier} DROP FEATURE materializePartitionColumns").collect()
+        writer.sql(f"INSERT INTO {identifier} VALUES ({index}, 'p{index}')").collect()
+        add = _latest_add(path)
+        assert add["partitionValues"] == {physical_part: f"p{index}"}
+        physical = {physical_id: [index]}
+        if materialized:
+            physical[physical_part] = [f"p{index}"]
+        assert _add_parquet_data(path, add) == physical
+        expected.append((index, f"p{index}"))
+        for session in (first, second):
+            assert session.sql(f"SELECT id, part FROM {identifier} ORDER BY id").collect() == expected

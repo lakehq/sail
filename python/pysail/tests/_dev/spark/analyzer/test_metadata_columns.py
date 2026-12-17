@@ -14,6 +14,7 @@ from pyiceberg.types import IntegerType, NestedField
 from pyspark.sql import Row
 from pyspark.sql import functions as f
 from pyspark.sql.functions import udtf
+from pyspark.sql.types import LongType
 
 from pysail.testing.spark.utils.plan import normalize_plan_text
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
@@ -74,8 +75,9 @@ def test_metadata_visibility(spark, lake_table):
     else:
         with pytest.raises(Exception, match="cannot resolve wildcard"):
             spark.sql("SELECT _metadata.* FROM hidden_columns").collect()
-        with pytest.raises(Exception, match="cannot resolve attribute"):
-            spark.sql("SELECT _metadata.row_index FROM hidden_columns").collect()
+        for name in ["row_index", "row_id", "row_commit_version"]:
+            with pytest.raises(Exception, match="cannot resolve attribute"):
+                spark.sql(f"SELECT _metadata.{name} FROM hidden_columns").collect()  # noqa: S608
         assert spark.sql("SELECT x, a._metadata.file_name FROM hidden_columns a(x) ORDER BY x").collect() == rows
         assert spark.sql(
             "SELECT q._metadata.file_name FROM (SELECT id FROM hidden_columns) q ORDER BY id"
@@ -117,6 +119,48 @@ def test_metadata_values(spark, lake_table):
             assert metadata.file_size == metadata.file_block_length == file.stat().st_size
             assert metadata.file_block_start == 0
             assert isinstance(metadata.file_modification_time, datetime)
+
+
+def test_delta_row_tracking_metadata_visibility(spark, tmp_path):
+    # Spark 4.3.0 + Delta 4.5.0 resolve these fields against the requested snapshot.
+    path = tmp_path / "tracked"
+    location = escape_sql_string_literal(str(path))
+    spark.sql(
+        f"CREATE TABLE tracked (id BIGINT, row_id BIGINT) USING delta LOCATION '{location}' "
+        "TBLPROPERTIES ('delta.enableRowTracking' = 'true')"
+    ).collect()
+    try:
+        spark.sql("INSERT INTO tracked VALUES (10, 100), (20, 200)").collect()
+        frame = spark.table("tracked")
+        assert frame.columns == ["id", "row_id"]
+        assert frame.select("*").orderBy("id").collect() == [(10, 100), (20, 200)]
+        result = spark.sql("SELECT t.row_id, t._metadata FROM tracked t ORDER BY id")
+        fields = result.schema["_metadata"].dataType
+        assert fields.fieldNames()[-2:] == ["row_id", "row_commit_version"]
+        for name in ["row_id", "row_commit_version"]:
+            assert fields[name].dataType == LongType()
+            assert not fields[name].nullable
+        rows = result.collect()
+        assert [(r.row_id, r["_metadata"].row_id, r["_metadata"].row_commit_version) for r in rows] == [
+            (100, 0, 1),
+            (200, 1, 1),
+        ]
+        assert all(r["_metadata"].file_name.endswith(".parquet") for r in rows)
+        assert spark.sql(
+            "SELECT q.m.row_id FROM (SELECT _metadata AS m FROM tracked) q WHERE q.m.row_commit_version = 1 ORDER BY 1"
+        ).collect() == [(0,), (1,)]
+
+        spark.sql("ALTER TABLE tracked SET TBLPROPERTIES ('delta.enableRowTracking' = 'false')").collect()
+        with pytest.raises(Exception, match="cannot resolve attribute"):
+            spark.sql("SELECT _metadata.row_id FROM tracked").collect()
+        assert spark.table("tracked").columns == ["id", "row_id"]
+        old = spark.read.format("delta").option("versionAsOf", 1).load(str(path))
+        assert old.select("_metadata.row_id", "_metadata.row_commit_version").orderBy("row_id").collect() == [
+            (0, 1),
+            (1, 1),
+        ]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS tracked").collect()
 
 
 def test_metadata_collision(spark, tmp_path):

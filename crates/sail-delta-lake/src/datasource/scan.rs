@@ -37,7 +37,7 @@ use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
 
 use crate::conversion::ScalarConverter;
 use crate::datasource::deletion_vector::{DeltaFileDeletionVector, DeltaParquetSource};
-use crate::datasource::file_metadata::{METADATA, metadata_field, metadata_value};
+use crate::datasource::file_metadata::{metadata_field, metadata_value};
 use crate::datasource::pruning::{
     arrow_type_contains_timestamp, canonicalize_float_nan_scalar, widen_timestamp_max_scalar,
 };
@@ -87,7 +87,16 @@ pub(crate) fn file_scan_logical_names(
     scan_config: &DeltaScanConfig,
     file_schema: &SchemaRef,
 ) -> Vec<String> {
-    let physical_to_logical = physical_to_logical_name_map(snapshot);
+    let mut physical_to_logical = physical_to_logical_name_map(snapshot);
+    if let Some(tracking) = &scan_config.row_tracking_columns {
+        let properties = snapshot.table_properties();
+        if let Some(id) = properties.materialized_row_id_column_name() {
+            physical_to_logical.insert(id.to_owned(), tracking.row_id.clone());
+        }
+        if let Some(version) = properties.materialized_row_commit_version_column_name() {
+            physical_to_logical.insert(version.to_owned(), tracking.commit_version.clone());
+        }
+    }
     let mut names = file_schema
         .fields()
         .iter()
@@ -99,8 +108,8 @@ pub(crate) fn file_scan_logical_names(
         })
         .collect::<Vec<_>>();
     names.extend(snapshot.metadata().partition_columns().iter().cloned());
-    if !scan_config.file_metadata.is_empty() {
-        names.push(METADATA.to_owned());
+    if !scan_config.file_constants().is_empty() {
+        names.push(scan_config.file_constants_name().to_owned());
     }
     if let Some(file_column_name) = &scan_config.file_column_name {
         names.push(file_column_name.clone());
@@ -247,7 +256,18 @@ pub async fn build_file_scan_config(
         Some(schema) => schema,
         None => Arc::new(snapshot.schema().clone()),
     };
-    let config = scan_config.clone();
+    let mut config = scan_config.clone();
+    // A materialized tracking column can have the same physical name as a
+    // generated path or row index. The scan restores logical names by position.
+    if let Some(tracking) = &mut config.row_tracking_columns {
+        let unique = |name: &str| super::RowTrackingScanColumns::unique_column(snapshot, name, &[]);
+        if let Some(path) = &mut config.file_column_name {
+            *path = unique(path);
+        }
+        if config.row_index_column_name.is_some() {
+            tracking.row_index = unique(&tracking.row_index);
+        }
+    }
     let partition_columns_mapped = snapshot.physical_partition_columns();
     let physical_to_logical = physical_to_logical_name_map(snapshot);
     let logical_file_schema = logical_file_schema_for_scan(
@@ -294,8 +314,8 @@ pub async fn build_file_scan_config(
             });
         }
 
-        if !config.file_metadata.is_empty() {
-            let metadata = metadata_value(&config.file_metadata, &object_store_url, &part)?;
+        if !config.file_constants().is_empty() {
+            let metadata = metadata_value(config.file_constants(), &object_store_url, &part)?;
             part.partition_values.push(metadata);
         }
         // Add file column if configured
@@ -373,8 +393,11 @@ pub async fn build_file_scan_config(
         ));
     }
 
-    if !config.file_metadata.is_empty() {
-        table_partition_cols_schema.push(metadata_field(&config.file_metadata));
+    if !config.file_constants().is_empty() {
+        table_partition_cols_schema.push(metadata_field(
+            config.file_constants_name(),
+            config.file_constants(),
+        ));
     }
     // Add file column to partition schema if configured
     if let Some(file_column_name) = &config.file_column_name {
