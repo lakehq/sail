@@ -1286,9 +1286,13 @@ pub(crate) async fn plan_delta_write(
                 "[DELTA_DATA_CHANGE_FALSE] Cannot change table metadata with dataChange=false"
             );
         }
-        if snapshot_is_catalog_managed {
+        if snapshot_is_catalog_managed
+            && !lakehouse_planning_context
+                .and_then(|context| context.delta.as_ref())
+                .is_some_and(|state| state.data_reorganization_allowed)
+        {
             return plan_err!(
-                "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] DATA_REORGANIZATION is not supported for catalog-managed tables"
+                "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] dataChange=false requires DATA_REORGANIZATION permission from the managing catalog"
             );
         }
         if matches!(mode, PhysicalSinkMode::Append) {

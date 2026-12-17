@@ -858,6 +858,53 @@ def test_managed_optimize_requires_data_reorganization(
         unity_fault_proxy.reset()
 
 
+def test_managed_layout_rechecks_maintenance_permission(
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.layout"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    source = spark.sql("SELECT 1 AS id")
+
+    def rewrite() -> None:
+        source.write.mode("overwrite").option("dataChange", False).insertInto(table)
+
+    rewrite()
+    assert _delta_api_table(unity_rest_url, table)["latest-table-version"] == 2
+    location = _location_to_path(_table_location(spark, table))
+    before = _tree(location)
+
+    def revoke(_record, status, headers, body):
+        data = json.loads(body)
+        data["allowed-maintenance-operations"].remove("DATA_REORGANIZATION")
+        return status, headers, json.dumps(data).encode()
+
+    unity_fault_proxy.reset()
+    try:
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "GET",
+                lambda p: p.startswith("/delta/v1/") and urlsplit(p).path.endswith("/tables/layout"),
+                "response_transform",
+                response_transform=revoke,
+                remaining=None,
+            )
+        )
+        with pytest.raises(Exception, match="DATA_REORGANIZATION"):
+            rewrite()
+        assert all(request.method != "POST" for request in unity_fault_proxy.records("main"))
+        assert _tree(location) == before
+        assert _delta_api_table(unity_rest_url, table)["latest-table-version"] == 2
+    finally:
+        unity_fault_proxy.reset()
+
+
 def test_catalog_managed_v1_discovery_validation_corrupt_missing_retry_and_checkpoint(
     spark: SparkSession,
     unity_rest_url: str,
