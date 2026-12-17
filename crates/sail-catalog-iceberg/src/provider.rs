@@ -1331,7 +1331,13 @@ impl IcebergRestCatalogProvider {
             find_by_id_or_last(partition_specs.as_ref(), default_spec_id, |s| s.spec_id);
 
         let partition_field_ids: std::collections::HashSet<i32> = default_partition_spec
-            .map(|spec| spec.fields.iter().map(|f| f.source_id).collect())
+            .map(|spec| {
+                spec.fields
+                    .iter()
+                    .filter(|f| !f.transform.0.trim().eq_ignore_ascii_case("void"))
+                    .map(|f| f.source_id)
+                    .collect()
+            })
             .unwrap_or_default();
 
         let bucket_field_ids: std::collections::HashSet<i32> = default_partition_spec
@@ -1344,45 +1350,19 @@ impl IcebergRestCatalogProvider {
             })
             .unwrap_or_default();
 
-        let partition_by = match (current_schema, default_partition_spec) {
-            (Some(schema), Some(spec)) => spec
-                .fields
-                .iter()
-                .map(|field| {
-                    let source_column = schema
-                        .fields
-                        .iter()
-                        .find(|f| f.id == field.source_id)
-                        .ok_or_else(|| {
-                            CatalogError::External(format!(
-                                "Partition field source id {} not found in schema",
-                                field.source_id
-                            ))
-                        })?
-                        .name
-                        .clone();
-                    let transform = field.transform.0.parse().map_err(CatalogError::External)?;
-                    catalog_partition_field_from_iceberg(source_column, transform)
-                        .map_err(CatalogError::External)
-                })
-                .collect::<CatalogResult<Vec<_>>>()?,
-            _ => Vec::new(),
-        };
-
-        let columns = if let Some(schema) = current_schema {
-            let mut cols = Vec::new();
+        let (columns, id_to_name) = if let Some(schema) = current_schema {
+            let mut nested_fields = Vec::with_capacity(schema.fields.len());
+            let mut cols = Vec::with_capacity(schema.fields.len());
             for field in &schema.fields {
                 let iceberg_type =
                     sail_iceberg::spec::types::Type::try_from(field.r#type.as_ref().clone())?;
-                let arrow_field = iceberg_field_to_arrow(&NestedField::new(
-                    field.id,
-                    field.name.clone(),
-                    iceberg_type,
-                    field.required,
-                ))
-                .map_err(CatalogError::DataFusionError)?;
+                let nested_field =
+                    NestedField::new(field.id, field.name.clone(), iceberg_type, field.required);
+                let arrow_field =
+                    iceberg_field_to_arrow(&nested_field).map_err(CatalogError::DataFusionError)?;
                 let data_type = arrow_field.data_type().clone();
                 let field_id = field.id;
+                nested_fields.push(Arc::new(nested_field));
                 cols.push(TableColumnStatus {
                     metadata: arrow_field
                         .metadata()
@@ -1401,9 +1381,42 @@ impl IcebergRestCatalogProvider {
                     is_cluster: false,
                 });
             }
-            cols
+            let struct_type = StructType::new(nested_fields);
+            let (_, id_to_name) =
+                sail_iceberg::spec::SchemaBuilder::build_name_indexes(&struct_type);
+            (cols, id_to_name)
         } else {
-            Vec::new()
+            (Vec::new(), HashMap::new())
+        };
+
+        let partition_by = match (current_schema, default_partition_spec) {
+            (Some(_), Some(spec)) => spec
+                .fields
+                .iter()
+                .filter_map(|field| {
+                    let transform: sail_iceberg::Transform = match field.transform.0.parse() {
+                        Ok(transform) => transform,
+                        Err(e) => return Some(Err(CatalogError::External(e))),
+                    };
+                    if matches!(transform, sail_iceberg::Transform::Void) {
+                        return None;
+                    }
+                    let source_column = match id_to_name.get(&field.source_id) {
+                        Some(name) => name.clone(),
+                        None => {
+                            return Some(Err(CatalogError::External(format!(
+                                "Partition field source id {} not found in schema",
+                                field.source_id
+                            ))));
+                        }
+                    };
+                    Some(
+                        catalog_partition_field_from_iceberg(source_column, transform)
+                            .map_err(CatalogError::External),
+                    )
+                })
+                .collect::<CatalogResult<Vec<_>>>()?,
+            _ => Vec::new(),
         };
 
         let default_sort_order =
@@ -1417,22 +1430,15 @@ impl IcebergRestCatalogProvider {
                     .fields
                     .iter()
                     .filter_map(|sort_field| {
-                        let field_id = sort_field.source_id;
-                        current_schema.and_then(|schema| {
-                            schema
-                                .fields
-                                .iter()
-                                .find(|f| f.id == field_id)
-                                .map(|field| {
-                                    let ascending = match *sort_field.direction {
-                                        crate::r#gen::SortDirection::Asc => true,
-                                        crate::r#gen::SortDirection::Desc => false,
-                                    };
-                                    CatalogTableSort {
-                                        column: field.name.clone(),
-                                        ascending,
-                                    }
-                                })
+                        id_to_name.get(&sort_field.source_id).map(|column| {
+                            let ascending = match *sort_field.direction {
+                                crate::r#gen::SortDirection::Asc => true,
+                                crate::r#gen::SortDirection::Desc => false,
+                            };
+                            CatalogTableSort {
+                                column: column.clone(),
+                                ascending,
+                            }
                         })
                     })
                     .collect()
@@ -1447,13 +1453,7 @@ impl IcebergRestCatalogProvider {
                     } else {
                         let pk_columns: Vec<String> = ids
                             .iter()
-                            .filter_map(|id| {
-                                schema
-                                    .fields
-                                    .iter()
-                                    .find(|f| f.id == *id)
-                                    .map(|f| f.name.clone())
-                            })
+                            .filter_map(|id| id_to_name.get(id).cloned())
                             .collect();
                         if pk_columns.is_empty() {
                             None
@@ -5902,6 +5902,123 @@ mod tests {
     async fn test_get_table() {
         test_get_table_impl(None).await;
         test_get_table_impl(Some("test")).await;
+    }
+
+    #[tokio::test]
+    async fn test_get_table_nested_partition_sort_identifier_and_void_fields() {
+        let ctx = TestContext::new(Some("test")).await;
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+
+        ctx.mock_get_json(
+            &ctx.path("/namespaces/db1/tables/nestedtable"),
+            serde_json::json!({
+                "metadata-location": "s3://bucket/nested_table/metadata/v1.metadata.json",
+                "metadata": {
+                    "format-version": 2,
+                    "table-uuid": "nested-table-uuid",
+                    "location": "s3://bucket/nested_table",
+                    "last-updated-ms": 1700000000000_i64,
+                    "last-column-id": 5,
+                    "current-schema-id": 0,
+                    "schemas": [
+                        {
+                            "type": "struct",
+                            "schema-id": 0,
+                            "identifier-field-ids": [4],
+                            "fields": [
+                                {"id": 1, "name": "id", "required": true, "type": "int"},
+                                {
+                                    "id": 2,
+                                    "name": "s",
+                                    "required": true,
+                                    "type": {
+                                        "type": "struct",
+                                        "fields": [
+                                            {
+                                                "id": 3,
+                                                "name": "inner",
+                                                "required": true,
+                                                "type": {
+                                                    "type": "struct",
+                                                    "fields": [
+                                                        {"id": 4, "name": "b", "required": true, "type": "string"},
+                                                        {"id": 5, "name": "flag", "required": false, "type": "boolean"}
+                                                    ]
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    ],
+                    "default-spec-id": 1,
+                    "partition-specs": [
+                        {
+                            "spec-id": 1,
+                            "fields": [
+                                {"source-id": 99, "field-id": 1000, "name": "dropped_col", "transform": "void"},
+                                {"source-id": 4, "field-id": 1001, "name": "s.inner.b", "transform": "identity"},
+                                {"source-id": 5, "field-id": 1002, "name": "s.inner.flag", "transform": "identity"}
+                            ]
+                        }
+                    ],
+                    "default-sort-order-id": 1,
+                    "sort-orders": [
+                        {
+                            "order-id": 1,
+                            "fields": [
+                                {"source-id": 4, "transform": "identity", "direction": "desc", "null-order": "nulls-last"}
+                            ]
+                        }
+                    ]
+                }
+            }),
+        )
+        .await;
+
+        let result = ctx
+            .catalog
+            .get_table(&namespace, "nestedtable")
+            .await
+            .unwrap();
+        match result.kind {
+            TableKind::Table {
+                partition_by,
+                sort_by,
+                constraints,
+                ..
+            } => {
+                assert_eq!(
+                    partition_by,
+                    vec![
+                        CatalogPartitionField {
+                            column: "s.inner.b".to_string(),
+                            transform: None,
+                        },
+                        CatalogPartitionField {
+                            column: "s.inner.flag".to_string(),
+                            transform: None,
+                        },
+                    ]
+                );
+                assert_eq!(
+                    sort_by,
+                    vec![CatalogTableSort {
+                        column: "s.inner.b".to_string(),
+                        ascending: false,
+                    }]
+                );
+                assert_eq!(
+                    constraints,
+                    vec![CatalogTableConstraint::PrimaryKey {
+                        name: None,
+                        columns: vec!["s.inner.b".to_string()],
+                    }]
+                );
+            }
+            _ => panic!("Expected Table kind"),
+        }
     }
 
     #[tokio::test]
