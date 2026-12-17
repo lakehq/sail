@@ -443,16 +443,50 @@ pub(crate) fn rewrite_url_scheme(url: &Url, target_scheme: &str) -> Option<Url> 
     Url::parse(&format!("{target_scheme}{rest}")).ok()
 }
 
+/// Normalizes storage URL scheme aliases to the canonical scheme used by
+/// `object_store` builders (`s3a`/`s3n` -> `s3`, `gcs` -> `gs`,
+/// `abfss`/`wasb`/`wasbs` -> `abfs`).
+pub fn canonical_object_store_scheme(scheme: &str) -> std::borrow::Cow<'_, str> {
+    let canonical = canonical_storage_scheme(scheme);
+    match canonical.as_ref() {
+        "wasb" => std::borrow::Cow::Borrowed("abfs"),
+        _ => canonical,
+    }
+}
+
+/// Store identity for managed table reservations. Azure's DFS and Blob endpoints can
+/// address the same objects even when the registry builds distinct clients.
+pub fn canonical_object_store_key(url: &Url) -> (String, String) {
+    let scheme = canonical_object_store_scheme(url.scheme());
+    match (scheme.as_ref(), url.host_str()) {
+        ("http" | "https", _) if let Some(bucket) = crate::s3::virtual_hosted_bucket(url) => {
+            let scheme = if is_aliyun_oss_url(url) { "oss" } else { "s3" };
+            (scheme.to_owned(), bucket)
+        }
+        ("az" | "abfs", Some(host)) => {
+            let host = host.to_ascii_lowercase();
+            let host = host
+                .replace(".blob.core.", ".dfs.core.")
+                .replace(".blob.fabric.microsoft.com", ".dfs.fabric.microsoft.com");
+            let authority = format!(
+                "{}{}{}",
+                &url[url::Position::BeforeUsername..url::Position::BeforeHost],
+                host,
+                &url[url::Position::AfterHost..url::Position::BeforePath]
+            );
+            ("abfs".to_owned(), authority)
+        }
+        ("adl" | "azure", Some(container)) => ("abfs".to_owned(), container.to_ascii_lowercase()),
+        _ => (scheme.into_owned(), url.authority().to_string()),
+    }
+}
+
 /// Rewrites storage URL scheme aliases into a scheme understood by `object_store`
 /// builders (`s3a`/`s3n` -> `s3`, `gcs` -> `gs`, `abfss` -> `abfs`,
 /// `wasb`/`wasbs` -> `abfs`). Returns `None` when the URL scheme already matches.
 pub(crate) fn canonical_object_store_url(url: &Url) -> Option<Url> {
-    let canonical = canonical_storage_scheme(url.scheme());
-    let target = match canonical.as_ref() {
-        "wasb" => "abfs",
-        other => other,
-    };
-    rewrite_url_scheme(url, target)
+    let target = canonical_object_store_scheme(url.scheme());
+    rewrite_url_scheme(url, target.as_ref())
 }
 
 fn without_multipart(store: impl ObjectStore) -> StoreWithMultipart {

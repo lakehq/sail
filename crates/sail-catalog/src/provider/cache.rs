@@ -644,6 +644,27 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         Ok(())
     }
 
+    async fn drop_table_with_storage(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: DropTableOptions,
+        storage: Option<Arc<dyn crate::provider::ManagedTableDropStorage>>,
+    ) -> CatalogResult<()> {
+        let result = self
+            .inner
+            .drop_table_with_storage(database, table, options, storage)
+            .await;
+        if matches!(
+            &result,
+            Ok(()) | Err(crate::error::CatalogError::CommitStateUnknown(_))
+        ) && let Some(c) = self.table_cache.as_ref()
+        {
+            c.invalidate(database).await;
+        }
+        result
+    }
+
     fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
         self.inner.validate_alter_table(options)
     }

@@ -20,7 +20,7 @@ use sail_catalog_iceberg::{
     IcebergRestCatalogOptions, IcebergRestCatalogProvider, OAuthCatalogCredentials, OAuthOptions,
     SigV4Options, resolve_oauth_token_url,
 };
-use sail_catalog_memory::MemoryCatalogProvider;
+use sail_catalog_memory::{MemoryCatalogLocations, MemoryCatalogProvider};
 use sail_catalog_onelake::{OneLakeApiKind, OneLakeCatalogProvider};
 use sail_catalog_system::{SYSTEM_CATALOG_NAME, SystemCatalogProvider};
 use sail_catalog_unity::{UnityCatalogConfig, UnityCatalogOptions, UnityCatalogProvider};
@@ -33,6 +33,16 @@ pub fn create_catalog_manager(
     runtime: RuntimeHandle,
     cache_manager: Arc<CatalogCacheManager>,
 ) -> Result<CatalogManager> {
+    create_catalog_manager_with_locations(config, runtime, cache_manager, &Arc::default())
+}
+
+pub(crate) fn create_catalog_manager_with_locations(
+    config: &AppConfig,
+    runtime: RuntimeHandle,
+    cache_manager: Arc<CatalogCacheManager>,
+    locations: &Arc<MemoryCatalogLocations>,
+) -> Result<CatalogManager> {
+    let session = locations.session();
     let mut catalogs = config
         .catalog
         .list
@@ -49,7 +59,7 @@ pub fn create_catalog_manager(
                         initial_database.clone().try_into()?,
                         initial_database_comment.clone(),
                     );
-                    Ok((name.clone(), Arc::new(provider)))
+                    Ok((name.clone(), session.register(provider)))
                 }
                 CatalogType::IcebergRest {
                     name,

@@ -1099,6 +1099,12 @@ fn should_resolve_bucket_region_info(
         && !s3_express
 }
 
+pub(crate) fn virtual_hosted_bucket(url: &Url) -> Option<String> {
+    let info = parse_s3_url_info(url).ok()?;
+    info.bucket
+        .filter(|_| info.virtual_hosted_style == Some(true) || info.s3_express)
+}
+
 fn parse_s3_url_info(url: &Url) -> object_store::Result<ParsedS3Url> {
     let scheme = url.scheme();
     let host = url.host_str().ok_or_else(|| object_store::Error::Generic {

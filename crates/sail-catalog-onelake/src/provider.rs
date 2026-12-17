@@ -522,6 +522,18 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner.drop_table(database, table, options).await
     }
 
+    async fn drop_table_with_storage(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: DropTableOptions,
+        storage: Option<Arc<dyn sail_catalog::provider::ManagedTableDropStorage>>,
+    ) -> CatalogResult<()> {
+        self.inner
+            .drop_table_with_storage(database, table, options, storage)
+            .await
+    }
+
     async fn rename_table(
         &self,
         database: &Namespace,

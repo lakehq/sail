@@ -6,10 +6,12 @@ use std::sync::Arc;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion_common::{DataFusionError, Result};
-use futures::StreamExt;
+use futures::{StreamExt, stream};
 use object_store::ObjectStore;
 use object_store::path::Path;
 use url::{Position, Url};
+
+use crate::registry::is_path_style_https_cloud_host;
 
 #[derive(Clone)]
 pub struct ResolvedObjectStorePath {
@@ -44,6 +46,81 @@ pub async fn delete_object_store_prefix_objects(
         match result {
             Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
             Err(error) => return Err(DataFusionError::ObjectStore(Box::new(error))),
+        }
+    }
+    Ok(())
+}
+
+/// A failed listing can leave a table usable if no deletion has been attempted.
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteDirectoryError {
+    #[error(transparent)]
+    BeforeDelete(DataFusionError),
+    #[error(transparent)]
+    AfterDeleteAttempt(DataFusionError),
+}
+
+/// Remove files as we list each directory. Hierarchical stores also require
+/// removing directories (including empty ones) from the bottom up.
+pub async fn delete_object_store_directory(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+) -> Result<(), DeleteDirectoryError> {
+    if prefix.is_root() {
+        return Err(DeleteDirectoryError::BeforeDelete(DataFusionError::Plan(
+            "Refusing to delete object store root".to_string(),
+        )));
+    }
+
+    let mut started = false;
+    let mut levels = Vec::new();
+    let mut level = vec![prefix.clone()];
+    while !level.is_empty() {
+        let mut children = Vec::new();
+        for dir in &level {
+            let listed = match store.list_with_delimiter(Some(dir)).await {
+                Ok(listed) => listed,
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(error) if !started => {
+                    return Err(DeleteDirectoryError::BeforeDelete(error.into()));
+                }
+                Err(error) => return Err(DeleteDirectoryError::AfterDeleteAttempt(error.into())),
+            };
+            let is_child = |path: &Path| path != dir && path.prefix_matches(dir);
+            children.extend(listed.common_prefixes.into_iter().filter(is_child));
+            let files: Vec<_> = listed
+                .objects
+                .into_iter()
+                .map(|object| object.location)
+                .filter(is_child)
+                .map(Ok)
+                .collect();
+            if !files.is_empty() {
+                started = true;
+                let mut deleted = store.delete_stream(Box::pin(stream::iter(files)));
+                while let Some(result) = deleted.next().await {
+                    match result {
+                        Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                        Err(error) => {
+                            return Err(DeleteDirectoryError::AfterDeleteAttempt(error.into()));
+                        }
+                    }
+                }
+            }
+        }
+        levels.push(level);
+        level = children;
+    }
+
+    for dirs in levels.into_iter().rev() {
+        let mut deleted = store.delete_stream(Box::pin(stream::iter(dirs.into_iter().map(Ok))));
+        while let Some(result) = deleted.next().await {
+            match result {
+                Ok(_)
+                | Err(object_store::Error::NotFound { .. })
+                | Err(object_store::Error::NotSupported { .. }) => {}
+                Err(error) => return Err(DeleteDirectoryError::AfterDeleteAttempt(error.into())),
+            }
         }
     }
     Ok(())
@@ -142,6 +219,31 @@ pub fn resolve_object_store_path(
     })
 }
 
+/// Resolve a managed table location for existence checks, metadata reads and deletion.
+pub fn resolve_managed_table_path(
+    runtime_env: &RuntimeEnv,
+    location: &str,
+) -> Result<ResolvedObjectStorePath> {
+    validate_managed_table_path(location)?;
+    resolve_object_store_path(runtime_env, location)
+}
+
+pub fn validate_managed_table_path(location: &str) -> Result<()> {
+    // Writers include the entire URL path in the object key, while path-style
+    // clients consume the first segment as the bucket or container. An
+    // authority-only registry key cannot distinguish these stores.
+    if let Ok(url) = Url::parse(location)
+        && matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(is_path_style_https_cloud_host)
+    {
+        return Err(DataFusionError::NotImplemented(
+            "Managed tables require a storage URI with the bucket or container in the authority"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::datasource::listing::ListingTableUrl;
@@ -201,6 +303,40 @@ mod tests {
 
         let dup = resolve_object_store_path(&runtime_env, "memory:///checkpoint//")?;
         assert_eq!(dup.prefix(), &Path::from("checkpoint"));
+        Ok(())
+    }
+
+    #[test]
+    fn managed_paths_reject_ambiguous_path_style_stores() -> Result<()> {
+        let runtime = RuntimeEnv::default();
+        for location in [
+            "https://s3.amazonaws.com/bucket/wh/table",
+            "https://s3.us-east-1.amazonaws.com/bucket/wh/table/metadata",
+            "https://account.blob.core.windows.net/container",
+            "https://account.dfs.core.windows.net/container/wh/table",
+            "https://account.r2.cloudflarestorage.com/bucket/wh/table",
+            "http://s3.oss-cn-hangzhou.aliyuncs.com/bucket/wh/table",
+        ] {
+            assert!(
+                matches!(
+                    resolve_managed_table_path(&runtime, location),
+                    Err(DataFusionError::NotImplemented(_))
+                ),
+                "{location}"
+            );
+        }
+        for location in [
+            "https://bucket.s3.us-east-1.amazonaws.com/wh/table",
+            "s3://bucket/wh/table",
+            "abfss://container@account.dfs.core.windows.net/wh/table",
+        ] {
+            let writer = ListingTableUrl::parse(location)?;
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            runtime.register_object_store(writer.as_ref(), Arc::clone(&store));
+            let resolved = resolve_managed_table_path(&runtime, location)?;
+            assert!(Arc::ptr_eq(resolved.store(), &store));
+            assert_eq!(resolved.prefix(), writer.prefix());
+        }
         Ok(())
     }
 
@@ -298,6 +434,194 @@ mod tests {
         for bad in ["", "urn:foo", "s3://[bad/path", "file://[bad/path"] {
             assert!(parse_object_store_location(bad).is_err(), "bad={bad}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_object_store_directory_removes_hns_directories_deepest_first()
+    -> Result<(), DeleteDirectoryError> {
+        use std::collections::BTreeMap;
+        use std::fmt;
+
+        use async_trait::async_trait;
+        use futures::stream::BoxStream;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            PutMultipartOptions, PutOptions, PutResult,
+        };
+        use tokio::sync::Mutex;
+
+        #[derive(Debug, PartialEq)]
+        enum Entry {
+            File,
+            Dir,
+        }
+
+        #[derive(Debug)]
+        struct HnsStore {
+            entries: Arc<Mutex<BTreeMap<Path, Entry>>>,
+            denied: Option<Path>,
+        }
+
+        impl fmt::Display for HnsStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "HnsStore")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for HnsStore {
+            async fn put_opts(
+                &self,
+                _location: &Path,
+                _payload: PutPayload,
+                _opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                unimplemented!()
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                _location: &Path,
+                _opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                unimplemented!()
+            }
+
+            async fn get_opts(
+                &self,
+                _location: &Path,
+                _options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                unimplemented!()
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                let entries = Arc::clone(&self.entries);
+                locations
+                    .then(move |result| {
+                        let entries = Arc::clone(&entries);
+                        async move {
+                            let path = result?;
+                            let mut entries = entries.lock().await;
+                            if entries
+                                .keys()
+                                .any(|p| p != &path && p.prefix_matches(&path))
+                            {
+                                return Err(object_store::Error::Generic {
+                                    store: "HnsStore",
+                                    source: format!("Directory is not empty: {path}").into(),
+                                });
+                            }
+                            if entries.remove(&path).is_none() {
+                                return Err(object_store::Error::NotFound {
+                                    path: path.to_string(),
+                                    source: "not found".into(),
+                                });
+                            }
+                            Ok(path)
+                        }
+                    })
+                    .boxed()
+            }
+
+            fn list(
+                &self,
+                _prefix: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                unimplemented!()
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                if prefix == self.denied.as_ref() {
+                    return Err(object_store::Error::Generic {
+                        store: "HnsStore",
+                        source: "list denied".into(),
+                    });
+                }
+                let mut objects = Vec::new();
+                let mut common_prefixes = Vec::new();
+                for (path, entry) in self.entries.lock().await.iter() {
+                    if path.parent().as_ref() != prefix {
+                        continue;
+                    }
+                    match entry {
+                        Entry::Dir => common_prefixes.push(path.clone()),
+                        Entry::File => objects.push(ObjectMeta {
+                            location: path.clone(),
+                            last_modified: Default::default(),
+                            size: 1,
+                            e_tag: None,
+                            version: None,
+                        }),
+                    }
+                }
+                Ok(ListResult {
+                    common_prefixes,
+                    objects,
+                    extensions: Default::default(),
+                })
+            }
+
+            async fn copy_opts(
+                &self,
+                _from: &Path,
+                _to: &Path,
+                _options: CopyOptions,
+            ) -> object_store::Result<()> {
+                unimplemented!()
+            }
+        }
+
+        let entries = Arc::new(Mutex::new(BTreeMap::from([
+            (Path::from("wh"), Entry::Dir),
+            (Path::from("wh/tbl"), Entry::Dir),
+            (Path::from("wh/tbl/log"), Entry::Dir),
+            (Path::from("wh/tbl/log/commit.json"), Entry::File),
+            (Path::from("wh/tbl/empty"), Entry::Dir),
+            (Path::from("wh/tbl/empty/nested"), Entry::Dir),
+            (Path::from("wh/tbl/part.parquet"), Entry::File),
+            (Path::from("wh/tbl_other"), Entry::Dir),
+            (Path::from("wh/tbl_other/keep.parquet"), Entry::File),
+        ])));
+        let prefix = Path::from("wh/tbl");
+        let mut store = HnsStore {
+            entries,
+            denied: Some(prefix.clone()),
+        };
+        let file = Path::from("wh/tbl/part.parquet");
+        assert!(matches!(
+            delete_object_store_directory(&store, &prefix).await,
+            Err(DeleteDirectoryError::BeforeDelete(_))
+        ));
+        assert!(store.entries.lock().await.contains_key(&file));
+        store.denied = Some(Path::from("wh/tbl/log"));
+        assert!(matches!(
+            delete_object_store_directory(&store, &prefix).await,
+            Err(DeleteDirectoryError::AfterDeleteAttempt(_))
+        ));
+        assert!(!store.entries.lock().await.contains_key(&file));
+        store.denied = None;
+        assert!(matches!(
+            delete_object_store_directory(&store, &Path::ROOT).await,
+            Err(DeleteDirectoryError::BeforeDelete(DataFusionError::Plan(_)))
+        ));
+        delete_object_store_directory(&store, &prefix).await?;
+        delete_object_store_directory(&store, &prefix).await?;
+        assert_eq!(
+            *store.entries.lock().await,
+            BTreeMap::from([
+                (Path::from("wh"), Entry::Dir),
+                (Path::from("wh/tbl_other"), Entry::Dir),
+                (Path::from("wh/tbl_other/keep.parquet"), Entry::File),
+            ])
+        );
         Ok(())
     }
 }

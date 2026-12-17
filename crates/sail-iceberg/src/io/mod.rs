@@ -144,15 +144,9 @@ impl StoreContext {
     }
 }
 
-/// Normalize local dot segments without interpreting Hadoop filename characters as URL syntax.
 pub(crate) fn literal_file_url(raw_path: &str) -> Result<Url, DataFusionError> {
-    let escaped = raw_path
-        .replace('%', "%25")
-        .replace('#', "%23")
-        .replace('?', "%3F");
-    #[cfg(unix)]
-    let escaped = escaped.replace('\\', "%5C");
-    Url::parse(&escaped).map_err(|error| DataFusionError::Plan(error.to_string()))
+    sail_catalog::utils::iceberg_literal_file_url(raw_path)
+        .map_err(|error| DataFusionError::Plan(error.to_string()))
 }
 
 pub(crate) fn literal_uri_path(url: &Url, raw_path: &str) -> Result<ObjectPath, DataFusionError> {

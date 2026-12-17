@@ -38,6 +38,32 @@ async fn occupied_table_directory(dir: &std::path::Path) -> std::io::Result<bool
     }
 }
 
+// Reusing a catalog location must never transfer ownership of a different
+// directory. Iceberg retains URL escapes in its physical object keys.
+pub(in super::super) fn validate_managed_replacement(
+    existing: &TableKind,
+    format: &str,
+) -> PlanResult<()> {
+    let TableKind::Table {
+        format: previous,
+        location: Some(location),
+        is_external: false,
+        ..
+    } = existing
+    else {
+        return Ok(());
+    };
+    if previous.eq_ignore_ascii_case("iceberg") == format.eq_ignore_ascii_case("iceberg") {
+        return Ok(());
+    }
+    if !sail_catalog::utils::same_iceberg_storage_location(location, location)? {
+        return Err(PlanError::unsupported(
+            "changing a managed table's physical location during format replacement",
+        ));
+    }
+    Ok(())
+}
+
 impl PlanResolver<'_> {
     fn resolve_column_change(
         &self,
@@ -279,7 +305,8 @@ impl PlanResolver<'_> {
         let (location, location_reservation) = if let Some(location) = location {
             (location, None)
         } else {
-            self.resolve_default_table_location(&table).await?
+            self.resolve_default_table_location(&table, &format, mode.is_replace())
+                .await?
         };
         let properties = inherited_properties
             .into_iter()
@@ -356,7 +383,14 @@ impl PlanResolver<'_> {
             } else {
                 let (default_location, reservation) = match &definition.location {
                     Some(location) => (location.clone(), None),
-                    None => self.resolve_default_table_location(&table).await?,
+                    None => {
+                        self.resolve_default_table_location(
+                            &table,
+                            "delta",
+                            definition.mode.is_replace(),
+                        )
+                        .await?
+                    }
                 };
                 (
                     CloneTarget::Table {
@@ -646,12 +680,13 @@ impl PlanResolver<'_> {
                 .resolve_create_delta_path(path, &columns, mode, builder, state)
                 .await;
         }
+        let format = self.resolve_catalog_data_source_format(file_format)?;
         let (location, location_reservation) = if let Some(location) = location {
             (location, None)
         } else {
-            self.resolve_default_table_location(&table).await?
+            self.resolve_default_table_location(&table, &format, mode.is_replace())
+                .await?
         };
-        let format = self.resolve_catalog_data_source_format(file_format)?;
         let partition_by =
             self.resolve_catalog_table_partition_by(partition_by, &mut columns, state)?;
         for partition in &partition_by {
@@ -860,6 +895,8 @@ impl PlanResolver<'_> {
     pub(in super::super) async fn resolve_default_table_location(
         &self,
         table: &spec::ObjectName,
+        format: &str,
+        replacing: bool,
     ) -> PlanResult<(
         String,
         Option<sail_common_datafusion::catalog::ManagedLocationReservation>,
@@ -898,9 +935,24 @@ impl PlanResolver<'_> {
             .unwrap_or(&self.config.default_warehouse_directory);
         let delimiter = object_store::path::DELIMITER;
         let location = format!("{}{delimiter}{name}", base.trim_end_matches(delimiter));
+        // Catalog writers treat non-HTTP query and fragment delimiters as
+        // literal key characters. Pass the same URL to format initialization.
+        let location = if sail_catalog::utils::has_url_scheme(&location) {
+            sail_catalog::utils::catalog_literal_url(&location).into_owned()
+        } else {
+            location
+        };
         let unique_location = || format!("{location}-{}", uuid::Uuid::new_v4());
         if database.location.is_none() {
-            return Ok((unique_location(), None));
+            let location = unique_location();
+            if catalog_manager
+                .session_local_catalog_provider(&database.catalog)?
+                .is_some()
+            {
+                // UUID directories skip the occupancy probe but still need a valid writer key.
+                sail_catalog::utils::managed_storage_location(&location, format)?;
+            }
+            return Ok((location, None));
         }
         let Some(provider) = catalog_manager.session_local_catalog_provider(&database.catalog)?
         else {
@@ -910,6 +962,9 @@ impl PlanResolver<'_> {
         let namespace = database.database.try_into()?;
         match provider.get_table(&namespace, last.as_ref()).await {
             Ok(existing) => {
+                if replacing {
+                    validate_managed_replacement(&existing.kind, format)?;
+                }
                 return Ok((
                     match existing.kind {
                         TableKind::Table {
@@ -927,13 +982,21 @@ impl PlanResolver<'_> {
             Err(CatalogError::NotFound(CatalogObject::Table, _)) => {}
             Err(error) => return Err(error.into()),
         }
-        let dir = sail_catalog::utils::resolve_local_table_dir(&location, "CREATE TABLE")?
+        let physical = sail_catalog::utils::managed_storage_location(&location, format)?;
+        let candidate = physical.as_ref();
+        let dir = sail_catalog::utils::resolve_local_table_dir(candidate, "CREATE TABLE")?
             .map(sail_catalog::utils::normalize_local_table_dir);
         let occupied = match dir.as_deref() {
             Some(dir) => occupied_table_directory(dir)
                 .await
                 .map_err(datafusion_common::DataFusionError::IoError)?,
-            None => false,
+            None => {
+                sail_catalog::utils::occupied_remote_table_location(
+                    &self.ctx.runtime_env(),
+                    candidate,
+                )
+                .await?
+            }
         };
         // Session-local renames retain their original location. A new table
         // with the old name must not share that directory, and concurrent
@@ -943,7 +1006,7 @@ impl PlanResolver<'_> {
             .reserve_managed_table_location(
                 &namespace,
                 last.as_ref(),
-                &location,
+                candidate,
                 empty_dir,
                 !occupied,
             )

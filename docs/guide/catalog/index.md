@@ -97,7 +97,7 @@ HMS refers to [Hive Metastore](./hms).
 | `REPLACE TABLE ... AS SELECT` / `CREATE OR REPLACE TABLE ... AS SELECT` | :white_check_mark: |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
 | `CREATE TABLE ... LIKE`                                                 |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
 | `DROP TABLE [IF EXISTS]`                                                | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
-| `DROP TABLE ... PURGE` (delete data)                                    |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
+| `DROP TABLE ... PURGE` (delete data)                                    | :white_check_mark: |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
 | `TRUNCATE TABLE`                                                        | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
 | `ALTER TABLE ... RENAME TO`                                             |     :warning:      | :white_check_mark: |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
 | `ALTER TABLE ... ADD COLUMNS`                                           |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
@@ -150,7 +150,7 @@ changes, but do not support `ADD CONSTRAINT`.
 | `REPLACE TABLE ... AS SELECT` / `CREATE OR REPLACE TABLE ... AS SELECT` | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `CREATE TABLE ... LIKE`                                                 |   :construction:   |   :construction:   |   :construction:   |   :construction:   | :construction: |
 | `DROP TABLE [IF EXISTS]`                                                | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
-| `DROP TABLE ... PURGE` (delete data)                                    |   :construction:   |   :construction:   |   :construction:   |     :warning:      | :construction: |
+| `DROP TABLE ... PURGE` (delete data)                                    | :white_check_mark: |   :construction:   |   :construction:   |     :warning:      | :construction: |
 | `TRUNCATE TABLE`                                                        | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `ALTER TABLE ... RENAME TO`                                             |     :warning:      | :white_check_mark: |   :construction:   | :white_check_mark: | :construction: |
 | `ALTER TABLE ... ADD COLUMN(S)`                                         |   :construction:   |   :construction:   |   :construction:   |   :construction:   | :construction: |
@@ -200,5 +200,40 @@ without a column list. The location must be accessible to Sail. Unity location
 registration applies to external Delta tables. Native Iceberg DDL uses an Iceberg
 REST catalog connection instead of the Unity table API.
 
-Memory and HMS drop table registrations without deleting the data, including when
-`PURGE` is supplied. Glue and Unity reject `PURGE`.
+### Dropping Tables
+
+In the Memory catalog, **`DROP TABLE` deletes the directory of a managed
+table even without `PURGE`**, except for Iceberg tables and migration backups.
+This applies to Delta, Parquet, CSV, JSON, and Arrow tables.
+
+| Memory table                | `DROP TABLE`              | `DROP TABLE ... PURGE`    |
+| --------------------------- | ------------------------- | ------------------------- |
+| Managed, except Iceberg     | Deletes table directory   | Deletes table directory   |
+| Managed Iceberg             | Removes registration only | Deletes table directory   |
+| External table (any format) | Removes registration only | Removes registration only |
+| Iceberg migration backup    | Removes registration only | Removes registration only |
+
+For managed Iceberg tables, Memory rejects `PURGE` when garbage collection is
+disabled (`gc.enabled=false`). Files outside the table directory remain in
+storage, including Iceberg files written to a separate `write.data.path`.
+
+Keep managed table directories separate. Dropping a managed table can delete
+files used by another table, even in another session or catalog. For example,
+an external table at the same location, an Iceberg snapshot of the source,
+or a [Delta shallow clone](../sources/delta/features) can become unreadable.
+Copy any data you need to keep to an independent location before dropping
+the source.
+
+Use native storage URIs such as `s3://bucket/warehouse` or
+`abfss://container@account.dfs.core.windows.net/warehouse` for managed warehouses.
+Memory rejects path-style cloud HTTP(S) URLs with the bucket or container in
+the path because clients may resolve them to a different directory.
+
+If listing fails before the first delete request, the table stays accessible.
+Once deletion starts, a failure can leave files missing. Memory then blocks
+normal access to the table. Retry the drop after resolving the storage error.
+If Iceberg metadata is no longer available, a plain `DROP TABLE` removes the
+registration and leaves any remaining files for manual cleanup.
+
+HMS removes the registration and keeps the data even with `PURGE`.
+Glue and Unity reject `PURGE`.

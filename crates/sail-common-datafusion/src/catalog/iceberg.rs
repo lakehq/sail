@@ -58,6 +58,15 @@ pub fn is_iceberg_table_marker(key: &str, value: &str) -> bool {
     managed::is_lake_source_marker(key, value, ICEBERG_TABLE_TYPE_VALUE)
 }
 
+/// A storage-discovered alias may cache metadata_location without
+/// making the pointer authoritative for reads.
+pub fn catalog_managed_iceberg_from_properties(properties: &[(String, String)]) -> bool {
+    properties.iter().any(|(key, value)| {
+        let key = key.trim();
+        is_iceberg_table_marker(key, value.trim()) || key.starts_with("metadata.")
+    })
+}
+
 pub fn is_iceberg_table_properties<'a, I>(properties: I) -> bool
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,

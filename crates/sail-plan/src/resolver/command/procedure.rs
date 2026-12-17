@@ -670,7 +670,7 @@ impl PlanResolver<'_> {
         {
             return Ok(None);
         } else {
-            self.resolve_default_table_location(&spec::ObjectName::from(parts))
+            self.resolve_default_table_location(&spec::ObjectName::from(parts), "iceberg", false)
                 .await?
         };
         if let Some((_, value)) = invocation

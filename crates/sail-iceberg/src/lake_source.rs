@@ -14,7 +14,7 @@ use datafusion_expr::expr::Sort;
 use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
 use log::warn;
-use sail_common_datafusion::catalog::iceberg::is_iceberg_table_marker;
+pub(crate) use sail_common_datafusion::catalog::iceberg::catalog_managed_iceberg_from_properties;
 use sail_common_datafusion::catalog::managed::{
     METADATA_LOCATION_UNDERSCORE_KEY, metadata_location_value,
 };
@@ -2090,13 +2090,6 @@ pub(crate) fn resolve_iceberg_metadata_location(
         DataFusionError::Plan(
             "catalog-authoritative Iceberg table has no metadata location".to_string(),
         )
-    })
-}
-
-pub(crate) fn catalog_managed_iceberg_from_properties(properties: &[(String, String)]) -> bool {
-    properties.iter().any(|(key, value)| {
-        let key = key.trim();
-        is_iceberg_table_marker(key, value.trim()) || key.starts_with("metadata.")
     })
 }
 

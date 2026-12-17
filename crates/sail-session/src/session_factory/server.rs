@@ -11,6 +11,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_expr::registry::FunctionRegistry;
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
 use sail_catalog::provider::CatalogCacheManager;
+use sail_catalog_memory::MemoryCatalogLocations;
 use sail_catalog_system::service::SystemTableService;
 use sail_common::actor::ActorHandle;
 use sail_common::config::{AppConfig, ExecutionMode};
@@ -30,7 +31,7 @@ use sail_physical_optimizer::{
 };
 use sail_telemetry::telemetry::global_system_store_reader;
 
-use crate::catalog::create_catalog_manager;
+use crate::catalog::create_catalog_manager_with_locations;
 use crate::formats::create_data_source_registry;
 use crate::optimizer::{default_analyzer_rules, default_optimizer_rules};
 use crate::planner::new_query_planner;
@@ -70,6 +71,7 @@ pub struct ServerSessionFactory {
     mutator: Box<dyn ServerSessionMutator>,
     runtime_env: RuntimeEnvFactory,
     catalog_cache_manager: Arc<CatalogCacheManager>,
+    catalog_locations: Arc<MemoryCatalogLocations>,
 }
 
 impl ServerSessionFactory {
@@ -85,6 +87,7 @@ impl ServerSessionFactory {
             mutator,
             runtime_env,
             catalog_cache_manager: Arc::new(CatalogCacheManager::new()),
+            catalog_locations: Arc::default(),
         }
     }
 }
@@ -129,10 +132,11 @@ impl ServerSessionFactory {
             .with_create_default_catalog_and_schema(false)
             .with_information_schema(false)
             .with_extension(create_data_source_registry()?)
-            .with_extension(Arc::new(create_catalog_manager(
+            .with_extension(Arc::new(create_catalog_manager_with_locations(
                 &self.config,
                 self.runtime.clone(),
                 self.catalog_cache_manager.clone(),
+                &self.catalog_locations,
             )?))
             .with_extension(Arc::new(ActivityTracker::new()))
             .with_extension(Arc::new(JobService::new(job_runner)))

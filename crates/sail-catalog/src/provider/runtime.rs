@@ -547,6 +547,23 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
+    async fn drop_table_with_storage(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: DropTableOptions,
+        storage: Option<Arc<dyn crate::provider::ManagedTableDropStorage>>,
+    ) -> CatalogResult<()> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_write("drop_table", move |inner| async move {
+            inner
+                .drop_table_with_storage(&database, &table, options, storage)
+                .await
+        })
+        .await
+    }
+
     fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
         self.inner.validate_alter_table(options)
     }

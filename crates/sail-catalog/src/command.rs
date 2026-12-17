@@ -915,6 +915,10 @@ impl CatalogCommand {
                 let cache_scope = ListingCacheScope::resolve(ctx);
                 let cred_eviction =
                     prepare_table_storage_credentials_eviction(ctx, manager, &table);
+                let drop_storage: std::sync::Arc<dyn crate::provider::ManagedTableDropStorage> =
+                    std::sync::Arc::new(RuntimeManagedTableDropStorage {
+                        runtime_env: ctx.runtime_env(),
+                    });
                 if cache_scope.is_some() || cred_eviction.is_some() {
                     tokio::spawn(async move {
                         let _cache_guard = if let Some(cache_scope) = &cache_scope {
@@ -931,7 +935,9 @@ impl CatalogCommand {
                         } else {
                             None
                         };
-                        let result = provider.drop_table(&ns, &name, options).await;
+                        let result = provider
+                            .drop_table_with_storage(&ns, &name, options, Some(drop_storage))
+                            .await;
                         if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
                             && let Some(evict) = cred_eviction
                         {
@@ -944,7 +950,9 @@ impl CatalogCommand {
                         CatalogError::External(format!("DROP TABLE task failed: {e}"))
                     })??;
                 } else {
-                    provider.drop_table(&ns, &name, options).await?;
+                    provider
+                        .drop_table_with_storage(&ns, &name, options, Some(drop_storage))
+                        .await?;
                 }
                 display.bools().to_record_batch(vec![true])?
             }
@@ -3190,6 +3198,65 @@ struct DescribeFunctionRow {
     function_desc: String,
 }
 
+struct RuntimeManagedTableDropStorage {
+    runtime_env: std::sync::Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+}
+
+#[async_trait::async_trait]
+impl crate::provider::ManagedTableDropStorage for RuntimeManagedTableDropStorage {
+    async fn iceberg_gc_enabled(
+        &self,
+        location: &str,
+        source: &crate::utils::IcebergMetadataSource,
+    ) -> CatalogResult<Option<bool>> {
+        let Some(path) = source.remote_path(location)? else {
+            return Ok(None);
+        };
+        let resolved =
+            sail_object_store::resolve_managed_table_path(self.runtime_env.as_ref(), &path)
+                .map_err(|e| {
+                    CatalogError::External(format!(
+                        "DROP TABLE cannot resolve table location {location}: {e}"
+                    ))
+                })?;
+        crate::utils::read_remote_iceberg_gc_enabled(resolved.store(), resolved.prefix(), source)
+            .await
+    }
+
+    async fn delete_table_location(&self, location: &str) -> CatalogResult<()> {
+        let resolved = sail_object_store::resolve_managed_table_path(
+            self.runtime_env.as_ref(),
+            &crate::utils::catalog_literal_url(location),
+        )
+        .map_err(|e| {
+            CatalogError::External(format!(
+                "DROP TABLE cannot resolve table location {location}: {e}"
+            ))
+        })?;
+        if resolved.prefix().as_ref().is_empty() {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Unsafe DROP TABLE location: {location}"
+            )));
+        }
+        sail_object_store::delete_object_store_directory(
+            resolved.store().as_ref(),
+            resolved.prefix(),
+        )
+        .await
+        .map_err(|e| {
+            let message = format!("DROP TABLE failed to delete table directory {location}: {e}");
+            match e {
+                sail_object_store::DeleteDirectoryError::BeforeDelete(_) => {
+                    CatalogError::External(message)
+                }
+                sail_object_store::DeleteDirectoryError::AfterDeleteAttempt(_) => {
+                    CatalogError::CommitStateUnknown(message.into())
+                }
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -3659,20 +3726,6 @@ mod tests {
         for location in ["", "file://otherhost/tmp/t"] {
             assert!(local_table_dir(location).is_err(), "{location}");
         }
-    }
-
-    #[test]
-    fn purge_references_keep_ambiguous_locations_protected()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let cwd = std::env::current_dir()?;
-        assert_eq!(crate::utils::resolve_purge_reference("")?, Some(cwd));
-        #[cfg(unix)]
-        assert_eq!(
-            crate::utils::resolve_purge_reference("file://otherhost/tmp/a%20b")?,
-            Some(std::path::PathBuf::from("/tmp/a b"))
-        );
-        assert!(crate::utils::resolve_purge_reference("file://[invalid/path").is_err());
-        Ok(())
     }
 
     #[test]
