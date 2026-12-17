@@ -1297,6 +1297,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         Some(store_ctx.clone()),
                         Some(manifest_meta),
                     )
+                    .with_manifest_merge_properties(&table_meta.properties)?
                     .with_metadata_location(metadata_location)
                     .with_snapshot_properties(commit_info.snapshot_properties.clone())
                     .with_action_summary_properties(

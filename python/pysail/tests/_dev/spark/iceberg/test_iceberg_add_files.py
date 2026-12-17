@@ -662,8 +662,12 @@ def test_add_files_dropped_partition_spec(spark, tmp_path, version):
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
-@pytest.mark.parametrize("inheritance", [False, True])
-def test_add_files_repeated_partition_import_with_snapshot_inheritance(spark, tmp_path, inheritance):
+@pytest.mark.parametrize(
+    ("version", "inheritance", "min_count"), [(1, False, 100), (1, True, 100), (2, True, 2), (3, True, 2)]
+)
+def test_add_files_repeated_partition_import_with_snapshot_inheritance(
+    spark, tmp_path, version, inheritance, min_count
+):
     import uuid
 
     from pysail.testing._dev.spark.steps.iceberg import _current_manifest_list
@@ -676,7 +680,9 @@ def test_add_files_repeated_partition_import_with_snapshot_inheritance(spark, tm
     name = "add_files_inheritance"
     path = tmp_path / "target"
     spark.sql(
-        f"CREATE TABLE {name} (id BIGINT, p INT) USING iceberg PARTITIONED BY (p) LOCATION '{escape_sql_string_literal(str(path))}' TBLPROPERTIES ('format-version'='1', 'compatibility.snapshot-id-inheritance.enabled'='{str(inheritance).lower()}')"
+        f"CREATE TABLE {name} (id BIGINT, p INT) USING iceberg PARTITIONED BY (p) LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ('format-version'='{version}', 'commit.manifest.min-count-to-merge'='{min_count}', "
+        f"'compatibility.snapshot-id-inheritance.enabled'='{str(inheritance).lower()}')"
     )
     try:
         for value in [1, 2]:
@@ -684,7 +690,15 @@ def test_add_files_repeated_partition_import_with_snapshot_inheritance(spark, tm
                 spark, name, f"parquet.`{source}`", f", partition_filter => map('p', '{value}'), parallelism => 2"
             ) == (1, None if inheritance else 1)
         assert [tuple(row) for row in spark.table(name).select("id", "p").orderBy("id").collect()] == [(1, 1), (2, 2)]
-        for manifest in _current_manifest_list(_find_latest_metadata(path))["manifests"]:
+        metadata = _find_latest_metadata(path)
+        if version == 3:
+            assert metadata["next-row-id"] == 3
+            assert metadata["snapshots"][-1]["added-rows"] == 2
+        manifests = _current_manifest_list(metadata)["manifests"]
+        assert [(m["added-files-count"], m["existing-files-count"]) for m in manifests] == (
+            [(1, 1)] if min_count == 2 else [(1, 0), (1, 0)]
+        )
+        for manifest in manifests:
             assert manifest["partition-spec-id"] == 0
             uuid.UUID(manifest["manifest-path"].rsplit("/", 1)[-1].removeprefix("add-files-").removesuffix(".avro"))
     finally:
