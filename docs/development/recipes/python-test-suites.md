@@ -31,12 +31,14 @@ Please wait for the current build to finish before editing the checklist.
 When the build publishes its report, it replaces the checklist comment, so edits made while the build is running will be lost.
 
 Your choices are retained as new suites are discovered, and new suites use the defaults.
-If the checklist is missing or a suite has no checkbox, the defaults also apply.
+If a suite has no checkbox in the published checklist, its default applies.
 Removed suites disappear from the checklist.
 
 ### Selecting Suites in the Pull Request Description
 
-To apply a custom selection on the first build before the **Python Test Selection** checklist comment is published, repository maintainers (`OWNER`, `MEMBER`, or `COLLABORATOR`) can add a `<!-- python-test-selection -->` block to the pull request description:
+The pull request template includes an optional selection block.
+Leave it empty or omit it to use the defaults.
+Before the **Python Test Selection** checklist is published, maintainers (`OWNER`, `MEMBER`, or `COLLABORATOR`) can override the defaults by adding checkboxes between the markers in their pull request description.
 
 ```markdown
 <!-- python-test-selection -->
@@ -46,6 +48,7 @@ To apply a custom selection on the first build before the **Python Test Selectio
 ```
 
 Each checked entry enables that suite and each unchecked entry disables it, while unlisted suites keep their defaults.
+If a checked name or pattern matches no discovered suites, the selection step fails so that a typo cannot silently skip the requested tests.
 You can also use trailing `*` wildcards (applied in order) to select a group or run only specific suites:
 
 ```markdown
@@ -56,7 +59,7 @@ You can also use trailing `*` wildcards (applied in order) to select a group or 
 <!-- /python-test-selection -->
 ```
 
-Once the **Python Test Selection** checklist comment is published by a completed build, edits to the checklist comment take precedence over the pull request description.
+Once a build publishes the checklist, CI reads only the checklist and ignores the selection block in the description.
 
 ## Testing Across PySpark Versions
 

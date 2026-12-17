@@ -39,26 +39,24 @@ function extractDescriptionSelectionText(body) {
   const lines = body.split(/\r?\n/);
   const selected = [];
   let inBlock = false;
-  let fenceChar = null;
-  let fenceLen = 0;
+  let closingFence = null;
 
   for (const line of lines) {
-    if (fenceChar) {
-      const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
-      if (closeRe.test(line)) {
-        fenceChar = null;
-        fenceLen = 0;
-      }
+    if (closingFence) {
+      if (closingFence.test(line)) closingFence = null;
       continue;
     }
 
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if (
-      fenceMatch &&
-      (fenceMatch[1][0] === "~" || !fenceMatch[2].includes("`"))
-    ) {
-      fenceChar = fenceMatch[1][0];
-      fenceLen = fenceMatch[1].length;
+    // A fenced example can start on the same line as a list marker.
+    const fence = line.match(
+      /^( {0,3}(?:(?:[-+*]|\d{1,9}[.)]) +)?)(`{3,}|~{3,})(.*)$/,
+    );
+    if (fence && (fence[2][0] === "~" || !fence[3].includes("`"))) {
+      const [, indent, marker] = fence;
+      const width = indent.trim() ? indent.length + 3 : 3;
+      closingFence = new RegExp(
+        `^ {0,${width}}${marker[0]}{${marker.length},}[ \\t]*$`,
+      );
       continue;
     }
 
@@ -78,22 +76,23 @@ function extractDescriptionSelectionText(body) {
   return selected.join("\n");
 }
 
-function parseDescriptionSuiteChoices(body, suites = []) {
+function parseDescriptionSuiteChoices(body, suites) {
   const section = extractDescriptionSelectionText(body);
   if (!section) return {};
   const choices = {};
-  const checkboxes = /^- \[([ xX])\] `(\*|[a-z0-9][a-z0-9-]*\*?)`(?:\s|$)/gm;
+  const checkboxes = /^- \[([ xX])\] `([^`\r\n]+)`(?:\s|$)/gm;
   for (const [, checked, pattern] of section.matchAll(checkboxes)) {
     const enabled = checked.toLowerCase() === "x";
-    if (pattern.endsWith("*")) {
-      const prefix = pattern.slice(0, -1);
-      for (const { name } of suites) {
-        if (name.startsWith(prefix)) {
-          choices[name] = enabled;
-        }
-      }
-    } else {
-      choices[pattern] = enabled;
+    const wildcard = pattern.endsWith("*");
+    const prefix = wildcard ? pattern.slice(0, -1) : pattern;
+    const matches = suites.filter(({ name }) =>
+      wildcard ? name.startsWith(prefix) : name === pattern,
+    );
+    if (enabled && !matches.length) {
+      throw new Error(`No Python test suites match "${pattern}"`);
+    }
+    for (const { name } of matches) {
+      choices[name] = enabled;
     }
   }
   return choices;
@@ -124,7 +123,7 @@ function validateInventory(inventory) {
   return [...inventory].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-async function readSuiteChoices({ github, context, suites = [] }) {
+async function readSuiteChoices({ github, context, suites }) {
   const pr = context.payload.pull_request;
   if (!pr) return {};
   const comments = await github.paginate(github.rest.issues.listComments, {
