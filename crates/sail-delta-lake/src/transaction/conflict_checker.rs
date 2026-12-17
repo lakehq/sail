@@ -74,7 +74,7 @@ impl CommitReadScope {
             | DeltaOperation::VacuumStart { .. }
             | DeltaOperation::VacuumEnd {}
             | DeltaOperation::FileSystemCheck {} => Self::None,
-            DeltaOperation::Optimize { .. } => {
+            DeltaOperation::Optimize { .. } | DeltaOperation::Reorg { .. } => {
                 let files = actions
                     .iter()
                     .filter_map(|action| match action {

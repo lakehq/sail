@@ -129,6 +129,8 @@ pub struct TableProperties {
     pub enable_in_commit_timestamps: Option<bool>,
     pub enable_type_widening: Option<bool>,
     pub enable_variant_shredding: Option<bool>,
+    pub write_partition_columns_to_parquet: Option<bool>,
+    pub enable_materialize_partition_columns_feature: Option<bool>,
     pub enable_row_tracking: Option<bool>,
     pub row_tracking_suspended: Option<bool>,
     pub materialized_row_id_column_name: Option<String>,
@@ -386,6 +388,10 @@ pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str>
         }
         "delta.universalformat.enabledformats" => Some("delta.universalFormat.enabledFormats"),
         "delta.enablechangedatafeed" => Some("delta.enableChangeDataFeed"),
+        "delta.writepartitioncolumnstoparquet" => Some("delta.writePartitionColumnsToParquet"),
+        "delta.enablematerializepartitioncolumnsfeature" => {
+            Some("delta.enableMaterializePartitionColumnsFeature")
+        }
         "delta.enablerowtracking" => Some(ENABLE_ROW_TRACKING_KEY),
         "delta.rowtrackingsuspended" => Some(ROW_TRACKING_SUSPENDED_KEY),
         "delta.rowtracking.materializedrowidcolumnname" => {
@@ -501,6 +507,8 @@ fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> Del
         | "delta.enableExpiredLogCleanup"
         | "delta.enableDeletionVectors"
         | "delta.enableChangeDataFeed"
+        | "delta.writePartitionColumnsToParquet"
+        | "delta.enableMaterializePartitionColumnsFeature"
         | ENABLE_ROW_TRACKING_KEY
         | ROW_TRACKING_SUSPENDED_KEY
         | "delta.randomizeFilePrefixes" => parse_bool(value).map(|_| ()).ok_or_else(|| {
@@ -626,6 +634,12 @@ fn try_parse_table_property(props: &mut TableProperties, key: &str, value: &str)
         }
         "delta.enableTypeWidening" => props.enable_type_widening = Some(parse_bool(value)?),
         "delta.enableVariantShredding" => props.enable_variant_shredding = Some(parse_bool(value)?),
+        "delta.writePartitionColumnsToParquet" => {
+            props.write_partition_columns_to_parquet = Some(parse_bool(value)?)
+        }
+        "delta.enableMaterializePartitionColumnsFeature" => {
+            props.enable_materialize_partition_columns_feature = Some(parse_bool(value)?)
+        }
         ENABLE_ROW_TRACKING_KEY => props.enable_row_tracking = Some(parse_bool(value)?),
         ROW_TRACKING_SUSPENDED_KEY => props.row_tracking_suspended = Some(parse_bool(value)?),
         MATERIALIZED_ROW_ID_COLUMN_NAME_KEY => {

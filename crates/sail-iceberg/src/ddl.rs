@@ -99,8 +99,12 @@ pub(crate) async fn alter_catalog_table(
         table_url
     };
     let store_ctx = StoreContext::new(store, &table_url)?;
-    let publication =
-        MetadataFileCommit::prepare(&table_url, &metadata, version, MetadataFileStyle::Unique)?;
+    let (publication, expired) = MetadataFileCommit::prepare_update(
+        &table_url,
+        &mut metadata,
+        version,
+        MetadataFileStyle::Unique,
+    )?;
     if publication.write_replacement(&store_ctx).await? != MetadataWriteOutcome::Written {
         return plan_err!(
             "Iceberg metadata file already exists at {}",
@@ -132,7 +136,9 @@ pub(crate) async fn alter_catalog_table(
                 changes.unwrap_or_default(),
             )
             .await
-    }
+    }?;
+    expired.delete(&store_ctx).await;
+    Ok(())
 }
 
 fn apply_catalog_operation(

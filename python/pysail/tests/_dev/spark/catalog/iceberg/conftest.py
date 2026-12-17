@@ -383,24 +383,25 @@ def recording_catalog(iceberg_rest_endpoint: str) -> Generator[tuple[str, list],
         yield catalog
 
 
+def iceberg_rest_server_env(iceberg_rest_endpoint: str, seaweedfs_host_endpoint: str) -> dict[str, str]:
+    return {
+        "SAIL_CATALOG__LIST": f'[{{name="sail", type="iceberg-rest", uri="{iceberg_rest_endpoint}"}}]',
+        "AWS_ACCESS_KEY_ID": "admin",
+        "AWS_SECRET_ACCESS_KEY": "password",
+        "AWS_REGION": "us-east-1",
+        "AWS_ENDPOINT": seaweedfs_host_endpoint,
+        "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
+        "AWS_ALLOW_HTTP": "true",
+    }
+
+
 @pytest.fixture(scope="module")
 def remote(
     iceberg_rest_endpoint: str,
     seaweedfs_host_endpoint: str,
 ) -> Generator[str, None, None]:
     """Start Sail server with Iceberg REST catalog."""
-    catalog_config = f'[{{name="sail", type="iceberg-rest", uri="{iceberg_rest_endpoint}"}}]'
-    with spark_connect_server(
-        envs={
-            "SAIL_CATALOG__LIST": catalog_config,
-            "AWS_ACCESS_KEY_ID": "admin",
-            "AWS_SECRET_ACCESS_KEY": "password",
-            "AWS_REGION": "us-east-1",
-            "AWS_ENDPOINT": seaweedfs_host_endpoint,
-            "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
-            "AWS_ALLOW_HTTP": "true",
-        },
-    ) as server:
+    with spark_connect_server(envs=iceberg_rest_server_env(iceberg_rest_endpoint, seaweedfs_host_endpoint)) as server:
         yield server.remote
 
 

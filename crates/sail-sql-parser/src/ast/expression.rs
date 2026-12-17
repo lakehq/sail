@@ -936,7 +936,7 @@ where
     }
 }
 
-impl<'a, I, E, P1, P2, P3> TreeParser<'a, I, E, (P1, P2, P3)> for Expr
+impl<'a, I, E, P1, P2, P3> TreeParser<'a, I, E, (P1, P2, P3, bool)> for Expr
 where
     I: Input<'a, Token = Token<'a>> + ValueInput<'a>,
     I::Span: Into<TokenSpan> + Clone,
@@ -947,11 +947,37 @@ where
     P3: Parser<'a, I, DataType, E> + Clone + 'a,
 {
     fn parser(
-        (expr, query, data_type): (P1, P2, P3),
+        (expr, query, data_type, bare_literal_names): (P1, P2, P3, bool),
         options: &'a ParserOptions,
     ) -> impl Parser<'a, I, Self, E> + Clone {
-        let atom = AtomExpr::parser((expr.clone(), query.clone(), data_type.clone()), options)
-            .map(|atom| <ExprFragment<Token<'a>, I::Span>>::Singleton(Expr::Atom(atom)));
+        let atom = AtomExpr::parser((expr.clone(), query.clone(), data_type.clone()), options);
+        // REPLACE ON validates bare literal function names as column references
+        // before resolution. Preserve their spelling for case-sensitive analysis.
+        let atom = if bare_literal_names {
+            any()
+                .rewind()
+                .then(atom)
+                .map(|(token, atom)| {
+                    let span = match &atom {
+                        AtomExpr::CurrentDate(k, None) => k.span,
+                        AtomExpr::CurrentTimestamp(k, None) => k.span,
+                        AtomExpr::CurrentUser(k, None) => k.span,
+                        _ => return atom,
+                    };
+                    match token {
+                        Token::Word { raw, .. } => AtomExpr::Identifier(Ident {
+                            span,
+                            raw: raw.to_owned(),
+                            value: raw.to_owned(),
+                        }),
+                        _ => atom,
+                    }
+                })
+                .boxed()
+        } else {
+            atom.boxed()
+        };
+        let atom = atom.map(|atom| <ExprFragment<Token<'a>, I::Span>>::Singleton(Expr::Atom(atom)));
         let operator = (
             postfix(
                 26,

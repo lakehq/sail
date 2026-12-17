@@ -429,7 +429,9 @@ async fn publish_path_import(
                 let mut cleanup = stage_manifests(&store, &prepared.staged_files).await?;
                 cleanup.publication_started();
                 match publication.write(&store).await {
-                    Ok(MetadataWriteOutcome::Written) => publication.write_hint(&store).await,
+                    Ok(MetadataWriteOutcome::Written) => {
+                        publication.write_hint(&store).await;
+                    }
                     Ok(MetadataWriteOutcome::Conflict) => {
                         cleanup.cleanup().await;
                         return Err(CatalogError::Conflict(

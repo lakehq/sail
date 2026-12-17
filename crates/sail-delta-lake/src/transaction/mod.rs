@@ -471,6 +471,7 @@ impl OperationMetrics {
             | DeltaOperation::AlterColumn { .. }
             | DeltaOperation::ClusterBy { .. }
             | DeltaOperation::Optimize { .. }
+            | DeltaOperation::Reorg { .. }
             | DeltaOperation::VacuumStart { .. }
             | DeltaOperation::VacuumEnd {} => {}
         }
@@ -662,6 +663,17 @@ impl CommitData {
         // Merge base info + app metadata (app metadata wins on conflicts).
         let mut merged_info = commit_info.info.clone();
         merged_info.extend(app_metadata.clone());
+        if matches!(
+            operation,
+            DeltaOperation::Write { .. } | DeltaOperation::DynamicPartitionOverwrite { .. }
+        ) {
+            let data_change = actions.iter().any(|action| match action {
+                CommitAction::Add(add) => add.data_change,
+                CommitAction::Remove(remove) => remove.data_change,
+                _ => false,
+            });
+            merged_info.insert("dataChange".to_string(), Value::Bool(data_change));
+        }
         if Self::actions_enable_catalog_managed(&actions) {
             merged_info
                 .entry("txnId".to_string())
@@ -4875,6 +4887,58 @@ mod tests {
             predicate: None,
             overwrite_scope: None,
         }
+    }
+
+    #[tokio::test]
+    async fn row_tracking_update_rebases_file_defaults_after_a_concurrent_append() -> DeltaResult<()>
+    {
+        let store = test_log_store(Arc::new(InMemory::new()));
+        let initial = create_row_tracking_table(
+            &store,
+            &[
+                ("delta.enableRowTracking", "true"),
+                ("delta.isolationLevel", "WriteSerializable"),
+            ],
+            vec![row_tracking_add("original", 3)],
+        )
+        .await?
+        .snapshot
+        .unwrap();
+        let update = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Remove(initial.adds()[0].clone().into_remove(0)),
+                CommitAction::Add(row_tracking_add("rewritten", 3)),
+            ])
+            .build(
+                Some(initial.clone()),
+                store.clone(),
+                DeltaOperation::Update {
+                    predicate: Some("id = 1".into()),
+                },
+            )
+            .into_prepared_commit_future()
+            .await?;
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Add(row_tracking_add("appended", 2))])
+            .build(Some(initial), store.clone(), append_operation())
+            .await?;
+
+        let committed = update.await?.await?;
+        assert_eq!(committed.snapshot.unwrap().version(), 2);
+        let actions = read_commit_actions(&store, 2).await;
+        assert_eq!(
+            row_tracking_adds(&actions),
+            vec![("rewritten", Some(5), Some(2))]
+        );
+        assert_eq!(
+            row_tracking_high_water_mark(&actions).as_deref(),
+            Some(r#"{"rowIdHighWaterMark":7}"#)
+        );
+        assert_eq!(
+            commit_info(&actions)?.tags.as_ref().unwrap()["delta.rowTracking.preserved"],
+            "true"
+        );
+        Ok(())
     }
 
     #[tokio::test]

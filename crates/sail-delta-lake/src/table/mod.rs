@@ -16,14 +16,14 @@ use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::prelude::SessionConfig;
 use datafusion_common::{DataFusionError, Result};
 use object_store::{ObjectMeta, ObjectStore};
-use sail_catalog::lakehouse::DeltaRatifiedCommitResponse;
+use sail_catalog::lakehouse::{DeltaRatifiedCommitResponse, ResolveLakehouseTableRequest};
 use sail_catalog::manager::CatalogManager;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaCatalogState, is_unity_table_id_key,
 };
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, LakehouseOperation, TableColumnStatus,
-    canonical_storage_key, identity_partition_fields,
+    CommitAuthority, LakehouseExecutionContext, LakehouseOperation, LakehouseTableBinding,
+    TableColumnStatus, canonical_storage_key, identity_partition_fields,
 };
 use sail_common_datafusion::datasource::LakeSnapshotPins;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -780,6 +780,49 @@ where
         latest_table_version,
         commits: by_version.into_values().collect(),
     })
+}
+
+pub(crate) fn check_layout_write_permission(
+    context: Option<&LakehouseExecutionContext>,
+) -> Result<()> {
+    if !context
+        .and_then(|context| context.delta.as_ref())
+        .is_some_and(|state| state.data_reorganization_allowed)
+    {
+        return datafusion_common::plan_err!(
+            "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] dataChange=false requires DATA_REORGANIZATION permission from the managing catalog"
+        );
+    }
+    Ok(())
+}
+
+/// A layout rewrite must take its maintenance grant and its write snapshot from the
+/// same catalog response. Refreshing only the commits could retain a revoked grant.
+pub(crate) async fn refresh_layout_write_context<C>(
+    ctx: &C,
+    mut context: LakehouseExecutionContext,
+) -> Result<LakehouseExecutionContext>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    let manager = ctx.extension::<CatalogManager>()?;
+    let fresh = manager
+        .resolve_lakehouse_table(
+            context.catalog_table(),
+            ResolveLakehouseTableRequest {
+                catalog_table: context.catalog_table.clone(),
+                operation: context.operation,
+                requested_format: Some(context.format.clone()),
+                options: vec![],
+            },
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    if !LakehouseTableBinding::from_execution(&fresh.execution).matches_access_context(&context) {
+        return datafusion_common::plan_err!("Delta table binding changed during layout rewrite");
+    }
+    context.delta = fresh.execution.delta;
+    Ok(context)
 }
 
 /// Returns the context of a catalog-managed table with the ratified commits that the catalog

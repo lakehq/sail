@@ -46,6 +46,7 @@ use sail_common_datafusion::datasource::{
 use url::Url;
 
 use crate::conversion::DeltaTypeConverter;
+use crate::datasource::{RowTrackingScanColumns, with_row_tracking_fields};
 use crate::delta_log::get_object_store_from_context;
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::physical_plan::{
@@ -59,7 +60,7 @@ use crate::spec::{
 };
 use crate::transaction::OperationMetrics;
 use crate::writer::variant_shredding::{VariantShreddingConfig, variant_top_level_columns};
-use crate::writer::{DeltaWriter, WriterConfig};
+use crate::writer::{DeltaWriter, WriterConfig, parquet_file_schema};
 
 /// Counts internal row intent tags before they are stripped from writer input.
 ///
@@ -656,44 +657,30 @@ impl DeltaWriterExec {
             let mut operation = write_context.operation.clone();
             let kernel_mode = write_context.effective_column_mapping_mode;
             let writer_schema = write_context.writer_schema()?;
-            let writer_schema = if options.change_data {
+            let data_schema = if options.change_data {
                 change_data_schema(&writer_schema)
             } else {
                 writer_schema
             };
-            let mut stats_excluded_columns = variant_top_level_columns(&writer_schema);
-            let writer_schema = if let Some((row_id_col, commit_ver_col)) =
-                &options.materialized_row_tracking_columns
-            {
-                let mut fields = writer_schema.fields().iter().cloned().collect::<Vec<_>>();
-                fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
-                    row_id_col,
-                    DataType::Int64,
-                    true,
-                )));
-                fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
-                    commit_ver_col,
-                    DataType::Int64,
-                    true,
-                )));
-                stats_excluded_columns.insert(row_id_col.clone());
-                stats_excluded_columns.insert(commit_ver_col.clone());
-                Arc::new(Schema::new_with_metadata(
-                    fields,
-                    writer_schema.metadata().clone(),
-                ))
-            } else {
-                writer_schema
-            };
-            let variant_shredding =
-                Self::variant_shredding_config(&write_context, !stats_excluded_columns.is_empty())?;
-            let physical_partition_columns = write_context.physical_partition_columns.clone();
-            let logical_kernel_for_mapping = write_context.logical_kernel_for_mapping.clone();
             let (effective_protocol, effective_metadata) =
                 write_context.effective_protocol_and_metadata();
             let table_properties = effective_metadata
                 .map(|metadata| TableProperties::from(metadata.configuration().iter()))
                 .unwrap_or_default();
+            let physical_tracking = options
+                .materialized_row_tracking_columns
+                .as_ref()
+                .map(|_| RowTrackingScanColumns::physical_names(&table_properties))
+                .transpose()?;
+            let mut stats_excluded_columns = variant_top_level_columns(&data_schema);
+            if let Some((id, version)) = &physical_tracking {
+                stats_excluded_columns.extend([id.clone(), version.clone()]);
+            }
+            let writer_schema = with_row_tracking_fields(&data_schema, &physical_tracking);
+            let variant_shredding =
+                Self::variant_shredding_config(&write_context, !stats_excluded_columns.is_empty())?;
+            let physical_partition_columns = write_context.physical_partition_columns.clone();
+            let logical_kernel_for_mapping = write_context.logical_kernel_for_mapping.clone();
             let logical_stats_schema = logical_kernel_for_mapping
                 .as_ref()
                 .unwrap_or(&write_context.final_schema);
@@ -778,6 +765,13 @@ impl DeltaWriterExec {
                 &required_stats_columns,
             );
 
+            // The writer feature is active solely by its presence in the protocol.
+            let materialize_partitions = table_properties
+                .write_partition_columns_to_parquet
+                .unwrap_or(true)
+                || effective_protocol.is_some_and(|protocol| {
+                    protocol.supports_writer_feature(&TableFeature::MaterializePartitionColumns)
+                });
             let writer_config = WriterConfig::new(
                 writer_schema.clone(),
                 partition_columns.clone(),
@@ -790,6 +784,7 @@ impl DeltaWriterExec {
                 stats_excluded_columns,
                 variant_shredding,
             )
+            .with_materialized_partition_columns(materialize_partitions)
             .with_selected_stats_columns(selected_stats_columns);
 
             let writer_path = object_store::path::Path::from_url_path(table_url.path())?;
@@ -802,7 +797,7 @@ impl DeltaWriterExec {
                 options.change_data_row_tags || options.merge_change_data_preimage.is_some();
             let mut change_writer = integrated_change_data.then(|| {
                 let mut config = writer_config.clone();
-                config.table_schema = change_data_schema(&writer_schema);
+                config.table_schema = change_data_schema(&data_schema);
                 DeltaWriter::new_unordered(
                     object_store.clone(),
                     writer_path.clone().join("_change_data"),
@@ -824,27 +819,15 @@ impl DeltaWriterExec {
                     } else {
                         schema
                     }
-                })
-                .map(|schema| {
-                    if let Some((row_id_col, commit_ver_col)) =
-                        &options.materialized_row_tracking_columns
-                    {
-                        let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
-                        fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
-                            row_id_col,
-                            DataType::Int64,
-                            true,
-                        )));
-                        fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
-                            commit_ver_col,
-                            DataType::Int64,
-                            true,
-                        )));
-                        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
-                    } else {
-                        schema
-                    }
                 });
+            let logical_writer_schema = if options.materialized_row_tracking_columns.is_some() {
+                Some(with_row_tracking_fields(
+                    logical_schema_for_mapping.as_ref().unwrap_or(&data_schema),
+                    &options.materialized_row_tracking_columns,
+                ))
+            } else {
+                logical_schema_for_mapping.clone()
+            };
 
             let mut identity_candidates = write_context
                 .commit_context
@@ -938,7 +921,12 @@ impl DeltaWriterExec {
                 let batch = batch_result?;
                 if let Some(DeltaOperation::Write {
                     overwrite_scope:
-                        Some(crate::spec::WriteOverwriteScope::ReplaceUsing { touched_files, .. }),
+                        Some(
+                            crate::spec::WriteOverwriteScope::ReplaceUsing {
+                                touched_files, ..
+                            }
+                            | crate::spec::WriteOverwriteScope::ReplaceOn { touched_files, .. },
+                        ),
                     ..
                 }) = &mut operation
                 {
@@ -971,11 +959,10 @@ impl DeltaWriterExec {
                         )?;
                         let change = Self::validate_and_adapt_batch(
                             change,
-                            &change_data_schema(&writer_schema),
+                            &change_data_schema(&data_schema),
                             logical_cdc_schema.as_ref(),
                             kernel_mode,
                             timezone.as_ref().map(|tz| tz.as_str()),
-                            &partition_columns,
                         )?;
                         change_writer
                             .write(&change)
@@ -1021,10 +1008,9 @@ impl DeltaWriterExec {
                 let validated_batch = Self::validate_and_adapt_batch(
                     batch,
                     &writer_schema,
-                    logical_schema_for_mapping.as_ref(),
+                    logical_writer_schema.as_ref(),
                     kernel_mode,
                     timezone.as_ref().map(|tz| tz.as_str()),
-                    &partition_columns,
                 )?;
 
                 writer
@@ -1064,7 +1050,11 @@ impl DeltaWriterExec {
                         .build();
                     let parquet = parquet::arrow::ArrowWriter::try_new(
                         Vec::new(),
-                        writer_schema,
+                        parquet_file_schema(
+                            &writer_schema,
+                            &physical_partition_columns,
+                            materialize_partitions,
+                        )?,
                         Some(properties),
                     )?;
                     let bytes = parquet.into_inner()?;
@@ -1113,7 +1103,7 @@ impl DeltaWriterExec {
                         })
                     })
                     .collect();
-                if cdc_actions.is_empty() && !options.replace_using {
+                if cdc_actions.is_empty() && !options.replace_matching {
                     // Suppress Add/Remove inference for a rewrite with no change events.
                     let file_name = format!("cdc-{}.parquet", uuid::Uuid::new_v4());
                     let properties = parquet::file::properties::WriterProperties::builder()
@@ -1121,7 +1111,11 @@ impl DeltaWriterExec {
                         .build();
                     let parquet = parquet::arrow::ArrowWriter::try_new(
                         Vec::new(),
-                        change_data_schema(&writer_schema),
+                        parquet_file_schema(
+                            &change_data_schema(&data_schema),
+                            &physical_partition_columns,
+                            materialize_partitions,
+                        )?,
                         Some(properties),
                     )?;
                     let bytes = parquet.into_inner()?;
@@ -1194,7 +1188,7 @@ impl DeltaWriterExec {
                 operation_metrics.num_updated_rows = Some(merge_row_metrics.updated);
                 operation_metrics.num_copied_rows = Some(merge_row_metrics.copied);
             } else if (matches!(operation.as_ref(), Some(DeltaOperation::Delete { .. }))
-                || options.replace_using)
+                || options.replace_matching)
                 && merge_row_metrics.uses_operation
             {
                 operation_metrics.num_deleted_rows = Some(merge_row_metrics.deleted);
@@ -1399,7 +1393,6 @@ impl DeltaWriterExec {
         logical_schema: Option<&SchemaRef>,
         column_mapping_mode: ColumnMappingMode,
         timezone: Option<&str>,
-        partition_columns: &[String],
     ) -> Result<RecordBatch> {
         let batch_schema = batch.schema();
         if column_mapping_mode != ColumnMappingMode::None {
@@ -1417,27 +1410,7 @@ impl DeltaWriterExec {
             }
         }
 
-        let has_non_null_string_partition = !partition_columns.is_empty()
-            && final_schema.fields().iter().enumerate().any(|(i, field)| {
-                if field.is_nullable() {
-                    return false;
-                }
-                let name = logical_schema
-                    .and_then(|s| s.fields().get(i))
-                    .map(|f| f.name().as_str())
-                    .unwrap_or_else(|| field.name().as_str());
-                partition_columns
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(name))
-                    && matches!(
-                        field.data_type(),
-                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                    )
-            });
-
-        // If schemas are identical and no NOT NULL string partition check is needed, skip adaptation
-        if !has_non_null_string_partition
-            && batch_schema.as_ref() == final_schema.as_ref()
+        if batch_schema.as_ref() == final_schema.as_ref()
             && batch
                 .columns()
                 .iter()
@@ -1567,55 +1540,9 @@ impl DeltaWriterExec {
             }
         }
 
-        // Reject empty string partition values on NOT NULL string partition columns: Delta/Hive
-        // partition serialization normalizes `""` to `NULL` in `Add.partition_values`. Do not
-        // rewrite nullable partition arrays in-place here because upstream `SortExec` groups `""`
-        // and `NULL` separately before `DeltaWriterExec`.
-        if has_non_null_string_partition {
-            for (index, final_field) in final_schema.fields().iter().enumerate() {
-                if final_field.is_nullable() {
-                    continue;
-                }
-                let name = logical_schema
-                    .and_then(|s| s.fields().get(index))
-                    .map(|f| f.name().as_str())
-                    .unwrap_or_else(|| final_field.name().as_str());
-                if !partition_columns
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(name))
-                {
-                    continue;
-                }
-                if array_contains_empty_string(&adapted_columns[index]) {
-                    return Err(DataFusionError::Execution(format!(
-                        "[DELTA_NOT_NULL_CONSTRAINT_VIOLATED] NOT NULL constraint violated for column: {name}"
-                    )));
-                }
-            }
-        }
-
         // Create new RecordBatch with adapted columns
         RecordBatch::try_new(final_schema.clone(), adapted_columns)
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
-    }
-}
-
-fn array_contains_empty_string(array: &ArrayRef) -> bool {
-    use datafusion::arrow::array::{LargeStringArray, StringArray, StringViewArray};
-    match array.data_type() {
-        DataType::Utf8 => array
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .is_some_and(|arr| arr.iter().any(|v| v == Some(""))),
-        DataType::LargeUtf8 => array
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .is_some_and(|arr| arr.iter().any(|v| v == Some(""))),
-        DataType::Utf8View => array
-            .as_any()
-            .downcast_ref::<StringViewArray>()
-            .is_some_and(|arr| arr.iter().any(|v| v == Some(""))),
-        _ => false,
     }
 }
 
@@ -1817,7 +1744,6 @@ mod tests {
             Some(&logical_schema),
             ColumnMappingMode::Name,
             None,
-            &[],
         )?;
         let details = adapted
             .column(0)

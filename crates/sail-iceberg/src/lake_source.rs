@@ -74,7 +74,7 @@ use crate::table::metadata_loader::{
     table_metadata_location,
 };
 use crate::table::{Table, find_latest_metadata_file};
-use crate::utils::metadata::metadata_files_for_version;
+use crate::utils::metadata::metadata_files_from_version;
 use crate::utils::partition_transform::{
     catalog_partition_field_from_iceberg, format_partition_expr, format_partition_exprs,
     iceberg_transform_from_partition_field, partition_field_name,
@@ -148,6 +148,7 @@ impl DataSource for IcebergLakeSource {
         };
         let SinkInfo {
             identity_columns_to_track: _,
+            delta_append_predicate: _,
             input,
             sql_insert,
             mode,
@@ -673,6 +674,7 @@ impl LakeSource for IcebergLakeSource {
         let metadata_location = bootstrap.metadata_location;
 
         Ok(LakeSourceCreateTableResult {
+            post_commit: bootstrap.expired.after_publication(store_ctx),
             iceberg_display: Some(Box::new(crate::catalog_support::table_display(
                 &bootstrap.table_metadata,
             )?)),
@@ -1138,6 +1140,9 @@ pub(crate) async fn plan_iceberg_write(
             source: condition.source.clone(),
             condition: Some(condition),
         },
+        SinkMode::OverwriteOn { .. } => {
+            return plan_err!("REPLACE ON requires a Delta table");
+        }
         SinkMode::OverwriteUsing { .. } => {
             return plan_err!("REPLACE USING requires a Delta table");
         }
@@ -1627,10 +1632,10 @@ impl IcebergLakeSource {
             let current_version =
                 metadata_file_version_from_path(&latest_metadata_file).unwrap_or(0);
             let next_version = current_version + 1;
-            let next_version_files = metadata_files_for_version(&store_ctx, next_version).await?;
+            let next_version_files = metadata_files_from_version(&store_ctx, next_version).await?;
             if !next_version_files.is_empty() {
                 log::warn!(
-                    "Detected existing Iceberg metadata files for version {}: {:?}. Retrying attempt {}",
+                    "Detected existing Iceberg metadata files at or above version {}: {:?}. Retrying attempt {}",
                     next_version,
                     next_version_files,
                     attempt
@@ -1645,9 +1650,9 @@ impl IcebergLakeSource {
             table_meta.last_updated_ms = timestamp_ms;
             table_meta.metadata_log.push(previous_entry);
 
-            let publication = MetadataFileCommit::prepare(
+            let (publication, expired) = MetadataFileCommit::prepare_update(
                 &table_url,
-                &table_meta,
+                &mut table_meta,
                 next_version,
                 MetadataFileStyle::Versioned(base_codec),
             )?;
@@ -1660,7 +1665,9 @@ impl IcebergLakeSource {
                     continue;
                 }
             }
-            publication.write_hint(&store_ctx).await;
+            if publication.write_hint(&store_ctx).await {
+                expired.delete(&store_ctx).await;
+            }
 
             return Ok((schema, partition_columns_from_table_metadata(&table_meta)?));
         }

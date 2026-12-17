@@ -128,7 +128,7 @@ impl DeltaMaintenanceExec {
         call.validate()?;
         if !matches!(
             call.invocation.procedure.name.as_str(),
-            "optimize" | "vacuum" | "restore"
+            "optimize" | "reorg" | "vacuum" | "restore"
         ) {
             return plan_err!("Unknown Delta maintenance operation");
         }
@@ -156,8 +156,10 @@ impl DeltaMaintenanceExec {
         input: Arc<dyn ExecutionPlan>,
         plan: DeltaOptimizePlan,
     ) -> Result<Self> {
-        if self.call.invocation.procedure.name != "optimize"
-            || input.schema() != crate::physical_plan::delta_action_schema()?
+        if !matches!(
+            self.call.invocation.procedure.name.as_str(),
+            "optimize" | "reorg"
+        ) || input.schema() != crate::physical_plan::delta_action_schema()?
             || plan.version < 0
             || plan.parallelism == 0
             || plan.considered < plan.removed.len()
@@ -276,7 +278,7 @@ async fn execute(
     optimize: Option<DeltaOptimizePlan>,
 ) -> Result<RecordBatch> {
     let started = chrono::Utc::now().timestamp_millis();
-    let LakeProcedureExecutionTarget::Table(info) =
+    let LakeProcedureExecutionTarget::Table(mut info) =
         prepare_lake_procedure_execution(context.as_ref(), &call).await?
     else {
         return plan_err!("Delta maintenance requires a table");
@@ -299,6 +301,14 @@ async fn execute(
     {
         return plan_err!("OPTIMIZE table location changed after planning");
     }
+    if call.invocation.procedure.name == "vacuum"
+        && let Some(state) = info
+            .lakehouse_table
+            .as_mut()
+            .and_then(|table| table.delta.as_mut())
+    {
+        vacuum::prepare_catalog_read(state)?;
+    }
     let (snapshot, log_store, _) = load_delta_read_state(
         &session,
         table_url,
@@ -312,7 +322,7 @@ async fn execute(
     .await?;
     validate_snapshot(&snapshot, &call.invocation, info.lakehouse_table.as_ref())?;
     match call.invocation.procedure.name.as_str() {
-        "optimize" => {
+        "optimize" | "reorg" => {
             let (Some(input), Some(plan)) = (input, optimize) else {
                 return internal_err!("OPTIMIZE is missing its rewrite plan");
             };
@@ -336,9 +346,7 @@ async fn execute(
             )
             .await
         }
-        "vacuum" => {
-            vacuum::execute(&session, snapshot, log_store, &call.invocation, &options).await
-        }
+        "vacuum" => vacuum::execute(&context, snapshot, log_store, &call, &options).await,
         "restore" => {
             restore::execute(&session, snapshot, log_store, &call.invocation, &options).await
         }
@@ -347,7 +355,7 @@ async fn execute(
 }
 
 /// Maintenance needs complete file state, not a metadata-only, CDF, or historical read.
-/// Only OPTIMIZE execution may pin the snapshot version selected during planning.
+/// Only rewrite execution may pin the snapshot version selected during planning.
 pub(super) fn resolve_maintenance_read_options(
     session: &dyn Session,
     options: Vec<OptionLayer>,
@@ -369,11 +377,18 @@ pub(super) fn validate_snapshot(
     PROTOCOL
         .can_write_to_protocol(snapshot.protocol())
         .map_err(crate::spec::DeltaError::from)?;
-    if snapshot
-        .protocol()
-        .has_writer_feature(&TableFeature::CatalogManaged)
+    if invocation.procedure.name == "vacuum"
+        && snapshot.load_config().catalog_managed_commits.is_some()
+        && !snapshot.protocol().is_catalog_managed()
     {
-        if invocation.procedure.name == "optimize" {
+        return plan_err!(
+            "Catalog-managed Delta VACUUM requires the catalogManaged protocol feature"
+        );
+    }
+    if snapshot.protocol().is_catalog_managed() {
+        if invocation.procedure.name == "vacuum" {
+            vacuum::validate_catalog(snapshot, lakehouse_table)?;
+        } else if matches!(invocation.procedure.name.as_str(), "optimize" | "reorg") {
             let Some(lakehouse) = resolved_delta_catalog_context(lakehouse_table) else {
                 return plan_err!(
                     "catalog-managed Delta writes require a managed catalog table reference"
@@ -384,7 +399,8 @@ pub(super) fn validate_snapshot(
                     "Missing catalog table identity for catalog-managed Delta commit"
                 );
             }
-            if (super::optional_string(invocation, "zorder")?.is_some()
+            if (invocation.procedure.name == "reorg"
+                || super::optional_string(invocation, "zorder")?.is_some()
                 || snapshot
                     .protocol()
                     .supports_writer_feature(&TableFeature::RowTracking))
@@ -394,11 +410,11 @@ pub(super) fn validate_snapshot(
                     .is_some_and(|state| state.data_reorganization_allowed)
             {
                 return plan_err!(
-                    "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] OPTIMIZE requires DATA_REORGANIZATION permission from the managing catalog"
+                    "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] {} requires DATA_REORGANIZATION permission from the managing catalog",
+                    invocation.procedure.name.to_ascii_uppercase()
                 );
             }
         } else {
-            // TODO: Integrate catalog-managed maintenance commits and file-lifecycle authorization.
             return not_impl_err!(
                 "Delta {} is not supported for catalog-managed tables",
                 invocation.procedure.name
@@ -461,6 +477,9 @@ mod tests {
         use std::collections::HashMap;
 
         use object_store::memory::InMemory;
+        use sail_common_datafusion::catalog::delta::{
+            DeltaCatalogManaged, DeltaCatalogState, DeltaRatifiedCommits,
+        };
         use sail_common_datafusion::catalog::{
             CatalogProviderId, CatalogTableIdentity, CommitAuthority, LakehouseAuthority,
             LakehouseFormat, LakehouseOperation, MetadataPointerAuthority, ScanAuthority,
@@ -555,6 +574,19 @@ mod tests {
         // OPTIMIZE with valid catalog context succeeds.
         validate_snapshot(&snapshot, &optimize_inv, Some(&catalog_context))?;
 
+        let reorg_inv = make_invocation(crate::spec::inspection::DeltaCommandType::Reorg);
+        assert!(matches!(
+            validate_snapshot(&snapshot, &reorg_inv, Some(&catalog_context)),
+            Err(datafusion_common::DataFusionError::Plan(message))
+                if message.contains("DATA_REORGANIZATION")
+        ));
+        let mut allowed = catalog_context.clone();
+        allowed
+            .delta
+            .get_or_insert_default()
+            .data_reorganization_allowed = true;
+        validate_snapshot(&snapshot, &reorg_inv, Some(&allowed))?;
+
         // Path-based OPTIMIZE without catalog context is rejected.
         let err = match validate_snapshot(&snapshot, &optimize_inv, None) {
             Err(err) => err,
@@ -579,16 +611,27 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // VACUUM on catalog-managed tables remains unsupported.
-        let err = match validate_snapshot(&snapshot, &vacuum_inv, Some(&catalog_context)) {
-            Err(err) => err,
-            Ok(()) => return internal_err!("expected VACUUM on catalog-managed table to fail"),
-        };
-        assert!(
-            err.to_string()
-                .contains("Delta vacuum is not supported for catalog-managed tables"),
-            "unexpected error: {err}"
-        );
+        let mut granted = catalog_context.clone();
+        granted.delta = Some(DeltaCatalogState {
+            catalog_managed: DeltaCatalogManaged::Yes,
+            data_cleanup_allowed: true,
+            commits: Some(DeltaRatifiedCommits::default()),
+            ..Default::default()
+        });
+        validate_snapshot(&snapshot, &vacuum_inv, Some(&granted))?;
+        for context in [None, Some(&catalog_context), Some(&missing_id)] {
+            assert!(validate_snapshot(&snapshot, &vacuum_inv, context).is_err());
+        }
+        let mut unavailable = granted.clone();
+        unavailable.delta = Some(DeltaCatalogState {
+            catalog_managed: DeltaCatalogManaged::Yes,
+            data_cleanup_allowed: true,
+            commits: None,
+            ..Default::default()
+        });
+        assert!(validate_snapshot(&snapshot, &vacuum_inv, Some(&unavailable)).is_err());
+        granted.table_identity.table_uri = Some("memory:///other/".to_string());
+        assert!(validate_snapshot(&snapshot, &vacuum_inv, Some(&granted)).is_err());
 
         Ok(())
     }

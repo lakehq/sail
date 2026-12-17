@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod execute;
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt::Formatter;
@@ -53,31 +55,23 @@ pub struct RewriteDataFilesPlan {
     removed_data_file_paths: Vec<String>,
     rewritten_data_files_count: i32,
     rewritten_bytes_count: i64,
+    #[serde(default)]
+    partial_progress: Option<PartialProgress>,
+    #[serde(default)]
+    remove_dangling_deletes: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+struct PartialProgress {
+    max_commits: usize,
+    max_failed_commits: usize,
+    // File count and bytes in each consecutive slice of removed_data_file_paths.
+    groups: Vec<(usize, i64)>,
 }
 
 impl RewriteDataFilesPlan {
     pub(crate) fn metadata_root(&self, table_url: &url::Url) -> Option<url::Url> {
         crate::table::metadata_root_on_other_authority(table_url, self.metadata_root.as_deref()?)
-    }
-
-    pub fn expected_snapshot_id(&self) -> Option<i64> {
-        self.expected_snapshot_id
-    }
-
-    pub fn starting_sequence_number(&self) -> Option<i64> {
-        self.starting_sequence_number
-    }
-
-    pub fn removed_data_file_paths(&self) -> &[String] {
-        &self.removed_data_file_paths
-    }
-
-    pub fn rewritten_data_files_count(&self) -> i32 {
-        self.rewritten_data_files_count
-    }
-
-    pub fn rewritten_bytes_count(&self) -> i64 {
-        self.rewritten_bytes_count
     }
 }
 
@@ -145,10 +139,13 @@ impl UserDefinedLogicalNodeCore for RewriteDataFilesScanNode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Educe)]
+#[educe(PartialOrd)]
 pub(crate) struct RewriteDataFilesRunNode {
     pub input: LogicalPlan,
     pub assignments: Vec<Vec<usize>>,
+    #[educe(PartialOrd(ignore))]
+    pub group_schema: Option<DFSchemaRef>,
 }
 
 impl UserDefinedLogicalNodeCore for RewriteDataFilesRunNode {
@@ -159,7 +156,9 @@ impl UserDefinedLogicalNodeCore for RewriteDataFilesRunNode {
         vec![&self.input]
     }
     fn schema(&self) -> &DFSchemaRef {
-        self.input.schema()
+        self.group_schema
+            .as_ref()
+            .unwrap_or_else(|| self.input.schema())
     }
     fn expressions(&self) -> Vec<Expr> {
         vec![]
@@ -182,6 +181,7 @@ impl UserDefinedLogicalNodeCore for RewriteDataFilesRunNode {
         Ok(Self {
             input,
             assignments: self.assignments.clone(),
+            group_schema: self.group_schema.clone(),
         })
     }
 }
@@ -449,6 +449,10 @@ pub(super) async fn plan_rewrite_data_files(
             )
         })
     })?;
+    // The first v3 snapshot assigns IDs even to untouched files. All workers read
+    // the same pinned snapshot, so later batches could not preserve those new IDs.
+    let assign_lineage = preserve_lineage
+        && current_snapshot.is_some_and(|snapshot| snapshot.first_row_id.is_none());
     let plan = RewriteDataFilesPlan {
         metadata_root: Some(table.table_url().to_string()),
         commit_target,
@@ -459,7 +463,24 @@ pub(super) async fn plan_rewrite_data_files(
         starting_sequence_number: (rewrite_options.use_starting_sequence_number
             && !preserve_lineage)
             .then(|| current_snapshot.map_or(0, Snapshot::sequence_number)),
-        removed_data_file_paths: selected_data_file_paths.clone(),
+        removed_data_file_paths: selected_data_file_paths,
+        remove_dangling_deletes: rewrite_options.remove_dangling_deletes,
+        partial_progress: rewrite_options
+            .partial_progress
+            .filter(|_| !groups.is_empty())
+            .map(|(max_commits, max_failed_commits)| PartialProgress {
+                max_commits: if assign_lineage { 1 } else { max_commits },
+                max_failed_commits,
+                groups: groups
+                    .iter()
+                    .map(|group| {
+                        (
+                            group.len(),
+                            group.iter().map(|file| file.size).sum::<u64>() as i64,
+                        )
+                    })
+                    .collect(),
+            }),
         rewritten_data_files_count: i32::try_from(selected_files.len()).map_err(|error| {
             datafusion_common::DataFusionError::Plan(format!(
                 "rewrite_data_files file count overflow: {error}"
@@ -521,6 +542,14 @@ pub(super) async fn plan_rewrite_data_files(
         node: Arc::new(RewriteDataFilesRunNode {
             input: writer,
             assignments,
+            group_schema: plan
+                .partial_progress
+                .as_ref()
+                .map(|_| {
+                    DFSchema::try_from(crate::physical_plan::IcebergRewriteExec::group_schema()?)
+                        .map(Arc::new)
+                })
+                .transpose()?,
         }),
     });
     Ok((runner, plan))
@@ -564,6 +593,8 @@ struct RewriteOptions {
     job_order: RewriteJobOrder,
     use_starting_sequence_number: bool,
     output_spec_id: Option<i32>,
+    partial_progress: Option<(usize, usize)>,
+    remove_dangling_deletes: bool,
 }
 
 /// Only retain fields needed for grouping; manifest column metrics stay out of the driver plan.
@@ -715,12 +746,21 @@ fn rewrite_options(
         option_bool(&options, "remove-dangling-deletes")?.unwrap_or(false);
     let partial_progress_enabled =
         option_bool(&options, "partial-progress.enabled")?.unwrap_or(false);
-    let partial_progress_max_commits = option_u64(&options, "partial-progress.max-commits")?
-        .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+    let progress_limit = |name: &str| {
+        option_i32(&options, name)?
+            .map(|value| {
+                usize::try_from(value).map_err(|_| {
+                    datafusion_common::plan_datafusion_err!(
+                        "Invalid rewrite_data_files option '{name}={value}': must be nonnegative"
+                    )
+                })
+            })
+            .transpose()
+    };
+    let partial_progress_max_commits = progress_limit("partial-progress.max-commits")?
         .unwrap_or(DEFAULT_PARTIAL_PROGRESS_MAX_COMMITS);
-    let _partial_progress_max_failed_commits =
-        option_u64(&options, "partial-progress.max-failed-commits")?
-            .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+    let partial_progress_max_failed_commits =
+        progress_limit("partial-progress.max-failed-commits")?
             .unwrap_or(partial_progress_max_commits);
 
     if max_file_group_size == 0
@@ -756,19 +796,9 @@ fn rewrite_options(
     {
         return plan_err!("Cannot find partition spec with id {spec_id}");
     }
-    if remove_dangling_deletes {
-        return not_impl_err!(
-            "rewrite_data_files option 'remove-dangling-deletes=true' is not implemented yet"
-        );
-    }
-    if partial_progress_enabled {
-        if partial_progress_max_commits == 0 {
-            return plan_err!(
-                "'partial-progress.max-commits' must be > 0 when partial-progress.enabled is true"
-            );
-        }
-        return not_impl_err!(
-            "rewrite_data_files option 'partial-progress.enabled=true' is not implemented yet"
+    if partial_progress_enabled && partial_progress_max_commits == 0 {
+        return plan_err!(
+            "'partial-progress.max-commits' must be > 0 when partial-progress.enabled is true"
         );
     }
     Ok(RewriteOptions {
@@ -786,6 +816,11 @@ fn rewrite_options(
         job_order,
         use_starting_sequence_number,
         output_spec_id,
+        partial_progress: partial_progress_enabled.then_some((
+            partial_progress_max_commits,
+            partial_progress_max_failed_commits,
+        )),
+        remove_dangling_deletes,
     })
 }
 
@@ -1054,6 +1089,8 @@ mod tests {
             job_order: RewriteJobOrder::None,
             use_starting_sequence_number: true,
             output_spec_id: None,
+            partial_progress: None,
+            remove_dangling_deletes: false,
         }
     }
 

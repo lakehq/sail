@@ -8,6 +8,23 @@ use serde::{Deserialize, Serialize};
 use crate::spec::manifest::{DataContentType, DataFile, DataFileFormat};
 use crate::spec::types::values::{Literal, PrimitiveLiteral};
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DeleteFileIdentity {
+    pub(crate) file_path: String,
+    pub(crate) content_offset: Option<i64>,
+    pub(crate) content_size_in_bytes: Option<i64>,
+}
+
+impl DeleteFileIdentity {
+    pub(crate) fn from_data_file(file: &DataFile) -> Self {
+        Self {
+            file_path: file.file_path.clone(),
+            content_offset: file.content_offset,
+            content_size_in_bytes: file.content_size_in_bytes,
+        }
+    }
+}
+
 /// A single delete file, augmented with the sequence number inherited from its
 /// parent manifest entry and the partition-spec-unpartitioned flag resolved from
 /// table metadata.
@@ -258,6 +275,14 @@ impl MatchedDeletes {
 impl DeleteFileIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn files(&self) -> impl Iterator<Item = &DeleteFileRef> {
+        self.global_eq
+            .iter()
+            .chain(self.eq_by_partition.values().flatten())
+            .chain(self.pos_by_partition.values().flatten())
+            .chain(self.pos_by_path.values().flatten())
     }
 
     /// Whether the index contains no delete files.

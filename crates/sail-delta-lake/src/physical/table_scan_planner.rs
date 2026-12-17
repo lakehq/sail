@@ -56,7 +56,10 @@ impl ExtensionPlanner for DeltaPhysicalPlanner {
                     )
                 })
                 .transpose()?;
-            let exec = if node.call.invocation.procedure.name == "optimize" {
+            let exec = if matches!(
+                node.call.invocation.procedure.name.as_str(),
+                "optimize" | "reorg"
+            ) {
                 crate::procedure::optimize::plan(session, node, predicate).await?
             } else {
                 crate::procedure::DeltaMaintenanceExec::try_new(

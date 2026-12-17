@@ -1312,7 +1312,7 @@ async fn cleanup_failure_keeps_confirmed_publication_without_replay() {
         .collect();
     assert_eq!(counts, [0; 6]);
     assert_eq!(
-        *injected.deletes.lock().expect("attempts"),
+        injected.artifact_deletes(&url, 1),
         vec![candidate.clone(); 3]
     );
     assert_eq!(
@@ -1345,8 +1345,8 @@ async fn cleanup_failure_keeps_confirmed_publication_without_replay() {
     );
     assert_eq!(committed.current_snapshot_id, Some(20));
     assert_eq!(committed.table_uuid, metadata.table_uuid);
-    // One metadata publication plus the version hint; no metadata commit replay.
-    assert_eq!(injected.puts.load(Ordering::SeqCst), 2);
+    // One metadata publication, a hint reservation and the version hint.
+    assert_eq!(injected.puts.load(Ordering::SeqCst), 3);
     assert!(matches!(
         injected
             .inner

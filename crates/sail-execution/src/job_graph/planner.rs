@@ -62,7 +62,7 @@ use crate::job_graph::{
     InputMode, JobGraph, JobGraphOptions, OutputDistribution, OutputMode, RangeShuffle, Stage,
     StageBarrier, StageInput, TaskPlacement,
 };
-use crate::plan::{ShuffleConsumption, StageInputExec};
+use crate::plan::{ShuffleConsumption, StageInputExec, requires_eager_shuffle};
 use crate::shuffle::ShuffleBackendKind;
 
 impl JobGraph {
@@ -1035,7 +1035,15 @@ fn plan_job_graph_stages(
         let properties = coalesce.properties().clone();
         let fetch = coalesce.fetch();
         let child = subtree.only_child()?;
-        let shuffled = create_shuffle(child, graph, properties, consumption, scalar_context)?;
+        // A blocking backend would delay every commit until all groups finish.
+        // Rescale gathers the worker streams directly into the single commit task.
+        let shuffled = if matches!(consumption, ShuffleConsumption::Single)
+            && requires_eager_shuffle(child.plan.as_ref())
+        {
+            create_rescale_input(child, 1, graph, scalar_context)?
+        } else {
+            create_shuffle(child, graph, properties, consumption, scalar_context)?
+        };
         if let Some(f) = fetch {
             PlannedSubtree::without_pending_scalar_subquery_expr(Arc::new(GlobalLimitExec::new(
                 shuffled,
@@ -3989,6 +3997,37 @@ mod tests {
                     stage: 0,
                     mode: InputMode::Rescale { partitions },
                 }] if *partitions == output_partitions
+            ));
+        }
+    }
+
+    #[test]
+    fn partial_iceberg_rewrites_pipeline_bounded_groups_on_all_backends() {
+        use sail_iceberg::physical_plan::IcebergRewriteExec;
+
+        let rewrite = IcebergRewriteExec::try_new_with_progress(
+            file_scan(4),
+            vec![vec![0, 2], vec![1, 3]],
+            true,
+        )
+        .unwrap();
+        let gather = Arc::new(CoalescePartitionsExec::new(Arc::new(rewrite)));
+        for options in [
+            flight_shuffle_options(),
+            blocking_shuffle_options(),
+            celeborn_shuffle_options(),
+        ] {
+            let graph = JobGraph::try_new(gather.clone(), options).unwrap();
+            assert_eq!(graph.stages.len(), 2);
+            let writer = &graph.stages[0];
+            assert!(!writer.plan.boundedness().is_unbounded());
+            assert!(matches!(writer.mode, OutputMode::Pipelined));
+            assert!(matches!(
+                graph.stages[1].inputs.as_slice(),
+                [StageInput {
+                    stage: 0,
+                    mode: InputMode::Rescale { partitions: 1 }
+                }]
             ));
         }
     }

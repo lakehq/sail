@@ -24,7 +24,7 @@ The Delta protocol defines separate requirements for readers and writers. Older 
 | --------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Table creation and CTAS                       | :white_check_mark: | SQL and the DataFrame writer APIs. The Memory catalog also supports table replacement. See [Table DDL](#table-ddl).                                                                                           |
 | Snapshot reads, append, and full overwrite    | :white_check_mark: | Both partitioned and non-partitioned tables.                                                                                                                                                                  |
-| Conditional overwrite                         | :white_check_mark: | Use `replaceWhere` or SQL `REPLACE WHERE` for a predicate. Use `replaceUsing` or SQL `REPLACE USING` to match incoming keys. Omit the `partitionOverwriteMode` option with `replaceUsing`.                    |
+| Conditional overwrite                         | :white_check_mark: | Use `replaceWhere` for target filters, `replaceUsing` for incoming keys, or `replaceOn` with `targetAlias` for source and target predicates. SQL supports `REPLACE WHERE`, `REPLACE USING`, and `REPLACE ON`. |
 | Partition clauses on INSERT                   | :white_check_mark: | Static, dynamic, and mixed partition assignments.                                                                                                                                                             |
 | Dynamic partition overwrite                   | :white_check_mark: | `overwritePartitions()`, the `partitionOverwriteMode=dynamic` writer option, or SQL `INSERT OVERWRITE` with dynamic partition overwrite enabled. Cannot be combined with `replaceWhere` or `overwriteSchema`. |
 | Partition pruning and file-statistics pruning | :white_check_mark: | Uses partition values and statistics recorded in the log. MERGE can also prune target files using source keys.                                                                                                |
@@ -142,9 +142,12 @@ See the [batch example](./examples#change-data-feed).
 | `VACUUM FULL`               | :white_check_mark: | FULL-mode file discovery, retention controls, and `DRY RUN`. |
 | `VACUUM LITE`               | :white_check_mark: | Log-based file discovery, retention controls, and `DRY RUN`. |
 | `OPTIMIZE` file compaction  | :white_check_mark: | File compaction with optional partition-column filters.      |
+| `REORG TABLE` with `PURGE`  | :white_check_mark: | Rewrites files containing deleted rows or dropped columns.   |
 | `OPTIMIZE FULL` / `ZORDER`  | :construction:     | —                                                            |
 | `RESTORE`                   | :construction:     | —                                                            |
 | Structured Streaming reads  | :construction:     | —                                                            |
 | Structured Streaming writes | :construction:     | —                                                            |
 
-Maintenance applies to tables without the `catalogManaged` protocol feature. Review `VACUUM ... DRY RUN` before deleting files needed by historical reads.
+For tables with the `catalogManaged` protocol feature, `REORG TABLE` requires the catalog to grant `DATA_REORGANIZATION` permission, and `VACUUM` must use the table name. Both `FULL` and `LITE` require an explicit `DATA_CLEANUP` grant and the latest ratified commits from the catalog, including for `DRY RUN`. A dry run returns candidate paths without changing data, history, or vacuum progress.
+
+Review `VACUUM ... DRY RUN` before deleting files needed by historical reads. Sail rechecks catalog permissions and the table version before each deletion batch. These checks and file deletion are separate operations. Keep the retention period longer than concurrent transactions and avoid restoring expired files during cleanup.

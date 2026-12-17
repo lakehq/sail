@@ -1102,3 +1102,22 @@ Feature: Correlated query results
     Then query result ordered
       | id |
       | 2  |
+
+  Scenario Outline: A correlated <predicate> aggregate groups by the rounded decimal key
+    When query
+      """
+      SELECT o.k FROM VALUES (0.14), (0.15) AS o(k)
+      WHERE <predicate> (
+        SELECT count(*) FROM VALUES (0.145D), (0.15D) AS i(d)
+        WHERE CAST(i.d AS DECIMAL(10, 2)) = o.k
+        HAVING count(*) = 2
+      )
+      """
+    Then query result ordered
+      | k    |
+      | 0.15 |
+
+    Examples:
+      | predicate |
+      | 2 IN      |
+      | EXISTS    |
