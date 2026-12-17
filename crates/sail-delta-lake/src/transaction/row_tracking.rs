@@ -101,7 +101,9 @@ pub(super) fn validate_untracked_files_replaced(
     };
     let supported = supports_row_tracking(protocol);
     let enabled = row_tracking_enabled(metadata.configuration());
+    let suspended = row_tracking_suspended(metadata.configuration());
     let enabling_row_tracking = supported
+        && !suspended
         && (!supports_row_tracking(snapshot.protocol())
             || (enabled && !row_tracking_enabled(snapshot.metadata().configuration())));
     if !enabling_row_tracking {
@@ -346,7 +348,8 @@ pub(crate) fn validate_row_tracking(
     if let Some(snapshot) = read_snapshot
         && !replaces_or_overwrites_table
         // RESTORE can re-enable tracking. validate_untracked_files_replaced still
-        // verifies every file that survives the restore has tracking metadata.
+        // verifies every file that survives the restore has tracking metadata
+        // unless row tracking is suspended.
         && !matches!(operation, DeltaOperation::Restore { .. })
         && supported
         && (!supports_row_tracking(snapshot.protocol())
@@ -520,6 +523,75 @@ mod tests {
             },
         )?;
         assert_eq!(preserved_tag(&actions).as_deref(), Some("true"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn validate_untracked_files_replaced_allows_suspended_row_tracking() -> DeltaResult<()> {
+        use object_store::memory::InMemory;
+        use url::Url;
+
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::snapshot::DeltaSnapshotConfig;
+        use crate::transaction::CommitBuilder;
+
+        let store = Arc::new(InMemory::new());
+        let url =
+            Url::parse("memory:///rt_suspended_validate/").map_err(DeltaError::generic_err)?;
+        let log_store = default_logstore(store.clone(), store, &url, &StorageConfig);
+        let plain_protocol = Protocol::new(1, 2, None, None);
+        let plain_metadata = test_metadata(&[])?;
+
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(plain_protocol.clone()),
+                CommitAction::Metadata(plain_metadata.clone()),
+                CommitAction::Add(add_file("shared.parquet", 3)),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: url.to_string(),
+                    protocol: Box::new(plain_protocol),
+                    metadata: Box::new(plain_metadata),
+                },
+            )
+            .await?;
+
+        let snapshot = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                None,
+                None,
+            )
+            .await?,
+        );
+        let rt_protocol = row_tracking_protocol();
+        let suspended_metadata = test_metadata(&[
+            (ENABLE_ROW_TRACKING_KEY, "false"),
+            (ROW_TRACKING_SUSPENDED_KEY, "true"),
+            (MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, "_rid"),
+            (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY, "_rcv"),
+        ])?;
+        validate_untracked_files_replaced(Some(&snapshot), &[], &rt_protocol, &suspended_metadata)?;
+
+        let active_metadata = test_metadata(&[
+            (ENABLE_ROW_TRACKING_KEY, "true"),
+            (MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, "_rid"),
+            (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY, "_rcv"),
+        ])?;
+        let err =
+            validate_untracked_files_replaced(Some(&snapshot), &[], &rt_protocol, &active_metadata)
+                .err()
+                .ok_or_else(|| DeltaError::generic("expected untracked files error"))?;
+        assert!(
+            err.to_string()
+                .contains("active files without row tracking remain"),
+            "{err}"
+        );
         Ok(())
     }
 }

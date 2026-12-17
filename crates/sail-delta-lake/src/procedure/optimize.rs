@@ -229,7 +229,13 @@ pub(crate) async fn plan(
     let candidates = select_files(&snapshot, filter.as_ref())?;
     let considered = candidates.len();
     let candidates = if let Some(drop) = &drop {
-        drop.rewrite_candidates(candidates)
+        let candidates = drop
+            .rewrite_candidates(session, &snapshot, &log_store, candidates)
+            .await?;
+        if candidates.is_empty() {
+            return DeltaMaintenanceExec::try_new(node.call.clone(), node.options.clone(), filter);
+        }
+        candidates
     } else if purge {
         super::reorg::files_to_purge(session, &snapshot, &log_store, candidates).await?
     } else {

@@ -422,3 +422,167 @@ def test_restore_mixed_row_tracking_and_data_changes_with_cdf(spark, tmp_path, d
     assert _tree(tmp_path) == before
     expected = [(1,), (2,), (4,)] if deletion_vectors else [(1,), (2,), (3,), (4,)]
     assert spark.sql(f"SELECT id FROM {table} ORDER BY id").collect() == expected
+
+
+@pytest.mark.parametrize("after_drop_append", [False, True], ids=["unchanged-files", "with-extra-file"])
+def test_restore_unbackfill_version_after_dropping_row_tracking(spark, tmp_path, after_drop_append):
+    table = _create(spark, tmp_path, "'delta.enableRowTracking'='true'")
+    query = f"SELECT id, _metadata.row_id, _metadata.row_commit_version FROM {table} ORDER BY id"
+    original = spark.sql(query).collect()
+    spark.sql(f"ALTER TABLE {table} DROP FEATURE rowTracking")
+    commits = _commits(tmp_path)
+    [unbackfill_version] = [
+        v
+        for v, actions in commits.items()
+        if any(a.get("commitInfo", {}).get("operation") == "ROW TRACKING UNBACKFILL" for a in actions)
+    ]
+    if after_drop_append:
+        spark.sql(f"INSERT INTO {table} VALUES (4)")
+
+    spark.sql(f"RESTORE TABLE {table} TO VERSION AS OF {unbackfill_version}")
+    assert "rowTracking" in _effective(tmp_path, "protocol")["writerFeatures"]
+    config = _effective(tmp_path, "metaData")["configuration"]
+    assert config["delta.rowTrackingSuspended"] == "true"
+    assert config["delta.enableRowTracking"] == "false"
+    assert all(not hasattr(a, "baseRowId") for a in _active_files(tmp_path))
+    assert spark.sql(f"SELECT id FROM {table} ORDER BY id").collect() == [(1,), (2,), (3,)]
+
+    # Writes while suspended stay untracked, and row tracking can still be dropped again
+    # or restored back to the original tracked version.
+    spark.sql(f"INSERT INTO {table} VALUES (5)")
+    assert all(not hasattr(a, "baseRowId") for a in _active_files(tmp_path))
+    assert spark.sql(f"SELECT id FROM {table} ORDER BY id").collect() == [(1,), (2,), (3,), (5,)]
+
+    spark.sql(f"RESTORE TABLE {table} TO VERSION AS OF 1")
+    assert spark.sql(query).collect() == original
+
+    spark.sql(f"RESTORE TABLE {table} TO VERSION AS OF {unbackfill_version}")
+    spark.sql(f"ALTER TABLE {table} DROP FEATURE rowTracking")
+    _check_drop(tmp_path, "rowTracking")
+    assert spark.sql(f"SELECT id FROM {table} ORDER BY id").collect() == [(1,), (2,), (3,)]
+
+
+def test_drop_type_widening_rewrites_only_incompatible_files(spark, tmp_path):
+    table = "drop_tw_selective"
+    path = tmp_path / "table"
+    location = escape_sql_string_literal(str(path))
+    spark.sql(
+        f"CREATE TABLE {table} ("
+        "id BIGINT, n INT, d DECIMAL(5, 2), s STRUCT<x: INT>, arr ARRAY<INT>, m MAP<STRING, INT>"
+        f") USING delta LOCATION '{location}' TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+    )
+    try:
+        spark.sql(
+            f"INSERT INTO {table} VALUES "
+            "(1, 10, CAST(1.25 AS DECIMAL(5, 2)), named_struct('x', 7), array(1, 2), map('k', 3))"
+        )
+        [old_file] = _active_files(path)
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN n TYPE BIGINT")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN d TYPE DECIMAL(10, 2)")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.x TYPE BIGINT")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN arr.element TYPE BIGINT")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN m.value TYPE BIGINT")
+        spark.sql(
+            f"INSERT INTO {table} VALUES "
+            "(2, 20, CAST(2.50 AS DECIMAL(10, 2)), named_struct('x', 8), array(4, 5), map('k', 6))"
+        )
+        [new_file] = [f for f in _active_files(path) if f.path != old_file.path]
+
+        spark.sql(f"ALTER TABLE {table} DROP FEATURE typeWidening")
+        _check_barriers(path, "typeWidening")
+        assert "delta.typeChanges" not in _effective(path, "metaData")["schemaString"]
+
+        active = _active_files(path)
+        active_paths = {f.path for f in active}
+        assert new_file.path in active_paths
+        assert old_file.path not in active_paths
+        assert len(active) == 2
+        for f in active:
+            arrow_schema = pq.ParquetFile(path / unquote(f.path)).schema_arrow
+            assert arrow_schema.field("n").type.bit_width == 64
+            assert (arrow_schema.field("d").type.precision, arrow_schema.field("d").type.scale) == (10, 2)
+            assert arrow_schema.field("s").type.field("x").type.bit_width == 64
+        rows = spark.sql(f"SELECT id, n, CAST(d AS DOUBLE), s.x, arr, m FROM {table} ORDER BY id").collect()
+        assert rows == [
+            (1, 10, 1.25, 7, [1, 2], {"k": 3}),
+            (2, 20, 2.5, 8, [4, 5], {"k": 6}),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("scenario", ["appended-after-widening", "rewritten-before-drop", "truncate-history"])
+def test_drop_type_widening_metadata_only_when_files_already_widened(spark, tmp_path, scenario):
+    table = f"drop_tw_meta_{scenario.replace('-', '_')}"
+    path = tmp_path / "table"
+    location = escape_sql_string_literal(str(path))
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, n INT) USING delta LOCATION '{location}' "
+        "TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+    )
+    try:
+        if scenario == "rewritten-before-drop":
+            spark.sql(f"INSERT INTO {table} VALUES (1, 10)")
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN n TYPE BIGINT")
+            spark.sql(f"INSERT OVERWRITE {table} VALUES (1, 10), (2, 20)")
+        else:
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN n TYPE BIGINT")
+            spark.sql(f"INSERT INTO {table} VALUES (1, 10), (2, 20)")
+
+        assert "delta.typeChanges" in _effective(path, "metaData")["schemaString"]
+        files_before = {f.path: f.size for f in _active_files(path)}
+        version_before = max(_commits(path))
+
+        if scenario == "truncate-history":
+            with pytest.raises(Exception, match="DELTA_FEATURE_DROP_WAIT_FOR_RETENTION_PERIOD"):
+                spark.sql(f"ALTER TABLE {table} DROP FEATURE typeWidening TRUNCATE HISTORY").collect()
+            _age_log(path)
+            spark.sql(f"ALTER TABLE {table} DROP FEATURE typeWidening TRUNCATE HISTORY")
+            _check_drop(path, "typeWidening", truncate=True)
+            last_cp = json.loads((path / "_delta_log" / "_last_checkpoint").read_text())["version"]
+            cp_rows = pq.ParquetFile(path / "_delta_log" / f"{last_cp:020}.checkpoint.parquet").read().to_pylist()
+            cp_files = {row["add"]["path"]: row["add"]["size"] for row in cp_rows if row.get("add")}
+            assert cp_files == files_before
+        else:
+            spark.sql(f"ALTER TABLE {table} DROP FEATURE typeWidening")
+            _check_barriers(path, "typeWidening")
+            assert {f.path: f.size for f in _active_files(path)} == files_before
+
+        assert "delta.typeChanges" not in _effective(path, "metaData")["schemaString"]
+        # No data file should be added or removed during metadata-only cleanup.
+        for v, actions in _commits(path).items():
+            if v > version_before:
+                assert not any("add" in a or "remove" in a for a in actions)
+
+        spark.sql(f"INSERT INTO {table} VALUES (3, 30)")
+        assert spark.sql(f"SELECT id, n FROM {table} ORDER BY id").collect() == [(1, 10), (2, 20), (3, 30)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("mode", ["name", "id"])
+def test_drop_type_widening_selective_rewrite_with_column_mapping(spark, tmp_path, mode):
+    table = f"drop_tw_cm_{mode}"
+    path = tmp_path / "table"
+    location = escape_sql_string_literal(str(path))
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, n INT) USING delta LOCATION '{location}' "
+        f"TBLPROPERTIES ('delta.columnMapping.mode'='{mode}', 'delta.enableTypeWidening'='true')"
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 10)")
+        [old_file] = _active_files(path)
+        spark.sql(f"ALTER TABLE {table} RENAME COLUMN n TO amount")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN amount TYPE BIGINT")
+        spark.sql(f"INSERT INTO {table} VALUES (2, 20)")
+        [new_file] = [f for f in _active_files(path) if f.path != old_file.path]
+
+        spark.sql(f"ALTER TABLE {table} DROP FEATURE typeWidening")
+        _check_barriers(path, "typeWidening")
+        assert "delta.typeChanges" not in _effective(path, "metaData")["schemaString"]
+        active_paths = {f.path for f in _active_files(path)}
+        assert new_file.path in active_paths
+        assert old_file.path not in active_paths
+        assert spark.sql(f"SELECT id, amount FROM {table} ORDER BY id").collect() == [(1, 10), (2, 20)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

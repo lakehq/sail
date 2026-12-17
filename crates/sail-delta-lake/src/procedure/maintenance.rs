@@ -324,6 +324,7 @@ async fn execute(
     match call.invocation.procedure.name.as_str() {
         "drop_feature" if optimize.is_none() => {
             super::drop_feature::execute(
+                &session,
                 snapshot,
                 log_store,
                 &call.invocation,
@@ -346,6 +347,7 @@ async fn execute(
             }
             if call.invocation.procedure.name == "drop_feature" {
                 return super::drop_feature::execute(
+                    &session,
                     snapshot,
                     log_store,
                     &call.invocation,

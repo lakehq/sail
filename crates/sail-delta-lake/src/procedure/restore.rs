@@ -124,7 +124,8 @@ pub(super) async fn execute(
 
     let tracked_target = target_snapshot
         .protocol()
-        .supports_writer_feature(&crate::spec::TableFeature::RowTracking);
+        .supports_writer_feature(&crate::spec::TableFeature::RowTracking)
+        && !crate::spec::row_tracking_suspended(target_snapshot.metadata().configuration());
     let operation = DeltaOperation::Restore {
         version,
         timestamp,

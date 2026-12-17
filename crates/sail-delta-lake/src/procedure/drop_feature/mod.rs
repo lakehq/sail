@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use datafusion::arrow::array::RecordBatch;
+use datafusion::catalog::Session;
 use datafusion::common::{Result, internal_err, plan_err};
 use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
@@ -137,11 +138,25 @@ impl DropFeature {
         })
     }
 
-    pub(super) fn rewrite_candidates(&self, mut candidates: Vec<Add>) -> Vec<Add> {
-        if self.feature == TableFeature::DeletionVectors {
-            candidates.retain(|file| file.deletion_vector.is_some());
+    pub(super) async fn rewrite_candidates(
+        &self,
+        session: &dyn Session,
+        snapshot: &DeltaSnapshot,
+        log_store: &LogStoreRef,
+        mut candidates: Vec<Add>,
+    ) -> Result<Vec<Add>> {
+        match self.feature {
+            TableFeature::DeletionVectors => {
+                candidates.retain(|file| file.deletion_vector.is_some());
+                Ok(candidates)
+            }
+            TableFeature::ColumnMapping => Ok(candidates),
+            TableFeature::TypeWidening | TableFeature::TypeWideningPreview => {
+                super::reorg::files_with_different_types(session, snapshot, log_store, candidates)
+                    .await
+            }
+            _ => Ok(vec![]),
         }
-        candidates
     }
 
     pub(super) fn prepare_writer(
@@ -509,6 +524,7 @@ impl Downgrade {
 }
 
 pub(super) async fn execute(
+    session: &dyn Session,
     snapshot: Arc<DeltaSnapshot>,
     log: LogStoreRef,
     invocation: &LakeProcedureInvocation,
@@ -516,20 +532,32 @@ pub(super) async fn execute(
     rewrite: Option<(optimize::DeltaOptimizePlan, Vec<Add>)>,
 ) -> Result<RecordBatch> {
     let drop = DropFeature::validate(&snapshot, invocation)?;
-    if drop.needs_rewrite(&snapshot)? != rewrite.is_some() {
-        return plan_err!("Delta DROP FEATURE rewrite requirements changed after planning");
-    }
-    let actions = if let Some((plan, added)) = rewrite {
-        let mut expected = drop.rewrite_candidates(snapshot.adds().to_vec());
-        let mut actual = plan.removed;
-        expected.sort_by(|a, b| a.path.cmp(&b.path));
-        actual.sort_by(|a, b| a.path.cmp(&b.path));
-        if expected != actual {
-            return internal_err!("Incomplete Delta DROP FEATURE rewrite plan");
-        }
-        optimize::rewrite_actions(&actual, &added, Utc::now().timestamp_millis())
+    let expected = if drop.needs_rewrite(&snapshot)? {
+        drop.rewrite_candidates(session, &snapshot, &log, snapshot.adds().to_vec())
+            .await?
     } else {
         vec![]
+    };
+    let actions = match rewrite {
+        Some((plan, added)) => {
+            if expected.is_empty() {
+                return plan_err!("Delta DROP FEATURE rewrite requirements changed after planning");
+            }
+            let mut expected = expected;
+            let mut actual = plan.removed;
+            expected.sort_by(|a, b| a.path.cmp(&b.path));
+            actual.sort_by(|a, b| a.path.cmp(&b.path));
+            if expected != actual {
+                return internal_err!("Incomplete Delta DROP FEATURE rewrite plan");
+            }
+            optimize::rewrite_actions(&actual, &added, Utc::now().timestamp_millis())
+        }
+        None => {
+            if !expected.is_empty() {
+                return plan_err!("Delta DROP FEATURE rewrite requirements changed after planning");
+            }
+            vec![]
+        }
     };
     // Even a retention error may follow committed cleanup. A task retry would
     // execute a second DROP FEATURE and lose the first command's result.
