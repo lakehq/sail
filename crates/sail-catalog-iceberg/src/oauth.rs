@@ -420,32 +420,29 @@ fn form_urlencoded_decode(raw: &str) -> String {
         .into_owned()
 }
 
-fn can_safely_scrub_raw_secret(raw: &str) -> bool {
-    if raw.is_empty() {
-        return true;
-    }
-    if SensitiveSecret::standalone(raw).is_none() {
+fn can_safely_scrub_candidate(value: &str) -> bool {
+    value.is_empty() || SensitiveSecret::standalone(value).is_some()
+}
+
+fn can_safely_scrub_raw_and_decoded(raw: &str) -> bool {
+    if !can_safely_scrub_candidate(raw) {
         return false;
     }
-    if let Ok(decoded) = percent_decode_str(raw).decode_utf8()
-        && !decoded.is_empty()
-        && SensitiveSecret::standalone(decoded.as_ref()).is_none()
-    {
-        return false;
-    }
-    let trimmed = raw.trim();
-    if !trimmed.is_empty() && trimmed != raw {
-        if SensitiveSecret::standalone(trimmed).is_none() {
+    if let Ok(decoded) = percent_decode_str(raw).decode_utf8() {
+        if !can_safely_scrub_candidate(decoded.as_ref()) {
             return false;
         }
-        if let Ok(decoded) = percent_decode_str(trimmed).decode_utf8()
-            && !decoded.is_empty()
-            && SensitiveSecret::standalone(decoded.as_ref()).is_none()
-        {
+        if !can_safely_scrub_candidate(decoded.trim()) {
             return false;
         }
     }
     true
+}
+
+fn can_safely_scrub_raw_secret(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    can_safely_scrub_raw_and_decoded(raw)
+        && (trimmed == raw || can_safely_scrub_raw_and_decoded(trimmed))
 }
 
 fn can_safely_scrub_url_secrets(endpoint: &str) -> bool {
@@ -473,7 +470,9 @@ fn can_safely_scrub_url_secrets(endpoint: &str) -> bool {
                 return false;
             }
             let form_decoded = form_urlencoded_decode(raw_val);
-            if !form_decoded.is_empty() && SensitiveSecret::standalone(&form_decoded).is_none() {
+            if !can_safely_scrub_candidate(&form_decoded)
+                || !can_safely_scrub_candidate(form_decoded.trim())
+            {
                 return false;
             }
         }
@@ -1263,6 +1262,7 @@ mod tests {
         for (endpoint, raw_secret, echoed) in [
             ("/padded-short", " Q9x ", "Q9x"),
             ("/encoded-short", "%51%39%78", "Q9x"),
+            ("/encoded-padded-short", "%20Q9x%20", "Q9x"),
         ] {
             let echoed_owned = echoed.to_string();
             Mock::given(method("POST"))
@@ -1318,28 +1318,63 @@ mod tests {
             "unexpected error: {err:?}"
         );
 
-        // Short sensitive query parameter vs benign short query parameter.
+        // Short sensitive query parameters (raw and form-decoded/trimmed) vs benign short query parameter.
+        for (endpoint, query) in [
+            ("/short-query-secret", "api_key=Q9x"),
+            ("/short-query-plus-padded", "api_key=+Q9x+"),
+            ("/short-query-pct-padded", "api_key=%20Q9x%20"),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "error": "invalid_request",
+                    "error_description": "Bad key Q9x"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let credentials = OAuthCatalogCredentials::try_new(test_options(format!(
+                "{}{endpoint}?{query}",
+                server.uri()
+            )))
+            .unwrap();
+            let err = credentials.retrieve().await.unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    CatalogError::InvalidArgument(msg)
+                        if msg == "OAuth token request failed with status 400 Bad Request"
+                            && !msg.contains("Q9x")
+                ),
+                "unexpected error for {endpoint}: {err:?}"
+            );
+        }
+
+        // Longer secrets whose percent-decoded or form-decoded trimmed form is >= 4 bytes are scrubbed.
         Mock::given(method("POST"))
-            .and(path("/short-query-secret"))
+            .and(path("/encoded-padded-long"))
             .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
-                "error": "invalid_request",
-                "error_description": "Bad key Q9x"
+                "error": "invalid_client",
+                "error_description": "Rejected secret123 and querykey9"
             })))
             .expect(1)
             .mount(&server)
             .await;
-        let credentials = OAuthCatalogCredentials::try_new(test_options(format!(
-            "{}/short-query-secret?api_key=Q9x",
+        let mut options = test_options(format!(
+            "{}/encoded-padded-long?api_key=+querykey9+",
             server.uri()
-        )))
-        .unwrap();
+        ));
+        options.client_secret = SecretString::from("%20secret123%20".to_string());
+        let credentials = OAuthCatalogCredentials::try_new(options).unwrap();
         let err = credentials.retrieve().await.unwrap_err();
         assert!(
             matches!(
                 &err,
                 CatalogError::InvalidArgument(msg)
-                    if msg == "OAuth token request failed with status 400 Bad Request"
-                        && !msg.contains("Q9x")
+                    if msg.contains("invalid_client")
+                        && msg.contains(REDACTED)
+                        && !msg.contains("secret123")
+                        && !msg.contains("querykey9")
             ),
             "unexpected error: {err:?}"
         );

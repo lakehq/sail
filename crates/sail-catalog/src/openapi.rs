@@ -520,6 +520,10 @@ fn push_raw_and_decoded_secret(raw: &str, secrets: &mut Vec<SensitiveSecret>) {
         && decoded.as_ref() != raw
     {
         push_standalone(decoded.as_ref(), secrets);
+        let decoded_trimmed = decoded.trim();
+        if !decoded_trimmed.is_empty() && decoded_trimmed != decoded.as_ref() {
+            push_standalone(decoded_trimmed, secrets);
+        }
     }
 }
 
@@ -568,6 +572,10 @@ fn collect_url_secrets_into(url: &Url, secrets: &mut Vec<SensitiveSecret>) {
             let form_decoded = form_urlencoded_decode(raw_val);
             if form_decoded != raw_val {
                 push_standalone(&form_decoded, secrets);
+                let form_trimmed = form_decoded.trim();
+                if !form_trimmed.is_empty() && form_trimmed != form_decoded {
+                    push_standalone(form_trimmed, secrets);
+                }
             }
             if key_decoded.eq_ignore_ascii_case("x-amz-credential")
                 || key_decoded.eq_ignore_ascii_case("x-goog-credential")
