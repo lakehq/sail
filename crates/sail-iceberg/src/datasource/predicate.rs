@@ -477,14 +477,11 @@ fn source_field<'a>(
 ) -> Option<&'a crate::spec::types::NestedFieldRef> {
     match expr {
         Expr::Alias(alias) => source_field(schema, &alias.expr),
-        Expr::Column(column) => schema
-            .as_struct()
-            .field_by_name(&column.name)
-            .or_else(|| {
-                schema
-                    .field_by_name(&column.name)
-                    .filter(|field| schema.field_path_by_id(field.id).is_some())
-            }),
+        Expr::Column(column) => schema.as_struct().field_by_name(&column.name).or_else(|| {
+            schema
+                .field_by_name(&column.name)
+                .filter(|field| schema.field_path_by_id(field.id).is_some())
+        }),
         Expr::ScalarFunction(function) if function.func.inner().is::<GetFieldFunc>() => {
             let [parent, field_names @ ..] = function.args.as_slice() else {
                 return None;

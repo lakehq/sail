@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import threading
+import urllib.parse
 from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pyarrow as pa
@@ -15,6 +18,7 @@ from pyiceberg.typedef import Record
 from pyiceberg.types import IntegerType, LongType, NestedField, StringType
 from pyspark.sql import functions as F  # noqa: N812
 
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.iceberg.test_iceberg_equality_delete import (
     _append_equality_delete_snapshot,
@@ -1145,3 +1149,177 @@ def test_iceberg_dynamic_overwrite_option_preserves_other_partitions(spark, tmp_
         assert original_files & _live_data_file_paths(location)
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_iceberg_rest_nested_partition_sort_identifier_and_void_transforms(tmp_path):
+    table_dir = tmp_path / "nested_rest"
+    meta_dir = table_dir / "metadata"
+    meta_dir.mkdir(parents=True)
+    metadata = {
+        "format-version": 2,
+        "table-uuid": "11111111-1111-1111-1111-111111111111",
+        "location": table_dir.as_uri(),
+        "last-sequence-number": 0,
+        "last-updated-ms": 1700000000000,
+        "last-column-id": 5,
+        "current-schema-id": 0,
+        "schemas": [
+            {
+                "type": "struct",
+                "schema-id": 0,
+                "identifier-field-ids": [1, 4],
+                "fields": [
+                    {"id": 1, "name": "id", "required": True, "type": "int"},
+                    {
+                        "id": 2,
+                        "name": "s",
+                        "required": True,
+                        "type": {
+                            "type": "struct",
+                            "fields": [
+                                {
+                                    "id": 3,
+                                    "name": "inner",
+                                    "required": True,
+                                    "type": {
+                                        "type": "struct",
+                                        "fields": [
+                                            {"id": 4, "name": "b", "required": True, "type": "string"},
+                                            {"id": 5, "name": "flag", "required": False, "type": "boolean"},
+                                        ],
+                                    },
+                                }
+                            ],
+                        },
+                    },
+                ],
+            }
+        ],
+        "default-spec-id": 1,
+        "partition-specs": [
+            {
+                "spec-id": 1,
+                "fields": [
+                    {"source-id": 99, "field-id": 1000, "name": "dropped_col", "transform": "void"},
+                    {"source-id": 4, "field-id": 1001, "name": "s.inner.b", "transform": "identity"},
+                ],
+            }
+        ],
+        "last-partition-id": 1001,
+        "default-sort-order-id": 1,
+        "sort-orders": [
+            {"order-id": 0, "fields": []},
+            {
+                "order-id": 1,
+                "fields": [{"source-id": 4, "transform": "identity", "direction": "desc", "null-order": "nulls-last"}],
+            },
+        ],
+        "properties": {},
+        "snapshots": [],
+        "snapshot-log": [],
+        "metadata-log": [],
+    }
+    meta_path = meta_dir / "v1.metadata.json"
+    meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+    state = {"metadata": metadata, "location": meta_path.as_uri()}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            pass
+
+        def _send(self, code: int, payload: dict) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/v1/config":
+                return self._send(200, {"defaults": {}, "overrides": {}})
+            if path == "/v1/namespaces":
+                return self._send(200, {"namespaces": [["db1"]]})
+            if path == "/v1/namespaces/db1":
+                return self._send(200, {"namespace": ["db1"], "properties": {}})
+            if path.startswith("/v1/namespaces/db1/tables/"):
+                name = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+                if name == "nested_tbl":
+                    return self._send(
+                        200,
+                        {"metadata-location": state["location"], "metadata": state["metadata"]},
+                    )
+            return self._send(
+                404,
+                {"error": {"message": f"not found: {path}", "type": "NoSuchTableException", "code": 404}},
+            )
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            req = json.loads(raw) if raw else {}
+            if path.startswith("/v1/namespaces/db1/tables/"):
+                name = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+                if name == "nested_tbl":
+                    meta = state["metadata"]
+                    for upd in req.get("updates", []):
+                        action = upd.get("action")
+                        if action == "add-snapshot":
+                            meta["snapshots"].append(upd["snapshot"])
+                            meta["last-sequence-number"] = upd["snapshot"].get("sequence-number", 1)
+                        elif action == "set-snapshot-ref":
+                            meta["current-snapshot-id"] = upd["snapshot-id"]
+                    ver = len(meta["snapshots"]) + 1
+                    next_path = meta_dir / f"v{ver}.metadata.json"
+                    next_path.write_text(json.dumps(meta), encoding="utf-8")
+                    state["location"] = next_path.as_uri()
+                    return self._send(
+                        200,
+                        {"metadata-location": state["location"], "metadata": meta},
+                    )
+            return self._send(
+                404,
+                {"error": {"message": f"not found: {path}", "type": "NoSuchTableException", "code": 404}},
+            )
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        envs = {
+            "SAIL_CATALOG__LIST": f'[{{name="rest", type="iceberg-rest", uri="http://127.0.0.1:{port}"}}]',
+            "SAIL_CATALOG__DEFAULT_CATALOG": "rest",
+        }
+        with spark_connect_server(envs=envs) as handle, spark_session_factory(handle.remote) as sessions:
+            spark = sessions.create()
+            assert spark.sql("SELECT * FROM rest.db1.nested_tbl").collect() == []
+
+            desc = {row[0]: row[1] for row in spark.sql("DESCRIBE EXTENDED rest.db1.nested_tbl").collect()}
+            assert desc["id"] == "int"
+            assert desc["s"] == "struct<inner:struct<b:string,flag:boolean>>"
+            props = desc.get("Table Properties", "")
+            assert "metadata.default-spec-id=1" in props
+            assert "metadata.default-sort-order-id=1" in props
+
+            spark.sql(
+                """
+                INSERT INTO rest.db1.nested_tbl VALUES
+                  (1, named_struct('inner', named_struct('b', 'x', 'flag', true))),
+                  (2, named_struct('inner', named_struct('b', 'y', 'flag', false)))
+                """
+            )
+            spark.sql("SELECT 3 AS id, named_struct('inner', named_struct('b', 'x', 'flag', false)) AS s").writeTo(
+                "rest.db1.nested_tbl"
+            ).overwrite(F.col("s.inner.b") == "x")
+
+            rows = [
+                (row.id, row.s.inner.b, row.s.inner.flag)
+                for row in spark.sql("SELECT id, s FROM rest.db1.nested_tbl ORDER BY id").collect()
+            ]
+            assert rows == [(2, "y", False), (3, "x", False)]
+    finally:
+        server.shutdown()
+        server.server_close()
