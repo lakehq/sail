@@ -64,7 +64,7 @@ use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::cast::cast_struct_positionally;
-use crate::resolver::query::visit_expression;
+use crate::resolver::query::visit_expression_with_lambda_scope;
 use crate::resolver::state::PlanResolverState;
 use crate::shared_cte::exists_in_plan_or_cte_definitions;
 
@@ -2173,10 +2173,35 @@ impl PlanResolver<'_> {
                 {
                     schema = schema.replace_qualifier(TableReference::bare(alias));
                 }
+                let schema = Arc::new(schema);
                 let expr = self
-                    .resolve_expression(condition.expr, &Arc::new(schema), state)
+                    .resolve_expression(condition.expr, &schema, state)
                     .await?;
                 self.validate_row_level_condition("OVERWRITE", &expr)?;
+                // Delta uses the predicate for both incoming checks and existing rows.
+                // Apply the session's coercions once before those branches are built.
+                let expr = if format.eq_ignore_ascii_case("delta") {
+                    let plan = LogicalPlanBuilder::from(LogicalPlan::EmptyRelation(
+                        datafusion_expr::EmptyRelation {
+                            produce_one_row: false,
+                            schema,
+                        },
+                    ))
+                    .filter(expr)?
+                    .build()?;
+                    let session = self.ctx.state();
+                    let analyzed = session.analyzer().execute_and_check(
+                        plan,
+                        session.config_options().as_ref(),
+                        |_, _| {},
+                    )?;
+                    let LogicalPlan::Filter(filter) = analyzed else {
+                        return Err(PlanError::internal("expected Delta overwrite filter"));
+                    };
+                    filter.predicate
+                } else {
+                    expr
+                };
                 let expr = unnormalize_col(expr);
                 let expr = self.rewrite_expression_for_external_schema(expr, state)?;
                 Ok(SinkMode::OverwriteIf {
@@ -3903,8 +3928,10 @@ impl PlanResolver<'_> {
         };
         let mut names = vec![];
         let mut data_filter = false;
-        visit_expression(&expr, &mut |expr| match expr {
-            Expr::UnresolvedAttribute { name, .. } => match name.parts() {
+        visit_expression_with_lambda_scope(&expr, false, &mut |expr, in_lambda| match expr {
+            // Spark parses all names in lambda bodies as unresolved lambda variables.
+            // They do not contribute attribute references before lambda binding.
+            Expr::UnresolvedAttribute { name, .. } if !in_lambda => match name.parts() {
                 [column] => names.push(column.as_ref().to_owned()),
                 [alias, column] if matches_alias(alias.as_ref()) => {
                     names.push(column.as_ref().to_owned())

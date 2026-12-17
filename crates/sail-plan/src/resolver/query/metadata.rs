@@ -363,9 +363,18 @@ pub(in crate::resolver) fn visit_expression(
     expr: &spec::Expr,
     visit: &mut impl FnMut(&spec::Expr),
 ) {
+    visit_expression_with_lambda_scope(expr, false, &mut |expr, _| visit(expr));
+}
+
+pub(in crate::resolver) fn visit_expression_with_lambda_scope(
+    expr: &spec::Expr,
+    in_lambda: bool,
+    visit: &mut impl FnMut(&spec::Expr, bool),
+) {
     use spec::Expr;
-    visit(expr);
-    let mut child = |expr: &spec::Expr| visit_expression(expr, visit);
+    visit(expr, in_lambda);
+    let in_lambda = in_lambda || matches!(expr, Expr::LambdaFunction { .. });
+    let mut child = |expr: &spec::Expr| visit_expression_with_lambda_scope(expr, in_lambda, visit);
     match expr {
         Expr::UnresolvedAttribute { .. } => {}
         Expr::Alias { expr, .. }

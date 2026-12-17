@@ -394,6 +394,24 @@ def test_cdf_layout_rewrite_unchanged_schema_options(spark, tmp_path, named, par
             spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.parametrize("mapping", ["name", "id"])
+def test_cdf_layout_overwrite_schema_column_mapping(spark, tmp_path, mapping):
+    path = tmp_path / "layout_mapped"
+    source = spark.createDataFrame([(1, (2,))], "id INT, s STRUCT<k: INT>")
+    source.write.format("delta").option("delta.columnMapping.mode", mapping).save(str(path))
+    before = {f: f.read_bytes() for f in path.rglob("*") if f.is_file()}
+    # Delta Spark 4.5 drops mapping metadata from the proposed overwrite schema only.
+    with pytest.raises(Exception, match="DELTA_DATA_CHANGE_FALSE"):
+        source.write.format("delta").mode("overwrite").options(dataChange=False, overwriteSchema=True).save(str(path))
+    assert {f: f.read_bytes() for f in path.rglob("*") if f.is_file()} == before
+
+    source.write.format("delta").mode("overwrite").options(dataChange=False, mergeSchema=True).save(str(path))
+    actions = _actions(path, 1)
+    assert {key for action in actions for key in action} == {"commitInfo", "add", "remove"}
+    assert all(action[key]["dataChange"] is False for action in actions for key in action)
+    assert spark.read.format("delta").load(str(path)).collect() == [(1, (2,))]
+
+
 @pytest.mark.parametrize("named", [False, True], ids=["path", "named"])
 def test_cdf_layout_overwrite_schema_field_metadata(spark, tmp_path, named):
     path = tmp_path / "layout_metadata"
@@ -718,7 +736,17 @@ def test_cdf_layout_append_predicate_references(spark, tmp_path, named):
         ).saveAsTable(table)
         before = {f: f.read_bytes() for f in path.rglob("*") if f.is_file()}
         spark.conf.set(key, True)
-        for predicate in ["T.p = 2", "t.P = 2", "t.t.p = 2", "p IN (SELECT 2)", "EXISTS (SELECT 1)", "p = (SELECT 2)"]:
+        for predicate in [
+            "T.p = 2",
+            "t.P = 2",
+            "t.t.p = 2",
+            "p IN (SELECT 2)",
+            "EXISTS (SELECT 1)",
+            "p = (SELECT 2)",
+            "exists(array(id), x -> x = 1)",
+            "exists(array(p), x -> x = 1) AND x = 1",
+            "exists(array(p), x -> x = (SELECT 1))",
+        ]:
             with pytest.raises(Exception, match="DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET"):
                 append(predicate)
             assert {f: f.read_bytes() for f in path.rglob("*") if f.is_file()} == before
@@ -726,7 +754,9 @@ def test_cdf_layout_append_predicate_references(spark, tmp_path, named):
         # Delta Spark 4.5.0 checks the references but never evaluates the predicate on append.
         spark.conf.set(key, False)
         append("abs(T.P) = 99")
-        assert spark.table(table).collect() == [(1, 2), (1, 2)]
+        append("exists(array(p), x -> x = 1)")
+        append("exists(array(p), x -> exists(array(x), y -> y = x AND x = t.id))")
+        assert spark.table(table).collect() == [(1, 2)] * 4
         assert _feed(spark, path, 1).collect() == []
     finally:
         spark.conf.set(key, previous)
