@@ -23,7 +23,9 @@ use datafusion::physical_plan::{DisplayFormatType, apply_expression_roots};
 use datafusion_common::config::{ConfigOptions, CsvOptions};
 use datafusion_common::{DataFusionError, Result, ScalarValue, exec_datafusion_err};
 use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
-use datafusion_datasource::decoder::{DecoderDeserializer, deserialize_stream};
+use datafusion_datasource::decoder::{
+    BatchDeserializer, Decoder, DecoderDeserializer, DeserializerOutput,
+};
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_scan_config::FileScanConfig;
@@ -40,6 +42,34 @@ use super::decoder::{CsvInputDecoder, CsvInputReader, decode_csv_input_stream};
 use super::projected::{DecoderBatchReader, ProjectedCsvDecoder, ProjectedCsvOptions};
 
 type CsvBatchReader = Box<dyn Iterator<Item = std::result::Result<RecordBatch, ArrowError>> + Send>;
+
+// A coalesced chunk can contain many batches. Drain it before polling the
+// next chunk so the deserializer cannot accumulate an unbounded input queue.
+fn decode_csv_batches(
+    input: BoxStream<'static, Result<Bytes>>,
+    decoder: impl Decoder + 'static,
+) -> BoxStream<'static, Result<RecordBatch>> {
+    stream::try_unfold(
+        (input, DecoderDeserializer::new(decoder)),
+        |(mut input, mut decoder)| async move {
+            loop {
+                match decoder.next()? {
+                    DeserializerOutput::RecordBatch(batch) => {
+                        return Ok(Some((batch, (input, decoder))));
+                    }
+                    DeserializerOutput::InputExhausted => return Ok(None),
+                    DeserializerOutput::RequiresMoreData => match input.try_next().await? {
+                        Some(bytes) => {
+                            decoder.digest(bytes);
+                        }
+                        None => decoder.finish(),
+                    },
+                }
+            }
+        },
+    )
+    .boxed()
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn prefetch_byte_stream(
@@ -194,6 +224,7 @@ pub struct CsvSource {
     batch_size: Option<usize>,
     table_schema: TableSchema,
     projection: SplitProjection,
+    filter_pushdown: bool,
     eq_filters: Vec<(usize, Vec<u8>)>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -205,6 +236,7 @@ impl CsvSource {
             options: CsvOptions::default(),
             batch_size: None,
             projection: SplitProjection::unprojected(&table_schema),
+            filter_pushdown: true,
             eq_filters: Vec::new(),
             table_schema,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -213,6 +245,11 @@ impl CsvSource {
 
     pub fn with_csv_options(mut self, options: CsvOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    pub(super) fn with_filter_pushdown(mut self, enabled: bool) -> Self {
+        self.filter_pushdown = enabled;
         self
     }
 
@@ -465,7 +502,7 @@ impl FileSource for CsvSource {
         _config: &ConfigOptions,
     ) -> Result<FilterPushdownPropagation<Arc<dyn FileSource>>> {
         let parent_result = vec![PushedDown::No; filters.len()];
-        if !self.all_string_fields() || filters.is_empty() {
+        if !self.filter_pushdown || !self.all_string_fields() || filters.is_empty() {
             return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
                 parent_result,
             ));
@@ -577,23 +614,17 @@ impl FileOpener for CsvOpener {
                     let input = file_compression_type
                         .convert_stream(prefetch_byte_stream(aligned_stream.boxed()))?;
                     let input =
-                        decode_csv_input_stream(input, CsvInputDecoder::new(&config.options))
-                            .fuse();
+                        decode_csv_input_stream(input, CsvInputDecoder::new(&config.options));
                     let stream = match config.projected_decoder()? {
-                        Some(decoder) => {
-                            deserialize_stream(input, DecoderDeserializer::new(decoder))
-                        }
+                        Some(decoder) => decode_csv_batches(input, decoder),
                         None => {
                             let decoder = config
                                 .builder(config.table_schema.file_schema())?
                                 .build_decoder();
-                            deserialize_stream(
-                                input,
-                                DecoderDeserializer::new(CsvDecoder::new(decoder)),
-                            )
+                            decode_csv_batches(input, CsvDecoder::new(decoder))
                         }
                     };
-                    return Ok(stream.map_err(DataFusionError::from).boxed());
+                    return Ok(stream);
                 }
             }
 
@@ -666,15 +697,14 @@ impl FileOpener for CsvOpener {
             } else {
                 input
             };
-            let input = input.fuse();
             let stream = match config.projected_decoder()? {
-                Some(decoder) => deserialize_stream(input, DecoderDeserializer::new(decoder)),
+                Some(decoder) => decode_csv_batches(input, decoder),
                 None => {
                     let decoder = config.builder(&schema)?.build_decoder();
-                    deserialize_stream(input, DecoderDeserializer::new(CsvDecoder::new(decoder)))
+                    decode_csv_batches(input, CsvDecoder::new(decoder))
                 }
             };
-            Ok(stream.map_err(DataFusionError::from).boxed())
+            Ok(stream)
         }))
     }
 }
@@ -684,6 +714,29 @@ impl FileOpener for CsvOpener {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn csv_batches_drain_buffered_rows_before_reading_more() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true)]));
+        let decoder = csv::ReaderBuilder::new(schema)
+            .with_batch_size(1)
+            .build_decoder();
+        let input = stream::iter([
+            Ok(Bytes::from_static(b"a\nb\n")),
+            Err(exec_datafusion_err!("next chunk failed")),
+        ])
+        .boxed();
+        let mut batches = decode_csv_batches(input, CsvDecoder::new(decoder));
+        for value in ["a", "b"] {
+            let batch = batches.try_next().await?.unwrap();
+            assert_eq!(
+                batch.column(0).as_ref(),
+                &datafusion::arrow::array::StringArray::from(vec![value])
+            );
+        }
+        assert!(batches.try_next().await.is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn prefetch_byte_stream_propagates_producer_panic() {

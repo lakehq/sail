@@ -76,6 +76,7 @@ pub struct ProjectedCsvDecoder {
     // Largest file column index needed across `wanted` and `eq_filters` (plus 1)
     needed_ends: usize,
     builders: Vec<BinaryBuilder>,
+    scanned: usize,
     rows: usize,
     to_skip: usize,
     // Arrow `RecordDecoder::line_number`: one plus the number of records decoded, header included
@@ -163,6 +164,7 @@ impl ProjectedCsvDecoder {
             wanted,
             eq_filters,
             needed_ends,
+            scanned: 0,
             rows: 0,
             to_skip: usize::from(has_header),
             line_number: 1,
@@ -404,6 +406,9 @@ impl ProjectedCsvDecoder {
             self.to_skip -= 1;
             return Ok(());
         }
+        // Preserve input batch boundaries so LIMIT can stop before the next
+        // batch is parsed even when few records pass the filter.
+        self.scanned += 1;
         for &(column, ref expected) in &self.eq_filters {
             if column >= num_fields || field(0, column) != expected.as_slice() {
                 return Ok(());
@@ -497,7 +502,7 @@ impl Decoder for ProjectedCsvDecoder {
             return Ok(0);
         }
         while pos < buf.len() {
-            if self.rows == self.batch_size {
+            if self.can_flush_early() {
                 break;
             }
             if self.slow {
@@ -576,8 +581,12 @@ impl Decoder for ProjectedCsvDecoder {
     }
 
     fn flush(&mut self) -> Result<Option<RecordBatch>, ArrowError> {
+        let scanned = std::mem::take(&mut self.scanned);
         if self.rows == 0 {
-            return Ok(None);
+            // Yield control between fully rejected batches so a synchronous
+            // file reader can be cancelled without scanning the rest of the file.
+            return Ok((scanned == self.batch_size)
+                .then(|| RecordBatch::new_empty(Arc::clone(&self.schema))));
         }
         let rows = std::mem::take(&mut self.rows);
         let columns = self
@@ -598,7 +607,7 @@ impl Decoder for ProjectedCsvDecoder {
     }
 
     fn can_flush_early(&self) -> bool {
-        self.rows == self.batch_size
+        self.scanned == self.batch_size
     }
 }
 
@@ -1040,6 +1049,34 @@ mod tests {
             let batches = run(decoder, input, 4096).map_err(ArrowError::CsvError)?;
             let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
             assert_eq!(rows, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_batches_stop_at_input_boundaries() -> Result<(), ArrowError> {
+        let input = b"k,v\nA,0\nA,1\nX,2\nA,3\nB,4,extra\n";
+        for capacity in [1, 8, input.len()] {
+            let decoder = ProjectedCsvDecoder::try_new(ProjectedCsvOptions {
+                batch_size: 2,
+                eq_filters: vec![(0, b"X".to_vec())],
+                ..options(2, &[1])
+            })?;
+            let reader = std::io::BufReader::with_capacity(capacity, &input[..]);
+            let mut batches = DecoderBatchReader::new(reader, decoder);
+            let empty = batches
+                .next()
+                .transpose()?
+                .ok_or_else(|| ArrowError::CsvError("missing empty batch".to_string()))?;
+            assert_eq!(empty.num_rows(), 0);
+            let batch = batches
+                .next()
+                .transpose()?
+                .ok_or_else(|| ArrowError::CsvError("missing matching batch".to_string()))?;
+            assert_eq!(empty.schema(), batch.schema());
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(batch.column(0).as_ref(), &StringArray::from(vec!["2"]));
+            assert!(matches!(batches.next(), Some(Err(ArrowError::CsvError(_)))));
         }
         Ok(())
     }
