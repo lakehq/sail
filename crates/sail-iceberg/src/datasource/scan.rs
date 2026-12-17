@@ -537,15 +537,6 @@ impl IcebergScan {
             StoreContext::new(object_store, &table_url)?.with_session_cache(session, &table_url);
         let concurrency = usize::from(session.config().options().execution.meta_fetch_concurrency);
         let manifest_list = self.load_manifest_list(&store_ctx).await?;
-        if !self
-            .build_delete_file_index(&store_ctx, &manifest_list, concurrency)
-            .await?
-            .is_empty()
-        {
-            return plan_err!(
-                "copy-on-write predicate overwrite is not supported for Iceberg tables with active delete files"
-            );
-        }
         let files = self
             .load_data_files_with_seq(&[], &store_ctx, &manifest_list, concurrency)
             .await?

@@ -817,3 +817,98 @@ def test_row_level_serializable_insert_only_merge_conflicts_with_concurrent_dele
         assert rows == []
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+@pytest.mark.parametrize("format_version", ["2", "3"])
+@pytest.mark.parametrize("mode", ["dynamic", "predicate"])
+def test_concurrent_scoped_overwrite_with_active_deletes_disjoint_and_conflict(
+    spark: SparkSession,
+    tmp_path: Path,
+    format_version: str,
+    mode: str,
+) -> None:
+    """Scoped overwrites on tables with active deletes rebase over disjoint MoR deletes and conflict on overlap."""
+    table_name = f"iceberg_conc_ow_del_v{format_version}_{mode}"
+    location = escape_sql_string_literal(str(tmp_path / table_name))
+    gate_arrived = tmp_path / f"{table_name}_disjoint_arrived"
+    gate_release = tmp_path / f"{table_name}_disjoint_release"
+    udf_disjoint = f"gate_disjoint_{table_name}"
+    conflict_arrived = tmp_path / f"{table_name}_conflict_arrived"
+    conflict_release = tmp_path / f"{table_name}_conflict_release"
+    udf_conflict = f"gate_conflict_{table_name}"
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val BIGINT, part STRING)
+        USING iceberg
+        PARTITIONED BY (part)
+        LOCATION '{location}'
+        TBLPROPERTIES (
+            'format-version' = '{format_version}',
+            'write.delete.mode' = 'merge-on-read'
+        )
+        """
+    )
+    try:
+        spark.sql(
+            f"""
+            INSERT INTO {table_name} VALUES
+                (1, 10, 'p1'), (2, 20, 'p1'),
+                (3, 30, 'p2'), (4, 40, 'p2'),
+                (5, 50, 'p3'), (6, 60, 'p3')
+            """
+        )
+        # Seed active deletes in p1 and p3 before starting concurrent operations.
+        spark.sql(f"DELETE FROM {table_name} WHERE id IN (1, 5)")
+        _register_gate_udf(spark, udf_disjoint, str(gate_arrived), str(gate_release))
+
+        def gated_overwrite_p1(udf: str) -> None:
+            # Use range(1) so the UDF executes at runtime after write planning captures the base snapshot.
+            df = (
+                spark.range(1)
+                .select(
+                    F.expr(f"{udf}(id + 1)").alias("id"),
+                    F.lit(111).cast("bigint").alias("val"),
+                    F.lit("p1").alias("part"),
+                )
+                .union(
+                    spark.range(1).select(
+                        F.lit(10).cast("bigint").alias("id"),
+                        F.lit(100).cast("bigint").alias("val"),
+                        F.lit("p1").alias("part"),
+                    )
+                )
+            )
+            if mode == "dynamic":
+                df.writeTo(table_name).overwritePartitions()
+            else:
+                df.writeTo(table_name).overwrite(F.col("part") == "p1")
+
+        # 1. Slow overwrite of p1 rebases over a concurrent MoR DELETE on disjoint partition p2.
+        error = _run_gated_concurrent_sql(
+            lambda: gated_overwrite_p1(udf_disjoint),
+            lambda: spark.sql(f"DELETE FROM {table_name} WHERE id = 3").collect(),
+            gate_arrived,
+            gate_release,
+        )
+        assert error is None, f"Disjoint overwrite must rebase over concurrent MoR DELETE: {error}"
+        rows = sorted((r["id"], r["val"], r["part"]) for r in spark.table(table_name).collect())
+        assert rows == [(1, 111, "p1"), (4, 40, "p2"), (6, 60, "p3"), (10, 100, "p1")]
+        # Exactly 2 delete files remain (p2's concurrent delete and p3's untouched original delete).
+        live_deletes = spark.sql(f"SELECT file_path FROM {table_name}.files WHERE content != 0").collect()
+        assert len(live_deletes) == 2
+
+        # 2. Slow overwrite of p1 MUST conflict with a concurrent MoR DELETE on the same partition p1.
+        _register_gate_udf(spark, udf_conflict, str(conflict_arrived), str(conflict_release))
+        conflict_error = _run_gated_concurrent_sql(
+            lambda: gated_overwrite_p1(udf_conflict),
+            lambda: spark.sql(f"DELETE FROM {table_name} WHERE id = 10").collect(),
+            conflict_arrived,
+            conflict_release,
+        )
+        assert conflict_error is not None, "Overwrite on p1 must conflict with concurrent MoR DELETE on p1"
+        assert "conflict" in str(conflict_error).lower(), f"unexpected error: {conflict_error}"
+        rows_after_conflict = sorted((r["id"], r["val"], r["part"]) for r in spark.table(table_name).collect())
+        assert rows_after_conflict == [(1, 111, "p1"), (4, 40, "p2"), (6, 60, "p3")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")

@@ -441,36 +441,62 @@ pub(crate) async fn validate_dynamic_partition_overwrite(
         (Some(partition_type), touched)
     };
 
-    validate_intervening_snapshots(store_ctx, &intervening, |file, kind, snapshot_id| {
-        if unpartitioned {
-            return plan_err!(
-                "Iceberg commit conflict: found conflicting {kind} file '{}' in unpartitioned table (snapshot {snapshot_id})",
-                file.file_path
-            );
-        }
-        if file.partition_spec_id != default_spec_id
-            || file.partition.len() != partition_field_count
-        {
-            return plan_err!(
-                "Iceberg commit conflict: found conflicting {kind} file '{}' with incomparable partition spec {} (snapshot {snapshot_id})",
-                file.file_path,
-                file.partition_spec_id
-            );
-        }
-        let Some(partition_type) = partition_type.as_ref() else {
-            return Ok(());
-        };
-        let key = canonical_partition_key(file, partition_type)?;
-        if touched_partitions.contains(&key) {
-            return plan_err!(
-                "Iceberg commit conflict: found conflicting {kind} file '{}' matching overwritten partition {:?} (snapshot {snapshot_id})",
-                file.file_path,
-                file.partition
-            );
-        }
-        Ok(())
-    })
-    .await
+    let had_implicit_removal =
+        validate_intervening_snapshots(store_ctx, &intervening, |file, kind, snapshot_id| {
+            if unpartitioned {
+                return plan_err!(
+                    "Iceberg commit conflict: found conflicting {kind} file '{}' in unpartitioned table (snapshot {snapshot_id})",
+                    file.file_path
+                );
+            }
+            if file.partition_spec_id != default_spec_id
+                || file.partition.len() != partition_field_count
+            {
+                return plan_err!(
+                    "Iceberg commit conflict: found conflicting {kind} file '{}' with incomparable partition spec {} (snapshot {snapshot_id})",
+                    file.file_path,
+                    file.partition_spec_id
+                );
+            }
+            let Some(partition_type) = partition_type.as_ref() else {
+                return Ok(());
+            };
+            let key = canonical_partition_key(file, partition_type)?;
+            if touched_partitions.contains(&key) {
+                return plan_err!(
+                    "Iceberg commit conflict: found conflicting {kind} file '{}' matching overwritten partition {:?} (snapshot {snapshot_id})",
+                    file.file_path,
+                    file.partition
+                );
+            }
+            Ok(())
+        })
+        .await?;
+
+    if had_implicit_removal {
+        validate_starting_files_live(
+            store_ctx,
+            table_meta,
+            target,
+            starting_snapshot_id,
+            |file| {
+                if unpartitioned {
+                    return Ok(true);
+                }
+                if file.partition_spec_id != default_spec_id
+                    || file.partition.len() != partition_field_count
+                {
+                    return Ok(true);
+                }
+                let Some(partition_type) = partition_type.as_ref() else {
+                    return Ok(false);
+                };
+                Ok(touched_partitions.contains(&canonical_partition_key(file, partition_type)?))
+            },
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Validate that no intervening snapshot since `starting_snapshot_id` added or deleted data files
@@ -492,35 +518,113 @@ pub(crate) async fn validate_predicate_overwrite(
     let default_spec_id = default_spec.spec_id();
     let partition_field_count = default_spec.fields().len();
 
-    validate_intervening_snapshots(store_ctx, &intervening, |file, kind, snapshot_id| {
-        if file.partition_spec_id != default_spec_id
-            || file.partition.len() != partition_field_count
+    let had_implicit_removal =
+        validate_intervening_snapshots(store_ctx, &intervening, |file, kind, snapshot_id| {
+            if file.partition_spec_id != default_spec_id
+                || file.partition.len() != partition_field_count
+            {
+                return plan_err!(
+                    "Iceberg commit conflict: found conflicting {kind} file '{}' with incomparable partition spec {} (snapshot {snapshot_id})",
+                    file.file_path,
+                    file.partition_spec_id
+                );
+            }
+            if overwrite_filter.matches_file(file, schema, default_spec, &identity_fields)? {
+                return plan_err!(
+                    "Iceberg commit conflict: found conflicting {kind} file '{}' matching overwrite predicate (snapshot {snapshot_id})",
+                    file.file_path
+                );
+            }
+            Ok(())
+        })
+        .await?;
+
+    if had_implicit_removal {
+        validate_starting_files_live(
+            store_ctx,
+            table_meta,
+            target,
+            starting_snapshot_id,
+            |file| {
+                if file.partition_spec_id != default_spec_id
+                    || file.partition.len() != partition_field_count
+                {
+                    return Ok(true);
+                }
+                overwrite_filter.matches_file(file, schema, default_spec, &identity_fields)
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn validate_starting_files_live<F>(
+    store_ctx: &StoreContext,
+    table_meta: &TableMetadata,
+    target: &crate::wap::SnapshotCommitTarget,
+    starting_snapshot_id: Option<i64>,
+    mut matches: F,
+) -> Result<()>
+where
+    F: FnMut(&DataFile) -> Result<bool>,
+{
+    let Some(start_id) = starting_snapshot_id.filter(|id| *id >= 0) else {
+        return Ok(());
+    };
+    let Some(start_snapshot) = table_meta
+        .snapshots
+        .iter()
+        .find(|s| s.snapshot_id == start_id)
+    else {
+        return plan_err!(
+            "Iceberg commit conflict: cannot validate deleted files because starting snapshot {start_id} is no longer available"
+        );
+    };
+    if start_snapshot.manifest_list().is_empty() && start_snapshot.manifests().is_none() {
+        return Ok(());
+    }
+    let mut starting_matching_paths = Vec::new();
+    let manifest_list = load_snapshot_manifest_list(store_ctx, start_snapshot).await?;
+    for manifest_file in manifest_list.into_entries() {
+        if manifest_file.content != ManifestContentType::Data {
+            continue;
+        }
+        if manifest_file.added_files_count == Some(0)
+            && manifest_file.existing_files_count == Some(0)
         {
-            return plan_err!(
-                "Iceberg commit conflict: found conflicting {kind} file '{}' with incomparable partition spec {} (snapshot {snapshot_id})",
-                file.file_path,
-                file.partition_spec_id
-            );
+            continue;
         }
-        if overwrite_filter.matches_file(file, schema, default_spec, &identity_fields)? {
-            return plan_err!(
-                "Iceberg commit conflict: found conflicting {kind} file '{}' matching overwrite predicate (snapshot {snapshot_id})",
-                file.file_path
-            );
+        let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+        let format_version = manifest.metadata.format_version;
+        let mut entries: Vec<_> = manifest
+            .entries
+            .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect();
+        inherit_manifest_entries(&manifest_file, format_version, &mut entries)?;
+        for entry in &entries {
+            if entry.status != ManifestStatus::Deleted && matches(&entry.data_file)? {
+                starting_matching_paths.push(entry.data_file.file_path.clone());
+            }
         }
-        Ok(())
-    })
-    .await
+    }
+    if !starting_matching_paths.is_empty() {
+        let refs: HashSet<&str> = starting_matching_paths.iter().map(String::as_str).collect();
+        validate_touched_data_files_live(store_ctx, table_meta, target, &refs).await?;
+    }
+    Ok(())
 }
 
 async fn validate_intervening_snapshots<F>(
     store_ctx: &StoreContext,
     intervening: &[&Snapshot],
     mut check_file: F,
-) -> Result<()>
+) -> Result<bool>
 where
     F: FnMut(&DataFile, &'static str, i64) -> Result<()>,
 {
+    let mut had_implicit_removal = false;
     for snapshot in intervening {
         let operation = &snapshot.summary().operation;
         let check_added_data = matches!(operation, Operation::Append | Operation::Overwrite);
@@ -537,9 +641,14 @@ where
         }
 
         if snapshot.manifest_list().is_empty() && snapshot.manifests().is_none() {
+            if matches!(operation, Operation::Overwrite | Operation::Delete) {
+                had_implicit_removal = true;
+            }
             continue;
         }
         let manifest_list = load_snapshot_manifest_list(store_ctx, snapshot).await?;
+        let mut saw_explicit_delete = false;
+        let mut saw_added_delete = false;
         for manifest_file in manifest_list.into_entries() {
             if manifest_file.added_snapshot_id != snapshot.snapshot_id {
                 continue;
@@ -563,6 +672,7 @@ where
                                 check_file(&entry.data_file, "added data", snapshot.snapshot_id)?;
                             }
                             ManifestStatus::Deleted if check_deleted_data => {
+                                saw_explicit_delete = true;
                                 check_file(&entry.data_file, "deleted data", snapshot.snapshot_id)?;
                             }
                             _ => {}
@@ -583,6 +693,7 @@ where
                             continue;
                         }
                         if entry.status == ManifestStatus::Added {
+                            saw_added_delete = true;
                             check_file(&entry.data_file, "added delete", snapshot.snapshot_id)?;
                         }
                     }
@@ -590,8 +701,14 @@ where
                 _ => {}
             }
         }
+        if matches!(operation, Operation::Overwrite | Operation::Delete)
+            && !saw_explicit_delete
+            && !saw_added_delete
+        {
+            had_implicit_removal = true;
+        }
     }
-    Ok(())
+    Ok(had_implicit_removal)
 }
 
 /// Validate a row-level operation (`DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`) against all
@@ -3346,5 +3463,304 @@ mod tests {
                 .contains("concurrently added deletion vector"),
             "got: {err}"
         );
+    }
+
+    async fn live_delete_paths(
+        memory: &Arc<object_store::memory::InMemory>,
+        table_url: &Url,
+    ) -> Vec<String> {
+        let store: Arc<dyn ObjectStore> = memory.clone();
+        let store_ctx = StoreContext::new(store, table_url).expect("store context");
+        let meta = load_latest_meta(memory, table_url).await;
+        let mut files: Vec<String> = collect_live_files(&store_ctx, &meta, 1, |f| {
+            Ok((f.content != DataContentType::Data).then_some(f.file_path))
+        })
+        .await
+        .expect("live delete files");
+        files.sort();
+        files
+    }
+
+    fn make_equality_delete_file(table_url: &Url, name: &str, part: Option<&str>) -> DataFile {
+        let mut df = make_data_file(table_url, name, part, 0, true);
+        df.content = DataContentType::EqualityDeletes;
+        df.equality_ids = vec![1];
+        df.record_count = 2;
+        df
+    }
+
+    #[tokio::test]
+    async fn scoped_overwrite_with_active_deletes_rebases_disjoint_and_conflicts_overlap() {
+        let (url, memory, ctx) = setup_table("ow_active_deletes", partitioned_spec(), vec![]).await;
+        // Seed p1 and p2 data files
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![
+                make_data_file(&url, "seed-p1.parquet", Some("p1"), 0, true),
+                make_data_file(&url, "seed-p2.parquet", Some("p2"), 0, true),
+            ],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed data");
+
+        // Add active equality delete on p1 and partition-scoped position delete on p2
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowDelta,
+            vec![],
+            vec![
+                make_equality_delete_file(&url, "eq-p1.parquet", Some("p1")),
+                make_position_delete_file(&url, "pos-p2.parquet", Some("p2")),
+            ],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed deletes");
+        let base_snap = load_latest_meta(&memory, &url).await.current_snapshot_id;
+
+        // Concurrent RowDelta adds another delete file on disjoint partition p2
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowDelta,
+            vec![],
+            vec![make_position_delete_file(
+                &url,
+                "pos-p2-concurrent.parquet",
+                Some("p2"),
+            )],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("concurrent delete on p2");
+
+        // Dynamic overwrite of p1 from stale base_snap must rebase onto the concurrent p2 delete:
+        // removes seed-p1 + eq-p1 while keeping BOTH p2 delete files intact.
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::CopyOnWrite,
+            vec![make_data_file(&url, "ow-p1.parquet", Some("p1"), 0, true)],
+            vec![],
+            vec![],
+            Some(base_snap),
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("disjoint dynamic overwrite p1 must rebase and drop p1 deletes");
+
+        assert_eq!(
+            live_data_paths(&memory, &url).await,
+            vec![
+                format!("{url}data/ow-p1.parquet"),
+                format!("{url}data/seed-p2.parquet"),
+            ]
+        );
+        assert_eq!(
+            live_delete_paths(&memory, &url).await,
+            vec![
+                format!("{url}data/pos-p2-concurrent.parquet"),
+                format!("{url}data/pos-p2.parquet"),
+            ]
+        );
+        // Verify snapshot summary does not emit removed-position-deletes when only equality deletes were removed
+        let meta = load_latest_meta(&memory, &url).await;
+        let summary = &meta
+            .current_snapshot()
+            .expect("snap")
+            .summary()
+            .additional_properties;
+        assert_eq!(
+            summary.get("removed-delete-files").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            summary
+                .get("removed-equality-delete-files")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            summary.get("removed-equality-deletes").map(String::as_str),
+            Some("2")
+        );
+        assert!(!summary.contains_key("removed-position-deletes"));
+        assert_eq!(
+            summary.get("total-delete-files").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            summary.get("total-equality-deletes").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            summary.get("total-position-deletes").map(String::as_str),
+            Some("2")
+        );
+
+        // Predicate overwrite of p2 from stale base_snap MUST conflict with concurrent delete on p2
+        let err = run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::CopyOnWrite,
+            vec![make_data_file(&url, "ow-p2.parquet", Some("p2"), 0, true)],
+            vec![],
+            vec![format!("{url}data/seed-p2.parquet")],
+            Some(base_snap),
+            false,
+            Some(make_part_eq_filter("p2")),
+            None,
+        )
+        .await
+        .expect_err("predicate overwrite p2 must conflict with concurrent delete on p2");
+        assert!(err.to_string().contains("added delete"), "got: {err}");
+
+        // Now predicate overwrite of p2 from current snapshot with concurrent disjoint append on p1
+        let snap_before_pred = load_latest_meta(&memory, &url).await.current_snapshot_id;
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![make_data_file(
+                &url,
+                "append-p1.parquet",
+                Some("p1"),
+                0,
+                true,
+            )],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("disjoint append p1");
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::CopyOnWrite,
+            vec![make_data_file(&url, "pred-p2.parquet", Some("p2"), 0, true)],
+            vec![],
+            vec![format!("{url}data/seed-p2.parquet")],
+            Some(snap_before_pred),
+            false,
+            Some(make_part_eq_filter("p2")),
+            None,
+        )
+        .await
+        .expect("predicate overwrite p2 must rebase and drop both p2 deletes");
+        assert_eq!(
+            live_data_paths(&memory, &url).await,
+            vec![
+                format!("{url}data/append-p1.parquet"),
+                format!("{url}data/ow-p1.parquet"),
+                format!("{url}data/pred-p2.parquet"),
+            ]
+        );
+        assert!(live_delete_paths(&memory, &url).await.is_empty());
+        let meta = load_latest_meta(&memory, &url).await;
+        let summary = &meta
+            .current_snapshot()
+            .expect("snap")
+            .summary()
+            .additional_properties;
+        assert_eq!(
+            summary.get("removed-delete-files").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            summary
+                .get("removed-position-delete-files")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            summary.get("removed-position-deletes").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            summary.get("total-delete-files").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            summary.get("total-position-deletes").map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_overwrite_conflicts_with_concurrent_full_overwrite_dropping_partition() {
+        let (url, memory, ctx) = setup_table("dyn_vs_full_ow", partitioned_spec(), vec![]).await;
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![
+                make_data_file(&url, "seed-p1.parquet", Some("p1"), 0, true),
+                make_data_file(&url, "seed-p2.parquet", Some("p2"), 0, true),
+            ],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed");
+        let base_snap = load_latest_meta(&memory, &url).await.current_snapshot_id;
+
+        // Concurrent full overwrite replaces entire table with only p2 (dropping p1 without explicit Deleted entries)
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FullOverwrite,
+            vec![make_data_file(&url, "full-p2.parquet", Some("p2"), 0, true)],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("full overwrite");
+
+        let err = run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::CopyOnWrite,
+            vec![make_data_file(&url, "dyn-p1.parquet", Some("p1"), 0, true)],
+            vec![],
+            vec![],
+            Some(base_snap),
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect_err("dynamic overwrite p1 must conflict when concurrent FullOverwrite dropped p1");
+        assert!(err.to_string().contains("conflict"), "got: {err}");
     }
 }
