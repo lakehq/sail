@@ -586,3 +586,73 @@ def test_drop_type_widening_selective_rewrite_with_column_mapping(spark, tmp_pat
         assert spark.sql(f"SELECT id, amount FROM {table} ORDER BY id").collect() == [(1, 10), (2, 20)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def _truncate_log_to_checkpoint_without_json(path, boundary):
+    log = path / "_delta_log"
+    assert (log / f"{boundary:020}.checkpoint.parquet").exists()
+    for entry in list(log.iterdir()):
+        if entry.name[:20].isdigit():
+            version = int(entry.name[:20])
+            if version < boundary or (version == boundary and entry.name.endswith(".json")):
+                entry.unlink()
+
+
+@pytest.mark.parametrize("boundary_kind", ["before-protected", "at-protected"])
+def test_drop_checkpoint_protection_without_boundary_checkpoint_json(spark, tmp_path, boundary_kind):
+    props = "'delta.enableDeletionVectors'='true'"
+    if boundary_kind == "before-protected":
+        props += ", 'delta.checkpointInterval'='1'"
+    table = _create(spark, tmp_path, props)
+    if boundary_kind == "before-protected":
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.checkpointInterval'='100')")
+    spark.sql(f"ALTER TABLE {table} DROP FEATURE deletionVectors")
+    protected = _check_barriers(tmp_path, "deletionVectors")
+    spark.sql(f"INSERT INTO {table} VALUES (4)")
+
+    boundary = 1 if boundary_kind == "before-protected" else protected
+    _truncate_log_to_checkpoint_without_json(tmp_path, boundary)
+    assert spark.sql(f"SELECT * FROM {table} ORDER BY id").collect() == [(1,), (2,), (3,), (4,)]
+
+    if boundary_kind == "before-protected":
+        with pytest.raises(Exception, match="DELTA_FEATURE_DROP_CHECKPOINT_PROTECTION_WAIT_FOR_RETENTION_PERIOD"):
+            spark.sql(f"ALTER TABLE {table} DROP FEATURE checkpointProtection TRUNCATE HISTORY").collect()
+        _age_log(tmp_path)
+
+    spark.sql(f"ALTER TABLE {table} DROP FEATURE checkpointProtection TRUNCATE HISTORY")
+    _check_drop(tmp_path, "checkpointProtection", truncate=True)
+    assert _PROTECTION not in _effective(tmp_path, "metaData")["configuration"]
+    if boundary_kind == "before-protected":
+        assert not (tmp_path / "_delta_log" / f"{boundary:020}.checkpoint.parquet").exists()
+    assert spark.sql(f"SELECT * FROM {table} ORDER BY id").collect() == [(1,), (2,), (3,), (4,)]
+
+
+@pytest.mark.parametrize("dirty_boundary", [False, True], ids=["clean-boundary", "dirty-boundary"])
+def test_drop_feature_truncate_history_without_boundary_checkpoint_json(spark, tmp_path, dirty_boundary):
+    props = "'delta.enableDeletionVectors'='true'"
+    if dirty_boundary:
+        props += ", 'delta.checkpointInterval'='1'"
+    table = _create(spark, tmp_path, props)
+    if dirty_boundary:
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.checkpointInterval'='100')")
+    with pytest.raises(Exception, match="DELTA_FEATURE_DROP_WAIT_FOR_RETENTION_PERIOD"):
+        spark.sql(f"ALTER TABLE {table} DROP FEATURE deletionVectors TRUNCATE HISTORY").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (4)")
+
+    checkpoints = sorted(int(p.name[:20]) for p in (tmp_path / "_delta_log").glob("*.checkpoint.parquet"))
+    boundary = 1 if dirty_boundary else checkpoints[-1]
+    _truncate_log_to_checkpoint_without_json(tmp_path, boundary)
+    assert spark.sql(f"SELECT * FROM {table} ORDER BY id").collect() == [(1,), (2,), (3,), (4,)]
+
+    if dirty_boundary:
+        with pytest.raises(Exception, match="DELTA_FEATURE_DROP_HISTORICAL_VERSIONS_EXIST"):
+            spark.sql(f"ALTER TABLE {table} DROP FEATURE deletionVectors TRUNCATE HISTORY").collect()
+        last_cp = json.loads((tmp_path / "_delta_log" / "_last_checkpoint").read_text())["version"]
+        rows = pq.ParquetFile(tmp_path / "_delta_log" / f"{last_cp:020}.checkpoint.parquet").read().to_pylist()
+        [protocol] = [row["protocol"] for row in rows if row.get("protocol")]
+        assert "deletionVectors" in protocol["writerFeatures"]
+        _age_log(tmp_path)
+
+    spark.sql(f"ALTER TABLE {table} DROP FEATURE deletionVectors TRUNCATE HISTORY")
+    _check_drop(tmp_path, "deletionVectors", truncate=True)
+    assert spark.sql(f"SELECT * FROM {table} ORDER BY id").collect() == [(1,), (2,), (3,), (4,)]
