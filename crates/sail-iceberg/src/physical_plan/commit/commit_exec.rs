@@ -1178,24 +1178,13 @@ impl IcebergCommitExec {
                 } else if let Some(filter) = overwrite_filter.as_ref()
                     && let Some(starting_snapshot_id) = expected_snapshot_id
                 {
-                    let default_spec = table_meta.default_partition_spec().ok_or_else(|| {
-                        DataFusionError::Plan(
-                            "Iceberg table metadata has no default partition spec".to_string(),
-                        )
-                    })?;
-                    let current_schema = table_meta.current_schema().ok_or_else(|| {
-                        DataFusionError::Plan(
-                            "Iceberg table metadata has no current schema".to_string(),
-                        )
-                    })?;
                     validate_predicate_overwrite(
                         &store_ctx,
                         &table_meta,
                         &commit_target,
                         starting_snapshot_id,
                         filter,
-                        default_spec,
-                        current_schema,
+                        &removed_data_file_paths,
                     )
                     .await?;
                 } else if let Some(row_level) = row_level_conflict.as_ref()

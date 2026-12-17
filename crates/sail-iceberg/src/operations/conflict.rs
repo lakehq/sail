@@ -4,11 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use datafusion::arrow::array::{Array, BooleanArray};
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion_common::{DataFusionError, Result, ScalarValue, plan_err};
+use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_common_datafusion::datasource::RowLevelCommand;
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +20,6 @@ use crate::spec::{
     Schema as IcebergSchema, Snapshot, StructType, TableMetadata, Type,
 };
 use crate::table::files::inherit_manifest_entries;
-use crate::utils::conversions::to_scalar;
 
 pub(crate) const COMMIT_NUM_RETRIES: &str = "commit.retry.num-retries";
 pub(crate) const COMMIT_MIN_RETRY_WAIT_MS: &str = "commit.retry.min-wait-ms";
@@ -223,77 +218,59 @@ impl CommitRetryPolicy {
     }
 }
 
-/// Identity-partition predicate captured at planning time for predicate overwrites (`OverwriteIf`).
-#[derive(Debug, Clone)]
+/// Predicate captured at planning time for predicate overwrites (`OverwriteIf`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverwriteFilter {
-    pub predicate: Arc<dyn PhysicalExpr>,
-    pub probe_schema: SchemaRef,
+    pub(crate) predicate: Predicate,
 }
 
 impl OverwriteFilter {
-    pub fn new(predicate: Arc<dyn PhysicalExpr>, probe_schema: SchemaRef) -> Self {
-        Self {
-            predicate,
-            probe_schema,
-        }
+    pub(crate) fn new(predicate: Predicate) -> Self {
+        Self { predicate }
     }
 
-    pub fn matches_file(
+    pub fn from_json(json: &str) -> Result<Self> {
+        serde_json::from_str(json).map_err(|error| {
+            DataFusionError::Plan(format!("invalid Iceberg overwrite filter: {error}"))
+        })
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|error| {
+            DataFusionError::Plan(format!(
+                "failed to encode Iceberg overwrite filter: {error}"
+            ))
+        })
+    }
+
+    pub(crate) fn predicate(&self) -> &Predicate {
+        &self.predicate
+    }
+
+    pub(crate) fn may_match_data_file(
         &self,
         file: &DataFile,
-        schema: &IcebergSchema,
-        default_spec: &PartitionSpec,
-        identity_fields: &HashMap<i32, usize>,
-    ) -> Result<bool> {
-        if file.partition_spec_id != default_spec.spec_id()
-            || file.partition.len() != default_spec.fields().len()
-        {
-            return Err(DataFusionError::NotImplemented(
-                "predicate overwrite is not supported for Iceberg tables with incomparable live partition specs"
-                    .to_string(),
-            ));
-        }
-        let columns = self
-            .probe_schema
-            .fields()
-            .iter()
-            .map(|arrow_field| {
-                let scalar = schema
-                    .field_by_name(arrow_field.name())
-                    .and_then(|field| {
-                        identity_fields
-                            .get(&field.id)
-                            .copied()
-                            .and_then(|index| file.partition.get(index))
-                            .and_then(Option::as_ref)
-                            .map(|literal| to_scalar(literal, &field.field_type))
-                    })
-                    .unwrap_or_else(|| ScalarValue::try_from(arrow_field.data_type()));
-                scalar?.to_array_of_size(1)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let batch = RecordBatch::try_new(Arc::clone(&self.probe_schema), columns)?;
-        let result = self.predicate.evaluate(&batch)?.into_array(1)?;
-        let result = result
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .ok_or_else(|| {
-                DataFusionError::Plan(
-                    "Iceberg predicate overwrite condition must evaluate to boolean".to_string(),
-                )
-            })?;
-        Ok(result.len() == 1 && !result.is_null(0) && result.value(0))
+        spec: Option<&PartitionSpec>,
+    ) -> bool {
+        self.predicate.file(file, spec).may_match()
     }
-}
 
-pub(crate) fn identity_partition_fields(spec: &PartitionSpec) -> HashMap<i32, usize> {
-    spec.fields()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, field)| {
-            matches!(field.transform, Transform::Identity).then_some((field.source_id, index))
-        })
-        .collect()
+    pub(crate) fn may_match_delete_file(
+        &self,
+        file: &DataFile,
+        spec: Option<&PartitionSpec>,
+        removed_data_file_paths: &HashSet<&str>,
+    ) -> bool {
+        if let Some(referenced) = file.referenced_data_file.as_deref()
+            && removed_data_file_paths.contains(referenced)
+        {
+            return true;
+        }
+        match spec {
+            Some(spec) => self.predicate.partition(spec, &file.partition).may_match(),
+            None => true,
+        }
+    }
 }
 
 pub(crate) fn is_unpartitioned_spec(spec: &PartitionSpec) -> bool {
@@ -481,28 +458,32 @@ pub(crate) async fn validate_predicate_overwrite(
     target: &crate::wap::SnapshotCommitTarget,
     starting_snapshot_id: Option<i64>,
     overwrite_filter: &OverwriteFilter,
-    default_spec: &PartitionSpec,
-    schema: &IcebergSchema,
+    removed_data_file_paths: &[String],
 ) -> Result<()> {
     let intervening = snapshots_since(table_meta, target, starting_snapshot_id)?;
     if intervening.is_empty() {
         return Ok(());
     }
-    let identity_fields = identity_partition_fields(default_spec);
-    let default_spec_id = default_spec.spec_id();
-    let partition_field_count = default_spec.fields().len();
+    let partition_specs: HashMap<i32, &PartitionSpec> = table_meta
+        .partition_specs
+        .iter()
+        .map(|spec| (spec.spec_id(), spec))
+        .collect();
+    let removed_paths: HashSet<&str> = removed_data_file_paths.iter().map(String::as_str).collect();
 
     validate_intervening_snapshots(store_ctx, &intervening, |file, kind, snapshot_id| {
-        if file.partition_spec_id != default_spec_id
-            || file.partition.len() != partition_field_count
-        {
-            return plan_err!(
-                "Iceberg commit conflict: found conflicting {kind} file '{}' with incomparable partition spec {} (snapshot {snapshot_id})",
-                file.file_path,
-                file.partition_spec_id
-            );
-        }
-        if overwrite_filter.matches_file(file, schema, default_spec, &identity_fields)? {
+        let spec = partition_specs.get(&file.partition_spec_id).copied();
+        let conflicts = match kind {
+            "added delete" => {
+                overwrite_filter.may_match_delete_file(file, spec, &removed_paths)
+            }
+            "deleted data" => {
+                removed_paths.contains(file.file_path.as_str())
+                    || overwrite_filter.may_match_data_file(file, spec)
+            }
+            _ => overwrite_filter.may_match_data_file(file, spec),
+        };
+        if conflicts {
             return plan_err!(
                 "Iceberg commit conflict: found conflicting {kind} file '{}' matching overwrite predicate (snapshot {snapshot_id})",
                 file.file_path
@@ -510,7 +491,28 @@ pub(crate) async fn validate_predicate_overwrite(
         }
         Ok(())
     })
-    .await
+    .await?;
+
+    let has_removal_op = intervening.iter().any(|snapshot| {
+        matches!(
+            snapshot.summary().operation,
+            Operation::Overwrite | Operation::Delete | Operation::Replace
+        )
+    });
+    if has_removal_op {
+        validate_touched_data_files_live(store_ctx, table_meta, target, &removed_paths).await?;
+        validate_deleted_data_files_for_filter(
+            store_ctx,
+            table_meta,
+            target,
+            starting_snapshot_id,
+            &intervening,
+            &partition_specs,
+            Some(overwrite_filter.predicate()),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn validate_intervening_snapshots<F>(
@@ -1198,12 +1200,10 @@ pub(crate) async fn validate_added_data_files(
 #[cfg(test)]
 #[expect(clippy::expect_used)]
 mod tests {
-    use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal as PhysLiteral};
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::prelude::SessionContext;
-    use datafusion_expr::Operator;
+    use datafusion_expr::{col, lit};
     use futures::TryStreamExt;
     use object_store::ObjectStore;
     use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
@@ -1308,16 +1308,7 @@ mod tests {
     }
 
     fn make_part_eq_filter(value: &str) -> OverwriteFilter {
-        let probe_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("id", DataType::Int64, true),
-            Field::new("part", DataType::Utf8, true),
-        ]));
-        let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-            Arc::new(Column::new("part", 1)),
-            Operator::Eq,
-            Arc::new(PhysLiteral::new(ScalarValue::Utf8(Some(value.to_string())))),
-        ));
-        OverwriteFilter::new(predicate, probe_schema)
+        OverwriteFilter::new(Predicate::new(&test_schema(), &col("part").eq(lit(value))))
     }
 
     async fn setup_table(
@@ -2057,6 +2048,325 @@ mod tests {
         .await
         .expect_err("writer C part=p1 must conflict");
         assert!(err.to_string().contains("conflict"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn predicate_overwrite_transformed_partition_disjoint_and_conflicting() {
+        let trunc_spec = PartitionSpec::builder()
+            .with_spec_id(0)
+            .add_field_with_id(1, 1000, "id_trunc", Transform::Truncate(3))
+            .build();
+        let (url, memory, ctx) = setup_table("pred_ow_trunc", trunc_spec, vec![]).await;
+        let mut f_p0 = make_data_file(&url, "seed-p0.parquet", None, 0, false);
+        f_p0.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Long(0)))];
+        f_p0.lower_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(1)),
+        );
+        f_p0.upper_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(2)),
+        );
+        let mut f_p3 = make_data_file(&url, "seed-p3.parquet", None, 0, false);
+        f_p3.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Long(3)))];
+        f_p3.lower_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(3)),
+        );
+        f_p3.upper_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(5)),
+        );
+
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![f_p0, f_p3],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed");
+        let base_snap = load_latest_meta(&memory, &url).await.current_snapshot_id;
+
+        // Concurrent append to partition 3 (id = 4)
+        let mut f_p3_new = make_data_file(&url, "append-p3.parquet", None, 0, false);
+        f_p3_new.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Long(3)))];
+        f_p3_new.lower_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(4)),
+        );
+        f_p3_new.upper_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(4)),
+        );
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![f_p3_new],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("concurrent append p3");
+
+        // Overwrite id < 3 from stale base_snap is disjoint from partition 3 -> succeeds!
+        let filter_lt3 =
+            OverwriteFilter::new(Predicate::new(&test_schema(), &col("id").lt(lit(3i64))));
+        let mut repl_p0 = make_data_file(&url, "repl-p0.parquet", None, 0, false);
+        repl_p0.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Long(0)))];
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::CopyOnWrite,
+            vec![repl_p0],
+            vec![],
+            vec![format!("{url}data/seed-p0.parquet")],
+            Some(base_snap),
+            false,
+            Some(filter_lt3.clone()),
+            None,
+        )
+        .await
+        .expect("disjoint truncate overwrite must rebase");
+
+        // Second overwrite of id < 3 from stale base_snap conflicts with repl-p0.parquet!
+        let mut repl_p0_2 = make_data_file(&url, "repl-p0-2.parquet", None, 0, false);
+        repl_p0_2.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Long(0)))];
+        let err = run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::CopyOnWrite,
+            vec![repl_p0_2],
+            vec![],
+            vec![format!("{url}data/seed-p0.parquet")],
+            Some(base_snap),
+            false,
+            Some(filter_lt3),
+            None,
+        )
+        .await
+        .expect_err("overlapping truncate overwrite must conflict");
+        assert!(err.to_string().contains("conflict"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn predicate_overwrite_unpartitioned_data_bounds_and_full_overwrite_conflicts() {
+        let (url, memory, ctx) = setup_table(
+            "pred_ow_unpart",
+            PartitionSpec::unpartitioned_spec(),
+            vec![],
+        )
+        .await;
+        let mut f_low = make_data_file(&url, "low.parquet", None, 0, false);
+        f_low.lower_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(1)),
+        );
+        f_low.upper_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(3)),
+        );
+        f_low.null_value_counts.insert(1, 0);
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![f_low],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed");
+        let base_snap = load_latest_meta(&memory, &url).await.current_snapshot_id;
+
+        // Concurrent append with disjoint id range [10, 20].
+        let mut f_high = make_data_file(&url, "high.parquet", None, 0, false);
+        f_high.lower_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(10)),
+        );
+        f_high.upper_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(20)),
+        );
+        f_high.null_value_counts.insert(1, 0);
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![f_high],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("append high");
+
+        // Predicate overwrite id <= 3 from stale base_snap rebases cleanly over [10, 20].
+        let filter_le3 =
+            OverwriteFilter::new(Predicate::new(&test_schema(), &col("id").lt_eq(lit(3i64))));
+        let mut f_repl = make_data_file(&url, "repl.parquet", None, 0, false);
+        f_repl.lower_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(2)),
+        );
+        f_repl.upper_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(2)),
+        );
+        f_repl.null_value_counts.insert(1, 0);
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::CopyOnWrite,
+            vec![f_repl],
+            vec![],
+            vec![format!("{url}data/low.parquet")],
+            Some(base_snap),
+            false,
+            Some(filter_le3.clone()),
+            None,
+        )
+        .await
+        .expect("disjoint unpartitioned bounds must rebase");
+
+        let snap_before_full = load_latest_meta(&memory, &url).await.current_snapshot_id;
+        // Concurrent full overwrite drops all parent manifests without explicit Deleted entries.
+        let mut f_full = make_data_file(&url, "full.parquet", None, 0, false);
+        f_full.lower_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(100)),
+        );
+        f_full.upper_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(200)),
+        );
+        f_full.null_value_counts.insert(1, 0);
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FullOverwrite,
+            vec![f_full],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("full overwrite");
+
+        // Predicate overwrite from snap_before_full must conflict because repl.parquet is no longer live.
+        let err = run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::CopyOnWrite,
+            vec![make_data_file(&url, "late.parquet", None, 0, false)],
+            vec![],
+            vec![format!("{url}data/repl.parquet")],
+            Some(snap_before_full),
+            false,
+            Some(filter_le3),
+            None,
+        )
+        .await
+        .expect_err("predicate overwrite must conflict with concurrent full overwrite");
+        assert!(err.to_string().contains("conflict"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn predicate_overwrite_delete_file_disjoint_vs_matching_partition() {
+        let (url, memory, ctx) = setup_table("pred_ow_del", partitioned_spec(), vec![]).await;
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![
+                make_data_file(&url, "seed-p1.parquet", Some("p1"), 0, true),
+                make_data_file(&url, "seed-p2.parquet", Some("p2"), 0, true),
+            ],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed");
+        let base_snap = load_latest_meta(&memory, &url).await.current_snapshot_id;
+
+        // Intervening position delete in partition p2.
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowDelta,
+            vec![],
+            vec![make_position_delete_file(
+                &url,
+                "del-p2.parquet",
+                Some("p2"),
+            )],
+            vec![],
+            Some(base_snap),
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("mor delete p2");
+
+        // Predicate overwrite of p1 is disjoint from delete in p2 -> succeeds.
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::CopyOnWrite,
+            vec![make_data_file(&url, "ow-p1.parquet", Some("p1"), 0, true)],
+            vec![],
+            vec![format!("{url}data/seed-p1.parquet")],
+            Some(base_snap),
+            false,
+            Some(make_part_eq_filter("p1")),
+            None,
+        )
+        .await
+        .expect("disjoint delete file must not conflict");
+
+        // Predicate overwrite of p2 conflicts with delete in p2.
+        let err = run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::CopyOnWrite,
+            vec![make_data_file(&url, "ow-p2.parquet", Some("p2"), 0, true)],
+            vec![],
+            vec![format!("{url}data/seed-p2.parquet")],
+            Some(base_snap),
+            false,
+            Some(make_part_eq_filter("p2")),
+            None,
+        )
+        .await
+        .expect_err("matching delete file must conflict");
+        assert!(err.to_string().contains("added delete"), "got: {err}");
     }
 
     #[tokio::test]

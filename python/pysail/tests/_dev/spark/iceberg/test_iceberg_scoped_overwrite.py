@@ -131,16 +131,520 @@ def test_iceberg_predicate_overwrite_supports_date_identity_partition(spark, tmp
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 
-def test_iceberg_predicate_overwrite_rejects_non_partition_column(spark, tmp_path):
+def test_iceberg_predicate_overwrite_data_column_strict_and_partial(spark, tmp_path):
     table_name = "iceberg_predicate_overwrite_non_partition"
     location = tmp_path / table_name
     _create_partitioned_table(spark, table_name, location)
     try:
         schema = "id BIGINT, category STRING, value BIGINT"
-        spark.createDataFrame([(1, "A", 10)], schema=schema).writeTo(table_name).append()
+        spark.createDataFrame([(1, "A", 10), (3, "A", None)], schema=schema).coalesce(1).writeTo(table_name).append()
+        spark.createDataFrame([(4, "B", 40)], schema=schema).writeTo(table_name).append()
+        metadata_before = _metadata_file_count(location)
         replacement = spark.createDataFrame([(2, "A", 20)], schema=schema)
-        with pytest.raises(Exception, match="identity-partition columns"):
+
+        # Partial match on file containing both non-null and NULL fails without modifying the table.
+        with pytest.raises(Exception, match="some, but not all, rows match"):
             replacement.writeTo(table_name).overwrite(F.col("value").isNotNull())
+        assert _rows(spark, table_name) == [(1, "A", 10), (3, "A", None), (4, "B", 40)]
+        assert _metadata_file_count(location) == metadata_before
+
+        # Strict match on file in partition B (value = 40, no nulls) succeeds and preserves partition A.
+        spark.createDataFrame([(5, "B", 50)], schema=schema).writeTo(table_name).overwrite(
+            (F.col("category") == "B") & F.col("value").isNotNull()
+        )
+        assert _rows(spark, table_name) == [(1, "A", 10), (3, "A", None), (5, "B", 50)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_iceberg_predicate_overwrite_unpartitioned_strict_partial_and_unsupported(spark, tmp_path):
+    table_name = "iceberg_predicate_overwrite_unpart"
+    location = tmp_path / table_name
+    escaped_location = escape_sql_string_literal(str(location))
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING iceberg
+        LOCATION '{escaped_location}'
+        """
+    )
+    try:
+        schema = "id BIGINT, val STRING"
+        # Unsupported predicate fails even on an empty table.
+        with pytest.raises(Exception, match="Cannot convert overwrite condition"):
+            spark.createDataFrame([(1, "a")], schema=schema).writeTo(table_name).overwrite(F.col("id") + 1 < 5)
+
+        # Non-boolean condition fails cleanly.
+        with pytest.raises(Exception, match="must evaluate to boolean"):
+            spark.createDataFrame([(1, "a")], schema=schema).writeTo(table_name).overwrite(F.col("id"))
+
+        # Equality with SQL NULL fails cleanly (matches Spark Iceberg).
+        with pytest.raises(Exception, match="Cannot convert overwrite condition"):
+            spark.createDataFrame([(1, "a")], schema=schema).writeTo(table_name).overwrite(F.col("val") == F.lit(None))
+
+        spark.createDataFrame([(1, "a"), (2, "b"), (3, "c")], schema=schema).coalesce(1).writeTo(table_name).append()
+        file_1_to_3 = _live_data_file_paths(location)
+        spark.createDataFrame([(10, "x"), (11, "y")], schema=schema).coalesce(1).writeTo(table_name).append()
+
+        # Partial match on [1, 3] fails and preserves all rows.
+        metadata_before = _metadata_file_count(location)
+        with pytest.raises(Exception, match="some, but not all, rows match"):
+            spark.createDataFrame([(99, "z")], schema=schema).writeTo(table_name).overwrite(F.col("id") < 3)
+        assert _metadata_file_count(location) == metadata_before
+
+        # Strict match on [10, 11] replaces only that file and preserves [1, 3].
+        spark.createDataFrame([(20, "new")], schema=schema).writeTo(table_name).overwrite(F.col("id") >= 10)
+        rows = [(r.id, r.val) for r in spark.table(table_name).orderBy("id").collect()]
+        assert rows == [(1, "a"), (2, "b"), (3, "c"), (20, "new")]
+        assert file_1_to_3 <= _live_data_file_paths(location)
+
+        # Non-matching predicate appends replacement while keeping existing files.
+        spark.createDataFrame([(30, "extra")], schema=schema).writeTo(table_name).overwrite(F.col("id") > 100)
+        rows = [(r.id, r.val) for r in spark.table(table_name).orderBy("id").collect()]
+        assert rows == [(1, "a"), (2, "b"), (3, "c"), (20, "new"), (30, "extra")]
+
+        # lit(False) replaces nothing; lit(True) replaces all files.
+        spark.createDataFrame([(40, "keep")], schema=schema).writeTo(table_name).overwrite(F.lit(False))
+        assert len(spark.table(table_name).collect()) == 6
+
+        spark.createDataFrame([(100, "only")], schema=schema).writeTo(table_name).overwrite(F.lit(True))
+        rows = [(r.id, r.val) for r in spark.table(table_name).orderBy("id").collect()]
+        assert rows == [(100, "only")]
+
+        # Reopen with independent PyIceberg reader.
+        external = StaticTable.from_metadata(location.as_uri(), properties=pyiceberg_file_io_properties())
+        assert [(r["id"], r["val"]) for r in external.scan().to_arrow().to_pylist()] == [(100, "only")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_iceberg_predicate_overwrite_transformed_partitions(spark, tmp_path):
+    # 1. Integer truncate(3, id) — mirrors Apache Iceberg PartitionedWritesTestBase.testDataFrameV2Overwrite.
+    trunc_table = "iceberg_pred_ow_trunc_int"
+    trunc_loc = tmp_path / trunc_table
+    spark.sql(f"DROP TABLE IF EXISTS {trunc_table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {trunc_table} (id BIGINT, data STRING)
+        USING iceberg
+        PARTITIONED BY (truncate(3, id))
+        LOCATION '{escape_sql_string_literal(str(trunc_loc))}'
+        """
+    )
+    try:
+        schema = "id BIGINT, data STRING"
+        spark.createDataFrame([(1, "a"), (2, "b"), (3, "c")], schema=schema).writeTo(trunc_table).append()
+        # Partial match inside partition 0 ([1, 2]) must fail.
+        with pytest.raises(Exception, match="some, but not all, rows match"):
+            spark.createDataFrame([(4, "d")], schema=schema).writeTo(trunc_table).overwrite(F.col("id") < 2)
+        # Strict match on partition 0 (id < 3) replaces [1, 2] and preserves [3].
+        spark.createDataFrame([(4, "d"), (5, "e")], schema=schema).writeTo(trunc_table).overwrite(F.col("id") < 3)
+        assert [(r.id, r.data) for r in spark.table(trunc_table).orderBy("id").collect()] == [
+            (3, "c"),
+            (4, "d"),
+            (5, "e"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {trunc_table}")
+
+    # 2. String truncate(3, cat) with startsWith and LIKE prefix.
+    str_table = "iceberg_pred_ow_trunc_str"
+    str_loc = tmp_path / str_table
+    spark.sql(f"DROP TABLE IF EXISTS {str_table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {str_table} (id INT, cat STRING)
+        USING iceberg
+        PARTITIONED BY (truncate(3, cat))
+        LOCATION '{escape_sql_string_literal(str(str_loc))}'
+        """
+    )
+    try:
+        schema = "id INT, cat STRING"
+        spark.createDataFrame([(1, "abc1"), (2, "abc2"), (3, "xyz1")], schema=schema).writeTo(str_table).append()
+        with pytest.raises(Exception, match="some, but not all, rows match"):
+            spark.createDataFrame([(9, "abc1")], schema=schema).writeTo(str_table).overwrite(
+                F.col("cat").startswith("abc1")
+            )
+        spark.createDataFrame([(10, "abc9")], schema=schema).writeTo(str_table).overwrite(
+            F.col("cat").startswith("abc")
+        )
+        assert [(r.id, r.cat) for r in spark.table(str_table).orderBy("id").collect()] == [
+            (3, "xyz1"),
+            (10, "abc9"),
+        ]
+        spark.createDataFrame([(11, "abc8")], schema=schema).writeTo(str_table).append()
+        spark.createDataFrame([(20, "abc0")], schema=schema).writeTo(str_table).overwrite(F.col("cat").like("abc%"))
+        assert [(r.id, r.cat) for r in spark.table(str_table).orderBy("id").collect()] == [
+            (3, "xyz1"),
+            (20, "abc0"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {str_table}")
+
+    # 3. Temporal transforms: years(ts) on DATE and hours(ts) on TIMESTAMP.
+    year_table = "iceberg_pred_ow_years"
+    year_loc = tmp_path / year_table
+    spark.sql(f"DROP TABLE IF EXISTS {year_table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {year_table} (id INT, d DATE)
+        USING iceberg
+        PARTITIONED BY (years(d))
+        LOCATION '{escape_sql_string_literal(str(year_loc))}'
+        """
+    )
+    try:
+        schema = "id INT, d DATE"
+        spark.createDataFrame(
+            [(1, date(2024, 1, 15)), (2, date(2024, 11, 20)), (3, date(2025, 2, 10))],
+            schema=schema,
+        ).writeTo(year_table).append()
+        with pytest.raises(Exception, match="some, but not all, rows match"):
+            spark.createDataFrame([(10, date(2024, 3, 1))], schema=schema).writeTo(year_table).overwrite(
+                F.col("d") < F.lit(date(2024, 6, 1))
+            )
+        spark.createDataFrame([(10, date(2024, 3, 1))], schema=schema).writeTo(year_table).overwrite(
+            F.col("d") < F.lit(date(2025, 1, 1))
+        )
+        assert [(r.id, r.d) for r in spark.table(year_table).orderBy("id").collect()] == [
+            (3, date(2025, 2, 10)),
+            (10, date(2024, 3, 1)),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {year_table}")
+
+    hour_table = "iceberg_pred_ow_hours"
+    hour_loc = tmp_path / hour_table
+    spark.sql(f"DROP TABLE IF EXISTS {hour_table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {hour_table} (id INT, ts TIMESTAMP)
+        USING iceberg
+        PARTITIONED BY (hours(ts))
+        LOCATION '{escape_sql_string_literal(str(hour_loc))}'
+        """
+    )
+    try:
+        spark.sql(
+            """
+            SELECT * FROM VALUES
+              (1, TIMESTAMP '2025-01-01 00:15:00+00:00'),
+              (2, TIMESTAMP '2025-01-01 00:45:00+00:00'),
+              (3, TIMESTAMP '2025-01-01 01:15:00+00:00')
+            AS t(id, ts)
+            """
+        ).writeTo(hour_table).append()
+        with pytest.raises(Exception, match="some, but not all, rows match"):
+            spark.sql("SELECT 9 AS id, TIMESTAMP '2025-01-01 00:10:00+00:00' AS ts").writeTo(hour_table).overwrite(
+                F.col("ts") < F.lit("2025-01-01 00:30:00+00:00").cast("timestamp")
+            )
+        spark.sql("SELECT 10 AS id, TIMESTAMP '2025-01-01 00:20:00+00:00' AS ts").writeTo(hour_table).overwrite(
+            F.col("ts") < F.lit("2025-01-01 01:00:00+00:00").cast("timestamp")
+        )
+        ids = [r.id for r in spark.table(hour_table).orderBy("id").collect()]
+        assert ids == [3, 10]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {hour_table}")
+
+    # 4. Bucket transform: bucket(4, id) — strict single-value file succeeds, multi-value fails, NULL partition succeeds.
+    bkt_table = "iceberg_pred_ow_bucket"
+    bkt_loc = tmp_path / bkt_table
+    spark.sql(f"DROP TABLE IF EXISTS {bkt_table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {bkt_table} (id INT, val STRING)
+        USING iceberg
+        PARTITIONED BY (bucket(4, id))
+        LOCATION '{escape_sql_string_literal(str(bkt_loc))}'
+        """
+    )
+    try:
+        schema = "id INT, val STRING"
+        spark.createDataFrame([(1, "only_one")], schema=schema).writeTo(bkt_table).append()
+        spark.createDataFrame([(2, "two"), (3, "three")], schema=schema).writeTo(bkt_table).append()
+        spark.createDataFrame([(None, "null_row")], schema=schema).writeTo(bkt_table).append()
+
+        # Single-value file (id=1) matches strictly via metrics while other buckets are pruned.
+        spark.createDataFrame([(1, "replaced")], schema=schema).writeTo(bkt_table).overwrite(F.col("id") == 1)
+        assert [(r.id, r.val) for r in spark.table(bkt_table).orderBy(F.col("id").asc_nulls_last()).collect()] == [
+            (1, "replaced"),
+            (2, "two"),
+            (3, "three"),
+            (None, "null_row"),
+        ]
+
+        # NULL partition matched strictly by isNull().
+        spark.createDataFrame([(None, "new_null")], schema=schema).writeTo(bkt_table).overwrite(F.col("id").isNull())
+        assert [(r.id, r.val) for r in spark.table(bkt_table).orderBy(F.col("id").asc_nulls_last()).collect()] == [
+            (1, "replaced"),
+            (2, "two"),
+            (3, "three"),
+            (None, "new_null"),
+        ]
+
+        # Multi-value file in same bucket fails partial match.
+        # Add two values that hash to the same bucket as id=1 by writing them together in one file.
+        spark.createDataFrame([(1, "a"), (100, "b")], schema=schema).coalesce(1).writeTo(bkt_table).append()
+        # Even if 1 and 100 land in different buckets, find two values with the same bucket(4, id) or test a file with 2 values.
+        # Overwriting id=1 when a file has id=1 and another value in the same bucket triggers partial match:
+        same_bucket_rows = [(i, f"v{i}") for i in range(10, 22)]
+        spark.createDataFrame(same_bucket_rows, schema=schema).writeTo(bkt_table).append()
+        with pytest.raises(Exception, match="some, but not all, rows match"):
+            spark.createDataFrame([(10, "x")], schema=schema).writeTo(bkt_table).overwrite(F.col("id") == 10)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {bkt_table}")
+
+
+def test_iceberg_predicate_overwrite_partition_evolution(spark, tmp_path):
+    # 1. Spec 0: PARTITIONED BY (p1) -> Spec 1: ADD PARTITION FIELD p2.
+    evo_table = "iceberg_pred_ow_evo"
+    evo_loc = tmp_path / evo_table
+    spark.sql(f"DROP TABLE IF EXISTS {evo_table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {evo_table} (id INT, p1 STRING, p2 STRING)
+        USING iceberg
+        PARTITIONED BY (p1)
+        LOCATION '{escape_sql_string_literal(str(evo_loc))}'
+        """
+    )
+    try:
+        schema = "id INT, p1 STRING, p2 STRING"
+        spark.createDataFrame([(1, "A", "x"), (2, "B", "y")], schema=schema).writeTo(evo_table).append()
+        spark.sql(f"ALTER TABLE {evo_table} ADD PARTITION FIELD p2")
+        spark.createDataFrame([(3, "A", "z"), (4, "B", "w")], schema=schema).writeTo(evo_table).append()
+
+        spark.createDataFrame([(5, "A", "new")], schema=schema).writeTo(evo_table).overwrite(F.col("p1") == "A")
+        assert [(r.id, r.p1, r.p2) for r in spark.table(evo_table).orderBy("id").collect()] == [
+            (2, "B", "y"),
+            (4, "B", "w"),
+            (5, "A", "new"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {evo_table}")
+
+    # 2. Unpartitioned -> ADD PARTITION FIELD cat -> DROP PARTITION FIELD cat (void).
+    void_table = "iceberg_pred_ow_evo_void"
+    void_loc = tmp_path / void_table
+    spark.sql(f"DROP TABLE IF EXISTS {void_table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {void_table} (id INT, cat STRING)
+        USING iceberg
+        LOCATION '{escape_sql_string_literal(str(void_loc))}'
+        """
+    )
+    try:
+        schema = "id INT, cat STRING"
+        spark.createDataFrame([(1, "A")], schema=schema).writeTo(void_table).append()
+        spark.sql(f"ALTER TABLE {void_table} ADD PARTITION FIELD cat")
+        spark.createDataFrame([(2, "A"), (3, "B")], schema=schema).writeTo(void_table).append()
+
+        # Spec 0 unpartitioned file (only 'A') + Spec 1 partitioned file ('A') both strictly match.
+        spark.createDataFrame([(4, "A")], schema=schema).writeTo(void_table).overwrite(F.col("cat") == "A")
+        assert [(r.id, r.cat) for r in spark.table(void_table).orderBy("id").collect()] == [(3, "B"), (4, "A")]
+
+        # Drop partition field (void transform in spec 2) and insert another 'B' file.
+        spark.sql(f"ALTER TABLE {void_table} DROP PARTITION FIELD cat")
+        spark.createDataFrame([(5, "B")], schema=schema).writeTo(void_table).append()
+        spark.createDataFrame([(6, "B")], schema=schema).writeTo(void_table).overwrite(F.col("cat") == "B")
+        assert [(r.id, r.cat) for r in spark.table(void_table).orderBy("id").collect()] == [(4, "A"), (6, "B")]
+
+        # Unpartitioned/void file with mixed values must fail partial match.
+        spark.createDataFrame([(7, "A"), (8, "B")], schema=schema).coalesce(1).writeTo(void_table).append()
+        with pytest.raises(Exception, match="some, but not all, rows match"):
+            spark.createDataFrame([(9, "A")], schema=schema).writeTo(void_table).overwrite(F.col("cat") == "A")
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {void_table}")
+
+    # 3. Replace partition field: days(ts) -> hours(ts).
+    repl_table = "iceberg_pred_ow_evo_replace"
+    repl_loc = tmp_path / repl_table
+    spark.sql(f"DROP TABLE IF EXISTS {repl_table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {repl_table} (id INT, ts TIMESTAMP)
+        USING iceberg
+        PARTITIONED BY (days(ts))
+        LOCATION '{escape_sql_string_literal(str(repl_loc))}'
+        """
+    )
+    try:
+        spark.sql(
+            """
+            SELECT * FROM VALUES
+              (1, TIMESTAMP '2025-01-01 05:00:00+00:00'),
+              (2, TIMESTAMP '2025-01-02 05:00:00+00:00')
+            AS t(id, ts)
+            """
+        ).writeTo(repl_table).append()
+        spark.sql(f"ALTER TABLE {repl_table} REPLACE PARTITION FIELD days(ts) WITH hours(ts)")
+        spark.sql(
+            """
+            SELECT * FROM VALUES
+              (3, TIMESTAMP '2025-01-01 10:00:00+00:00'),
+              (4, TIMESTAMP '2025-01-02 10:00:00+00:00')
+            AS t(id, ts)
+            """
+        ).writeTo(repl_table).append()
+        spark.sql("SELECT 5 AS id, TIMESTAMP '2025-01-01 12:00:00+00:00' AS ts").writeTo(repl_table).overwrite(
+            F.col("ts") < F.lit("2025-01-02 00:00:00+00:00").cast("timestamp")
+        )
+        assert [r.id for r in spark.table(repl_table).orderBy("id").collect()] == [2, 4, 5]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {repl_table}")
+
+
+def test_iceberg_predicate_overwrite_compound_casts_schema_evo_and_nulls(spark, tmp_path):
+    table_name = "iceberg_pred_ow_compound"
+    location = tmp_path / table_name
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id INT, cat STRING, val STRING)
+        USING iceberg
+        PARTITIONED BY (cat)
+        LOCATION '{escape_sql_string_literal(str(location))}'
+        """
+    )
+    try:
+        schema = "id INT, cat STRING, val STRING"
+        spark.createDataFrame(
+            [(1, "A", "x"), (2, "B", "y"), (3, "C", "z"), (4, None, "n")],
+            schema=schema,
+        ).writeTo(table_name).append()
+
+        # Case-insensitive column name + IN predicate replaces A and B, preserves C and NULL.
+        spark.createDataFrame([(10, "A", "new_a")], schema=schema).writeTo(table_name).overwrite(
+            F.col("CAT").isin("A", "B")
+        )
+        assert [(r.id, r.cat, r.val) for r in spark.table(table_name).orderBy("id").collect()] == [
+            (3, "C", "z"),
+            (4, None, "n"),
+            (10, "A", "new_a"),
+        ]
+
+        # NOT IN preserves NULL partition (SQL 3-valued logic: NULL NOT IN ('A') is NULL, not TRUE).
+        spark.createDataFrame([(20, "D", "new_d")], schema=schema).writeTo(table_name).overwrite(
+            ~F.col("cat").isin("A")
+        )
+        assert [(r.id, r.cat, r.val) for r in spark.table(table_name).orderBy("id").collect()] == [
+            (4, None, "n"),
+            (10, "A", "new_a"),
+            (20, "D", "new_d"),
+        ]
+
+        # eqNullSafe (<=> None) matches NULL partition.
+        spark.createDataFrame([(30, None, "new_n")], schema=schema).writeTo(table_name).overwrite(
+            F.col("cat").eqNullSafe(None)
+        )
+        assert [(r.id, r.cat, r.val) for r in spark.table(table_name).orderBy("id").collect()] == [
+            (10, "A", "new_a"),
+            (20, "D", "new_d"),
+            (30, None, "new_n"),
+        ]
+
+        # Widened cast: INT column compared with BIGINT literal.
+        spark.createDataFrame([(40, "A", "casted")], schema=schema).writeTo(table_name).overwrite(
+            (F.col("cat") == "A") & (F.col("id") <= F.lit(15).cast("bigint"))
+        )
+        assert [(r.id, r.cat, r.val) for r in spark.table(table_name).orderBy("id").collect()] == [
+            (20, "D", "new_d"),
+            (30, None, "new_n"),
+            (40, "A", "casted"),
+        ]
+
+        # Schema evolution: rename partition column, promote INT -> BIGINT, add column.
+        spark.sql(f"ALTER TABLE {table_name} RENAME COLUMN cat TO category")
+        spark.sql(f"ALTER TABLE {table_name} ALTER COLUMN id TYPE BIGINT")
+        spark.sql(f"ALTER TABLE {table_name} ADD COLUMN extra STRING")
+
+        spark.createDataFrame(
+            [(50, "D", "evolved", "hi")],
+            schema="id BIGINT, category STRING, val STRING, extra STRING",
+        ).writeTo(table_name).overwrite(F.col("category") == "D")
+        assert [(r.id, r.category, r.val, r.extra) for r in spark.table(table_name).orderBy("id").collect()] == [
+            (30, None, "new_n", None),
+            (40, "A", "casted", None),
+            (50, "D", "evolved", "hi"),
+        ]
+
+        # Added column missing stats in older files cannot prove all_match for isNull().
+        with pytest.raises(Exception, match="some, but not all, rows match"):
+            spark.createDataFrame(
+                [(60, "A", "x", "y")],
+                schema="id BIGINT, category STRING, val STRING, extra STRING",
+            ).writeTo(table_name).overwrite(F.col("extra").isNull())
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_iceberg_predicate_overwrite_nested_struct_fields(spark, tmp_path):
+    # Unpartitioned nested struct: strict metrics do not prove all_match (matches Spark Iceberg).
+    unpart_table = "iceberg_pred_ow_struct_unpart"
+    unpart_loc = tmp_path / unpart_table
+    spark.sql(f"DROP TABLE IF EXISTS {unpart_table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {unpart_table} (id INT, s STRUCT<a: INT>)
+        USING iceberg
+        LOCATION '{escape_sql_string_literal(str(unpart_loc))}'
+        """
+    )
+    try:
+        spark.sql("SELECT * FROM VALUES (1, named_struct('a', 1)), (2, named_struct('a', 1)) AS t(id, s)").writeTo(
+            unpart_table
+        ).append()
+        with pytest.raises(Exception, match="some, but not all, rows match"):
+            spark.sql("SELECT 3 AS id, named_struct('a', 1) AS s").writeTo(unpart_table).overwrite(F.col("s.a") == 1)
+        # Disjoint nested metric prunes the file safely.
+        spark.sql("SELECT 3 AS id, named_struct('a', 99) AS s").writeTo(unpart_table).overwrite(F.col("s.a") == 99)
+        assert [(r.id, r.s.a) for r in spark.table(unpart_table).orderBy("id").collect()] == [(1, 1), (2, 1), (3, 99)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {unpart_table}")
+
+    # Partitioned by nested struct field: partition value proves all_match.
+    part_table = "iceberg_pred_ow_struct_part"
+    part_loc = tmp_path / part_table
+    spark.sql(f"DROP TABLE IF EXISTS {part_table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {part_table} (id INT, s STRUCT<a: INT>)
+        USING iceberg
+        PARTITIONED BY (s.a)
+        LOCATION '{escape_sql_string_literal(str(part_loc))}'
+        """
+    )
+    try:
+        spark.sql("SELECT * FROM VALUES (1, named_struct('a', 1)), (2, named_struct('a', 2)) AS t(id, s)").writeTo(
+            part_table
+        ).append()
+        spark.sql("SELECT 3 AS id, named_struct('a', 1) AS s").writeTo(part_table).overwrite(F.col("s.a") == 1)
+        assert [(r.id, r.s.a) for r in spark.table(part_table).orderBy("id").collect()] == [(2, 2), (3, 1)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {part_table}")
+
+
+def test_iceberg_predicate_overwrite_preserves_null_rows_on_not_equal(spark, tmp_path):
+    table_name = "iceberg_pred_ow_null_neq"
+    location = tmp_path / table_name
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id INT, val STRING)
+        USING iceberg
+        LOCATION '{escape_sql_string_literal(str(location))}'
+        """
+    )
+    try:
+        schema = "id INT, val STRING"
+        spark.createDataFrame([(1, None), (2, "b")], schema=schema).coalesce(1).writeTo(table_name).append()
+        # NULL != 'a' evaluates to NULL (not TRUE), so deleting this file would lose row (1, NULL).
+        with pytest.raises(Exception, match="some, but not all, rows match"):
+            spark.createDataFrame([(9, "z")], schema=schema).writeTo(table_name).overwrite(F.col("val") != "a")
+        assert [(r.id, r.val) for r in spark.table(table_name).orderBy("id").collect()] == [(1, None), (2, "b")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 

@@ -2313,19 +2313,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let snapshot_update_kind =
                     Self::try_decode_iceberg_snapshot_update_kind(snapshot_update_kind)?;
                 let overwrite_filter = overwrite_filter
-                    .map(|filter| -> Result<_> {
-                        let probe_schema = Arc::new(try_decode_schema(&filter.probe_schema)?);
-                        let predicate = try_decode_physical_expr_with_converter(
-                            ctx,
-                            self,
-                            proto_converter,
-                            &filter.predicate,
-                            probe_schema.as_ref(),
-                        )?;
-                        Ok(sail_iceberg::operations::conflict::OverwriteFilter::new(
-                            predicate,
-                            probe_schema,
-                        ))
+                    .map(|filter| {
+                        sail_iceberg::operations::conflict::OverwriteFilter::from_json(
+                            &filter.predicate_json,
+                        )
                     })
                     .transpose()?;
                 let commit_target = if stage_only {
@@ -4130,12 +4121,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .overwrite_filter()
                     .map(|filter| -> Result<_> {
                         Ok(r#gen::IcebergOverwriteFilter {
-                            predicate: try_encode_physical_expr_with_converter(
-                                self,
-                                proto_converter,
-                                &filter.predicate,
-                            )?,
-                            probe_schema: try_encode_schema(filter.probe_schema.as_ref())?,
+                            predicate_json: filter.to_json()?,
                         })
                     })
                     .transpose()?,
@@ -9714,20 +9700,9 @@ mod tests {
             }
         }
         // Also verify overwrite_filter round-trips cleanly.
-        let probe_schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, true),
-            Field::new("part", DataType::Utf8, true),
-        ]));
-        let predicate: Arc<dyn PhysicalExpr> =
-            Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
-                Arc::new(datafusion::physical_expr::expressions::Column::new(
-                    "part", 1,
-                )),
-                datafusion::logical_expr::Operator::Eq,
-                Arc::new(datafusion::physical_expr::expressions::Literal::new(
-                    datafusion::common::ScalarValue::Utf8(Some("p1".to_string())),
-                )),
-            ));
+        let overwrite_filter = sail_iceberg::operations::conflict::OverwriteFilter::from_json(
+            r#"{"predicate":{"Leaf":{"id":2,"primitive":"string","operation":{"Eq":{"String":"p1"}},"nested":false}}}"#,
+        )?;
         let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
         let plan: Arc<dyn ExecutionPlan> = Arc::new(
             IcebergCommitExec::new(
@@ -9738,12 +9713,7 @@ mod tests {
                 SnapshotUpdateKind::CopyOnWrite,
             )
             .with_expected_snapshot_id(Some(Some(7)))
-            .with_overwrite_filter(Some(
-                sail_iceberg::operations::conflict::OverwriteFilter::new(
-                    predicate.clone(),
-                    probe_schema.clone(),
-                ),
-            )),
+            .with_overwrite_filter(Some(overwrite_filter.clone())),
         );
         let codec = RemoteExecutionCodec;
         let bytes = try_encode_physical_plan(&codec, plan)?;
@@ -9754,8 +9724,7 @@ mod tests {
         let filter = commit
             .overwrite_filter()
             .ok_or_else(|| plan_datafusion_err!("decoded commit is missing overwrite_filter"))?;
-        assert_eq!(filter.probe_schema, probe_schema);
-        assert_eq!(filter.predicate.to_string(), predicate.to_string());
+        assert_eq!(filter, &overwrite_filter);
         Ok(())
     }
 

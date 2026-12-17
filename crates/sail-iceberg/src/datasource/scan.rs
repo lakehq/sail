@@ -13,8 +13,10 @@ use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::logical_expr::simplify::SimplifyContextBuilder;
 use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::logical_expr::{Expr, ExprSchemable, TableProviderFilterPushDown};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
@@ -109,8 +111,6 @@ pub struct IcebergScan {
     append_snapshots: Option<Arc<BTreeMap<i64, Snapshot>>>,
     /// All partition specs referenced by the table
     partition_specs: Vec<PartitionSpec>,
-    /// Default partition spec id (for schema ordering / partition metadata)
-    default_spec_id: i32,
     /// Arrow schema for DataFusion
     arrow_schema: Arc<ArrowSchema>,
     /// Output schema exposed to DataFusion; may include MERGE metadata columns.
@@ -196,7 +196,7 @@ impl IcebergScan {
         schema: Schema,
         snapshot: Snapshot,
         partition_specs: Vec<PartitionSpec>,
-        default_spec_id: i32,
+        _default_spec_id: i32,
     ) -> Result<Self> {
         let table_uri_str = table_uri.to_string();
         log::trace!("Creating table scan for: {}", table_uri_str);
@@ -223,7 +223,6 @@ impl IcebergScan {
             append_snapshots: None,
             input_file_metadata_required: false,
             partition_specs,
-            default_spec_id,
             output_schema: arrow_schema.clone(),
             arrow_schema,
             read_metadata: ReadMetadata::default(),
@@ -240,7 +239,7 @@ impl IcebergScan {
         table_uri: impl ToString,
         schema: Schema,
         partition_specs: Vec<PartitionSpec>,
-        default_spec_id: i32,
+        _default_spec_id: i32,
     ) -> Result<Self> {
         let table_uri_str = table_uri.to_string();
         log::trace!("Creating empty table scan for: {}", table_uri_str);
@@ -262,7 +261,6 @@ impl IcebergScan {
             append_snapshots: None,
             input_file_metadata_required: false,
             partition_specs,
-            default_spec_id,
             output_schema: arrow_schema.clone(),
             arrow_schema,
             read_metadata: ReadMetadata::default(),
@@ -482,49 +480,27 @@ impl IcebergScan {
         session: &dyn Session,
         condition: &Expr,
     ) -> Result<(Vec<String>, crate::operations::conflict::OverwriteFilter)> {
-        let default_spec = self
-            .partition_specs
-            .iter()
-            .find(|spec| spec.spec_id() == self.default_spec_id)
-            .ok_or_else(|| {
-                datafusion::common::DataFusionError::Plan(
-                    "Iceberg table metadata has no default partition spec".to_string(),
-                )
-            })?;
-        let identity_fields = crate::operations::conflict::identity_partition_fields(default_spec);
-        for column in condition.column_refs() {
-            let field = self.schema.field_by_name(&column.name).ok_or_else(|| {
-                datafusion::common::DataFusionError::Plan(format!(
-                    "predicate overwrite column '{}' is not present in the Iceberg schema",
-                    column.name
-                ))
-            })?;
-            if !identity_fields.contains_key(&field.id) {
-                return Err(datafusion::common::DataFusionError::NotImplemented(
-                    format!(
-                        "Iceberg predicate overwrite supports only identity-partition columns; use DELETE ... WHERE followed by INSERT for '{}'",
-                        column.name
-                    ),
-                ));
-            }
+        let df_schema = Arc::new(self.arrow_schema.as_ref().clone().to_dfschema()?);
+        let context = SimplifyContextBuilder::default()
+            .with_schema(Arc::clone(&df_schema))
+            .with_config_options(Arc::new(session.config_options().clone()))
+            .with_query_execution_start_time(session.execution_props().query_execution_start_time)
+            .build();
+        let simplifier = ExprSimplifier::new(context).with_max_cycles(10);
+        let simplified = simplifier.simplify(simplifier.coerce(condition.clone(), &df_schema)?)?;
+        let data_type = simplified.get_type(&df_schema)?;
+        if !matches!(data_type, DataType::Boolean | DataType::Null) {
+            return plan_err!(
+                "Iceberg predicate overwrite condition must evaluate to boolean, got {data_type}"
+            );
         }
-
-        // Each file is probed with a single planning-only row that carries the file's
-        // identity-partition values and NULL for every other column. The probe schema
-        // keeps the table's names and types but lets every column hold that NULL, since
-        // a required column would otherwise reject the probe row.
-        let probe_schema = Arc::new(ArrowSchema::new_with_metadata(
-            self.arrow_schema
-                .fields()
-                .iter()
-                .map(|field| field.as_ref().clone().with_nullable(true))
-                .collect::<Vec<_>>(),
-            self.arrow_schema.metadata().clone(),
-        ));
-        let df_schema = probe_schema.clone().to_dfschema()?;
-        let predicate = session.create_physical_expr(condition.clone(), &df_schema)?;
-        let overwrite_filter =
-            crate::operations::conflict::OverwriteFilter::new(predicate, probe_schema);
+        let predicate = Predicate::new(&self.schema, &simplified);
+        if !predicate.supported() || matches!(predicate, Predicate::Constant(None)) {
+            return plan_err!(
+                "Cannot convert overwrite condition to Iceberg predicate: {simplified}"
+            );
+        }
+        let overwrite_filter = crate::operations::conflict::OverwriteFilter::new(predicate.clone());
 
         if self.snapshot.is_none() {
             return Ok((Vec::new(), overwrite_filter));
@@ -546,17 +522,29 @@ impl IcebergScan {
                 "copy-on-write predicate overwrite is not supported for Iceberg tables with active delete files"
             );
         }
+        let specs_by_id: HashMap<i32, &PartitionSpec> = self
+            .partition_specs
+            .iter()
+            .map(|spec| (spec.spec_id(), spec))
+            .collect();
         let files = self
-            .load_data_files_with_seq(&[], &store_ctx, &manifest_list, concurrency)
+            .load_data_files_with_seq(&[simplified], &store_ctx, &manifest_list, concurrency)
             .await?
             .into_iter()
-            .map(|file| file.data_file)
-            .collect::<Vec<_>>();
+            .map(|file| file.data_file);
         let mut paths = Vec::new();
         for file in files {
-            if overwrite_filter.matches_file(&file, &self.schema, default_spec, &identity_fields)? {
-                paths.push(file.file_path);
+            let spec = specs_by_id.get(&file.partition_spec_id).copied();
+            if !predicate.file(&file, spec).may_match() {
+                continue;
             }
+            if !predicate.file_all_match(&file, spec) {
+                return plan_err!(
+                    "Cannot delete file where some, but not all, rows match overwrite filter: {}",
+                    file.file_path
+                );
+            }
+            paths.push(file.file_path);
         }
         paths.sort();
         paths.dedup();

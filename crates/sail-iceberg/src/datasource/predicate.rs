@@ -2,11 +2,13 @@
 
 use std::cmp::Ordering;
 
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::functions::math::nans::IsNanFunc;
 use datafusion::functions::string::starts_with::StartsWithFunc;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{BinaryExpr, Expr, Operator};
+use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::manifest_list::FieldSummary;
@@ -90,6 +92,8 @@ pub(crate) enum Predicate {
         id: i32,
         primitive: PrimitiveType,
         operation: Operation,
+        #[serde(default)]
+        nested: bool,
     },
 }
 
@@ -143,10 +147,11 @@ impl Predicate {
                 if scalar.is_null() {
                     return match op {
                         Operator::IsNotDistinctFrom => {
-                            Self::leaf(field.id, primitive, Operation::IsNull)
+                            Self::schema_leaf(schema, field.id, primitive, Operation::IsNull)
                         }
                         Operator::IsDistinctFrom => {
-                            Self::leaf(field.id, primitive, Operation::IsNull).negate()
+                            Self::schema_leaf(schema, field.id, primitive, Operation::IsNull)
+                                .negate()
                         }
                         Operator::Eq
                         | Operator::NotEq
@@ -157,7 +162,7 @@ impl Predicate {
                         _ => Self::Unknown,
                     };
                 }
-                let Ok(value) = scalar_to_primitive_literal(scalar, &field.field_type) else {
+                let Ok(value) = predicate_scalar_to_literal(scalar, &field.field_type) else {
                     return Self::Unknown;
                 };
                 let operation = match op {
@@ -171,7 +176,7 @@ impl Predicate {
                     Operator::GtEq => Operation::GtEq(value),
                     _ => return Self::Unknown,
                 };
-                let mut predicate = Self::leaf(field.id, primitive, operation);
+                let mut predicate = Self::schema_leaf(schema, field.id, primitive, operation);
                 if matches!(op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) {
                     predicate = Self::IsTrue(Box::new(predicate));
                 }
@@ -192,7 +197,7 @@ impl Predicate {
                     let Type::Primitive(primitive) = field.field_type.as_ref() else {
                         return Self::Unknown;
                     };
-                    Self::leaf(field.id, primitive, Operation::IsNull)
+                    Self::schema_leaf(schema, field.id, primitive, Operation::IsNull)
                 } else {
                     Self::IsNull(Box::new(Self::new(schema, value)))
                 };
@@ -252,14 +257,15 @@ impl Predicate {
                 };
                 match function.args.as_slice() {
                     [_] if function.func.inner().is::<IsNanFunc>() && floating(primitive) => {
-                        Self::leaf(field.id, primitive, Operation::IsNan)
+                        Self::schema_leaf(schema, field.id, primitive, Operation::IsNan)
                     }
                     [_, Expr::Literal(value, _)]
                         if function.func.inner().is::<StartsWithFunc>() =>
                     {
                         scalar_string(value)
                             .map(|prefix| {
-                                Self::leaf(
+                                Self::schema_leaf(
+                                    schema,
                                     field.id,
                                     primitive,
                                     Operation::StartsWith(prefix.to_string()),
@@ -292,7 +298,8 @@ impl Predicate {
                 {
                     return Self::Unknown;
                 }
-                let predicate = Self::leaf(
+                let predicate = Self::schema_leaf(
+                    schema,
                     field.id,
                     primitive,
                     Operation::StartsWith(prefix.to_string()),
@@ -308,7 +315,8 @@ impl Predicate {
                     return Self::Unknown;
                 };
                 if field.field_type.as_ref() == &Type::Primitive(PrimitiveType::Boolean) {
-                    Self::leaf(
+                    Self::schema_leaf(
+                        schema,
                         field.id,
                         &PrimitiveType::Boolean,
                         Operation::Eq(PrimitiveLiteral::Boolean(true)),
@@ -321,11 +329,27 @@ impl Predicate {
         }
     }
 
-    fn leaf(id: i32, primitive: &PrimitiveType, operation: Operation) -> Self {
+    #[cfg(test)]
+    pub(crate) fn leaf(id: i32, primitive: &PrimitiveType, operation: Operation) -> Self {
         Self::Leaf {
             id,
             primitive: primitive.clone(),
             operation,
+            nested: false,
+        }
+    }
+
+    fn schema_leaf(
+        schema: &Schema,
+        id: i32,
+        primitive: &PrimitiveType,
+        operation: Operation,
+    ) -> Self {
+        Self::Leaf {
+            id,
+            primitive: primitive.clone(),
+            operation,
+            nested: schema.as_struct().field_by_id(id).is_none(),
         }
     }
     fn negate(self) -> Self {
@@ -341,7 +365,7 @@ impl Predicate {
         }
     }
 
-    fn evaluate(&self, leaf: &impl Fn(i32, &PrimitiveType, &Operation) -> Truth) -> Truth {
+    fn evaluate(&self, leaf: &impl Fn(i32, &PrimitiveType, &Operation, bool) -> Truth) -> Truth {
         match self {
             Self::Unknown => Truth::UNKNOWN,
             Self::Constant(value) => value.map(Truth::boolean).unwrap_or(Truth::NULL),
@@ -368,7 +392,8 @@ impl Predicate {
                 id,
                 primitive,
                 operation,
-            } => leaf(*id, primitive, operation),
+                nested,
+            } => leaf(*id, primitive, operation, *nested),
         }
     }
 
@@ -376,7 +401,7 @@ impl Predicate {
         if file.record_count == 0 {
             return Truth(0);
         }
-        self.evaluate(&|id, primitive, operation| {
+        self.evaluate(&|id, primitive, operation, _| {
             let metrics = Domain::file(file, id, primitive).evaluate(operation, primitive);
             let partition = spec
                 .map(|spec| {
@@ -391,8 +416,35 @@ impl Predicate {
         })
     }
 
+    /// Strict file evaluation matching Apache Iceberg's `StrictMetricsEvaluator`:
+    /// proves that every row in `file` matches the predicate. Nested columns are
+    /// never proved from file metrics alone (only from partition values).
+    pub(crate) fn file_all_match(&self, file: &DataFile, spec: Option<&PartitionSpec>) -> bool {
+        if file.record_count == 0 {
+            return false;
+        }
+        self.evaluate(&|id, primitive, operation, nested| {
+            let metrics = if nested {
+                Truth::UNKNOWN
+            } else {
+                Domain::file(file, id, primitive).evaluate(operation, primitive)
+            };
+            let partition = spec
+                .map(|spec| {
+                    partition_truth(spec, id, primitive, operation, |index, _| {
+                        file.partition
+                            .get(index)
+                            .map(|value| Domain::value(value.as_ref()))
+                    })
+                })
+                .unwrap_or(Truth::UNKNOWN);
+            metrics.intersect(partition)
+        })
+        .all_match()
+    }
+
     pub(crate) fn partition(&self, spec: &PartitionSpec, values: &[Option<Literal>]) -> Truth {
-        self.evaluate(&|id, primitive, operation| {
+        self.evaluate(&|id, primitive, operation, _| {
             partition_truth(spec, id, primitive, operation, |index, _| {
                 values.get(index).map(|value| Domain::value(value.as_ref()))
             })
@@ -400,7 +452,7 @@ impl Predicate {
     }
 
     pub(crate) fn manifest(&self, spec: &PartitionSpec, summaries: &[FieldSummary]) -> Truth {
-        self.evaluate(&|id, primitive, operation| {
+        self.evaluate(&|id, primitive, operation, _| {
             partition_truth(spec, id, primitive, operation, |index, transform| {
                 let result_type = transform
                     .result_type(&Type::Primitive(primitive.clone()))
@@ -434,7 +486,6 @@ fn source_field<'a>(
             children.field_by_name(scalar_string(value)?)
         }
         Expr::Cast(cast) => {
-            use datafusion::arrow::datatypes::DataType;
             let field = source_field(schema, &cast.expr)?;
             if crate::datasource::type_converter::iceberg_type_to_arrow(&field.field_type)
                 .ok()
@@ -450,11 +501,141 @@ fn source_field<'a>(
                 ) => Some(field),
                 (Type::Primitive(PrimitiveType::Int), DataType::Int64)
                 | (Type::Primitive(PrimitiveType::Float), DataType::Float64) => Some(field),
+                (
+                    Type::Primitive(PrimitiveType::Decimal { precision, scale }),
+                    DataType::Decimal128(p2, s2),
+                ) if *s2 >= 0
+                    && u32::from(*p2) >= *precision
+                    && (*s2 as u32) >= *scale
+                    && u32::from(*p2) - (*s2 as u32) >= *precision - *scale =>
+                {
+                    Some(field)
+                }
+                (
+                    Type::Primitive(PrimitiveType::Timestamptz),
+                    DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
+                )
+                | (
+                    Type::Primitive(PrimitiveType::TimestamptzNs),
+                    DataType::Timestamp(TimeUnit::Nanosecond, Some(_)),
+                ) => Some(field),
                 _ => None,
             }
         }
         _ => None,
     }
+}
+
+/// Convert a predicate literal scalar to the column's Iceberg primitive type,
+/// allowing exact narrowing of values produced by lossless widening casts.
+fn predicate_scalar_to_literal(
+    scalar: &ScalarValue,
+    iceberg_type: &Type,
+) -> Result<PrimitiveLiteral, String> {
+    if let Ok(literal) = scalar_to_primitive_literal(scalar, iceberg_type) {
+        return Ok(literal);
+    }
+    match (iceberg_type, scalar) {
+        (Type::Primitive(PrimitiveType::Int), ScalarValue::Int64(Some(value))) => {
+            i32::try_from(*value)
+                .map(PrimitiveLiteral::Int)
+                .map_err(|_| format!("Int64 literal {value} overflows Iceberg int"))
+        }
+        (Type::Primitive(PrimitiveType::Float), ScalarValue::Float64(Some(value))) => {
+            if value.is_nan() {
+                Ok(PrimitiveLiteral::Float(OrderedFloat(f32::NAN)))
+            } else {
+                let narrowed = *value as f32;
+                if f64::from(narrowed) == *value {
+                    Ok(PrimitiveLiteral::Float(OrderedFloat(narrowed)))
+                } else {
+                    Err(format!(
+                        "Float64 literal {value} cannot be represented exactly as Iceberg float"
+                    ))
+                }
+            }
+        }
+        (
+            Type::Primitive(PrimitiveType::Decimal { precision, scale }),
+            ScalarValue::Decimal32(Some(v), _, src_scale),
+        ) => rescale_decimal_literal(i128::from(*v), *src_scale, *precision, *scale),
+        (
+            Type::Primitive(PrimitiveType::Decimal { precision, scale }),
+            ScalarValue::Decimal64(Some(v), _, src_scale),
+        ) => rescale_decimal_literal(i128::from(*v), *src_scale, *precision, *scale),
+        (
+            Type::Primitive(PrimitiveType::Decimal { precision, scale }),
+            ScalarValue::Decimal128(Some(v), _, src_scale),
+        ) => rescale_decimal_literal(*v, *src_scale, *precision, *scale),
+        // Arrow timezone-aware timestamps always store UTC epoch ticks regardless of
+        // the display timezone label.
+        (
+            Type::Primitive(PrimitiveType::Timestamptz),
+            ScalarValue::TimestampMicrosecond(Some(value), Some(_)),
+        )
+        | (
+            Type::Primitive(PrimitiveType::TimestamptzNs),
+            ScalarValue::TimestampNanosecond(Some(value), Some(_)),
+        ) => Ok(PrimitiveLiteral::Long(*value)),
+        (
+            Type::Primitive(PrimitiveType::Timestamptz),
+            ScalarValue::TimestampSecond(Some(value), Some(_)),
+        ) => value
+            .checked_mul(1_000_000)
+            .map(PrimitiveLiteral::Long)
+            .ok_or_else(|| "TimestampSecond literal overflows Iceberg timestamptz".to_string()),
+        (
+            Type::Primitive(PrimitiveType::Timestamptz),
+            ScalarValue::TimestampMillisecond(Some(value), Some(_)),
+        ) => value
+            .checked_mul(1_000)
+            .map(PrimitiveLiteral::Long)
+            .ok_or_else(|| {
+                "TimestampMillisecond literal overflows Iceberg timestamptz".to_string()
+            }),
+        (
+            Type::Primitive(PrimitiveType::Timestamptz),
+            ScalarValue::TimestampNanosecond(Some(value), Some(_)),
+        ) if value.rem_euclid(1_000) == 0 => Ok(PrimitiveLiteral::Long(value / 1_000)),
+        _ => Err(format!(
+            "Cannot convert scalar {scalar:?} to Iceberg type {iceberg_type}"
+        )),
+    }
+}
+
+fn rescale_decimal_literal(
+    value: i128,
+    source_scale: i8,
+    target_precision: u32,
+    target_scale: u32,
+) -> Result<PrimitiveLiteral, String> {
+    let source_scale =
+        u32::try_from(source_scale).map_err(|_| format!("Invalid decimal scale {source_scale}"))?;
+    let rescaled = if source_scale == target_scale {
+        value
+    } else if source_scale > target_scale {
+        let factor = 10i128
+            .checked_pow(source_scale - target_scale)
+            .ok_or_else(|| "Decimal scale difference overflow".to_string())?;
+        if value % factor != 0 {
+            return Err("Decimal literal loses precision when narrowed".to_string());
+        }
+        value / factor
+    } else {
+        let factor = 10i128
+            .checked_pow(target_scale - source_scale)
+            .ok_or_else(|| "Decimal scale difference overflow".to_string())?;
+        value
+            .checked_mul(factor)
+            .ok_or_else(|| "Decimal literal overflows target scale".to_string())?
+    };
+    if target_precision < 39
+        && let Some(limit) = 10i128.checked_pow(target_precision)
+        && rescaled.unsigned_abs() >= limit as u128
+    {
+        return Err("Decimal literal exceeds target precision".to_string());
+    }
+    Ok(PrimitiveLiteral::Int128(rescaled))
 }
 
 fn scalar_string(value: &ScalarValue) -> Option<&str> {
@@ -1064,7 +1245,7 @@ mod tests {
             let value = Literal::Primitive(value);
             assert!(
                 decoded
-                    .evaluate(&|_, primitive, operation| Domain::value(Some(&value))
+                    .evaluate(&|_, primitive, operation, _| Domain::value(Some(&value))
                         .evaluate(operation, primitive))
                     .may_match()
             );
@@ -1258,7 +1439,10 @@ mod tests {
             );
             let predicate = Predicate::new(&schema, &function.call(args).eq(lit(true)));
             assert!(!predicate.supported());
-            assert_eq!(predicate.evaluate(&|_, _, _| Truth::TRUE), Truth::UNKNOWN);
+            assert_eq!(
+                predicate.evaluate(&|_, _, _, _| Truth::TRUE),
+                Truth::UNKNOWN
+            );
         }
     }
 
@@ -1308,7 +1492,7 @@ mod tests {
                     .evaluate(&batch)?
                     .into_array(values.len())?;
                 let evidence = Predicate::new(&schema, &expr)
-                    .evaluate(&|_, primitive, operation| domain.evaluate(operation, primitive));
+                    .evaluate(&|_, primitive, operation, _| domain.evaluate(operation, primitive));
                 for actual in as_boolean_array(expected.as_ref()).iter().flatten() {
                     assert_eq!(
                         evidence.intersect(Truth::boolean(actual)),
@@ -1318,5 +1502,193 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn widened_casts_narrow_exact_scalars_and_reject_lossy_values() {
+        use datafusion_expr::cast;
+
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::optional(1, "i", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "f", Type::Primitive(PrimitiveType::Float)).into(),
+                NestedField::optional(
+                    3,
+                    "d",
+                    Type::Primitive(PrimitiveType::Decimal {
+                        precision: 6,
+                        scale: 2,
+                    }),
+                )
+                .into(),
+                NestedField::optional(4, "ts", Type::Primitive(PrimitiveType::Timestamptz)).into(),
+                NestedField::optional(5, "ntz", Type::Primitive(PrimitiveType::Timestamp)).into(),
+            ])
+            .build()
+            .expect("schema");
+
+        // Exact Int -> Int64 narrowing succeeds; overflow returns Unknown.
+        assert!(
+            Predicate::new(&schema, &cast(col("i"), DataType::Int64).lt_eq(lit(42i64))).supported()
+        );
+        assert!(
+            !Predicate::new(
+                &schema,
+                &cast(col("i"), DataType::Int64).lt(lit(3_000_000_000i64))
+            )
+            .supported()
+        );
+
+        // Exact Float -> Float64 narrowing succeeds; lossy value returns Unknown.
+        assert!(
+            Predicate::new(&schema, &cast(col("f"), DataType::Float64).eq(lit(1.5f64))).supported()
+        );
+        assert!(
+            !Predicate::new(&schema, &cast(col("f"), DataType::Float64).eq(lit(1.1f64)))
+                .supported()
+        );
+
+        // Decimal widening: 1.500 -> 1.50 succeeds; 1.505 (lossy) and overflow return Unknown.
+        assert!(
+            Predicate::new(
+                &schema,
+                &cast(col("d"), DataType::Decimal128(10, 3)).eq(lit(ScalarValue::Decimal128(
+                    Some(1500),
+                    10,
+                    3
+                )))
+            )
+            .supported()
+        );
+        assert!(
+            !Predicate::new(
+                &schema,
+                &cast(col("d"), DataType::Decimal128(10, 3)).eq(lit(ScalarValue::Decimal128(
+                    Some(1505),
+                    10,
+                    3
+                )))
+            )
+            .supported()
+        );
+        assert!(
+            !Predicate::new(
+                &schema,
+                &cast(col("d"), DataType::Decimal128(10, 2)).eq(lit(ScalarValue::Decimal128(
+                    Some(10_000_000),
+                    10,
+                    2
+                )))
+            )
+            .supported()
+        );
+
+        // Timestamptz with non-UTC display timezone label shares UTC epoch ticks; NTZ rejects TZ cast.
+        let tz = Some(std::sync::Arc::from("America/New_York"));
+        assert!(
+            Predicate::new(
+                &schema,
+                &cast(
+                    col("ts"),
+                    DataType::Timestamp(TimeUnit::Microsecond, tz.clone())
+                )
+                .lt(lit(ScalarValue::TimestampMicrosecond(
+                    Some(1_000),
+                    tz.clone()
+                )))
+            )
+            .supported()
+        );
+        assert!(
+            !Predicate::new(
+                &schema,
+                &cast(
+                    col("ntz"),
+                    DataType::Timestamp(TimeUnit::Microsecond, tz.clone())
+                )
+                .lt(lit(ScalarValue::TimestampMicrosecond(Some(1_000), tz)))
+            )
+            .supported()
+        );
+    }
+
+    #[test]
+    fn nested_struct_strict_evaluation_requires_partition_proof() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use datafusion::functions::core::get_field;
+
+        use crate::spec::{DataContentType, DataFileFormat, Datum, StructType};
+
+        let schema = Schema::builder()
+            .with_fields([NestedField::optional(
+                1,
+                "s",
+                Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
+                    2,
+                    "a",
+                    Type::Primitive(PrimitiveType::Int),
+                ))])),
+            )
+            .into()])
+            .build()
+            .expect("schema");
+
+        let expr = get_field().call(vec![col("s"), lit("a")]).eq(lit(1i32));
+        let pred = Predicate::new(&schema, &expr);
+        assert!(pred.supported());
+
+        let unpart_file = DataFile {
+            content: DataContentType::Data,
+            file_path: "data/f1.parquet".to_string(),
+            file_format: DataFileFormat::Parquet,
+            partition: vec![],
+            record_count: 2,
+            file_size_in_bytes: 100,
+            column_sizes: HashMap::new(),
+            value_counts: HashMap::from([(2, 2)]),
+            null_value_counts: HashMap::from([(2, 0)]),
+            nan_value_counts: HashMap::new(),
+            lower_bounds: HashMap::from([(
+                2,
+                Datum::new(PrimitiveType::Int, PrimitiveLiteral::Int(1)),
+            )]),
+            upper_bounds: HashMap::from([(
+                2,
+                Datum::new(PrimitiveType::Int, PrimitiveLiteral::Int(1)),
+            )]),
+            block_size_in_bytes: None,
+            key_metadata: None,
+            split_offsets: vec![],
+            equality_ids: vec![],
+            sort_order_id: None,
+            first_row_id: None,
+            partition_spec_id: 0,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        };
+
+        // Unpartitioned nested column: inclusive matches, strict refuses metrics-only proof.
+        assert!(pred.file(&unpart_file, None).may_match());
+        assert!(!pred.file_all_match(&unpart_file, None));
+
+        // Disjoint nested column metric still prunes inclusively.
+        let disjoint = Predicate::new(
+            &schema,
+            &get_field().call(vec![col("s"), lit("a")]).eq(lit(99i32)),
+        );
+        assert!(!disjoint.file(&unpart_file, None).may_match());
+
+        // Partitioned by s.a: partition value proves all_match.
+        let spec = PartitionSpec::builder()
+            .with_spec_id(1)
+            .add_field_with_id(2, 1000, "s_a", Transform::Identity)
+            .build();
+        let mut part_file = unpart_file;
+        part_file.partition_spec_id = 1;
+        part_file.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Int(1)))];
+        assert!(pred.file_all_match(&part_file, Some(&spec)));
     }
 }
