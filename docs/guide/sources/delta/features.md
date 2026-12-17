@@ -131,13 +131,6 @@ Delta tables can be registered through [Unity Catalog](../../catalog/unity), [AW
 | SQL batch reads         | :white_check_mark: | `table_changes(table, start[, end])` and `table_changes_by_path(path, start[, end])` accept version or timestamp boundaries. |
 | Streaming CDF           | :construction:     | —                                                                                                                            |
 
-Batch reads check intermediate schema and partition changes even when the start and end schemas match.
-An empty table can acquire its initial partition layout before the first write.
-If the starting commit changes partition columns and removes files, Sail rejects inferred deletes that would use the wrong partition layout.
-With ID-based column mapping, a replacement can reassign IDs before any rows are written.
-Sail rejects reads that would interpret historical rows using reassigned IDs, including inferred deletes in the starting commit when the previous schema is available.
-Delta Spark 4.5 can return values under the wrong column names in this case with its default settings.
-
 See the [batch example](./examples#change-data-feed).
 
 ## Maintenance and Streaming
@@ -146,6 +139,7 @@ See the [batch example](./examples#change-data-feed).
 | --------------------------- | ------------------ | ------------------------------------------------------------ |
 | `DESCRIBE DETAIL`           | :white_check_mark: | Table metadata and current file statistics.                  |
 | `DESCRIBE HISTORY`          | :white_check_mark: | Retained commit information with an optional `LIMIT`.        |
+| `SHOW PARTITIONS`           | :white_check_mark: | Distinct partition values with optional partition filters.   |
 | `VACUUM FULL`               | :white_check_mark: | FULL-mode file discovery, retention controls, and `DRY RUN`. |
 | `VACUUM LITE`               | :white_check_mark: | Log-based file discovery, retention controls, and `DRY RUN`. |
 | `OPTIMIZE` file compaction  | :white_check_mark: | File compaction with optional partition-column filters.      |
