@@ -3938,10 +3938,8 @@ fn validate_existing_delta_create_table_properties(
     let clustering_matches = match cluster_by {
         Some(requested) => {
             existing_is_clustered
-                && crate::clustering::validate_existing_table_clustering(
-                    snapshot, requested, false,
-                )
-                .is_ok()
+                && crate::clustering::validate_existing_table_clustering(snapshot, requested, false)
+                    .is_ok()
         }
         None => !existing_is_clustered,
     };
