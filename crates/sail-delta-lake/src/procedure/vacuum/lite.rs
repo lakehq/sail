@@ -10,7 +10,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, UpdateVersi
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::{action_path, protect, relative_path};
+use super::{action_path, managed, protect, relative_path};
 use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::delta_log::{
     LogStoreRef, complete_checkpoint_file_sets, get_actions, in_commit_timestamp_from_actions,
@@ -18,7 +18,7 @@ use crate::delta_log::{
     parse_checksum_version_from_location, parse_commit_version_from_location,
     read_version_checksum, resolve_version_timestamp, version_uses_in_commit_timestamps,
 };
-use crate::snapshot::DeltaSnapshot;
+use crate::snapshot::{DeltaSnapshot, catalog_managed_commit_path};
 use crate::spec::{
     Action, DELTA_LOG_DIR, DeltaError, DeltaResult, Metadata, Protocol, StorageType, TableFeature,
     TableProperties, delta_log_root_path,
@@ -241,13 +241,22 @@ pub(super) async fn discover(
         latest_commit_version_outside_of_retention_window: previous,
     };
     let entries = list_delta_log_entries_from(store, 0).await?;
-    let commit_versions: BTreeSet<i64> = entries
+    let mut commit_versions: BTreeSet<i64> = entries
         .iter()
         .filter_map(|meta| {
             let version = parse_commit_version_from_location(&meta.location)?;
             (version <= latest).then_some(version)
         })
         .collect();
+    if let Some(catalog) = &snapshot.load_config().catalog_managed_commits {
+        commit_versions.extend(
+            catalog
+                .commits
+                .iter()
+                .map(|commit| commit.version)
+                .filter(|v| *v <= latest),
+        );
+    }
     if commit_versions.is_empty() {
         return exec_err!("{INSUFFICIENT_HISTORY}");
     }
@@ -275,11 +284,7 @@ pub(super) async fn discover(
     }
     let mut commits = stream::iter(start..=end)
         .map(|version| async move {
-            let bytes = log_store
-                .read_commit_entry(version)
-                .await?
-                .ok_or_else(|| DeltaError::generic(INSUFFICIENT_HISTORY))?;
-            Ok::<_, DeltaError>((version, get_actions(version, &bytes)?))
+            Ok::<_, DeltaError>((version, read_actions(snapshot, log_store, version).await?))
         })
         .buffered(snapshot.load_config().log_buffer_size.max(1));
     // SPDX-SnippetEnd
@@ -355,6 +360,36 @@ pub(super) async fn discover(
     ))
 }
 
+async fn read_actions(
+    snapshot: &DeltaSnapshot,
+    log_store: &LogStoreRef,
+    version: i64,
+) -> DeltaResult<Vec<Action>> {
+    if let Some(commit) = snapshot
+        .load_config()
+        .catalog_managed_commits
+        .as_ref()
+        .and_then(|catalog| catalog.commit_file(version))
+    {
+        // A published copy cannot replace the commit selected by the catalog.
+        // Check the bytes read here even if the earlier HEAD reported the expected size.
+        let path = catalog_managed_commit_path(&commit.file_name);
+        let bytes = log_store
+            .object_store(None)
+            .get(&path)
+            .await?
+            .bytes()
+            .await?;
+        managed::verify_commit_size(commit, bytes.len() as u64)?;
+        return get_actions(version, &bytes);
+    }
+    let bytes = log_store
+        .read_commit_entry(version)
+        .await?
+        .ok_or_else(|| DeltaError::generic(INSUFFICIENT_HISTORY))?;
+    get_actions(version, &bytes)
+}
+
 pub(super) async fn protect_commit_range(
     snapshot: &DeltaSnapshot,
     log_store: &LogStoreRef,
@@ -367,13 +402,7 @@ pub(super) async fn protect_commit_range(
     }
     let root = snapshot.table_url();
     let mut commits = stream::iter(start..=end)
-        .map(|version| async move {
-            let bytes = log_store
-                .read_commit_entry(version)
-                .await?
-                .ok_or_else(|| DeltaError::generic(INSUFFICIENT_HISTORY))?;
-            get_actions(version, &bytes)
-        })
+        .map(|version| read_actions(snapshot, log_store, version))
         .buffered(snapshot.load_config().log_buffer_size.max(1));
     while let Some(actions) = commits.try_next().await? {
         for action in actions {
@@ -389,6 +418,7 @@ pub(super) async fn protect_commit_range(
                         remove.deletion_vector.as_ref(),
                     )?;
                 }
+                Action::Cdc(cdc) => protect(protected, root, &cdc.path, None)?,
                 _ => {}
             }
         }
@@ -562,17 +592,19 @@ async fn resolve_historical_outside_retention(
         let mut records = Vec::with_capacity((run_end - run_start + 1) as usize);
         let mut commits = stream::iter(run_start..=run_end)
             .map(|version| async move {
-                let bytes = log_store
-                    .read_commit_entry(version)
-                    .await?
-                    .ok_or_else(|| DeltaError::generic(INSUFFICIENT_HISTORY))?;
-                Ok::<_, DeltaError>((version, get_actions(version, &bytes)?))
+                Ok::<_, DeltaError>((version, read_actions(snapshot, log_store, version).await?))
             })
             .buffered(buffer_size);
 
         while let Some((version, actions)) = commits.try_next().await? {
-            let mtime = *commit_mtimes
-                .get(&version)
+            let mtime = snapshot
+                .load_config()
+                .catalog_managed_commits
+                .as_ref()
+                .and_then(|catalog| catalog.commit_file(version))
+                .map(|commit| commit.file_modification_timestamp)
+                .filter(|timestamp| *timestamp > 0)
+                .or_else(|| commit_mtimes.get(&version).copied())
                 .ok_or_else(|| DeltaError::generic(INSUFFICIENT_HISTORY))?;
             let commit_protocol = actions.iter().rev().find_map(|action| match action {
                 Action::Protocol(protocol) => Some(Arc::new(protocol.clone())),
@@ -826,7 +858,7 @@ async fn resolve_ict_timestamp(
         snapshot.version_timestamp(version),
         snapshot.protocol(),
         snapshot.metadata(),
-        None,
+        snapshot.load_config().catalog_managed_commits.as_ref(),
     )
     .await?)
 }

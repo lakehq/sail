@@ -51,8 +51,8 @@ pub struct DeltaWriterExecOptions {
     pub clustering_zorder_by: Option<String>,
     #[serde(default)]
     pub enforce_v1_required_properties: bool,
-    /// Materialized row tracking column names `(row_id_col, row_commit_version_col)` to write
-    /// into output Parquet files (excluded from Delta data-skipping stats).
+    /// Input aliases for the row ID and commit version to materialize. The writer
+    /// obtains their physical Parquet names from the pinned table metadata.
     #[serde(default)]
     pub materialized_row_tracking_columns: Option<(String, String)>,
 }

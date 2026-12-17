@@ -9,10 +9,14 @@ use object_store::path::Path as ObjectPath;
 use sail_common::runtime::HandleExt;
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod manifest_merge;
+
+use manifest_merge::{ManifestInput, ManifestMerge};
+
 use super::{ActionCommit, Transaction};
 use crate::io::StoreContext;
 use crate::operation_metrics::IcebergOperation;
-use crate::spec::manifest::{ManifestEntry, ManifestWriter, ManifestWriterBuilder};
+use crate::spec::manifest::{ManifestEntry, ManifestWriterBuilder};
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::snapshots::summary as summary_properties;
 use crate::spec::{
@@ -22,8 +26,9 @@ use crate::spec::{
 };
 use crate::utils::join_table_uri;
 
-/// Allocate lineage for live data in manifests carried forward from before a v3 upgrade.
-pub(crate) fn assign_parent_row_ids(
+/// Match Iceberg's v3 ManifestListWriter. Reserve IDs for all live rows in new
+/// and pre-upgrade manifests, even when some files already carry explicit IDs.
+pub(crate) fn assign_manifest_row_ids(
     manifests: &mut [ManifestFile],
     mut next: i64,
 ) -> Result<i64, String> {
@@ -438,6 +443,7 @@ pub struct SnapshotProducer<'a> {
     pub partition_specs: Vec<PartitionSpec>,
     pub write_path_mode: crate::utils::WritePathMode,
     metadata_location: Option<url::Url>,
+    manifest_merge: ManifestMerge,
     /// If true, create a snapshot with no parent (for bootstrap scenarios)
     pub is_bootstrap: bool,
     pub row_lineage_start_row_id: Option<i64>,
@@ -608,6 +614,7 @@ impl<'a> SnapshotProducer<'a> {
             partition_specs: Vec::new(),
             write_path_mode: crate::utils::WritePathMode::Absolute,
             metadata_location: None,
+            manifest_merge: ManifestMerge::default(),
             is_bootstrap: false,
             row_lineage_start_row_id: None,
             added_data_sequence_number: None,
@@ -742,29 +749,6 @@ impl<'a> SnapshotProducer<'a> {
         }
     }
 
-    async fn write_manifest(
-        &self,
-        store_ctx: &StoreContext,
-        writer: ManifestWriter,
-        sequence_number: i64,
-        snapshot_id: i64,
-        first_row_id: Option<i64>,
-        cleanup: &mut CreatedPathCleanup,
-    ) -> Result<ManifestFile, String> {
-        let manifest_bytes = writer.to_avro_bytes_v2()?;
-        let manifest_len = i64::try_from(manifest_bytes.len())
-            .map_err(|_| "Iceberg manifest length exceeds i64".to_string())?;
-        let manifest_filename = format!("manifest-{}.avro", uuid::Uuid::new_v4());
-        let manifest_uri = self
-            .put_metadata_artifact(store_ctx, &manifest_filename, manifest_bytes, cleanup)
-            .await?;
-        let mut manifest_file =
-            writer.into_manifest_file(manifest_uri, sequence_number, snapshot_id)?;
-        manifest_file.manifest_length = manifest_len;
-        manifest_file.first_row_id = first_row_id;
-        Ok(manifest_file)
-    }
-
     fn materialize_inherited_entry(
         mut entry: ManifestEntry,
         manifest_file: &ManifestFile,
@@ -801,13 +785,12 @@ impl<'a> SnapshotProducer<'a> {
     async fn rewrite_parent_delete_manifests(
         &self,
         store_ctx: &StoreContext,
-        parent_manifests: Vec<ManifestFile>,
+        parent_manifests: Vec<ManifestInput>,
         removed_data_file_paths: &HashSet<String>,
         remove_all: bool,
         sequence_number: i64,
         snapshot_id: i64,
-        cleanup: &mut CreatedPathCleanup,
-    ) -> Result<(Vec<ManifestFile>, RemovedPositionDeletes), String> {
+    ) -> Result<(Vec<ManifestInput>, RemovedPositionDeletes), String> {
         let replaced = self
             .added_delete_files
             .iter()
@@ -816,11 +799,12 @@ impl<'a> SnapshotProducer<'a> {
             .collect::<HashSet<_>>();
         let mut output = Vec::new();
         let mut removed = RemovedPositionDeletes::default();
-        for parent in parent_manifests {
+        for input in parent_manifests {
+            let parent = &input.file;
             if parent.content != ManifestContentType::Deletes
                 || (!remove_all && replaced.is_empty() && removed_data_file_paths.is_empty())
             {
-                output.push(parent);
+                output.push(input);
                 continue;
             }
             let manifest = crate::io::load_manifest(store_ctx, &parent.manifest_path)
@@ -838,7 +822,7 @@ impl<'a> SnapshotProducer<'a> {
                 .iter()
                 .any(|entry| entry.status != ManifestStatus::Deleted && removes(&entry.data_file))
             {
-                output.push(parent);
+                output.push(input);
                 continue;
             }
             let (entries, mut metadata) = manifest.into_parts();
@@ -851,7 +835,7 @@ impl<'a> SnapshotProducer<'a> {
                 .filter(|entry| entry.status != ManifestStatus::Deleted)
             {
                 let mut entry =
-                    Self::materialize_inherited_entry(entry.as_ref().clone(), &parent, &mut None)?;
+                    Self::materialize_inherited_entry(entry.as_ref().clone(), parent, &mut None)?;
                 entry.data_file.partition_spec_id = parent.partition_spec_id;
                 if removes(&entry.data_file) {
                     let bytes = match entry.data_file.content_size_in_bytes {
@@ -884,17 +868,12 @@ impl<'a> SnapshotProducer<'a> {
                     writer.add_existing_entry(entry)?;
                 }
             }
-            output.push(
-                self.write_manifest(
-                    store_ctx,
-                    writer,
-                    sequence_number,
-                    snapshot_id,
-                    None,
-                    cleanup,
-                )
-                .await?,
-            );
+            output.push(ManifestInput::new(
+                writer,
+                sequence_number,
+                snapshot_id,
+                None,
+            )?);
         }
         Ok((output, removed))
     }
@@ -902,27 +881,19 @@ impl<'a> SnapshotProducer<'a> {
     async fn rewrite_parent_manifests(
         &self,
         store_ctx: &StoreContext,
-        parent_manifests: Vec<ManifestFile>,
+        parent_manifests: Vec<ManifestInput>,
         removed_data_file_paths: &HashSet<String>,
         sequence_number: i64,
         snapshot_id: i64,
-        cleanup: &mut CreatedPathCleanup,
-    ) -> Result<(Vec<ManifestFile>, RewriteStats), String> {
-        enum PlannedManifest {
-            Reuse(ManifestFile),
-            Rewrite {
-                writer: ManifestWriter,
-                first_row_id: Option<i64>,
-            },
-        }
-
+    ) -> Result<(Vec<ManifestInput>, RewriteStats), String> {
         let mut planned_manifests = Vec::with_capacity(parent_manifests.len());
         let mut found_paths = HashSet::new();
         let mut stats = RewriteStats::default();
 
-        for parent_manifest_file in parent_manifests {
+        for input in parent_manifests {
+            let parent_manifest_file = &input.file;
             if parent_manifest_file.content != ManifestContentType::Data {
-                planned_manifests.push(PlannedManifest::Reuse(parent_manifest_file));
+                planned_manifests.push(input);
                 continue;
             }
             let manifest = crate::io::load_manifest(store_ctx, &parent_manifest_file.manifest_path)
@@ -961,7 +932,7 @@ impl<'a> SnapshotProducer<'a> {
                 }
             }
             if !contains_removed_path {
-                planned_manifests.push(PlannedManifest::Reuse(parent_manifest_file));
+                planned_manifests.push(input);
                 continue;
             }
 
@@ -1005,7 +976,7 @@ impl<'a> SnapshotProducer<'a> {
                 }
                 let mut entry = Self::materialize_inherited_entry(
                     entry.as_ref().clone(),
-                    &parent_manifest_file,
+                    parent_manifest_file,
                     &mut inherited_next_row_id,
                 )?;
                 entry.data_file.partition_spec_id = parent_manifest_file.partition_spec_id;
@@ -1029,10 +1000,12 @@ impl<'a> SnapshotProducer<'a> {
                     writer.add_existing_entry(entry)?;
                 }
             }
-            planned_manifests.push(PlannedManifest::Rewrite {
+            planned_manifests.push(ManifestInput::new(
                 writer,
-                first_row_id: parent_manifest_file.first_row_id,
-            });
+                sequence_number,
+                snapshot_id,
+                parent_manifest_file.first_row_id,
+            )?);
         }
 
         let mut missing_paths = removed_data_file_paths
@@ -1047,29 +1020,7 @@ impl<'a> SnapshotProducer<'a> {
             ));
         }
 
-        let mut output_manifests = Vec::with_capacity(planned_manifests.len());
-        for manifest in planned_manifests {
-            match manifest {
-                PlannedManifest::Reuse(manifest_file) => output_manifests.push(manifest_file),
-                PlannedManifest::Rewrite {
-                    writer,
-                    first_row_id,
-                } => {
-                    output_manifests.push(
-                        self.write_manifest(
-                            store_ctx,
-                            writer,
-                            sequence_number,
-                            snapshot_id,
-                            first_row_id,
-                            cleanup,
-                        )
-                        .await?,
-                    );
-                }
-            }
-        }
-        Ok((output_manifests, stats))
+        Ok((planned_manifests, stats))
     }
 
     pub fn validate_added_data_files(&self, _files: &[DataFile]) -> Result<(), String> {
@@ -1265,7 +1216,7 @@ impl<'a> SnapshotProducer<'a> {
                     .map_err(|e| format!("Failed to load parent manifest list: {e}"))?;
             for mut manifest_file in parent_manifest_list.into_entries() {
                 populate_retained_manifest_counts(store_ctx, &mut manifest_file).await?;
-                parent_manifest_entries.push(manifest_file);
+                parent_manifest_entries.push(ManifestInput::retained(manifest_file));
             }
         }
 
@@ -1277,7 +1228,6 @@ impl<'a> SnapshotProducer<'a> {
                 update_kind == SnapshotUpdateKind::Truncate,
                 new_sequence_number,
                 new_snapshot_id,
-                cleanup,
             )
             .await?;
         parent_manifest_entries = rewritten_deletes;
@@ -1327,7 +1277,6 @@ impl<'a> SnapshotProducer<'a> {
                     &removed_data_file_paths,
                     new_sequence_number,
                     new_snapshot_id,
-                    cleanup,
                 )
                 .await?;
             parent_manifest_entries = rewritten_manifests;
@@ -1382,31 +1331,8 @@ impl<'a> SnapshotProducer<'a> {
                 .with_property(summary_properties::TOTAL_RECORDS, total_records.to_string());
         }
 
-        let new_added_rows: i64 = self
-            .added_data_files
-            .iter()
-            .map(|df| df.record_count as i64)
-            .sum();
-        let mut row_lineage_next_row_id = self.row_lineage_start_row_id;
-        let mut snapshot_added_rows = 0;
-        if let Some(next) = &mut row_lineage_next_row_id {
-            let start = *next;
-            *next = assign_parent_row_ids(&mut parent_manifest_entries, start)?;
-            snapshot_added_rows = (*next - start)
-                .checked_add(new_added_rows)
-                .ok_or_else(|| "Iceberg added rows overflow".to_string())?;
-        }
-
         let mut new_manifest_files = Vec::new();
         for (data_metadata, added_data_files) in data_manifest_inputs {
-            let manifest_first_row_id = row_lineage_next_row_id;
-            let manifest_added_rows = added_data_files
-                .iter()
-                .map(|file| file.record_count as i64)
-                .sum::<i64>();
-            if let Some(next_row_id) = &mut row_lineage_next_row_id {
-                *next_row_id += manifest_added_rows;
-            }
             let mut writer =
                 ManifestWriterBuilder::new(Some(new_snapshot_id), None, data_metadata).build();
             for df in &added_data_files {
@@ -1418,17 +1344,12 @@ impl<'a> SnapshotProducer<'a> {
                     df.clone(),
                 ));
             }
-            new_manifest_files.push(
-                self.write_manifest(
-                    store_ctx,
-                    writer,
-                    new_sequence_number,
-                    new_snapshot_id,
-                    manifest_first_row_id,
-                    cleanup,
-                )
-                .await?,
-            );
+            new_manifest_files.push(ManifestInput::new(
+                writer,
+                new_sequence_number,
+                new_snapshot_id,
+                None,
+            )?);
         }
 
         for (delete_metadata, added_delete_files) in delete_manifest_inputs {
@@ -1437,25 +1358,34 @@ impl<'a> SnapshotProducer<'a> {
             for df in &added_delete_files {
                 writer.add(df.clone());
             }
-            new_manifest_files.push(
-                self.write_manifest(
-                    store_ctx,
-                    writer,
-                    new_sequence_number,
-                    new_snapshot_id,
-                    None,
-                    cleanup,
-                )
-                .await?,
-            );
+            new_manifest_files.push(ManifestInput::new(
+                writer,
+                new_sequence_number,
+                new_snapshot_id,
+                None,
+            )?);
         }
 
+        new_manifest_files.extend(parent_manifest_entries);
+        let mut manifests = self
+            .write_manifests(
+                store_ctx,
+                new_manifest_files,
+                new_sequence_number,
+                new_snapshot_id,
+                format_version,
+                cleanup,
+            )
+            .await?;
+        let snapshot_added_rows = if let Some(start) = self.row_lineage_start_row_id {
+            assign_manifest_row_ids(&mut manifests, start)? - start
+        } else {
+            0
+        };
         summary = with_manifest_totals(
             summary,
             update_kind.delete_totals_base(parent_snapshot.summary(), self.is_bootstrap),
-            parent_manifest_entries
-                .iter()
-                .chain(new_manifest_files.iter()),
+            &manifests,
             added_position_deletes,
             added_equality_deletes,
         );
@@ -1484,28 +1414,16 @@ impl<'a> SnapshotProducer<'a> {
         }
 
         let mut list_writer = ManifestListWriter::new();
-        let mut total_manifest_count = 0;
-
-        for entry in parent_manifest_entries {
-            list_writer.append(entry);
-            total_manifest_count += 1;
-        }
-
         log::trace!(
-            "Creating new snapshot: id={} seq={} parent_id={}",
+            "Creating snapshot: id={} seq={} parent_id={} manifests={}",
             new_snapshot_id,
             new_sequence_number,
-            self.tx.snapshot().snapshot_id()
+            self.tx.snapshot().snapshot_id(),
+            manifests.len()
         );
-
-        for manifest_file in new_manifest_files {
-            list_writer.append(manifest_file);
-            total_manifest_count += 1;
+        for manifest in manifests {
+            list_writer.append(manifest);
         }
-        log::trace!(
-            "snapshot producer: new manifest list will have files: {}",
-            total_manifest_count
-        );
         let list_bytes = list_writer.to_bytes_with_context(ManifestListWriteContext {
             version: format_version,
             snapshot_id: new_snapshot_id,
@@ -2088,7 +2006,6 @@ mod tests {
             let transaction = Transaction::new(table_url.to_string(), parent_snapshot, 1);
             let producer =
                 SnapshotProducer::new(&transaction, vec![], Some(store_ctx.clone()), None);
-            let mut cleanup = CreatedPathCleanup::new(store_ctx.clone());
             let error = producer
                 .rewrite_parent_manifests(
                     &store_ctx,
@@ -2096,13 +2013,11 @@ mod tests {
                     &HashSet::from(["data/missing.parquet".to_string()]),
                     2,
                     11,
-                    &mut cleanup,
                 )
                 .await
                 .expect_err("missing removal path must fail");
             assert!(error.contains("data/missing.parquet"));
-            assert!(cleanup.created_paths.is_empty());
-            assert!(cleanup.external_paths.is_empty());
+            assert!(store_ctx.prefixed.list(None).next().await.is_none());
         });
     }
 
@@ -2370,22 +2285,33 @@ mod tests {
             equality.equality_ids = vec![1];
             writer.add(equality);
             let mut cleanup = CreatedPathCleanup::new(store_ctx.clone());
-            let parent = producer
-                .write_manifest(&store_ctx, writer, 3, 10, None, &mut cleanup)
+            let parent = ManifestInput::new(writer, 3, 10, None)
+                .expect("parent input")
+                .write(&producer, &store_ctx, &mut cleanup)
                 .await
                 .expect("parent manifest");
             let (rewritten, removed) = producer
                 .rewrite_parent_delete_manifests(
                     &store_ctx,
-                    vec![parent.clone()],
+                    vec![ManifestInput::retained(parent.clone())],
                     &HashSet::from(["data/remove.parquet".to_string()]),
                     false,
                     4,
                     11,
-                    &mut cleanup,
                 )
                 .await
                 .expect("prune selected deletes");
+            let rewritten = producer
+                .write_manifests(
+                    &store_ctx,
+                    rewritten,
+                    4,
+                    11,
+                    FormatVersion::V3,
+                    &mut cleanup,
+                )
+                .await
+                .expect("write deletes");
             cleanup.disarm();
             assert_eq!(removed.deletion_vectors, 1);
             assert_eq!(removed.position_delete_files, 2);
@@ -2666,29 +2592,58 @@ mod tests {
                 .build()
                 .expect("parent snapshot");
             let transaction = Transaction::new(table_url.to_string(), parent_snapshot, 0);
-            let mut data_file = delete_file("data.parquet", 0);
-            data_file.content = DataContentType::Data;
-            data_file.referenced_data_file = None;
 
             let prepared_snapshot = SnapshotProducer::new(
                 &transaction,
-                vec![data_file],
-                Some(store_ctx),
-                Some(metadata),
+                vec![data_file("data.parquet", 1)],
+                Some(store_ctx.clone()),
+                Some(metadata.clone()),
             )
             .with_bootstrap(true)
             .with_partition_specs(vec![partition_spec])
             .prepare(SnapshotUpdateKind::FastAppend)
             .await
             .expect("prepare snapshot");
-            assert!(
+            let objects = || async {
                 memory_store
                     .list(None)
-                    .try_next()
+                    .map_ok(|object| object.location)
+                    .try_collect::<HashSet<_>>()
                     .await
                     .expect("list store")
-                    .is_some()
-            );
+            };
+            let parent_objects = objects().await;
+            assert_eq!(parent_objects.len(), 2);
+
+            let parent = prepared_snapshot
+                .action_commit()
+                .updates()
+                .iter()
+                .find_map(|update| match update {
+                    TableUpdate::AddSnapshot { snapshot } => Some(snapshot.clone()),
+                    _ => None,
+                })
+                .expect("parent snapshot");
+            let transaction = Transaction::new(table_url.to_string(), parent, 1);
+            let merged = SnapshotProducer::new(
+                &transaction,
+                vec![data_file("second.parquet", 2)],
+                Some(store_ctx),
+                Some(metadata),
+            )
+            .with_manifest_merge_properties(&HashMap::from([(
+                "commit.manifest.min-count-to-merge".into(),
+                "2".into(),
+            )]))
+            .expect("merge properties")
+            .prepare(SnapshotUpdateKind::FastAppend)
+            .await
+            .expect("prepare merged snapshot");
+            // Only a merged manifest and its list were staged. A rejected commit
+            // must remove both while keeping the previously published artifacts.
+            assert_eq!(objects().await.len(), parent_objects.len() + 2);
+            merged.cleanup().await;
+            assert_eq!(objects().await, parent_objects);
 
             prepared_snapshot.cleanup().await;
 
