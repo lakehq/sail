@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from datetime import date
 from decimal import Decimal
 from urllib.parse import unquote
 
@@ -10,9 +11,10 @@ import pytest
 from pandas.testing import assert_frame_equal
 from pyspark.errors import PySparkException
 from pyspark.sql.functions import lit
-from pyspark.sql.types import Row
+from pyspark.sql.types import IntegerType, Row, StringType, StructField, StructType
 
-from pysail.tests._dev.spark.delta.utils import _active_files, _effective, _tree
+from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
+from pysail.tests._dev.spark.delta.utils import _active_files, _effective, _settings, _table_name, _tree
 
 
 @pytest.fixture(scope="module")
@@ -469,3 +471,78 @@ def test_empty_partition_respects_not_null(spark, tmp_path, feature, data_type, 
         spark.sql(f"INSERT INTO {table} VALUES (2, CAST('' AS {data_type}))").collect()  # noqa: S608
     assert _tree(path) == before
     assert spark.read.format("delta").load(str(path)).collect() == [(1, value)]
+
+
+def test_show_delta_partitions(spark, tmp_path):
+    # Delta 4.5.0 ShowDeltaPartitionsSuite returns typed, distinct logical columns.
+    name = _table_name("show_partitions")
+    path = tmp_path / "mapped"
+    by_path = f"delta.`{escape_sql_identifier(str(path))}`"
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id INT, p INT, k STRING) USING delta PARTITIONED BY (p, k) "
+            f"LOCATION '{escape_sql_string_literal(str(path))}' TBLPROPERTIES ('delta.columnMapping.mode'='name')"
+        ).collect()
+        show = f"SHOW PARTITIONS {name}"
+        empty = spark.sql(show)
+        assert empty.schema == StructType([StructField("p", IntegerType()), StructField("k", StringType())])
+        assert empty.collect() == []
+        spark.sql(f"INSERT INTO {name} VALUES (1,1,'a/b'),(2,2,NULL)").collect()  # noqa: S608
+        spark.sql(f"INSERT INTO {name} VALUES (3,1,'a/b'),(4,1,'x')").collect()  # noqa: S608
+        assert spark.sql(show).orderBy("p", "k").collect() == [Row(1, "a/b"), Row(1, "x"), Row(2, None)]
+        assert spark.sql(f"{show} PARTITION (k=NULL)").collect() == [Row(2, None)]
+        assert spark.sql(f"{show} PARTITION (k='x', p=1)").collect() == [Row(1, "x")]
+        assert spark.sql(f"{show} PARTITION (p=3)").collect() == []
+        for column in ("id", "P"):
+            with pytest.raises(Exception, match="DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_COLUMN"):
+                spark.sql(f"{show} PARTITION ({column}=1)").collect()
+        spark.sql(f"DELETE FROM {name} WHERE p=2").collect()  # noqa: S608
+        assert spark.sql(f"SHOW PARTITIONS {by_path} PARTITION (p=1)").orderBy("k").collect() == [
+            Row(1, "a/b"),
+            Row(1, "x"),
+        ]
+        assert spark.sql(show).count() == 2
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_show_delta_partitions_requires_partitioning(spark, tmp_path):
+    path = tmp_path / "plain"
+    spark.range(1).write.format("delta").save(str(path))
+    with pytest.raises(Exception, match="DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_TABLE"):
+        spark.sql(f"SHOW PARTITIONS delta.`{escape_sql_identifier(str(path))}`").collect()
+
+
+def test_show_delta_partitions_preserves_declared_types(spark, tmp_path):
+    path = tmp_path / "typed"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, dt DATE, ts TIMESTAMP, n DECIMAL(10,2)) USING delta PARTITIONED BY (dt, ts, n)"
+    ).collect()
+    spark.sql(
+        f"INSERT INTO {table} VALUES (1, DATE '2024-01-02', TIMESTAMP '2024-01-02 03:04:05', 23.45)"  # noqa: S608
+    ).collect()
+    result = spark.sql(f"SHOW PARTITIONS {table} PARTITION (dt='2024-01-02', n=23.45)")
+    assert result.schema.simpleString() == "struct<dt:date,ts:timestamp,n:decimal(10,2)>"
+    assert all(field.nullable for field in result.schema)
+    assert result.selectExpr("dt", "unix_micros(ts)", "n").collect() == [
+        Row(date(2024, 1, 2), 1704164645000000, Decimal("23.45"))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("ansi", "spec", "expected"),
+    [
+        ("true", "m=3.141", []),
+        ("true", "n='2147483648'", []),
+        ("false", "n='invalid'", [Row(None, None)]),
+        ("false", "n='1.2'", [Row(1, Decimal("3.14"))]),
+    ],
+)
+def test_show_delta_partitions_comparison_casts(spark, tmp_path, ansi, spec, expected):
+    path = tmp_path / "comparisons"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(f"CREATE TABLE {table} (id INT, n INT, m DECIMAL(6,2)) USING delta PARTITIONED BY (n, m)").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1,1,3.14),(2,NULL,NULL)").collect()  # noqa: S608
+    with _settings(spark, **{"spark.sql.ansi.enabled": ansi}):
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION ({spec})").collect() == expected

@@ -221,6 +221,13 @@ pub enum Statement {
         #[parser(function = |(_, _, e, _), o| compose(e, o))]
         partition: Option<PartitionClause>,
     },
+    ShowPartitions {
+        show: Show,
+        partitions: Partitions,
+        name: ObjectName,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        partition: Option<PartitionClause>,
+    },
     ShowTableProperties {
         show: Show,
         tblproperties: Tblproperties,

@@ -63,6 +63,8 @@ use crate::resolver::PlanResolver;
 use crate::resolver::expression::cast::cast_struct_positionally;
 use crate::resolver::state::PlanResolverState;
 
+mod checks;
+
 const DELTA_FORMAT: &str = "delta";
 const DELTA_CHECK_CONSTRAINT_PREFIX: &str = "delta.constraints.";
 const DELTA_INVARIANTS_METADATA_KEY: &str = "delta.invariants";
@@ -75,6 +77,117 @@ struct DeltaCheckConstraint {
 }
 
 impl PlanResolver<'_> {
+    pub(super) async fn resolve_show_partitions(
+        &self,
+        table: spec::ObjectName,
+        partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        // Read the partition spec and the visible rows from the same Delta snapshot.
+        state.lake_snapshot_pins();
+        let target = self
+            .resolve_lakehouse_target(&table, LakehouseOperation::Read, state)
+            .await?;
+        if !is_delta_format(&target.format) {
+            return Err(PlanError::unsupported(
+                "SHOW PARTITIONS requires a Delta table",
+            ));
+        }
+        if target.partition_by.is_empty() {
+            return Err(PlanError::analysis(format!(
+                "[DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_TABLE] SHOW PARTITIONS is not allowed on a table that is not partitioned: {}",
+                target.table_name.join(".")
+            )));
+        }
+        let scan = self.resolve_row_level_table_plan(table, state).await?;
+        let schema = scan.schema().clone();
+        let names = Self::get_field_names(&schema, state)?;
+        let partition_fields = target
+            .partition_by
+            .iter()
+            .map(|name| {
+                let index = names.iter().position(|n| n == name).ok_or_else(|| {
+                    PlanError::invalid(format!("Unknown partition column `{name}`"))
+                })?;
+                Ok((name, schema.field(index)))
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+        let mut builder = LogicalPlanBuilder::from(scan);
+        let mut seen = std::collections::HashSet::new();
+        for (name, value) in partition {
+            let name = String::from(name);
+            let Some((_, field)) = partition_fields.iter().find(|(key, _)| *key == &name) else {
+                return Err(PlanError::analysis(format!(
+                    "[DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_COLUMN] Non-partitioning column(s) [{name}] are specified for SHOW PARTITIONS"
+                )));
+            };
+            if !seen.insert(name.clone()) {
+                return Err(PlanError::analysis(format!(
+                    "[DUPLICATE_KEY] Duplicate partition column `{name}`"
+                )));
+            }
+            let value = value.ok_or_else(|| {
+                PlanError::invalid(format!(
+                    "[INVALID_SQL_SYNTAX.EMPTY_PARTITION_VALUE] SHOW PARTITIONS requires a value for partition column `{name}`"
+                ))
+            })?;
+            let value = self.resolve_partition_literal(value, field, state).await?;
+            builder = builder.filter(self.delta_partition_filter(field, value)?)?;
+        }
+        let columns = partition_fields
+            .into_iter()
+            .map(|(name, field)| col(field.name()).alias(name));
+        Ok(builder.project(columns)?.distinct()?.build()?)
+    }
+
+    fn delta_partition_filter(&self, field: &Field, value: ScalarValue) -> PlanResult<Expr> {
+        use datafusion_expr::{Operator, binary_expr};
+        use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
+        use sail_data_source::listing::cast_catalog_partition_value;
+
+        // ShowDeltaPartitionsCommand compares the column to a string literal with <=>.
+        // Unlike assignment, Spark's string promotion widens both comparison operands.
+        let column = col(field.name());
+        let ScalarValue::Utf8(Some(text)) = value else {
+            return Ok(column.is_null());
+        };
+        let ansi = self.config.ansi_mode;
+        let ty = field.data_type();
+        let comparison_type = match ty {
+            ty if ansi && ty.is_signed_integer() => &DataType::Int64,
+            ty if ansi && (ty.is_floating() || ty.is_decimal()) => &DataType::Float64,
+            DataType::Decimal32(_, scale)
+            | DataType::Decimal64(_, scale)
+            | DataType::Decimal128(_, scale)
+            | DataType::Decimal256(_, scale)
+                if *scale > 0 =>
+            {
+                &DataType::Float64
+            }
+            ty => ty,
+        };
+        let column = if comparison_type != ty {
+            cast(column, comparison_type.clone())
+        } else {
+            column
+        };
+        let literal = if comparison_type.is_string() {
+            ScalarValue::Utf8(Some(text))
+        } else if text == DEFAULT_PARTITION_NAME && ansi {
+            return Err(PlanError::invalid(format!(
+                "[CAST_INVALID_INPUT] Cannot cast '{text}' to {comparison_type}"
+            )));
+        } else {
+            cast_catalog_partition_value(text, comparison_type, ansi, &self.config.session_timezone)
+                .map_err(|e| PlanError::invalid(format!("[CAST_INVALID_INPUT] {e}")))?
+        };
+        Ok(binary_expr(
+            column,
+            Operator::IsNotDistinctFrom,
+            lit(literal),
+        ))
+    }
+
     pub(super) async fn validate_delta_replacement_generated_columns(
         &self,
         table: &spec::ObjectName,
@@ -547,6 +660,149 @@ impl PlanResolver<'_> {
         .await
     }
 
+    pub(super) async fn validate_delta_create_checks(
+        &self,
+        table: &spec::ObjectName,
+        mode: spec::CreateTableMode,
+        columns: &[sail_catalog::provider::CreateTableColumnOptions],
+        options: &[(String, String)],
+        properties: &[(String, String)],
+        state: &mut PlanResolverState,
+    ) -> PlanResult<()> {
+        let mut constraints = delta_check_constraints_from_properties(options);
+        upsert_delta_check_constraints(&mut constraints, properties);
+        // Registering a location without a schema uses the existing log's constraints.
+        // The lake source checks declared properties against that log.
+        if constraints.is_empty() || columns.is_empty() {
+            return Ok(());
+        }
+        if mode == spec::CreateTableMode::CreateIfNotExists {
+            match self
+                .ctx
+                .extension::<CatalogManager>()?
+                .get_table(table.parts())
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(CatalogError::NotFound(_, _)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let fields = columns
+            .iter()
+            .map(|column| {
+                Field::new(
+                    state.register_field_name(&column.name),
+                    column.data_type.clone(),
+                    column.nullable,
+                )
+                .with_metadata(column.metadata.clone())
+            })
+            .collect::<Vec<_>>();
+        let schema = Arc::new(DFSchema::try_from(Schema::new(fields))?);
+        let checks = self
+            .resolve_delta_check_constraints(constraints, &schema, &[], state)
+            .await?;
+        // A schema-only CREATE has no writer to analyze the predicates before committing.
+        let projection = LogicalPlanBuilder::from(LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema,
+        }))
+        .project(checks.into_iter().map(|check| check.expr.alias(check.name)))?
+        .build()?;
+        let session = self.ctx.state();
+        session.analyzer().execute_and_check(
+            projection,
+            session.config_options().as_ref(),
+            |_, _| {},
+        )?;
+        Ok(())
+    }
+
+    async fn resolve_delta_check_expression(
+        &self,
+        name: &str,
+        source: &str,
+        expression: spec::Expr,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Expr> {
+        use sail_function::scalar::r#struct::array_struct_field::ArrayStructField;
+        use sail_python_udf::udf::pyspark_udf::PySparkUDF;
+
+        // BETWEEN lowers to two ordinary comparisons and is no longer distinguishable
+        // from an allowed predicate afterwards. Inspect dedicated SQL syntax as well
+        // as the function calls checked during name resolution.
+        let mut unsupported = None;
+        crate::resolver::query::visit_expression_with_lambda_scope(
+            &expression,
+            false,
+            &mut |node, _| match node {
+                spec::Expr::Between { .. } => unsupported = Some("BETWEEN"),
+                spec::Expr::SimilarTo { .. } => unsupported = Some("SIMILAR TO"),
+                _ => {}
+            },
+        );
+        if let Some(kind) = unsupported {
+            return Err(PlanError::analysis(format!(
+                "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use {kind}"
+            )));
+        }
+        // Resolve column and lambda bindings before checking parenthesis-free functions.
+        // Later lowering can replace a session function with an ordinary string literal.
+        let mut scope = state.enter_config_scope();
+        scope.state().config_mut().validate_scalar_function = Some(checks::validate_builtin);
+        let expr = self.resolve_expression(expression, schema, scope.state()).await.map_err(|error| {
+            match error {
+                PlanError::AnalysisError(message) => PlanError::analysis(format!(
+                    "[DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES] CHECK constraint `{name}`: {message}"
+                )),
+                other => other,
+            }
+        })?;
+        let data_type = expr.get_type(schema)?;
+        if data_type != DataType::Boolean {
+            return Err(PlanError::invalid(format!(
+                "[DELTA_NON_BOOLEAN_CHECK_CONSTRAINT] Delta CHECK constraint `{name}` expression `{source}` must evaluate to BOOLEAN, got {data_type}"
+            )));
+        }
+        if expr.exists(|node| {
+            Ok(matches!(node, Expr::ScalarFunction(call) if call.func.inner().is::<PySparkUDF>()))
+        })? {
+            return Err(PlanError::analysis(format!(
+                "[DELTA_UDF_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a user-defined function"
+            )));
+        }
+        if expr.is_volatile() {
+            return Err(PlanError::analysis(format!(
+                "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a nondeterministic expression"
+            )));
+        }
+        if expr.exists(|node| Ok(matches!(node, Expr::AggregateFunction(_))))? {
+            return Err(PlanError::analysis(format!(
+                "[DELTA_AGGREGATE_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use an aggregate"
+            )));
+        }
+        if expr.exists(|node| {
+            // GetStructField, GetMapValue and GetArrayItem are allowed by Delta,
+            // but projecting one field of every struct in an array is not.
+            Ok(matches!(node, Expr::ScalarFunction(call) if call.func.inner().is::<ArrayStructField>())
+                || matches!(
+                node,
+                Expr::WindowFunction(_)
+                    | Expr::Exists(_)
+                    | Expr::InSubquery(_)
+                    | Expr::SetComparison(_)
+                    | Expr::ScalarSubquery(_)
+            ))
+        })? {
+            return Err(PlanError::analysis(format!(
+                "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use windows, subqueries or array-of-struct field projection"
+            )));
+        }
+        Ok(expr)
+    }
+
     async fn resolve_delta_add_check_constraint(
         &self,
         table: spec::ObjectName,
@@ -667,13 +923,9 @@ impl PlanResolver<'_> {
             )
             .await?;
         let schema = scan.schema().clone();
-        let resolved_expr = self.resolve_expression(expr, &schema, state).await?;
-        let data_type = resolved_expr.get_type(&schema)?;
-        if data_type != DataType::Boolean {
-            return Err(PlanError::invalid(format!(
-                "Delta CHECK constraint `{name}` expression `{expression_source}` must evaluate to BOOLEAN, got {data_type}"
-            )));
-        }
+        let resolved_expr = self
+            .resolve_delta_check_expression(&name, &expression_source, expr, &schema, state)
+            .await?;
 
         let validation_error = ScalarUDF::from(RaiseError::new()).call(vec![lit(format!(
             "[DELTA_NEW_CHECK_CONSTRAINT_VIOLATION] CHECK constraint `{}` \
@@ -987,14 +1239,15 @@ impl PlanResolver<'_> {
         for constraint in constraints {
             let spec_expr =
                 parse_delta_check_constraint_expr(&constraint.name, &constraint.expression)?;
-            let expr = self.resolve_expression(spec_expr, schema, state).await?;
-            let data_type = expr.get_type(schema)?;
-            if data_type != DataType::Boolean {
-                return Err(PlanError::invalid(format!(
-                    "Delta CHECK constraint `{}` expression `{}` must evaluate to BOOLEAN, got {data_type}",
-                    constraint.name, constraint.expression
-                )));
-            }
+            let expr = self
+                .resolve_delta_check_expression(
+                    &constraint.name,
+                    &constraint.expression,
+                    spec_expr,
+                    schema,
+                    state,
+                )
+                .await?;
             let expr = rewrite_expr_for_string_partition_normalization(
                 expr,
                 schema,

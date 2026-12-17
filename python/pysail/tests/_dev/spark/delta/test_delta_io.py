@@ -16,7 +16,7 @@ from pysail.testing._dev.spark.utils.files import assert_file_lifecycle, get_dat
 from pysail.testing._dev.spark.utils.jvm import classic_spark_mode
 from pysail.testing.spark.utils.common import pyspark_version
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
-from pysail.tests._dev.spark.delta.utils import _settings
+from pysail.tests._dev.spark.delta.utils import _effective, _settings, _table_name, _tree
 
 
 @pytest.fixture(scope="module")
@@ -4211,3 +4211,284 @@ def test_delta_io_error_on_read_nonexistent_table(spark, tmp_path):
 
     result = spark.read.format("delta").load(delta_table_path).collect()
     assert result == [Row(id=1, name="test")]
+
+
+# Reference behavior from Spark 4.3.0 with Delta Lake 4.5.0 (default SQL settings).
+@pytest.mark.parametrize(
+    ("key", "value", "error"),
+    [
+        ("delta.constraints.c", "missing > 0", "DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES"),
+        ("delta.constraints.c", "id + 1", "DELTA_NON_BOOLEAN_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "max(id) > 0", "DELTA_AGGREGATE_IN_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "rand() > 0", "DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "id > (SELECT 1)", "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "id BETWEEN 0 AND 10", "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "array(struct(id)).id IS NOT NULL", "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "current_user() IS NOT NULL", "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "session_user IS NOT NULL", "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"),
+        (
+            "delta.constraints.c",
+            "exists(array(id), x -> session_user IS NOT NULL)",
+            "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT",
+        ),
+        ("delta.constraints.c", "is_valid_utf8(cast(id as string))", "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "user() IS NOT NULL", "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "current_schema() IS NOT NULL", "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "localtimestamp() IS NOT NULL", "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "version() IS NOT NULL", "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "current_catalog() IS NOT NULL", "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "current_database() IS NOT NULL", "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"),
+        ("delta.constraints.c", "current_timezone() IS NOT NULL", "DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"),
+        ("delta.inCommitTimestampEnablementVersion", "1", "DELTA_CANNOT_MODIFY_TABLE_PROPERTY"),
+        ("DELTA.inCommitTimestampEnablementTIMESTAMP", "123", "DELTA_CANNOT_MODIFY_TABLE_PROPERTY"),
+    ],
+)
+def test_delta_rejects_invalid_table_properties_before_create(spark, tmp_path, key, value, error):
+    name = _table_name("invalid_property")
+    path = tmp_path / "invalid"
+    location = escape_sql_string_literal(str(path))
+    try:
+        with pytest.raises(Exception, match=error):
+            spark.sql(
+                f"CREATE TABLE {name} (id INT) USING delta LOCATION '{location}' TBLPROPERTIES ('{key}'='{value}')"
+            ).collect()
+        assert not spark.catalog.tableExists(name)
+        assert not _tree(path)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_delta_check_validates_before_replace_or_add(spark, tmp_path):
+    name = _table_name("check_validation")
+    path = tmp_path / "checked"
+    definition = f"TABLE {name} (id INT) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
+    try:
+        # A bound lambda parameter shadows the session function.
+        check = "exists(array(id), session_user -> session_user > 0)"
+        spark.sql(f"CREATE {definition} TBLPROPERTIES ('delta.constraints.c'='{check}')").collect()
+        spark.sql(f"INSERT INTO {name} VALUES (1)").collect()  # noqa: S608
+        before = _tree(path)
+        with pytest.raises(Exception, match="DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES"):
+            spark.sql(f"CREATE OR REPLACE {definition} TBLPROPERTIES ('delta.constraints.c'='bad > 0')").collect()
+        with pytest.raises(Exception, match="DELTA_NON_BOOLEAN_CHECK_CONSTRAINT"):
+            spark.sql(f"CREATE OR REPLACE {definition} OPTIONS ('delta.constraints.c'='id + 1')").collect()
+        with pytest.raises(Exception, match="DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT"):
+            spark.sql(f"ALTER TABLE {name} ADD CONSTRAINT random_check CHECK (rand() > 0)").collect()
+        with pytest.raises(Exception, match="DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"):
+            spark.sql(f"ALTER TABLE {name} ADD CONSTRAINT bad_user CHECK (current_user IS NOT NULL)").collect()
+        assert _tree(path) == before
+        assert spark.table(name).collect() == [Row(id=1)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_delta_create_preserves_existing_field_order(spark, tmp_path):
+    name = _table_name("field_order")
+    path = tmp_path / "fields"
+    location = escape_sql_string_literal(str(path))
+    schema = "a INT, b INT, items ARRAY<STRUCT<x:INT, y:INT>>"
+    spark.createDataFrame([(1, 2, [(3, 4)])], schema).write.format("delta").save(str(path))
+    before = _tree(path)
+    try:
+        for reordered in (
+            schema.replace("a INT, b INT", "b INT, a INT"),
+            schema.replace("x:INT, y:INT", "y:INT, x:INT"),
+        ):
+            with pytest.raises(Exception, match="DELTA_CREATE_TABLE_SCHEME_MISMATCH"):
+                spark.sql(f"CREATE TABLE {name} ({reordered}) USING delta LOCATION '{location}'").collect()
+            assert not spark.catalog.tableExists(name)
+            assert _tree(path) == before
+        spark.sql(f"CREATE TABLE {name} ({schema}) USING delta LOCATION '{location}'").collect()
+        assert spark.table(name).collect() == [Row(a=1, b=2, items=[Row(x=3, y=4)])]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_delta_replace_inherits_only_omitted_comments(spark, tmp_path):
+    name = _table_name("inherited_comments")
+    path = tmp_path / "comments"
+    location = escape_sql_string_literal(str(path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id INT COMMENT 'identifier', value INT COMMENT 'before', "
+            "items ARRAY<STRUCT<x:INT COMMENT 'nested'>>, old INT COMMENT 'gone') "
+            f"USING delta COMMENT 'table comment' LOCATION '{location}'"
+        ).collect()
+        spark.sql(
+            f"CREATE OR REPLACE TABLE {name} (value INT COMMENT 'after', ID BIGINT, "
+            f"items ARRAY<STRUCT<x:INT>>, added INT) USING delta LOCATION '{location}'"
+        ).collect()
+        metadata = _effective(path, "metaData")
+        assert metadata["description"] == "table comment"
+        fields = json.loads(metadata["schemaString"])["fields"]
+        assert [(f["name"], f["metadata"].get("comment")) for f in fields] == [
+            ("value", "after"),
+            ("ID", "identifier"),
+            ("items", None),
+            ("added", None),
+        ]
+        assert fields[2]["type"]["elementType"]["fields"][0]["metadata"]["comment"] == "nested"
+        spark.sql(f"CREATE OR REPLACE TABLE {name} USING delta LOCATION '{location}' AS SELECT 2 AS ID").collect()
+        metadata = _effective(path, "metaData")
+        assert metadata["description"] == "table comment"
+        assert json.loads(metadata["schemaString"])["fields"][0]["metadata"]["comment"] == "identifier"
+        spark.sql(
+            f"REPLACE TABLE {name} (ID INT) USING delta OPTIONS (overwriteSchema='true') LOCATION '{location}'"
+        ).collect()
+        metadata = _effective(path, "metaData")
+        assert metadata["description"] == "table comment"
+        assert "comment" not in json.loads(metadata["schemaString"])["fields"][0]["metadata"]
+        spark.sql(f"REPLACE TABLE {name} (ID BIGINT COMMENT '') USING delta COMMENT '' LOCATION '{location}'").collect()
+        metadata = _effective(path, "metaData")
+        assert metadata["description"] == ""
+        assert json.loads(metadata["schemaString"])["fields"][0]["metadata"]["comment"] == ""
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+@pytest.mark.parametrize("action", ["infer-schema", "if-not-exists", "conflict-explicit", "conflict-inferred"])
+def test_delta_check_on_existing_table(spark, tmp_path, action):
+    name = _table_name("checked")
+    alias = _table_name("registered")
+    path = tmp_path / "checked"
+    source = f"USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
+    properties = "TBLPROPERTIES ('delta.constraints.positive'='id > 0')"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT) {source} {properties}").collect()
+        spark.sql(f"INSERT INTO {name} VALUES (1)").collect()  # noqa: S608
+        before = _tree(path)
+        if action == "infer-schema":
+            spark.sql(f"CREATE TABLE {alias} {source} {properties}").collect()
+            assert spark.table(alias).collect() == [Row(id=1)]
+        elif action == "if-not-exists":
+            spark.sql(
+                f"CREATE TABLE IF NOT EXISTS {name} (id INT) {source} TBLPROPERTIES ('delta.constraints.c'='bad > 0')"
+            ).collect()
+        else:
+            columns = "(id INT)" if action == "conflict-explicit" else ""
+            with pytest.raises(Exception, match="DELTA_CREATE_TABLE_WITH_DIFFERENT_PROPERTY"):
+                spark.sql(
+                    f"CREATE TABLE {alias} {columns} {source} TBLPROPERTIES ('delta.constraints.positive'='id < 1')"
+                ).collect()
+            assert not spark.catalog.tableExists(alias)
+        assert _tree(path) == before
+        assert spark.table(name).collect() == [Row(id=1)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {alias}").collect()
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+@pytest.mark.parametrize(
+    "properties",
+    ["'delta.constraints.positive'='id > 0'", "'delta.enableChangeDataFeed'='true'"],
+    ids=["partial-checks", "different-cdf"],
+)
+def test_delta_path_create_or_replace_verifies_declared_properties(spark, tmp_path, properties):
+    path = tmp_path / "properties"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    definition = f"CREATE OR REPLACE TABLE {table} (id INT) USING delta"
+    spark.sql(
+        f"{definition} TBLPROPERTIES ('delta.constraints.positive'='id > 0', 'delta.constraints.small'='id < 10')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1)").collect()  # noqa: S608
+    before = _tree(path)
+    with pytest.raises(Exception, match="DELTA_CREATE_TABLE_WITH_DIFFERENT_PROPERTY"):
+        spark.sql(f"{definition} TBLPROPERTIES ({properties})").collect()
+    assert _tree(path) == before
+    assert spark.table(table).collect() == [Row(id=1)]
+
+
+@pytest.mark.parametrize("by_path", [True, False])
+def test_delta_create_or_replace_verifies_unregistered_location(spark, tmp_path, by_path):
+    # Delta 4.5 CreateDeltaTableCommand verifies existing metadata before first registration.
+    path = tmp_path / "unregistered"
+    source = f"delta.`{escape_sql_identifier(str(path))}`"
+    name = _table_name("first_registration")
+    target = source if by_path else name
+    location = "" if by_path else f" LOCATION '{escape_sql_string_literal(str(path))}'"
+    definition = "(id INT, p INT) USING delta PARTITIONED BY (p)"
+    try:
+        spark.sql(f"CREATE OR REPLACE TABLE {source} {definition}").collect()
+        spark.sql(f"INSERT INTO {source} VALUES (1,2),(3,4)").collect()  # noqa: S608
+        before = _tree(path)
+        for schema, error in (
+            ("(p INT, id INT) USING delta PARTITIONED BY (p)", "DELTA_CREATE_TABLE_SCHEME_MISMATCH"),
+            ("(id BIGINT, p INT) USING delta PARTITIONED BY (p)", "DELTA_CREATE_TABLE_SCHEME_MISMATCH"),
+            ("(id INT, p INT) USING delta", "DELTA_CREATE_TABLE_WITH_DIFFERENT_PARTITIONING"),
+        ):
+            with pytest.raises(Exception, match=error):
+                spark.sql(f"CREATE OR REPLACE TABLE {target} {schema}{location}").collect()
+            assert not spark.catalog.tableExists(name)
+            assert _tree(path) == before
+        spark.sql(f"CREATE OR REPLACE TABLE {target} {definition}{location}").collect()
+        assert _tree(path) == before
+        assert spark.sql(f"SELECT * FROM {target} ORDER BY id").collect() == [Row(1, 2), Row(3, 4)]  # noqa: S608
+        assert spark.sql(f"SHOW PARTITIONS {target}").schema["p"].nullable
+        if by_path:
+            spark.sql(f"CREATE OR REPLACE TABLE {target} USING delta AS SELECT 5 AS id, 6 AS p").collect()
+            assert spark.sql(f"SELECT * FROM {target}").collect() == [Row(5, 6)]  # noqa: S608
+            spark.sql(f"REPLACE TABLE {target} (id INT, p INT) USING delta").collect()
+        else:
+            spark.sql(f"CREATE OR REPLACE TABLE {target} {definition}{location}").collect()
+        assert spark.sql(f"SELECT * FROM {target}").collect() == []  # noqa: S608
+    finally:
+        if not by_path:
+            spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_delta_check_respects_temporal_functions_and_column_names(spark, tmp_path):
+    name = _table_name("check_names")
+    path = tmp_path / "check_names"
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (`session_user` INT, version INT) USING delta "
+            f"LOCATION '{escape_sql_string_literal(str(path))}' "
+            "TBLPROPERTIES ('delta.constraints.c'='session_user < version AND current_date IS NOT NULL "
+            "AND current_timestamp IS NOT NULL AND now() IS NOT NULL')"
+        ).collect()
+        spark.sql(f"INSERT INTO {name} VALUES (1,2)").collect()  # noqa: S608
+        before = _tree(path)
+        with pytest.raises(Exception, match="DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT"):
+            spark.sql(f"ALTER TABLE {name} ADD CONSTRAINT nested CHECK (length(SeSsIoN_UsEr()) > 0)").collect()
+        assert _tree(path) == before
+        assert spark.table(name).collect() == [Row(1, 2)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_delta_registration_matches_complete_mapped_properties(spark, tmp_path):
+    path = tmp_path / "mapped_properties"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    definition = f"CREATE OR REPLACE TABLE {table} (id INT) USING delta"
+    properties = "'delta.columnMapping.mode'='name', 'delta.enableChangeDataFeed'='true', 'xk'='xv'"
+    spark.sql(f"{definition} TBLPROPERTIES ({properties})").collect()
+    before = _tree(path)
+    for clause in ("", "OPTIONS ('mergeSchema'='true')", f"TBLPROPERTIES ({properties}, 'delta.minWriterVersion'='5')"):
+        spark.sql(f"{definition} {clause}").collect()
+        assert _tree(path) == before
+    for clause in (
+        "TBLPROPERTIES ('delta.minWriterVersion'='5')",
+        "OPTIONS ('delta.enableChangeDataFeed'='true')",
+        f"TBLPROPERTIES ({properties.replace('true', 'TRUE')})",
+    ):
+        with pytest.raises(Exception, match="DELTA_CREATE_TABLE_WITH_DIFFERENT_PROPERTY"):
+            spark.sql(f"{definition} {clause}").collect()
+        assert _tree(path) == before
+
+
+def test_delta_registration_compares_cluster_columns_and_properties(spark, tmp_path):
+    path = tmp_path / "mapped_cluster"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    definition = f"CREATE OR REPLACE TABLE {table} (id INT, v INT) USING delta"
+    properties = "TBLPROPERTIES ('delta.columnMapping.mode'='name', 'xk'='xv')"
+    spark.sql(f"{definition} CLUSTER BY (id) {properties}").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1,2)").collect()  # noqa: S608
+    before = _tree(path)
+    for clause in ("", "CLUSTER BY (v)", properties):
+        with pytest.raises(Exception, match="DELTA_CREATE_TABLE_WITH_DIFFERENT_CLUSTERING"):
+            spark.sql(f"{definition} {clause}").collect()
+    with pytest.raises(Exception, match="DELTA_CREATE_TABLE_WITH_DIFFERENT_PROPERTY"):
+        spark.sql(f"{definition} CLUSTER BY (id)").collect()
+    spark.sql(f"{definition} CLUSTER BY (id) {properties}").collect()
+    assert _tree(path) == before
+    assert spark.table(table).collect() == [Row(1, 2)]

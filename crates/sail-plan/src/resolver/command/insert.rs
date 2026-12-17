@@ -37,6 +37,19 @@ pub(super) enum StaticPartitionOperation {
     Truncate,
 }
 
+fn parse_partition_timestamp(
+    value: &str,
+    timezone: Option<&str>,
+) -> datafusion_common::Result<i64> {
+    let parser = match timezone {
+        Some(zone) => TimestampParser::Ltz {
+            default_timezone: zone.to_owned(),
+        },
+        None => TimestampParser::Ntz,
+    };
+    parser.parse_unformatted(value)
+}
+
 impl PlanResolver<'_> {
     pub(super) async fn resolve_command_insert_overwrite_directory(
         &self,
@@ -288,23 +301,13 @@ impl PlanResolver<'_> {
         Ok(values)
     }
 
-    pub(super) async fn resolve_static_partition_value(
+    // Spark parses partition specs as strings before applying command-specific coercion.
+    pub(super) async fn resolve_partition_literal(
         &self,
         value: spec::Expr,
         field: &arrow_schema::Field,
-        is_listing: bool,
-        operation: StaticPartitionOperation,
         state: &mut PlanResolverState,
     ) -> PlanResult<ScalarValue> {
-        let parse_timestamp = |value: &str, timezone: Option<&str>| {
-            let parser = match timezone {
-                Some(zone) => TimestampParser::Ltz {
-                    default_timezone: zone.to_owned(),
-                },
-                None => TimestampParser::Ntz,
-            };
-            parser.parse_unformatted(value)
-        };
         let value = match value {
             spec::Expr::UnresolvedTimestamp {
                 value,
@@ -319,7 +322,7 @@ impl PlanResolver<'_> {
                     other => other,
                 };
                 let zone = self.resolve_timezone(&timestamp_type)?;
-                let micros = parse_timestamp(&value, zone.as_deref())?;
+                let micros = parse_partition_timestamp(&value, zone.as_deref())?;
                 spec::Expr::Literal(spec::Literal::TimestampMicrosecond {
                     microseconds: Some(micros),
                     timestamp_type,
@@ -342,8 +345,6 @@ impl PlanResolver<'_> {
             }
         };
         let schema = Arc::new(DFSchema::empty());
-        // Spark casts the SQL partition literal to a string before casting
-        // to the target type under the applicable assignment policy.
         let value = spec::Expr::Cast {
             expr: Box::new(value),
             cast_to_type: spec::DataType::Utf8,
@@ -351,8 +352,20 @@ impl PlanResolver<'_> {
             is_try: false,
         };
         let expr = self.resolve_expression(value, &schema, state).await?;
+        Ok(LiteralEvaluator::new().evaluate(&expr)?)
+    }
+
+    pub(super) async fn resolve_static_partition_value(
+        &self,
+        value: spec::Expr,
+        field: &arrow_schema::Field,
+        is_listing: bool,
+        operation: StaticPartitionOperation,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<ScalarValue> {
+        let value = self.resolve_partition_literal(value, field, state).await?;
+        let schema = Arc::new(DFSchema::empty());
         let evaluator = LiteralEvaluator::new();
-        let value = evaluator.evaluate(&expr)?;
         if is_listing && value.try_as_str() == Some(Some("")) {
             return Err(PlanError::analysis(format!(
                 "static partition column {} cannot have an empty string value",
@@ -397,7 +410,7 @@ impl PlanResolver<'_> {
             (DataType::Timestamp(_, zone), ScalarValue::Utf8(Some(text))) => {
                 let timezone = zone.as_ref().map(|_| self.config.session_timezone.as_ref());
                 ScalarValue::TimestampMicrosecond(
-                    Some(parse_timestamp(&text, timezone)?),
+                    Some(parse_partition_timestamp(&text, timezone)?),
                     zone.clone(),
                 )
             }
