@@ -2,6 +2,10 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::array::{ListArray, RecordBatch, UInt64Array, new_empty_array};
+use datafusion::arrow::buffer::OffsetBuffer;
+use datafusion::arrow::compute::concat_batches;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Result, exec_err, plan_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -14,16 +18,28 @@ use datafusion::physical_plan::{
 };
 use futures::TryStreamExt;
 
+use super::action_schema::iceberg_action_schema;
+use crate::procedure::is_fatal_partial_progress_error;
+
 /// Runs complete reader/writer groups sequentially within each worker task.
 #[derive(Debug)]
 pub struct IcebergRewriteExec {
     input: Arc<dyn ExecutionPlan>,
     assignments: Arc<Vec<Vec<usize>>>,
+    partial_progress: bool,
     properties: Arc<PlanProperties>,
 }
 
 impl IcebergRewriteExec {
     pub fn try_new(input: Arc<dyn ExecutionPlan>, assignments: Vec<Vec<usize>>) -> Result<Self> {
+        Self::try_new_with_progress(input, assignments, false)
+    }
+
+    pub fn try_new_with_progress(
+        input: Arc<dyn ExecutionPlan>,
+        assignments: Vec<Vec<usize>>,
+        partial_progress: bool,
+    ) -> Result<Self> {
         if assignments.is_empty() || assignments.iter().any(Vec::is_empty) {
             return plan_err!("Iceberg rewrite tasks require nonempty group assignments");
         }
@@ -41,7 +57,11 @@ impl IcebergRewriteExec {
             return plan_err!("Iceberg rewrite group assignment is incomplete");
         }
         let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(input.schema()),
+            EquivalenceProperties::new(if partial_progress {
+                Self::group_schema()?
+            } else {
+                input.schema()
+            }),
             Partitioning::UnknownPartitioning(assignments.len()),
             EmissionType::Incremental,
             Boundedness::Bounded,
@@ -49,8 +69,67 @@ impl IcebergRewriteExec {
         Ok(Self {
             input,
             assignments: Arc::new(assignments),
+            partial_progress,
             properties,
         })
+    }
+
+    pub fn partial_progress(&self) -> bool {
+        self.partial_progress
+    }
+
+    pub(crate) fn group_schema() -> Result<SchemaRef> {
+        Ok(Arc::new(Schema::new(vec![
+            Field::new("group_id", DataType::UInt64, false),
+            Field::new(
+                "actions",
+                DataType::List(iceberg_action_schema()?.fields()[0].clone()),
+                false,
+            ),
+        ])))
+    }
+
+    // Keep each group atomic across shuffle and batch coalescing. A successful writer
+    // always returns a commit_meta action, even when every input row was deleted.
+    async fn run_group(
+        input: &Arc<dyn ExecutionPlan>,
+        group: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<RecordBatch> {
+        let result = async {
+            let batches = input
+                .execute(group, context)?
+                .try_collect::<Vec<_>>()
+                .await?;
+            Ok::<_, datafusion_common::DataFusionError>(concat_batches(
+                &iceberg_action_schema()?,
+                &batches,
+            )?)
+        }
+        .await;
+        let field = iceberg_action_schema()?.fields()[0].clone();
+        let actions = match result {
+            Ok(batch) if batch.num_rows() > 0 => batch.column(0).clone(),
+            Ok(_) => {
+                return datafusion_common::internal_err!(
+                    "Iceberg rewrite group {group} produced no actions"
+                );
+            }
+            Err(error) if is_fatal_partial_progress_error(&error) => return Err(error),
+            Err(error) => {
+                log::warn!("Iceberg rewrite group {group} failed: {error}");
+                new_empty_array(field.data_type())
+            }
+        };
+        let offsets = OffsetBuffer::from_lengths([actions.len()]);
+        let actions = ListArray::try_new(field, offsets, actions, None)?;
+        Ok(RecordBatch::try_new(
+            Self::group_schema()?,
+            vec![
+                Arc::new(UInt64Array::from(vec![group as u64])),
+                Arc::new(actions),
+            ],
+        )?)
     }
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
@@ -98,9 +177,10 @@ impl ExecutionPlan for IcebergRewriteExec {
         let [input]: [Arc<dyn ExecutionPlan>; 1] = children.try_into().map_err(|_| {
             datafusion::common::plan_datafusion_err!("Iceberg rewrite runner requires one input")
         })?;
-        Ok(Arc::new(Self::try_new(
+        Ok(Arc::new(Self::try_new_with_progress(
             input,
             self.assignments.as_ref().clone(),
+            self.partial_progress,
         )?))
     }
     fn execute(
@@ -111,10 +191,15 @@ impl ExecutionPlan for IcebergRewriteExec {
         if partition >= self.assignments.len() {
             return exec_err!("Invalid Iceberg rewrite task partition {partition}");
         }
+        let partial_progress = self.partial_progress;
         let assignments = self.assignments.clone();
         let input = self.input.clone();
         let stream = async_stream::try_stream! {
             for group in &assignments[partition] {
+                if partial_progress {
+                    yield Self::run_group(&input, *group, context.clone()).await?;
+                    continue;
+                }
                 let mut output = input.execute(*group, context.clone())?;
                 while let Some(batch) = output.try_next().await? {
                     yield batch;

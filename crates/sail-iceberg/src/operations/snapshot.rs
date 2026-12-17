@@ -20,9 +20,9 @@ use crate::spec::manifest::{ManifestEntry, ManifestWriterBuilder};
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::snapshots::summary as summary_properties;
 use crate::spec::{
-    DataFile, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestFile, ManifestStatus,
-    Operation, PartitionSpec, Schema, SnapshotBuilder, SnapshotReference, SnapshotRetention,
-    TableRequirement, TableUpdate,
+    DataFile, DeleteFileIdentity, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestFile,
+    ManifestStatus, Operation, PartitionSpec, Schema, SnapshotBuilder, SnapshotReference,
+    SnapshotRetention, TableRequirement, TableUpdate,
 };
 use crate::utils::join_table_uri;
 
@@ -438,6 +438,7 @@ pub struct SnapshotProducer<'a> {
     pub added_data_files: Vec<DataFile>,
     pub added_delete_files: Vec<DataFile>,
     pub removed_data_file_paths: Vec<String>,
+    removed_delete_files: HashSet<DeleteFileIdentity>,
     pub store_ctx: Option<StoreContext>,
     pub manifest_metadata: Option<crate::spec::manifest::ManifestMetadata>,
     pub partition_specs: Vec<PartitionSpec>,
@@ -609,6 +610,7 @@ impl<'a> SnapshotProducer<'a> {
             added_data_files,
             added_delete_files: Vec::new(),
             removed_data_file_paths: Vec::new(),
+            removed_delete_files: HashSet::new(),
             store_ctx,
             manifest_metadata,
             partition_specs: Vec::new(),
@@ -683,6 +685,11 @@ impl<'a> SnapshotProducer<'a> {
 
     pub fn with_added_data_sequence_number(mut self, sequence_number: Option<i64>) -> Self {
         self.added_data_sequence_number = sequence_number;
+        self
+    }
+
+    pub(crate) fn with_removed_delete_files(mut self, files: HashSet<DeleteFileIdentity>) -> Self {
+        self.removed_delete_files = files;
         self
     }
 
@@ -802,7 +809,10 @@ impl<'a> SnapshotProducer<'a> {
         for input in parent_manifests {
             let parent = &input.file;
             if parent.content != ManifestContentType::Deletes
-                || (!remove_all && replaced.is_empty() && removed_data_file_paths.is_empty())
+                || (!remove_all
+                    && replaced.is_empty()
+                    && removed_data_file_paths.is_empty()
+                    && self.removed_delete_files.is_empty())
             {
                 output.push(input);
                 continue;
@@ -812,6 +822,10 @@ impl<'a> SnapshotProducer<'a> {
                 .map_err(|error| error.to_string())?;
             let removes = |file: &DataFile| {
                 remove_all
+                    || (!self.removed_delete_files.is_empty()
+                        && self
+                            .removed_delete_files
+                            .contains(&DeleteFileIdentity::from_data_file(file)))
                     || (file.content == crate::spec::DataContentType::PositionDeletes
                         && crate::spec::delete_index::referenced_path(file).is_some_and(|path| {
                             replaced.contains(path) || removed_data_file_paths.contains(path)
@@ -1390,21 +1404,27 @@ impl<'a> SnapshotProducer<'a> {
             added_equality_deletes,
         );
 
-        if removed_position_deletes.positions > 0
-            && let Some(total) = summary
-                .additional_properties
-                .get(summary_properties::TOTAL_POSITION_DELETES)
-                .and_then(|value| value.parse::<u64>().ok())
-        {
-            let remaining = total
-                .checked_sub(removed_position_deletes.positions)
-                .ok_or_else(|| {
-                    "Iceberg removed position deletes exceed the snapshot total".to_string()
-                })?;
-            summary = summary.with_property(
+        for (key, removed) in [
+            (
                 summary_properties::TOTAL_POSITION_DELETES,
-                remaining.to_string(),
-            );
+                removed_position_deletes.positions,
+            ),
+            (
+                summary_properties::TOTAL_EQUALITY_DELETES,
+                removed_position_deletes.equality_deletes,
+            ),
+        ] {
+            if removed > 0
+                && let Some(total) = summary
+                    .additional_properties
+                    .get(key)
+                    .and_then(|value| value.parse::<u64>().ok())
+            {
+                let remaining = total
+                    .checked_sub(removed)
+                    .ok_or_else(|| format!("Iceberg removed deletes exceed the snapshot {key}"))?;
+                summary = summary.with_property(key, remaining.to_string());
+            }
         }
 
         if update_kind == SnapshotUpdateKind::Truncate {

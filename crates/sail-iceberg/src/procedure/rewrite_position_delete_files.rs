@@ -33,6 +33,7 @@ use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use url::Url;
 
 use super::arguments::optional_string_map;
+use super::is_fatal_partial_progress_error;
 use super::manifest::{
     MAX_ENTRIES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, missing_counts, populate_counts, read_entries,
 };
@@ -55,10 +56,10 @@ use crate::spec::snapshots::{SnapshotRetention, Summary, summary as summary_keys
 use crate::spec::types::PrimitiveType;
 use crate::spec::types::values::{Literal, PrimitiveLiteral};
 use crate::spec::{
-    DataContentType, DataFile, DataFileFormat, Datum, FormatVersion, MAIN_BRANCH,
-    ManifestContentType, ManifestEntry, ManifestFile, ManifestMetadata, ManifestStatus,
-    ManifestWriter, Operation, PartitionSpec, Schema as IcebergSchema, SnapshotBuilder,
-    SnapshotReference, TableMetadata, TableRequirement, TableUpdate, Transform,
+    DataContentType, DataFile, DataFileFormat, Datum, DeleteFileIdentity, FormatVersion,
+    MAIN_BRANCH, ManifestContentType, ManifestEntry, ManifestFile, ManifestMetadata,
+    ManifestStatus, ManifestWriter, Operation, PartitionSpec, Schema as IcebergSchema,
+    SnapshotBuilder, SnapshotReference, TableMetadata, TableRequirement, TableUpdate, Transform,
 };
 use crate::table::files::{
     EntrySelection, ManifestScope, SnapshotScope, scan_manifests_with_budget,
@@ -628,23 +629,6 @@ struct DeleteEntryKey {
     manifest_ordinal: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct DeleteFileIdentity {
-    file_path: String,
-    content_offset: Option<i64>,
-    content_size_in_bytes: Option<i64>,
-}
-
-impl DeleteFileIdentity {
-    fn from_data_file(file: &DataFile) -> Self {
-        Self {
-            file_path: file.file_path.clone(),
-            content_offset: file.content_offset,
-            content_size_in_bytes: file.content_size_in_bytes,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 struct CandidateDeleteEntry {
     key: DeleteEntryKey,
@@ -771,29 +755,6 @@ impl TrackedPartialProgressBatches {
 
 fn estimate_delete_file_identity_bytes(id: &DeleteFileIdentity) -> usize {
     std::mem::size_of::<DeleteFileIdentity>().saturating_add(id.file_path.len())
-}
-
-fn is_fatal_partial_progress_error(error: &DataFusionError) -> bool {
-    match error {
-        DataFusionError::Internal(_)
-        | DataFusionError::NotImplemented(_)
-        | DataFusionError::ResourcesExhausted(_) => true,
-        DataFusionError::External(source) => {
-            source
-                .downcast_ref::<sail_common_datafusion::error::CommitStateUnknownError>()
-                .is_some()
-                || source
-                    .downcast_ref::<sail_catalog::error::CatalogError>()
-                    .is_some_and(|err| {
-                        matches!(
-                            err,
-                            sail_catalog::error::CatalogError::CommitStateUnknown(_)
-                        )
-                    })
-        }
-        DataFusionError::Context(_, inner) => is_fatal_partial_progress_error(inner),
-        _ => false,
-    }
 }
 
 pub(super) async fn plan_predicate(
