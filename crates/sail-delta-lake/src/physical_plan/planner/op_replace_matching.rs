@@ -3,23 +3,29 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, SchemaRef};
+use datafusion::catalog::Session;
 use datafusion::common::{Column, DataFusionError, Result, ToDFSchema, plan_err};
 use datafusion::functions_aggregate::bool_and_or::bool_or_udaf;
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::simplify::SimplifyContext;
-use datafusion::logical_expr::{Expr, ScalarUDF, WindowFrame, WindowFunctionDefinition, lit, when};
+use datafusion::logical_expr::utils::{
+    can_hash, conjunction, find_valid_equijoin_key_pair, split_conjunction_owned,
+};
+use datafusion::logical_expr::{
+    Expr, ExprSchemable, Operator, ScalarUDF, WindowFrame, WindowFunctionDefinition, lit, when,
+};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::expressions::{Column as PhysicalColumn, Literal};
 use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::joins::NestedLoopJoinExec;
 use datafusion::physical_plan::joins::utils::JoinFilter;
+use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::windows::{WindowAggExec, create_window_expr};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
-use datafusion_common::{DFSchema, JoinType, ScalarValue, Statistics, TableReference};
+use datafusion_common::{DFSchema, JoinType, NullEquality, ScalarValue, Statistics};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::{
     OPERATION_COLUMN, PhysicalSinkMode, RowLevelOperationType,
@@ -183,8 +189,7 @@ pub(crate) async fn build_replace_plan(
         None,
         snapshot.load_config().catalog_managed_commits.clone(),
     ));
-    // Cast both sides to the committed schema before comparing keys. New
-    // fields added by mergeSchema are null in rows copied from older files.
+    // New fields added by mergeSchema are null in rows copied from older files.
     let target = write_context.final_schema_ref()?;
     let mut metadata = vec![Arc::new(Field::new(PATH_COLUMN, DataType::Utf8, true))];
     if let Some((id, version)) = &tracking {
@@ -199,8 +204,7 @@ pub(crate) async fn build_replace_plan(
         .time_zone
         .as_ref()
         .map(|tz| tz.as_str());
-    let align = |plan: Arc<dyn ExecutionPlan>, source: bool| -> Result<Arc<dyn ExecutionPlan>> {
-        let schema = plan.schema();
+    let align = |schema: SchemaRef, source: bool| -> Result<_> {
         let mut projection = Vec::with_capacity(target.fields().len() + metadata.len());
         for field in target.fields().iter().chain(&metadata) {
             let is_metadata = metadata.iter().any(|m| m.name() == field.name());
@@ -250,21 +254,28 @@ pub(crate) async fn build_replace_plan(
                 ));
             }
         }
-        Ok(Arc::new(ProjectionExec::try_new(projection, plan)?))
+        Ok(projection)
     };
+    let source = Arc::new(ProjectionExec::try_new(
+        align(input.schema(), true)?,
+        input,
+    )?);
+    let target_projection = align(old.schema(), false)?;
     let is_source = Expr::Column(Column::from_name(PATH_COLUMN)).is_null();
     let matched = Expr::Column(Column::from_name(&matched_name));
     let rows = match criteria {
         ReplaceCriteria::On(condition) => mark_predicate_matches(
             ctx,
-            align(input, true)?,
-            align(old, false)?,
+            source,
+            old,
+            target_projection,
             condition.expr,
             &matched_name,
             &touched_name,
         )?,
         ReplaceCriteria::Using { source_keys, .. } => {
-            let rows = UnionExec::try_new(vec![align(input, true)?, align(old, false)?])?;
+            let old = Arc::new(ProjectionExec::try_new(target_projection, old)?);
+            let rows = UnionExec::try_new(vec![source, old])?;
             // Window partitioning groups NULL values. Ordinary SQL equality does not.
             let valid_source = keys.iter().fold(is_source.clone(), |expr, name| {
                 expr.and(Expr::Column(Column::from_name(name)).is_not_null())
@@ -501,6 +512,7 @@ fn mark_predicate_matches(
     ctx: &PlannerContext<'_>,
     source: Arc<dyn ExecutionPlan>,
     target: Arc<dyn ExecutionPlan>,
+    mut target_projection: Vec<(Arc<dyn PhysicalExpr>, String)>,
     condition: Expr,
     matched_name: &str,
     touched_name: &str,
@@ -522,76 +534,34 @@ fn mark_predicate_matches(
         &Statistics::new_unknown(&schema),
         None,
     ));
-    // Join filters operate on an intermediate batch of referenced columns.
-    let refs = condition.column_refs();
-    let mut fields = Vec::new();
-    let mut indices = [Vec::new(), Vec::new()];
-    for ((side, input_schema), columns) in [("source", schema.clone()), ("target", target.schema())]
-        .into_iter()
-        .zip(&mut indices)
-    {
-        let qualifier = TableReference::bare(side);
-        for (index, field) in input_schema.fields().iter().enumerate() {
-            let column = Column::new(Some(qualifier.clone()), field.name());
-            if refs.contains(&column) {
-                fields.push((column.relation, field.clone()));
-                columns.push(index);
-            }
-        }
-    }
-    let [left, right] = indices;
-    let filter_schema = DFSchema::new_with_metadata(fields, std::collections::HashMap::new())?;
-    // The condition lives outside the logical plan, so fold statement-time
-    // functions with the same execution clock as the source query.
-    let session = ctx.session();
-    let context = SimplifyContext::builder()
-        .with_schema(Arc::new(filter_schema.clone()))
-        .with_config_options(Arc::new(session.config_options().clone()))
-        .with_query_execution_start_time(session.execution_props().query_execution_start_time)
-        .build();
-    let simplifier = ExprSimplifier::new(context);
-    let condition = simplifier.simplify(simplifier.coerce(condition, &filter_schema)?)?;
-    let predicate = session.create_physical_expr(condition, &filter_schema)?;
-    let filter = JoinFilter::new(
-        predicate,
-        JoinFilter::build_column_indices(left, right),
-        filter_schema.inner().clone(),
-    );
-    let schema = target.schema();
-    let join = Arc::new(NestedLoopJoinExec::try_new(
-        scan.clone(),
-        target,
-        Some(filter),
-        &JoinType::RightMark,
-        None,
-    )?);
-    let projection = || {
-        schema
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(i, field)| {
-                (
-                    Arc::new(PhysicalColumn::new(field.name(), i)) as Arc<dyn PhysicalExpr>,
-                    field.name().clone(),
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut matched = projection();
-    let mark = schema.fields().len();
-    matched.push((
+    // Match against the original target schema. In particular a struct may
+    // gain fields when aligned to the evolved schema for the writer.
+    let mark = target.schema().fields().len();
+    let join = predicate_mark_join(ctx.session(), scan.clone(), target, condition)?;
+    let write_columns = target_projection.len();
+    target_projection.push((
         Arc::new(PhysicalColumn::new(join.schema().field(mark).name(), mark)),
         matched_name.to_string(),
     ));
     let targets = mark_touched_files(
         ctx,
-        Arc::new(ProjectionExec::try_new(matched, join)?),
+        Arc::new(ProjectionExec::try_new(target_projection, join)?),
         &[],
         Expr::Column(Column::from_name(matched_name)),
         touched_name,
     )?;
-    let mut inserts = projection();
+    let mut inserts = schema
+        .fields()
+        .iter()
+        .take(write_columns)
+        .enumerate()
+        .map(|(i, field)| {
+            (
+                Arc::new(PhysicalColumn::new(field.name(), i)) as Arc<dyn PhysicalExpr>,
+                field.name().clone(),
+            )
+        })
+        .collect::<Vec<_>>();
     for name in [matched_name, touched_name] {
         inserts.push((
             Arc::new(Literal::new(ScalarValue::Boolean(Some(false)))),
@@ -603,4 +573,145 @@ fn mark_predicate_matches(
         UnionExec::try_new(vec![inserts, targets])?,
         vec![(cte, source)],
     )
+}
+
+fn predicate_mark_join(
+    session: &dyn Session,
+    source: Arc<dyn ExecutionPlan>,
+    target: Arc<dyn ExecutionPlan>,
+    condition: Expr,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let left = DFSchema::try_from_qualified_schema("source", &source.schema())?;
+    let right = DFSchema::try_from_qualified_schema("target", &target.schema())?;
+    let schema = Arc::new(left.join(&right)?);
+    // The condition lives outside the logical plan, so fold statement-time
+    // functions with the same execution clock as the source query.
+    let context = SimplifyContext::builder()
+        .with_schema(schema.clone())
+        .with_config_options(Arc::new(session.config_options().clone()))
+        .with_query_execution_start_time(session.execution_props().query_execution_start_time)
+        .build();
+    let simplifier = ExprSimplifier::new(context);
+    let condition = simplifier.simplify(simplifier.coerce(condition, &schema)?)?;
+
+    // A hash join has a single NULL policy. Keep comparisons with a different
+    // policy in the filter alongside all other non-key conjuncts.
+    let mut keys = Vec::new();
+    let mut null_equality = None;
+    let mut residual = Vec::new();
+    for expr in split_conjunction_owned(condition) {
+        if let Expr::BinaryExpr(binary) = &expr
+            && let Some(policy) = match binary.op {
+                Operator::Eq => Some(NullEquality::NullEqualsNothing),
+                Operator::IsNotDistinctFrom => Some(NullEquality::NullEqualsNull),
+                _ => None,
+            }
+            && null_equality.is_none_or(|current| current == policy)
+            && let Some((l, r)) =
+                find_valid_equijoin_key_pair(&binary.left, &binary.right, &left, &right)?
+            && can_hash(&l.get_type(&left)?)
+            && can_hash(&r.get_type(&right)?)
+        {
+            keys.push((
+                session.create_physical_expr(l, &left)?,
+                session.create_physical_expr(r, &right)?,
+            ));
+            null_equality = Some(policy);
+        } else {
+            residual.push(expr);
+        }
+    }
+    let filter = conjunction(residual)
+        .map(|expr| predicate_filter(session, &left, &right, expr))
+        .transpose()?;
+    if let Some(policy) = null_equality {
+        Ok(Arc::new(HashJoinExec::try_new(
+            source,
+            target,
+            keys,
+            filter,
+            &JoinType::RightMark,
+            None,
+            PartitionMode::CollectLeft,
+            policy,
+            false,
+        )?))
+    } else {
+        Ok(Arc::new(NestedLoopJoinExec::try_new(
+            source,
+            target,
+            filter,
+            &JoinType::RightMark,
+            None,
+        )?))
+    }
+}
+
+fn predicate_filter(
+    session: &dyn Session,
+    left: &DFSchema,
+    right: &DFSchema,
+    condition: Expr,
+) -> Result<JoinFilter> {
+    // Join filters operate on an intermediate batch of referenced columns.
+    let refs = condition.column_refs();
+    let mut fields = Vec::new();
+    let mut indices = [Vec::new(), Vec::new()];
+    for (schema, columns) in [left, right].into_iter().zip(&mut indices) {
+        for (index, (qualifier, field)) in schema.iter().enumerate() {
+            if refs.contains(&Column::from((qualifier, field))) {
+                fields.push((qualifier.cloned(), field.clone()));
+                columns.push(index);
+            }
+        }
+    }
+    let [left, right] = indices;
+    let schema = DFSchema::new_with_metadata(fields, std::collections::HashMap::new())?;
+    Ok(JoinFilter::new(
+        session.create_physical_expr(condition, &schema)?,
+        JoinFilter::build_column_indices(left, right),
+        schema.inner().clone(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::prelude::{SessionContext, col};
+    use datafusion_common::internal_datafusion_err;
+
+    use super::*;
+
+    #[test]
+    fn predicate_mark_join_extracts_keys_and_keeps_residuals() -> Result<()> {
+        let session = SessionContext::new().state();
+        let input = Arc::new(EmptyExec::new(Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("v", DataType::Int32, true),
+        ]))));
+        let join = |expr| predicate_mark_join(&session, input.clone(), input.clone(), expr);
+        let key = col("target.k").eq(col("source.k"));
+        let residual = col("target.v").lt(col("source.v"));
+        let plan = join(key.clone())?;
+        let hash = plan
+            .downcast_ref::<HashJoinExec>()
+            .ok_or_else(|| internal_datafusion_err!("expected a hash join"))?;
+        assert_eq!(hash.join_type(), &JoinType::RightMark);
+        assert_eq!(hash.null_equality(), NullEquality::NullEqualsNothing);
+        assert_eq!(hash.on().len(), 1);
+        assert!(hash.filter().is_none());
+
+        let second_key = (col("source.v") + lit(1)).eq(col("target.v"));
+        let plan = join(key.and(second_key).and(residual.clone()))?;
+        let hash = plan
+            .downcast_ref::<HashJoinExec>()
+            .ok_or_else(|| internal_datafusion_err!("expected a hash join"))?;
+        assert_eq!(hash.on().len(), 2);
+        assert_eq!(hash.filter().map(|f| f.column_indices().len()), Some(2));
+
+        let plan = join(residual)?;
+        assert!(plan.is::<NestedLoopJoinExec>());
+        Ok(())
+    }
 }

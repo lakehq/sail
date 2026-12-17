@@ -1320,6 +1320,8 @@ def test_delta_io_replace_where_cross_engine_lifecycle(delta_jvm_spark, spark, t
         ("save", "t.k < s.k AND abs(t.v) < 15", [10, 11, 12]),
         ("table", "t.k <=> s.k", [13, 14]),
         ("insert", "t.k = s.k", [13]),
+        ("save", "s.k = t.k AND t.v > s.v", []),
+        ("save", "t.k <=> s.k AND s.v - 7 = t.v", [13, 14]),
         ("sql", "t.k < s.k AND abs(t.v) < 15", [10, 11, 12]),
         ("sql_by_name", "t.k <=> s.k", [13, 14]),
     ],
@@ -1499,6 +1501,21 @@ def test_delta_io_replace_on_pre_assignment_values(spark, tmp_path, api):
     result = spark.table(target)
     assert result.schema.simpleString() == "struct<k:int,v:int>"
     assert result.orderBy("v").collect() == [(1, 2), (1, 10)]
+
+
+def test_delta_io_replace_on_default_values(spark, tmp_path):
+    spark.sql(
+        "CREATE TABLE replace_on_defaults (k INT, v INT DEFAULT 7) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(tmp_path / 'defaults'))}' "
+        "TBLPROPERTIES ('delta.feature.allowColumnDefaults' = 'supported')"
+    )
+    try:
+        spark.sql("INSERT INTO replace_on_defaults VALUES (1, 10), (2, 20)")
+        # Both defaults must be expanded, but only 2.00 matches before assignment to INT.
+        spark.sql("INSERT INTO replace_on_defaults AS t REPLACE ON t.k = col1 VALUES (1.75, DEFAULT), (2.00, DEFAULT)")
+        assert spark.table("replace_on_defaults").orderBy("k", "v").collect() == [(1, 7), (1, 10), (2, 7)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS replace_on_defaults")
 
 
 @pytest.mark.parametrize("column", ["s", "t"])
@@ -1749,6 +1766,20 @@ def test_delta_io_replace_on_schema_evolution(spark, tmp_path):
         targetAlias="t", replaceOn="t.k = s.k"
     ).save(str(path))
     assert spark.read.format("delta").load(str(path)).orderBy("k").collect() == [(1, 10, None), (3, None, None)]
+
+
+def test_delta_io_replace_on_nested_target_evolution(spark, tmp_path):
+    path = str(tmp_path / "nested_evolution")
+    initial = spark.createDataFrame([((1,), 10), ((2,), 20)], "k STRUCT<a: INT>, v INT")
+    initial.coalesce(1).write.format("delta").save(path)
+    # Delta Spark 4.5.0 matches against the one-field struct, then fills b in the copied row.
+    source = spark.sql("SELECT named_struct('a', 3, 'b', 4) AS k, 30 AS v")
+    source.write.format("delta").mode("overwrite").options(
+        targetAlias="t", replaceOn="to_csv(t.k) = '1'", mergeSchema=True
+    ).save(path)
+    result = spark.read.format("delta").load(path)
+    assert result.schema.simpleString() == "struct<k:struct<a:int,b:int>,v:int>"
+    assert result.select("k.a", "k.b", "v").orderBy("v").collect() == [(2, None, 20), (3, 4, 30)]
 
 
 def test_delta_io_replace_on_self_read(spark, tmp_path):

@@ -2601,19 +2601,7 @@ impl PlanResolver<'_> {
         if !info.columns.iter().any(|column| column.identity.is_some()) {
             return Ok(Vec::new());
         }
-        let required_count = info
-            .columns
-            .iter()
-            .filter(|column| !info.column_is_omittable(column, column_match))
-            .count();
-        let provided = Self::classify_input_to_table_columns(
-            input,
-            column_match,
-            info,
-            input.schema().fields().len(),
-            info.columns.len(),
-            required_count,
-        )?;
+        let provided = Self::classify_input_to_table_columns(input, column_match, info)?;
         Ok(info
             .columns
             .iter()
@@ -3210,26 +3198,7 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let table_field_count = info.columns.len();
-        let optional_count = info
-            .columns
-            .iter()
-            .filter(|c| info.column_is_omittable(c, &column_match))
-            .count();
-
-        let required_count = table_field_count - optional_count;
-        let input_field_count = input.schema().fields().len();
-
-        // Determine, for each table column, whether the user provided a value (`Some(expr)`
-        // where `expr` is taken from the input plan) or not (`None`, generated cols only).
-        // This produces a deterministic mapping regardless of the column-match strategy.
-        let provided_by_input = Self::classify_input_to_table_columns(
-            &input,
-            &column_match,
-            info,
-            input_field_count,
-            table_field_count,
-            required_count,
-        )?;
+        let provided_by_input = Self::classify_input_to_table_columns(&input, &column_match, info)?;
         let default_input_exprs = self.resolve_default_input_expressions(info, state).await?;
         let input = self.rewrite_default_column_values_in_input(
             input,
@@ -3432,15 +3401,19 @@ impl PlanResolver<'_> {
     /// - `ByColumns { columns }`: `columns` enumerates the table columns being
     ///   provided. Input field `i` binds to the table column whose name matches
     ///   `columns[i]` (case-insensitive). Anything not listed maps to `None`.
-    fn classify_input_to_table_columns(
+    pub(super) fn classify_input_to_table_columns(
         input: &LogicalPlan,
         column_match: &WriteColumnMatch,
         info: &TableInfo,
-        input_field_count: usize,
-        table_field_count: usize,
-        required_count: usize,
     ) -> PlanResult<Vec<Option<Expr>>> {
         let input_cols = input.schema().columns();
+        let input_field_count = input_cols.len();
+        let table_field_count = info.columns.len();
+        let required_count = info
+            .columns
+            .iter()
+            .filter(|column| !info.column_is_omittable(column, column_match))
+            .count();
         let mut out: Vec<Option<Expr>> = vec![None; table_field_count];
         match column_match {
             WriteColumnMatch::ByPosition => {
@@ -3578,7 +3551,7 @@ impl PlanResolver<'_> {
         Ok(out)
     }
 
-    async fn resolve_default_input_expressions(
+    pub(super) async fn resolve_default_input_expressions(
         &self,
         info: &TableInfo,
         state: &mut PlanResolverState,
@@ -3629,7 +3602,7 @@ impl PlanResolver<'_> {
             .await
     }
 
-    fn rewrite_default_column_values_in_input(
+    pub(super) fn rewrite_default_column_values_in_input(
         &self,
         input: LogicalPlan,
         provided_by_input: &[Option<Expr>],

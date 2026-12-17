@@ -46,6 +46,15 @@ impl PlanResolver<'_> {
         if !target.format.eq_ignore_ascii_case("delta") {
             return Err(PlanError::unsupported("REPLACE ON requires a Delta table"));
         }
+        // Expanding DEFAULT rebuilds VALUES and its projections and can change
+        // their types. Resolve the predicate on that input, before assignment.
+        if Self::plan_has_default_column_value(&input)? {
+            let provided = Self::classify_input_to_table_columns(&input, column_match, target)?;
+            let defaults = self
+                .resolve_default_input_expressions(target, state)
+                .await?;
+            input = self.rewrite_default_column_values_in_input(input, &provided, &defaults)?;
+        }
         // Positional inserts keep the query's field IDs until the target is known.
         // Names may repeat in the query, but only references to them are ambiguous.
         let positional = if matches!(column_match, WriteColumnMatch::ByPosition) {
@@ -241,7 +250,7 @@ pub(super) fn preserve_replace_on_columns(
     source: &DFSchemaRef,
     originals: &[(Column, String)],
 ) -> PlanResult<LogicalPlan> {
-    if Arc::ptr_eq(input.schema(), source) {
+    if input.schema() == source {
         let mut exprs = source
             .columns()
             .into_iter()
