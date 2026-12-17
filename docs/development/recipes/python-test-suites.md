@@ -53,7 +53,7 @@ Please wait for the current build to finish before editing the checklist.
 When the build publishes its report, it replaces the checklist comment, so edits made while the build is running will be lost.
 
 Your choices are retained as new suites are discovered, and new suites use the defaults.
-If the checklist is missing, a suite has no checkbox, or a rule is removed from the pull request description, the defaults apply.
+If the checklist is missing or a suite has no checkbox, the defaults also apply.
 Removed suites disappear from the checklist.
 
 ## Testing Across PySpark Versions

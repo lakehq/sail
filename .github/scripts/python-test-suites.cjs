@@ -12,11 +12,11 @@ const PR_CHECKLIST_ITEM =
   /^ {0,3}[-*+][ \t]+\[([ xX])\][ \t]+(?:`([^`]+)`|([^\s`]+))(?:[ \t]+\(\d+[ \t]+tests?\))?(?:[ \t]+(?::lock:|🔒))?[ \t]*$/;
 
 function formatInlineCode(text) {
-  const clean = text.replace(/[\r\n\t]+/g, " ").trim();
+  const clean = text.replace(/[\r\n\t]+/g, " ");
   const snippet = clean.length > 80 ? `${clean.slice(0, 77)}...` : clean;
   const longestRun = Math.max(
     0,
-    ...[...snippet.matchAll(/`+/g)].map(([run]) => run.length),
+    ...(snippet.match(/`+/g) ?? []).map((run) => run.length),
   );
   const fence = "`".repeat(longestRun + 1);
   const pad =
@@ -30,59 +30,25 @@ function formatInlineCode(text) {
 }
 
 function matchSuitePattern(pattern, name) {
-  let pi = 0;
-  let ni = 0;
-  let starIndex = -1;
-  let matchIndex = 0;
-  while (ni < name.length) {
-    if (
-      pi < pattern.length &&
-      (pattern[pi] === "?" || pattern[pi] === name[ni])
-    ) {
-      pi += 1;
-      ni += 1;
-    } else if (pi < pattern.length && pattern[pi] === "*") {
-      starIndex = pi;
-      matchIndex = ni;
-      pi += 1;
-    } else if (starIndex !== -1) {
-      pi = starIndex + 1;
-      matchIndex += 1;
-      ni = matchIndex;
-    } else {
-      return false;
-    }
-  }
-  while (pi < pattern.length && pattern[pi] === "*") {
-    pi += 1;
-  }
-  return pi === pattern.length;
+  const source = pattern
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replaceAll("*", ".*")
+    .replaceAll("?", ".");
+  return new RegExp(`^${source}$`).test(name);
 }
 
 function stripHtmlComments(line, inComment) {
-  let text = "";
-  let cursor = 0;
-  let inside = inComment;
-  while (cursor < line.length) {
-    if (inside) {
-      const end = line.indexOf("-->", cursor);
-      if (end === -1) {
-        return { text, inComment: true };
-      }
-      cursor = end + 3;
-      inside = false;
-    } else {
-      const start = line.indexOf("<!--", cursor);
-      if (start === -1) {
-        text += line.slice(cursor);
-        return { text, inComment: false };
-      }
-      text += line.slice(cursor, start);
-      cursor = start + 4;
-      inside = true;
-    }
+  let rest = line;
+  if (inComment) {
+    const end = rest.indexOf("-->");
+    if (end === -1) return { text: "", inComment: true };
+    rest = rest.slice(end + 3);
   }
-  return { text, inComment: inside };
+  rest = rest.replace(/<!--.*?-->/g, "");
+  const start = rest.indexOf("<!--");
+  return start === -1
+    ? { text: rest, inComment: false }
+    : { text: rest.slice(0, start), inComment: true };
 }
 
 function matchHeading(line) {
@@ -97,20 +63,16 @@ function parsePullRequestRules(body) {
   }
 
   const rules = [];
-  let activeFence = null;
+  let closeFence = null;
   let inHtmlComment = false;
   let inSection = false;
-  let sectionCount = 0;
-  let sectionLineNumber = 0;
+  let foundSection = false;
 
   for (const rawLine of body.split(/\r?\n/)) {
     if (!inHtmlComment) {
-      if (activeFence) {
-        const closePattern = new RegExp(
-          `^ {0,3}${activeFence.char}{${activeFence.length},}[ \\t]*$`,
-        );
-        if (closePattern.test(rawLine)) {
-          activeFence = null;
+      if (closeFence) {
+        if (closeFence.test(rawLine)) {
+          closeFence = null;
         }
         continue;
       }
@@ -127,7 +89,9 @@ function parsePullRequestRules(body) {
               'Unexpected code block in the "Python Test Selection" section.',
           };
         }
-        activeFence = { char: fenceMatch[1][0], length: fenceMatch[1].length };
+        closeFence = new RegExp(
+          `^ {0,3}${fenceMatch[1][0]}{${fenceMatch[1].length},}[ \\t]*$`,
+        );
         continue;
       }
     }
@@ -139,31 +103,22 @@ function parsePullRequestRules(body) {
     const headingTitle = matchHeading(line);
     if (headingTitle !== null) {
       if (headingTitle.toLowerCase() === SECTION_TITLE) {
-        sectionCount += 1;
-        if (sectionCount > 1) {
+        if (foundSection) {
           return {
             rules: [],
             error:
               'Multiple "Python Test Selection" sections were found in the pull request description.',
           };
         }
+        foundSection = true;
         inSection = true;
-        sectionLineNumber = 0;
         continue;
       }
-      if (inSection) {
-        inSection = false;
-      }
+      inSection = false;
       continue;
     }
 
-    if (!inSection) {
-      continue;
-    }
-
-    sectionLineNumber += 1;
-
-    if (!line.trim()) {
+    if (!inSection || !line.trim()) {
       continue;
     }
 
@@ -176,7 +131,7 @@ function parsePullRequestRules(body) {
     if (!itemMatch) {
       return {
         rules: [],
-        error: `Line ${sectionLineNumber} of the "Python Test Selection" section is not a valid checklist item: ${formatInlineCode(line)}.`,
+        error: `Invalid checklist item ${formatInlineCode(line.trim())} in the "Python Test Selection" section.`,
       };
     }
 
@@ -214,28 +169,14 @@ function resolvePullRequestOverrides(suites, rules) {
   return overrides;
 }
 
-function resolveSuiteChoices(
-  suites,
-  event,
-  commentOverrides = {},
-  pullRequestRules = [],
-) {
+function resolveSuiteChoices(suites, event, overrides = {}) {
   if (!["pull_request", "push", "schedule"].includes(event)) {
     throw new Error(`Unsupported Python test event: ${event}`);
   }
-  const pullRequestOverrides =
-    event === "pull_request"
-      ? resolvePullRequestOverrides(suites, pullRequestRules)
-      : {};
   return suites
     .filter(({ name }) => {
-      if (event === "pull_request") {
-        if (Object.hasOwn(pullRequestOverrides, name)) {
-          return pullRequestOverrides[name];
-        }
-        if (Object.hasOwn(commentOverrides, name)) {
-          return commentOverrides[name];
-        }
+      if (event === "pull_request" && Object.hasOwn(overrides, name)) {
+        return overrides[name];
       }
       return (
         event === "schedule" ||
@@ -247,10 +188,8 @@ function resolveSuiteChoices(
 
 function parseSuiteChoices(body) {
   const choices = {};
-  const checkboxes = /^- \[([ xX])\] `([a-z0-9][a-z0-9-]*)`(.*)$/gm;
-  for (const [, checked, name, rest] of body.matchAll(checkboxes)) {
-    if (rest && !/^\s/.test(rest)) continue;
-    if (/(?:^|\s)(?::lock:|🔒)(?:\s|$)/.test(rest)) continue;
+  const checkboxes = /^- \[([ xX])\] `([a-z0-9][a-z0-9-]*)`(?:\s|$)/gm;
+  for (const [, checked, name] of body.matchAll(checkboxes)) {
     choices[name] = checked.toLowerCase() === "x";
   }
   return choices;
@@ -412,28 +351,25 @@ async function preparePythonTestSuites({
   const suites = validateInventory(
     JSON.parse(fs.readFileSync(inventoryPath, "utf8")),
   );
-  const [commentOverrides, pullRequestSelection] = await Promise.all([
+  const [commentOverrides, { rules, error }] = await Promise.all([
     readSuiteChoices({ github, context }),
     readPullRequestRules({ github, context }),
   ]);
-  const rules = pullRequestSelection.error ? [] : pullRequestSelection.rules;
   const pullRequestOverrides =
     context.eventName === "pull_request"
       ? resolvePullRequestOverrides(suites, rules)
       : {};
-  const choices = resolveSuiteChoices(
-    suites,
-    context.eventName,
-    commentOverrides,
-    rules,
-  );
+  const choices = resolveSuiteChoices(suites, context.eventName, {
+    ...commentOverrides,
+    ...pullRequestOverrides,
+  });
   writeSuiteReport({
     context,
     suites,
     choices,
     lockedSuites: Object.keys(pullRequestOverrides),
     ruleCount: rules.length,
-    error: pullRequestSelection.error,
+    error,
     reportPath,
   });
   return choices;
