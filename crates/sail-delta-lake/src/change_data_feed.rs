@@ -36,7 +36,7 @@ use crate::delta_log::{
 use crate::options::r#gen::DeltaReadOptions;
 use crate::physical::scan_planner::{align_delta_scan_output, build_eager_adds_input};
 use crate::physical_plan::DeltaScanByAddsExec;
-use crate::schema::get_physical_schema;
+use crate::schema::{get_physical_schema, make_physical_arrow_schema};
 use crate::spec::{Action, Add, ColumnMappingMode, Metadata, Remove, StructType, commit_path};
 use crate::table::{DeltaSnapshot, DeltaTable, parse_timestamp_as_of};
 
@@ -417,7 +417,11 @@ impl ChangeDataFeedSource {
             }
             // Even a metadata-only rename followed by its inverse is a read boundary.
             // Required additions only matter when projecting actual historical rows.
-            validate_cdf_schema(&current, &snapshot, has_changes)?;
+            validate_cdf_schema(
+                &current,
+                &snapshot,
+                CdfSchemaSource::InRange { has_changes },
+            )?;
             // An empty starting table may acquire its initial partitioning before
             // the first change. All subsequent metadata must match the read layout.
             if !has_changes {
@@ -463,13 +467,17 @@ impl ChangeDataFeedSource {
                     .any(|a| matches!(a, Action::Remove(r) if r.data_change))
             {
                 if version > start {
-                    validate_cdf_schema(&previous, &snapshot, true)?;
+                    validate_cdf_schema(&previous, &snapshot, CdfSchemaSource::RemovedFiles)?;
                 } else {
                     let mut config = current.load_config().clone();
                     config.require_files = false;
                     let mut prior = DeltaTable::new(log_store.clone(), config);
                     if prior.load_version(start - 1).await.is_ok() {
-                        validate_cdf_schema(prior.snapshot()?, &snapshot, true)?;
+                        validate_cdf_schema(
+                            prior.snapshot()?,
+                            &snapshot,
+                            CdfSchemaSource::RemovedFiles,
+                        )?;
                     }
                 }
             }
@@ -772,11 +780,20 @@ impl ChangeDataFeedSource {
     }
 }
 
+enum CdfSchemaSource {
+    InRange { has_changes: bool },
+    RemovedFiles,
+}
+
 fn validate_cdf_schema(
     historical: &DeltaSnapshot,
     read: &DeltaSnapshot,
-    has_rows: bool,
+    source: CdfSchemaSource,
 ) -> Result<()> {
+    let has_rows = match source {
+        CdfSchemaSource::InRange { has_changes } => has_changes,
+        CdfSchemaSource::RemovedFiles => true,
+    };
     let old_mode = historical.effective_column_mapping_mode();
     let read_mode = read.effective_column_mapping_mode();
     let version = historical.version();
@@ -793,14 +810,24 @@ fn validate_cdf_schema(
             "Change data feed cannot read incompatible schema at version {version}: column mapping changed"
         );
     }
-    SchemaCompatibility {
+    let compatibility = SchemaCompatibility {
         has_rows,
         mapping_upgrade: old_mode != read_mode,
         // A replacement may reassign IDs before the first rows are written.
         // Name-mapped reads always resolve by physical name, never by ID.
         check_ids: has_rows && read_mode == ColumnMappingMode::Id,
+    };
+    // The schema before the starting commit describes files, not an in-range
+    // metadata transition. RESTORE can undo a rename while keeping the same
+    // physical columns. Keep validating IDs in ID mode and types in both modes.
+    if matches!(source, CdfSchemaSource::RemovedFiles) && old_mode != ColumnMappingMode::None {
+        return compatibility.validate(
+            &make_physical_arrow_schema(historical.schema(), old_mode),
+            &make_physical_arrow_schema(read.schema(), read_mode),
+            version,
+        );
     }
-    .validate(historical.schema(), read.schema(), version)
+    compatibility.validate(historical.schema(), read.schema(), version)
 }
 
 pub(crate) fn validate_read_schema(historical: &Schema, read: &Schema, version: i64) -> Result<()> {

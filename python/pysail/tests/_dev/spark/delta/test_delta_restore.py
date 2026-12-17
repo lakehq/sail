@@ -471,12 +471,13 @@ def test_restore_with_deletion_vectors(spark, tmp_path):
 
 
 # [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSuiteBase.scala#L431-L474
-def test_restore_with_column_mapping_and_cdf(spark, tmp_path):
+@pytest.mark.parametrize("mode", ["name", "id"])
+def test_restore_with_column_mapping_and_cdf(spark, tmp_path, mode):
     name = "delta_restore_cm_cdf"
     path = tmp_path / "restore_cm_cdf"
     spark.sql(
         f"CREATE TABLE {name} (id BIGINT, val STRING) USING delta "
-        f"TBLPROPERTIES ('delta.columnMapping.mode' = 'name', 'delta.enableChangeDataFeed' = 'true') "
+        f"TBLPROPERTIES ('delta.columnMapping.mode' = '{mode}', 'delta.enableChangeDataFeed' = 'true') "
         f"LOCATION '{escape_sql_string_literal(str(path))}'"
     )
     try:
@@ -488,17 +489,22 @@ def test_restore_with_column_mapping_and_cdf(spark, tmp_path):
         assert spark.table(name).columns == ["id", "val"]
         assert spark.table(name).orderBy("id").collect() == [Row(id=1, val="a")]
 
-        # CDF at v4 should show the removed row (id=2) as a delete.
+        # Version 4 removes a file written under the old logical name. Its
+        # physical column still supplies the value under the restored name.
         cdf = (
             spark.read.format("delta")
             .option("readChangeFeed", "true")
             .option("startingVersion", "4")
             .option("endingVersion", "4")
             .load(str(path))
-            .select("id", "_change_type")
+            .select("id", "val", "_change_type")
             .collect()
         )
-        assert cdf == [Row(id=2, _change_type="delete")]
+        assert cdf == [Row(id=2, val="b", _change_type="delete")]
+
+        # Including v3 puts the logical rename inside the requested range.
+        with pytest.raises(Exception, match="incompatible schema at version 3"):
+            spark.sql(f"SELECT * FROM table_changes('{name}', 3, 4)").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
