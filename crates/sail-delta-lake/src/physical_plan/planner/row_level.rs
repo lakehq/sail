@@ -30,7 +30,13 @@ pub async fn create_row_level_write_physical_plan(
     node: &RowLevelWriteNode,
     physical_inputs: &[Arc<dyn ExecutionPlan>],
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let target_snapshot = find_target_snapshot(node.raw_target())?;
+    let source = find_target_source(node.raw_target())?;
+    let target_snapshot = Arc::clone(source.snapshot());
+    let row_tracking_columns = source
+        .config()
+        .row_tracking_columns
+        .as_ref()
+        .map(|columns| (columns.row_id.clone(), columns.commit_version.clone()));
     let effects = collect_physical_effects(node.effects(), physical_inputs)?;
     let target = node.target().clone();
 
@@ -39,6 +45,7 @@ pub async fn create_row_level_write_physical_plan(
             let info = RowLevelWriteInfo {
                 command: node.command(),
                 target,
+                row_tracking_columns,
                 condition: node.condition().cloned(),
                 expanded_input: None,
                 change_data_plan: None,
@@ -68,6 +75,7 @@ pub async fn create_row_level_write_physical_plan(
                 command: RowLevelCommand::Merge,
                 change_data_preimage: node.effects().change_data_preimage().map(str::to_owned),
                 target,
+                row_tracking_columns,
                 condition: None,
                 expanded_input: Some(expanded_input),
                 change_data_plan: effects.change_data,
@@ -108,6 +116,7 @@ pub async fn create_row_level_write_physical_plan(
                 command: RowLevelCommand::Update,
                 change_data_preimage: None,
                 target,
+                row_tracking_columns,
                 condition: node.condition().cloned(),
                 expanded_input: Some(expanded_input),
                 change_data_plan: effects.change_data,
@@ -246,18 +255,18 @@ fn delete_condition(
     })
 }
 
-fn find_target_snapshot(plan: &datafusion_expr::LogicalPlan) -> Result<Arc<DeltaSnapshot>> {
-    let mut snapshot = None;
+fn find_target_source(plan: &datafusion_expr::LogicalPlan) -> Result<DeltaTableSource> {
+    let mut target = None;
     plan.apply(|node| {
         if let datafusion_expr::LogicalPlan::TableScan(scan) = node
             && let Some(source) = scan.source.downcast_ref::<DeltaTableSource>()
         {
-            snapshot = Some(Arc::clone(source.snapshot()));
+            target = Some(source.clone());
             return Ok(TreeNodeRecursion::Stop);
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    snapshot.ok_or_else(|| {
+    target.ok_or_else(|| {
         DataFusionError::Internal(
             "row-level target does not contain a Delta table snapshot".to_string(),
         )

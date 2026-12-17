@@ -13,6 +13,7 @@ enforces the precondition and returns HTTP `412 Precondition Failed`.
 
 from __future__ import annotations
 
+import io
 import json
 import threading
 import uuid
@@ -20,6 +21,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import boto3
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -303,6 +306,75 @@ def test_s3_row_tracking_blind_append_412_rebase_assigns_contiguous_row_ids(
     ]
     assert v2_domain["removed"] is False
     assert json.loads(v2_domain["configuration"]) == {"rowIdHighWaterMark": 15}
+
+
+def test_s3_row_tracking_update_412_rebases_postimage_version(clean_s3: _S3TestEnv) -> None:
+    """A retry changes the updated row's version without changing the copied rows or any existing IDs."""
+    s3, proxy, spark = clean_s3.s3, clean_s3.proxy, clean_s3.spark
+    prefix = f"rt_update_{uuid.uuid4().hex[:8]}"
+    uri = _s3_uri(prefix)
+    (
+        spark.createDataFrame([(1,), (2,), (3,)], "id BIGINT")
+        .coalesce(1)
+        .write.format("delta")
+        .option("delta.enableRowTracking", "true")
+        .option("delta.isolationLevel", "WriteSerializable")
+        .save(uri)
+    )
+    query = f"SELECT id, _metadata.row_id, _metadata.row_commit_version FROM delta.`{uri}` ORDER BY id"
+    previous = spark.sql(query).collect()
+
+    # A real Parquet file lets the final read validate the winning rows alongside the retried update.
+    winner = io.BytesIO()
+    pq.write_table(pa.table({"id": [4, 5]}), winner)
+    _put_object(s3, f"{prefix}/winner.parquet", winner.getvalue(), content_type="application/octet-stream")
+    key = _log_key(prefix, f"{1:020d}.json")
+
+    def inject_winner(body: bytes) -> None:
+        add = next(a["add"] for a in map(json.loads, body.splitlines()) if "add" in a)
+        assert add["defaultRowCommitVersion"] == 1
+        _write_s3_json_lines(
+            s3,
+            prefix,
+            f"{1:020d}.json",
+            [
+                {"commitInfo": {"operation": "WRITE", "isBlindAppend": True}},
+                {
+                    "add": {
+                        "path": "winner.parquet",
+                        "size": len(winner.getvalue()),
+                        "dataChange": True,
+                        "partitionValues": {},
+                        "modificationTime": 1,
+                        "stats": json.dumps({"numRecords": 2}),
+                        "baseRowId": 3,
+                        "defaultRowCommitVersion": 1,
+                    }
+                },
+                {
+                    "domainMetadata": {
+                        "domain": "delta.rowTracking",
+                        "configuration": json.dumps({"rowIdHighWaterMark": 4}),
+                        "removed": False,
+                    }
+                },
+            ],
+        )
+
+    clean_s3.clear_proxy()
+    clean_s3.add_hook("PUT", key, inject_winner)
+    spark.sql(f"UPDATE delta.`{uri}` SET id = 6 WHERE id = 1").collect()
+
+    assert proxy.count(method="PUT", key=key, status=412) == 1
+    actions = _read_s3_commit_actions(s3, prefix, 2)
+    (add,) = [a["add"] for a in actions if "add" in a]
+    assert add["baseRowId"] == 5
+    assert add["defaultRowCommitVersion"] == 2
+    (domain,) = [
+        a["domainMetadata"] for a in actions if a.get("domainMetadata", {}).get("domain") == "delta.rowTracking"
+    ]
+    assert json.loads(domain["configuration"]) == {"rowIdHighWaterMark": 7}
+    assert spark.sql(query).collect() == [previous[1], previous[2], (4, 3, 1), (5, 4, 1), (6, previous[0].row_id, 2)]
 
 
 def test_s3_clustering_insert_412_rejects_concurrent_clustering_domain_metadata(

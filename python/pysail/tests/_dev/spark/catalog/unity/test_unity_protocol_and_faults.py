@@ -592,6 +592,59 @@ def test_concurrent_commit_409_rebase_for_blind_append_vs_self_read_and_dml(
             unity_fault_proxy.reset()
 
 
+def test_row_tracking_update_after_concurrent_append(
+    spark: SparkSession,
+    remote: str,
+    database: str,
+    unity_rest_url: str,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+) -> None:
+    """An UPDATE retried after a blind append must use the ratified version for the changed row."""
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.tracked_update"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, v INT) USING delta "
+        "TBLPROPERTIES ('delta.enableRowTracking'='true', 'delta.isolationLevel'='WriteSerializable')"
+    )
+    spark.sql(f"INSERT INTO {table} VALUES (1, 10), (2, 20)")
+    path = _location_to_path(_table_location(spark, table))
+    query = f"SELECT id, v, _metadata.row_id, _metadata.row_commit_version FROM {table} ORDER BY id"
+    first, second = _rows(spark, query)
+
+    def is_commit(path: str) -> bool:
+        return "/delta/v1/" in path and path.endswith("/tables/tracked_update")
+
+    unity_fault_proxy.reset()
+    try:
+        with spark_session_factory(remote) as sessions:
+            other = sessions.create()
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    "main",
+                    "POST",
+                    is_commit,
+                    "before_forward",
+                    callback=lambda: other.sql(f"INSERT INTO {table} VALUES (3, 30)").collect(),
+                )
+            )
+            spark.sql(f"UPDATE {table} SET v = 11 WHERE id = 1")
+            assert _rows(other, query) == [(1, 11, first[2], 3), second, (3, 30, 2, 2)]
+        assert any(r.status == 409 and is_commit(r.rel_path) for r in unity_fault_proxy.records("main"))
+        assert _published_versions(path) == [0, 1, 2, 3]
+        for version in (2, 3):
+            (staged,) = _staged_delta_commit_files(path, version)
+            assert staged.read_bytes() == _delta_commit_file(path, version).read_bytes()
+        adds = _actions(_delta_commit_actions(path, 3), "add")
+        (updated,) = [add for add in adds if not add.get("deletionVector")]
+        assert (updated["baseRowId"], updated["defaultRowCommitVersion"]) == (3, 3)
+        published = _delta_api_table(unity_rest_url, table)
+        assert published["latest-table-version"] == 3
+        assert published["metadata"]["properties"]["delta.rowTracking.rowIdHighWaterMark"] == "3"
+    finally:
+        unity_fault_proxy.reset()
+
+
 def test_backfill_limit_429_retries_after_backfill_and_names_blocked_version(
     spark: SparkSession,
     unity_fault_proxy: UnityFaultProxy,
