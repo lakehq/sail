@@ -10,12 +10,14 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 from pyiceberg.avro.file import AvroFile
+from pyiceberg.manifest import DataFile as PyIcebergDataFile
+from pyiceberg.manifest import write_manifest
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import StaticTable
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
-from pyiceberg.types import IntegerType, LongType, NestedField, StringType
+from pyiceberg.types import BooleanType, IntegerType, LongType, NestedField, StringType, StructType
 from pyspark.sql import functions as F  # noqa: N812
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
@@ -748,6 +750,96 @@ def test_iceberg_predicate_overwrite_nested_struct_fields(spark, tmp_path):
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {deep_table}")
+
+
+def test_iceberg_nested_struct_scan_and_overwrite_with_partial_value_counts(spark, sql_catalog):
+    identifier = "default.nested_partial_value_counts"
+    table_name = "iceberg_nested_partial_value_counts"
+    table = sql_catalog.create_table(
+        identifier=identifier,
+        schema=Schema(
+            NestedField(1, "id", IntegerType(), required=False),
+            NestedField(
+                2,
+                "s",
+                StructType(
+                    NestedField(
+                        3,
+                        "inner",
+                        StructType(
+                            NestedField(4, "b", StringType(), required=False),
+                            NestedField(5, "flag", BooleanType(), required=False),
+                        ),
+                        required=False,
+                    )
+                ),
+                required=False,
+            ),
+        ),
+    )
+    try:
+        inner_type = pa.struct([("b", pa.string()), ("flag", pa.bool_())])
+        struct_type = pa.struct([("inner", inner_type)])
+        table.append(
+            pa.table(
+                {
+                    "id": pa.array([1, 2], type=pa.int32()),
+                    "s": pa.array([None, {"inner": {"b": "x", "flag": True}}], type=struct_type),
+                }
+            )
+        )
+        # Simulate non-Dremel / optional-parent-struct metrics where child value_counts only
+        # cover non-null parent structs (value_counts < record_count, null_value_counts = 0).
+        snap = table.current_snapshot()
+        mf = snap.manifests(table.io)[0]
+        entry = mf.fetch_manifest_entry(table.io)[0]
+        old = entry.data_file
+        entry.data_file = PyIcebergDataFile.from_args(
+            content=old.content,
+            file_path=old.file_path,
+            file_format=old.file_format,
+            partition=old.partition,
+            record_count=old.record_count,
+            file_size_in_bytes=old.file_size_in_bytes,
+            column_sizes=dict(old.column_sizes or {}),
+            value_counts={1: 2, 4: 1, 5: 1},
+            null_value_counts={1: 0, 4: 0, 5: 0},
+            nan_value_counts=dict(old.nan_value_counts or {}),
+            lower_bounds=dict(old.lower_bounds or {}),
+            upper_bounds=dict(old.upper_bounds or {}),
+            key_metadata=old.key_metadata,
+            split_offsets=old.split_offsets,
+            equality_ids=old.equality_ids,
+            sort_order_id=old.sort_order_id,
+            spec_id=old.spec_id,
+        )
+        with write_manifest(
+            format_version=2,
+            spec=table.spec(),
+            schema=table.schema(),
+            output_file=table.io.new_output(mf.manifest_path),
+            snapshot_id=snap.snapshot_id,
+            avro_compression="deflate",
+        ) as writer:
+            writer.add_entry(entry)
+
+        location = escape_sql_string_literal(table.location())
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+        spark.sql(f"CREATE TABLE {table_name} USING iceberg LOCATION '{location}'")
+
+        df = spark.table(table_name)
+        assert [r.id for r in df.filter(F.col("s.inner.b") == "x").select("id").orderBy("id").collect()] == [2]
+        assert df.filter(F.col("s.inner.b") == "x").count() == 1
+        assert [r.id for r in df.filter(F.col("s.inner.flag")).select("id").orderBy("id").collect()] == [2]
+        assert [r.id for r in df.filter(F.col("s.inner.b").isNull()).select("id").orderBy("id").collect()] == [1]
+
+        with pytest.raises(Exception, match="some, but not all, rows match"):
+            spark.sql("SELECT 3 AS id, named_struct('inner', named_struct('b', 'y', 'flag', false)) AS s").writeTo(
+                table_name
+            ).overwrite(F.col("s.inner.b").isNull())
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+        sql_catalog.drop_table(identifier)
 
 
 def test_iceberg_predicate_overwrite_all_null_float_file(spark, tmp_path):

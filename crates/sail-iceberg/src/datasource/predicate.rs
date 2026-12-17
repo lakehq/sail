@@ -32,7 +32,7 @@ impl Truth {
     pub(crate) fn may_match(self) -> bool {
         self.0 & 1 != 0
     }
-    pub(crate) fn all_match(self) -> bool {
+    fn all_match(self) -> bool {
         self == Self::TRUE
     }
 
@@ -735,7 +735,7 @@ impl Domain {
                 .get(&id)
                 .map(|d| d.literal.clone())
                 .filter(|v| !nan(v)),
-            null: nulls != Some(0),
+            null: nulls != Some(0) || value_count.is_some_and(|vc| vc < file.record_count),
             nan: nans != Some(0),
             ordinary,
         }
@@ -1971,5 +1971,88 @@ mod tests {
         partial_null.null_value_counts.insert(1, 1);
         assert!(!is_null.file_all_match(&partial_null, None));
         assert!(eq_zero.file(&partial_null, None).may_match());
+    }
+
+    #[test]
+    fn partial_value_counts_treat_missing_rows_as_nullable() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use datafusion::functions::core::get_field;
+
+        use crate::spec::{DataContentType, DataFileFormat, Datum, StructType};
+
+        let schema = Schema::builder()
+            .with_fields([NestedField::optional(
+                1,
+                "s",
+                Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
+                    2,
+                    "inner",
+                    Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
+                        3,
+                        "b",
+                        Type::Primitive(PrimitiveType::String),
+                    ))])),
+                ))])),
+            )
+            .into()])
+            .build()
+            .expect("schema");
+
+        let file = DataFile {
+            content: DataContentType::Data,
+            file_path: "data/nested.parquet".to_string(),
+            file_format: DataFileFormat::Parquet,
+            partition: vec![],
+            record_count: 2,
+            file_size_in_bytes: 100,
+            column_sizes: HashMap::new(),
+            value_counts: HashMap::from([(3, 1)]),
+            null_value_counts: HashMap::from([(3, 0)]),
+            nan_value_counts: HashMap::new(),
+            lower_bounds: HashMap::from([(
+                3,
+                Datum::new(
+                    PrimitiveType::String,
+                    PrimitiveLiteral::String("x".to_string()),
+                ),
+            )]),
+            upper_bounds: HashMap::from([(
+                3,
+                Datum::new(
+                    PrimitiveType::String,
+                    PrimitiveLiteral::String("x".to_string()),
+                ),
+            )]),
+            block_size_in_bytes: None,
+            key_metadata: None,
+            split_offsets: vec![],
+            equality_ids: vec![],
+            sort_order_id: None,
+            first_row_id: None,
+            partition_spec_id: 0,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        };
+
+        let is_null = Predicate::new(
+            &schema,
+            &get_field()
+                .call(vec![col("s"), lit("inner"), lit("b")])
+                .is_null(),
+        );
+        assert!(is_null.file(&file, None).may_match());
+        assert!(!is_null.file_all_match(&file, None));
+
+        let eq_x = Predicate::new(
+            &schema,
+            &get_field()
+                .call(vec![col("s"), lit("inner"), lit("b")])
+                .eq(lit("x")),
+        );
+        assert!(eq_x.file(&file, None).may_match());
+        assert!(!eq_x.file_all_match(&file, None));
     }
 }
