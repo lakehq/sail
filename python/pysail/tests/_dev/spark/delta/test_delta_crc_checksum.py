@@ -990,3 +990,42 @@ def test_crc_detail_and_append_reject_invalid_header_or_files(spark, tmp_path: P
     spark.sql(f"INSERT INTO {target} VALUES (3)")
     _assert_crc_matches_active_adds(path, 1, expect_dv_fields=False)
     assert [r.id for r in spark.read.format("delta").load(str(path)).orderBy("id").collect()] == list(range(4))
+
+
+@pytest.mark.parametrize("omitted", ["file_size_histogram", "dv_metrics_all", "dv_histogram_only"])
+def test_crc_append_rebuilds_omitted_histogram_and_dv_metrics(spark, tmp_path: Path, omitted: str) -> None:
+    path = tmp_path / omitted
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    enable_dv = omitted != "file_size_histogram"
+    writer = spark.range(10).coalesce(1).write.format("delta")
+    if enable_dv:
+        writer = writer.option("delta.enableDeletionVectors", "true")
+    writer.save(str(path))
+
+    if enable_dv:
+        spark.sql(f"DELETE FROM {target} WHERE id IN (0, 1)")
+    prev_version = _latest_version(path)
+
+    crc = _read_crc(path, prev_version)
+    if omitted == "file_size_histogram":
+        crc.pop("fileSizeHistogram", None)
+    elif omitted == "dv_metrics_all":
+        crc.pop("numDeletedRecordsOpt", None)
+        crc.pop("numDeletionVectorsOpt", None)
+        crc.pop("deletedRecordCountsHistogramOpt", None)
+    else:
+        crc.pop("deletedRecordCountsHistogramOpt", None)
+    _crc_path(path, prev_version).write_text(json.dumps(crc), encoding="utf-8")
+
+    # Plain append rebuilds the omitted metrics from the log, and the next append preserves them.
+    spark.sql(f"INSERT INTO {target} VALUES (10)")
+    rebuilt = _assert_crc_matches_active_adds(path, prev_version + 1, expect_dv_fields=enable_dv)
+    if enable_dv:
+        assert rebuilt["numDeletionVectorsOpt"] == 1
+        assert rebuilt["numDeletedRecordsOpt"] == 2
+
+    spark.sql(f"INSERT INTO {target} VALUES (11)")
+    next_crc = _assert_crc_matches_active_adds(path, prev_version + 2, expect_dv_fields=enable_dv)
+    if enable_dv:
+        assert next_crc["numDeletionVectorsOpt"] == 1
+        assert next_crc["numDeletedRecordsOpt"] == 2
