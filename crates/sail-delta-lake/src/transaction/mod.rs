@@ -28,13 +28,16 @@ use crate::delta_log::cleanup::cleanup_expired_delta_log_files;
 use crate::delta_log::{CommitOrBytes, LogStoreRef, ObjectStoreRef, resolve_version_timestamp};
 use crate::options::session_user_metadata;
 use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig};
+use crate::spec::checksum::DeletionVectorChecksumStats;
 use crate::spec::{
-    Action, CLUSTERING_DOMAIN_NAME, CommitAction, DeltaError, DeltaOperation, DeltaResult,
-    ExistingClusteringContext, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
+    Action, CLUSTERING_DOMAIN_NAME, CommitAction, DeletedRecordCountsHistogram, DeltaError,
+    DeltaOperation, DeltaResult, ExistingClusteringContext, FileSizeHistogram,
+    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PREFIX, MATERIALIZED_ROW_ID_COLUMN_NAME_KEY,
     MATERIALIZED_ROW_ID_COLUMN_NAME_PREFIX, Metadata, Protocol, SaveMode, TableFeature,
-    Transaction, VersionChecksum, checksum_path, clustering_columns, commit_path, logical_file_key,
-    row_tracking_enabled, row_tracking_suspended, staged_commit_path, temp_commit_path,
+    Transaction, VersionChecksum, checksum_path, clustering_columns, commit_path,
+    deletion_vectors_readable, deletion_vectors_writable, logical_file_key, row_tracking_enabled,
+    row_tracking_suspended, staged_commit_path, temp_commit_path,
 };
 pub use crate::spec::{CommitConflictError, TransactionError};
 use crate::table::DeltaSnapshot;
@@ -2239,13 +2242,14 @@ fn apply_domain_metadata_actions(
 }
 
 impl PostCommit {
-    /// Build a version checksum incrementally from the previous version's CRC and the
-    /// current commit's actions, without requiring a full file list.
+    /// Build a version checksum incrementally from the previous version's CRC (or an already
+    /// loaded pre-commit snapshot) and the current commit's actions, without requiring a full
+    /// file list replay.
     ///
-    /// Returns `None` when the CRC should be skipped (unsupported features or deletion
-    /// vectors in the commit). Falls back to [`Self::build_full_checksum_fallback`] when
-    /// the previous CRC is missing, corrupt, or when a [`CommitAction::Remove`] action
-    /// has no `size` field (which would otherwise produce an inaccurate `table_size_bytes`).
+    /// Returns `None` when the CRC should be skipped (unsupported protocol features). Falls back
+    /// to [`Self::build_full_checksum_fallback`] when the previous CRC is missing/corrupt and no
+    /// full pre-commit snapshot is available, when a [`CommitAction::Remove`] action lacks a
+    /// `size` field, or when post-delta invariants fail.
     async fn build_incremental_checksum(
         &self,
         post_commit_snapshot: Option<&DeltaSnapshot>,
@@ -2272,25 +2276,11 @@ impl PostCommit {
             return None;
         }
 
-        // Check for deletion vectors in commit actions — skip CRC if present.
-        let has_dv = actions.iter().any(|a| match a {
-            CommitAction::Add(add) => add.deletion_vector.is_some(),
-            CommitAction::Remove(remove) => remove.deletion_vector.is_some(),
-            _ => false,
-        });
-        if has_dv {
-            debug!(
-                "Skipping incremental CRC for version {}: commit contains deletion vectors",
-                self.version
-            );
-            return None;
-        }
-
         if self.version < 0 {
             return None;
         }
 
-        // Both unbackfill and RESTORE can re-add active files with new row
+        // Both unbackfill and RESTORE with row tracking can re-add active files with new row
         // tracking metadata. Counting them again would inflate later checksums.
         if matches!(
             self.data.operation,
@@ -2301,9 +2291,18 @@ impl PostCommit {
             return self.build_full_checksum_fallback().await;
         }
 
-        // Compute delta from commit actions.
+        // DeletionVectorTombstones emits Remove actions for auxiliary DV files (not data files).
+        let ignore_remove_files = matches!(
+            self.data.operation,
+            DeltaOperation::DeletionVectorTombstones {}
+        );
+
         let mut delta_num_files: i64 = 0;
         let mut delta_size_bytes: i64 = 0;
+        let mut has_dv_in_commit = false;
+        let mut add_deltas: Vec<(i64, i64, i64)> = Vec::new();
+        let mut remove_deltas: Vec<(i64, i64, i64)> = Vec::new();
+
         for action in actions {
             match action {
                 CommitAction::Add(add) => {
@@ -2314,15 +2313,30 @@ impl PostCommit {
                         );
                         return None;
                     }
+                    let (dv_count, dv_cardinality) = match &add.deletion_vector {
+                        Some(dv) => {
+                            if dv.cardinality < 0 {
+                                debug!(
+                                    "Incremental CRC: negative Add DV cardinality ({}) at version {}; \
+                                     falling back to full-snapshot CRC computation",
+                                    dv.cardinality, self.version
+                                );
+                                return self.build_full_checksum_fallback().await;
+                            }
+                            has_dv_in_commit = true;
+                            (1i64, dv.cardinality)
+                        }
+                        None => (0i64, 0i64),
+                    };
                     delta_num_files = delta_num_files.checked_add(1)?;
                     delta_size_bytes = delta_size_bytes.checked_add(add.size)?;
+                    add_deltas.push((add.size, dv_count, dv_cardinality));
                 }
+                CommitAction::Remove(_) if ignore_remove_files => {}
                 CommitAction::Remove(remove) => {
                     delta_num_files = delta_num_files.checked_sub(1)?;
-                    match remove.size {
-                        Some(size) if size >= 0 => {
-                            delta_size_bytes = delta_size_bytes.checked_sub(size)?;
-                        }
+                    let size = match remove.size {
+                        Some(size) if size >= 0 => size,
                         Some(size) => {
                             debug!(
                                 "Incremental CRC: Remove action has negative size ({size}) at version {}; \
@@ -2341,11 +2355,55 @@ impl PostCommit {
                             );
                             return self.build_full_checksum_fallback().await;
                         }
-                    }
+                    };
+                    let (dv_count, dv_cardinality) = match &remove.deletion_vector {
+                        Some(dv) => {
+                            if dv.cardinality < 0 {
+                                debug!(
+                                    "Incremental CRC: negative Remove DV cardinality ({}) at version {}; \
+                                     falling back to full-snapshot CRC computation",
+                                    dv.cardinality, self.version
+                                );
+                                return self.build_full_checksum_fallback().await;
+                            }
+                            has_dv_in_commit = true;
+                            (1i64, dv.cardinality)
+                        }
+                        None => (0i64, 0i64),
+                    };
+                    delta_size_bytes = delta_size_bytes.checked_sub(size)?;
+                    remove_deltas.push((size, dv_count, dv_cardinality));
                 }
                 _ => {}
             }
         }
+
+        let apply_file_size_deltas = |histogram: &mut FileSizeHistogram| -> Option<()> {
+            for &(size, _, _) in &add_deltas {
+                histogram.insert(size)?;
+            }
+            for &(size, _, _) in &remove_deltas {
+                histogram.remove(size)?;
+            }
+            Some(())
+        };
+
+        let apply_dv_deltas = |num_deleted_records: &mut i64,
+                               num_deletion_vectors: &mut i64,
+                               dv_histogram: &mut DeletedRecordCountsHistogram|
+         -> Option<()> {
+            for &(_, dv_count, dv_cardinality) in &add_deltas {
+                *num_deleted_records = num_deleted_records.checked_add(dv_cardinality)?;
+                *num_deletion_vectors = num_deletion_vectors.checked_add(dv_count)?;
+                dv_histogram.insert(dv_cardinality)?;
+            }
+            for &(_, dv_count, dv_cardinality) in &remove_deltas {
+                *num_deleted_records = num_deleted_records.checked_sub(dv_cardinality)?;
+                *num_deletion_vectors = num_deletion_vectors.checked_sub(dv_count)?;
+                dv_histogram.remove(dv_cardinality)?;
+            }
+            Some(())
+        };
 
         // Collect txn and domain metadata updates from the commit.
         let commit_txns: Vec<Transaction> = actions
@@ -2363,6 +2421,9 @@ impl PostCommit {
             })
             .collect();
 
+        let dvs_readable = deletion_vectors_readable(protocol, metadata);
+        let dvs_writable = deletion_vectors_writable(protocol, metadata);
+
         // For version 0 (table creation), we don't need a previous CRC.
         if self.version == 0 {
             if delta_num_files < 0
@@ -2375,6 +2436,36 @@ impl PostCommit {
                 );
                 return self.build_full_checksum_fallback().await;
             }
+            let mut file_size_histogram = FileSizeHistogram::empty_default();
+            if apply_file_size_deltas(&mut file_size_histogram).is_none() {
+                return self.build_full_checksum_fallback().await;
+            }
+            let (
+                num_deleted_records_opt,
+                num_deletion_vectors_opt,
+                deleted_record_counts_histogram_opt,
+            ) = if dvs_writable || (dvs_readable && has_dv_in_commit) {
+                let mut num_deleted_records = 0i64;
+                let mut num_deletion_vectors = 0i64;
+                let mut dv_histogram = DeletedRecordCountsHistogram::empty();
+                if apply_dv_deltas(
+                    &mut num_deleted_records,
+                    &mut num_deletion_vectors,
+                    &mut dv_histogram,
+                )
+                .is_none()
+                {
+                    return self.build_full_checksum_fallback().await;
+                }
+                (
+                    Some(num_deleted_records),
+                    Some(num_deletion_vectors),
+                    Some(dv_histogram),
+                )
+            } else {
+                (None, None, None)
+            };
+
             let mut set_transactions = commit_txns;
             set_transactions
                 .sort_by(|a, b| a.app_id.cmp(&b.app_id).then(a.version.cmp(&b.version)));
@@ -2385,10 +2476,12 @@ impl PostCommit {
                 domain_map.values(),
             );
 
-            return Some(VersionChecksum {
+            let checksum = VersionChecksum {
                 txn_id: self.data.version_checksum_txn_id(),
                 table_size_bytes: delta_size_bytes,
                 num_files: delta_num_files,
+                num_deleted_records_opt,
+                num_deletion_vectors_opt,
                 num_metadata: 1,
                 num_protocol: 1,
                 in_commit_timestamp_opt: self.data.version_checksum_in_commit_timestamp(),
@@ -2396,69 +2489,77 @@ impl PostCommit {
                 domain_metadata,
                 metadata: metadata.clone(),
                 protocol: protocol.clone(),
-                file_size_histogram: None,
+                file_size_histogram: Some(file_size_histogram),
+                deleted_record_counts_histogram_opt,
                 all_files: None,
-            });
-        }
-
-        // Read the previous version's CRC.
-        let prev_version = self.version.checked_sub(1)?;
-        let store = self.log_store.object_store(None);
-        let prev_crc_path = checksum_path(prev_version);
-        let prev_crc_bytes = match store.get(&prev_crc_path).await {
-            Ok(result) => match result.bytes().await {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    debug!(
-                        "Incremental CRC: failed to read prev CRC bytes at version {prev_version}: {err}; \
-                         falling back to full-snapshot CRC computation"
-                    );
-                    return self.build_full_checksum_fallback().await;
-                }
-            },
-            Err(err) => {
-                debug!(
-                    "Incremental CRC: prev CRC not available at version {prev_version}: {err}; \
-                     falling back to full-snapshot CRC computation"
-                );
+            };
+            if !checksum.validate_invariants() {
                 return self.build_full_checksum_fallback().await;
             }
-        };
-        let prev_checksum: VersionChecksum = match serde_json::from_slice(&prev_crc_bytes) {
-            Ok(c) => c,
-            Err(err) => {
-                debug!(
-                    "Incremental CRC: failed to deserialize prev CRC at version {prev_version}: {err}; \
-                     falling back to full-snapshot CRC computation"
-                );
-                return self.build_full_checksum_fallback().await;
+            return Some(checksum);
+        }
+
+        // Reuse the previous version's CRC (preferring an already cached CRC on the pre-commit
+        // snapshot to avoid an extra storage GET, and falling back to computing from an in-memory
+        // full pre-commit snapshot before doing a full log replay).
+        let prev_version = self.version.checked_sub(1)?;
+        let prev_snapshot = self
+            .table_data
+            .as_deref()
+            .filter(|s| s.version() == prev_version);
+        let prev_checksum = if let Some(cached) = prev_snapshot.and_then(|s| s.version_checksum()) {
+            cached.clone()
+        } else {
+            let store = self.log_store.object_store(None);
+            let prev_crc_path = checksum_path(prev_version);
+            let loaded_prev = match store.get(&prev_crc_path).await {
+                Ok(result) => match result.bytes().await {
+                    Ok(bytes) => match serde_json::from_slice::<VersionChecksum>(&bytes) {
+                        Ok(checksum) => Some(checksum),
+                        Err(err) => {
+                            debug!(
+                                "Incremental CRC: failed to deserialize prev CRC at version {prev_version}: {err}"
+                            );
+                            None
+                        }
+                    },
+                    Err(err) => {
+                        debug!(
+                            "Incremental CRC: failed to read prev CRC bytes at version {prev_version}: {err}"
+                        );
+                        None
+                    }
+                },
+                Err(err) => {
+                    debug!(
+                        "Incremental CRC: prev CRC not available at version {prev_version}: {err}"
+                    );
+                    None
+                }
+            };
+            match loaded_prev {
+                Some(checksum) => checksum,
+                None => {
+                    if let Some(snapshot) = prev_snapshot.filter(|s| s.load_config().require_files)
+                        && let Ok(Some(built)) = snapshot.build_version_checksum(None, None)
+                    {
+                        built
+                    } else {
+                        return self.build_full_checksum_fallback().await;
+                    }
+                }
             }
         };
 
         // Validate prev_checksum baseline invariants before applying incremental deltas.
-        let prev_has_invalid_totals = prev_checksum.num_files < 0
-            || prev_checksum.table_size_bytes < 0
-            || (prev_checksum.num_files == 0 && prev_checksum.table_size_bytes != 0);
-        let prev_has_invalid_counts =
-            prev_checksum.num_metadata != 1 || prev_checksum.num_protocol != 1;
         let prev_has_unsupported_features =
             PROTOCOL.has_unsupported_features(&prev_checksum.protocol);
-        let prev_has_dvs = prev_checksum
-            .all_files
-            .as_ref()
-            .is_some_and(|files| files.iter().any(|add| add.deletion_vector.is_some()));
-        let prev_mismatches_snapshot = self
-            .table_data
-            .as_deref()
-            .filter(|s| s.version() == prev_version)
-            .is_some_and(|prev_snapshot| {
-                prev_checksum.protocol != *prev_snapshot.protocol()
-                    || prev_checksum.metadata != *prev_snapshot.metadata()
-            });
-        if prev_has_invalid_totals
-            || prev_has_invalid_counts
+        let prev_mismatches_snapshot = prev_snapshot.is_some_and(|snapshot| {
+            prev_checksum.protocol != *snapshot.protocol()
+                || prev_checksum.metadata != *snapshot.metadata()
+        });
+        if !prev_checksum.validate_invariants()
             || prev_has_unsupported_features
-            || prev_has_dvs
             || prev_mismatches_snapshot
         {
             debug!(
@@ -2489,6 +2590,101 @@ impl PostCommit {
             );
             return self.build_full_checksum_fallback().await;
         }
+
+        // Incrementally maintain fileSizeHistogram when a baseline is available.
+        let mut file_size_histogram = prev_checksum
+            .file_size_histogram
+            .clone()
+            .or_else(|| (prev_checksum.num_files == 0).then(FileSizeHistogram::empty_default))
+            .or_else(|| {
+                prev_snapshot
+                    .filter(|s| s.load_config().require_files)
+                    .and_then(DeltaSnapshot::file_size_histogram_if_known)
+            });
+        if let Some(histogram) = file_size_histogram.as_mut()
+            && apply_file_size_deltas(histogram).is_none()
+        {
+            debug!(
+                "Incremental CRC: fileSizeHistogram update failed at version {}; \
+                 falling back to full-snapshot CRC computation",
+                self.version
+            );
+            return self.build_full_checksum_fallback().await;
+        }
+
+        // Incrementally maintain DV statistics and deletedRecordCountsHistogramOpt.
+        let compute_dv_metrics = dvs_readable
+            && (dvs_writable
+                || prev_checksum.num_deletion_vectors_opt.is_some()
+                || has_dv_in_commit);
+        let (
+            num_deleted_records_opt,
+            num_deletion_vectors_opt,
+            deleted_record_counts_histogram_opt,
+        ) = if compute_dv_metrics {
+            let dv_baseline = match (
+                prev_checksum.num_deleted_records_opt,
+                prev_checksum.num_deletion_vectors_opt,
+                prev_checksum.deleted_record_counts_histogram_opt.clone(),
+            ) {
+                (Some(dr), Some(dv), Some(hist)) => Some((dr, dv, hist)),
+                _ if prev_checksum.num_files == 0 => {
+                    Some((0, 0, DeletedRecordCountsHistogram::empty()))
+                }
+                _ if !deletion_vectors_readable(
+                    &prev_checksum.protocol,
+                    &prev_checksum.metadata,
+                ) =>
+                {
+                    DeletedRecordCountsHistogram::all_zero_deletions(prev_checksum.num_files)
+                        .map(|hist| (0, 0, hist))
+                }
+                _ => prev_snapshot
+                    .filter(|s| s.load_config().require_files)
+                    .and_then(|s| DeletionVectorChecksumStats::from_adds(s.adds().iter()))
+                    .map(|stats| {
+                        (
+                            stats.num_deleted_records,
+                            stats.num_deletion_vectors,
+                            stats.deleted_record_counts_histogram,
+                        )
+                    }),
+            };
+            match dv_baseline {
+                Some((mut num_deleted_records, mut num_deletion_vectors, mut dv_histogram)) => {
+                    if apply_dv_deltas(
+                        &mut num_deleted_records,
+                        &mut num_deletion_vectors,
+                        &mut dv_histogram,
+                    )
+                    .is_none()
+                    {
+                        debug!(
+                            "Incremental CRC: DV metrics update failed at version {}; \
+                                 falling back to full-snapshot CRC computation",
+                            self.version
+                        );
+                        return self.build_full_checksum_fallback().await;
+                    }
+                    (
+                        Some(num_deleted_records),
+                        Some(num_deletion_vectors),
+                        Some(dv_histogram),
+                    )
+                }
+                None if has_dv_in_commit => {
+                    debug!(
+                        "Incremental CRC: missing DV baseline for DV-mutating commit at version {}; \
+                             falling back to full-snapshot CRC computation",
+                        self.version
+                    );
+                    return self.build_full_checksum_fallback().await;
+                }
+                None => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
 
         // Merge set_transactions: previous + commit updates (commit wins by app_id).
         let mut txn_map: HashMap<String, Transaction> = prev_checksum
@@ -2532,11 +2728,7 @@ impl PostCommit {
                         protocol,
                         snapshot.domain_metadata().values(),
                     )
-                } else if let Some(prev_snapshot) = self
-                    .table_data
-                    .as_deref()
-                    .filter(|s| s.version() == prev_version)
-                {
+                } else if let Some(prev_snapshot) = prev_snapshot {
                     let mut domain_map = prev_snapshot.domain_metadata().clone();
                     apply_domain_metadata_actions(&mut domain_map, commit_domains);
                     crate::spec::checksum::format_checksum_domain_metadata(
@@ -2549,10 +2741,12 @@ impl PostCommit {
             }
         };
 
-        Some(VersionChecksum {
+        let checksum = VersionChecksum {
             txn_id: self.data.version_checksum_txn_id(),
             table_size_bytes,
             num_files,
+            num_deleted_records_opt,
+            num_deletion_vectors_opt,
             num_metadata: 1,
             num_protocol: 1,
             in_commit_timestamp_opt: self.data.version_checksum_in_commit_timestamp(),
@@ -2560,9 +2754,19 @@ impl PostCommit {
             domain_metadata,
             metadata: metadata.clone(),
             protocol: protocol.clone(),
-            file_size_histogram: None,
+            file_size_histogram,
+            deleted_record_counts_histogram_opt,
             all_files: None,
-        })
+        };
+        if !checksum.validate_invariants() {
+            debug!(
+                "Incremental CRC: post-delta invariants failed at version {}; \
+                 falling back to full-snapshot CRC computation",
+                self.version
+            );
+            return self.build_full_checksum_fallback().await;
+        }
+        Some(checksum)
     }
 
     /// Full-snapshot fallback for CRC computation.
@@ -2824,6 +3028,7 @@ impl std::future::IntoFuture for PostCommit {
         Box::pin(async move {
             let post_commit_operation_id = Uuid::new_v4();
 
+            let replay_hint = this.table_data.as_deref().map(DeltaSnapshot::replay_hint);
             let state: Option<Arc<DeltaSnapshot>> = match DeltaSnapshot::try_new(
                 this.log_store.as_ref(),
                 DeltaSnapshotConfig {
@@ -2831,7 +3036,7 @@ impl std::future::IntoFuture for PostCommit {
                     ..Default::default()
                 },
                 Some(this.version),
-                None,
+                replay_hint.as_ref(),
             )
             .await
             {
@@ -4776,11 +4981,11 @@ mod tests {
             )
             .await?;
         let disabled_metadata = test_metadata([("delta.enableDeletionVectors", "false")]);
-        let disabled = CommitBuilder::default()
+        let _disabled = CommitBuilder::default()
             .with_actions(vec![CommitAction::Metadata(disabled_metadata)])
             .build(
                 created.snapshot,
-                log_store,
+                log_store.clone(),
                 DeltaOperation::SetTableProperties {
                     properties: HashMap::from([(
                         "delta.enableDeletionVectors".to_string(),
@@ -4789,10 +4994,9 @@ mod tests {
                 },
             )
             .await?;
-        let existing_snapshot = disabled
-            .snapshot
-            .as_ref()
-            .ok_or_else(|| DeltaError::generic("metadata update should return a snapshot"))?;
+        let existing_snapshot = Arc::new(
+            DeltaSnapshot::try_new(log_store.as_ref(), Default::default(), Some(1), None).await?,
+        );
 
         let cases = vec![
             (
@@ -4830,7 +5034,7 @@ mod tests {
             ),
             (
                 "existing deletion vector metadata update",
-                Some(existing_snapshot),
+                Some(&existing_snapshot),
                 vec![
                     CommitAction::Remove(deletion_vector_remove(&existing_add, false)),
                     CommitAction::Add(existing_add),
@@ -5431,6 +5635,8 @@ mod tests {
             txn_id: None,
             table_size_bytes: 0,
             num_files: 0,
+            num_deleted_records_opt: None,
+            num_deletion_vectors_opt: None,
             num_metadata: 1,
             num_protocol: 1,
             in_commit_timestamp_opt: None,
@@ -5439,6 +5645,7 @@ mod tests {
             metadata: metadata.clone(),
             protocol: protocol.clone(),
             file_size_histogram: None,
+            deleted_record_counts_histogram_opt: None,
             all_files: None,
         };
         store
@@ -5474,6 +5681,407 @@ mod tests {
         assert_eq!(
             checksum.domain_metadata, None,
             "must omit domainMetadata rather than synthesizing a partial list when baseline is unknown"
+        );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct CountingStore {
+        inner: Arc<dyn ObjectStore>,
+        gets: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl CountingStore {
+        fn new(inner: Arc<dyn ObjectStore>) -> Self {
+            Self {
+                inner,
+                gets: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+
+        fn clear_gets(&self) {
+            self.gets.lock().unwrap().clear();
+        }
+
+        fn get_count(&self, suffix: &str) -> usize {
+            self.gets
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.ends_with(suffix))
+                .count()
+        }
+    }
+
+    impl std::fmt::Display for CountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CountingStore({})", self.inner)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.gets.lock().unwrap().push(location.to_string());
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn incremental_checksum_maintains_histograms_and_dv_metrics_without_full_replay()
+    -> DeltaResult<()> {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let counting = Arc::new(CountingStore::new(inner));
+        let store: Arc<dyn ObjectStore> = counting.clone();
+        let log_store = test_log_store(store.clone());
+
+        let protocol = Protocol::new(
+            3,
+            7,
+            Some(vec![TableFeature::DeletionVectors]),
+            Some(vec![TableFeature::DeletionVectors]),
+        );
+        let enabled_metadata = test_metadata([("delta.enableDeletionVectors", "true")]);
+
+        // v0: CREATE TABLE with DVs enabled (0 files)
+        let v0 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(enabled_metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: "memory:///".to_string(),
+                    protocol: Box::new(protocol.clone()),
+                    metadata: Box::new(enabled_metadata.clone()),
+                },
+            )
+            .await?;
+        let crc0 = read_version_checksum(&log_store, 0).await;
+        assert_eq!(crc0.num_files, 0);
+        assert_eq!(crc0.table_size_bytes, 0);
+        assert_eq!(crc0.num_deleted_records_opt, Some(0));
+        assert_eq!(crc0.num_deletion_vectors_opt, Some(0));
+        assert_eq!(
+            crc0.deleted_record_counts_histogram_opt,
+            Some(DeletedRecordCountsHistogram::empty())
+        );
+        assert_eq!(
+            crc0.file_size_histogram,
+            Some(FileSizeHistogram::empty_default())
+        );
+
+        // v1: INSERT two files in distinct size bins (1_000 bytes -> bin 0, 10_000 bytes -> bin 1)
+        let f1 = Add {
+            path: "f1.parquet".to_string(),
+            size: 1_000,
+            stats: Some(r#"{"numRecords":100}"#.to_string()),
+            ..commit_test_add("f1.parquet")
+        };
+        let f2 = Add {
+            path: "f2.parquet".to_string(),
+            size: 10_000,
+            stats: Some(r#"{"numRecords":50}"#.to_string()),
+            ..commit_test_add("f2.parquet")
+        };
+        counting.clear_gets();
+        let v1 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Add(f1.clone()),
+                CommitAction::Add(f2.clone()),
+            ])
+            .build(v0.snapshot, log_store.clone(), append_operation())
+            .await?;
+        assert_eq!(
+            counting.get_count("00000000000000000000.json"),
+            0,
+            "v1 incremental CRC must not replay v0.json"
+        );
+        let crc1 = read_version_checksum(&log_store, 1).await;
+        assert_eq!(crc1.num_files, 2);
+        assert_eq!(crc1.table_size_bytes, 11_000);
+        assert_eq!(crc1.num_deleted_records_opt, Some(0));
+        assert_eq!(crc1.num_deletion_vectors_opt, Some(0));
+        assert_eq!(
+            crc1.deleted_record_counts_histogram_opt
+                .as_ref()
+                .map(|h| h.deleted_record_counts.clone()),
+            Some(vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        let hist1 = crc1.file_size_histogram.as_ref().unwrap();
+        assert_eq!(hist1.file_counts[0], 1);
+        assert_eq!(hist1.total_bytes[0], 1_000);
+        assert_eq!(hist1.file_counts[1], 1);
+        assert_eq!(hist1.total_bytes[1], 10_000);
+
+        // v2: DELETE with DV on f1 (cardinality = 12 -> bin 2 [10, 99])
+        let f1_dv = Add {
+            deletion_vector: Some(crate::spec::DeletionVectorDescriptor {
+                storage_type: crate::spec::StorageType::Inline,
+                path_or_inline_dv: "dv1".to_string(),
+                offset: None,
+                size_in_bytes: 10,
+                cardinality: 12,
+            }),
+            ..f1.clone()
+        };
+        counting.clear_gets();
+        let v2 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Remove(f1.clone().into_remove(10)),
+                CommitAction::Add(f1_dv.clone()),
+            ])
+            .build(
+                v1.snapshot,
+                log_store.clone(),
+                DeltaOperation::Delete { predicate: None },
+            )
+            .await?;
+        assert_eq!(counting.get_count("00000000000000000000.json"), 0);
+        assert_eq!(counting.get_count("00000000000000000001.json"), 0);
+        let crc2 = read_version_checksum(&log_store, 2).await;
+        assert_eq!(crc2.num_files, 2);
+        assert_eq!(crc2.table_size_bytes, 11_000);
+        assert_eq!(crc2.num_deleted_records_opt, Some(12));
+        assert_eq!(crc2.num_deletion_vectors_opt, Some(1));
+        assert_eq!(
+            crc2.deleted_record_counts_histogram_opt
+                .as_ref()
+                .map(|h| h.deleted_record_counts.clone()),
+            Some(vec![1, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+        );
+
+        // v3: REORG PURGE rewrites f1_dv into a 900-byte file without DV
+        let f1_purged = Add {
+            path: "f1_purged.parquet".to_string(),
+            size: 900,
+            stats: Some(r#"{"numRecords":88}"#.to_string()),
+            ..commit_test_add("f1_purged.parquet")
+        };
+        counting.clear_gets();
+        let v3 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Remove(f1_dv.into_remove(20)),
+                CommitAction::Add(f1_purged),
+            ])
+            .build(
+                v2.snapshot,
+                log_store.clone(),
+                DeltaOperation::Reorg { predicate: None },
+            )
+            .await?;
+        assert_eq!(counting.get_count("00000000000000000000.json"), 0);
+        let crc3 = read_version_checksum(&log_store, 3).await;
+        assert_eq!(crc3.num_files, 2);
+        assert_eq!(crc3.table_size_bytes, 10_900);
+        assert_eq!(crc3.num_deleted_records_opt, Some(0));
+        assert_eq!(crc3.num_deletion_vectors_opt, Some(0));
+        assert_eq!(
+            crc3.deleted_record_counts_histogram_opt
+                .as_ref()
+                .map(|h| h.deleted_record_counts.clone()),
+            Some(vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        let hist3 = crc3.file_size_histogram.as_ref().unwrap();
+        assert_eq!(hist3.file_counts[0], 1);
+        assert_eq!(hist3.total_bytes[0], 900);
+        assert_eq!(hist3.file_counts[1], 1);
+        assert_eq!(hist3.total_bytes[1], 10_000);
+
+        // v4: DeletionVectorTombstones emits auxiliary Remove without size — must stay incremental
+        counting.clear_gets();
+        let v4 = CommitBuilder::default()
+            .with_actions(vec![CommitAction::Remove(Remove {
+                path: "deletion_vector_abc.bin".to_string(),
+                data_change: false,
+                deletion_timestamp: Some(30),
+                ..Default::default()
+            })])
+            .build(
+                v3.snapshot,
+                log_store.clone(),
+                DeltaOperation::DeletionVectorTombstones {},
+            )
+            .await?;
+        assert_eq!(counting.get_count("00000000000000000000.json"), 0);
+        let crc4 = read_version_checksum(&log_store, 4).await;
+        assert_eq!(crc4.num_files, 2);
+        assert_eq!(crc4.table_size_bytes, 10_900);
+        assert_eq!(crc4.file_size_histogram, crc3.file_size_histogram);
+        assert_eq!(
+            crc4.deleted_record_counts_histogram_opt,
+            crc3.deleted_record_counts_histogram_opt
+        );
+
+        // v5: Corrupt v4.crc -> incremental commit must detect invalid baseline and fall back to full replay
+        let mut corrupt_crc = crc4;
+        corrupt_crc
+            .file_size_histogram
+            .as_mut()
+            .unwrap()
+            .file_counts[0] = 99;
+        store
+            .put(&checksum_path(4), serde_json::to_vec(&corrupt_crc)?.into())
+            .await?;
+        let f3 = Add {
+            path: "f3.parquet".to_string(),
+            size: 20_000,
+            ..commit_test_add("f3.parquet")
+        };
+        let _v5 = CommitBuilder::default()
+            .with_actions(vec![CommitAction::Add(f3)])
+            .build(v4.snapshot, log_store.clone(), append_operation())
+            .await?;
+        let crc5 = read_version_checksum(&log_store, 5).await;
+        assert!(crc5.validate_invariants());
+        assert_eq!(crc5.num_files, 3);
+        assert_eq!(crc5.table_size_bytes, 30_900);
+        assert_eq!(crc5.file_size_histogram.as_ref().unwrap().file_counts[0], 1);
+        assert_eq!(crc5.file_size_histogram.as_ref().unwrap().file_counts[1], 1);
+        assert_eq!(crc5.file_size_histogram.as_ref().unwrap().file_counts[2], 1);
+        assert_eq!(
+            crc5.deleted_record_counts_histogram_opt
+                .as_ref()
+                .map(|h| h.deleted_record_counts.clone()),
+            Some(vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enabling_dvs_later_populates_dv_metrics_incrementally_without_replay()
+    -> DeltaResult<()> {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let counting = Arc::new(CountingStore::new(inner));
+        let store: Arc<dyn ObjectStore> = counting.clone();
+        let log_store = test_log_store(store);
+
+        let plain_protocol = Protocol::new(1, 2, None, None);
+        let plain_metadata = test_metadata([]);
+        let f1 = Add {
+            path: "f1.parquet".to_string(),
+            size: 512,
+            ..commit_test_add("f1.parquet")
+        };
+        let v0 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(plain_protocol.clone()),
+                CommitAction::Metadata(plain_metadata.clone()),
+                CommitAction::Add(f1),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: "memory:///".to_string(),
+                    protocol: Box::new(plain_protocol),
+                    metadata: Box::new(plain_metadata),
+                },
+            )
+            .await?;
+        let crc0 = read_version_checksum(&log_store, 0).await;
+        assert_eq!(crc0.num_deleted_records_opt, None);
+        assert_eq!(crc0.num_deletion_vectors_opt, None);
+        assert_eq!(crc0.deleted_record_counts_histogram_opt, None);
+
+        // Enable deletionVectors via protocol + metadata upgrade
+        let dv_protocol = Protocol::new(
+            3,
+            7,
+            Some(vec![TableFeature::DeletionVectors]),
+            Some(vec![TableFeature::DeletionVectors]),
+        );
+        let dv_metadata = test_metadata([("delta.enableDeletionVectors", "true")]);
+        counting.clear_gets();
+        let _v1 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(dv_protocol),
+                CommitAction::Metadata(dv_metadata),
+            ])
+            .build(
+                v0.snapshot,
+                log_store.clone(),
+                DeltaOperation::SetTableProperties {
+                    properties: HashMap::from([(
+                        "delta.enableDeletionVectors".to_string(),
+                        "true".to_string(),
+                    )]),
+                },
+            )
+            .await?;
+        assert_eq!(
+            counting.get_count("00000000000000000000.json"),
+            0,
+            "enabling DVs on a non-DV table should derive zero-DV baseline incrementally"
+        );
+        let crc1 = read_version_checksum(&log_store, 1).await;
+        assert_eq!(crc1.num_deleted_records_opt, Some(0));
+        assert_eq!(crc1.num_deletion_vectors_opt, Some(0));
+        assert_eq!(
+            crc1.deleted_record_counts_histogram_opt
+                .as_ref()
+                .map(|h| h.deleted_record_counts.clone()),
+            Some(vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         );
         Ok(())
     }

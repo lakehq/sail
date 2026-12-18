@@ -29,6 +29,10 @@ impl Format {
             options: HashMap::new(),
         }
     }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
 }
 // SPDX-SnippetEnd
 
@@ -88,6 +92,10 @@ impl Metadata {
 
     pub fn created_time(&self) -> Option<i64> {
         self.created_time
+    }
+
+    pub fn format(&self) -> &Format {
+        &self.format
     }
 
     pub fn configuration(&self) -> &HashMap<String, String> {

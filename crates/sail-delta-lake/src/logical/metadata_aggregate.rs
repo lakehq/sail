@@ -162,7 +162,15 @@ fn metadata_file_indices(
     session: &dyn Session,
 ) -> Result<Option<Vec<usize>>> {
     let snapshot = source.snapshot();
-    if !snapshot.load_config().require_files || !has_partition_filters(scan, source) {
+    if !has_partition_filters(scan, source) {
+        return Ok(None);
+    }
+    if !snapshot.load_config().require_files {
+        if snapshot.num_files_if_known() == Some(0)
+            && snapshot.table_size_bytes_if_known() == Some(0)
+        {
+            return Ok(Some(Vec::new()));
+        }
         return Ok(None);
     }
     let indices = match source.file_selection() {
@@ -339,6 +347,13 @@ fn rewrite_metadata_grouping(
                 schema: Arc::clone(&weighted_schema),
             }),
         }
+    } else if source.snapshot().num_files_if_known() == Some(0)
+        && source.snapshot().table_size_bytes_if_known() == Some(0)
+    {
+        LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::clone(&weighted_schema),
+        })
     } else {
         let metadata_source = DeltaMetadataAggregateSource {
             table: source.clone(),

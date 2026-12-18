@@ -368,6 +368,20 @@ pub(crate) async fn plan_delta_scan(
             let include_stats = pruning_expr
                 .as_ref()
                 .is_some_and(|expr| predicate_requires_stats(expr, &table_partition_cols));
+            let has_pruning_expr = pruning_expr.is_some();
+            let _ = snapshot.load_validated_checksum(log_store.as_ref()).await;
+            let output_statistics = snapshot
+                .datafusion_table_statistics()
+                .map(|statistics| {
+                    map_statistics_to_schema(&statistics, &stats_source_schema, &logical_schema)
+                })
+                .map(|statistics| {
+                    if has_row_filter || limit.is_some() || has_pruning_expr {
+                        statistics.to_inexact()
+                    } else {
+                        statistics
+                    }
+                });
             (
                 build_replayed_adds_input(
                     session,
@@ -378,7 +392,7 @@ pub(crate) async fn plan_delta_scan(
                     include_stats,
                 )
                 .await?,
-                None,
+                output_statistics,
             )
         }
     };

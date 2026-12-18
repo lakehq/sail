@@ -1,0 +1,578 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# ruff: noqa: S608
+
+from __future__ import annotations
+
+import bisect
+import json
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from pyspark.sql import Row
+
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.tests._dev.spark.delta.utils import _table_name
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+# Delta-Spark 4.5.0 FileSizeHistogramUtils.DEFAULT_BINS (95 boundaries).
+_KB = 1024
+_MB = 1024 * _KB
+_GB = 1024 * _MB
+_DEFAULT_FILE_SIZE_BIN_BOUNDARIES: list[int] = [
+    0,
+    # Power of 2 till 4 MB
+    8 * _KB,
+    16 * _KB,
+    32 * _KB,
+    64 * _KB,
+    128 * _KB,
+    256 * _KB,
+    512 * _KB,
+    1 * _MB,
+    2 * _MB,
+    4 * _MB,
+    # 4 MB jumps till 40 MB
+    8 * _MB,
+    12 * _MB,
+    16 * _MB,
+    20 * _MB,
+    24 * _MB,
+    28 * _MB,
+    32 * _MB,
+    36 * _MB,
+    40 * _MB,
+    # 8 MB jumps till 120 MB
+    48 * _MB,
+    56 * _MB,
+    64 * _MB,
+    72 * _MB,
+    80 * _MB,
+    88 * _MB,
+    96 * _MB,
+    104 * _MB,
+    112 * _MB,
+    120 * _MB,
+    # 4 MB jumps till 144 MB
+    124 * _MB,
+    128 * _MB,
+    132 * _MB,
+    136 * _MB,
+    140 * _MB,
+    144 * _MB,
+    # 16 MB jumps till 576 MB
+    160 * _MB,
+    176 * _MB,
+    192 * _MB,
+    208 * _MB,
+    224 * _MB,
+    240 * _MB,
+    256 * _MB,
+    272 * _MB,
+    288 * _MB,
+    304 * _MB,
+    320 * _MB,
+    336 * _MB,
+    352 * _MB,
+    368 * _MB,
+    384 * _MB,
+    400 * _MB,
+    416 * _MB,
+    432 * _MB,
+    448 * _MB,
+    464 * _MB,
+    480 * _MB,
+    496 * _MB,
+    512 * _MB,
+    528 * _MB,
+    544 * _MB,
+    560 * _MB,
+    576 * _MB,
+    # 64 MB jumps till 1408 MB
+    640 * _MB,
+    704 * _MB,
+    768 * _MB,
+    832 * _MB,
+    896 * _MB,
+    960 * _MB,
+    1024 * _MB,
+    1088 * _MB,
+    1152 * _MB,
+    1216 * _MB,
+    1280 * _MB,
+    1344 * _MB,
+    1408 * _MB,
+    # 128 MB jumps till 2 GB
+    1536 * _MB,
+    1664 * _MB,
+    1792 * _MB,
+    1920 * _MB,
+    2048 * _MB,
+    # 256 MB jumps till 4 GB
+    2304 * _MB,
+    2560 * _MB,
+    2816 * _MB,
+    3072 * _MB,
+    3328 * _MB,
+    3584 * _MB,
+    3840 * _MB,
+    4 * _GB,
+    # Power of 2 till 256 GB
+    8 * _GB,
+    16 * _GB,
+    32 * _GB,
+    64 * _GB,
+    128 * _GB,
+    256 * _GB,
+]
+
+_DELETED_RECORD_COUNT_BIN_BOUNDARIES: list[int] = [
+    0,
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    2_147_483_647,
+]
+
+
+def _crc_path(table_path: Path, version: int) -> Path:
+    return table_path / "_delta_log" / f"{version:020d}.crc"
+
+
+def _read_crc(table_path: Path, version: int) -> dict[str, Any]:
+    path = _crc_path(table_path, version)
+    assert path.exists(), f"missing checksum file {path}"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _latest_version(table_path: Path) -> int:
+    versions = [int(path.stem) for path in (table_path / "_delta_log").glob("*.json") if path.stem.isdigit()]
+    assert versions, f"no commit json files under {table_path / '_delta_log'}"
+    return max(versions)
+
+
+def _active_adds_at_version(table_path: Path, target_version: int) -> list[dict[str, Any]]:
+    def _key(action: dict[str, Any]) -> tuple[str, tuple[str, str, int | None] | None]:
+        dv = action.get("deletionVector")
+        if dv is None:
+            return action["path"], None
+        return action["path"], (dv["storageType"], dv["pathOrInlineDv"], dv.get("offset"))
+
+    active: dict[tuple[str, tuple[str, str, int | None] | None], dict[str, Any]] = {}
+    for version in range(target_version + 1):
+        commit_file = table_path / "_delta_log" / f"{version:020d}.json"
+        assert commit_file.exists(), f"missing commit file {commit_file}"
+        for line in commit_file.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            action = json.loads(line)
+            if "remove" in action:
+                active.pop(_key(action["remove"]), None)
+            elif "add" in action:
+                active[_key(action["add"])] = action["add"]
+    return list(active.values())
+
+
+def _expected_file_size_histogram(adds: list[dict[str, Any]]) -> dict[str, list[int]]:
+    counts = [0] * len(_DEFAULT_FILE_SIZE_BIN_BOUNDARIES)
+    total_bytes = [0] * len(_DEFAULT_FILE_SIZE_BIN_BOUNDARIES)
+    for add in adds:
+        size = add["size"]
+        idx = bisect.bisect_right(_DEFAULT_FILE_SIZE_BIN_BOUNDARIES, size) - 1
+        assert 0 <= idx < len(_DEFAULT_FILE_SIZE_BIN_BOUNDARIES)
+        counts[idx] += 1
+        total_bytes[idx] += size
+    return {
+        "sortedBinBoundaries": _DEFAULT_FILE_SIZE_BIN_BOUNDARIES,
+        "fileCounts": counts,
+        "totalBytes": total_bytes,
+    }
+
+
+def _expected_deleted_record_counts_histogram(adds: list[dict[str, Any]]) -> dict[str, list[int]]:
+    counts = [0] * len(_DELETED_RECORD_COUNT_BIN_BOUNDARIES)
+    for add in adds:
+        dv = add.get("deletionVector")
+        deleted = dv["cardinality"] if dv is not None else 0
+        idx = bisect.bisect_right(_DELETED_RECORD_COUNT_BIN_BOUNDARIES, deleted) - 1
+        assert 0 <= idx < len(_DELETED_RECORD_COUNT_BIN_BOUNDARIES)
+        counts[idx] += 1
+    return {"deletedRecordCounts": counts}
+
+
+def _assert_crc_matches_active_adds(
+    table_path: Path,
+    version: int,
+    *,
+    expect_dv_fields: bool,
+) -> dict[str, Any]:
+    crc = _read_crc(table_path, version)
+    adds = _active_adds_at_version(table_path, version)
+
+    assert crc["numFiles"] == len(adds)
+    assert crc["tableSizeBytes"] == sum(add["size"] for add in adds)
+    assert crc["numMetadata"] == 1
+    assert crc["numProtocol"] == 1
+    assert crc["fileSizeHistogram"] == _expected_file_size_histogram(adds)
+
+    if expect_dv_fields:
+        expected_dvs = sum(1 for add in adds if add.get("deletionVector") is not None)
+        expected_deleted = sum(
+            add["deletionVector"]["cardinality"] for add in adds if add.get("deletionVector") is not None
+        )
+        assert crc["numDeletionVectorsOpt"] == expected_dvs
+        assert crc["numDeletedRecordsOpt"] == expected_deleted
+        assert crc["deletedRecordCountsHistogramOpt"] == _expected_deleted_record_counts_histogram(adds)
+    else:
+        assert "numDeletionVectorsOpt" not in crc
+        assert "numDeletedRecordsOpt" not in crc
+        assert "deletedRecordCountsHistogramOpt" not in crc
+
+    return crc
+
+
+def test_crc_file_size_histogram_across_commit_paths(spark, tmp_path: Path) -> None:
+    table_name = _table_name("crc_plain")
+    shallow_name = _table_name("crc_shallow_clone")
+    table_path = tmp_path / "plain_table"
+    shallow_path = tmp_path / "shallow_clone"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table_name} (id INT, payload STRING) USING delta "
+            f"LOCATION '{escape_sql_string_literal(str(table_path))}'"
+        )
+        _assert_crc_matches_active_adds(table_path, 0, expect_dv_fields=False)
+
+        # v1: small file (< 8KB -> bin 0)
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b')")
+        _assert_crc_matches_active_adds(table_path, 1, expect_dv_fields=False)
+
+        # v2: larger file (> 8KB -> bin >= 1) to verify multi-bin histogram accounting
+        spark.range(0, 600).selectExpr(
+            "CAST(id + 10 AS INT) AS id",
+            "REPEAT(CAST(id AS STRING), 40) AS payload",
+        ).coalesce(1).write.format("delta").mode("append").save(str(table_path))
+        crc_v2 = _assert_crc_matches_active_adds(table_path, 2, expect_dv_fields=False)
+        assert any(count > 0 for count in crc_v2["fileSizeHistogram"]["fileCounts"][1:])
+
+        # v3: UPDATE (copy-on-write)
+        spark.sql(f"UPDATE {table_name} SET payload = 'updated' WHERE id = 1")
+        _assert_crc_matches_active_adds(table_path, 3, expect_dv_fields=False)
+
+        # v4: DELETE (copy-on-write)
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 2")
+        _assert_crc_matches_active_adds(table_path, 4, expect_dv_fields=False)
+
+        # v5: MERGE (copy-on-write)
+        spark.sql(
+            f"""
+            MERGE INTO {table_name} AS target
+            USING (SELECT 1 AS id, 'merged' AS payload UNION ALL SELECT 9999 AS id, 'new' AS payload) AS source
+            ON target.id = source.id
+            WHEN MATCHED THEN UPDATE SET payload = source.payload
+            WHEN NOT MATCHED THEN INSERT (id, payload) VALUES (source.id, source.payload)
+            """
+        )
+        _assert_crc_matches_active_adds(table_path, 5, expect_dv_fields=False)
+
+        # v6: OPTIMIZE compacts multiple files
+        spark.sql(f"OPTIMIZE {table_name}")
+        _assert_crc_matches_active_adds(table_path, 6, expect_dv_fields=False)
+
+        # v7: ALTER TABLE SET TBLPROPERTIES (metadata-only commit)
+        spark.sql(f"ALTER TABLE {table_name} SET TBLPROPERTIES ('custom.key' = 'v7')")
+        crc_v7 = _assert_crc_matches_active_adds(table_path, 7, expect_dv_fields=False)
+        assert crc_v7["metadata"]["configuration"]["custom.key"] == "v7"
+
+        # v8: RESTORE TABLE TO VERSION AS OF 1
+        spark.sql(f"RESTORE TABLE {table_name} TO VERSION AS OF 1")
+        crc_v8 = _assert_crc_matches_active_adds(table_path, 8, expect_dv_fields=False)
+        assert crc_v8["numFiles"] == _read_crc(table_path, 1)["numFiles"]
+        assert crc_v8["tableSizeBytes"] == _read_crc(table_path, 1)["tableSizeBytes"]
+        assert crc_v8["fileSizeHistogram"] == _read_crc(table_path, 1)["fileSizeHistogram"]
+
+        # v9: INSERT OVERWRITE
+        spark.sql(f"INSERT OVERWRITE {table_name} VALUES (42, 'only')")
+        crc_v9 = _assert_crc_matches_active_adds(table_path, 9, expect_dv_fields=False)
+        assert crc_v9["numFiles"] == 1
+
+        # SHALLOW CLONE produces a valid v0 .crc file.
+        spark.sql(
+            f"CREATE TABLE {shallow_name} SHALLOW CLONE {table_name} "
+            f"LOCATION '{escape_sql_string_literal(str(shallow_path))}'"
+        )
+        _assert_crc_matches_active_adds(shallow_path, 0, expect_dv_fields=False)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {shallow_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_crc_dv_metrics_and_histogram_full_lifecycle(spark, tmp_path: Path) -> None:
+    table_name = _table_name("crc_dv_lifecycle")
+    table_path = tmp_path / "dv_table"
+    try:
+        # v0: CREATE TABLE with DVs enabled
+        spark.sql(
+            f"""
+            CREATE TABLE {table_name} (id INT, grp STRING) USING delta
+            LOCATION '{escape_sql_string_literal(str(table_path))}'
+            TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')
+            """
+        )
+        crc_v0 = _assert_crc_matches_active_adds(table_path, 0, expect_dv_fields=True)
+        assert crc_v0["numDeletionVectorsOpt"] == 0
+        assert crc_v0["numDeletedRecordsOpt"] == 0
+        assert crc_v0["deletedRecordCountsHistogramOpt"] == {"deletedRecordCounts": [0] * 10}
+
+        # v1 & v2: INSERT two separate files (10 rows in grp='a', 20 rows in grp='b')
+        spark.range(0, 10).selectExpr("CAST(id AS INT) AS id", "'a' AS grp").coalesce(1).write.format("delta").mode(
+            "append"
+        ).save(str(table_path))
+        spark.range(100, 120).selectExpr("CAST(id AS INT) AS id", "'b' AS grp").coalesce(1).write.format("delta").mode(
+            "append"
+        ).save(str(table_path))
+        crc_v2 = _assert_crc_matches_active_adds(table_path, 2, expect_dv_fields=True)
+        assert crc_v2["numFiles"] == 2
+        assert crc_v2["numDeletionVectorsOpt"] == 0
+        assert crc_v2["numDeletedRecordsOpt"] == 0
+        assert crc_v2["deletedRecordCountsHistogramOpt"]["deletedRecordCounts"] == [2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+        # v3: DELETE 1 row from file 1 -> bin 1 ([1, 9])
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 0")
+        crc_v3 = _assert_crc_matches_active_adds(table_path, 3, expect_dv_fields=True)
+        assert crc_v3["numDeletionVectorsOpt"] == 1
+        assert crc_v3["numDeletedRecordsOpt"] == 1
+        assert crc_v3["deletedRecordCountsHistogramOpt"]["deletedRecordCounts"] == [1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+
+        # v4: DELETE 12 rows from file 2 -> bin 2 ([10, 99])
+        spark.sql(f"DELETE FROM {table_name} WHERE id >= 100 AND id < 112")
+        crc_v4 = _assert_crc_matches_active_adds(table_path, 4, expect_dv_fields=True)
+        assert crc_v4["numDeletionVectorsOpt"] == 2
+        assert crc_v4["numDeletedRecordsOpt"] == 13
+        assert crc_v4["deletedRecordCountsHistogramOpt"]["deletedRecordCounts"] == [0, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+
+        # v5: UPDATE 1 row in file 1 with DV (deletes 1 more row in file 1 + writes a new file)
+        spark.sql(f"UPDATE {table_name} SET grp = 'a2' WHERE id = 1")
+        crc_v5 = _assert_crc_matches_active_adds(table_path, _latest_version(table_path), expect_dv_fields=True)
+        assert crc_v5["numDeletionVectorsOpt"] == 2
+        assert crc_v5["numDeletedRecordsOpt"] == 14
+
+        # v6: MERGE updating 1 row in file 2 + inserting a new row
+        spark.sql(
+            f"""
+            MERGE INTO {table_name} AS t
+            USING (SELECT 112 AS id, 'b2' AS grp UNION ALL SELECT 999 AS id, 'c' AS grp) AS s
+            ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET grp = s.grp
+            WHEN NOT MATCHED THEN INSERT (id, grp) VALUES (s.id, s.grp)
+            """
+        )
+        crc_after_merge = _assert_crc_matches_active_adds(
+            table_path, _latest_version(table_path), expect_dv_fields=True
+        )
+        assert crc_after_merge["numDeletionVectorsOpt"] == 2
+        assert crc_after_merge["numDeletedRecordsOpt"] == 15
+
+        # REORG TABLE ... APPLY (PURGE) removes all DVs; table still has DVs enabled so DV stats stay at 0.
+        spark.sql(f"REORG TABLE {table_name} APPLY (PURGE)")
+        v_reorg = _latest_version(table_path)
+        crc_reorg = _assert_crc_matches_active_adds(table_path, v_reorg, expect_dv_fields=True)
+        assert crc_reorg["numDeletionVectorsOpt"] == 0
+        assert crc_reorg["numDeletedRecordsOpt"] == 0
+        assert crc_reorg["deletedRecordCountsHistogramOpt"]["deletedRecordCounts"] == [
+            crc_reorg["numFiles"],
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+
+        # Disabling DV writes while deletionVectors feature remains in protocol preserves DV metrics
+        # (matching Delta-Spark 4.5.0 computeDVMetricsWhenDVsNotWritable).
+        spark.sql(f"ALTER TABLE {table_name} SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'false')")
+        _assert_crc_matches_active_adds(table_path, _latest_version(table_path), expect_dv_fields=True)
+
+        # Dropping deletionVectors feature removes DV readability and omits DV metrics from .crc.
+        spark.sql(f"ALTER TABLE {table_name} DROP FEATURE deletionVectors")
+        _assert_crc_matches_active_adds(table_path, _latest_version(table_path), expect_dv_fields=False)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_crc_enabling_deletion_vectors_later_populates_dv_metrics(spark, tmp_path: Path) -> None:
+    table_name = _table_name("crc_enable_dv_later")
+    table_path = tmp_path / "enable_dv_later"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table_name} (id INT) USING delta LOCATION '{escape_sql_string_literal(str(table_path))}'"
+        )
+        spark.range(0, 5).selectExpr("CAST(id AS INT) AS id").coalesce(1).write.format("delta").mode("append").save(
+            str(table_path)
+        )
+        spark.range(10, 15).selectExpr("CAST(id AS INT) AS id").coalesce(1).write.format("delta").mode("append").save(
+            str(table_path)
+        )
+        _assert_crc_matches_active_adds(table_path, 0, expect_dv_fields=False)
+        _assert_crc_matches_active_adds(table_path, 1, expect_dv_fields=False)
+        _assert_crc_matches_active_adds(table_path, 2, expect_dv_fields=False)
+
+        # Enable DVs on existing 2-file table -> immediately emits zero-DV metrics & [2, 0, ...] histogram.
+        spark.sql(f"ALTER TABLE {table_name} SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')")
+        crc_v3 = _assert_crc_matches_active_adds(table_path, 3, expect_dv_fields=True)
+        assert crc_v3["numFiles"] == 2
+        assert crc_v3["numDeletionVectorsOpt"] == 0
+        assert crc_v3["numDeletedRecordsOpt"] == 0
+        assert crc_v3["deletedRecordCountsHistogramOpt"]["deletedRecordCounts"] == [2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+        # Delete 2 rows from file 1 -> updates incrementally to [1, 1, 0, ...].
+        spark.sql(f"DELETE FROM {table_name} WHERE id IN (0, 1)")
+        crc_v4 = _assert_crc_matches_active_adds(table_path, 4, expect_dv_fields=True)
+        assert crc_v4["numDeletionVectorsOpt"] == 1
+        assert crc_v4["numDeletedRecordsOpt"] == 2
+        assert crc_v4["deletedRecordCountsHistogramOpt"]["deletedRecordCounts"] == [1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_crc_respects_write_checksum_disabled(spark, tmp_path: Path) -> None:
+    table_name = _table_name("crc_disabled")
+    table_path = tmp_path / "crc_disabled"
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {table_name} (id INT) USING delta
+            LOCATION '{escape_sql_string_literal(str(table_path))}'
+            TBLPROPERTIES ('delta.writeChecksumFile.enabled' = 'false')
+            """
+        )
+        spark.sql(f"INSERT INTO {table_name} VALUES (1), (2), (3)")
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 2")
+
+        assert list((table_path / "_delta_log").glob("*.crc")) == []
+        detail = spark.sql(f"DESCRIBE DETAIL {table_name}").first()
+        assert detail.numFiles == 1
+        assert detail.sizeInBytes > 0
+        assert [row.id for row in spark.sql(f"SELECT id FROM {table_name} ORDER BY id").collect()] == [1, 3]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_crc_reuse_for_empty_table_metadata_as_data_and_detail(spark, tmp_path: Path) -> None:
+    table_name = _table_name("crc_empty_fastpath")
+    table_path = tmp_path / "empty_fastpath"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table_name} (id INT, part STRING) USING delta PARTITIONED BY (part) "
+            f"LOCATION '{escape_sql_string_literal(str(table_path))}'"
+        )
+        _assert_crc_matches_active_adds(table_path, 0, expect_dv_fields=False)
+
+        detail = spark.sql(f"DESCRIBE DETAIL {table_name}").first()
+        assert detail.numFiles == 0
+        assert detail.sizeInBytes == 0
+
+        df = spark.read.format("delta").option("metadataAsDataRead", "true").load(str(table_path))
+        assert df.isEmpty() is True
+        assert df.select().limit(1).collect() == []
+        assert df.selectExpr("COUNT(*) AS cnt", "MIN(id) AS mn", "MAX(id) AS mx").collect() == [
+            Row(cnt=0, mn=None, mx=None)
+        ]
+        assert df.groupBy("part").count().collect() == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+@pytest.mark.parametrize(
+    "tamper_mode",
+    [
+        "missing",
+        "corrupt_json",
+        "negative_num_files",
+        "histogram_mismatch",
+        "stale_metadata",
+        "legacy_histogram_opt",
+        "with_all_files",
+    ],
+)
+def test_crc_fallback_and_legacy_compatibility(spark, tmp_path: Path, tamper_mode: str) -> None:
+    table_name = _table_name(f"crc_{tamper_mode}")
+    table_path = tmp_path / f"table_{tamper_mode}"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table_name} (id INT) USING delta LOCATION '{escape_sql_string_literal(str(table_path))}'"
+        )
+        spark.sql(f"INSERT INTO {table_name} VALUES (1), (2)")
+
+        crc_file = _crc_path(table_path, 1)
+        original_crc = _read_crc(table_path, 1)
+        expected_adds = _active_adds_at_version(table_path, 1)
+        expected_files = len(expected_adds)
+        expected_size = sum(add["size"] for add in expected_adds)
+
+        if tamper_mode == "missing":
+            crc_file.unlink()
+        elif tamper_mode == "corrupt_json":
+            crc_file.write_text("{truncated json", encoding="utf-8")
+        elif tamper_mode == "negative_num_files":
+            bad = dict(original_crc)
+            bad["numFiles"] = -1
+            crc_file.write_text(json.dumps(bad), encoding="utf-8")
+        elif tamper_mode == "histogram_mismatch":
+            bad = dict(original_crc)
+            bad_hist = dict(original_crc["fileSizeHistogram"])
+            bad_hist["fileCounts"] = [99, *bad_hist["fileCounts"][1:]]
+            bad["fileSizeHistogram"] = bad_hist
+            crc_file.write_text(json.dumps(bad), encoding="utf-8")
+        elif tamper_mode == "stale_metadata":
+            bad = dict(original_crc)
+            bad_meta = dict(original_crc["metadata"])
+            bad_meta["description"] = "stale-description"
+            bad["metadata"] = bad_meta
+            bad["numFiles"] = 999
+            bad["tableSizeBytes"] = 999_999
+            crc_file.write_text(json.dumps(bad), encoding="utf-8")
+        elif tamper_mode == "legacy_histogram_opt":
+            legacy = dict(original_crc)
+            legacy["histogramOpt"] = legacy.pop("fileSizeHistogram")
+            crc_file.write_text(json.dumps(legacy), encoding="utf-8")
+        elif tamper_mode == "with_all_files":
+            enriched = dict(original_crc)
+            enriched["allFiles"] = expected_adds
+            crc_file.write_text(json.dumps(enriched), encoding="utf-8")
+
+        # DESCRIBE DETAIL must always reflect true table state (never corrupted/stale CRC values).
+        detail = spark.sql(f"DESCRIBE DETAIL {table_name}").first()
+        assert detail.numFiles == expected_files
+        assert detail.sizeInBytes == expected_size
+        assert detail.description != "stale-description"
+
+        # Both eager and metadataAsDataRead scans must return exact rows.
+        for metadata_as_data in ("false", "true"):
+            rows = (
+                spark.read.format("delta")
+                .option("metadataAsDataRead", metadata_as_data)
+                .load(str(table_path))
+                .orderBy("id")
+                .collect()
+            )
+            assert [row.id for row in rows] == [1, 2]
+
+        # Subsequent commit must fall back safely (or reuse legacy/valid CRC) and emit a valid v2 .crc.
+        spark.sql(f"INSERT INTO {table_name} VALUES (3)")
+        crc_v2 = _assert_crc_matches_active_adds(table_path, 2, expect_dv_fields=False)
+        assert crc_v2["numFiles"] == expected_files + 1
+        assert [row.id for row in spark.sql(f"SELECT id FROM {table_name} ORDER BY id").collect()] == [1, 2, 3]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
