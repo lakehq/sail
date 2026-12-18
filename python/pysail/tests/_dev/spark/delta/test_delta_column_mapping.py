@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
@@ -922,3 +923,119 @@ def test_reads_reject_incomplete_column_mapping(spark, tmp_path, missing):
                 spark.table(identifier).collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+@pytest.mark.parametrize("mode", ["name", "id"])
+@pytest.mark.parametrize("access", ["path", "catalog"])
+def test_union_drop_and_aggregate_with_column_mapping(
+    spark: SparkSession,
+    tmp_path: Path,
+    mode: str,
+    access: str,
+) -> None:
+    base = tmp_path / f"union_drop_{mode}_{access}"
+    table_name = f"cm_union_drop_{mode}_{access}"
+    spark.sql(
+        f"CREATE TABLE {table_name} ("
+        f"id STRING COMMENT 'row identifier', "
+        f"ts TIMESTAMP, "
+        f"s STRUCT<a: INT, b: STRING>"
+        f") USING delta LOCATION '{escape_sql_string_literal(str(base))}' "
+        f"TBLPROPERTIES ('delta.columnMapping.mode' = '{mode}')"
+    ).collect()
+    try:
+        spark.sql(
+            f"INSERT INTO {table_name} VALUES "  # noqa: S608
+            "('a', TIMESTAMP '2026-10-01 00:00:00', named_struct('a', 1, 'b', 'x'))"
+        ).collect()
+        table = spark.read.format("delta").load(str(base)) if access == "path" else spark.table(table_name)
+        other = spark.createDataFrame(
+            [("b", None, None)],
+            "id string, ts timestamp, s struct<a: int, b: string>",
+        )
+        expected_rows = [
+            Row(id="a", ts=datetime.datetime(2026, 10, 1, 0, 0), s=Row(a=1, b="x")),  # noqa: DTZ001
+            Row(id="b", ts=None, s=None),
+        ]
+
+        unioned = table.withColumn("flag", F.lit(1)).unionByName(other.withColumn("flag", F.lit(1)))
+        assert unioned.select("id", "ts", "s").distinct().orderBy("id").collect() == expected_rows
+        assert unioned.drop("flag").distinct().orderBy("id").collect() == expected_rows
+        assert unioned.drop("flag").groupBy("id", "ts", "s").count().orderBy("id").collect() == [
+            Row(id="a", ts=datetime.datetime(2026, 10, 1, 0, 0), s=Row(a=1, b="x"), count=1),  # noqa: DTZ001
+            Row(id="b", ts=None, s=None, count=1),
+        ]
+
+        reversed_union = other.withColumn("flag", F.lit(1)).unionByName(table.withColumn("flag", F.lit(1)))
+        assert reversed_union.drop("flag").distinct().orderBy("id").collect() == expected_rows
+
+        positional_union = table.withColumn("flag", F.lit(1)).union(other.withColumn("flag", F.lit(1)))
+        assert positional_union.drop("flag").distinct().orderBy("id").collect() == expected_rows
+
+        assert table.unionByName(other).drop("ts", "s").distinct().orderBy("id").collect() == [
+            Row(id="a"),
+            Row(id="b"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
+
+
+def test_union_with_pruned_empty_column_mapped_branch_and_aggregate(
+    spark: SparkSession,
+    tmp_path: Path,
+) -> None:
+    base = tmp_path / "union_empty_branch_cm"
+    table_name = "cm_union_empty_branch"
+    spark.sql(
+        f"CREATE TABLE {table_name} (id STRING NOT NULL COMMENT 'id comment', n INT) "
+        f"USING delta LOCATION '{escape_sql_string_literal(str(base))}' "
+        "TBLPROPERTIES ('delta.columnMapping.mode' = 'name')"
+    ).collect()
+    try:
+        spark.sql("INSERT INTO cm_union_empty_branch VALUES ('a', 1)").collect()
+        table = spark.read.format("delta").load(str(base))
+        other1 = spark.createDataFrame([("b", 2)], "id string, n int")
+        other2 = spark.createDataFrame([("c", 3)], "id string, n int")
+
+        # Contradictory filter pushed down after drop prunes the column-mapped branch on pass 2.
+        pushed = (
+            table.filter("id = 'a'")
+            .withColumn("flag", F.lit(1))
+            .unionByName(other1.withColumn("flag", F.lit(1)))
+            .unionByName(other2.withColumn("flag", F.lit(1)))
+            .drop("flag")
+            .filter("id = 'c'")
+        )
+        assert pushed.distinct().collect() == [Row(id="c", n=3)]
+        assert pushed.groupBy("id").count().collect() == [Row(id="c", count=1)]
+
+        # Explicit empty column-mapped branch in 3-way unionByName and positional union.
+        for candidate in (
+            table.limit(0).unionByName(other1).unionByName(other2),
+            other1.unionByName(table.filter("1 = 0")).unionByName(other2),
+            table.limit(0).union(other1).union(other2),
+            table.limit(0).unionByName(other1).filter("1 = 1").unionByName(other2),
+        ):
+            assert candidate.distinct().orderBy("id").collect() == [Row(id="b", n=2), Row(id="c", n=3)]
+            assert candidate.groupBy("id").count().orderBy("id").collect() == [
+                Row(id="b", count=1),
+                Row(id="c", count=1),
+            ]
+
+        # LeftJoin with an empty column-mapped right side beneath a union + aggregate.
+        left = spark.createDataFrame([("a", "left_x")], "k string, lval string")
+        other_joined = spark.createDataFrame(
+            [("b", "other_x", "b_id", 2)],
+            "k string, lval string, id string, n int",
+        )
+        joined_union = left.join(table.limit(0), left["k"] == table["id"], "left").unionByName(other_joined)
+        assert joined_union.distinct().orderBy("k").collect() == [
+            Row(k="a", lval="left_x", id=None, n=None),
+            Row(k="b", lval="other_x", id="b_id", n=2),
+        ]
+        assert joined_union.groupBy("k").count().orderBy("k").collect() == [
+            Row(k="a", count=1),
+            Row(k="b", count=1),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
