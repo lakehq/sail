@@ -37,7 +37,7 @@ impl PlanResolver<'_> {
             }
             _ => {
                 let qualifier = target
-                    .map(|x| self.resolve_table_reference(&x))
+                    .map(|x| self.resolve_wildcard_qualifier(&x, schema, state))
                     .transpose()?;
                 let options = self
                     .resolve_wildcard_options(wildcard_options, schema, state)
@@ -52,6 +52,51 @@ impl PlanResolver<'_> {
                 ))
             }
         }
+    }
+
+    fn resolve_wildcard_qualifier(
+        &self,
+        name: &spec::ObjectName,
+        schema: &DFSchemaRef,
+        state: &PlanResolverState,
+    ) -> PlanResult<datafusion_common::TableReference> {
+        let parts: Vec<String> = name
+            .parts()
+            .iter()
+            .map(|p| p.as_ref().to_string())
+            .collect();
+        if let Some(matched) = schema
+            .iter()
+            .filter_map(|(qualifier, _)| qualifier)
+            .find(|qualifier| {
+                state.is_multipart_relation(qualifier)
+                    && qualifier_matches(
+                        Some(&parts),
+                        Some(qualifier),
+                        self.config.case_sensitive,
+                        state,
+                    )
+            })
+            .or_else(|| {
+                state.get_outer_query_schema().and_then(|outer_schema| {
+                    outer_schema
+                        .iter()
+                        .filter_map(|(qualifier, _)| qualifier)
+                        .find(|qualifier| {
+                            state.is_multipart_relation(qualifier)
+                                && qualifier_matches(
+                                    Some(&parts),
+                                    Some(qualifier),
+                                    self.config.case_sensitive,
+                                    state,
+                                )
+                        })
+                })
+            })
+        {
+            return Ok(matched.clone());
+        }
+        self.resolve_table_reference(name)
     }
 
     fn resolve_wildcard_or_nested_field_wildcard(
@@ -105,7 +150,7 @@ impl PlanResolver<'_> {
                         vec!["*".to_string()],
                         #[expect(deprecated)]
                         expr::Expr::Wildcard {
-                            qualifier: Some(self.resolve_table_reference(name)?),
+                            qualifier: Some(self.resolve_wildcard_qualifier(name, schema, state)?),
                             options: Default::default(),
                         },
                     ));

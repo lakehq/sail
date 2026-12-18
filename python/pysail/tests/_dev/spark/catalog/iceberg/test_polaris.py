@@ -317,3 +317,57 @@ def test_polaris_require_header_and_multi_realm(spark: SparkSession) -> None:
         assert [(r.id, r.label) for r in rows] == [(1, "alt_ok")]
     finally:
         spark.sql(f"DROP NAMESPACE IF EXISTS alt_realm.{ns} CASCADE").collect()
+
+
+def test_polaris_multilevel_namespace_queries_and_dml(spark: SparkSession) -> None:
+    """Verify 4+-part fully qualified table, view, wildcard, metadata, and DML queries on nested Polaris namespaces."""
+    root = "multi_ns_root"
+    mid = f"{root}.team"
+    leaf = f"{mid}.sub"
+    t1 = f"sail.{leaf}.events"
+    t2 = f"sail.{leaf}.labels"
+    v1 = f"sail.{leaf}.events_view"
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{root}").collect()
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{mid}").collect()
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{leaf}").collect()
+    try:
+        spark.sql(f"CREATE TABLE {t1} (id INT, val STRING) USING iceberg").collect()
+        spark.sql(f"CREATE TABLE {t2} (id INT, tag STRING) USING iceberg").collect()
+        spark.sql(f"INSERT INTO {t1} VALUES (1, 'a'), (2, 'b'), (3, 'c')").collect()  # noqa: S608
+        spark.sql(f"INSERT INTO {t2} VALUES (2, 'two'), (3, 'three')").collect()  # noqa: S608
+
+        # Fully qualified 5-part SELECT, qualified column, wildcard, and JOIN.
+        rows = spark.sql(f"SELECT {t1}.id, {t1}.val FROM {t1} ORDER BY {t1}.id").collect()  # noqa: S608
+        assert [(r.id, r.val) for r in rows] == [(1, "a"), (2, "b"), (3, "c")]
+
+        wc_rows = spark.sql(f"SELECT {t1}.* FROM {t1} ORDER BY id").collect()  # noqa: S608
+        assert [(r.id, r.val) for r in wc_rows] == [(1, "a"), (2, "b"), (3, "c")]
+
+        join_rows = spark.sql(
+            f"SELECT {t1}.id, {t2}.tag FROM {t1} JOIN {t2} ON {t1}.id = {t2}.id ORDER BY {t1}.id"  # noqa: S608
+        ).collect()
+        assert [(r.id, r.tag) for r in join_rows] == [(2, "two"), (3, "three")]
+
+        # DML (UPDATE, DELETE, MERGE) on 5-part nested namespace table.
+        spark.sql(f"UPDATE {t1} SET val = 'b2' WHERE id = 2").collect()  # noqa: S608
+        spark.sql(f"DELETE FROM {t1} WHERE id = 1").collect()  # noqa: S608
+        spark.sql(
+            f"MERGE INTO {t1} target USING (SELECT 2 AS id, 'b3' AS val UNION ALL SELECT 4, 'd') src "
+            "ON target.id = src.id "
+            "WHEN MATCHED THEN UPDATE SET val = src.val "
+            "WHEN NOT MATCHED THEN INSERT *"
+        ).collect()
+        dml_rows = spark.sql(f"SELECT id, val FROM {t1} ORDER BY id").collect()  # noqa: S608
+        assert [(r.id, r.val) for r in dml_rows] == [(2, "b3"), (3, "c"), (4, "d")]
+
+        # Metadata table (6 parts) and persistent view (5 parts).
+        snap_count = spark.sql(f"SELECT count(*) FROM {t1}.snapshots").collect()[0][0]  # noqa: S608
+        assert snap_count >= 4
+
+        spark.sql(f"CREATE VIEW {v1} AS SELECT id, val FROM {t1} WHERE id >= 3").collect()  # noqa: S608
+        v_rows = spark.sql(f"SELECT id, val FROM {v1} ORDER BY id").collect()  # noqa: S608
+        assert [(r.id, r.val) for r in v_rows] == [(3, "c"), (4, "d")]
+    finally:
+        spark.sql(f"DROP NAMESPACE IF EXISTS sail.{leaf} CASCADE").collect()
+        spark.sql(f"DROP NAMESPACE IF EXISTS sail.{mid} CASCADE").collect()
+        spark.sql(f"DROP NAMESPACE IF EXISTS sail.{root} CASCADE").collect()
