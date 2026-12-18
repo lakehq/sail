@@ -3,11 +3,15 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, Int64Array};
+use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{
+    EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr,
+};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
@@ -35,11 +39,29 @@ impl RangeExec {
         schema: SchemaRef,
         projection: Vec<usize>,
     ) -> Result<Self> {
+        if range.step == 0 {
+            return plan_err!("the range step must not be 0");
+        }
+        if num_partitions == 0 {
+            return plan_err!("the number of partitions must be greater than 0");
+        }
         let projected_schema = Arc::new(schema.project(&projection)?);
+        let mut eq_properties = EquivalenceProperties::new(Arc::clone(&projected_schema));
+        if let Some(pos) = projection.iter().position(|&idx| idx == 0) {
+            let field = projected_schema.field(pos);
+            let sort_expr = PhysicalSortExpr::new(
+                Arc::new(Column::new(field.name(), pos)),
+                SortOptions {
+                    descending: range.step < 0,
+                    nulls_first: range.step > 0,
+                },
+            );
+            eq_properties.add_orderings([[sort_expr]]);
+        }
         let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(projected_schema.clone()),
-            Partitioning::RoundRobinBatch(num_partitions),
-            EmissionType::Both,
+            eq_properties,
+            Partitioning::UnknownPartitioning(num_partitions),
+            EmissionType::Incremental,
             Boundedness::Bounded,
         ));
         Ok(Self {
@@ -140,25 +162,13 @@ impl ExecutionPlan for RangeExec {
         args: &datafusion::physical_plan::statistics::StatisticsArgs,
     ) -> Result<Arc<datafusion_common::Statistics>> {
         use datafusion_common::stats::Precision;
-        let count = |partition| {
-            let range = self.range.partition(partition, self.num_partitions);
-            let distance = i128::from(range.end) - i128::from(range.start);
-            let step = i128::from(range.step);
-            if step == 0 {
-                return None;
-            }
-            let rows = if distance.signum() == step.signum() {
-                (distance.abs() + step.abs() - 1) / step.abs()
-            } else {
-                0
-            };
-            usize::try_from(rows).ok()
-        };
         let rows = match args.partition() {
-            Some(partition) => count(partition),
-            None => (0..self.num_partitions).try_fold(0usize, |rows, partition| {
-                rows.checked_add(count(partition)?)
-            }),
+            Some(partition) => usize::try_from(
+                self.range
+                    .num_partition_elements(partition, self.num_partitions),
+            )
+            .ok(),
+            None => usize::try_from(self.range.num_elements()).ok(),
         };
         let mut statistics = datafusion_common::Statistics::new_unknown(&self.projected_schema);
         statistics.num_rows = rows.map(Precision::Exact).unwrap_or(Precision::Absent);
@@ -176,10 +186,7 @@ impl ExecutionPlan for RangeExec {
         if partition >= self.num_partitions {
             return exec_err!("partition index out of range: {}", partition);
         }
-        let mut iter = self
-            .range
-            .partition(partition, self.num_partitions)
-            .into_iter();
+        let mut iter = self.range.partition(partition, self.num_partitions);
         let projected_schema = self.projected_schema.clone();
         let projection = self.projection.clone();
         let chunks = std::iter::from_fn(move || {
@@ -256,11 +263,25 @@ mod tests {
                 end: i64::MIN,
                 step: -2,
             },
+            Range {
+                start: 1,
+                end: i64::MAX,
+                step: i64::MAX,
+            },
+            Range {
+                start: -1,
+                end: i64::MIN,
+                step: i64::MIN,
+            },
         ] {
             for partitions in [1, 2, 8] {
                 for projection in [vec![], vec![0]] {
                     let plan =
                         RangeExec::try_new(range.clone(), partitions, schema.clone(), projection)?;
+                    assert!(matches!(
+                        plan.properties.output_partitioning(),
+                        Partitioning::UnknownPartitioning(n) if *n == partitions
+                    ));
                     let mut total = 0;
                     for partition in 0..partitions {
                         let batches = plan
@@ -280,6 +301,86 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn range_exec_declares_id_ordering_and_validates_args() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        assert!(
+            RangeExec::try_new(
+                Range {
+                    start: 0,
+                    end: 10,
+                    step: 0,
+                },
+                1,
+                schema.clone(),
+                vec![0],
+            )
+            .is_err()
+        );
+        assert!(
+            RangeExec::try_new(
+                Range {
+                    start: 0,
+                    end: 10,
+                    step: 1,
+                },
+                0,
+                schema.clone(),
+                vec![0],
+            )
+            .is_err()
+        );
+
+        let asc = RangeExec::try_new(
+            Range {
+                start: 0,
+                end: 10,
+                step: 2,
+            },
+            4,
+            schema.clone(),
+            vec![0],
+        )?;
+        let asc_ord = asc
+            .properties
+            .output_ordering()
+            .ok_or_else(|| datafusion_common::internal_datafusion_err!("missing ordering"))?;
+        assert_eq!(asc_ord.len(), 1);
+        assert!(!asc_ord[0].options.descending);
+        assert!(asc_ord[0].options.nulls_first);
+
+        let desc = RangeExec::try_new(
+            Range {
+                start: 10,
+                end: 0,
+                step: -2,
+            },
+            4,
+            schema.clone(),
+            vec![0],
+        )?;
+        let desc_ord = desc
+            .properties
+            .output_ordering()
+            .ok_or_else(|| datafusion_common::internal_datafusion_err!("missing ordering"))?;
+        assert_eq!(desc_ord.len(), 1);
+        assert!(desc_ord[0].options.descending);
+        assert!(!desc_ord[0].options.nulls_first);
+
+        let empty_proj = RangeExec::try_new(
+            Range {
+                start: 0,
+                end: 10,
+                step: 1,
+            },
+            4,
+            schema,
+            vec![],
+        )?;
+        assert!(empty_proj.properties.output_ordering().is_none());
         Ok(())
     }
 }
