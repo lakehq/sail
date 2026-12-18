@@ -101,23 +101,27 @@ def test_iceberg_predicate_overwrite_rewrites_only_candidate_partition(spark, tm
 
 
 @pytest.mark.parametrize(
-    ("condition", "remaining"),
+    ("id_type", "condition", "remaining"),
     [
-        ("id = 1.0D", [-2, -1, 0, 2]),
-        ("id = -0.0D", [-2, -1, 1, 2]),
-        ("id < 1.5D", [2]),
-        ("-1.5D <= id", [-2]),
-        ("id > -1.5", [-2]),
-        ("id <= -1.5", [-1, 0, 1, 2]),
+        ("INT", "id = 1.0D", [-2, -1, 0, 2]),
+        ("INT", "id = -0.0D", [-2, -1, 1, 2]),
+        ("INT", "id < 1.5D", [2]),
+        ("INT", "-1.5D <= id", [-2]),
+        ("INT", "id > -1.5", [-2]),
+        ("INT", "id <= -1.5", [-1, 0, 1, 2]),
+        ("BIGINT", "id < -1.5", [-1, 0, 1, 2]),
+        ("BIGINT", "1.5 > id", [2]),
+        ("BIGINT", "id <= 0.0000000001", [1, 2]),
     ],
 )
-def test_iceberg_predicate_overwrite_widened_int(spark, tmp_path, condition, remaining):
+def test_iceberg_predicate_overwrite_widened_int(spark, tmp_path, id_type, condition, remaining):
     table = "iceberg_predicate_overwrite_int"
     location = escape_sql_string_literal(str(tmp_path / table))
-    spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg PARTITIONED BY (id) LOCATION '{location}'")
+    spark.sql(f"CREATE TABLE {table} (id {id_type}) USING iceberg PARTITIONED BY (id) LOCATION '{location}'")
     try:
-        spark.sql("VALUES (-2), (-1), (0), (1), (2), (NULL) AS data(id)").writeTo(table).append()
-        spark.sql("SELECT 3 AS id").writeTo(table).overwrite(F.expr(condition))
+        schema = f"id {id_type}"
+        spark.createDataFrame([(-2,), (-1,), (0,), (1,), (2,), (None,)], schema=schema).writeTo(table).append()
+        spark.createDataFrame([(3,)], schema=schema).writeTo(table).overwrite(F.expr(condition))
         assert [row.id for row in spark.table(table).orderBy("id").collect()] == [None, *remaining, 3]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

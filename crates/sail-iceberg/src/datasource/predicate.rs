@@ -518,15 +518,21 @@ fn source_field<'a>(
                     Type::Primitive(PrimitiveType::String),
                     DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
                 ) => Some(field),
-                (Type::Primitive(PrimitiveType::Int), DataType::Decimal128(precision, scale))
-                    if *scale >= 0
-                        && i16::from(*precision) - i16::from(*scale) >= 10
-                        && matches!(
-                            cast.expr.as_ref(),
-                            Expr::Column(_) | Expr::ScalarFunction(_)
-                        ) =>
+                (
+                    Type::Primitive(integer @ (PrimitiveType::Int | PrimitiveType::Long)),
+                    DataType::Decimal128(precision, scale),
+                ) if *scale >= 0
+                    && matches!(
+                        cast.expr.as_ref(),
+                        Expr::Column(_) | Expr::ScalarFunction(_)
+                    ) =>
                 {
-                    Some(field)
+                    let digits = if *integer == PrimitiveType::Int {
+                        10
+                    } else {
+                        19
+                    };
+                    (i16::from(*precision) - i16::from(*scale) >= digits).then_some(field)
                 }
                 (Type::Primitive(PrimitiveType::Int), DataType::Int64 | DataType::Float64)
                 | (Type::Primitive(PrimitiveType::Float), DataType::Float64) => Some(field),
@@ -590,7 +596,10 @@ fn predicate_scalar_to_literal(
                 ))
             }
         }
-        (Type::Primitive(PrimitiveType::Int), ScalarValue::Decimal128(Some(value), _, scale)) => {
+        (
+            Type::Primitive(integer @ (PrimitiveType::Int | PrimitiveType::Long)),
+            ScalarValue::Decimal128(Some(value), _, scale),
+        ) => {
             let factor = u32::try_from(*scale)
                 .ok()
                 .and_then(|scale| 10i128.checked_pow(scale))
@@ -605,9 +614,12 @@ fn predicate_scalar_to_literal(
                     _ => return Err("Decimal literal is not integral".to_string()),
                 }
             };
-            i32::try_from(bound)
-                .map(PrimitiveLiteral::Int)
-                .map_err(|_| format!("Decimal bound {bound} overflows Iceberg int"))
+            if *integer == PrimitiveType::Int {
+                i32::try_from(bound).map(PrimitiveLiteral::Int)
+            } else {
+                i64::try_from(bound).map(PrimitiveLiteral::Long)
+            }
+            .map_err(|_| format!("Decimal bound {bound} overflows Iceberg {integer}"))
         }
         (Type::Primitive(PrimitiveType::Float), ScalarValue::Float64(Some(value))) => {
             if value.is_nan() {
@@ -1638,6 +1650,7 @@ mod tests {
                 .into(),
                 NestedField::optional(4, "ts", Type::Primitive(PrimitiveType::Timestamptz)).into(),
                 NestedField::optional(5, "ntz", Type::Primitive(PrimitiveType::Timestamp)).into(),
+                NestedField::optional(6, "big", Type::Primitive(PrimitiveType::Long)).into(),
             ])
             .build()
             .expect("schema");
@@ -1687,12 +1700,37 @@ mod tests {
             let expected = comparison(col("i"), lit(bound));
             assert_eq!(comparison(widened.clone(), lit(-1.5f64)), expected);
             assert_eq!(comparison(decimal.clone(), fraction.clone()), expected);
+            assert_eq!(
+                comparison(
+                    cast(col("big"), DataType::Decimal128(21, 1)),
+                    lit(ScalarValue::Decimal128(Some(-15), 21, 1)),
+                ),
+                comparison(col("big"), lit(i64::from(bound))),
+            );
         }
         assert!(!Predicate::new(&schema, &decimal.eq(fraction.clone())).supported());
         for target in [DataType::Float32, DataType::Decimal128(10, 1)] {
             assert!(
                 !Predicate::new(&schema, &cast(col("i"), target).lt(fraction.clone())).supported()
             );
+        }
+
+        let big = cast(col("big"), DataType::Decimal128(21, 1));
+        for value in [i64::MIN, i64::MAX] {
+            let exact = lit(ScalarValue::Decimal128(Some(i128::from(value) * 10), 21, 1));
+            assert_eq!(
+                Predicate::new(&schema, &big.clone().eq(exact)),
+                Predicate::new(&schema, &col("big").eq(lit(value))),
+            );
+        }
+        let above_max = lit(ScalarValue::Decimal128(
+            Some(i128::from(i64::MAX) * 10 + 1),
+            21,
+            1,
+        ));
+        assert!(!Predicate::new(&schema, &big.lt(above_max)).supported());
+        for target in [DataType::Float64, DataType::Decimal128(19, 1)] {
+            assert!(!Predicate::new(&schema, &cast(col("big"), target).is_null()).supported());
         }
 
         // Exact Float -> Float64 narrowing succeeds; lossy value returns Unknown.
