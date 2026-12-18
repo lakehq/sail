@@ -187,6 +187,9 @@ async fn clone(
             CloneTarget::Path(destination.into())
         },
         source: vec!["delta".into(), source.into()],
+        version_as_of: None,
+        timestamp_as_of: None,
+        properties: vec![],
         location: named.then(|| destination.into()),
         mode: CreateTableMode::CreateOrReplace,
         is_external: true,

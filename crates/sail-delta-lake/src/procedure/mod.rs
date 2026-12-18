@@ -7,10 +7,9 @@
 //! TODO: Consider `CALL delta.checkpoint(...)` and `CALL delta.compact_log(...)` for explicit
 //! log maintenance, `CALL delta.upgrade_table_protocol(...)` for validated protocol upgrades,
 //! and `CALL delta.add_feature_support(...)` / `CALL delta.drop_feature(...)` for feature changes.
-//! TODO: Implement native RESTORE, CONVERT TO DELTA, GENERATE, and REORG before
+//! TODO: Implement native GENERATE before
 //! considering `CALL delta.restore(...)`, `CALL delta.convert_to_delta(...)`,
 //! `CALL delta.generate(...)`, `CALL delta.clone(...)`, and `CALL delta.reorg(...)` aliases.
-//! Native ALTER TABLE DROP FEATURE also needs feature-removal and history-protection support.
 //! All CALL aliases above are intentionally deferred and are not registered.
 
 use std::sync::Arc;
@@ -29,11 +28,15 @@ use crate::DeltaLakeSource;
 use crate::inspection::{load_state, memory_source, record_batch};
 use crate::spec::inspection::{
     DeltaCommandType, DeltaInspectionType, detail_schema, history_schema, optimize_schema,
-    vacuum_schema,
+    restore_schema, vacuum_schema,
 };
 
+mod drop_feature;
 mod maintenance;
+mod managed;
 pub(crate) mod optimize;
+mod reorg;
+mod restore;
 mod rewrite_exec;
 mod vacuum;
 pub(crate) use maintenance::DeltaMaintenanceNode;
@@ -59,7 +62,7 @@ impl LakeProcedureProvider for DeltaLakeSource {
         call.validate()?;
         if matches!(
             call.invocation.procedure.name.as_str(),
-            "optimize" | "vacuum"
+            "optimize" | "reorg" | "drop_feature" | "vacuum" | "restore"
         ) {
             let LakeProcedurePlanningTarget::Table {
                 info, predicates, ..
@@ -67,12 +70,6 @@ impl LakeProcedureProvider for DeltaLakeSource {
             else {
                 return plan_err!("Delta maintenance requires a table");
             };
-            if optional_string(&call.invocation, "mode")?
-                .is_some_and(|mode| !mode.eq_ignore_ascii_case("FULL"))
-            {
-                // TODO: Add log-based VACUUM LITE discovery with retained-history validation.
-                return not_impl_err!("VACUUM currently supports FULL mode only");
-            }
             return Ok(LakeProcedurePlan::coordinator(LogicalPlan::Extension(
                 Extension {
                     node: Arc::new(DeltaMaintenanceNode::try_new(
@@ -142,6 +139,23 @@ fn descriptor(kind: DeltaCommandType) -> LakeProcedure {
             ]);
             optimize_schema()
         }
+        DeltaCommandType::DropFeature => {
+            parameters.extend([
+                LakeProcedureParameter::required("feature", LakeProcedureDataType::Utf8),
+                LakeProcedureParameter::required(
+                    "truncate_history",
+                    LakeProcedureDataType::Boolean,
+                ),
+            ]);
+            Arc::new(datafusion::arrow::datatypes::Schema::empty())
+        }
+        DeltaCommandType::Reorg => {
+            parameters.push(LakeProcedureParameter::optional(
+                "predicate",
+                LakeProcedureDataType::SqlPredicate,
+            ));
+            optimize_schema()
+        }
         DeltaCommandType::Vacuum => {
             parameters.extend([
                 LakeProcedureParameter::optional("retention_hours", LakeProcedureDataType::Utf8),
@@ -149,6 +163,16 @@ fn descriptor(kind: DeltaCommandType) -> LakeProcedure {
                 LakeProcedureParameter::optional("mode", LakeProcedureDataType::Utf8),
             ]);
             vacuum_schema()
+        }
+        DeltaCommandType::Restore => {
+            parameters.extend([
+                LakeProcedureParameter::optional("version", LakeProcedureDataType::Int64),
+                LakeProcedureParameter::optional(
+                    "timestamp",
+                    LakeProcedureDataType::TimestampMicros,
+                ),
+            ]);
+            restore_schema()
         }
     };
     LakeProcedure {
@@ -165,7 +189,14 @@ fn descriptor(kind: DeltaCommandType) -> LakeProcedure {
                 )
             })
             .collect(),
-        access: if matches!(kind, DeltaCommandType::Optimize | DeltaCommandType::Vacuum) {
+        access: if matches!(
+            kind,
+            DeltaCommandType::Optimize
+                | DeltaCommandType::Reorg
+                | DeltaCommandType::DropFeature
+                | DeltaCommandType::Vacuum
+                | DeltaCommandType::Restore
+        ) {
             LakeProcedureAccess::MetadataCommit
         } else {
             LakeProcedureAccess::MetadataRead
@@ -194,5 +225,27 @@ fn optional_bool(
         None | Some(LakeProcedureValue::Null) => Ok(None),
         Some(LakeProcedureValue::Boolean(value)) => Ok(Some(*value)),
         _ => plan_err!("Delta procedure argument '{name}' must be a boolean"),
+    }
+}
+
+fn optional_i64(
+    invocation: &sail_common_datafusion::lakeprocedure::LakeProcedureInvocation,
+    name: &str,
+) -> Result<Option<i64>> {
+    match invocation.argument(name) {
+        None | Some(LakeProcedureValue::Null) => Ok(None),
+        Some(LakeProcedureValue::Int64(value)) => Ok(Some(*value)),
+        _ => plan_err!("Delta procedure argument '{name}' must be an integer"),
+    }
+}
+
+fn optional_timestamp_micros(
+    invocation: &sail_common_datafusion::lakeprocedure::LakeProcedureInvocation,
+    name: &str,
+) -> Result<Option<i64>> {
+    match invocation.argument(name) {
+        None | Some(LakeProcedureValue::Null) => Ok(None),
+        Some(LakeProcedureValue::TimestampMicros(value)) => Ok(Some(*value)),
+        _ => plan_err!("Delta procedure argument '{name}' must be a timestamp"),
     }
 }

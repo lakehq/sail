@@ -15,7 +15,6 @@ import os
 from typing import TYPE_CHECKING
 
 import pytest
-from packaging.version import Version
 
 from pysail.tests._dev.spark.delta.test_delta_column_mapping_operations import (
     _QUERIES,
@@ -51,8 +50,8 @@ _KNOWN_QUERY_FAILURES = {
 
 
 @pytest.fixture(scope="module", params=_VARIANTS)
-def delta_spark_table(request, delta_jvm_spark: SparkSession, tmp_path_factory) -> dict:
-    """Write a Delta table with Delta Spark in two commits and return its location."""
+def delta_spark_table(request, spark: SparkSession, delta_jvm_spark: SparkSession, tmp_path_factory):
+    """Write a Delta table with Delta Spark in two commits and register its views."""
     column_mapping_mode, partitioned = request.param
     path = tmp_path_factory.mktemp(f"delta_spark_{column_mapping_mode}") / "table"
     for rows, mode in ((_ROWS_FIRST, "overwrite"), (_ROWS_SECOND, "append")):
@@ -62,10 +61,17 @@ def delta_spark_table(request, delta_jvm_spark: SparkSession, tmp_path_factory) 
         if partitioned:
             writer = writer.partitionBy("grp")
         writer.save(str(path))
-    return {"path": str(path), "mode": column_mapping_mode, "partitioned": partitioned}
+    view = f"delta_spark_{column_mapping_mode}_{int(partitioned)}"
+    spark.read.format("delta").load(str(path)).createOrReplaceTempView(view)
+    delta_jvm_spark.read.format("delta").load(str(path)).createOrReplaceTempView(view)
+    try:
+        yield {"path": str(path), "mode": column_mapping_mode, "partitioned": partitioned, "view": view}
+    finally:
+        spark.catalog.dropTempView(view)
+        delta_jvm_spark.catalog.dropTempView(view)
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def utc(spark: SparkSession, delta_jvm_spark: SparkSession):
     sessions = (spark, delta_jvm_spark)
     previous = [session.conf.get("spark.sql.session.timeZone") for session in sessions]
@@ -74,6 +80,16 @@ def utc(spark: SparkSession, delta_jvm_spark: SparkSession):
     yield
     for session, timezone in zip(sessions, previous, strict=True):
         session.conf.set("spark.sql.session.timeZone", timezone)
+
+
+@pytest.fixture(scope="module")
+def reference_query_results() -> dict[str, list]:
+    """Cache deterministic Delta Spark reference query results across table variants.
+
+    All four table variants hold the same logical rows and schema, so Delta Spark
+    produces identical results for every query in `_QUERIES`.
+    """
+    return {}
 
 
 def test_delta_spark_table_schema_matches(
@@ -91,6 +107,7 @@ def test_delta_spark_table_query_matches(
     spark: SparkSession,
     delta_jvm_spark: SparkSession,
     delta_spark_table: dict,
+    reference_query_results: dict[str, list],
     name: str,
     query: str,
 ) -> None:
@@ -104,15 +121,12 @@ def test_delta_spark_table_query_matches(
                     strict=True,
                 )
             )
-    view = f"delta_spark_{delta_spark_table['mode']}_{int(delta_spark_table['partitioned'])}"
-    spark.read.format("delta").load(delta_spark_table["path"]).createOrReplaceTempView(view)
-    delta_jvm_spark.read.format("delta").load(delta_spark_table["path"]).createOrReplaceTempView(view)
-    try:
-        actual = spark.sql(query.format(t=view)).collect()
+    view = delta_spark_table["view"]
+    actual = spark.sql(query.format(t=view)).collect()
+    expected = reference_query_results.get(name)
+    if expected is None:
         expected = delta_jvm_spark.sql(query.format(t=view)).collect()
-    finally:
-        spark.catalog.dropTempView(view)
-        delta_jvm_spark.catalog.dropTempView(view)
+        reference_query_results[name] = expected
     assert actual == expected
 
 
@@ -167,19 +181,11 @@ def test_sail_reads_delta_spark_renamed_and_dropped_columns(
 
 @pytest.mark.parametrize("partitioned", [False, True], ids=["unpartitioned", "partitioned"])
 def test_sail_coalesces_struct_from_delta_spark_table(
-    request,
     spark: SparkSession,
     delta_jvm_spark: SparkSession,
     tmp_path: Path,
     partitioned: bool,  # noqa: FBT001
 ) -> None:
-    if partitioned and Version(delta_jvm_spark.version) >= Version("4.1"):
-        request.applymarker(
-            pytest.mark.xfail(
-                reason="a struct built by an expression lacks the column mapping metadata of the planned struct type",
-                strict=True,
-            )
-        )
     path = tmp_path / "coalesce"
     table = f"delta.`{path}`"
     partition_clause = "PARTITIONED BY (name)" if partitioned else ""

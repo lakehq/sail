@@ -13,7 +13,9 @@ use datafusion_common::{DataFusionError, Result, internal_err};
 use sail_catalog::error::{CatalogError, CatalogObject};
 use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use sail_catalog::manager::CatalogManager;
-use sail_common_datafusion::catalog::{LakehouseFormat, LakehouseOperation, TableKind};
+use sail_common_datafusion::catalog::{
+    LakehouseFormat, LakehouseOperation, ManagedLocationReservation, TableKind,
+};
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::{
@@ -30,6 +32,7 @@ pub struct LakeProcedureExec {
     root_placement: LakeProcedureRootPlacement,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
+    reservation: Option<ManagedLocationReservation>,
 }
 
 impl LakeProcedureExec {
@@ -46,9 +49,15 @@ impl LakeProcedureExec {
             root_placement,
             schema,
             properties,
+            reservation: None,
         };
         procedure.validate()?;
         Ok(procedure)
+    }
+
+    pub fn with_reservation(mut self, reservation: Option<ManagedLocationReservation>) -> Self {
+        self.reservation = reservation;
+        self
     }
 
     pub fn call(&self) -> &LakeProcedureCall {
@@ -134,11 +143,10 @@ impl ExecutionPlan for LakeProcedureExec {
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let input = children.one()?;
-        Ok(Arc::new(Self::try_new(
-            self.call.clone(),
-            input,
-            self.root_placement,
-        )?))
+        Ok(Arc::new(
+            Self::try_new(self.call.clone(), input, self.root_placement)?
+                .with_reservation(self.reservation.clone()),
+        ))
     }
 
     fn execute(
@@ -147,7 +155,25 @@ impl ExecutionPlan for LakeProcedureExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         self.validate()?;
-        self.input.execute(partition, context)
+        let stream = self.input.execute(partition, context)?;
+        if let Some(reservation) = self.reservation.clone() {
+            let schema = stream.schema();
+            let guarded = futures::stream::unfold(
+                (stream, Some(reservation)),
+                |(mut stream, reservation)| async move {
+                    use futures::StreamExt;
+                    stream
+                        .next()
+                        .await
+                        .map(|item| (item, (stream, reservation)))
+                },
+            );
+            Ok(Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, guarded),
+            ))
+        } else {
+            Ok(stream)
+        }
     }
 }
 

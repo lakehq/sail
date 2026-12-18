@@ -2,6 +2,7 @@
 # ruff: noqa: S608
 
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -58,33 +59,43 @@ def test_delta_concurrent_initial_consistent_metadata(spark, tmp_path):
 
 
 def test_delta_concurrent_initial_metadata_mismatch_errors(spark, tmp_path):
-    """Ensure mismatched metadata during concurrent create surfaces as protocol/metadata conflict."""
+    """Ensure mismatched metadata during concurrent create rejects the conflicting writer."""
 
     delta_path = tmp_path / "delta_concurrent_initial_mismatch"
     table_uri = str(delta_path)
     errors = []
+    barrier = threading.Barrier(2)
 
-    def write(*, use_extra_column: bool):
-        if use_extra_column:
-            df = spark.createDataFrame([(1, "a", "x")], ["p", "v", "w"])
+    def write(*, use_first_schema: bool):
+        if use_first_schema:
+            df = spark.createDataFrame([(1, "a", "x")], ["p", "v", "a"])
         else:
-            df = spark.createDataFrame([(2, "b")], ["p", "v"])
+            df = spark.createDataFrame([(2, "b", "y")], ["p", "v", "b"])
+        barrier.wait(timeout=30)
         df.write.format("delta").mode("append").partitionBy("p").save(table_uri)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = {pool.submit(write, use_extra_column=flag): flag for flag in (False, True)}
+        futures = {pool.submit(write, use_first_schema=flag): flag for flag in (False, True)}
         for future, flag in futures.items():
             try:
                 future.result()
             except Exception as exc:  # noqa: BLE001
                 errors.append((flag, exc))
 
-    # At least one writer should fail with protocol/metadata conflict.
-    assert len(errors) >= 1, f"Expected failures due to metadata mismatch, got: {errors}"
-    assert any("Protocol changed" in str(e) or "Metadata changed" in str(e) for _, e in errors)
+    # Exactly one writer should succeed and the other should fail with either a concurrent
+    # protocol/metadata conflict (if both raced on version 0) or a schema mismatch (if one
+    # committed version 0 before the other loaded the table).
+    assert len(errors) == 1, f"Expected exactly one failure due to metadata mismatch, got: {errors}"
+    err_msg = str(errors[0][1])
+    assert any(
+        expected in err_msg
+        for expected in ("Protocol changed", "Metadata changed", "not found in table schema", "Schema mismatch")
+    ), f"Unexpected error: {err_msg}"
 
     df = spark.read.format("delta").load(table_uri)
     assert df.count() == 1
+    log_files = sorted(p.name for p in (Path(delta_path) / "_delta_log").glob("*.json"))
+    assert log_files == ["00000000000000000000.json"]
 
 
 def test_delta_concurrent_blind_append_succeeds(spark, tmp_path):

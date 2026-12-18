@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,7 +20,6 @@ use datafusion::physical_plan::{
 use datafusion_common::{DataFusionError, Result, internal_err};
 use futures::StreamExt;
 use futures::stream::once;
-use object_store::ObjectStoreExt;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -39,13 +38,15 @@ use crate::operations::bootstrap::{
     NewTableMetadataStyle, bootstrap_new_table_with_style, prepare_bootstrap_snapshot,
 };
 use crate::operations::conflict::{
-    CommitRetryPolicy, OverwriteFilter, canonical_partition_key,
-    validate_dynamic_partition_overwrite, validate_predicate_overwrite,
+    CommitRetryPolicy, OverwriteFilter, RowLevelCommitChanges, RowLevelConflictValidation,
+    canonical_partition_key, is_unpartitioned_spec, validate_dynamic_partition_overwrite,
+    validate_predicate_overwrite, validate_row_level_conflict,
 };
 use crate::operations::helpers::format_version_for_schema;
 use crate::operations::metadata_commit::{
     BaseMetadataCodec, MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome,
-    PreviousMetadataFile, apply_snapshot_updates,
+    PreviousMetadataFile, apply_snapshot_updates, validate_catalog_write_location,
+    validate_rest_table_uuid,
 };
 use crate::operations::{SnapshotProducer, SnapshotUpdateKind, Transaction};
 use crate::physical_plan::action_schema::{CommitMeta, decode_actions_and_meta_from_batch};
@@ -54,15 +55,15 @@ use crate::spec::catalog::TableUpdate;
 use crate::spec::partition::UnboundPartitionSpec;
 use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::{
-    DataContentType, DataFile, PartitionSpec, Schema as IcebergSchema, TableMetadata,
-    TableRequirement,
+    DataContentType, DataFile, DeleteFileIdentity, ManifestContentType, ManifestEntry,
+    PartitionSpec, Schema as IcebergSchema, TableMetadata, TableRequirement,
 };
 use crate::table::metadata_loader::{
     is_missing_table_metadata, metadata_file_version_from_path,
-    metadata_location_to_object_path_string, table_metadata_location,
+    metadata_location_to_object_path_string,
 };
 use crate::utils::get_object_store_from_context;
-use crate::utils::metadata::metadata_files_for_version;
+use crate::utils::metadata::metadata_files_from_version;
 use crate::wap::SnapshotCommitTarget;
 pub(crate) const MAX_COMMIT_RETRIES: usize = 5;
 
@@ -85,12 +86,22 @@ pub enum CommitOutput {
     },
 }
 
-fn commit_output_batch(
+#[derive(Default)]
+pub(crate) struct CommitResult {
+    pub(crate) snapshot_id: Option<i64>,
+    pub(crate) assigned_legacy_row_ids: bool,
+    pub(crate) row_count: u64,
+    pub(crate) added_data_files_count: usize,
+    pub(crate) removed_delete_files_count: usize,
+}
+
+pub(crate) fn commit_output_batch(
     schema: SchemaRef,
     output: &CommitOutput,
     row_count: u64,
     added_data_files_count: usize,
     removed_delete_files_count: usize,
+    failed_data_files_count: i32,
 ) -> Result<RecordBatch> {
     match output {
         CommitOutput::Command(CommandOutput::Empty) => Ok(RecordBatch::new_empty(schema)),
@@ -119,7 +130,7 @@ fn commit_output_batch(
                     Arc::new(Int32Array::from(vec![*rewritten_data_files_count])),
                     Arc::new(Int32Array::from(vec![added_data_files_count])),
                     Arc::new(Int64Array::from(vec![*rewritten_bytes_count])),
-                    Arc::new(Int32Array::from(vec![0])),
+                    Arc::new(Int32Array::from(vec![failed_data_files_count])),
                     Arc::new(Int32Array::from(vec![removed_delete_files_count])),
                 ],
             )
@@ -163,8 +174,10 @@ pub struct IcebergCommitExec {
     expected_snapshot_id: Option<Option<i64>>,
     table_replacement: Option<crate::operations::replacement::IcebergTableReplacement>,
     removed_data_file_paths: Vec<String>,
+    referenced_data_file_paths: Vec<String>,
     dynamic_partition_overwrite: bool,
     overwrite_filter: Option<OverwriteFilter>,
+    row_level_conflict: Option<RowLevelConflictValidation>,
     output: CommitOutput,
     cache: Arc<PlanProperties>,
 }
@@ -196,8 +209,10 @@ impl IcebergCommitExec {
             expected_snapshot_id: None,
             table_replacement: None,
             removed_data_file_paths: Vec::new(),
+            referenced_data_file_paths: Vec::new(),
             dynamic_partition_overwrite: false,
             overwrite_filter: None,
+            row_level_conflict: None,
             output: CommitOutput::Command(CommandOutput::Count),
             cache,
         }
@@ -251,6 +266,11 @@ impl IcebergCommitExec {
         self
     }
 
+    pub fn with_referenced_data_file_paths(mut self, paths: Vec<String>) -> Self {
+        self.referenced_data_file_paths = paths;
+        self
+    }
+
     pub fn with_dynamic_partition_overwrite(mut self, enabled: bool) -> Self {
         self.dynamic_partition_overwrite = enabled;
         self
@@ -258,6 +278,14 @@ impl IcebergCommitExec {
 
     pub fn with_overwrite_filter(mut self, overwrite_filter: Option<OverwriteFilter>) -> Self {
         self.overwrite_filter = overwrite_filter;
+        self
+    }
+
+    pub fn with_row_level_conflict(
+        mut self,
+        row_level_conflict: Option<RowLevelConflictValidation>,
+    ) -> Self {
+        self.row_level_conflict = row_level_conflict;
         self
     }
 
@@ -292,6 +320,14 @@ impl IcebergCommitExec {
 
     pub fn overwrite_filter(&self) -> Option<&OverwriteFilter> {
         self.overwrite_filter.as_ref()
+    }
+
+    pub fn row_level_conflict(&self) -> Option<&RowLevelConflictValidation> {
+        self.row_level_conflict.as_ref()
+    }
+
+    pub fn referenced_data_file_paths(&self) -> &[String] {
+        &self.referenced_data_file_paths
     }
 
     pub fn table_url(&self) -> &Url {
@@ -534,12 +570,14 @@ impl IcebergCommitExec {
         existing_properties: &[(String, String)],
         previous_metadata_location: Option<&str>,
         new_metadata_location: &str,
+        metadata: &TableMetadata,
     ) -> Result<()> {
         IcebergCatalogCommitCoordinator::new(context.as_ref(), catalog_table)
             .update_metadata_location(
                 existing_properties,
                 previous_metadata_location,
                 new_metadata_location,
+                Some(metadata),
             )
             .await
     }
@@ -559,44 +597,85 @@ impl IcebergCommitExec {
             .await
     }
 
-    fn table_metadata_location(table_url: &Url, metadata_file: &str) -> Result<String> {
-        table_metadata_location(table_url, metadata_file)
-    }
-
-    async fn current_live_data_files(
+    async fn current_live_entries(
         store_ctx: &StoreContext,
         table_metadata: &TableMetadata,
         commit_target: &SnapshotCommitTarget,
-    ) -> Result<Vec<DataFile>> {
+    ) -> Result<(Vec<ManifestEntry>, Vec<ManifestEntry>)> {
         let Some(snapshot) = crate::wap::target_snapshot(table_metadata, commit_target)? else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
-        crate::table::files::collect_live_files_for_snapshot(
+        let entries = crate::table::files::collect_live_entries_for_snapshot(
             store_ctx,
             table_metadata,
             snapshot.snapshot_id(),
             1,
-            |file| {
-                if !matches!(file.content, DataContentType::Data) {
-                    return Err(DataFusionError::Plan(
-                        "copy-on-write scoped overwrite is not supported for Iceberg tables with active delete files"
-                            .to_string(),
-                    ));
-                }
-                Ok(Some(file))
-            },
+            |entry| Ok(Some(entry)),
         )
-        .await
+        .await?;
+        let mut data_entries = Vec::new();
+        let mut delete_entries = Vec::new();
+        for entry in entries {
+            if matches!(entry.data_file.content, DataContentType::Data) {
+                data_entries.push(entry);
+            } else {
+                delete_entries.push(entry);
+            }
+        }
+        Ok((data_entries, delete_entries))
     }
 
-    fn dynamic_partition_overwrite_paths(
+    fn delete_is_obsolete(entry: &ManifestEntry, min_remaining_data_seq: Option<i64>) -> bool {
+        let Some(min_seq) = min_remaining_data_seq else {
+            // No parent data files survive; newly added data files receive a higher sequence number.
+            return true;
+        };
+        let Some(delete_seq) = entry.sequence_number else {
+            return false;
+        };
+        if delete_seq <= 0 {
+            return false;
+        }
+        match entry.data_file.content {
+            DataContentType::PositionDeletes => delete_seq < min_seq,
+            DataContentType::EqualityDeletes => delete_seq <= min_seq,
+            DataContentType::Data => false,
+        }
+    }
+
+    fn is_global_equality_delete(file: &DataFile, partition_specs: &[PartitionSpec]) -> bool {
+        file.content == DataContentType::EqualityDeletes
+            && partition_specs
+                .iter()
+                .find(|spec| spec.spec_id() == file.partition_spec_id)
+                .is_some_and(is_unpartitioned_spec)
+    }
+
+    fn min_remaining_data_sequence(
+        live_data_entries: &[ManifestEntry],
+        removed_paths: &HashSet<&str>,
+    ) -> Option<i64> {
+        let mut min_seq: Option<i64> = None;
+        for entry in live_data_entries {
+            if removed_paths.contains(entry.data_file.file_path.as_str()) {
+                continue;
+            }
+            let seq = entry.sequence_number.unwrap_or(0);
+            min_seq = Some(min_seq.map_or(seq, |current| current.min(seq)));
+        }
+        min_seq
+    }
+
+    fn dynamic_partition_overwrite_removals(
         added_data_files: &[DataFile],
-        live_data_files: &[DataFile],
+        live_data_entries: &[ManifestEntry],
+        live_delete_entries: &[ManifestEntry],
         default_spec: &PartitionSpec,
+        partition_specs: &[PartitionSpec],
         schema: &IcebergSchema,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, HashSet<DeleteFileIdentity>)> {
         if added_data_files.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), HashSet::new()));
         }
         let default_spec_id = default_spec.spec_id();
         let partition_field_count = default_spec.fields().len();
@@ -608,14 +687,14 @@ impl IcebergCommitExec {
                 "dynamic partition overwrite produced files that do not match the default Iceberg partition spec {default_spec_id}"
             )));
         }
-        if live_data_files.iter().any(|file| {
-            file.partition_spec_id != default_spec_id
-                || file.partition.len() != partition_field_count
+        if live_data_entries.iter().any(|entry| {
+            entry.data_file.partition_spec_id != default_spec_id
+                || entry.data_file.partition.len() != partition_field_count
         }) {
             return Err(DataFusionError::NotImplemented(
                 "dynamic partition overwrite is not supported for Iceberg tables with incomparable live partition specs"
                     .to_string(),
-                ));
+            ));
         }
         let partition_type = default_spec
             .partition_type(schema)
@@ -624,9 +703,10 @@ impl IcebergCommitExec {
             .iter()
             .map(|file| canonical_partition_key(file, &partition_type))
             .collect::<Result<HashSet<_>>>()?;
-        let mut paths = live_data_files
+        let mut paths = live_data_entries
             .iter()
-            .filter_map(|file| {
+            .filter_map(|entry| {
+                let file = &entry.data_file;
                 let key = canonical_partition_key(file, &partition_type);
                 match key {
                     Ok(key) if touched_partitions.contains(&key) => {
@@ -639,6 +719,152 @@ impl IcebergCommitExec {
             .collect::<Result<Vec<_>>>()?;
         paths.sort();
         paths.dedup();
+
+        if live_delete_entries.is_empty() {
+            return Ok((paths, HashSet::new()));
+        }
+
+        let removed_path_set: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let min_remaining_data_seq =
+            Self::min_remaining_data_sequence(live_data_entries, &removed_path_set);
+        let unpartitioned_default = is_unpartitioned_spec(default_spec);
+        let mut removed_deletes = HashSet::new();
+        for entry in live_delete_entries {
+            let file = &entry.data_file;
+            let references_removed_data = file.content == DataContentType::PositionDeletes
+                && crate::spec::delete_index::referenced_path(file)
+                    .is_some_and(|path| removed_path_set.contains(path));
+            let matches_partition = if file.partition_spec_id == default_spec_id {
+                if file.partition.len() != partition_field_count {
+                    return Err(DataFusionError::NotImplemented(
+                        "dynamic partition overwrite is not supported for Iceberg tables with incomparable live partition specs"
+                            .to_string(),
+                    ));
+                }
+                let key = canonical_partition_key(file, &partition_type)?;
+                touched_partitions.contains(&key)
+            } else if Self::is_global_equality_delete(file, partition_specs) {
+                unpartitioned_default
+            } else {
+                // All live data files were validated to use `default_spec_id`, so a historical
+                // non-global delete file cannot match any live data file in the current spec.
+                false
+            };
+            if references_removed_data
+                || matches_partition
+                || Self::delete_is_obsolete(entry, min_remaining_data_seq)
+            {
+                removed_deletes.insert(DeleteFileIdentity::from_data_file(file));
+            }
+        }
+        Ok((paths, removed_deletes))
+    }
+
+    async fn predicate_overwrite_delete_removals(
+        store_ctx: &StoreContext,
+        table_metadata: &TableMetadata,
+        commit_target: &SnapshotCommitTarget,
+        overwrite_filter: &OverwriteFilter,
+        removed_data_file_paths: &[String],
+    ) -> Result<HashSet<DeleteFileIdentity>> {
+        let Some(snapshot) = crate::wap::target_snapshot(table_metadata, commit_target)? else {
+            return Ok(HashSet::new());
+        };
+        let delete_manifests = crate::table::files::scan_manifests(
+            store_ctx,
+            table_metadata,
+            &crate::table::files::ManifestScope {
+                snapshots: crate::table::files::SnapshotScope::Snapshot(snapshot.snapshot_id()),
+                content: Some(ManifestContentType::Deletes),
+            },
+        )
+        .await?;
+        if delete_manifests.iter().all(|manifest| {
+            manifest.added_files_count == Some(0) && manifest.existing_files_count == Some(0)
+        }) {
+            return Ok(HashSet::new());
+        }
+        let (live_data_entries, live_delete_entries) =
+            Self::current_live_entries(store_ctx, table_metadata, commit_target).await?;
+        if live_delete_entries.is_empty() {
+            return Ok(HashSet::new());
+        }
+        Ok(Self::select_predicate_overwrite_delete_removals(
+            overwrite_filter,
+            removed_data_file_paths,
+            &live_data_entries,
+            &live_delete_entries,
+            &table_metadata.partition_specs,
+        ))
+    }
+
+    fn select_predicate_overwrite_delete_removals(
+        overwrite_filter: &OverwriteFilter,
+        removed_data_file_paths: &[String],
+        live_data_entries: &[ManifestEntry],
+        live_delete_entries: &[ManifestEntry],
+        partition_specs: &[PartitionSpec],
+    ) -> HashSet<DeleteFileIdentity> {
+        let specs_by_id: HashMap<i32, &PartitionSpec> = partition_specs
+            .iter()
+            .map(|spec| (spec.spec_id(), spec))
+            .collect();
+        let removed_path_set: HashSet<&str> =
+            removed_data_file_paths.iter().map(String::as_str).collect();
+        let min_remaining_data_seq =
+            Self::min_remaining_data_sequence(live_data_entries, &removed_path_set);
+        let mut removed_deletes = HashSet::new();
+        for entry in live_delete_entries {
+            let file = &entry.data_file;
+            let references_removed_data = file.content == DataContentType::PositionDeletes
+                && crate::spec::delete_index::referenced_path(file)
+                    .is_some_and(|path| removed_path_set.contains(path));
+            let matches_filter = specs_by_id
+                .get(&file.partition_spec_id)
+                .is_some_and(|spec| {
+                    overwrite_filter
+                        .predicate()
+                        .partition(spec, &file.partition)
+                        .all_match()
+                });
+            if references_removed_data
+                || matches_filter
+                || Self::delete_is_obsolete(entry, min_remaining_data_seq)
+            {
+                removed_deletes.insert(DeleteFileIdentity::from_data_file(file));
+            }
+        }
+        removed_deletes
+    }
+
+    #[cfg(test)]
+    fn dynamic_partition_overwrite_paths(
+        added_data_files: &[DataFile],
+        live_data_files: &[DataFile],
+        default_spec: &PartitionSpec,
+        schema: &IcebergSchema,
+    ) -> Result<Vec<String>> {
+        let live_entries = live_data_files
+            .iter()
+            .cloned()
+            .map(|data_file| {
+                ManifestEntry::new(
+                    crate::spec::ManifestStatus::Existing,
+                    Some(1),
+                    Some(1),
+                    Some(1),
+                    data_file,
+                )
+            })
+            .collect::<Vec<_>>();
+        let (paths, _) = Self::dynamic_partition_overwrite_removals(
+            added_data_files,
+            &live_entries,
+            &[],
+            default_spec,
+            std::slice::from_ref(default_spec),
+            schema,
+        )?;
         Ok(paths)
     }
 
@@ -659,9 +885,13 @@ impl IcebergCommitExec {
         incoming.action_summary.clone_from(&existing.action_summary);
         let incoming_row_count = incoming.row_count;
         let incoming_removals = std::mem::take(&mut incoming.removed_data_file_paths);
+        let incoming_references = std::mem::take(&mut incoming.referenced_data_file_paths);
         incoming
             .removed_data_file_paths
             .clone_from(&existing.removed_data_file_paths);
+        incoming
+            .referenced_data_file_paths
+            .clone_from(&existing.referenced_data_file_paths);
         incoming.row_count = existing.row_count;
         if existing != &incoming {
             return Err(DataFusionError::Internal(
@@ -670,6 +900,9 @@ impl IcebergCommitExec {
         }
         existing.action_summary = action_summary;
         existing.removed_data_file_paths.extend(incoming_removals);
+        existing
+            .referenced_data_file_paths
+            .extend(incoming_references);
         existing.row_count = existing
             .row_count
             .checked_add(incoming_row_count)
@@ -733,8 +966,10 @@ impl ExecutionPlan for IcebergCommitExec {
         .with_expected_snapshot_id(self.expected_snapshot_id)
         .with_table_replacement(self.table_replacement.clone())
         .with_removed_data_file_paths(self.removed_data_file_paths.clone())
+        .with_referenced_data_file_paths(self.referenced_data_file_paths.clone())
         .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
-        .with_overwrite_filter(self.overwrite_filter.clone());
+        .with_overwrite_filter(self.overwrite_filter.clone())
+        .with_row_level_conflict(self.row_level_conflict.clone());
         if let CommitOutput::Command(output) = &self.output {
             commit = commit.with_output(*output);
         }
@@ -771,7 +1006,36 @@ impl ExecutionPlan for IcebergCommitExec {
         }
 
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
+        let future = self.commit_stream(context, input_stream, HashSet::new());
+        let schema = self.schema();
+        let output = self.output.clone();
+        let stream = once(async move {
+            let result = future.await?;
+            commit_output_batch(
+                schema,
+                &output,
+                result.row_count,
+                result.added_data_files_count,
+                result.removed_delete_files_count,
+                0,
+            )
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            stream,
+        )))
+    }
+}
 
+impl IcebergCommitExec {
+    // Return the snapshot actually published by this attempt. Reloading the latest head
+    // between rewrite batches could silently adopt a concurrent change to the branch.
+    pub(crate) fn commit_stream(
+        &self,
+        context: Arc<TaskContext>,
+        input_stream: SendableRecordBatchStream,
+        removed_delete_files: HashSet<DeleteFileIdentity>,
+    ) -> impl Future<Output = Result<CommitResult>> + use<> {
         let table_url = self.table_url.clone();
         let lakehouse_table = self.lakehouse_table.clone();
         let snapshot_update_kind = self.snapshot_update_kind;
@@ -779,14 +1043,16 @@ impl ExecutionPlan for IcebergCommitExec {
         let expected_snapshot_id = self.expected_snapshot_id;
         let table_replacement = self.table_replacement.clone();
         let planned_removed_data_file_paths = self.removed_data_file_paths.clone();
+        let planned_referenced_data_file_paths = self.referenced_data_file_paths.clone();
         let dynamic_partition_overwrite = self.dynamic_partition_overwrite;
         let overwrite_filter = self.overwrite_filter.clone();
+        let row_level_conflict = self.row_level_conflict.clone();
         let output = self.output.clone();
-        let schema = self.schema();
-        let future = async move {
+        async move {
             let object_store = get_object_store_from_context(&context, &table_url)?;
             let store_ctx = StoreContext::new(object_store.clone(), &table_url)?
-                .with_runtime(context.try_runtime_handle());
+                .with_runtime(context.try_runtime_handle())
+                .with_task_cache(&context, &table_url);
 
             // Read writer result as Arrow-native action batches (may be empty for IgnoreIfExists).
             let mut data = input_stream;
@@ -811,7 +1077,7 @@ impl ExecutionPlan for IcebergCommitExec {
             // No-op path (e.g. IgnoreIfExists on existing table): no rows, no meta.
             if commit_meta.is_none() && added_data_files.is_empty() && added_delete_files.is_empty()
             {
-                return commit_output_batch(schema, &output, 0, 0, 0);
+                return Ok(CommitResult::default());
             }
 
             let commit_meta = commit_meta.ok_or_else(|| {
@@ -825,6 +1091,15 @@ impl ExecutionPlan for IcebergCommitExec {
             removed_data_file_paths.extend(commit_meta.removed_data_file_paths);
             removed_data_file_paths.sort();
             removed_data_file_paths.dedup();
+            let mut referenced_data_file_paths = planned_referenced_data_file_paths;
+            referenced_data_file_paths.extend(commit_meta.referenced_data_file_paths);
+            referenced_data_file_paths.extend(
+                added_delete_files
+                    .iter()
+                    .filter_map(|df| df.referenced_data_file.clone()),
+            );
+            referenced_data_file_paths.sort();
+            referenced_data_file_paths.dedup();
 
             let mut commit_info = IcebergCommitInfo {
                 table_uri: commit_meta.table_uri,
@@ -854,16 +1129,15 @@ impl ExecutionPlan for IcebergCommitExec {
                     &commit_info,
                 )
                 .await?;
-                return commit_output_batch(
-                    schema,
-                    &output,
-                    commit_info.row_count,
+                return Ok(CommitResult {
+                    row_count: commit_info.row_count,
                     added_data_files_count,
-                    0,
-                );
+                    ..Default::default()
+                });
             }
-            let uses_conflict_validation =
-                dynamic_partition_overwrite || overwrite_filter.is_some();
+            let uses_conflict_validation = dynamic_partition_overwrite
+                || overwrite_filter.is_some()
+                || row_level_conflict.is_some();
             if !uses_conflict_validation
                 && let Some(requirement) =
                     expected_snapshot_requirement(expected_snapshot_id, &commit_target)
@@ -903,9 +1177,13 @@ impl ExecutionPlan for IcebergCommitExec {
                 &catalog_table_info,
                 &commit_info.table_properties,
             )?;
-            let catalog_recorded_metadata_location =
+            let planned_metadata_location =
                 metadata_location_from_properties(&commit_info.table_properties)
                     .or_else(|| catalog_table_info.metadata_location.clone());
+            let catalog_recorded_metadata_location = catalog_table_info
+                .metadata_location
+                .clone()
+                .or_else(|| metadata_location_from_properties(&commit_info.table_properties));
             // A catalog entry can precede the first metadata commit for a write planned without
             // a base table. Only that plan may initialize the catalog pointer with a CAS update.
             let initializes_catalog_metadata_pointer = initializes_catalog_metadata_pointer(
@@ -975,14 +1253,14 @@ impl ExecutionPlan for IcebergCommitExec {
                         NewTableMetadataStyle::Uuid,
                     )
                     .await?;
-                    let new_metadata_location =
-                        Self::table_metadata_location(&table_url, &bootstrap_result.metadata_file)?;
+                    let new_metadata_location = bootstrap_result.metadata_location;
                     Self::update_catalog_metadata_location(
                         &context,
                         catalog_table,
                         &commit_info.table_properties,
                         None,
                         &new_metadata_location,
+                        &bootstrap_result.table_metadata,
                     )
                     .await?;
                 } else if catalog_commit_mode.uses_catalog_commit() {
@@ -1000,14 +1278,11 @@ impl ExecutionPlan for IcebergCommitExec {
                     )
                     .await?;
                     if let Some(catalog_table) = catalog_registered_metadata_table {
-                        let new_metadata_location = Self::table_metadata_location(
-                            &table_url,
-                            &bootstrap_result.metadata_file,
-                        )?;
+                        let new_metadata_location = bootstrap_result.metadata_location;
                         Self::publish_filesystem_metadata_location(
                             &context,
                             catalog_table,
-                            catalog_recorded_metadata_location.as_deref(),
+                            planned_metadata_location.as_deref(),
                             &new_metadata_location,
                         )
                         .await
@@ -1018,13 +1293,11 @@ impl ExecutionPlan for IcebergCommitExec {
                     }
                 }
 
-                return commit_output_batch(
-                    schema,
-                    &output,
-                    commit_info.row_count,
+                return Ok(CommitResult {
+                    row_count: commit_info.row_count,
                     added_data_files_count,
-                    0,
-                );
+                    ..Default::default()
+                });
             };
 
             let started = Instant::now();
@@ -1055,9 +1328,15 @@ impl ExecutionPlan for IcebergCommitExec {
                 .await?;
                 let mut table_meta = TableMetadata::from_json(&bytes)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                if catalog_commit_mode.uses_catalog_metadata() {
+                    validate_rest_table_uuid(commit_info.lakehouse_table.as_ref(), &table_meta)?;
+                    validate_catalog_write_location(&table_url, &table_meta)?;
+                }
                 let retry_policy = CommitRetryPolicy::from_properties(&table_meta.properties);
                 let base_codec = BaseMetadataCodec::capture(Some(&table_meta))?;
                 Self::validate_requirements(Some(&table_meta), &commit_info.requirements)?;
+                let mut attempt_removed_data_file_paths = removed_data_file_paths.clone();
+                let mut attempt_removed_delete_files = removed_delete_files.clone();
                 if dynamic_partition_overwrite {
                     let default_spec = table_meta.default_partition_spec().ok_or_else(|| {
                         DataFusionError::Plan(
@@ -1081,36 +1360,54 @@ impl ExecutionPlan for IcebergCommitExec {
                         )
                         .await?;
                     }
-                    let live_data_files =
-                        Self::current_live_data_files(&store_ctx, &table_meta, &commit_target)
-                            .await?;
-                    removed_data_file_paths = Self::dynamic_partition_overwrite_paths(
+                    let (live_data_entries, live_delete_entries) =
+                        Self::current_live_entries(&store_ctx, &table_meta, &commit_target).await?;
+                    let (data_paths, delete_ids) = Self::dynamic_partition_overwrite_removals(
                         &commit_info.data_files,
-                        &live_data_files,
+                        &live_data_entries,
+                        &live_delete_entries,
                         default_spec,
+                        &table_meta.partition_specs,
                         current_schema,
                     )?;
-                } else if let Some(filter) = overwrite_filter.as_ref()
+                    attempt_removed_data_file_paths = data_paths;
+                    attempt_removed_delete_files.extend(delete_ids);
+                } else if let Some(filter) = overwrite_filter.as_ref() {
+                    if let Some(starting_snapshot_id) = expected_snapshot_id {
+                        validate_predicate_overwrite(
+                            &store_ctx,
+                            &table_meta,
+                            &commit_target,
+                            starting_snapshot_id,
+                            filter,
+                            &attempt_removed_data_file_paths,
+                        )
+                        .await?;
+                    }
+                    let delete_ids = Self::predicate_overwrite_delete_removals(
+                        &store_ctx,
+                        &table_meta,
+                        &commit_target,
+                        filter,
+                        &attempt_removed_data_file_paths,
+                    )
+                    .await?;
+                    attempt_removed_delete_files.extend(delete_ids);
+                } else if let Some(row_level) = row_level_conflict.as_ref()
                     && let Some(starting_snapshot_id) = expected_snapshot_id
                 {
-                    let default_spec = table_meta.default_partition_spec().ok_or_else(|| {
-                        DataFusionError::Plan(
-                            "Iceberg table metadata has no default partition spec".to_string(),
-                        )
-                    })?;
-                    let current_schema = table_meta.current_schema().ok_or_else(|| {
-                        DataFusionError::Plan(
-                            "Iceberg table metadata has no current schema".to_string(),
-                        )
-                    })?;
-                    validate_predicate_overwrite(
+                    validate_row_level_conflict(
                         &store_ctx,
                         &table_meta,
                         &commit_target,
                         starting_snapshot_id,
-                        filter,
-                        default_spec,
-                        current_schema,
+                        row_level,
+                        &RowLevelCommitChanges {
+                            snapshot_update_kind,
+                            removed_data_file_paths: &attempt_removed_data_file_paths,
+                            referenced_data_file_paths: &referenced_data_file_paths,
+                            added_delete_files: &commit_info.delete_files,
+                        },
                     )
                     .await?;
                 }
@@ -1118,9 +1415,13 @@ impl ExecutionPlan for IcebergCommitExec {
                     || empty_rewrite_is_noop(snapshot_update_kind, dynamic_partition_overwrite))
                     && commit_info.data_files.is_empty()
                     && commit_info.delete_files.is_empty()
-                    && removed_data_file_paths.is_empty()
+                    && attempt_removed_data_file_paths.is_empty()
+                    && attempt_removed_delete_files.is_empty()
                 {
-                    return commit_output_batch(schema, &output, commit_info.row_count, 0, 0);
+                    return Ok(CommitResult {
+                        row_count: commit_info.row_count,
+                        ..Default::default()
+                    });
                 }
                 let original_format_version = table_meta.format_version;
                 let mut metadata_updates = Vec::new();
@@ -1181,6 +1482,10 @@ impl ExecutionPlan for IcebergCommitExec {
                     );
                 }
                 let row_lineage_start_row_id = table_meta.row_lineage_start_row_id();
+                let assigned_legacy_row_ids = row_lineage_start_row_id.is_some()
+                    && maybe_snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.first_row_id.is_none());
 
                 let current_version = metadata_file_version_from_path(&latest_meta).unwrap_or(0);
                 let next_version = current_version + 1;
@@ -1190,11 +1495,11 @@ impl ExecutionPlan for IcebergCommitExec {
                 let existing_for_next = if catalog_commit_mode.uses_catalog_metadata() {
                     vec![]
                 } else {
-                    metadata_files_for_version(&store_ctx, next_version).await?
+                    metadata_files_from_version(&store_ctx, next_version).await?
                 };
                 if !existing_for_next.is_empty() {
                     log::warn!(
-                        "Detected existing metadata files for version {}: {:?}. Retrying attempt {}",
+                        "Detected existing metadata files at or above version {}: {:?}. Retrying attempt {}",
                         next_version,
                         existing_for_next,
                         attempt
@@ -1218,12 +1523,19 @@ impl ExecutionPlan for IcebergCommitExec {
                         &partition_spec_for_commit,
                         table_meta.format_version,
                     );
+                    let metadata_location =
+                        crate::physical_plan::write_location::resolve_same_store_metadata_location_from_properties(
+                            &table_meta.properties,
+                            &table_url,
+                        )?;
                     SnapshotProducer::new(
                         &tx,
                         commit_info.data_files.clone(),
                         Some(store_ctx.clone()),
                         Some(manifest_meta),
                     )
+                    .with_manifest_merge_properties(&table_meta.properties)?
+                    .with_metadata_location(metadata_location)
                     .with_snapshot_properties(commit_info.snapshot_properties.clone())
                     .with_action_summary_properties(
                         commit_info
@@ -1233,7 +1545,8 @@ impl ExecutionPlan for IcebergCommitExec {
                             .unwrap_or_default(),
                     )
                     .with_added_delete_files(commit_info.delete_files.clone())
-                    .with_removed_data_file_paths(removed_data_file_paths.clone())
+                    .with_removed_data_file_paths(attempt_removed_data_file_paths)
+                    .with_removed_delete_files(attempt_removed_delete_files)
                     .with_added_data_sequence_number(match &output {
                         // A metadata-only upgrade can leave the pinned snapshot unchanged.
                         // V3 must inherit the new commit sequence even for a writer planned on V2.
@@ -1266,6 +1579,10 @@ impl ExecutionPlan for IcebergCommitExec {
                     return Err(error);
                 }
                 let mut action_updates = prepared_snapshot.action_commit().updates().to_vec();
+                let snapshot_id = action_updates.iter().find_map(|update| match update {
+                    TableUpdate::AddSnapshot { snapshot } => Some(snapshot.snapshot_id()),
+                    _ => None,
+                });
                 let removed_delete_files_count = action_updates
                     .iter()
                     .find_map(|update| {
@@ -1284,6 +1601,13 @@ impl ExecutionPlan for IcebergCommitExec {
                         DataFusionError::Execution(format!("Invalid removed delete count: {error}"))
                     })?
                     .unwrap_or(0);
+                let result = CommitResult {
+                    snapshot_id,
+                    assigned_legacy_row_ids,
+                    row_count: commit_info.row_count,
+                    added_data_files_count,
+                    removed_delete_files_count,
+                };
                 for update in &mut action_updates {
                     if let TableUpdate::SetSnapshotRef {
                         ref_name,
@@ -1336,13 +1660,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                 log::trace!("Iceberg catalog commit returned a payload");
                             }
                             prepared_snapshot.commit_succeeded();
-                            return commit_output_batch(
-                                schema,
-                                &output,
-                                commit_info.row_count,
-                                added_data_files_count,
-                                removed_delete_files_count,
-                            );
+                            return Ok(result);
                         }
                         CatalogCommitOutcome::NotSupported
                             if matches!(
@@ -1387,9 +1705,14 @@ impl ExecutionPlan for IcebergCommitExec {
                     ),
                 )
                 .and_then(|()| {
-                    MetadataFileCommit::prepare(&table_url, &table_meta, next_version, style)
+                    MetadataFileCommit::prepare_update(
+                        &table_url,
+                        &mut table_meta,
+                        next_version,
+                        style,
+                    )
                 });
-                let prepared_metadata = match prepared_metadata {
+                let (prepared_metadata, expired) = match prepared_metadata {
                     Ok(metadata) => metadata,
                     Err(error) => {
                         prepared_snapshot.cleanup().await;
@@ -1408,7 +1731,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         continue;
                     }
                 }
-                prepared_metadata.write_hint(&store_ctx).await;
+                let can_expire = prepared_metadata.write_hint(&store_ctx).await;
                 let metadata_location = prepared_metadata.location();
 
                 if let Some(catalog_table) = catalog_fallback_table {
@@ -1418,6 +1741,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         &commit_info.table_properties,
                         catalog_metadata_location.as_deref(),
                         metadata_location,
+                        &table_meta,
                     )
                     .await
                     {
@@ -1427,9 +1751,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         Err(error) if is_catalog_conflict(&error) => {
                             prepared_snapshot.publication_did_not_happen();
                             prepared_snapshot.cleanup().await;
-                            if let Err(delete_err) =
-                                store_ctx.prefixed.delete(prepared_metadata.path()).await
-                            {
+                            if let Err(delete_err) = prepared_metadata.delete(&store_ctx).await {
                                 log::warn!(
                                     "Failed to clean up uncommitted Iceberg metadata {}: {delete_err}",
                                     prepared_metadata.path()
@@ -1450,7 +1772,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         Self::publish_filesystem_metadata_location(
                             &context,
                             catalog_table,
-                            catalog_recorded_metadata_location.as_deref(),
+                            planned_metadata_location.as_deref(),
                             metadata_location,
                         )
                         .await
@@ -1458,21 +1780,12 @@ impl ExecutionPlan for IcebergCommitExec {
                     }
                 }
 
-                return commit_output_batch(
-                    schema,
-                    &output,
-                    commit_info.row_count,
-                    added_data_files_count,
-                    removed_delete_files_count,
-                );
+                if can_expire {
+                    expired.delete(&store_ctx).await;
+                }
+                return Ok(result);
             }
-        };
-
-        let stream = once(future);
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
-            stream,
-        )))
+        }
     }
 }
 
@@ -1622,6 +1935,7 @@ mod tests {
                 row_count: 0,
                 action_summary: None,
                 removed_data_file_paths: vec![],
+                referenced_data_file_paths: vec![],
                 skip_empty_commit: false,
                 requirements: vec![],
                 table_properties,
@@ -2296,6 +2610,7 @@ mod tests {
                     row_count: 0,
                     action_summary: None,
                     removed_data_file_paths: vec![],
+                    referenced_data_file_paths: vec![],
                     skip_empty_commit,
                     requirements: vec![],
                     table_properties,
@@ -2580,13 +2895,15 @@ mod tests {
             .await
             .expect("publish upgrade");
             assert!(matches!(publication, MetadataWriteOutcome::Written));
-            let result = planned
+            let input = planned
+                .input
                 .execute(0, context.task_ctx())
-                .expect("rewrite stream")
-                .try_collect::<Vec<_>>()
+                .expect("writer stream");
+            let result = planned
+                .commit_stream(context.task_ctx(), input, HashSet::new())
                 .await
                 .expect("commit planned V2 rewrite after upgrade");
-            assert_eq!(result[0].num_rows(), 1);
+            assert!(result.assigned_legacy_row_ids);
             let location = crate::table::find_latest_metadata_file(&store, &table_url)
                 .await
                 .expect("rewrite location");
@@ -2757,6 +3074,7 @@ mod tests {
                         row_count: 1,
                         action_summary: None,
                         removed_data_file_paths: vec![],
+                        referenced_data_file_paths: vec![],
                         skip_empty_commit: false,
                         requirements: vec![],
                         table_properties,
@@ -2856,5 +3174,395 @@ mod tests {
                 .await
                 .expect("successfully committed task file");
         });
+    }
+
+    #[test]
+    fn delete_obsolescence_respects_sequence_semantics() {
+        let make_entry = |content: DataContentType, seq: Option<i64>| {
+            let mut file = partitioned_data_file("del.parquet", 0, 1);
+            file.content = content;
+            ManifestEntry::new(
+                crate::spec::ManifestStatus::Existing,
+                Some(1),
+                seq,
+                seq,
+                file,
+            )
+        };
+
+        for content in [
+            DataContentType::PositionDeletes,
+            DataContentType::EqualityDeletes,
+        ] {
+            assert!(IcebergCommitExec::delete_is_obsolete(
+                &make_entry(content, Some(5)),
+                None
+            ));
+            assert!(!IcebergCommitExec::delete_is_obsolete(
+                &make_entry(content, Some(0)),
+                Some(5)
+            ));
+            assert!(!IcebergCommitExec::delete_is_obsolete(
+                &make_entry(content, None),
+                Some(5)
+            ));
+        }
+
+        // Position deletes apply when data_seq <= delete_seq, so only delete_seq < min_seq is obsolete.
+        assert!(IcebergCommitExec::delete_is_obsolete(
+            &make_entry(DataContentType::PositionDeletes, Some(4)),
+            Some(5)
+        ));
+        assert!(!IcebergCommitExec::delete_is_obsolete(
+            &make_entry(DataContentType::PositionDeletes, Some(5)),
+            Some(5)
+        ));
+        assert!(!IcebergCommitExec::delete_is_obsolete(
+            &make_entry(DataContentType::PositionDeletes, Some(6)),
+            Some(5)
+        ));
+
+        // Equality deletes apply strictly when data_seq < delete_seq, so delete_seq <= min_seq is obsolete.
+        assert!(IcebergCommitExec::delete_is_obsolete(
+            &make_entry(DataContentType::EqualityDeletes, Some(4)),
+            Some(5)
+        ));
+        assert!(IcebergCommitExec::delete_is_obsolete(
+            &make_entry(DataContentType::EqualityDeletes, Some(5)),
+            Some(5)
+        ));
+        assert!(!IcebergCommitExec::delete_is_obsolete(
+            &make_entry(DataContentType::EqualityDeletes, Some(6)),
+            Some(5)
+        ));
+    }
+
+    #[test]
+    fn dynamic_overwrite_scopes_position_equality_dv_and_global_deletes() {
+        let unpartitioned_spec = PartitionSpec::unpartitioned_spec();
+        let spec = identity_partition_spec();
+        let all_specs = vec![unpartitioned_spec, spec.clone()];
+        let schema = identity_partition_schema(PrimitiveType::Int);
+
+        let entry = |file: DataFile, seq: i64| {
+            ManifestEntry::new(
+                crate::spec::ManifestStatus::Existing,
+                Some(seq),
+                Some(seq),
+                Some(seq),
+                file,
+            )
+        };
+
+        let live_data = vec![
+            entry(partitioned_data_file("d1.parquet", 3, 1), 1),
+            entry(partitioned_data_file("d2.parquet", 3, 2), 1),
+        ];
+
+        let mut file_pos_1 = partitioned_data_file("pos-f1.parquet", 3, 1);
+        file_pos_1.content = DataContentType::PositionDeletes;
+        file_pos_1.referenced_data_file = Some("d1.parquet".to_string());
+
+        let mut part_pos_1 = partitioned_data_file("pos-p1.parquet", 3, 1);
+        part_pos_1.content = DataContentType::PositionDeletes;
+
+        let mut part_pos_2 = partitioned_data_file("pos-p2.parquet", 3, 2);
+        part_pos_2.content = DataContentType::PositionDeletes;
+
+        let mut eq_1 = partitioned_data_file("eq-p1.parquet", 3, 1);
+        eq_1.content = DataContentType::EqualityDeletes;
+        eq_1.equality_ids = vec![2];
+
+        let mut eq_2 = partitioned_data_file("eq-p2.parquet", 3, 2);
+        eq_2.content = DataContentType::EqualityDeletes;
+        eq_2.equality_ids = vec![2];
+
+        let mut dv_1 = partitioned_data_file("shared.puffin", 3, 1);
+        dv_1.content = DataContentType::PositionDeletes;
+        dv_1.file_format = DataFileFormat::Puffin;
+        dv_1.referenced_data_file = Some("d1.parquet".to_string());
+        dv_1.content_offset = Some(4);
+        dv_1.content_size_in_bytes = Some(32);
+
+        let mut dv_2 = partitioned_data_file("shared.puffin", 3, 2);
+        dv_2.content = DataContentType::PositionDeletes;
+        dv_2.file_format = DataFileFormat::Puffin;
+        dv_2.referenced_data_file = Some("d2.parquet".to_string());
+        dv_2.content_offset = Some(36);
+        dv_2.content_size_in_bytes = Some(32);
+
+        let mut global_eq = partitioned_data_file("global-eq.parquet", 0, 0);
+        global_eq.partition.clear();
+        global_eq.content = DataContentType::EqualityDeletes;
+        global_eq.equality_ids = vec![2];
+
+        let live_deletes = vec![
+            entry(file_pos_1.clone(), 2),
+            entry(part_pos_1.clone(), 2),
+            entry(part_pos_2.clone(), 2),
+            entry(eq_1.clone(), 2),
+            entry(eq_2.clone(), 2),
+            entry(dv_1.clone(), 2),
+            entry(dv_2.clone(), 2),
+            entry(global_eq.clone(), 2),
+        ];
+
+        // Overwriting partition 1 drops only partition 1 deletes and retains partition 2 + global eq.
+        let added = vec![partitioned_data_file("new-1.parquet", 3, 1)];
+        let (removed_data, removed_deletes) =
+            IcebergCommitExec::dynamic_partition_overwrite_removals(
+                &added,
+                &live_data,
+                &live_deletes,
+                &spec,
+                &all_specs,
+                &schema,
+            )
+            .expect("dynamic overwrite removals");
+        assert_eq!(removed_data, vec!["d1.parquet"]);
+        assert_eq!(
+            removed_deletes,
+            HashSet::from([
+                DeleteFileIdentity::from_data_file(&file_pos_1),
+                DeleteFileIdentity::from_data_file(&part_pos_1),
+                DeleteFileIdentity::from_data_file(&eq_1),
+                DeleteFileIdentity::from_data_file(&dv_1),
+            ])
+        );
+        assert!(!removed_deletes.contains(&DeleteFileIdentity::from_data_file(&part_pos_2)));
+        assert!(!removed_deletes.contains(&DeleteFileIdentity::from_data_file(&eq_2)));
+        assert!(!removed_deletes.contains(&DeleteFileIdentity::from_data_file(&dv_2)));
+        assert!(!removed_deletes.contains(&DeleteFileIdentity::from_data_file(&global_eq)));
+
+        // Once partition 2 is also overwritten (leaving only new-1 at seq 3 >= global_eq seq 2),
+        // the global equality delete becomes obsolete and is removed.
+        let live_data_after = vec![
+            entry(partitioned_data_file("new-1.parquet", 3, 1), 3),
+            entry(partitioned_data_file("d2.parquet", 3, 2), 1),
+        ];
+        let live_deletes_after = vec![
+            entry(part_pos_2.clone(), 2),
+            entry(eq_2.clone(), 2),
+            entry(dv_2.clone(), 2),
+            entry(global_eq.clone(), 2),
+        ];
+        let added_2 = vec![partitioned_data_file("new-2.parquet", 3, 2)];
+        let (removed_data_2, removed_deletes_2) =
+            IcebergCommitExec::dynamic_partition_overwrite_removals(
+                &added_2,
+                &live_data_after,
+                &live_deletes_after,
+                &spec,
+                &all_specs,
+                &schema,
+            )
+            .expect("second dynamic overwrite removals");
+        assert_eq!(removed_data_2, vec!["d2.parquet"]);
+        assert_eq!(
+            removed_deletes_2,
+            HashSet::from([
+                DeleteFileIdentity::from_data_file(&part_pos_2),
+                DeleteFileIdentity::from_data_file(&eq_2),
+                DeleteFileIdentity::from_data_file(&dv_2),
+                DeleteFileIdentity::from_data_file(&global_eq),
+            ])
+        );
+    }
+
+    #[test]
+    fn scoped_overwrite_handles_historical_spec_deletes_when_live_data_uses_default_spec() {
+        let unpartitioned_spec = PartitionSpec::unpartitioned_spec();
+        let spec = identity_partition_spec();
+        let all_specs = vec![unpartitioned_spec, spec.clone()];
+        let schema = identity_partition_schema(PrimitiveType::Int);
+
+        let entry = |file: DataFile, seq: Option<i64>| {
+            ManifestEntry::new(
+                crate::spec::ManifestStatus::Existing,
+                Some(1),
+                seq,
+                seq,
+                file,
+            )
+        };
+
+        let live_data = vec![
+            entry(partitioned_data_file("d1.parquet", 3, 1), Some(4)),
+            entry(partitioned_data_file("d2.parquet", 3, 2), Some(4)),
+        ];
+
+        // Historical spec-0 position deletes: one obsolete (seq 3 < 4), one non-obsolete (seq 5 >= 4).
+        let mut obsolete_spec0_pos = partitioned_data_file("old-pos-seq3.parquet", 0, 0);
+        obsolete_spec0_pos.partition.clear();
+        obsolete_spec0_pos.content = DataContentType::PositionDeletes;
+
+        let mut dangling_spec0_pos = partitioned_data_file("old-pos-seq5.parquet", 0, 0);
+        dangling_spec0_pos.partition.clear();
+        dangling_spec0_pos.content = DataContentType::PositionDeletes;
+
+        let live_deletes = vec![
+            entry(obsolete_spec0_pos.clone(), Some(3)),
+            entry(dangling_spec0_pos.clone(), Some(5)),
+        ];
+
+        // Dynamic overwrite of partition 1 drops the obsolete spec-0 delete and retains the newer one.
+        let added = vec![partitioned_data_file("new-1.parquet", 3, 1)];
+        let (removed_data, removed_deletes) =
+            IcebergCommitExec::dynamic_partition_overwrite_removals(
+                &added,
+                &live_data,
+                &live_deletes,
+                &spec,
+                &all_specs,
+                &schema,
+            )
+            .expect("dynamic overwrite handles historical spec deletes");
+        assert_eq!(removed_data, vec!["d1.parquet"]);
+        assert_eq!(
+            removed_deletes,
+            HashSet::from([DeleteFileIdentity::from_data_file(&obsolete_spec0_pos)])
+        );
+
+        // Predicate overwrite of partition 1 behaves identically.
+        let filter = OverwriteFilter::new(crate::datasource::predicate::Predicate::new(
+            &schema,
+            &datafusion_expr::col("part").eq(datafusion_expr::lit(1i32)),
+        ));
+        let pred_removed = IcebergCommitExec::select_predicate_overwrite_delete_removals(
+            &filter,
+            &["d1.parquet".to_string()],
+            &live_data,
+            &live_deletes,
+            &all_specs,
+        );
+        assert_eq!(
+            pred_removed,
+            HashSet::from([DeleteFileIdentity::from_data_file(&obsolete_spec0_pos)])
+        );
+
+        // A surviving data entry without an explicit sequence number still counts as surviving data.
+        let live_data_without_seq = vec![entry(partitioned_data_file("d2.parquet", 3, 2), None)];
+        assert_eq!(
+            IcebergCommitExec::min_remaining_data_sequence(&live_data_without_seq, &HashSet::new()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn predicate_overwrite_delete_removals_preserve_partial_partition_and_scope_multi_spec() {
+        use crate::datasource::predicate::Predicate;
+        use crate::spec::Transform;
+
+        let unpartitioned_spec = PartitionSpec::unpartitioned_spec();
+        let trunc_spec = PartitionSpec::builder()
+            .with_spec_id(1)
+            .add_field_with_id(2, 1000, "part_trunc", Transform::Truncate(3))
+            .build();
+        let id_spec = PartitionSpec::builder()
+            .with_spec_id(2)
+            .add_field_with_id(2, 1001, "part", Transform::Identity)
+            .build();
+        let all_specs = vec![unpartitioned_spec, trunc_spec, id_spec];
+        let schema = identity_partition_schema(PrimitiveType::Int);
+
+        let entry = |file: DataFile, seq: i64| {
+            ManifestEntry::new(
+                crate::spec::ManifestStatus::Existing,
+                Some(seq),
+                Some(seq),
+                Some(seq),
+                file,
+            )
+        };
+
+        // Two files in spec 1 (part_trunc = 0) and one file in spec 2 (part = 1), plus spec 2 (part = 5).
+        let d_trunc_a = partitioned_data_file("trunc-a.parquet", 1, 0);
+        let d_trunc_b = partitioned_data_file("trunc-b.parquet", 1, 0);
+        let d_id_1 = partitioned_data_file("id-1.parquet", 2, 1);
+        let d_id_5 = partitioned_data_file("id-5.parquet", 2, 5);
+        let live_data = vec![
+            entry(d_trunc_a, 1),
+            entry(d_trunc_b, 1),
+            entry(d_id_1, 1),
+            entry(d_id_5, 1),
+        ];
+
+        let mut file_pos_trunc_a = partitioned_data_file("pos-trunc-a.parquet", 1, 0);
+        file_pos_trunc_a.content = DataContentType::PositionDeletes;
+        file_pos_trunc_a.referenced_data_file = Some("trunc-a.parquet".to_string());
+
+        let mut part_eq_trunc_0 = partitioned_data_file("eq-trunc-0.parquet", 1, 0);
+        part_eq_trunc_0.content = DataContentType::EqualityDeletes;
+        part_eq_trunc_0.equality_ids = vec![1];
+
+        let mut part_eq_id_1 = partitioned_data_file("eq-id-1.parquet", 2, 1);
+        part_eq_id_1.content = DataContentType::EqualityDeletes;
+        part_eq_id_1.equality_ids = vec![1];
+
+        let mut part_eq_id_5 = partitioned_data_file("eq-id-5.parquet", 2, 5);
+        part_eq_id_5.content = DataContentType::EqualityDeletes;
+        part_eq_id_5.equality_ids = vec![1];
+
+        let mut global_eq = partitioned_data_file("global-eq.parquet", 0, 0);
+        global_eq.partition.clear();
+        global_eq.content = DataContentType::EqualityDeletes;
+        global_eq.equality_ids = vec![1];
+
+        let live_deletes = vec![
+            entry(file_pos_trunc_a.clone(), 2),
+            entry(part_eq_trunc_0.clone(), 2),
+            entry(part_eq_id_1.clone(), 2),
+            entry(part_eq_id_5.clone(), 2),
+            entry(global_eq.clone(), 2),
+        ];
+
+        // 1. Predicate `part < 2` partially matches truncate(3, part)=0 (part=2 does not match),
+        //    fully matches spec-2 part=1, and does not match spec-2 part=5.
+        //    Only trunc-a and id-1 are removed; trunc-b (in truncate=0) and id-5 survive.
+        //    `eq-trunc-0` MUST be retained for surviving `trunc-b`, while `pos-trunc-a` and `eq-id-1` are dropped.
+        let partial_trunc_filter = OverwriteFilter::new(Predicate::new(
+            &schema,
+            &datafusion_expr::col("part").lt(datafusion_expr::lit(2i32)),
+        ));
+        let removed = IcebergCommitExec::select_predicate_overwrite_delete_removals(
+            &partial_trunc_filter,
+            &["trunc-a.parquet".to_string(), "id-1.parquet".to_string()],
+            &live_data,
+            &live_deletes,
+            &all_specs,
+        );
+        assert_eq!(
+            removed,
+            HashSet::from([
+                DeleteFileIdentity::from_data_file(&file_pos_trunc_a),
+                DeleteFileIdentity::from_data_file(&part_eq_id_1),
+            ])
+        );
+
+        // 2. Predicate `part < 3` proves ALL rows in truncate(3, part)=0 AND spec-2 part=1 match,
+        //    so `eq-trunc-0`, `pos-trunc-a`, and `eq-id-1` are all dropped while `eq-id-5` and `global-eq` stay.
+        let full_trunc_filter = OverwriteFilter::new(Predicate::new(
+            &schema,
+            &datafusion_expr::col("part").lt(datafusion_expr::lit(3i32)),
+        ));
+        let removed_full = IcebergCommitExec::select_predicate_overwrite_delete_removals(
+            &full_trunc_filter,
+            &[
+                "trunc-a.parquet".to_string(),
+                "trunc-b.parquet".to_string(),
+                "id-1.parquet".to_string(),
+            ],
+            &live_data,
+            &live_deletes,
+            &all_specs,
+        );
+        assert_eq!(
+            removed_full,
+            HashSet::from([
+                DeleteFileIdentity::from_data_file(&file_pos_trunc_a),
+                DeleteFileIdentity::from_data_file(&part_eq_trunc_0),
+                DeleteFileIdentity::from_data_file(&part_eq_id_1),
+            ])
+        );
     }
 }

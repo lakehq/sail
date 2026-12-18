@@ -2,7 +2,7 @@
 
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::catalog::{CatalogTableIdentity, LakehouseExecutionContext};
 use sail_common_datafusion::datasource::{OptionLayer, SourceInfo};
 use sail_common_datafusion::lakeprocedure::{LakeProcedureCall, LakeProcedureExecutionTarget};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use crate::lake_source::{
 };
 use crate::spec::TableMetadata;
 use crate::table::metadata_loader::{
-    load_metadata_file_bytes, metadata_location_to_object_path_string,
+    load_registered_metadata, metadata_location_to_object_path_string,
 };
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -22,6 +22,21 @@ pub(crate) struct ProcedureTable {
     pub(super) table_location: String,
     pub(super) table_properties: Vec<(String, String)>,
     pub(super) lakehouse_table: Option<LakehouseExecutionContext>,
+}
+
+pub(super) fn same_table_identity(
+    left: &CatalogTableIdentity,
+    right: &CatalogTableIdentity,
+) -> bool {
+    left.table_id == right.table_id
+        && left
+            .table_uri
+            .as_deref()
+            .map(super::expire_snapshots::strip_trailing_slashes)
+            == right
+                .table_uri
+                .as_deref()
+                .map(super::expire_snapshots::strip_trailing_slashes)
 }
 
 impl ProcedureTable {
@@ -78,7 +93,10 @@ impl ProcedureTable {
             return plan_err!("Iceberg procedure table does not match its bound call target");
         }
         if let Some(identity_location) = context.table_identity.table_uri.as_deref()
-            && identity_location != self.table_location
+            && !super::expire_snapshots::same_table_location(
+                identity_location,
+                &self.table_location,
+            )
         {
             return plan_err!(
                 "Iceberg procedure table location does not match its bound table identity"
@@ -121,10 +139,19 @@ pub(super) async fn load_current_metadata(
         catalog_info.is_catalog_managed_iceberg_table
             || catalog_managed_iceberg_from_properties(table_properties),
     )?;
-    let metadata_file = match metadata_location {
-        Some(location) => metadata_location_to_object_path_string(&location)?,
+    let metadata_file = match metadata_location.as_deref() {
+        Some(location) => metadata_location_to_object_path_string(location)?,
         None => crate::table::find_latest_metadata_file(&object_store, table_url).await?,
     };
-    let bytes = load_metadata_file_bytes(&object_store, &metadata_file).await?;
-    TableMetadata::from_json(&bytes).map_err(|error| DataFusionError::External(Box::new(error)))
+    let bytes = load_registered_metadata(
+        &ctx.runtime_env(),
+        &object_store,
+        metadata_location.as_deref(),
+        &metadata_file,
+    )
+    .await?;
+    let metadata = TableMetadata::from_json(&bytes)
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    crate::operations::metadata_commit::validate_rest_table_uuid(lakehouse_table, &metadata)?;
+    Ok(metadata)
 }

@@ -102,6 +102,36 @@ def test_iceberg_time_travel_by_snapshot_id(spark, tmp_path):
     assert_frame_equal(actual_pdf, pd.DataFrame({"id": [1], "value": ["v0"]}).astype(actual_pdf.dtypes))
 
 
+def test_iceberg_time_travel_same_millisecond(spark, tmp_path):
+    name = "tt_same_millisecond"
+    table_path, table_location = _table_path_and_uri(tmp_path, name)
+    spark.createDataFrame([Row(id=1)]).write.format("iceberg").mode("overwrite").save(table_location)
+    spark.createDataFrame([Row(id=2)]).write.format("iceberg").mode("append").save(table_location)
+
+    # Two changes to main in the same millisecond, with the smaller snapshot ID last.
+    first, second = _snapshot_ids(table_path)
+    metadata = _read_latest_metadata(table_path)
+    tied_ms = metadata["last-updated-ms"] + 1
+    for snapshot_id in sorted((first, second), reverse=True):
+        metadata["snapshot-log"].append({"timestamp-ms": tied_ms, "snapshot-id": snapshot_id})
+    metadata["snapshot-log"].append({"timestamp-ms": tied_ms + 1, "snapshot-id": second})
+    metadata["last-updated-ms"] = tied_ms + 1
+    _write_latest_metadata(table_path, metadata)
+
+    stamp = datetime.fromtimestamp(tied_ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+    expected = [(1,)] if first < second else [(1,), (2,)]
+    try:
+        spark.sql(f"CREATE TABLE {name} USING iceberg LOCATION '{escape_sql_string_literal(table_location)}'")
+        assert spark.sql(f"SELECT id FROM {name} TIMESTAMP AS OF '{stamp}' ORDER BY id").collect() == expected
+        for relation in ("files", "entries", "manifests"):
+            table = f"{name}.{relation}"
+            assert spark.sql(f"SELECT count(*) FROM {table} TIMESTAMP AS OF '{stamp}'").first()[0] == len(expected)
+            assert spark.read.format("iceberg").option("timestampAsOf", stamp).load(table).count() == len(expected)
+            assert spark.read.format("iceberg").option("as-of-timestamp", tied_ms).load(table).count() == len(expected)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
 def test_iceberg_time_travel_by_timestamp(spark, tmp_path):
     table_path, table_location = _table_path_and_uri(tmp_path, "tt_by_timestamp")
 
@@ -133,6 +163,96 @@ def test_iceberg_time_travel_by_timestamp(spark, tmp_path):
         .collect()
     )
     assert rows == [Row(id=1, value="v0"), Row(id=2, value="v1"), Row(id=3, value="v2")]
+
+
+@pytest.mark.parametrize("entry", ["path", "table", "identifier"])
+def test_iceberg_time_travel_by_epoch_millis(spark, iceberg_snapshot_history, entry):
+    # Spark 3.5.9 + Iceberg 1.12.0 accepts as-of-timestamp. Spark 4.1 uses timestampAsOf.
+    table, path, snapshots = iceberg_snapshot_history
+    # A snapshot can be published on main later than its creation time.
+    history = _read_latest_metadata(path)["snapshot-log"]
+    assert [event["snapshot-id"] for event in history] == [snapshot["snapshot-id"] for snapshot in snapshots]
+    first, second, third = (event["timestamp-ms"] for event in history)
+    for millis, expected in [
+        (first, [(1,)]),
+        (second - 1, [(1,)]),
+        (second, [(1,), (2,)]),
+        (third, [(1,), (2,), (3,)]),
+    ]:
+        actual = _read_with_selector(spark, table, path, entry, {"AS-OF-TIMESTAMP": millis})
+        assert actual.schema.simpleString() == "struct<id:bigint>"
+        assert actual.orderBy("id").collect() == expected
+
+    with pytest.raises(Exception, match="No Iceberg snapshot exists"):
+        _read_with_selector(spark, table, path, entry, {"as-of-timestamp": first - 1}).collect()
+
+
+@pytest.mark.parametrize("entry", ["path", "table", "identifier"])
+def test_time_travel_rejects_incremental_bounds(spark, iceberg_snapshot_history, entry):
+    table, path, snapshots = iceberg_snapshot_history
+    millis = _read_latest_metadata(path)["snapshot-log"][1]["timestamp-ms"]
+    stamp = datetime.fromtimestamp(millis / 1000, timezone.utc).isoformat(timespec="milliseconds")
+    start = {"start-snapshot-id": snapshots[0]["snapshot-id"]}
+    end = {"end-snapshot-id": snapshots[1]["snapshot-id"]}
+    for bounds in [start, end, start | end]:
+        for selector in [
+            {"as-of-timestamp": millis},
+            {"timestampAsOf": stamp},
+            {"timestamp_as_of": stamp},
+            {"snapshot-id": snapshots[1]["snapshot-id"]},
+        ]:
+            with pytest.raises(Exception, match="Cannot use time travel in incremental scan"):
+                _read_with_selector(spark, table, path, entry, bounds | selector).collect()
+
+    for selector in [
+        {"versionAsOf": snapshots[1]["snapshot-id"]},
+        {"version_as_of": snapshots[1]["snapshot-id"]},
+    ]:
+        for bounds in [start, start | end]:
+            with pytest.raises(Exception, match="Cannot use time travel in incremental scan"):
+                _read_with_selector(spark, table, path, entry, bounds | selector).collect()
+        with pytest.raises(Exception, match="Cannot set only `end-snapshot-id`"):
+            _read_with_selector(spark, table, path, entry, end | selector).collect()
+
+
+@pytest.mark.parametrize("entry", ["path", "table", "identifier"])
+def test_version_as_of_tag_rejects_incremental_bounds(spark, selector_table, entry):
+    table, table_path, snapshot_id, _ = selector_table
+    start = {"start-snapshot-id": snapshot_id}
+    end = {"end-snapshot-id": snapshot_id}
+    for selector in [{"versionAsOf": "frozen"}, {"version_as_of": "frozen"}, {"tag": "frozen"}]:
+        for bounds in [start, start | end]:
+            with pytest.raises(Exception, match="Cannot use time travel in incremental scan"):
+                _read_with_selector(spark, table, table_path, entry, bounds | selector).collect()
+
+    with pytest.raises(Exception, match="Cannot set only `end-snapshot-id`"):
+        _read_with_selector(spark, table, table_path, entry, end | {"versionAsOf": "frozen"}).collect()
+
+    for selector in [{"versionAsOf": "audit"}, {"branch": "audit"}, {"versionAsOf": "main"}]:
+        # Named branches are allowed alongside start-snapshot-id (not rejected as time travel).
+        _read_with_selector(spark, table, table_path, entry, start | selector).collect()
+
+
+@pytest.mark.parametrize("history", ["missing", "empty", "missing-snapshot"])
+def test_time_travel_needs_snapshot_log(spark, iceberg_snapshot_history, history):
+    table, path, snapshots = iceberg_snapshot_history
+    metadata = _read_latest_metadata(path)
+    millis = metadata["snapshot-log"][1]["timestamp-ms"]
+    if history == "missing":
+        del metadata["snapshot-log"]
+    elif history == "empty":
+        metadata["snapshot-log"] = []
+    else:
+        metadata["snapshot-log"][1]["snapshot-id"] = -10
+    _write_latest_metadata(path, metadata)
+    stamp = datetime.fromtimestamp(millis / 1000, timezone.utc).isoformat(timespec="milliseconds")
+    for options in [{"as-of-timestamp": millis}, {"timestampAsOf": stamp}]:
+        with pytest.raises(Exception, match="snapshot-log"):
+            spark.read.format("iceberg").options(**options).load(str(path)).collect()
+
+    assert spark.table(table).orderBy("id").collect() == [(1,), (2,), (3,)]
+    by_id = spark.read.format("iceberg").option("snapshot-id", snapshots[1]["snapshot-id"]).load(str(path))
+    assert by_id.orderBy("id").collect() == [(1,), (2,)]
 
 
 @pytest.mark.parametrize("snapshot_option", ["versionAsOf", "snapshotId", "snapshot-id"])
@@ -273,6 +393,7 @@ def test_snapshot_reference_schema_evolution(spark, selector_table, entry):
         ("versionAsOf", "frozen", False),
         ("versionAsOf", snapshot_id, False),
         ("timestampAsOf", timestamp, False),
+        ("as-of-timestamp", _ordered_snapshots(_read_latest_metadata(table_path))[0]["timestamp-ms"], False),
         ("ref", "audit", True),
         ("use_ref", "frozen", False),
         ("tag", "frozen", False),
@@ -292,7 +413,13 @@ def test_snapshot_reference_schema_evolution(spark, selector_table, entry):
 def test_conflicting_snapshot_selectors(spark, selector_table, entry):
     table, table_path, snapshot_id, timestamp = selector_table
     before = _read_latest_metadata(table_path)
+    timestamp_ms = _ordered_snapshots(before)[0]["timestamp-ms"]
     for options in [
+        {"as-of-timestamp": timestamp_ms, "timestampAsOf": timestamp},
+        {"as-of-timestamp": timestamp_ms + 1, "timestamp_as_of": timestamp},
+        {"as-of-timestamp": timestamp_ms, "snapshot-id": snapshot_id},
+        {"as-of-timestamp": timestamp_ms, "branch": "audit"},
+        {"as-of-timestamp": timestamp_ms, "tag": "frozen"},
         {"versionAsOf": snapshot_id, "timestampAsOf": timestamp},
         {"branch": "audit", "versionAsOf": "audit"},
         {"branch": "audit", "timestampAsOf": timestamp},
@@ -328,6 +455,11 @@ def test_invalid_snapshot_selectors_do_not_fall_back(spark, selector_table, entr
         ("tag", "audit", "not a tag"),
         ("tag", "main", "not a tag"),
         ("snapshotId", "not-an-id", "invalid option"),
+        ("as-of-timestamp", "2025-01-01T00:00:00Z", "invalid option"),
+        ("as-of-timestamp", "9223372036854775808", "invalid option"),
+        ("as-of-timestamp", "", "must not be empty"),
+        ("start-timestamp", "1000", "Only changelog scans support"),
+        ("END-TIMESTAMP", "1000", "Only changelog scans support"),
         ("timestampAsOf", "not-a-timestamp", "Invalid timestamp"),
         ("timestampAsOf", "1900-01-01T00:00:00Z", "No Iceberg snapshot exists"),
         *[(option, "", "must not be empty") for option in ["versionAsOf", "snapshotId", "timestampAsOf", "ref", "tag"]],
@@ -357,6 +489,7 @@ def test_snapshot_selectors_on_empty_table(spark, tmp_path, entry):
             ({"branch": "missing"}, "Unknown Iceberg ref"),
             ({"tag": "main"}, "not a tag"),
             ({"timestampAsOf": "2000-01-01T00:00:00Z"}, "No Iceberg snapshot exists"),
+            ({"as-of-timestamp": 1000}, "No Iceberg snapshot exists"),
             ({"branch": "main", "versionAsOf": "-10"}, "Conflicting Iceberg snapshot selectors"),
             ({"versionAsOf": ""}, "must not be empty"),
         ]:

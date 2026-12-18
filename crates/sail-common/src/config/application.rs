@@ -555,6 +555,7 @@ pub struct ExecutionConfig {
     pub use_row_number_estimates_to_optimize_partitioning: bool,
     pub file_listing_cache: FileListingCacheConfig,
     pub delta_snapshot_cache: DeltaSnapshotCacheConfig,
+    pub iceberg_metadata_cache: IcebergMetadataCacheConfig,
     pub checkpoint: CheckpointConfig,
 }
 
@@ -577,6 +578,22 @@ pub struct FileListingCacheConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeltaSnapshotCacheConfig {
+    pub r#type: CacheType,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub ttl: Option<u64>,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub max_entries: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcebergMetadataCacheConfig {
     pub r#type: CacheType,
     #[serde(
         serialize_with = "serialize_non_zero",
@@ -900,6 +917,39 @@ pub enum OneLakeApi {
     Iceberg,
 }
 
+/// OAuth 2.0 client credentials configuration for an Iceberg REST catalog.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcebergRestOAuthConfig {
+    /// Optional OAuth 2.0 client ID for the client credentials flow. Requires
+    /// `oauth_client_secret`. Omit for secret-only OAuth endpoints such as
+    /// Snowflake Horizon Catalog.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    /// OAuth 2.0 client secret for the client credentials flow, or a
+    /// secret-only credential such as a Snowflake Horizon Programmatic Access
+    /// Token. Cannot be combined with bearer token or HTTP Basic options.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_secret"
+    )]
+    pub oauth_client_secret: Option<SecretString>,
+    /// OAuth 2.0 token endpoint URI (equivalent to Iceberg
+    /// `oauth2-server-uri`). Defaults to `<uri>/v1/oauth/tokens` when
+    /// omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_server_uri: Option<String>,
+    /// Optional OAuth 2.0 `scope` parameter sent in the token request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_scope: Option<String>,
+    /// Optional OAuth 2.0 `audience` parameter sent in the token request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_audience: Option<String>,
+    /// Optional OAuth 2.0 `resource` parameter sent in the token request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_resource: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -931,12 +981,10 @@ pub enum CatalogType {
         /// than `none`.
         #[serde(skip_serializing_if = "Option::is_none")]
         access_delegation: Option<String>,
+        /// Bearer token for authentication. `oauth_access_token` is accepted as
+        /// a deprecated alias.
         #[serde(
-            skip_serializing_if = "Option::is_none",
-            serialize_with = "serialize_optional_secret"
-        )]
-        oauth_access_token: Option<SecretString>,
-        #[serde(
+            alias = "oauth_access_token",
             skip_serializing_if = "Option::is_none",
             serialize_with = "serialize_optional_secret"
         )]
@@ -949,6 +997,8 @@ pub enum CatalogType {
         /// plain string.
         #[serde(skip_serializing_if = "Option::is_none")]
         bearer_access_token_file: Option<String>,
+        #[serde(flatten)]
+        oauth: Box<IcebergRestOAuthConfig>,
         /// User name for HTTP Basic authentication, which some REST catalog
         /// servers accept instead of a token. Must be set together with
         /// `password` and cannot be combined with the token options.

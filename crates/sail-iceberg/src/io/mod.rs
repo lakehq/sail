@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
+use datafusion::catalog::Session;
 use datafusion::common::DataFusionError;
+use datafusion::execution::TaskContext;
+use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use sail_common::runtime::RuntimeHandle;
@@ -14,6 +17,9 @@ use crate::spec::{
     FormatVersion, Manifest, ManifestContentType, ManifestEntry, ManifestList, ManifestMetadata,
     ManifestStatus, PartitionSpec,
 };
+use crate::table::cache::{CacheLookup, IcebergCacheContext};
+
+pub(crate) const DEFAULT_MANIFEST_FETCH_CONCURRENCY: usize = 16;
 
 pub(crate) mod deletion_vector;
 pub(crate) mod puffin;
@@ -26,6 +32,7 @@ pub struct StoreContext {
     pub prefixed: Arc<dyn object_store::ObjectStore>,
     pub prefix_path: ObjectPath,
     pub runtime: Option<RuntimeHandle>,
+    pub(crate) cache: Option<Arc<IcebergCacheContext>>,
 }
 
 impl StoreContext {
@@ -42,12 +49,26 @@ impl StoreContext {
             prefixed,
             prefix_path: base_path,
             runtime: None,
+            cache: None,
         })
     }
 
     pub fn with_runtime(mut self, runtime: Option<RuntimeHandle>) -> Self {
         self.runtime = runtime;
         self
+    }
+
+    pub(crate) fn with_cache(mut self, cache: Option<Arc<IcebergCacheContext>>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    pub(crate) fn with_session_cache(self, session: &dyn Session, table_url: &Url) -> Self {
+        self.with_cache(IcebergCacheContext::from_session(session, table_url))
+    }
+
+    pub(crate) fn with_task_cache(self, context: &TaskContext, table_url: &Url) -> Self {
+        self.with_cache(IcebergCacheContext::from_task_context(context, table_url))
     }
 
     pub fn runtime_handle(&self) -> Result<RuntimeHandle, TryCurrentError> {
@@ -107,38 +128,7 @@ impl StoreContext {
 
     pub fn resolve_to_absolute_path(&self, raw_path: &str) -> Result<ObjectPath, DataFusionError> {
         if let Some(url) = crate::utils::parse_absolute_url(raw_path) {
-            // Hadoop Path strings in manifests contain literal object keys, including
-            // spaces and Hive percent escapes. URL parsing would re-encode them.
-            if let Some((_, rest)) = raw_path.split_once(':') {
-                let path = match rest.strip_prefix("//") {
-                    Some(authority_path) => authority_path.split_once('/').map(|(_, path)| path),
-                    None => rest.strip_prefix('/'),
-                };
-                if let Some(path) = path {
-                    #[cfg(windows)]
-                    if url.scheme() == "file" {
-                        let path = url::Url::parse(&raw_path.replace('%', "%25"))
-                            .map_err(|e| DataFusionError::Plan(e.to_string()))?
-                            .to_file_path()
-                            .map_err(|_| {
-                                DataFusionError::Plan(format!("Invalid file path: {raw_path}"))
-                            })?;
-                        return Ok(ObjectPath::from_absolute_path(path)?);
-                    }
-                    // Local filesystems treat repeated separators as one. Preserve literal
-                    // percent escapes and let ObjectPath validate the remaining segments.
-                    if url.scheme() == "file" && path.contains("//") {
-                        let path = path
-                            .split('/')
-                            .filter(|segment| !segment.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("/");
-                        return Ok(ObjectPath::parse(path)?);
-                    }
-                    return Ok(ObjectPath::parse(path)?);
-                }
-            }
-            return crate::utils::url_to_object_path(&url);
+            return literal_uri_path(&url, raw_path);
         }
 
         if raw_path.starts_with(object_store::path::DELIMITER) {
@@ -152,6 +142,50 @@ impl StoreContext {
         }
         Ok(full)
     }
+}
+
+/// Normalize local dot segments without interpreting Hadoop filename characters as URL syntax.
+pub(crate) fn literal_file_url(raw_path: &str) -> Result<Url, DataFusionError> {
+    let escaped = raw_path
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    #[cfg(unix)]
+    let escaped = escaped.replace('\\', "%5C");
+    Url::parse(&escaped).map_err(|error| DataFusionError::Plan(error.to_string()))
+}
+
+pub(crate) fn literal_uri_path(url: &Url, raw_path: &str) -> Result<ObjectPath, DataFusionError> {
+    // Hadoop Path strings in manifests contain literal object keys, including
+    // spaces and Hive percent escapes. URL parsing would re-encode them.
+    if let Some((_, rest)) = raw_path.split_once(':') {
+        let path = match rest.strip_prefix("//") {
+            Some(authority_path) => authority_path.split_once('/').map(|(_, path)| path),
+            None => rest.strip_prefix('/'),
+        };
+        if let Some(path) = path {
+            #[cfg(windows)]
+            if url.scheme() == "file" {
+                let path = literal_file_url(raw_path)?
+                    .to_file_path()
+                    .map_err(|_| DataFusionError::Plan(format!("Invalid file path: {raw_path}")))?;
+                return Ok(ObjectPath::from_absolute_path(path)?);
+            }
+            if url.scheme() == "file"
+                && (path.contains("//") || path.split('/').any(|part| matches!(part, "." | "..")))
+            {
+                let path = literal_file_url(raw_path)?
+                    .path()
+                    .split('/')
+                    .filter(|segment| !segment.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                return Ok(ObjectPath::from_url_path(path)?);
+            }
+            return Ok(ObjectPath::parse(path)?);
+        }
+    }
+    crate::utils::url_to_object_path(url)
 }
 
 /// Cumulative input consumed by manifest and manifest-list reads during one preparation.
@@ -217,6 +251,26 @@ pub(crate) async fn load_snapshot_manifest_list(
     store: &StoreContext,
     snapshot: &crate::spec::Snapshot,
 ) -> Result<ManifestList, DataFusionError> {
+    if let Some(cache) = &store.cache
+        && !snapshot.manifest_list().is_empty()
+    {
+        let abs_path = store.resolve_to_absolute_path(snapshot.manifest_list())?;
+        return match cache.lookup_manifest_list(&abs_path, snapshot.snapshot_id()) {
+            CacheLookup::Hit(list) => Ok(Arc::unwrap_or_clone(list)),
+            CacheLookup::Miss(guard) => {
+                let list = Arc::new(
+                    load_snapshot_manifest_list_with_budget(
+                        store,
+                        snapshot,
+                        &mut ManifestReadBudget::new(u64::MAX, usize::MAX),
+                    )
+                    .await?,
+                );
+                cache.store_manifest_list(guard, Arc::clone(&list));
+                Ok(Arc::unwrap_or_clone(list))
+            }
+        };
+    }
     load_snapshot_manifest_list_with_budget(
         store,
         snapshot,
@@ -295,6 +349,36 @@ pub async fn load_manifest(
     store_ctx: &StoreContext,
     manifest_path_str: &str,
 ) -> Result<Manifest, DataFusionError> {
+    load_manifest_cached(store_ctx, manifest_path_str)
+        .await
+        .map(Arc::unwrap_or_clone)
+}
+
+pub(crate) async fn load_manifest_cached(
+    store_ctx: &StoreContext,
+    manifest_path_str: &str,
+) -> Result<Arc<Manifest>, DataFusionError> {
+    if let Some(cache) = &store_ctx.cache {
+        let abs_path = store_ctx.resolve_to_absolute_path(manifest_path_str)?;
+        return match cache.lookup_manifest(&abs_path) {
+            CacheLookup::Hit(manifest) => Ok(manifest),
+            CacheLookup::Miss(guard) => {
+                let manifest =
+                    Arc::new(load_manifest_uncached(store_ctx, manifest_path_str).await?);
+                cache.store_manifest(guard, Arc::clone(&manifest));
+                Ok(manifest)
+            }
+        };
+    }
+    Ok(Arc::new(
+        load_manifest_uncached(store_ctx, manifest_path_str).await?,
+    ))
+}
+
+async fn load_manifest_uncached(
+    store_ctx: &StoreContext,
+    manifest_path_str: &str,
+) -> Result<Manifest, DataFusionError> {
     let (store_ref, path) = store_ctx.resolve(manifest_path_str)?;
     let bytes = store_ref
         .get(&path)
@@ -312,20 +396,33 @@ pub(crate) async fn load_delete_file_index(
     format_version: FormatVersion,
     store_ctx: &StoreContext,
     manifest_list: &ManifestList,
+    concurrency: usize,
 ) -> datafusion_common::Result<DeleteFileIndex> {
+    let delete_manifests: Vec<_> = manifest_list
+        .entries()
+        .iter()
+        .filter(|mf| mf.content == ManifestContentType::Deletes)
+        .cloned()
+        .collect();
+    if delete_manifests.is_empty() {
+        return Ok(DeleteFileIndex::new());
+    }
+
     let spec_map: std::collections::HashMap<i32, PartitionSpec> = partition_specs
         .iter()
         .map(|s| (s.spec_id(), s.clone()))
         .collect();
 
+    let mut manifest_stream = stream::iter(delete_manifests)
+        .map(|manifest_file| async move {
+            let manifest =
+                load_manifest_cached(store_ctx, manifest_file.manifest_path.as_str()).await?;
+            Ok::<_, DataFusionError>((manifest_file, manifest))
+        })
+        .buffered(concurrency.max(1));
+
     let mut index = DeleteFileIndex::new();
-    for manifest_file in manifest_list
-        .entries()
-        .iter()
-        .filter(|mf| mf.content == ManifestContentType::Deletes)
-    {
-        let manifest_path_str = manifest_file.manifest_path.as_str();
-        let manifest = load_manifest(store_ctx, manifest_path_str).await?;
+    while let Some((manifest_file, manifest)) = manifest_stream.try_next().await? {
         let partition_spec_id = manifest_file.partition_spec_id;
         let is_unpartitioned = spec_map
             .get(&partition_spec_id)
@@ -363,4 +460,28 @@ pub(crate) async fn load_delete_file_index(
         }
     }
     Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_normalization_preserves_literal_hadoop_names()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for file in [
+            "part#1.parquet",
+            "part?2.parquet",
+            "part%23 3.parquet",
+            #[cfg(unix)]
+            r"part\name.avro",
+        ] {
+            for directory in ["C:/table/", "C:/table//", "C:/table/./tmp/../"] {
+                let raw = format!("file:///{directory}{file}");
+                let path = literal_uri_path(&Url::parse(&raw)?, &raw)?;
+                assert_eq!(path.as_ref(), format!("C:/table/{file}"));
+            }
+        }
+        Ok(())
+    }
 }

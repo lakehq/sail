@@ -19,7 +19,7 @@ import pytest
 from pyspark.sql import Row
 
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
-from pysail.tests._dev.spark.delta.utils import _commits, _effective, _table_name
+from pysail.tests._dev.spark.delta.utils import _commits, _effective, _table_name, _tree
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1272,3 +1272,22 @@ def test_explicit_column_mapping_none_preserved_and_clustering_errors_report_log
         assert "col-" not in msg_nested
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {mapped_name}").collect()
+
+
+def test_drop_struct_containing_clustering_column(spark, tmp_path):
+    name = _table_name("cluster_parent")
+    path = tmp_path / "cluster_parent"
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id INT, s STRUCT<x:INT, y:INT>) USING delta CLUSTER BY (s.x) "
+            f"LOCATION '{escape_sql_string_literal(str(path))}' TBLPROPERTIES ('delta.columnMapping.mode'='name')"
+        ).collect()
+        before = _tree(path)
+        with pytest.raises(Exception, match=r"DELTA_UNSUPPORTED_DROP_CLUSTERING_COLUMN.*s\.x"):
+            spark.sql(f"ALTER TABLE {name} DROP COLUMNS (s)").collect()
+        assert _tree(path) == before
+        spark.sql(f"ALTER TABLE {name} CLUSTER BY NONE").collect()
+        spark.sql(f"ALTER TABLE {name} DROP COLUMNS (s)").collect()
+        assert spark.table(name).columns == ["id"]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()

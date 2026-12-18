@@ -13,7 +13,7 @@ fn is_zero_i32(value: &i32) -> bool {
     *value == 0
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Copy, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Hash, Copy, Clone)]
 /// Sort direction in a partition, either ascending or descending
 pub enum SortDirection {
     /// Ascending
@@ -33,7 +33,7 @@ impl Display for SortDirection {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Copy, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Hash, Copy, Clone)]
 pub enum NullOrder {
     #[serde(rename = "nulls-first")]
     /// Nulls are stored first
@@ -52,7 +52,7 @@ impl Display for NullOrder {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Hash, Clone)]
 #[serde(rename_all = "kebab-case")]
 pub struct SortField {
     /// A source column id from the table’s schema

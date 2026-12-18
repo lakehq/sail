@@ -1110,8 +1110,7 @@ Feature: Delta Lake Merge
         | operationParameters.notMatchedPredicates[0].actionType | "insert"            |
       Then file tree in location matches
         """
-        📂 <hex-prefix>
-          📄 deletion_vector_<uuid>.bin
+        📄 deletion_vector_<uuid>.bin
         📄 part-<id>.<codec>.parquet
         📄 part-<id>.<codec>.parquet
         """
@@ -1146,8 +1145,7 @@ Feature: Delta Lake Merge
       Then data files in location count is 2
       Then file tree in location matches
         """
-        📂 <hex-prefix>
-          📄 deletion_vector_<uuid>.bin
+        📄 deletion_vector_<uuid>.bin
         📄 part-<id>.<codec>.parquet
         📄 part-<id>.<codec>.parquet
         """
@@ -1192,8 +1190,7 @@ Feature: Delta Lake Merge
       Then data files in location count is 2
       Then file tree in location matches
         """
-        📂 <hex-prefix>
-          📄 deletion_vector_<uuid>.bin
+        📄 deletion_vector_<uuid>.bin
         📄 part-<id>.<codec>.parquet
         📄 part-<id>.<codec>.parquet
         """
@@ -2062,12 +2059,11 @@ Feature: Delta Lake Merge
       Then data files in location count is 2
       Then file tree in location matches
         """
-        📂 <hex-prefix>
-          📄 deletion_vector_<uuid>.bin
         📂 year=2023
           📄 part-<id>.<codec>.parquet
         📂 year=2024
           📄 part-<id>.<codec>.parquet
+        📄 deletion_vector_<uuid>.bin
         """
       When query
         """

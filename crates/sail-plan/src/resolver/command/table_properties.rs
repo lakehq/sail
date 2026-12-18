@@ -7,7 +7,6 @@ use std::sync::Arc;
 use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion_expr::LogicalPlan;
-use fancy_regex::Regex;
 use sail_catalog::lakehouse::ResolveLakehouseTableRequest;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
@@ -126,37 +125,12 @@ impl PlanResolver<'_> {
         let mut properties: BTreeMap<_, _> = properties
             .into_iter()
             .filter(|(key, _)| {
-                !matches!(
-                    key.as_str(),
-                    "comment"
-                        | "collation"
-                        | "location"
-                        | "provider"
-                        | "owner"
-                        | "external"
-                        | "is_managed_location"
-                        | "table_type"
-                )
+                sail_common_datafusion::catalog::display::is_user_table_property(key)
             })
             .collect();
-        // Spark's SQLConf.redactOptions applies both patterns to keys and values.
-        for pattern in [
-            &self.config.redaction_options_regex,
-            &self.config.redaction_regex,
-        ] {
-            let pattern = Regex::new(pattern).map_err(|error| {
-                PlanError::invalid(format!("invalid property redaction pattern: {error}"))
-            })?;
-            for (key, value) in &mut properties {
-                let is_match = |text: &str| {
-                    pattern.is_match(text).map_err(|error| {
-                        PlanError::invalid(format!("property redaction failed: {error}"))
-                    })
-                };
-                if is_match(key)? || is_match(value)? {
-                    *value = "*********(redacted)".to_string();
-                }
-            }
+        let redactor = self.config.property_redaction.compile()?;
+        for (key, value) in &mut properties {
+            *value = redactor.value(key, value)?.to_owned();
         }
         let rows: Vec<_> = if temporary {
             vec![]

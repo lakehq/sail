@@ -84,6 +84,14 @@ def unity_uses_delta_api(unity_server: UnityCatalogServer) -> bool:
     return unity_server.delta_api
 
 
+@given("Unity Catalog Delta REST API is available")
+def unity_delta_rest_api_is_available(
+    unity_uses_delta_api: bool,  # noqa: FBT001
+) -> None:
+    if not unity_uses_delta_api:
+        pytest.skip("Unity Catalog v0.7.0 only")
+
+
 @then(
     parsers.re(
         r"Unity Catalog (?P<api>legacy|Delta) API delta log "
@@ -738,13 +746,17 @@ def unity_delta_commit_references_staged_commit(
     location = variables.get(location_var)
     assert location is not None, f"Variable {location_var!r} not found"
 
+    _assert_published_unity_commit(unity_rest_url, table_name, Path(location.path), version)
+
+
+def _assert_published_unity_commit(unity_rest_url: str, table_name: str, location: Path, version: int) -> None:
     commit = _unity_delta_commit_info(unity_rest_url, table_name, version)
     file_name = _commit_field(commit, "file_name", "fileName")
     assert isinstance(file_name, str)
     assert file_name.startswith(f"{version:020}.")
     assert file_name.endswith(".json")
 
-    log_dir = Path(location.path) / "_delta_log"
+    log_dir = location / "_delta_log"
     staged = log_dir / "_staged_commits" / file_name
     published = log_dir / f"{version:020}.json"
     assert staged.exists(), f"Unity Catalog staged Delta commit does not exist: {staged}"
@@ -852,7 +864,8 @@ def delta_table_has_column_mapping(location_var: str, mode: str, variables: dict
         return names
 
     names = physical_names(json.loads(metadata["schemaString"])["fields"])
-    data_columns = {name for column, name in names.items() if column not in metadata["partitionColumns"]}
+    # The default Delta layout includes partition columns under their physical names.
+    data_columns = set(names.values())
     log = location / "_delta_log"
     commits = sorted(log.glob("*.json")) + sorted((log / "_staged_commits").glob("*.json"))
     data_files = {

@@ -17,14 +17,114 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::compute::{CastOptions, cast, cast_with_options};
 use datafusion::arrow::datatypes::DataType as ArrowDataType;
-use datafusion::common::Result as DataFusionResult;
 use datafusion::common::scalar::ScalarValue;
+use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 
 use crate::spec::{
     ColumnValueStat, DeltaError as DeltaTableError, DeltaResult as DeltaResultLocal, StatValue,
 };
+
+pub(crate) const CANONICAL_F32_NAN_BITS: u32 = 0x7fc0_0000;
+pub(crate) const CANONICAL_F64_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+
+#[inline]
+pub(crate) fn canonicalize_nan_f32(v: f32) -> f32 {
+    if v.is_nan() {
+        f32::from_bits(CANONICAL_F32_NAN_BITS)
+    } else {
+        v
+    }
+}
+
+#[inline]
+pub(crate) fn canonicalize_nan_f64(v: f64) -> f64 {
+    if v.is_nan() {
+        f64::from_bits(CANONICAL_F64_NAN_BITS)
+    } else {
+        v
+    }
+}
+
+#[inline]
+pub(crate) fn canonicalize_f32(v: f32) -> f32 {
+    if v.is_nan() {
+        f32::from_bits(CANONICAL_F32_NAN_BITS)
+    } else if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[inline]
+pub(crate) fn canonicalize_f64(v: f64) -> f64 {
+    if v.is_nan() {
+        f64::from_bits(CANONICAL_F64_NAN_BITS)
+    } else if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[inline]
+pub(crate) fn format_delta_non_finite_float(v: f64) -> &'static str {
+    if v.is_nan() {
+        "NaN"
+    } else if v.is_sign_positive() {
+        "Infinity"
+    } else {
+        "-Infinity"
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NonFiniteFloat {
+    Nan,
+    PosInf,
+    NegInf,
+}
+
+fn classify_non_finite_float_str(trimmed: &str) -> Option<NonFiniteFloat> {
+    if trimmed.eq_ignore_ascii_case("nan")
+        || trimmed.eq_ignore_ascii_case("+nan")
+        || trimmed.eq_ignore_ascii_case("-nan")
+    {
+        Some(NonFiniteFloat::Nan)
+    } else if trimmed.eq_ignore_ascii_case("infinity")
+        || trimmed.eq_ignore_ascii_case("+infinity")
+        || trimmed.eq_ignore_ascii_case("inf")
+        || trimmed.eq_ignore_ascii_case("+inf")
+    {
+        Some(NonFiniteFloat::PosInf)
+    } else if trimmed.eq_ignore_ascii_case("-infinity") || trimmed.eq_ignore_ascii_case("-inf") {
+        Some(NonFiniteFloat::NegInf)
+    } else {
+        None
+    }
+}
+
+fn parse_delta_float_str_f64(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    match classify_non_finite_float_str(trimmed) {
+        Some(NonFiniteFloat::Nan) => Some(f64::from_bits(CANONICAL_F64_NAN_BITS)),
+        Some(NonFiniteFloat::PosInf) => Some(f64::INFINITY),
+        Some(NonFiniteFloat::NegInf) => Some(f64::NEG_INFINITY),
+        None => trimmed.parse::<f64>().ok().map(canonicalize_nan_f64),
+    }
+}
+
+fn parse_delta_float_str_f32(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    match classify_non_finite_float_str(trimmed) {
+        Some(NonFiniteFloat::Nan) => Some(f32::from_bits(CANONICAL_F32_NAN_BITS)),
+        Some(NonFiniteFloat::PosInf) => Some(f32::INFINITY),
+        Some(NonFiniteFloat::NegInf) => Some(f32::NEG_INFINITY),
+        None => trimmed.parse::<f32>().ok().map(canonicalize_nan_f32),
+    }
+}
 
 pub const NULL_PARTITION_VALUE_DATA_PATH: &str = "__HIVE_DEFAULT_PARTITION__";
 
@@ -112,12 +212,18 @@ impl ScalarConverter {
             }),
             ArrowDataType::Float32 => {
                 typed_array!(Float32Array, |value: &StatValue| match value {
-                    StatValue::Number(value) => value.as_f64().map(|v| v as f32),
+                    StatValue::Number(value) => {
+                        value.as_f64().map(|v| canonicalize_nan_f32(v as f32))
+                    }
+                    StatValue::ExactNumber(value) => parse_delta_float_str_f32(value.get()),
+                    StatValue::String(value) => parse_delta_float_str_f32(value),
                     _ => None,
                 })
             }
             ArrowDataType::Float64 => typed_array!(Float64Array, |value: &StatValue| match value {
-                StatValue::Number(value) => value.as_f64(),
+                StatValue::Number(value) => value.as_f64().map(canonicalize_nan_f64),
+                StatValue::ExactNumber(value) => parse_delta_float_str_f64(value.get()),
+                StatValue::String(value) => parse_delta_float_str_f64(value),
                 _ => None,
             }),
             ArrowDataType::Utf8 => typed_array!(StringArray, |value: &StatValue| match value {
@@ -281,8 +387,12 @@ impl ScalarConverter {
                 .and_then(|v| u32::try_from(v).ok())
                 .map(|v| ScalarValue::UInt32(Some(v))),
             ArrowDataType::UInt64 => value.as_u64().map(|v| ScalarValue::UInt64(Some(v))),
-            ArrowDataType::Float32 => value.as_f64().map(|v| ScalarValue::Float32(Some(v as f32))),
-            ArrowDataType::Float64 => value.as_f64().map(|v| ScalarValue::Float64(Some(v))),
+            ArrowDataType::Float32 => value
+                .as_f64()
+                .map(|v| ScalarValue::Float32(Some(canonicalize_nan_f32(v as f32)))),
+            ArrowDataType::Float64 => value
+                .as_f64()
+                .map(|v| ScalarValue::Float64(Some(canonicalize_nan_f64(v)))),
             _ => None,
         };
 
@@ -300,6 +410,20 @@ impl ScalarConverter {
         field_dt: &ArrowDataType,
     ) -> DataFusionResult<ScalarValue> {
         match field_dt {
+            ArrowDataType::Float32 => parse_delta_float_str_f32(value)
+                .map(|v| ScalarValue::Float32(Some(v)))
+                .ok_or_else(|| {
+                    DataFusionError::Execution(format!(
+                        "Cannot cast string '{value}' to value of Float32 type"
+                    ))
+                }),
+            ArrowDataType::Float64 => parse_delta_float_str_f64(value)
+                .map(|v| ScalarValue::Float64(Some(v)))
+                .ok_or_else(|| {
+                    DataFusionError::Execution(format!(
+                        "Cannot cast string '{value}' to value of Float64 type"
+                    ))
+                }),
             ArrowDataType::Timestamp(_, _) => Self::parse_timestamp_str(value, field_dt),
             ArrowDataType::Date32 => Self::parse_date_str(value, field_dt),
             _ => ScalarValue::try_from_string(value.to_string(), field_dt),
@@ -372,8 +496,20 @@ impl ScalarExt for ScalarValue {
             ScalarValue::UInt16(Some(v)) => Cow::Owned(v.to_string()),
             ScalarValue::UInt32(Some(v)) => Cow::Owned(v.to_string()),
             ScalarValue::UInt64(Some(v)) => Cow::Owned(v.to_string()),
-            ScalarValue::Float32(Some(v)) => Cow::Owned(v.to_string()),
-            ScalarValue::Float64(Some(v)) => Cow::Owned(v.to_string()),
+            ScalarValue::Float32(Some(v)) => {
+                if !v.is_finite() {
+                    Cow::Borrowed(format_delta_non_finite_float(f64::from(*v)))
+                } else {
+                    Cow::Owned(canonicalize_nan_f32(*v).to_string())
+                }
+            }
+            ScalarValue::Float64(Some(v)) => {
+                if !v.is_finite() {
+                    Cow::Borrowed(format_delta_non_finite_float(*v))
+                } else {
+                    Cow::Owned(canonicalize_nan_f64(*v).to_string())
+                }
+            }
             ScalarValue::Boolean(Some(v)) => Cow::Owned(v.to_string()),
             ScalarValue::TimestampMicrosecond(Some(ts), _) => Cow::Owned(format_timestamp(*ts)),
             ScalarValue::Date32(Some(days)) => Cow::Owned(format_date(*days)),
@@ -397,7 +533,11 @@ impl ScalarExt for ScalarValue {
         if self.is_null() {
             return NULL_PARTITION_VALUE_DATA_PATH.to_string();
         }
-        encode_partition_value(self.serialize().as_ref())
+        let serialized = self.serialize();
+        if serialized.is_empty() {
+            return NULL_PARTITION_VALUE_DATA_PATH.to_string();
+        }
+        encode_partition_value(serialized.as_ref())
     }
 
     fn from_array(arr: &dyn Array, index: usize) -> Option<Self> {
@@ -420,7 +560,7 @@ impl ScalarExt for ScalarValue {
             ScalarValue::UInt16(Some(v)) => Value::Number((*v).into()),
             ScalarValue::UInt32(Some(v)) => Value::Number((*v).into()),
             ScalarValue::UInt64(Some(v)) => Value::Number((*v).into()),
-            ScalarValue::Float32(Some(v)) => number_from_f64(*v as f64),
+            ScalarValue::Float32(Some(v)) => number_from_f64(f64::from(*v)),
             ScalarValue::Float64(Some(v)) => number_from_f64(*v),
             ScalarValue::Boolean(Some(v)) => Value::Bool(*v),
             ScalarValue::TimestampMicrosecond(Some(ts), _) => Value::String(format_timestamp(*ts)),
@@ -517,9 +657,13 @@ fn create_escaped_binary_string(bytes: &[u8]) -> String {
 }
 
 fn number_from_f64(value: f64) -> Value {
-    serde_json::Number::from_f64(value)
+    if !value.is_finite() {
+        return Value::String(format_delta_non_finite_float(value).to_string());
+    }
+    let normalized = canonicalize_nan_f64(value);
+    serde_json::Number::from_f64(normalized)
         .map(Value::Number)
-        .unwrap_or_else(|| Value::String(value.to_string()))
+        .unwrap_or_else(|| Value::String(format_delta_non_finite_float(normalized).to_string()))
 }
 
 /// Parse a partition value string into a `ScalarValue` for the given Arrow data type.

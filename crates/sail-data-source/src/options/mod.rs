@@ -18,6 +18,30 @@ pub mod r#gen {
     include!(concat!(env!("OUT_DIR"), "/options/binary.rs"));
 }
 
+/// File-format options that can be reused independently of a table's location.
+/// Use the same keys and aliases as the readers and writers, excluding unrelated
+/// storage options such as source paths and credentials.
+pub fn is_file_table_option(format: &str, key: &str) -> bool {
+    if !key.starts_with("option.") {
+        return false;
+    }
+    let format_option = match format.to_ascii_lowercase().as_str() {
+        "csv" => r#gen::is_csv_table_option(key),
+        "json" => r#gen::is_json_table_option(key),
+        "parquet" => r#gen::is_parquet_table_option(key),
+        "text" => r#gen::is_text_table_option(key),
+        "binaryfile" => r#gen::is_binary_table_option(key),
+        "arrow" | "avro" => false,
+        _ => return false,
+    };
+    // The listing source handles these across all file formats. Its basePath
+    // option belongs to the source location and must stay with that table.
+    format_option
+        || key.eq_ignore_ascii_case("option.timeZone")
+        || key.eq_ignore_ascii_case("option.recursiveFileLookup")
+        || key.eq_ignore_ascii_case("option.ignoreInvalidPartitionPaths")
+}
+
 /// The mode for dealing with corrupt records during parsing, as Spark's `ParseMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseMode {

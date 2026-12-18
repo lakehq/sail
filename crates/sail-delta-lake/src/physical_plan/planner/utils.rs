@@ -35,8 +35,7 @@ use crate::datasource::{
 use crate::options::DeltaLogReplayStrategy;
 use crate::physical_plan::{
     COL_LOG_IS_REMOVE, COL_LOG_STATS_PARSED, COL_LOG_VERSION, COL_REPLAY_PATH, DeltaCommitExec,
-    DeltaLogReplayExec, DeltaPathKey, DeltaWriterExec, DeltaWriterExecOptions, create_projection,
-    create_sort,
+    DeltaLogReplayExec, DeltaPathKey, DeltaWriterExec, create_projection, create_sort,
 };
 use crate::schema::PhysicalPartitionColumn;
 use crate::spec::fields::{
@@ -317,11 +316,11 @@ pub fn build_standard_write_layers(
     let plan = prepare_delta_writer_input(Arc::clone(&input), ctx.partition_columns(), sort_order)?;
 
     let writer_schema = plan.schema();
-    let write_context = ctx.prepare_write_context(&writer_schema, sink_mode, None)?;
+    let write_context = ctx.prepare_write_context(&original_schema, sink_mode, None)?;
     let writer = Arc::new(DeltaWriterExec::new(
         plan,
         ctx.table_url().clone(),
-        DeltaWriterExecOptions::from(ctx.options().clone())
+        ctx.writer_options()?
             .with_generation_expressions(ctx.generation_expressions().clone())
             .with_identity_columns(ctx.identity_columns().clone()),
         ctx.metadata_configuration().clone(),
@@ -352,7 +351,7 @@ pub fn build_standard_write_layers(
     ))
 }
 
-fn cast_expr_for_union(
+pub(super) fn cast_expr_for_union(
     expr: Arc<dyn PhysicalExpr>,
     from_type: &DataType,
     to_type: &DataType,

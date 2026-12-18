@@ -25,9 +25,9 @@ use crate::provider::{
 // staged create/register/abort state machines; typed Delta, Iceberg REST,
 // metadata-location CAS, and provider-native commit recovery; operation-scoped
 // credentials and remote signing; REST server-side scan planning; Delta
-// ratified-version bounds and protocol profiles; separate classic Glue CAS from
-// Glue OpenTableFormat; versioned catalog authority; cross-format virtual
-// metadata and governance; and migration shim removal after conformance coverage.
+// ratified-version bounds and protocol profiles; versioned catalog authority;
+// cross-format virtual metadata and governance; and migration shim removal
+// after conformance coverage.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub enum LakehouseCapability {
     TableAccessSessions,
@@ -38,9 +38,38 @@ pub enum LakehouseCapability {
     IcebergRestCommit,
     IcebergRestScanPlanning,
     IcebergImportRegistration,
+    IcebergTableDisplay,
+    /// The catalog mirrors snapshot statistics alongside the Iceberg metadata pointer.
+    IcebergSnapshotProperties,
+    /// The catalog owns the durable metadata pointer used to determine file reachability.
+    IcebergPointerGarbageCollection,
     VersionedCatalogReferences,
     CrossFormatMetadata,
     GovernancePolicies,
+}
+
+/// HMS and Glue use the exact metadata_location key. Legacy aliases can only
+/// identify the committed metadata when they agree.
+pub fn iceberg_catalog_metadata_location<'a, I>(properties: I) -> Option<&'a str>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+    I::IntoIter: Clone,
+{
+    use sail_common_datafusion::catalog::managed::{
+        METADATA_LOCATION_UNDERSCORE_KEY, is_metadata_location_key,
+    };
+    let properties = properties.into_iter();
+    if let Some((_, value)) = properties
+        .clone()
+        .find(|(key, _)| *key == METADATA_LOCATION_UNDERSCORE_KEY)
+    {
+        return Some(value);
+    }
+    let mut aliases = properties
+        .filter(|(key, _)| is_metadata_location_key(key.trim()))
+        .map(|(_, value)| value);
+    let first = aliases.next()?;
+    aliases.all(|value| value == first).then_some(first)
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -78,6 +107,12 @@ pub enum TableStorageCredentialsUpdate {
     /// Credentials were not returned inline; fetch them on demand via
     /// `get_table_storage_credentials` if not already installed or cached.
     FetchOnDemand,
+    /// Fetch by the resolved catalog identifier, or clear the binding if absent.
+    /// Order updates by lookup start so a slow response cannot restore an old target.
+    ResolvedById {
+        table_id: Option<String>,
+        resolution: u64,
+    },
 }
 
 impl fmt::Debug for TableStorageCredentialsUpdate {
@@ -88,6 +123,7 @@ impl fmt::Debug for TableStorageCredentialsUpdate {
             Self::NoneIssued => f.write_str("NoneIssued"),
             Self::Provided(_) => f.write_str("Provided(<redacted>)"),
             Self::FetchOnDemand => f.write_str("FetchOnDemand"),
+            Self::ResolvedById { .. } => f.write_str("ResolvedById"),
         }
     }
 }
@@ -119,7 +155,10 @@ impl TableStorageCredentialsUpdate {
         match newer {
             Self::NotLoaded | Self::Unchanged => self,
             Self::Provided(entries) if entries.is_empty() => self,
-            Self::NoneIssued | Self::Provided(_) | Self::FetchOnDemand => newer,
+            Self::NoneIssued
+            | Self::Provided(_)
+            | Self::FetchOnDemand
+            | Self::ResolvedById { .. } => newer,
         }
     }
 }
@@ -178,16 +217,13 @@ pub struct LakehouseCreatePlan {
 
 // TODO: Replace this compatibility materialization shape with protocol-specific
 // staged create/register/commit/abort state machines for UC Delta, Iceberg REST,
-// Spark CTAS/RTAS staging, and provider-native Glue OpenTableFormat flows.
+// and Spark CTAS/RTAS staging flows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LakehouseCreateMaterialization {
     None,
     BeforeCatalogLakeSource {
         mode: LakeSourceCreateMetadataMode,
         context: Option<Box<LakehouseExecutionContext>>,
-    },
-    AfterCatalogLakeSource {
-        mode: LakeSourceCreateMetadataMode,
     },
     CatalogNative {
         payload: serde_json::Value,
@@ -230,6 +266,10 @@ pub struct TableStorageCredentialsRequest {
     /// The storage location of the table.
     pub location: String,
     pub access: StorageAccess,
+    /// The table format determines how storage URLs map to object keys.
+    pub format: LakehouseFormat,
+    /// The catalog identifier of an existing table, if provided during resolution.
+    pub table_id: Option<String>,
     /// The staging table ID allocated by the catalog, when the table has not been
     /// registered yet.
     pub staging_table_id: Option<String>,
@@ -328,6 +368,26 @@ pub struct RegisterStagedDeltaTableRequest {
     pub create_commit: DeltaCreatedVersion,
     pub comment: Option<String>,
     pub if_not_exists: bool,
+}
+
+/// Mode for publishing an Iceberg metadata pointer and display metadata to a catalog.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub enum PublishIcebergTableMode {
+    /// Register a new table entry. Ignore an existing table when `if_not_exists` is true.
+    Create { if_not_exists: bool },
+    /// Advance an existing table entry with an optional compare-and-swap precondition.
+    Update {
+        expected_metadata_location: Option<String>,
+    },
+}
+
+/// Request to publish an Iceberg metadata pointer together with display metadata derived
+/// from committed Iceberg table metadata.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct PublishIcebergTableRequest {
+    pub mode: PublishIcebergTableMode,
+    pub metadata_location: String,
+    pub display: sail_common_datafusion::catalog::iceberg::IcebergTableDisplay,
 }
 
 /// Pre-resolved existing table state passed to [`crate::provider::CatalogProvider::prepare_delta_in_place_replace`]

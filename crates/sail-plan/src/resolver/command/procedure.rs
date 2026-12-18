@@ -11,6 +11,7 @@ use datafusion::prelude::SessionContext;
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{ExprSchemable, Extension, LogicalPlan};
+use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
@@ -26,6 +27,7 @@ use sail_common_datafusion::lakeprocedure::{
     LakeProcedureProvider, LakeProcedureResolution, LakeProcedureTableTarget, LakeProcedureTarget,
     LakeProcedureValue,
 };
+use sail_common_datafusion::lakerelation::LakeRelationWrite;
 use sail_common_datafusion::literal::LiteralEvaluator;
 use uuid::Uuid;
 
@@ -228,6 +230,28 @@ impl PlanResolver<'_> {
         for (parameter, argument) in procedure.parameters.iter().zip(bound) {
             values.push(match argument {
                 Some(argument) => {
+                    if lake_source_name == "delta"
+                        && procedure.name == "restore"
+                        && parameter.data_type == LakeProcedureDataType::TimestampMicros
+                    {
+                        let expression = self
+                            .resolve_expression(argument.clone(), &schema, state)
+                            .await?;
+                        let source = expression.get_type(&schema)?;
+                        if !matches!(
+                            source,
+                            DataType::Utf8
+                                | DataType::LargeUtf8
+                                | DataType::Utf8View
+                                | DataType::Timestamp(..)
+                                | DataType::Date32
+                                | DataType::Date64
+                        ) {
+                            return Err(PlanError::invalid(
+                                "RESTORE TIMESTAMP AS OF requires a string or timestamp expression",
+                            ));
+                        }
+                    }
                     self.evaluate_procedure_argument(
                         argument,
                         parameter.data_type,
@@ -244,25 +268,27 @@ impl PlanResolver<'_> {
             arguments: values,
             procedure,
         };
-        if lake_source_name == "iceberg"
+        let location_reservation = if lake_source_name == "iceberg"
             && matches!(
                 invocation.procedure.name.as_str(),
                 "migrate" | "snapshot" | "register_table"
-            )
-        {
+            ) {
             self.bind_iceberg_catalog_procedure_tables(
                 &manager,
                 &procedure_catalog,
                 &mut invocation,
             )
-            .await?;
-        }
-        let (target, mut planning_target) = match &invocation.procedure.target {
+            .await?
+        } else {
+            None
+        };
+        let (target, mut planning_target, relation_options) = match &invocation.procedure.target {
             LakeProcedureTarget::Catalog => (
                 None,
                 LakeProcedurePlanningTarget::Catalog {
                     catalog: procedure_catalog.to_string(),
                 },
+                None,
             ),
             LakeProcedureTarget::Table { parameter }
             | LakeProcedureTarget::TableOrPath { parameter } => {
@@ -292,23 +318,96 @@ impl PlanResolver<'_> {
                             predicates: vec![],
                             input: None,
                         },
+                        None,
                     )
                 } else {
-                    let resolved_table = manager.resolve_table_reference_with_default_catalog(
+                    let validate_procedure_catalog = |catalog: &str| {
+                        if !catalog.eq_ignore_ascii_case(&procedure_catalog) {
+                            return Err(PlanError::invalid(format!(
+                                "Cannot run procedure from catalog '{procedure_catalog}' against table '{}' in catalog '{catalog}'",
+                                table_reference.join("."),
+                            )));
+                        }
+                        Ok(())
+                    };
+                    let full_lookup = match manager.resolve_table_reference_with_default_catalog(
                         &procedure_catalog,
                         &table_reference,
-                    )?;
-                    if !resolved_table
-                        .catalog()
-                        .eq_ignore_ascii_case(&procedure_catalog)
-                    {
-                        return Err(PlanError::invalid(format!(
-                            "Cannot run procedure from catalog '{procedure_catalog}' against table '{}' in catalog '{}'",
-                            table_reference.join("."),
-                            resolved_table.catalog()
-                        )));
-                    }
-                    let table_status = manager.get_table_by_reference(&resolved_table).await?;
+                    ) {
+                        Ok(resolved_table) => {
+                            validate_procedure_catalog(resolved_table.catalog())?;
+                            manager
+                                .get_table_by_reference(&resolved_table)
+                                .await
+                                .map(|status| (resolved_table, status))
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let (resolved_table, table_status, relation_options) = match full_lookup {
+                        Ok((resolved_table, status)) => (resolved_table, status, None),
+                        Err(
+                            error @ (CatalogError::NotFound(_, _)
+                            | CatalogError::NotSupported(_)
+                            | CatalogError::InvalidNamespace(_)
+                            | CatalogError::InvalidArgument(_)),
+                        ) => {
+                            let [base @ .., suffix] = table_reference.as_slice() else {
+                                return Err(error.into());
+                            };
+                            let Some(relation_write) =
+                                provider.table_relation_write(&invocation.procedure.name, suffix)
+                            else {
+                                return Err(error.into());
+                            };
+                            if base.is_empty() {
+                                return Err(error.into());
+                            }
+                            let base_table = match manager
+                                .resolve_table_reference_with_default_catalog(
+                                    &procedure_catalog,
+                                    base,
+                                ) {
+                                Ok(base_table) => base_table,
+                                Err(
+                                    CatalogError::NotFound(_, _)
+                                    | CatalogError::NotSupported(_)
+                                    | CatalogError::InvalidNamespace(_)
+                                    | CatalogError::InvalidArgument(_),
+                                ) => return Err(error.into()),
+                                Err(base_error) => return Err(base_error.into()),
+                            };
+                            validate_procedure_catalog(base_table.catalog())?;
+                            match relation_write {
+                                LakeRelationWrite::Options(items) => {
+                                    let status =
+                                        manager.get_table_by_reference(&base_table).await?;
+                                    (base_table, status, Some(items))
+                                }
+                                LakeRelationWrite::Disallowed { reason } => {
+                                    let status =
+                                        match manager.get_table_by_reference(&base_table).await {
+                                            Ok(status) => status,
+                                            Err(
+                                                CatalogError::NotFound(_, _)
+                                                | CatalogError::NotSupported(_)
+                                                | CatalogError::InvalidNamespace(_)
+                                                | CatalogError::InvalidArgument(_),
+                                            ) => return Err(error.into()),
+                                            Err(base_error) => return Err(base_error.into()),
+                                        };
+                                    if matches!(
+                                        &status.kind,
+                                        TableKind::Table { format, .. }
+                                            if format.eq_ignore_ascii_case(&lake_source_name)
+                                    ) {
+                                        return Err(PlanError::invalid(reason));
+                                    }
+                                    return Err(error.into());
+                                }
+                            }
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                     let TableKind::Table {
                         location,
                         format,
@@ -328,6 +427,9 @@ impl PlanResolver<'_> {
                             table_name_for_display(&table_status)
                         )));
                     }
+                    let options = vec![OptionLayer::TablePropertyList {
+                        items: properties.clone(),
+                    }];
                     let mut canonical_table = vec![resolved_table.catalog().to_string()];
                     canonical_table.extend(table_status.database.iter().cloned());
                     canonical_table.push(table_status.name.clone());
@@ -354,15 +456,14 @@ impl PlanResolver<'_> {
                                 partition_by: vec![],
                                 bucket_by: None,
                                 sort_order: vec![],
-                                options: vec![OptionLayer::TablePropertyList {
-                                    items: properties.clone(),
-                                }],
-                                read_case_sensitive: true,
+                                options,
+                                read_case_sensitive: self.config.case_sensitive,
                                 snapshot_pins: None,
                             }),
                             predicates: vec![],
                             input: None,
                         },
+                        relation_options,
                     )
                 }
             }
@@ -384,6 +485,9 @@ impl PlanResolver<'_> {
             info.options.push(OptionLayer::OptionList {
                 items: self.config.lakehouse_options.clone(),
             });
+            if let Some(items) = relation_options {
+                info.options.push(OptionLayer::OptionList { items });
+            }
             for parameter in &call.invocation.procedure.parameters {
                 if parameter.data_type == LakeProcedureDataType::RelationName {
                     if let Some(LakeProcedureValue::Utf8(name)) =
@@ -485,11 +589,10 @@ impl PlanResolver<'_> {
             .plan_procedure(&session, planning_target, &call)
             .await?;
         Ok(LogicalPlan::Extension(Extension {
-            node: Arc::new(LakeProcedureNode::try_new(
-                call,
-                plan.implementation,
-                plan.root_placement,
-            )?),
+            node: Arc::new(
+                LakeProcedureNode::try_new(call, plan.implementation, plan.root_placement)?
+                    .with_reservation(location_reservation),
+            ),
         }))
     }
 
@@ -498,7 +601,7 @@ impl PlanResolver<'_> {
         manager: &CatalogManager,
         procedure_catalog: &str,
         invocation: &mut LakeProcedureInvocation,
-    ) -> PlanResult<()> {
+    ) -> PlanResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
         let register = invocation.procedure.name == "register_table";
         let mut destination = None;
         for (parameter, value) in invocation
@@ -547,10 +650,10 @@ impl PlanResolver<'_> {
             invocation.argument("location"),
             Some(LakeProcedureValue::Null)
         ) {
-            return Ok(());
+            return Ok(None);
         }
         let Some(parts) = destination else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(catalog) = parts.first() else {
             return Err(PlanError::invalid("Missing destination catalog"));
@@ -559,13 +662,13 @@ impl PlanResolver<'_> {
             Some(LakeProcedureValue::StringMap(properties)) => properties.get("location").cloned(),
             _ => None,
         };
-        let location = if let Some(location) = location {
-            location
+        let (location, reservation) = if let Some(location) = location {
+            (location, None)
         } else if manager
             .catalog_capabilities(catalog)?
             .contains(&sail_catalog::lakehouse::LakehouseCapability::IcebergRestCommit)
         {
-            return Ok(());
+            return Ok(None);
         } else {
             self.resolve_default_table_location(&spec::ObjectName::from(parts))
                 .await?
@@ -579,7 +682,7 @@ impl PlanResolver<'_> {
         {
             *value = LakeProcedureValue::Utf8(location);
         }
-        Ok(())
+        Ok(reservation)
     }
 
     async fn evaluate_procedure_argument(
@@ -616,16 +719,24 @@ impl PlanResolver<'_> {
             let expression = self
                 .resolve_expression(argument.clone(), schema, state)
                 .await?;
-            if !matches!(
-                expression.get_type(schema)?,
-                DataType::Null
-                    | DataType::List(_)
-                    | DataType::LargeList(_)
-                    | DataType::FixedSizeList(_, _)
-            ) {
-                return Err(PlanError::invalid(
-                    "Procedure array argument must be an array",
-                ));
+            match expression.get_type(schema)? {
+                DataType::Null => {}
+                DataType::List(field)
+                | DataType::LargeList(field)
+                | DataType::FixedSizeList(field, _) => {
+                    if data_type == LakeProcedureDataType::StringArray
+                        && field.data_type().is_nested()
+                    {
+                        return Err(PlanError::invalid(
+                            "Procedure string array argument cannot contain nested elements",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(PlanError::invalid(
+                        "Procedure array argument must be an array",
+                    ));
+                }
             }
         }
         let target = match data_type {

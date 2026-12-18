@@ -581,6 +581,36 @@
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
 
+- key: execution.iceberg_metadata_cache.type
+  type: string
+  default: "global"
+  description: |
+    The type of cache for immutable Iceberg table metadata JSON, manifest list Avro,
+    and manifest Avro files read from remote object storage.
+    Valid values are `none`, `global` (for a global cache), and `session` (for a per-session cache).
+  experimental: true
+
+- key: execution.iceberg_metadata_cache.ttl
+  type: number
+  default: "1800"
+  description: |
+    The time-to-live (TTL) in seconds for cached Iceberg metadata entries.
+    This setting is only effective when the cache is enabled.
+    Setting the value to `0` disables the TTL.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.iceberg_metadata_cache.max_entries
+  type: number
+  default: "1024"
+  description: |
+    Maximum number of Iceberg metadata entries (table metadata, manifest lists, and manifests) to cache.
+    This setting is only effective when the cache is enabled.
+    When the limit is reached, least recently used entries are evicted.
+    Setting the value to `0` disables the limit.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
 - key: execution.checkpoint.path
   type: string
   default: ""

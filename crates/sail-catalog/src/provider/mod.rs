@@ -19,10 +19,10 @@ use crate::lakehouse::{
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
-    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate, plan_lakehouse_create_from_requirement,
-    resolve_lakehouse_table_status,
+    LakehouseScanPlanningResponse, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+    plan_lakehouse_create_from_requirement, resolve_lakehouse_table_status,
 };
 
 /// Storage publication performed only after the catalog has reserved and prevalidated the
@@ -70,6 +70,25 @@ pub trait CatalogProvider: Send + Sync {
     /// the same name in another session is otherwise the same catalog.
     fn is_session_local(&self) -> bool {
         false
+    }
+
+    /// Check whether any table or active reservation already uses this location.
+    /// A local directory may also match via a normalized or symlinked path.
+    /// Returns `Ok(None)` when the location is already taken (so the caller
+    /// should allocate a distinct location), or `Ok(Some(reservation))` when
+    /// available; when `reserve` is true, the returned handle owns the
+    /// reservation until publication or drop.
+    async fn reserve_managed_table_location(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _location: &str,
+        _local_dir: Option<&std::path::Path>,
+        _reserve: bool,
+    ) -> CatalogResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
+        Ok(Some(
+            sail_common_datafusion::catalog::ManagedLocationReservation::noop(),
+        ))
     }
 
     /// Whether database and table identifiers in this catalog are matched ASCII
@@ -129,6 +148,20 @@ pub trait CatalogProvider: Send + Sync {
         self.create_table(database, table, options)
             .await
             .map(|status| (status, TableStorageCredentialsUpdate::NotLoaded))
+    }
+
+    /// Publishes an Iceberg metadata pointer together with display metadata derived from
+    /// committed Iceberg table metadata.
+    async fn publish_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: PublishIcebergTableRequest,
+    ) -> CatalogResult<()> {
+        let _ = (database, table, request);
+        Err(CatalogError::UnsupportedCapability(
+            "Iceberg table publication".to_string(),
+        ))
     }
 
     /// Register a metadata file on the catalog server and return its current snapshot summary.

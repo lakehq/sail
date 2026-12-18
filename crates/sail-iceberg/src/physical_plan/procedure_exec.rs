@@ -10,13 +10,10 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_common::{Result, exec_err, internal_err};
-use futures::StreamExt;
 use sail_common_datafusion::lakeprocedure::{LakeProcedureAccess, LakeProcedureCall};
 use sail_physical_plan::lake_procedure::prepare_lake_procedure_execution;
 
 use crate::datasource::predicate::Predicate;
-use crate::operations::SnapshotUpdateKind;
-use crate::physical_plan::commit::commit_exec::IcebergCommitExec;
 use crate::procedure::table::ProcedureTable;
 use crate::procedure::{RewriteDataFilesPlan, execute_iceberg_procedure};
 
@@ -379,31 +376,9 @@ impl ExecutionPlan for IcebergProcedureExec {
                         "rewrite_data_files is missing its writer input".to_string(),
                     )
                 })?;
-                let table_url = table.table_url().await?;
-                let mut stream = IcebergCommitExec::new(
-                    input,
-                    table_url,
-                    table.lakehouse_table().cloned(),
-                    SnapshotUpdateKind::RewriteDataFiles,
-                )
-                .with_expected_snapshot_id(Some(rewrite_data_files.expected_snapshot_id()))
-                .with_removed_data_file_paths(rewrite_data_files.removed_data_file_paths().to_vec())
-                .with_rewrite_data_files_output(
-                    execution_schema.clone(),
-                    rewrite_data_files.rewritten_data_files_count(),
-                    rewrite_data_files.rewritten_bytes_count(),
-                    rewrite_data_files.starting_sequence_number(),
-                )
-                .execute(0, Arc::clone(&context))?;
-                let batch = stream.next().await.ok_or_else(|| {
-                    datafusion_common::DataFusionError::Execution(
-                        "rewrite_data_files commit returned no result".to_string(),
-                    )
-                })??;
-                if stream.next().await.is_some() {
-                    return internal_err!("rewrite_data_files commit returned multiple batches");
-                }
-                return Ok(batch);
+                return rewrite_data_files
+                    .execute(context, table, input, execution_schema)
+                    .await;
             }
             let input = input
                 .map(|input| input.execute(0, Arc::clone(&context)))

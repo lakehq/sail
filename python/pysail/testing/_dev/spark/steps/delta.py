@@ -308,6 +308,148 @@ def append_query_to_delta_table_with_merge_schema(
     ).save(str(location.path.absolute()))
 
 
+@given(parsers.parse("append query to delta table in {location_var} with mergeSchema fails with {error}"))
+def append_query_to_delta_table_with_merge_schema_error(
+    docstring: str,
+    location_var: str,
+    error: str,
+    variables: dict,
+    spark,
+) -> None:
+    location = variables.get(location_var)
+    assert location is not None, f"Variable {location_var!r} not found"
+    with pytest.raises(Exception, match=error):
+        spark.sql(docstring).write.format("delta").mode("append").option(
+            "mergeSchema",
+            "true",
+        ).save(str(location.path.absolute()))
+
+
+@given(parsers.parse("overwrite query to delta table in {location_var} with overwriteSchema"))
+def overwrite_query_to_delta_table_with_overwrite_schema(
+    docstring: str,
+    location_var: str,
+    variables: dict,
+    spark,
+) -> None:
+    location = variables.get(location_var)
+    assert location is not None, f"Variable {location_var!r} not found"
+    spark.sql(docstring).write.format("delta").mode("overwrite").option(
+        "overwriteSchema",
+        "true",
+    ).save(str(location.path.absolute()))
+
+
+@given(parsers.parse("overwrite query to delta table in {location_var} with overwriteSchema fails with {error}"))
+def overwrite_query_to_delta_table_with_overwrite_schema_error(
+    docstring: str,
+    location_var: str,
+    error: str,
+    variables: dict,
+    spark,
+) -> None:
+    location = variables.get(location_var)
+    assert location is not None, f"Variable {location_var!r} not found"
+    with pytest.raises(Exception, match=error):
+        spark.sql(docstring).write.format("delta").mode("overwrite").option(
+            "overwriteSchema",
+            "true",
+        ).save(str(location.path.absolute()))
+
+
+@given(parsers.parse("append query to catalog delta table {table_name}"))
+def append_query_to_catalog_delta_table(
+    docstring: str,
+    table_name: str,
+    spark,
+) -> None:
+    spark.sql(docstring).write.format("delta").mode("append").saveAsTable(table_name)
+
+
+@given(parsers.parse("append query to catalog delta table {table_name} fails with {error}"))
+def append_query_to_catalog_delta_table_error(
+    docstring: str,
+    table_name: str,
+    error: str,
+    spark,
+) -> None:
+    with pytest.raises(Exception, match=error):
+        spark.sql(docstring).write.format("delta").mode("append").saveAsTable(table_name)
+
+
+def _commit_add_stats_strings(location: Path, version: int) -> list[str]:
+    commit_path = location / "_delta_log" / f"{version:020}.json"
+    assert commit_path.exists(), f"Delta commit file not found: {commit_path}"
+    out = []
+    with commit_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            add = obj.get("add")
+            if isinstance(add, dict) and isinstance(add.get("stats"), str):
+                out.append(add["stats"])
+    assert out, f"No add.stats found in {commit_path}"
+    return out
+
+
+@then(parsers.parse("delta log commit {version:d} in {location_var} add stats raw JSON contains {token}"))
+def delta_log_commit_add_stats_contains(
+    version: int,
+    location_var: str,
+    token: str,
+    variables: dict,
+) -> None:
+    location = variables.get(location_var)
+    assert location is not None, f"Variable {location_var!r} not found"
+    stats_list = _commit_add_stats_strings(Path(location.path), version)
+    assert any(token in s for s in stats_list), f"expected {token!r} in add.stats: {stats_list!r}"
+
+
+@then(parsers.parse("delta log commit {version:d} in {location_var} add stats raw JSON does not contain {token}"))
+def delta_log_commit_add_stats_not_contains(
+    version: int,
+    location_var: str,
+    token: str,
+    variables: dict,
+) -> None:
+    location = variables.get(location_var)
+    assert location is not None, f"Variable {location_var!r} not found"
+    stats_list = _commit_add_stats_strings(Path(location.path), version)
+    assert all(token not in s for s in stats_list), f"unexpected {token!r} in add.stats: {stats_list!r}"
+
+
+@given(parsers.parse("delta log commit {version:d} in {location_var} add stats JSON is replaced with"))
+def replace_delta_log_commit_add_stats_json(
+    docstring: str,
+    version: int,
+    location_var: str,
+    variables: dict,
+) -> None:
+    location = variables.get(location_var)
+    assert location is not None, f"Variable {location_var!r} not found"
+    log_dir = Path(location.path) / "_delta_log"
+    commit_path = log_dir / f"{version:020}.json"
+    assert commit_path.exists(), f"Delta commit file not found: {commit_path}"
+    replacement_stats = json.dumps(json.loads(docstring.strip()), separators=(",", ":"))
+    rewritten = []
+    replaced = False
+    with commit_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            if isinstance(obj.get("add"), dict):
+                obj["add"]["stats"] = replacement_stats
+                replaced = True
+            rewritten.append(json.dumps(obj, separators=(",", ":")))
+    assert replaced, f"expected add action in {commit_path}"
+    commit_path.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+    crc_path = log_dir / f"{version:020}.crc"
+    if crc_path.exists():
+        crc_path.unlink()
+
+
 def _delta_log_compute(which: str, variables: dict, delta_log_cache: dict[str, dict]) -> dict:
     cacheable = which == "first commit protocol and metadata"
     if cacheable:

@@ -27,6 +27,8 @@ pub struct ManifestEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_sequence_number: Option<i64>,
     pub data_file: DataFile,
+    #[serde(skip)]
+    pub(crate) metric_encoding: ManifestMetricEncoding,
 }
 
 impl ManifestEntry {
@@ -43,6 +45,20 @@ impl ManifestEntry {
             sequence_number,
             file_sequence_number,
             data_file,
+            metric_encoding: ManifestMetricEncoding::default(),
         }
     }
 }
+
+/// Metric encodings that cannot be reconstructed from the typed scan statistics.
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
+pub(crate) struct ManifestMetricEncoding {
+    pub empty_column_sizes: bool,
+    pub empty_value_counts: bool,
+    pub empty_null_value_counts: bool,
+    pub empty_nan_value_counts: bool,
+    pub lower_bounds: Option<EncodedBounds>,
+    pub upper_bounds: Option<EncodedBounds>,
+}
+
+pub(crate) type EncodedBounds = Box<[(i32, Vec<u8>)]>;

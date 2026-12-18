@@ -36,6 +36,9 @@ pub use action_schema::{
     delta_action_schema, encode_actions,
 };
 pub use commit_exec::{DeltaCommitExec, DeltaStagedCreate};
+pub(crate) use commit_exec::{
+    merge_identity_high_water_marks, sync_identity_high_water_mark_in_schema,
+};
 pub use discovery_exec::DeltaDiscoveryExec;
 pub use dv_writer_exec::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,

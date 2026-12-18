@@ -9,7 +9,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
-use sail_common_datafusion::datasource::PhysicalSinkMode;
+use sail_common_datafusion::datasource::{OPERATION_COLUMN, PhysicalSinkMode};
 
 use super::context::PlannerContext;
 use super::utils::prepare_delta_writer_input;
@@ -47,6 +47,11 @@ pub(super) fn tag_row_operation(
     input: Arc<dyn ExecutionPlan>,
     operation: sail_common_datafusion::datasource::RowLevelOperationType,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    if input.schema().column_with_name(OPERATION_COLUMN).is_some() {
+        return plan_err!(
+            "row-level target column '{OPERATION_COLUMN}' uses a reserved internal column name"
+        );
+    }
     let mut expressions = input
         .schema()
         .fields()
@@ -61,7 +66,7 @@ pub(super) fn tag_row_operation(
         .collect::<Vec<_>>();
     expressions.push((
         Arc::new(Literal::new(ScalarValue::Int32(Some(operation.as_i32())))),
-        sail_common_datafusion::datasource::OPERATION_COLUMN.to_string(),
+        OPERATION_COLUMN.to_string(),
     ));
     Ok(Arc::new(ProjectionExec::try_new(expressions, input)?))
 }
@@ -75,6 +80,8 @@ pub(super) fn build_change_data_writer(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     validate_change_data_input(&input)?;
     options.change_data = true;
+    options.materialized_row_tracking_columns = None;
+    options.row_level_command = None;
     let input = prepare_delta_writer_input(input, partition_columns, None)?;
     Ok(Arc::new(DeltaWriterExec::new(
         input,

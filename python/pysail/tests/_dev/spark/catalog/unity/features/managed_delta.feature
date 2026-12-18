@@ -919,11 +919,26 @@ Feature: Unity Catalog managed Delta table operations
       ALTER TABLE unity_table_test.managed_delta_alter_t
       SET TBLPROPERTIES ('my.tag' = 'blocked')
       """
-    Given statement with error catalog-managed Delta tables
+    Given statement
       """
       ALTER TABLE unity_table_test.managed_delta_alter_t
       ADD CONSTRAINT positive_id CHECK (id > 0)
       """
+    Given statement
+      """
+      INSERT INTO unity_table_test.managed_delta_alter_t VALUES (1, 'ok')
+      """
+    Given statement with error DELTA_VIOLATE_CONSTRAINT_WITH_VALUES
+      """
+      INSERT INTO unity_table_test.managed_delta_alter_t VALUES (-1, 'bad')
+      """
+    When query
+      """
+      SELECT id, name FROM unity_table_test.managed_delta_alter_t ORDER BY id
+      """
+    Then query result ordered
+      | id | name |
+      | 1  | ok   |
     Given statement
       """
       ALTER TABLE unity_table_test.managed_delta_alter_t
@@ -1102,3 +1117,122 @@ Feature: Unity Catalog managed Delta table operations
     Then query result ordered
       | id | vj       | iv    | tag |
       | 1  | {"k":42} | [1,2] | ok  |
+
+  Scenario: Managed Delta column features round-trip DEFAULT, GENERATED ALWAYS AS, IDENTITY, and comments
+    Given Unity Catalog Delta REST API is available
+    Given statement
+      """
+      CREATE TABLE unity_table_test.managed_delta_col_features_t (
+        seq BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 5) COMMENT 'identity seq',
+        qty INT DEFAULT 3 COMMENT 'item quantity',
+        total INT GENERATED ALWAYS AS (qty * 2) COMMENT 'computed total'
+      )
+      USING delta
+      TBLPROPERTIES ('delta.feature.allowColumnDefaults' = 'supported')
+      """
+    Given statement
+      """
+      INSERT INTO unity_table_test.managed_delta_col_features_t (qty) VALUES (DEFAULT), (7)
+      """
+    When query
+      """
+      SELECT seq, qty, total FROM unity_table_test.managed_delta_col_features_t ORDER BY seq
+      """
+    Then query result ordered
+      | seq | qty | total |
+      | 10  | 3   | 6     |
+      | 15  | 7   | 14    |
+    When query
+      """
+      DESCRIBE TABLE unity_table_test.managed_delta_col_features_t
+      """
+    Then query result ordered
+      | col_name | data_type | comment        |
+      | seq      | bigint    | identity seq   |
+      | qty      | int       | item quantity  |
+      | total    | int       | computed total |
+
+  Scenario: Managed table creation canonicalizes required properties and rejects reserved or non-Delta requests
+    Given Unity Catalog Delta REST API is available
+    Given statement
+      """
+      CREATE TABLE unity_table_test.managed_delta_canon_props_t (id INT)
+      USING delta
+      OPTIONS ('write_stats_as_json' = 'false')
+      TBLPROPERTIES (
+        'delta.checkpointPolicy' = 'V2',
+        'delta.checkpoint.writeStatsAsJson' = 'TRUE',
+        'delta.checkpoint.writeStatsAsStruct' = 'TRUE',
+        'delta.enableDeletionVectors' = 'TRUE',
+        'delta.enableInCommitTimestamps' = 'TRUE'
+      )
+      """
+    Given variable location for table unity_table_test.managed_delta_canon_props_t
+    Then Unity Catalog Delta API delta log first commit protocol and metadata contains
+      | path                                                            | value  |
+      | metaData.configuration["delta.checkpointPolicy"]                | "v2"   |
+      | metaData.configuration["delta.checkpoint.writeStatsAsJson"]     | "true" |
+      | metaData.configuration["delta.checkpoint.writeStatsAsStruct"]   | "true" |
+      | metaData.configuration["delta.enableDeletionVectors"]           | "true" |
+      | metaData.configuration["delta.enableInCommitTimestamps"]        | "true" |
+    Given statement with error (?i)tableId|cannot
+      """
+      CREATE TABLE unity_table_test.managed_delta_bad_table_id (id INT)
+      USING delta
+      TBLPROPERTIES ('io.unitycatalog.tableId' = '00000000-0000-0000-0000-000000000000')
+      """
+    Given statement with error (?i)is_managed_location|reserved|cannot
+      """
+      CREATE TABLE unity_table_test.managed_delta_bad_managed_loc (id INT)
+      USING delta
+      TBLPROPERTIES ('is_managed_location' = 'true')
+      """
+    Given statement with error (?i)catalogManaged|supported
+      """
+      CREATE TABLE unity_table_test.managed_delta_bad_cm_prop (id INT)
+      USING delta
+      TBLPROPERTIES ('delta.feature.catalogManaged' = 'false')
+      """
+    Given statement with error (?i)LOCATION|managed|Delta
+      """
+      CREATE TABLE unity_table_test.managed_parquet_no_loc (id INT)
+      USING parquet
+      """
+
+  Scenario: Managed Delta ADD CONSTRAINT enforces CHECK constraints and rejects reserved names
+    Given Unity Catalog Delta REST API is available
+    Given statement
+      """
+      CREATE TABLE unity_table_test.managed_checked_items (id INT, amount INT)
+      USING delta
+      """
+    Given statement
+      """
+      INSERT INTO unity_table_test.managed_checked_items VALUES (1, 10)
+      """
+    Given statement with error (?i)__CHAR_VARCHAR_STRING_LENGTH_CHECK__
+      """
+      ALTER TABLE unity_table_test.managed_checked_items
+      ADD CONSTRAINT __char_varchar_string_length_check__ CHECK (amount > 0)
+      """
+    Given statement
+      """
+      ALTER TABLE unity_table_test.managed_checked_items
+      ADD CONSTRAINT pos_amount CHECK (amount > 0)
+      """
+    Given statement with error DELTA_VIOLATE_CONSTRAINT_WITH_VALUES
+      """
+      INSERT INTO unity_table_test.managed_checked_items VALUES (2, 0)
+      """
+    Given statement
+      """
+      INSERT INTO unity_table_test.managed_checked_items VALUES (2, 25)
+      """
+    When query
+      """
+      SELECT id, amount FROM unity_table_test.managed_checked_items ORDER BY id
+      """
+    Then query result ordered
+      | id | amount |
+      | 1  | 10     |
+      | 2  | 25     |

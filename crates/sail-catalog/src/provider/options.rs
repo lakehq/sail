@@ -292,9 +292,16 @@ pub enum AlterTableOptions {
     AddCheckConstraint {
         name: String,
         expression: String,
+        #[serde(default)]
+        validated_version: Option<i64>,
     },
     ClusterBy {
         columns: Vec<Vec<String>>,
+        #[serde(default)]
+        case_sensitive: bool,
+    },
+    SyncIdentity {
+        name: Vec<String>,
         #[serde(default)]
         case_sensitive: bool,
     },
@@ -396,17 +403,27 @@ impl From<&AlterTableOptions>
                     if_exists: *if_exists,
                 }
             }
-            AlterTableOptions::AddCheckConstraint { name, expression } => {
-                LakeSourceAlterTableOperation::AddCheckConstraint {
-                    name: name.clone(),
-                    expression: expression.clone(),
-                }
-            }
+            AlterTableOptions::AddCheckConstraint {
+                name,
+                expression,
+                validated_version,
+            } => LakeSourceAlterTableOperation::AddCheckConstraint {
+                name: name.clone(),
+                expression: expression.clone(),
+                validated_version: *validated_version,
+            },
             AlterTableOptions::ClusterBy {
                 columns,
                 case_sensitive,
             } => LakeSourceAlterTableOperation::ClusterBy {
                 columns: columns.clone(),
+                case_sensitive: *case_sensitive,
+            },
+            AlterTableOptions::SyncIdentity {
+                name,
+                case_sensitive,
+            } => LakeSourceAlterTableOperation::SyncIdentity {
+                column_path: name.clone(),
                 case_sensitive: *case_sensitive,
             },
         }

@@ -7,17 +7,21 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::catalog::Session;
-use datafusion::common::{Result, not_impl_err, plan_err};
+use datafusion::common::{DataFusionError, Result, not_impl_err, plan_err};
 use datafusion::execution::TaskContext;
 use datafusion_expr::{Extension, LogicalPlan};
 use sail_common_datafusion::lakeprocedure::{
     LakeProcedureAccess, LakeProcedureCall, LakeProcedureInvocation, LakeProcedurePlan,
     LakeProcedurePlanningTarget, LakeProcedureProvider, LakeProcedureResolution,
 };
+use sail_common_datafusion::lakerelation::{
+    LakeRelationProvider, LakeRelationResolution, LakeRelationWrite,
+};
 
 mod add_files;
 mod arguments;
 mod cherrypick;
+mod create_changelog_view;
 mod descriptor;
 mod expire_snapshots;
 mod import_schema;
@@ -29,6 +33,8 @@ mod remove_orphan_files;
 mod rewrite_data_files;
 mod rewrite_manifests;
 mod rewrite_position_delete_files;
+mod rewrite_sort;
+mod rewrite_table_path;
 pub(crate) mod snapshot;
 mod stats;
 pub(crate) mod table;
@@ -38,14 +44,39 @@ use arguments::{
 };
 use descriptor::IcebergProcedureType;
 pub(crate) use logical::IcebergProcedureNode;
+pub(crate) use manifest::read_entries as read_manifest_for_rewrite;
 pub use rewrite_data_files::RewriteDataFilesPlan;
 use rewrite_data_files::plan_rewrite_data_files;
 pub(crate) use rewrite_data_files::{RewriteDataFilesRunNode, RewriteDataFilesScanNode};
+pub(crate) use rewrite_sort::RewriteSort;
 use snapshot::{SnapshotOperation, ancestors_output, commit_snapshot_operation};
 use table::{ProcedureTable, load_current_metadata};
 
 use crate::datasource::predicate::Predicate;
 use crate::lake_source::IcebergLakeSource;
+
+pub(crate) fn is_fatal_partial_progress_error(error: &DataFusionError) -> bool {
+    match error {
+        DataFusionError::Internal(_)
+        | DataFusionError::NotImplemented(_)
+        | DataFusionError::ResourcesExhausted(_) => true,
+        DataFusionError::External(source) => {
+            source
+                .downcast_ref::<sail_common_datafusion::error::CommitStateUnknownError>()
+                .is_some()
+                || source
+                    .downcast_ref::<sail_catalog::error::CatalogError>()
+                    .is_some_and(|err| {
+                        matches!(
+                            err,
+                            sail_catalog::error::CatalogError::CommitStateUnknown(_)
+                        )
+                    })
+        }
+        DataFusionError::Context(_, inner) => is_fatal_partial_progress_error(inner),
+        _ => false,
+    }
+}
 
 #[async_trait]
 impl LakeProcedureProvider for IcebergLakeSource {
@@ -66,6 +97,16 @@ impl LakeProcedureProvider for IcebergLakeSource {
         LakeProcedureResolution::Unsupported {
             reason: procedure_type.unsupported_reason(),
         }
+    }
+
+    fn table_relation_write(&self, procedure: &str, suffix: &str) -> Option<LakeRelationWrite> {
+        if IcebergProcedureType::parse(procedure) != Some(IcebergProcedureType::RewriteDataFiles) {
+            return None;
+        }
+        let LakeRelationResolution::Supported(relation) = self.resolve_relation(suffix) else {
+            return None;
+        };
+        Some(relation.write().clone())
     }
 
     async fn plan_procedure(
@@ -164,9 +205,16 @@ impl LakeProcedureProvider for IcebergLakeSource {
         let implementation = LogicalPlan::Extension(Extension {
             node: Arc::new(IcebergProcedureNode::try_new(call.clone(), planned_table)?),
         });
-        Ok(match call.invocation.procedure.access {
-            LakeProcedureAccess::MetadataRead => LakeProcedurePlan::distributed(implementation),
-            LakeProcedureAccess::MetadataCommit => LakeProcedurePlan::coordinator(implementation),
+        Ok(match (procedure_type, call.invocation.procedure.access) {
+            (IcebergProcedureType::CreateChangelogView, _) => {
+                LakeProcedurePlan::coordinator(implementation)
+            }
+            (_, LakeProcedureAccess::MetadataRead) => {
+                LakeProcedurePlan::distributed(implementation)
+            }
+            (_, LakeProcedureAccess::MetadataCommit) => {
+                LakeProcedurePlan::coordinator(implementation)
+            }
         })
     }
 }
@@ -227,6 +275,9 @@ pub(crate) async fn execute_iceberg_procedure(
                 invocation.procedure.schema(),
             )
             .await
+        }
+        IcebergProcedureType::CreateChangelogView => {
+            create_changelog_view::execute(ctx, &table, &table_url, &invocation).await
         }
         IcebergProcedureType::AncestorsOf => {
             let metadata =
@@ -351,6 +402,9 @@ pub(crate) async fn execute_iceberg_procedure(
             )
             .await
         }
+        IcebergProcedureType::RewriteTablePath => {
+            rewrite_table_path::execute(ctx, &table, &table_url, &invocation).await
+        }
         unsupported => not_impl_err!(
             "Iceberg system procedure '{}' is not implemented",
             unsupported.name()
@@ -451,10 +505,12 @@ mod tests {
                 "ancestors_of",
                 "register_table",
                 "publish_changes",
+                "create_changelog_view",
                 "rewrite_position_delete_files",
                 "fast_forward",
                 "compute_table_stats",
                 "compute_partition_stats",
+                "rewrite_table_path",
             ]
         );
     }

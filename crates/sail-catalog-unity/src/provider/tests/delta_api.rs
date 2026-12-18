@@ -99,6 +99,53 @@ async fn test_with_legacy_delta_api_skips_delta_v1_probes() {
     assert_eq!(received_targets(&server).await, vec![LEGACY_TABLE_TARGET]);
 }
 
+#[tokio::test]
+async fn test_delta_maintenance_requires_explicit_grants() {
+    use serde_json::json;
+
+    for (grants, reorganization, cleanup) in [
+        (None, false, false),
+        (Some(json!([])), false, false),
+        (
+            Some(json!(["METADATA_CLEANUP", "data_cleanup"])),
+            false,
+            false,
+        ),
+        (Some(json!(["DATA_REORGANIZATION"])), true, false),
+        (Some(json!(["DATA_CLEANUP", "UNKNOWN"])), false, true),
+        (
+            Some(json!(["DATA_CLEANUP", "DATA_REORGANIZATION"])),
+            true,
+            true,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        mount_legacy_delta_table(&server).await;
+        let mut response = json!({
+            "metadata": {
+                "table-uuid": DELTA_TABLE_ID,
+                "table-type": "MANAGED",
+                "location": DELTA_TABLE_URI,
+                "properties": {"delta.feature.catalogManaged": "supported"}
+            },
+            "latest-table-version": 0,
+            "commits": []
+        });
+        if let Some(grants) = grants {
+            response["allowed-maintenance-operations"] = grants;
+        }
+        mount_load_table(&server, ResponseTemplate::new(200).set_body_json(response)).await;
+        let provider = mock_provider(&server, "main");
+        let state = resolve_delta_catalog_state(&provider)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.data_reorganization_allowed, reorganization);
+        assert_eq!(state.data_cleanup_allowed, cleanup);
+    }
+}
+
 #[test]
 fn test_delta_commit_api_staging_context_codec() {
     assert_eq!(DeltaCommitApi::V1.staging_context(), "v1");

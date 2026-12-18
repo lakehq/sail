@@ -354,7 +354,6 @@ Feature: to_number comprehensive tests
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null string literal yields a decimal
       When query
         """
@@ -366,7 +365,6 @@ Feature: to_number comprehensive tests
          |-- result: decimal(3,0) (nullable = false)
         """
 
-    @sail-bug
     Scenario: a non-null string column yields a decimal
       When query
         """

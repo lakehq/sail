@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod canonicalize_map;
 pub mod map_entries;
 pub mod map_filter;
 pub mod map_from;

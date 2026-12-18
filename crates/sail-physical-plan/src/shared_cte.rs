@@ -51,6 +51,8 @@ pub struct SharedCte {
     state: Mutex<SharedCteState>,
 }
 
+static NEXT_SHARED_CTE_EXEC_ID: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Default)]
 struct SharedCteState {
     producer: Option<SharedCteProducer>,
@@ -60,6 +62,8 @@ struct SharedCteState {
 
 #[derive(Clone)]
 struct SharedCteProducer {
+    exec_id: usize,
+    source_plan: Arc<dyn ExecutionPlan>,
     plan: Arc<dyn ExecutionPlan>,
     context: Arc<TaskContext>,
     metrics: SpillMetrics,
@@ -137,6 +141,7 @@ impl SharedCte {
     /// anymore, since each partition of a reference is a partition of the output.
     fn produce(
         &self,
+        exec_id: usize,
         plan: &Arc<dyn ExecutionPlan>,
         context: &Arc<TaskContext>,
         metrics: &ExecutionPlanMetricsSet,
@@ -144,10 +149,15 @@ impl SharedCte {
         rereadable: bool,
     ) -> Result<()> {
         let mut state = self.state()?;
-        if state.producer.is_none() {
+        let unchanged = state.producer.as_ref().is_some_and(|producer| {
+            producer.exec_id == exec_id
+                && Arc::ptr_eq(&producer.source_plan, plan)
+                && Arc::ptr_eq(&producer.context, context)
+        });
+        if state.output.is_none() && !unchanged {
             // The comparison is by name, since unknown columns are not equal to themselves.
             let partitioning = plan.output_partitioning();
-            let plan = if partitioning.to_string() == self.partitioning.to_string() {
+            let producer_plan = if partitioning.to_string() == self.partitioning.to_string() {
                 Arc::clone(plan)
             } else {
                 // The references only report a partitioning by columns.
@@ -161,7 +171,9 @@ impl SharedCte {
                 Arc::new(RepartitionExec::try_new(Arc::clone(plan), partitioning)?)
             };
             state.producer = Some(SharedCteProducer {
-                plan,
+                exec_id,
+                source_plan: Arc::clone(plan),
+                plan: producer_plan,
                 context: Arc::clone(context),
                 metrics: SpillMetrics::new(metrics, self.id),
                 references,
@@ -181,6 +193,8 @@ impl SharedCte {
             return internal_err!("shared CTE {}#{} has no producer", self.name, self.id);
         };
         let SharedCteProducer {
+            exec_id: _,
+            source_plan: _,
             plan,
             context,
             metrics,
@@ -326,6 +340,7 @@ impl Drop for SharedCteOutputGuard {
 /// its references is first read.
 #[derive(Debug)]
 pub struct SharedCteExec {
+    exec_id: usize,
     input: Arc<dyn ExecutionPlan>,
     ctes: Vec<(Arc<SharedCte>, Arc<dyn ExecutionPlan>)>,
     /// The number of references of each CTE in the input and in the CTEs, which are
@@ -373,6 +388,7 @@ impl SharedCteExec {
             .map(|(cte, _)| read_again.contains(&cte.id()))
             .collect();
         Self {
+            exec_id: NEXT_SHARED_CTE_EXEC_ID.fetch_add(1, Ordering::Relaxed),
             input,
             ctes,
             references,
@@ -391,16 +407,41 @@ impl SharedCteExec {
         &self.ctes
     }
 
-    /// Sets the plans that produce the shared CTEs, which is done when the node is
-    /// executed, or before that if a reference is read before the plan is executed (see
-    /// [`crate::range_repartition::resolve_range_partitions`]).
-    pub fn produce(&self, context: &Arc<TaskContext>) -> Result<()> {
-        for (((cte, plan), references), rereadable) in
-            self.ctes.iter().zip(&self.references).zip(&self.rereadable)
-        {
-            cte.produce(plan, context, &self.metrics, *references, *rereadable)?;
+    fn produce(&self, context: &Arc<TaskContext>) -> Result<()> {
+        for (index, (_, plan)) in self.ctes.iter().enumerate() {
+            self.produce_cte(index, plan, context)?;
         }
         Ok(())
+    }
+
+    /// Sets the plan that produces the shared CTE at `index`, which is done when the
+    /// node is executed or during [`crate::range_repartition::resolve_range_partitions`].
+    pub(crate) fn produce_cte(
+        &self,
+        index: usize,
+        plan: &Arc<dyn ExecutionPlan>,
+        context: &Arc<TaskContext>,
+    ) -> Result<()> {
+        let Some((((cte, _), &references), &rereadable)) = self
+            .ctes
+            .get(index)
+            .zip(self.references.get(index))
+            .zip(self.rereadable.get(index))
+        else {
+            return internal_err!(
+                "{}: CTE index {index} out of range ({})",
+                self.name(),
+                self.ctes.len()
+            );
+        };
+        cte.produce(
+            self.exec_id,
+            plan,
+            context,
+            &self.metrics,
+            references,
+            rereadable,
+        )
     }
 }
 

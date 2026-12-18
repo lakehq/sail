@@ -8,6 +8,7 @@ use datafusion_common::{Result, plan_err};
 use datafusion_expr::LogicalPlan;
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::display::PropertyRedactor;
 use crate::catalog::{
     CatalogPartitionField, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
 };
@@ -275,7 +276,10 @@ impl TableStatus {
 
     /// Returns metadata key-value pairs for the DESCRIBE EXTENDED output,
     /// following Spark's CatalogTable.toLinkedHashMap row ordering.
-    pub fn describe_extended_metadata(&self) -> Vec<(String, String)> {
+    pub fn describe_extended_metadata(
+        &self,
+        redactor: &PropertyRedactor,
+    ) -> Result<Vec<(String, String)>> {
         let mut rows = Vec::new();
 
         rows.push(("Database".to_string(), self.database.join(".")));
@@ -304,8 +308,8 @@ impl TableStatus {
         if !properties.is_empty() {
             let props_str = properties
                 .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
+                .map(|(k, v)| Ok(format!("{k}={}", redactor.value(k, v)?)))
+                .collect::<Result<Vec<_>>>()?
                 .join(", ");
             rows.push(("Table Properties".to_string(), format!("[{props_str}]")));
         }
@@ -314,13 +318,17 @@ impl TableStatus {
             rows.push(("Location".to_string(), loc.to_string()));
         }
 
-        rows
+        Ok(rows)
     }
 
-    pub fn show_table_extended_information(&self, formatter: &dyn PlanFormatter) -> Result<String> {
+    pub fn show_table_extended_information(
+        &self,
+        formatter: &dyn PlanFormatter,
+        redactor: &PropertyRedactor,
+    ) -> Result<String> {
         let mut output = String::new();
 
-        for (key, value) in self.describe_extended_metadata() {
+        for (key, value) in self.describe_extended_metadata(redactor)? {
             output.push_str(&format!("{key}: {value}\n"));
         }
 
@@ -811,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn describe_extended_metadata_renders_owner_and_omits_table_type_from_envelope() {
+    fn describe_extended_metadata_renders_owner_and_omits_table_type_from_envelope() -> Result<()> {
         let status = TableStatus {
             catalog: Some("uc".to_string()),
             database: vec!["default".to_string()],
@@ -839,7 +847,8 @@ mod tests {
         assert_eq!(status.catalog_metadata_value("table_id"), Some("tbl-123"));
         assert_eq!(status.catalog_metadata_value("missing"), None);
 
-        let rows = status.describe_extended_metadata();
+        let redactor = crate::catalog::display::PropertyRedaction::default().compile()?;
+        let rows = status.describe_extended_metadata(&redactor)?;
         assert_eq!(
             rows,
             vec![
@@ -857,5 +866,6 @@ mod tests {
             ]
         );
         assert_eq!(rows.iter().filter(|(k, _)| k == "Type").count(), 1);
+        Ok(())
     }
 }

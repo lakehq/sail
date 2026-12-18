@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use log::{Log, Metadata, Record};
+use sail_common::telemetry::SENSITIVE_CREDENTIAL_REQUEST;
 
 /// A logger that delegates logging to a primary logger,
 /// and if the primary logger is enabled, delegates to secondary loggers as well.
@@ -15,7 +16,8 @@ impl CompositeLogger {
     }
 
     fn is_sensitive(record: &Record) -> bool {
-        record.level() == log::Level::Trace && record.target().starts_with("aws_sigv4")
+        (record.level() == log::Level::Trace && record.target().starts_with("aws_sigv4"))
+            || SENSITIVE_CREDENTIAL_REQUEST.try_with(|_| ()).is_ok()
     }
 }
 

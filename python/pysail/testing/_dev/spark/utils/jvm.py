@@ -19,6 +19,13 @@ DELTA_SPARK_COORDINATES: dict[str, str] = {
     "4.2": "io.delta:delta-spark_4.2_2.13:4.4.0",
 }
 
+ICEBERG_SPARK_RUNTIME_VERSION = "1.11.0"
+
+
+def _scala_binary_version(spark_version: str) -> str:
+    spark_major = spark_version.split(".")[0]
+    return "2.12" if spark_major == "3" else "2.13"
+
 
 def delta_spark_maven_coordinate(spark_version: str) -> str:
     spark_minor = ".".join(spark_version.split(".")[:2])
@@ -27,6 +34,17 @@ def delta_spark_maven_coordinate(spark_version: str) -> str:
     except KeyError as error:
         message = f"No Delta Maven coordinate mapping for Spark {spark_version}"
         raise RuntimeError(message) from error
+
+
+def avro_spark_maven_coordinate(spark_version: str) -> str:
+    scala_binary = _scala_binary_version(spark_version)
+    return f"org.apache.spark:spark-avro_{scala_binary}:{spark_version}"
+
+
+def iceberg_spark_maven_coordinate(spark_version: str) -> str:
+    spark_minor = ".".join(spark_version.split(".")[:2])
+    scala_binary = _scala_binary_version(spark_version)
+    return f"org.apache.iceberg:iceberg-spark-runtime-{spark_minor}_{scala_binary}:{ICEBERG_SPARK_RUNTIME_VERSION}"
 
 
 @contextlib.contextmanager

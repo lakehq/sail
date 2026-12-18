@@ -15,6 +15,7 @@ use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
 use sail_delta_lake::session_extension::DeltaTableCache;
+use sail_iceberg::IcebergMetadataCache;
 use sail_object_store::{DynamicObjectStoreRegistry, VendedObjectStores, VendedRegistryTarget};
 
 use crate::runtime::{RegisteredSessionRuntime, RuntimeEnvFactory};
@@ -44,6 +45,7 @@ impl WorkerSessionFactory {
         base_runtime: &Arc<RuntimeEnv>,
         file_listing_cache: Option<Arc<MokaFileListingCache>>,
         file_range_cache: Option<Arc<MokaFileRangeCache>>,
+        iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
     ) -> Result<SessionContext> {
         let registry = Arc::new(DynamicObjectStoreRegistry::new(runtime.clone()));
         let multipart = {
@@ -62,6 +64,7 @@ impl WorkerSessionFactory {
             Some(multipart),
             file_listing_cache,
             file_range_cache,
+            iceberg_metadata_cache,
             VendedRegistryTarget::Dynamic(registry),
         ))
     }
@@ -73,6 +76,7 @@ impl WorkerSessionFactory {
         multipart: Option<Arc<MultipartStoreProvider>>,
         file_listing_cache: Option<Arc<MokaFileListingCache>>,
         file_range_cache: Option<Arc<MokaFileRangeCache>>,
+        iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
         registry_target: VendedRegistryTarget,
     ) -> SessionContext {
         // We still add default features for the worker session
@@ -98,6 +102,9 @@ impl WorkerSessionFactory {
             config.set_extension(cache);
         }
         if let Some(cache) = file_range_cache {
+            config.set_extension(cache);
+        }
+        if let Some(cache) = iceberg_metadata_cache {
             config.set_extension(cache);
         }
         // Tasks run with the options of the driver session, so only the options that stay
@@ -126,6 +133,7 @@ impl SessionFactory<()> for WorkerSessionFactory {
             file_listing_cache,
             file_range_cache,
             delta_snapshot_cache: _,
+            iceberg_metadata_cache,
             registry_target,
         } = self.runtime_env.create_with_registry(Ok)?;
         Ok(Self::build_session(
@@ -135,6 +143,7 @@ impl SessionFactory<()> for WorkerSessionFactory {
             multipart,
             file_listing_cache,
             file_range_cache,
+            iceberg_metadata_cache,
             registry_target,
         ))
     }

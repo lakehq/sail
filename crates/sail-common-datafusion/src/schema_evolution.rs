@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -40,6 +40,10 @@ use crate::variant::{is_binary_variant_field, is_variant_arrow_field, is_variant
 
 pub const FIELD_DEFAULT_METADATA_KEY: &str = "sail.schema_evolution.default";
 pub const FIELD_ALIASES_METADATA_KEY: &str = "sail.schema_evolution.aliases";
+/// Opt-in metadata key for matching an unmapped target field (one without a field ID)
+/// by exact physical column name in [`StructFieldMatching::FieldId`] mode regardless of
+/// whether the physical Parquet field carries a `PARQUET:field_id`.
+pub const FIELD_PHYSICAL_NAME_METADATA_KEY: &str = "sail.schema_evolution.physical_name";
 
 /// Preserve the Arrow type and value of a missing-field default across plan serialization.
 pub fn encode_field_default(value: &ScalarValue) -> Result<String> {
@@ -1017,6 +1021,10 @@ fn is_pure_name_structural_narrowing_inner(
 
     match (source.data_type(), target.data_type()) {
         (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
+            let mut seen = HashSet::with_capacity(source_fields.len());
+            if !source_fields.iter().all(|f| seen.insert(f.name().as_str())) {
+                return false;
+            }
             target_fields.iter().all(|target_field| {
                 source_fields
                     .iter()
@@ -1223,6 +1231,18 @@ fn struct_field_id(field: &Field) -> Option<&str> {
         .find_map(|key| field.metadata().get(key).map(String::as_str))
 }
 
+pub(crate) fn has_exact_positional_names(
+    source: &[Arc<Field>],
+    target: &[Arc<Field>],
+    matching: StructFieldMatching,
+) -> bool {
+    matches!(
+        matching,
+        StructFieldMatching::Name | StructFieldMatching::CaseInsensitiveName
+    ) && source.len() == target.len()
+        && source.iter().zip(target).all(|(s, t)| s.name() == t.name())
+}
+
 pub fn find_matching_struct_field<'a>(
     source_fields: &'a [Arc<Field>],
     target_field: &Field,
@@ -1271,6 +1291,19 @@ pub fn find_matching_struct_field<'a>(
                     }
                     return Ok(Some(found));
                 }
+            } else if let Some(physical_name) = target_field
+                .metadata()
+                .get(FIELD_PHYSICAL_NAME_METADATA_KEY)
+            {
+                let mut matches = source_fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, source)| source.name() == physical_name);
+                let found = matches.next();
+                if matches.next().is_some() {
+                    return exec_err!("Multiple physical fields match '{physical_name}'");
+                }
+                return Ok(found);
             }
             let aliases: Vec<String> = target_field
                 .metadata()
@@ -1309,6 +1342,7 @@ enum StructFieldIndexKind<'a> {
     PhysicalName(HashMap<&'a str, usize>),
     FieldId {
         by_id: HashMap<&'a str, FieldIndexSlot>,
+        by_name: HashMap<&'a str, FieldIndexSlot>,
         unidentified_by_name: HashMap<&'a str, FieldIndexSlot>,
     },
 }
@@ -1349,8 +1383,13 @@ impl<'a> StructFieldIndex<'a> {
             }
             StructFieldMatching::FieldId => {
                 let mut by_id = HashMap::new();
+                let mut by_name = HashMap::with_capacity(source_fields.len());
                 let mut unidentified_by_name = HashMap::new();
                 for (idx, field) in source_fields.iter().enumerate() {
+                    by_name
+                        .entry(field.name().as_str())
+                        .and_modify(|slot| *slot = FieldIndexSlot::Ambiguous)
+                        .or_insert(FieldIndexSlot::Single(idx));
                     if let Some(id) = struct_field_id(field) {
                         by_id
                             .entry(id)
@@ -1365,6 +1404,7 @@ impl<'a> StructFieldIndex<'a> {
                 }
                 StructFieldIndexKind::FieldId {
                     by_id,
+                    by_name,
                     unidentified_by_name,
                 }
             }
@@ -1407,6 +1447,7 @@ impl<'a> StructFieldIndex<'a> {
             }
             StructFieldIndexKind::FieldId {
                 by_id,
+                by_name,
                 unidentified_by_name,
             } => {
                 if let Some(target_id) = struct_field_id(target_field) {
@@ -1421,6 +1462,19 @@ impl<'a> StructFieldIndex<'a> {
                         }
                         None => {}
                     }
+                } else if let Some(physical_name) = target_field
+                    .metadata()
+                    .get(FIELD_PHYSICAL_NAME_METADATA_KEY)
+                {
+                    return match by_name.get(physical_name.as_str()) {
+                        Some(&FieldIndexSlot::Single(idx)) => {
+                            Ok(self.source_fields.get(idx).map(|f| (idx, f)))
+                        }
+                        Some(FieldIndexSlot::Ambiguous) => {
+                            exec_err!("Multiple physical fields match '{physical_name}'")
+                        }
+                        None => Ok(None),
+                    };
                 }
                 let aliases: Vec<String> = target_field
                     .metadata()
@@ -1505,6 +1559,25 @@ fn validate_struct_compatibility_with_variant(
     matching: StructFieldMatching,
     cast_mode: SchemaEvolutionCastMode,
 ) -> Result<()> {
+    if has_exact_positional_names(source_fields, target_fields, matching) {
+        for (source_field, target_field) in source_fields.iter().zip(target_fields.iter()) {
+            if !can_cast_field_with_schema_evolution(
+                source_field,
+                target_field,
+                matching,
+                cast_mode,
+            )? {
+                return exec_err!(
+                    "Cannot cast struct field '{}' from type {} to type {}",
+                    target_field.name(),
+                    source_field.data_type(),
+                    target_field.data_type()
+                );
+            }
+        }
+        return Ok(());
+    }
+
     if cast_mode != SchemaEvolutionCastMode::Parquet
         && matching == StructFieldMatching::Name
         && !target_fields.iter().any(|target| {
@@ -4351,31 +4424,39 @@ fn cast_struct_array_to_fields(
     let effective_nulls = NullBuffer::union(parent_nulls, source_struct.nulls());
     let mut fields: Vec<Arc<Field>> = Vec::with_capacity(target_fields.len());
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(target_fields.len());
+    let positional = has_exact_positional_names(source_struct.fields(), target_fields, matching);
 
-    for target_child in target_fields {
+    for (target_index, target_child) in target_fields.iter().enumerate() {
         fields.push(Arc::clone(target_child));
-        let child_array =
-            match find_matching_struct_field(source_struct.fields(), target_child, matching)? {
-                Some((source_index, source_child)) => cast_array_with_schema_evolution_inner(
-                    source_struct.column(source_index),
-                    Some(source_child),
-                    target_child.as_ref(),
-                    effective_nulls.as_ref(),
-                    cast_options,
-                    matching,
-                    cast_mode,
+        let matched = if positional {
+            source_struct
+                .fields()
+                .get(target_index)
+                .map(|source_child| (target_index, source_child))
+        } else {
+            find_matching_struct_field(source_struct.fields(), target_child, matching)?
+        };
+        let child_array = match matched {
+            Some((source_index, source_child)) => cast_array_with_schema_evolution_inner(
+                source_struct.column(source_index),
+                Some(source_child),
+                target_child.as_ref(),
+                effective_nulls.as_ref(),
+                cast_options,
+                matching,
+                cast_mode,
+            )?,
+            None => match field_default_array(target_child, num_rows)? {
+                Some(value) => value,
+                None => new_null_array_for_schema_evolution(
+                    target_child.data_type(),
+                    num_rows,
+                    effective_nulls
+                        .as_ref()
+                        .is_some_and(|nulls| nulls.null_count() == num_rows),
                 )?,
-                None => match field_default_array(target_child, num_rows)? {
-                    Some(value) => value,
-                    None => new_null_array_for_schema_evolution(
-                        target_child.data_type(),
-                        num_rows,
-                        effective_nulls
-                            .as_ref()
-                            .is_some_and(|nulls| nulls.null_count() == num_rows),
-                    )?,
-                },
-            };
+            },
+        };
         validate_child_field_logical_nullability(
             &child_array,
             target_child.as_ref(),
@@ -4445,6 +4526,137 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn exact_physical_name_matches_identified_and_unidentified_fields() -> Result<()> {
+        let target =
+            Field::new("_row-id-col-1", DataType::Int64, true).with_metadata(HashMap::from([(
+                FIELD_PHYSICAL_NAME_METADATA_KEY.to_string(),
+                "_row-id-col-1".to_string(),
+            )]));
+        let identified_ic3 = vec![
+            field_with_id("col-1", PARQUET_FIELD_ID_META_KEY, 1),
+            field_with_id("_row-id-col-1", PARQUET_FIELD_ID_META_KEY, 2_147_483_540),
+        ];
+        assert_eq!(
+            find_matching_struct_field(&identified_ic3, &target, StructFieldMatching::FieldId)?
+                .map(|(idx, field)| (idx, field.name().as_str())),
+            Some((1, "_row-id-col-1"))
+        );
+        let index = StructFieldIndex::new(&identified_ic3, StructFieldMatching::FieldId);
+        assert_eq!(
+            index.find_matching_field(&target)?,
+            find_matching_struct_field(&identified_ic3, &target, StructFieldMatching::FieldId)?
+        );
+
+        // Arbitrary Parquet field IDs match by physical name too.
+        let identified_arbitrary = vec![field_with_id(
+            "_row-id-col-1",
+            PARQUET_FIELD_ID_META_KEY,
+            999,
+        )];
+        assert_eq!(
+            find_matching_struct_field(
+                &identified_arbitrary,
+                &target,
+                StructFieldMatching::FieldId
+            )?
+            .map(|(idx, field)| (idx, field.name().as_str())),
+            Some((0, "_row-id-col-1"))
+        );
+
+        // Unidentified physical columns match as well.
+        let unidentified = vec![Arc::new(Field::new("_row-id-col-1", DataType::Int64, true))];
+        assert_eq!(
+            find_matching_struct_field(&unidentified, &target, StructFieldMatching::FieldId)?
+                .map(|(idx, field)| (idx, field.name().as_str())),
+            Some((0, "_row-id-col-1"))
+        );
+
+        // A different physical name carrying the reserved Iceberg field ID does not falsely match.
+        let wrong_name = vec![field_with_id(
+            "other_col",
+            PARQUET_FIELD_ID_META_KEY,
+            2_147_483_540,
+        )];
+        assert!(
+            find_matching_struct_field(&wrong_name, &target, StructFieldMatching::FieldId)?
+                .is_none()
+        );
+
+        // An explicit field ID on the target still takes precedence and never falls back to
+        // matching an identified source field with a different field ID by physical name.
+        let target_with_id =
+            Field::new("_row-id-col-1", DataType::Int64, true).with_metadata(HashMap::from([
+                (PARQUET_FIELD_ID_META_KEY.to_string(), "42".to_string()),
+                (
+                    FIELD_PHYSICAL_NAME_METADATA_KEY.to_string(),
+                    "_row-id-col-1".to_string(),
+                ),
+            ]));
+        assert!(
+            find_matching_struct_field(
+                &identified_ic3,
+                &target_with_id,
+                StructFieldMatching::FieldId
+            )?
+            .is_none()
+        );
+        assert!(index.find_matching_field(&target_with_id)?.is_none());
+
+        // Duplicate physical names (identified + identified, or identified + unidentified) error
+        // identically across linear lookup and StructFieldIndex.
+        for duplicate_source in [
+            vec![
+                field_with_id("_row-id-col-1", PARQUET_FIELD_ID_META_KEY, 999),
+                field_with_id("_row-id-col-1", PARQUET_FIELD_ID_META_KEY, 1000),
+            ],
+            vec![
+                field_with_id("_row-id-col-1", PARQUET_FIELD_ID_META_KEY, 999),
+                Arc::new(Field::new("_row-id-col-1", DataType::Int64, true)),
+            ],
+        ] {
+            let linear_err = find_matching_struct_field(
+                &duplicate_source,
+                &target,
+                StructFieldMatching::FieldId,
+            )
+            .expect_err("expected duplicate physical name error")
+            .to_string();
+            let indexed_err =
+                StructFieldIndex::new(&duplicate_source, StructFieldMatching::FieldId)
+                    .find_matching_field(&target)
+                    .expect_err("expected duplicate physical name error")
+                    .to_string();
+            assert_eq!(indexed_err, linear_err);
+        }
+
+        // Physical expression adapter rewrites references to the matched identified physical column.
+        let logical = Arc::new(Schema::new(vec![
+            Field::new("col-1", DataType::Int64, true).with_metadata(HashMap::from([(
+                "delta.columnMapping.id".to_string(),
+                "1".to_string(),
+            )])),
+            target,
+        ]));
+        let physical = Arc::new(Schema::new(vec![
+            field_with_id("_row-id-col-1", PARQUET_FIELD_ID_META_KEY, 2_147_483_540),
+            field_with_id("col-1", PARQUET_FIELD_ID_META_KEY, 1),
+        ]));
+        let adapter = create_schema_evolution_adapter(
+            logical,
+            physical,
+            StructFieldMatching::FieldId,
+            SchemaEvolutionCastMode::RelaxedTimezone,
+        )?;
+        let rewritten = adapter.rewrite(Arc::new(Column::new("_row-id-col-1", 1)))?;
+        let col = rewritten
+            .downcast_ref::<Column>()
+            .expect("expected physical column reference");
+        assert_eq!(col.name(), "_row-id-col-1");
+        assert_eq!(col.index(), 0);
         Ok(())
     }
 
@@ -8704,12 +8916,42 @@ mod tests {
             field_with_id("id1_a", PARQUET_FIELD_ID_META_KEY, 1),
             field_with_id("id2_a", PARQUET_FIELD_ID_META_KEY, 2),
             field_with_id("id2_b", PARQUET_FIELD_ID_META_KEY, 2),
+            field_with_id("dup_phys", PARQUET_FIELD_ID_META_KEY, 3),
+            Arc::new(Field::new("dup_phys", DataType::Int32, true)),
             Arc::new(Field::new("unid_a", DataType::Int32, true)),
             Arc::new(Field::new("unid_b", DataType::Int32, true)),
             Arc::new(Field::new("unid_dup", DataType::Int32, true)),
             Arc::new(Field::new("unid_dup", DataType::Int32, true)),
         ];
         let fid_index = StructFieldIndex::new(&fid_source, StructFieldMatching::FieldId);
+        // Exact physical name opt-in matches both identified and unidentified fields, and ignores
+        // malformed aliases JSON when taking the physical-name path.
+        for phys_target in [
+            Field::new("x", DataType::Int32, true).with_metadata(HashMap::from([
+                (
+                    FIELD_PHYSICAL_NAME_METADATA_KEY.to_string(),
+                    "id1_a".to_string(),
+                ),
+                (FIELD_ALIASES_METADATA_KEY.to_string(), "{bad".to_string()),
+            ])),
+            Field::new("x", DataType::Int32, true).with_metadata(HashMap::from([(
+                FIELD_PHYSICAL_NAME_METADATA_KEY.to_string(),
+                "unid_a".to_string(),
+            )])),
+            Field::new("x", DataType::Int32, true).with_metadata(HashMap::from([(
+                FIELD_PHYSICAL_NAME_METADATA_KEY.to_string(),
+                "missing".to_string(),
+            )])),
+        ] {
+            assert_eq!(
+                fid_index.find_matching_field(&phys_target)?,
+                find_matching_struct_field(
+                    &fid_source,
+                    &phys_target,
+                    StructFieldMatching::FieldId
+                )?
+            );
+        }
         // Unique field ID matches even if aliases JSON is malformed (never parsed on ID hit)
         let id1_malformed_alias =
             Field::new("x", DataType::Int32, true).with_metadata(HashMap::from([
@@ -8751,6 +8993,10 @@ mod tests {
             Field::new("dup_unid", DataType::Int32, true).with_metadata(HashMap::from([(
                 FIELD_ALIASES_METADATA_KEY.to_string(),
                 r#"["unid_dup"]"#.to_string(),
+            )])),
+            Field::new("dup_phys", DataType::Int32, true).with_metadata(HashMap::from([(
+                FIELD_PHYSICAL_NAME_METADATA_KEY.to_string(),
+                "dup_phys".to_string(),
             )])),
             Field::new("bad_json", DataType::Int32, true).with_metadata(HashMap::from([(
                 FIELD_ALIASES_METADATA_KEY.to_string(),
@@ -8911,6 +9157,193 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn struct_exact_positional_names_widens_duplicate_and_case_variant_fields() -> Result<()> {
+        // 1. Case-variant struct fields (`a`, `A`): exact positional widening from NOT NULL to
+        //    NULLABLE succeeds under CaseInsensitiveName while preserving both columns.
+        let case_source_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("A", DataType::Utf8, false),
+        ]);
+        let case_target_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Utf8, true),
+        ]);
+        let case_source_field = Arc::new(Field::new(
+            "s",
+            DataType::Struct(case_source_fields.clone()),
+            true,
+        ));
+        let case_target_field = Field::new("s", DataType::Struct(case_target_fields), true);
+        validate_parquet_field(
+            "s",
+            &case_target_field,
+            &case_source_field,
+            StructFieldMatching::CaseInsensitiveName,
+        )?;
+        assert!(can_cast_field_with_schema_evolution(
+            &case_source_field,
+            &case_target_field,
+            StructFieldMatching::CaseInsensitiveName,
+            SchemaEvolutionCastMode::Parquet,
+        )?);
+        let case_source_array: ArrayRef = Arc::new(StructArray::try_new(
+            case_source_fields,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["x", "y"])),
+            ],
+            None,
+        )?);
+        let case_casted = cast_array_with_schema_evolution_inner(
+            &case_source_array,
+            Some(&case_source_field),
+            &case_target_field,
+            None,
+            &DEFAULT_CAST_OPTIONS,
+            StructFieldMatching::CaseInsensitiveName,
+            SchemaEvolutionCastMode::Parquet,
+        )?;
+        assert_eq!(
+            case_casted
+                .as_struct()
+                .column(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .as_ref(),
+            &[1, 2]
+        );
+        assert_eq!(
+            case_casted
+                .as_struct()
+                .column(1)
+                .as_string::<i32>()
+                .value(0),
+            "x"
+        );
+        assert_eq!(
+            case_casted
+                .as_struct()
+                .column(1)
+                .as_string::<i32>()
+                .value(1),
+            "y"
+        );
+
+        // 2. Duplicate struct field names (`a`, `a`): positional widening preserves distinct
+        //    values and refuses DataFusion's name-based narrowing fast path.
+        let dup_source_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("a", DataType::Int32, false),
+        ]);
+        let dup_target_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+        ]);
+        let dup_source_field = Arc::new(Field::new(
+            "s",
+            DataType::Struct(dup_source_fields.clone()),
+            true,
+        ));
+        let dup_target_field = Field::new("s", DataType::Struct(dup_target_fields), true);
+        assert!(!is_pure_name_structural_narrowing(
+            &dup_source_field,
+            &dup_target_field
+        ));
+        let dup_source_array: ArrayRef = Arc::new(StructArray::try_new(
+            dup_source_fields,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![10, 20])),
+            ],
+            None,
+        )?);
+        for matching in [
+            StructFieldMatching::Name,
+            StructFieldMatching::CaseInsensitiveName,
+        ] {
+            validate_parquet_field("s", &dup_target_field, &dup_source_field, matching)?;
+            assert!(can_cast_field_with_schema_evolution(
+                &dup_source_field,
+                &dup_target_field,
+                matching,
+                SchemaEvolutionCastMode::Parquet,
+            )?);
+            let dup_casted = cast_array_with_schema_evolution_inner(
+                &dup_source_array,
+                Some(&dup_source_field),
+                &dup_target_field,
+                None,
+                &DEFAULT_CAST_OPTIONS,
+                matching,
+                SchemaEvolutionCastMode::Parquet,
+            )?;
+            assert_eq!(
+                dup_casted
+                    .as_struct()
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .as_ref(),
+                &[1, 2]
+            );
+            assert_eq!(
+                dup_casted
+                    .as_struct()
+                    .column(1)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .as_ref(),
+                &[10, 20]
+            );
+        }
+
+        // 3. Subset projection with case-variant names still errors with ambiguity.
+        let subset_target = Field::new(
+            "s",
+            DataType::Struct(Fields::from(vec![Field::new("a", DataType::Int32, true)])),
+            true,
+        );
+        let err = validate_parquet_field(
+            "s",
+            &subset_target,
+            &case_source_field,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Multiple physical fields match"),
+            "{err}"
+        );
+        let err = can_cast_field_with_schema_evolution(
+            &case_source_field,
+            &subset_target,
+            StructFieldMatching::CaseInsensitiveName,
+            SchemaEvolutionCastMode::Parquet,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Multiple physical fields match"),
+            "{err}"
+        );
+        let err = cast_array_with_schema_evolution_inner(
+            &case_source_array,
+            Some(&case_source_field),
+            &subset_target,
+            None,
+            &DEFAULT_CAST_OPTIONS,
+            StructFieldMatching::CaseInsensitiveName,
+            SchemaEvolutionCastMode::Parquet,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Multiple physical fields match"),
+            "{err}"
+        );
+
         Ok(())
     }
 }

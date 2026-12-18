@@ -16,7 +16,9 @@ use parquet_variant_compute::VariantType;
 use sail_common::spec::{
     SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY, SPARK_METADATA_JSON_KEY,
 };
-use sail_common_datafusion::variant::{is_marked_variant_storage_type, variant_metadata_field};
+use sail_common_datafusion::variant::{
+    is_marked_variant_storage_type, is_variant_storage_field, variant_metadata_field,
+};
 
 use crate::spec::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, PrimitiveType, StructField,
@@ -205,7 +207,7 @@ impl TryFrom<ArrowSchemaRef> for StructType {
 impl TryFrom<&ArrowField> for StructField {
     type Error = ArrowError;
     fn try_from(arrow_field: &ArrowField) -> Result<Self, ArrowError> {
-        let is_variant = is_variant_arrow_field(arrow_field);
+        let is_variant = is_variant_storage_field(arrow_field);
         let data_type = if is_variant {
             if !is_unshredded_variant_arrow_type(arrow_field.data_type()) {
                 return Err(ArrowError::SchemaError(format!(
@@ -230,6 +232,12 @@ impl TryFrom<&ArrowField> for StructField {
                 )));
             };
             for (k, v) in entries {
+                if k == SPARK_METADATA_JSON_KEY
+                    || (is_variant
+                        && (k == EXTENSION_TYPE_NAME_KEY || k == EXTENSION_TYPE_METADATA_KEY))
+                {
+                    continue;
+                }
                 let value = if k == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref() {
                     match v {
                         serde_json::Value::String(s) => MetadataValue::String(s),
@@ -248,12 +256,12 @@ impl TryFrom<&ArrowField> for StructField {
             {
                 continue;
             }
-            let value = if k == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref() {
-                MetadataValue::String(v.clone())
+            let value = parse_keyed_metadata_value(k, v);
+            if k == "comment" || is_delta_internal_field_metadata_key(k) {
+                metadata.insert(k.clone(), value);
             } else {
-                parse_metadata_value(v)
-            };
-            metadata.entry(k.clone()).or_insert(value);
+                metadata.entry(k.clone()).or_insert(value);
+            }
         }
         Ok(StructField::new(
             arrow_field.name().clone(),
@@ -276,22 +284,31 @@ fn json_to_metadata_value(value: serde_json::Value) -> MetadataValue {
     }
 }
 
-fn parse_metadata_value(v: &str) -> MetadataValue {
-    match serde_json::from_str::<serde_json::Value>(v) {
-        Ok(serde_json::Value::Number(n)) => n
-            .as_i64()
+fn parse_keyed_metadata_value(key: &str, v: &str) -> MetadataValue {
+    match key {
+        "delta.columnMapping.id"
+        | "parquet.field.id"
+        | "delta.identity.start"
+        | "delta.identity.step"
+        | "delta.identity.highWaterMark" => v
+            .parse::<i64>()
             .map(MetadataValue::Number)
-            .unwrap_or_else(|| MetadataValue::String(v.to_string())),
-        Ok(serde_json::Value::Bool(b)) => MetadataValue::Boolean(b),
-        Ok(serde_json::Value::String(s)) => MetadataValue::String(s),
-        Ok(other) => MetadataValue::Other(other),
-        Err(_) => MetadataValue::String(v.to_string()),
+            .unwrap_or_else(|_| MetadataValue::String(v.to_string())),
+        "delta.identity.allowExplicitInsert" | "delta.isInternalColumn" => v
+            .parse::<bool>()
+            .map(MetadataValue::Boolean)
+            .unwrap_or_else(|_| MetadataValue::String(v.to_string())),
+        "delta.columnMapping.nested.ids"
+        | "parquet.field.nested.ids"
+        | "delta.typeChanges"
+        | "delta.metadataSpec" => match serde_json::from_str::<serde_json::Value>(v) {
+            Ok(val @ (serde_json::Value::Array(_) | serde_json::Value::Object(_))) => {
+                MetadataValue::Other(val)
+            }
+            _ => MetadataValue::String(v.to_string()),
+        },
+        _ => MetadataValue::String(v.to_string()),
     }
-}
-
-fn is_variant_arrow_field(field: &ArrowField) -> bool {
-    field.extension_type_name() == Some(VariantType::NAME)
-        || is_marked_variant_storage_type(field.data_type())
 }
 
 fn is_unshredded_variant_arrow_type(data_type: &ArrowDataType) -> bool {
@@ -347,12 +364,18 @@ impl TryFrom<&ArrowDataType> for DataType {
             // Any timezone-aware timestamp maps to Delta TIMESTAMP regardless of the timezone
             // label — the session/display timezone does not affect the logical type.
             ArrowDataType::Timestamp(TimeUnit::Microsecond, Some(_)) => Ok(DataType::TIMESTAMP),
-            ArrowDataType::Struct(fields) => DataType::try_struct_type_from_results(
-                fields
-                    .iter()
-                    .map(|field| StructField::try_from(field.as_ref())),
-            )
-            .map_err(|e| ArrowError::from_external_error(Box::new(e))),
+            ArrowDataType::Struct(fields) => {
+                if is_marked_variant_storage_type(arrow_datatype) {
+                    Ok(DataType::unshredded_variant())
+                } else {
+                    DataType::try_struct_type_from_results(
+                        fields
+                            .iter()
+                            .map(|field| StructField::try_from(field.as_ref())),
+                    )
+                    .map_err(|e| ArrowError::from_external_error(Box::new(e)))
+                }
+            }
             ArrowDataType::List(field)
             | ArrowDataType::ListView(field)
             | ArrowDataType::LargeList(field)
@@ -402,7 +425,7 @@ mod tests {
     use datafusion_common::ScalarValue;
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::Literal;
-    use sail_common_datafusion::variant::is_variant_storage_field;
+    use sail_common_datafusion::variant::is_marked_variant_storage_type;
 
     use super::*;
 

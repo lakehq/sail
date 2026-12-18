@@ -533,6 +533,23 @@ def test_identity_cdf_evaluates_once_and_tracks_delete_preimages(
     assert _watermark(path) == reopened[2].id
 
 
+def test_identity_cdf_conditional_overwrite_rejects_duplicate_operation_tags(spark, identity_table):
+    name, path = identity_table(
+        schema="id BIGINT GENERATED ALWAYS AS IDENTITY, __sail_operation_type INT, v INT",
+        properties="TBLPROPERTIES ('delta.enableChangeDataFeed'='true')",
+    )
+    spark.sql(f"INSERT INTO {name} (__sail_operation_type,v) VALUES (3,1)").collect()  # noqa: S608
+    before = _log(path)
+    rows = spark.table(name).collect()
+    assert len(rows) == 1
+    assert tuple(rows[0])[1:] == (3, 1)
+    incoming = spark.createDataFrame([(0, 1)], "__sail_operation_type INT, v INT")
+    with pytest.raises(Exception, match=r"__sail_operation_type.*reserved internal column name"):
+        incoming.write.format("delta").mode("overwrite").option("replaceWhere", "v=1").save(str(path))
+    assert _log(path) == before
+    assert spark.table(name).collect() == rows
+
+
 @pytest.mark.parametrize("overwrite", ["conditional", "full", "dynamic"])
 def test_identity_cdf_overwrite_evaluates_inserted_rows_once(spark, identity_table, overwrite):
     expected_start = 10

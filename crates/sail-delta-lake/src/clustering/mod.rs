@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod hilbert;
+pub mod zorder;
 
 use datafusion::arrow::datatypes::DataType;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
@@ -318,7 +319,7 @@ pub fn validate_clustering_columns_present(
                 .map(|logical| logical.join("."))
                 .unwrap_or_else(|| physical_path.join("."));
             return Err(DeltaError::generic(format!(
-                "Cannot drop clustering column '{}' from a liquid-clustered table. \
+                "[DELTA_UNSUPPORTED_DROP_CLUSTERING_COLUMN] Cannot drop clustering column '{}' from a liquid-clustered table. \
                  Run ALTER TABLE ... CLUSTER BY NONE or change clustering columns first.",
                 display_name
             )));

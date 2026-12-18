@@ -18,11 +18,16 @@ An Iceberg REST catalog can be configured using the following options.
 - `prefix` (optional): The URL-encoded prefix for catalog API endpoints.
 - `namespace_separator` (optional): The client-side fallback for the Iceberg REST `namespace-separator` catalog property. Use the separator that the REST server expects, such as `::` or `/`. Sail also accepts URL-encoded values returned by REST servers, such as `%3A%3A` for `::`. If this option is not set or is empty, Sail uses the Iceberg REST default unit separator.
 - `access_delegation` (optional): The value of the `X-Iceberg-Access-Delegation` header sent when loading a table (and when creating or staging a table when `vended_credentials=true`), such as `vended-credentials`. Using temporary S3, Azure ADLS SAS, or Google Cloud Storage OAuth 2.0 credentials vended by the catalog server requires setting `vended_credentials=true` (see [Common Options](./index.md#common-options)). When `vended_credentials=true`, Sail automatically uses vended credentials, refreshes them before they expire, and defaults `access_delegation` to `vended-credentials` unless explicitly overridden (or disabled by setting this option to `none` or leaving it empty). When `vended_credentials=false` (the default), Sail ignores unsolicited `storage-credentials` responses and `/v1/config` `access-delegation` defaults and overrides, and omits this header by default because some servers (such as Apache Polaris) reject it with `403 Forbidden` when credential vending is disabled.
-- `oauth_access_token` (optional): The OAuth 2.0 access token.
-- `bearer_access_token` (optional): The bearer token for authentication. This option takes precedence over `oauth_access_token`.
-- `bearer_access_token_file` (optional): The path to a file that holds the bearer token. This option takes precedence over `bearer_access_token` and `oauth_access_token`. Sail reads the token from this file for every request, so it picks up a rotated token, such as a kubelet-projected service account token, without restarting the server. If a request is rejected with `401 Unauthorized`, Sail reloads the file and retries the request once. The file must contain the raw token without the `Bearer ` prefix for the HTTP `Authorization` header. Surrounding whitespace in the file is trimmed. Empty or unreadable files produce an error rather than falling back to other options.
+- `bearer_access_token` (optional): The bearer token for authentication. `oauth_access_token` is accepted as a deprecated alias for this option and cannot be specified together with `bearer_access_token`.
+- `bearer_access_token_file` (optional): The path to a file that holds the bearer token. This option takes precedence over `bearer_access_token`. Sail reads the token from this file for every request, so it picks up a rotated token, such as a kubelet-projected service account token, without restarting the server. If a request is rejected with `401 Unauthorized`, Sail reloads the file and retries the request once. The file must contain the raw token without the `Bearer ` prefix for the HTTP `Authorization` header. Surrounding whitespace in the file is trimmed. Empty or unreadable files produce an error rather than falling back to other options.
+- `oauth_client_id` (optional): The OAuth 2.0 client ID for the client credentials flow. Requires `oauth_client_secret`. Omit this option for secret-only OAuth endpoints, such as Snowflake Horizon Catalog.
+- `oauth_client_secret` (optional): The OAuth 2.0 client secret for the client credentials flow, or a secret-only credential such as a Snowflake Horizon Programmatic Access Token (PAT) or key-pair JWT. Sail exchanges the credential for a bearer access token, caches the token in memory, proactively refreshes it before expiration, and invalidates and refreshes it once if a request receives `401 Unauthorized`. OAuth options cannot be combined with `bearer_access_token`, `bearer_access_token_file`, `username`, or `password`.
+- `oauth_server_uri` (optional): The OAuth 2.0 token endpoint URI (equivalent to Iceberg `oauth2-server-uri`). Relative URIs are resolved against `uri`. If this option is omitted, Sail defaults to `<uri>/v1/oauth/tokens`. Requires `oauth_client_secret`.
+- `oauth_scope` (optional): The OAuth 2.0 `scope` parameter sent in the token request, such as `PRINCIPAL_ROLE:ALL`, `session:role:<ROLE>`, or `catalog`. Requires `oauth_client_secret`.
+- `oauth_audience` (optional): The OAuth 2.0 `audience` parameter sent in the token request. Requires `oauth_client_secret`.
+- `oauth_resource` (optional): The OAuth 2.0 `resource` parameter sent in the token request. Requires `oauth_client_secret`.
 - `username` (optional): The user name for HTTP Basic authentication, which some REST catalog servers, such as Apache Gravitino, accept instead of a token. Must be set together with `password`.
-- `password` (optional): The password for HTTP Basic authentication. Sail sends `Authorization: Basic <base64(username:password)>`. Basic authentication cannot be combined with `oauth_access_token`, `bearer_access_token`, or `bearer_access_token_file`.
+- `password` (optional): The password for HTTP Basic authentication. Sail sends `Authorization: Basic <base64(username:password)>`. Basic authentication cannot be combined with bearer token or OAuth options.
 - `sigv4_enabled` (optional): Whether to sign every request with [AWS Signature Version 4](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv.html) (SigV4). Use this option for Iceberg REST endpoints that verify SigV4, such as Amazon S3 Tables and RustFS. The default is `false`.
 - `signing_region` (optional): The AWS region used for signing, such as `us-east-1`. If this option is not set, Sail resolves the region from the AWS default region provider chain, such as the `AWS_REGION` environment variable or the AWS profile.
 - `signing_name` (optional): The service name used for signing. The default is `execute-api`. Use `s3tables` for Amazon S3 Tables and `s3` for RustFS.
@@ -47,16 +52,28 @@ This example configures an Iceberg REST catalog without authentication.
 export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://catalog.example.com"}]'
 ```
 
-This example uses an OAuth access token.
-
-```bash
-export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://catalog.example.com", warehouse="s3://data/warehouse", oauth_access_token="..."}]'
-```
-
 This example uses a bearer token.
 
 ```bash
 export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://catalog.example.com", warehouse="s3://data/warehouse", bearer_access_token="..."}]'
+```
+
+This example uses OAuth 2.0 client credentials against the default catalog token endpoint (`<uri>/v1/oauth/tokens`), such as Apache Polaris.
+
+```bash
+export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://catalog.example.com/api/catalog", warehouse="warehouse", oauth_client_id="...", oauth_client_secret="...", oauth_scope="PRINCIPAL_ROLE:ALL"}]'
+```
+
+This example connects to Snowflake Horizon Catalog using a Programmatic Access Token (PAT) as a secret-only OAuth credential with vended storage credentials enabled. Set `warehouse` to the Snowflake database name. Note that unquoted Snowflake database, schema, and table names are uppercase.
+
+```bash
+export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="horizon", uri="https://<org>-<account>.snowflakecomputing.com/polaris/api/catalog", warehouse="ICEBERG_TEST_DB", oauth_client_secret="...", oauth_scope="session:role:DATA_ENGINEER", vended_credentials=true}]'
+```
+
+This example uses OAuth 2.0 client credentials with an external authorization server.
+
+```bash
+export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://catalog.example.com/api/catalog", warehouse="warehouse", oauth_client_id="...", oauth_client_secret="...", oauth_server_uri="https://auth.example.com/oauth2/token", oauth_scope="catalog", oauth_audience="https://catalog.example.com"}]'
 ```
 
 This example reads a bearer token from a file, such as a kubelet-projected service account token.

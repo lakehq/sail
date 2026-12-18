@@ -13,6 +13,7 @@ use datafusion_common::{DataFusionError, Result, exec_err, internal_err};
 use sail_catalog::command::CatalogCommand;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
+use sail_common_datafusion::catalog::ManagedLocationReservation;
 use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 
@@ -26,6 +27,7 @@ pub struct CatalogCommandExec {
     command: CatalogCommand,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
+    reservation: Option<ManagedLocationReservation>,
 }
 
 impl CatalogCommandExec {
@@ -40,7 +42,13 @@ impl CatalogCommandExec {
             command,
             schema,
             properties,
+            reservation: None,
         }
+    }
+
+    pub fn with_reservation(mut self, reservation: Option<ManagedLocationReservation>) -> Self {
+        self.reservation = reservation;
+        self
     }
 
     pub fn command(&self) -> &CatalogCommand {
@@ -107,7 +115,9 @@ impl ExecutionPlan for CatalogCommandExec {
         }
         let command = self.command.clone();
         let schema = self.schema.clone();
+        let reservation = self.reservation.clone();
         let stream = futures::stream::once(async move {
+            let _reservation = reservation;
             let manager = context.extension::<CatalogManager>()?;
             let batch = command
                 .execute(context.as_ref(), manager.as_ref())

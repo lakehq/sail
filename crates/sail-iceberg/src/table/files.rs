@@ -35,6 +35,8 @@ pub(crate) struct ManifestScope {
 pub(crate) struct EntrySelection {
     pub statuses: Vec<ManifestStatus>,
     pub content: Option<DataContentType>,
+    #[serde(default)]
+    pub exclude_data: bool,
 }
 
 impl EntrySelection {
@@ -42,6 +44,43 @@ impl EntrySelection {
         Self {
             statuses: vec![ManifestStatus::Added, ManifestStatus::Existing],
             content: None,
+            exclude_data: false,
+        }
+    }
+
+    pub(crate) fn live_data() -> Self {
+        Self {
+            statuses: vec![ManifestStatus::Added, ManifestStatus::Existing],
+            content: Some(DataContentType::Data),
+            exclude_data: false,
+        }
+    }
+
+    pub(crate) fn live_deletes() -> Self {
+        Self {
+            statuses: vec![ManifestStatus::Added, ManifestStatus::Existing],
+            content: None,
+            exclude_data: true,
+        }
+    }
+
+    pub(crate) fn live_position_deletes() -> Self {
+        Self {
+            statuses: vec![ManifestStatus::Added, ManifestStatus::Existing],
+            content: Some(DataContentType::PositionDeletes),
+            exclude_data: false,
+        }
+    }
+
+    pub(crate) fn all() -> Self {
+        Self {
+            statuses: vec![
+                ManifestStatus::Added,
+                ManifestStatus::Existing,
+                ManifestStatus::Deleted,
+            ],
+            content: None,
+            exclude_data: false,
         }
     }
 
@@ -50,6 +89,7 @@ impl EntrySelection {
             && self
                 .content
                 .is_none_or(|content| content == entry.data_file.content)
+            && (!self.exclude_data || entry.data_file.content != DataContentType::Data)
     }
 }
 
@@ -188,6 +228,7 @@ pub(crate) async fn collect_live_files<T: Send>(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn collect_live_files_for_snapshot<T: Send>(
     store: &StoreContext,
     metadata: &TableMetadata,
@@ -201,6 +242,23 @@ pub(crate) async fn collect_live_files_for_snapshot<T: Send>(
         SnapshotScope::Snapshot(snapshot_id),
         concurrency,
         |entry| select(entry.data_file),
+    )
+    .await
+}
+
+pub(crate) async fn collect_live_entries_for_snapshot<T: Send>(
+    store: &StoreContext,
+    metadata: &TableMetadata,
+    snapshot_id: i64,
+    concurrency: usize,
+    select: impl Fn(ManifestEntry) -> Result<Option<T>> + Sync,
+) -> Result<Vec<T>> {
+    collect_live_entries_with_scope(
+        store,
+        metadata,
+        SnapshotScope::Snapshot(snapshot_id),
+        concurrency,
+        select,
     )
     .await
 }

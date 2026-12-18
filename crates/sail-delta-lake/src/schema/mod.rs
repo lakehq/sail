@@ -5,6 +5,7 @@ pub mod converter;
 pub mod manager;
 pub mod mapping;
 pub mod normalize;
+pub(crate) mod paths;
 pub mod type_widening;
 
 pub(crate) use converter::adapt_array_to_physical_field;
@@ -29,7 +30,7 @@ pub use mapping::{
 };
 pub(crate) use mapping::{
     effective_column_mapping_mode, effective_column_mapping_mode_arrow,
-    resolve_physical_partition_columns,
+    resolve_physical_partition_columns, retain_column_mapping_max_id,
 };
 pub use normalize::{normalize_delta_schema, strip_column_mapping_metadata};
 pub use type_widening::{

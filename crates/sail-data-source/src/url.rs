@@ -8,6 +8,7 @@ use chumsky::prelude::{any, choice, end, just, none_of, recursive};
 use chumsky::{IterParser, Parser};
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::execution::cache::TableScopedPath;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_datafusion_err, plan_err};
 use futures::TryStreamExt;
 use glob::Pattern;
@@ -15,6 +16,7 @@ use log::debug;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt, ObjectStoreScheme};
 use percent_encoding::{percent_decode, percent_encode_byte};
+use sail_cache::scope::try_listing_table_ref_for_prefix;
 use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::utils::items::ItemTaker;
 use url::Url;
@@ -1059,6 +1061,16 @@ async fn directory_exists(ctx: &dyn Session, url: &ListingTableUrl) -> Result<bo
     }
     let prefix = url.prefix();
     if prefix.is_root() {
+        return Ok(true);
+    }
+    if let Some(cache) = ctx.runtime_env().cache_manager.get_list_files_cache()
+        && let Some(table_ref) = try_listing_table_ref_for_prefix(&url.object_store(), prefix, ctx)
+        && let Some(cached) = cache.get(&TableScopedPath {
+            table: Some(table_ref),
+            path: prefix.clone(),
+        })
+        && !cached.files_matching_prefix(&None).is_empty()
+    {
         return Ok(true);
     }
     let store = ctx.runtime_env().object_store(url)?;
