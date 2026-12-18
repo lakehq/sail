@@ -292,6 +292,7 @@ use sail_function::scalar::string::mask::Mask;
 use sail_function::scalar::string::quote::Quote;
 use sail_function::scalar::string::randstr::Randstr;
 use sail_function::scalar::string::regexp_extract_all::{RegexpExtract, RegexpExtractAll};
+use sail_function::scalar::string::regexp_replace::RegexpReplace;
 use sail_function::scalar::string::replace::ReplaceFunc;
 use sail_function::scalar::string::rtrim::RtrimFunc;
 use sail_function::scalar::string::sentences::Sentences;
@@ -5072,6 +5073,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_split" | "split" => Ok(Arc::new(ScalarUDF::from(Split::new()))),
             "regexp_extract" => Ok(Arc::new(ScalarUDF::from(RegexpExtract::new()))),
             "regexp_extract_all" => Ok(Arc::new(ScalarUDF::from(RegexpExtractAll::new()))),
+            "regexp_replace" => Ok(Arc::new(ScalarUDF::from(RegexpReplace::new()))),
             "sentences" => Ok(Arc::new(ScalarUDF::from(Sentences::new()))),
             "spark_hex" | "hex" => Ok(Arc::new(ScalarUDF::from(SparkHex::new()))),
             "spark_unhex" | "unhex" => Ok(Arc::new(ScalarUDF::from(UnHex::new()))),
@@ -5329,6 +5331,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<Murmur3Hash>()
             || node_inner.is::<RegexpExtract>()
             || node_inner.is::<RegexpExtractAll>()
+            || node_inner.is::<RegexpReplace>()
             || node_inner.is::<Reverse>()
             || node_inner.is::<SchemaOfCsv>()
             || node_inner.is::<SchemaOfJson>()
@@ -8213,6 +8216,9 @@ mod tests {
         downcast_udf::<RtrimFunc>(&decoded, "RtrimFunc")?;
         let decoded = round_trip_udf(ScalarUDF::from(ReplaceFunc::new()))?;
         downcast_udf::<ReplaceFunc>(&decoded, "ReplaceFunc")?;
+        let decoded = round_trip_udf(ScalarUDF::from(RegexpReplace::new()))?;
+        downcast_udf::<RegexpReplace>(&decoded, "RegexpReplace")?;
+        assert_eq!(decoded.name(), "regexp_replace");
         Ok(())
     }
 

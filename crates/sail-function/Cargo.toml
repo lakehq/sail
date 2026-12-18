@@ -20,6 +20,7 @@ sail-sql-analyzer = { path = "../sail-sql-analyzer" }
 
 arrow = { workspace = true }
 arrow-schema = { workspace = true }
+arrow-select = { workspace = true }
 async-trait = { workspace = true }
 arrow-buffer = { workspace = true }
 bytes = { workspace = true }
@@ -39,6 +40,7 @@ futures = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 regex = { workspace = true }
+regex-syntax = { workspace = true }
 reqwest = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }
