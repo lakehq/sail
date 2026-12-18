@@ -263,6 +263,7 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         database: &Namespace,
         options: DropDatabaseOptions,
     ) -> CatalogResult<()> {
+        let cascade = options.cascade;
         self.inner.drop_database(database, options).await?;
         if let Some(c) = self.database_cache.as_ref() {
             let c: &Cache<Option<Namespace>, Vec<DatabaseStatus>> = c;
@@ -270,11 +271,19 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         }
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
-            c.invalidate(database).await;
+            if cascade {
+                c.invalidate_all();
+            } else {
+                c.invalidate(database).await;
+            }
         }
         if let Some(c) = self.view_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
-            c.invalidate(database).await;
+            if cascade {
+                c.invalidate_all();
+            } else {
+                c.invalidate(database).await;
+            }
         }
         Ok(())
     }
@@ -1483,5 +1492,60 @@ mod tests {
             .unwrap();
         let _ = provider.list_tables(&ns).await.unwrap();
         assert_eq!(mock.table_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_drop_database_cascade_invalidates_nested_namespace_caches() {
+        let mock = mock_provider();
+        let config = CatalogCacheConfig {
+            table_cache_type: sail_common::config::CacheType::Session,
+            table_cache_size: Some(10),
+            table_cache_ttl_secs: Some(60),
+            view_cache_type: sail_common::config::CacheType::Session,
+            view_cache_size: Some(10),
+            view_cache_ttl_secs: Some(60),
+            ..Default::default()
+        };
+        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        let parent = Namespace::try_from(vec!["org"]).unwrap();
+        let child = Namespace::try_from(vec!["org", "team", "sub"]).unwrap();
+
+        // Prime both table and view caches for a nested descendant namespace.
+        let _ = provider.list_tables(&child).await.unwrap();
+        let _ = provider.list_views(&child).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 1);
+
+        // Non-cascade drop of parent only invalidates parent itself.
+        provider
+            .drop_database(
+                &parent,
+                DropDatabaseOptions {
+                    if_exists: false,
+                    cascade: false,
+                },
+            )
+            .await
+            .unwrap();
+        let _ = provider.list_tables(&child).await.unwrap();
+        let _ = provider.list_views(&child).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 1);
+
+        // Cascade drop of parent invalidates nested descendant caches as well.
+        provider
+            .drop_database(
+                &parent,
+                DropDatabaseOptions {
+                    if_exists: false,
+                    cascade: true,
+                },
+            )
+            .await
+            .unwrap();
+        let _ = provider.list_tables(&child).await.unwrap();
+        let _ = provider.list_views(&child).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 2);
     }
 }
