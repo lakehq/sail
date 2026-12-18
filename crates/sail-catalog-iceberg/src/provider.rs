@@ -2721,7 +2721,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
         let catalog_config = self.resolved_catalog_config().await?;
         let format_version = requested_iceberg_format_version(&properties)?;
-        let fields = columns_to_nested_fields(&columns, format_version)?;
+        let schema_version = if columns.iter().any(|column| column.default.is_some()) {
+            format_version.max(FormatVersion::V3)
+        } else {
+            format_version
+        };
+        let fields = columns_to_nested_fields(&columns, schema_version)?;
 
         let struct_type = StructType::new(fields.clone());
 
@@ -2756,6 +2761,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         }
         for (k, v) in properties {
             props.insert(k, v);
+        }
+        let minimum = sail_iceberg::operations::helpers::format_version_for_schema(&schema);
+        if minimum > FormatVersion::V1 {
+            props.insert(
+                "format-version".to_string(),
+                (minimum.max(format_version) as i32).to_string(),
+            );
         }
 
         let request = crate::r#gen::CreateTableRequest {
@@ -9326,6 +9338,87 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_create_table_auto_promotes_v3_format_version() {
+        let ctx = TestContext::new(None).await;
+        let ns = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/tables"))
+            .and(|req: &wiremock::Request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&req.body).expect("valid JSON body");
+                body["properties"]["format-version"] == "3"
+                    && body["schema"]["fields"][0]["initial-default"] == 42
+                    && body["schema"]["fields"][0]["write-default"] == 42
+            })
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata-location": "s3://bucket/warehouse/db1/v3_tbl/metadata/v1.metadata.json",
+                "metadata": {
+                    "format-version": 3,
+                    "table-uuid": "22222222-2222-2222-2222-222222222222",
+                    "location": "s3://bucket/warehouse/db1/v3_tbl",
+                    "last-updated-ms": 1700000000000_i64,
+                    "last-column-id": 1,
+                    "schemas": [{
+                        "type": "struct",
+                        "schema-id": 0,
+                        "fields": [{
+                            "id": 1,
+                            "name": "id",
+                            "required": false,
+                            "type": "int",
+                            "initial-default": 42,
+                            "write-default": 42
+                        }]
+                    }],
+                    "current-schema-id": 0,
+                    "partition-specs": [{ "spec-id": 0, "fields": [] }],
+                    "default-spec-id": 0,
+                    "last-partition-id": 999,
+                    "sort-orders": [{ "order-id": 0, "fields": [] }],
+                    "default-sort-order-id": 0
+                }
+            })))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        let status = ctx
+            .catalog
+            .create_table(
+                &ns,
+                "v3_tbl",
+                CreateTableOptions {
+                    columns: vec![CreateTableColumnOptions {
+                        name: "id".to_string(),
+                        data_type: arrow::datatypes::DataType::Int32,
+                        nullable: true,
+                        comment: None,
+                        default: Some("42".to_string()),
+                        generated_always_as: None,
+                        identity: None,
+                        metadata: Default::default(),
+                    }],
+                    comment: None,
+                    constraints: vec![],
+                    location: None,
+                    format: "iceberg".to_string(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode: sail_catalog::provider::CreateTableMode::Create,
+                    properties: vec![],
+                    is_external: false,
+                    is_write_precondition: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.name, "v3_tbl");
     }
 
     #[tokio::test]
