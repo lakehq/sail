@@ -5,13 +5,15 @@ import glob
 import gzip
 import lzma
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from functools import partial
 
 import pyarrow as pa
 import pytest
 from pyspark.errors.exceptions.connect import SparkConnectGrpcException
 from pyspark.sql import Row
+from pyspark.sql.functions import col, lit
 from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 
 from pysail.testing.spark.utils.common import is_jvm_spark
@@ -905,3 +907,310 @@ def test_csv_write_preserves_input_sort(spark, tmp_path, mode):
         assert values == sorted(values, reverse=True)
         count += len(values)
     assert count == size
+
+
+def test_csv_permissive_corrupt_record_default_and_custom_column(spark, tmp_path):
+    content = (
+        "id;age;active;score;amount;dt;name\n"
+        "1;20;true;1.5;12.34;2024-01-02;Alice\n"
+        "2;bad;true;1.5;12.34;2024-01-02;Bob\n"
+        "3; 30 ;false;nan;99999.99;not-date;Carol\n"
+        "4;40\n"
+        "5;50;true;NaN;56.78;2024-01-03;Dave;extra\n"
+        ";;;;;;\n"
+    )
+    path = tmp_path / "csv_permissive_corrupt.csv"
+    path.write_text(content, encoding="utf-8")
+
+    # Test corrupt column placed last, first, and in the middle, with both default and custom column names.
+    schemas = [
+        (
+            "id INT, age INT, active BOOLEAN, score DOUBLE, amount DECIMAL(5,2), dt DATE, name STRING, _corrupt_record STRING",
+            {},
+            "_corrupt_record",
+        ),
+        (
+            "raw_bad STRING, id INT, age INT, active BOOLEAN, score DOUBLE, amount DECIMAL(5,2), dt DATE, name STRING",
+            {"columnNameOfCorruptRecord": "raw_bad"},
+            "raw_bad",
+        ),
+        (
+            "id INT, age INT, active BOOLEAN, middle_bad STRING, score DOUBLE, amount DECIMAL(5,2), dt DATE, name STRING",
+            {"columnNameOfCorruptRecord": "middle_bad"},
+            "middle_bad",
+        ),
+    ]
+    for schema, extra_opts, corrupt_col in schemas:
+        reader = spark.read.schema(schema).option("sep", ";").option("header", True).option("mode", "PERMISSIVE")
+        for k, v in extra_opts.items():
+            reader = reader.option(k, v)
+        rows = [r.asDict() for r in reader.csv(str(path)).orderBy(col("id").asc_nulls_last()).collect()]
+
+        assert rows[0]["id"] == 1
+        assert rows[0]["age"] == 20
+        assert rows[0]["active"] is True
+        assert rows[0]["score"] == 1.5
+        assert rows[0]["amount"] == Decimal("12.34")
+        assert rows[0]["dt"] == date(2024, 1, 2)
+        assert rows[0]["name"] == "Alice"
+        assert rows[0][corrupt_col] is None
+
+        assert rows[1]["id"] == 2
+        assert rows[1]["age"] is None
+        assert rows[1]["name"] == "Bob"
+        assert rows[1][corrupt_col] == "2;bad;true;1.5;12.34;2024-01-02;Bob"
+
+        assert rows[2]["id"] == 3
+        assert rows[2]["age"] is None
+        assert rows[2]["active"] is False
+        assert rows[2]["score"] is None
+        assert rows[2]["amount"] is None
+        assert rows[2]["dt"] is None
+        assert rows[2]["name"] == "Carol"
+        assert rows[2][corrupt_col] == "3; 30 ;false;nan;99999.99;not-date;Carol"
+
+        assert rows[3]["id"] == 4
+        assert rows[3]["age"] == 40
+        assert rows[3]["name"] is None
+        assert rows[3][corrupt_col] == "4;40"
+
+        assert rows[4]["id"] == 5
+        assert rows[4]["age"] == 50
+        assert rows[4]["score"] != rows[4]["score"]  # NaN
+        assert rows[4]["amount"] == Decimal("56.78")
+        assert rows[4]["dt"] == date(2024, 1, 3)
+        assert rows[4]["name"] == "Dave"
+        assert rows[4][corrupt_col] == "5;50;true;NaN;56.78;2024-01-03;Dave;extra"
+
+        assert rows[5]["id"] is None
+        assert rows[5]["name"] is None
+        assert rows[5][corrupt_col] is None
+
+
+def test_csv_corrupt_record_session_config_and_sql(spark, tmp_path):
+    path = tmp_path / "csv_conf_corrupt"
+    path.mkdir()
+    (path / "part-0.csv").write_text("id,val\n1,10\n2,oops\n", encoding="utf-8")
+    (path / "part-1.csv").write_text("id,val\n3,30\n4,bad\n", encoding="utf-8")
+
+    previous = spark.conf.get("spark.sql.columnNameOfCorruptRecord", "_corrupt_record")
+    try:
+        spark.conf.set("spark.sql.columnNameOfCorruptRecord", "conf_bad")
+        rows = (
+            spark.read.schema("id INT, val INT, conf_bad STRING")
+            .option("header", True)
+            .csv(str(path))
+            .orderBy("id")
+            .collect()
+        )
+        assert rows == [
+            Row(id=1, val=10, conf_bad=None),
+            Row(id=2, val=None, conf_bad="2,oops"),
+            Row(id=3, val=30, conf_bad=None),
+            Row(id=4, val=None, conf_bad="4,bad"),
+        ]
+
+        # DataFrame option overrides session config.
+        rows = (
+            spark.read.schema("id INT, val INT, opt_bad STRING")
+            .option("header", True)
+            .option("columnNameOfCorruptRecord", "opt_bad")
+            .csv(str(path))
+            .orderBy("id")
+            .collect()
+        )
+        assert rows == [
+            Row(id=1, val=10, opt_bad=None),
+            Row(id=2, val=None, opt_bad="2,oops"),
+            Row(id=3, val=30, opt_bad=None),
+            Row(id=4, val=None, opt_bad="4,bad"),
+        ]
+
+        # Empty `columnNameOfCorruptRecord` disables corrupt column capture (field stays a regular data column).
+        rows = (
+            spark.read.schema("id INT, val INT, conf_bad STRING")
+            .option("header", True)
+            .option("columnNameOfCorruptRecord", "")
+            .csv(str(path))
+            .orderBy("id")
+            .collect()
+        )
+        assert rows == [
+            Row(id=1, val=10, conf_bad=None),
+            Row(id=2, val=None, conf_bad=None),
+            Row(id=3, val=30, conf_bad=None),
+            Row(id=4, val=None, conf_bad=None),
+        ]
+
+        # SQL CREATE TABLE ... USING csv works with configured corrupt column.
+        spark.sql("DROP TABLE IF EXISTS test_csv_corrupt_sql_tbl")
+        try:
+            spark.sql(
+                f"""
+                CREATE TABLE test_csv_corrupt_sql_tbl (id INT, val INT, sql_bad STRING)
+                USING csv
+                OPTIONS (header 'true', mode 'PERMISSIVE', columnNameOfCorruptRecord 'sql_bad')
+                LOCATION '{escape_sql_identifier(str(path))}'
+                """
+            )
+            sql_rows = spark.sql("SELECT id, val, sql_bad FROM test_csv_corrupt_sql_tbl ORDER BY id").collect()
+            assert sql_rows == [
+                Row(id=1, val=10, sql_bad=None),
+                Row(id=2, val=None, sql_bad="2,oops"),
+                Row(id=3, val=30, sql_bad=None),
+                Row(id=4, val=None, sql_bad="4,bad"),
+            ]
+        finally:
+            spark.sql("DROP TABLE IF EXISTS test_csv_corrupt_sql_tbl")
+    finally:
+        spark.conf.set("spark.sql.columnNameOfCorruptRecord", previous)
+
+
+def test_csv_permissive_typed_without_corrupt_record(spark, tmp_path):
+    path = tmp_path / "csv_permissive_no_corrupt.csv"
+    path.write_text("id,age,name\n1,bad,Alice\n2,30\n3,40,Bob,extra\n", encoding="utf-8")
+    rows = (
+        spark.read.schema("id INT, age INT, name STRING").option("header", True).csv(str(path)).orderBy("id").collect()
+    )
+    assert rows == [
+        Row(id=1, age=None, name="Alice"),
+        Row(id=2, age=30, name=None),
+        Row(id=3, age=40, name="Bob"),
+    ]
+
+
+def test_csv_corrupt_record_projections_and_validations(spark, tmp_path):
+    data_dir = tmp_path / "csv_proj"
+    data_dir.mkdir()
+    (data_dir / "data.csv").write_text("id,a,b\n1,bad_a,10\n2,20\n3,30,40,extra\n", encoding="utf-8")
+
+    df = spark.read.schema("id INT, a INT, b INT, _corrupt_record STRING").option("header", True).csv(str(data_dir))
+
+    # Selecting only the corrupt column or filtering/counting solely on it raises UNSUPPORTED_FEATURE.
+    for invalid_df in [
+        df.select("_corrupt_record"),
+        df.select(lit(1), "_corrupt_record"),
+        df.filter("_corrupt_record IS NOT NULL").select("_corrupt_record"),
+    ]:
+        with pytest.raises(SparkConnectGrpcException, match="QUERY_ONLY_CORRUPT_RECORD_COLUMN"):
+            invalid_df.collect()
+
+    with pytest.raises(SparkConnectGrpcException, match="QUERY_ONLY_CORRUPT_RECORD_COLUMN"):
+        df.filter("_corrupt_record IS NOT NULL").count()
+
+    # Empty directory also rejects corrupt-only selection at planning time.
+    empty_dir = tmp_path / "empty_csv_dir"
+    empty_dir.mkdir()
+    with pytest.raises(SparkConnectGrpcException, match="QUERY_ONLY_CORRUPT_RECORD_COLUMN"):
+        spark.read.schema("id INT, _corrupt_record STRING").csv(str(empty_dir)).select("_corrupt_record").collect()
+
+    # Partitioned directory: partition column + corrupt column alone is still disallowed.
+    part_dir = tmp_path / "part_csv"
+    (part_dir / "p=1").mkdir(parents=True)
+    (part_dir / "p=1" / "data.csv").write_text("id\n1\nbad\n", encoding="utf-8")
+    part_df = (
+        spark.read.schema("id INT, _corrupt_record STRING, p INT").option("basePath", str(part_dir)).csv(str(part_dir))
+    )
+    with pytest.raises(SparkConnectGrpcException, match="QUERY_ONLY_CORRUPT_RECORD_COLUMN"):
+        part_df.select("p", "_corrupt_record").collect()
+
+    # Non-string corrupt column fails schema validation.
+    with pytest.raises(SparkConnectGrpcException, match="INVALID_CORRUPT_RECORD_TYPE"):
+        spark.read.schema("id INT, _corrupt_record INT").option("header", True).csv(str(data_dir)).collect()
+
+    # Zero file-column count() succeeds even with a single corrupt column.
+    assert df.count() == 3
+    assert spark.read.schema("_corrupt_record STRING").option("header", True).csv(str(data_dir)).count() == 3
+
+    # `filter("_corrupt_record IS NOT NULL").select("*")` succeeds when paired with data columns.
+    corrupt_rows = df.filter("_corrupt_record IS NOT NULL").select("*").orderBy("id").collect()
+    assert corrupt_rows == [
+        Row(id=1, a=None, b=10, _corrupt_record="1,bad_a,10"),
+        Row(id=2, a=20, b=None, _corrupt_record="2,20"),
+        Row(id=3, a=30, b=40, _corrupt_record="3,30,40,extra"),
+    ]
+
+    # Partial projection (`id`, `_corrupt_record`) only flags errors in projected columns.
+    partial_rows = df.select("id", "_corrupt_record").orderBy("id").collect()
+    assert partial_rows == [
+        Row(id=1, _corrupt_record=None),
+        Row(id=2, _corrupt_record=None),
+        Row(id=3, _corrupt_record=None),
+    ]
+
+    # Case-sensitive exact corrupt column name matching even with caseSensitive=false.
+    prev_cs = spark.conf.get("spark.sql.caseSensitive", "false")
+    try:
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        cs_rows = (
+            spark.read.schema("id INT, _CORRUPT_RECORD STRING")
+            .option("header", True)
+            .csv(str(data_dir))
+            .orderBy("id")
+            .collect()
+        )
+        assert cs_rows == [
+            Row(id=1, _CORRUPT_RECORD="bad_a"),
+            Row(id=2, _CORRUPT_RECORD="20"),
+            Row(id=3, _CORRUPT_RECORD="30"),
+        ]
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", prev_cs)
+
+
+def test_csv_corrupt_record_multiline_null_value_and_modes(spark, tmp_path):
+    # multiLine + CRLF + nullValue
+    path = tmp_path / "multiline_corrupt.csv"
+    path.write_bytes(b'id,note\r\n1,"line1\nline2"\r\nNA,"ok"\r\nbad,"bad\nrow"\r\n')
+    rows = (
+        spark.read.schema("id INT, note STRING, _corrupt_record STRING")
+        .option("header", True)
+        .option("multiLine", True)
+        .option("nullValue", "NA")
+        .csv(str(path))
+        .orderBy(col("id").asc_nulls_last(), col("note"))
+        .collect()
+    )
+    assert rows == [
+        Row(id=1, note="line1\nline2", _corrupt_record=None),
+        Row(id=None, note="bad\nrow", _corrupt_record='bad,"bad\nrow"'),
+        Row(id=None, note="ok", _corrupt_record=None),
+    ]
+
+    # gzip compressed CSV with corrupt record
+    gz_path = tmp_path / "corrupt.csv.gz"
+    with gzip.open(gz_path, "wb") as f:
+        f.write(b"1;Alice\n2;bad\n")
+    gz_rows = (
+        spark.read.schema("id INT, score INT, _corrupt_record STRING")
+        .option("sep", ";")
+        .option("header", False)
+        .csv(str(gz_path))
+        .orderBy("id")
+        .collect()
+    )
+    assert gz_rows == [
+        Row(id=1, score=None, _corrupt_record="1;Alice"),
+        Row(id=2, score=None, _corrupt_record="2;bad"),
+    ]
+
+    # DROPMALFORMED and FAILFAST with explicit `_corrupt_record` schema
+    mode_path = tmp_path / "modes.csv"
+    mode_path.write_text("id,val\n1,10\n2,bad\n3,30,extra\n4\n", encoding="utf-8")
+    drop_rows = (
+        spark.read.schema("id INT, val INT, _corrupt_record STRING")
+        .option("header", True)
+        .option("mode", "DROPMALFORMED")
+        .csv(str(mode_path))
+        .collect()
+    )
+    assert drop_rows == [Row(id=1, val=10, _corrupt_record=None)]
+
+    with pytest.raises(SparkConnectGrpcException):
+        (
+            spark.read.schema("id INT, val INT, _corrupt_record STRING")
+            .option("header", True)
+            .option("mode", "FAILFAST")
+            .csv(str(mode_path))
+            .collect()
+        )

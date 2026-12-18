@@ -21,7 +21,7 @@ use datafusion::physical_plan::{DisplayFormatType, apply_expression_roots};
 use datafusion_common::config::CsvOptions;
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err};
 use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
-use datafusion_datasource::decoder::{DecoderDeserializer, deserialize_stream};
+use datafusion_datasource::decoder::{Decoder, DecoderDeserializer, deserialize_stream};
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_scan_config::FileScanConfig;
@@ -34,9 +34,47 @@ use object_store::{GetOptions, GetResultPayload, ObjectStore};
 use regex::Regex;
 
 use super::decoder::{CsvInputDecoder, CsvInputReader, decode_csv_input_stream};
+use super::permissive::{PermissiveCsvDecoder, PermissiveCsvOptions};
 use super::projected::{DecoderBatchReader, ProjectedCsvDecoder, ProjectedCsvOptions};
+use crate::formats::corrupt::{
+    corrupt_record_column_index, validate_corrupt_record_file_projection,
+};
+use crate::options::ParseMode;
 
 type CsvBatchReader = Box<dyn Iterator<Item = std::result::Result<RecordBatch, ArrowError>> + Send>;
+
+#[derive(Debug)]
+enum CsvRecordDecoder {
+    Projected(ProjectedCsvDecoder),
+    Permissive(PermissiveCsvDecoder),
+    Arrow(CsvDecoder),
+}
+
+impl Decoder for CsvRecordDecoder {
+    fn decode(&mut self, buf: &[u8]) -> Result<usize, ArrowError> {
+        match self {
+            Self::Projected(decoder) => decoder.decode(buf),
+            Self::Permissive(decoder) => decoder.decode(buf),
+            Self::Arrow(decoder) => decoder.decode(buf),
+        }
+    }
+
+    fn flush(&mut self) -> Result<Option<RecordBatch>, ArrowError> {
+        match self {
+            Self::Projected(decoder) => decoder.flush(),
+            Self::Permissive(decoder) => decoder.flush(),
+            Self::Arrow(decoder) => decoder.flush(),
+        }
+    }
+
+    fn can_flush_early(&self) -> bool {
+        match self {
+            Self::Projected(decoder) => decoder.can_flush_early(),
+            Self::Permissive(decoder) => decoder.can_flush_early(),
+            Self::Arrow(decoder) => decoder.can_flush_early(),
+        }
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn local_csv_chunks(reader: Box<dyn Read + Send>) -> BoxStream<'static, Result<Bytes>> {
@@ -117,6 +155,8 @@ async fn multiline_file_width(
 #[derive(Debug, Clone)]
 pub struct CsvSource {
     options: CsvOptions,
+    mode: ParseMode,
+    column_name_of_corrupt_record: String,
     batch_size: Option<usize>,
     table_schema: TableSchema,
     projection: SplitProjection,
@@ -128,6 +168,8 @@ impl CsvSource {
         let table_schema = table_schema.into();
         Self {
             options: CsvOptions::default(),
+            mode: ParseMode::default(),
+            column_name_of_corrupt_record: "_corrupt_record".to_string(),
             batch_size: None,
             projection: SplitProjection::unprojected(&table_schema),
             table_schema,
@@ -140,8 +182,41 @@ impl CsvSource {
         self
     }
 
+    pub fn with_mode(mut self, mode: ParseMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    pub fn with_column_name_of_corrupt_record(
+        mut self,
+        column_name_of_corrupt_record: String,
+    ) -> Self {
+        self.column_name_of_corrupt_record = column_name_of_corrupt_record;
+        self
+    }
+
     pub fn options(&self) -> &CsvOptions {
         &self.options
+    }
+
+    pub fn mode(&self) -> ParseMode {
+        self.mode
+    }
+
+    pub fn column_name_of_corrupt_record(&self) -> &str {
+        &self.column_name_of_corrupt_record
+    }
+
+    fn corrupt_record_index(&self) -> Option<usize> {
+        corrupt_record_column_index(
+            self.table_schema.file_schema(),
+            &self.column_name_of_corrupt_record,
+        )
+    }
+
+    fn uses_permissive_decoder(&self) -> bool {
+        self.corrupt_record_index().is_some()
+            || (self.mode == ParseMode::Permissive && !self.all_string_fields())
     }
 
     fn has_header(&self) -> bool {
@@ -198,14 +273,18 @@ impl CsvSource {
             .transpose()
     }
 
-    fn open<R: Read + Send + 'static>(&self, reader: R) -> Result<CsvBatchReader> {
+    fn open<R: Read + Send + 'static>(&self, reader: R, skip_bom: bool) -> Result<CsvBatchReader> {
         let schema = self.table_schema.file_schema();
-        match self.projected_decoder()? {
-            Some(decoder) => Ok(Box::new(DecoderBatchReader::new(
+        match self.select_decoder(schema, skip_bom)? {
+            CsvRecordDecoder::Projected(decoder) => Ok(Box::new(DecoderBatchReader::new(
                 BufReader::new(reader),
                 decoder,
             ))),
-            None => Ok(Box::new(self.builder(schema)?.build(reader)?)),
+            CsvRecordDecoder::Permissive(decoder) => Ok(Box::new(DecoderBatchReader::new(
+                BufReader::new(reader),
+                decoder,
+            ))),
+            CsvRecordDecoder::Arrow(_) => Ok(Box::new(self.builder(schema)?.build(reader)?)),
         }
     }
 
@@ -215,10 +294,40 @@ impl CsvSource {
         })
     }
 
-    /// The projected decoder covers all-string file schemas (the Spark default
-    /// `inferSchema=false`); typed columns keep the arrow decoder.
+    fn select_decoder(&self, arrow_schema: &SchemaRef, skip_bom: bool) -> Result<CsvRecordDecoder> {
+        if self.uses_permissive_decoder() {
+            let null_regex = self.compile_null_regex()?;
+            let decoder = PermissiveCsvDecoder::try_new(PermissiveCsvOptions {
+                schema: Arc::clone(self.table_schema.file_schema()),
+                projection: self.projection.file_indices.clone(),
+                delimiter: self.delimiter(),
+                quote: self.quote(),
+                escape: self.escape(),
+                comment: self.comment(),
+                terminator: self.terminator(),
+                has_header: self.has_header(),
+                truncated_rows: self.truncate_rows(),
+                ignore_extra_fields: self.permissive_multiline(),
+                null_regex,
+                mode: self.mode,
+                column_name_of_corrupt_record: self.column_name_of_corrupt_record.clone(),
+                skip_bom,
+                batch_size: self.batch_size()?,
+            })?;
+            return Ok(CsvRecordDecoder::Permissive(decoder));
+        }
+        if let Some(decoder) = self.projected_decoder()? {
+            return Ok(CsvRecordDecoder::Projected(decoder));
+        }
+        let decoder = self.builder(arrow_schema)?.build_decoder();
+        Ok(CsvRecordDecoder::Arrow(CsvDecoder::new(decoder)))
+    }
+
+    /// The projected decoder covers all-string file schemas without a corrupt-record column
+    /// (the Spark default `inferSchema=false`); typed or corrupt-record schemas use the
+    /// permissive or arrow decoder.
     fn projected_decoder(&self) -> Result<Option<ProjectedCsvDecoder>> {
-        if !self.all_string_fields() {
+        if self.uses_permissive_decoder() || !self.all_string_fields() {
             return Ok(None);
         }
         let null_regex = self.compile_null_regex()?;
@@ -278,6 +387,11 @@ impl FileSource for CsvSource {
         base_config: &FileScanConfig,
         partition: usize,
     ) -> Result<Arc<dyn FileOpener>> {
+        validate_corrupt_record_file_projection(
+            self.table_schema.file_schema(),
+            &self.column_name_of_corrupt_record,
+            &self.projection.file_indices,
+        )?;
         let opener = Arc::new(CsvOpener {
             config: Arc::new(self.clone()),
             file_compression_type: base_config.file_compression_type,
@@ -312,7 +426,13 @@ impl FileSource for CsvSource {
     ) -> Result<Option<Arc<dyn FileSource>>> {
         let mut source = self.clone();
         let projection = self.projection.source.try_merge(projection)?;
-        source.projection = SplitProjection::new(self.table_schema.file_schema(), &projection);
+        let split = SplitProjection::new(self.table_schema.file_schema(), &projection);
+        validate_corrupt_record_file_projection(
+            self.table_schema.file_schema(),
+            &self.column_name_of_corrupt_record,
+            &split.file_indices,
+        )?;
+        source.projection = split;
         Ok(Some(Arc::new(source)))
     }
 
@@ -338,7 +458,11 @@ impl FileSource for CsvSource {
     fn fmt_extra(&self, format: DisplayFormatType, output: &mut fmt::Formatter) -> fmt::Result {
         match format {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
-                write!(output, ", has_header={}", self.has_header())
+                write!(output, ", has_header={}", self.has_header())?;
+                if self.mode != ParseMode::Permissive {
+                    write!(output, ", mode={:?}", self.mode)?;
+                }
+                Ok(())
             }
             DisplayFormatType::TreeRender => Ok(()),
         }
@@ -401,14 +525,12 @@ impl FileOpener for CsvOpener {
                 )
                 .await?
                 .map_err(DataFusionError::from);
-                let decoder = config
-                    .builder(config.table_schema.file_schema())?
-                    .build_decoder();
+                let skip_bom = raw_start == 0;
+                let decoder = config.select_decoder(config.table_schema.file_schema(), skip_bom)?;
                 let input = file_compression_type.convert_stream(aligned_stream.boxed())?;
                 let input =
                     decode_csv_input_stream(input, CsvInputDecoder::new(&config.options)).fuse();
-                let stream =
-                    deserialize_stream(input, DecoderDeserializer::new(CsvDecoder::new(decoder)));
+                let stream = deserialize_stream(input, DecoderDeserializer::new(decoder));
                 return Ok(stream.map_err(DataFusionError::from).boxed());
             }
 
@@ -416,7 +538,9 @@ impl FileOpener for CsvOpener {
                 .get_opts(&location, GetOptions::default())
                 .await?;
 
-            let multiline_width = config.permissive_multiline() && !config.all_string_fields();
+            let multiline_width = config.permissive_multiline()
+                && !config.all_string_fields()
+                && !config.uses_permissive_decoder();
             let reopen = GetOptions {
                 if_match: result.meta.e_tag.clone(),
                 version: result.meta.version.clone(),
@@ -427,7 +551,8 @@ impl FileOpener for CsvOpener {
                 GetResultPayload::File(file, _) if !multiline_width => {
                     let decompressed = file_compression_type.convert_read(file)?;
                     let decoder = CsvInputDecoder::new(&config.options);
-                    let mut reader = config.open(CsvInputReader::new(decompressed, decoder))?;
+                    let mut reader =
+                        config.open(CsvInputReader::new(decompressed, decoder), true)?;
                     let iterator = std::iter::from_fn(move || {
                         let mut timer = baseline_metrics.elapsed_compute().timer();
                         let result = reader.next();
@@ -480,13 +605,8 @@ impl FileOpener for CsvOpener {
                 input
             };
             let input = input.fuse();
-            let stream = match config.projected_decoder()? {
-                Some(decoder) => deserialize_stream(input, DecoderDeserializer::new(decoder)),
-                None => {
-                    let decoder = config.builder(&schema)?.build_decoder();
-                    deserialize_stream(input, DecoderDeserializer::new(CsvDecoder::new(decoder)))
-                }
-            };
+            let decoder = config.select_decoder(&schema, true)?;
+            let stream = deserialize_stream(input, DecoderDeserializer::new(decoder));
             Ok(stream.map_err(DataFusionError::from).boxed())
         }))
     }

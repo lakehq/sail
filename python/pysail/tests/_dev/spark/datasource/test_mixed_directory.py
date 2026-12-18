@@ -18,7 +18,6 @@ and otherwise reads every file in the directory regardless of extension.
 These tests pin that behavior.
 """
 
-import pytest
 from pyspark.sql import Row
 
 
@@ -162,13 +161,11 @@ def test_hidden_files_are_excluded(spark, mixed_files_dir):
 # -----------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason="Sail's JSON reader errors on non-JSON lines; Spark uses _corrupt_record.")
 def test_json_no_schema_show(spark, mixed_files_dir):
     df = spark.read.format("json").load(str(mixed_files_dir))
     df.show()  # smoke test
 
 
-@pytest.mark.skip(reason="Sail's JSON reader errors on non-JSON lines; Spark uses _corrupt_record.")
 def test_json_no_schema_collect(spark, mixed_files_dir):
     df = spark.read.format("json").load(str(mixed_files_dir))
     rows = df.collect()
@@ -184,18 +181,22 @@ def test_json_no_schema_collect(spark, mixed_files_dir):
         Row(_corrupt_record="name,age", id=None, value=None),
         Row(_corrupt_record="Test,50", id=None, value=None),
     ]
-    actual_items = sorted([_row_as_sorted_items(r) for r in rows])
-    expected_items = sorted([_row_as_sorted_items(r) for r in expected])
+    actual_items = sorted(
+        [_row_as_sorted_items(r) for r in rows],
+        key=lambda items: tuple((k, v is not None, v) for k, v in items),
+    )
+    expected_items = sorted(
+        [_row_as_sorted_items(r) for r in expected],
+        key=lambda items: tuple((k, v is not None, v) for k, v in items),
+    )
     assert actual_items == expected_items
 
 
-@pytest.mark.skip(reason="Sail's JSON reader errors on non-JSON lines; Spark uses _corrupt_record.")
 def test_json_schema_show(spark, mixed_files_dir):
     df = spark.read.format("json").schema("k STRING, v INT").load(str(mixed_files_dir))
     df.show()  # smoke test
 
 
-@pytest.mark.skip(reason="Sail's JSON reader errors on non-JSON lines; Spark uses _corrupt_record.")
 def test_json_schema_collect(spark, mixed_files_dir):
     # With an explicit schema whose field names don't appear in any
     # document, every line yields all-NULL — but every line of every

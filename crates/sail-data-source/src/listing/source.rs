@@ -130,6 +130,25 @@ pub trait ReadFormat: Debug + Send + Sync + 'static {
     fn path_glob_filter(&self) -> Option<&str> {
         None
     }
+
+    /// Corrupt-record column name configured on the format, if non-empty.
+    fn corrupt_record_column(&self) -> Option<&str> {
+        None
+    }
+
+    /// Validates format-specific schema constraints on the file schema.
+    fn validate_schema(&self, _file_schema: &Schema) -> Result<()> {
+        Ok(())
+    }
+
+    /// Validates scan column projections against format constraints.
+    fn validate_scan_projection(
+        &self,
+        _file_schema: &Schema,
+        _projection: Option<&[usize]>,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -306,7 +325,12 @@ impl<T: FormatFactory> ListingDataSource<T> {
                     } else {
                         &partition_by
                     };
-                    reconcile_schema_names_case_insensitive(schema, physical, partition_names)?
+                    reconcile_schema_names_case_insensitive(
+                        schema,
+                        physical,
+                        partition_names,
+                        read_format.corrupt_record_column(),
+                    )?
                 } else {
                     // Keeps the user schema if physical schema inference is unavailable.
                     schema
@@ -415,6 +439,7 @@ impl<T: FormatFactory> ListingDataSource<T> {
         // File-backed listing reads treat data and partition columns as nullable
         // recursively, matching Spark's `asNullable` semantics on file sources.
         let schema = nullable_listing_table_schema(schema.as_ref(), partition_fields);
+        read_format.validate_schema(schema.file_schema())?;
         let base_path = base_path
             .map(|options| {
                 discovery
@@ -535,12 +560,14 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 Ok((ListingTableUrl::try_new(url, None)?.into(), Some(p.values)))
             })
             .collect::<Result<_>>()?;
+        let table_schema = nullable_listing_table_schema(&file_schema, fields);
+        read_format.validate_schema(table_schema.file_schema())?;
         let source = ListingTableSource::try_new(ListingTableSourceConfig {
             table_paths: paths,
             recursive_file_lookup: false,
             base_path: None,
             output_projection: None,
-            schema: nullable_listing_table_schema(&file_schema, fields),
+            schema: table_schema,
             constraints: info.constraints,
             file_sort_order: vec![info.sort_order],
             collect_stat: ctx.config().collect_statistics(),
@@ -777,10 +804,15 @@ pub(super) fn reconcile_schema_names_case_insensitive(
     schema: Schema,
     physical: &Schema,
     partitions: &[String],
+    corrupt_record_column: Option<&str>,
 ) -> Result<Schema> {
     let mut fields = Vec::with_capacity(schema.fields().len());
     for field in schema.fields() {
         let name = field.name();
+        if corrupt_record_column == Some(name.as_str()) {
+            fields.push(Arc::clone(field));
+            continue;
+        }
         if partitions
             .iter()
             .any(|p| spark_case_insensitive_name_eq(p, name))

@@ -11,9 +11,10 @@ use crate::options::r#gen::{CsvReadOptions, CsvWriteOptions};
 
 // Some of the CSV implementation is adapted from DataFusion's `CsvFormat` and `CsvSource`.
 
-mod decoder;
+pub(crate) mod decoder;
 mod options;
-mod projected;
+mod permissive;
+pub(crate) mod projected;
 mod read;
 mod source;
 mod write;

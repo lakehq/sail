@@ -118,7 +118,7 @@ fn classify_utf8_unit(input: &[u8], end_of_input: bool) -> Utf8Unit {
 }
 
 #[derive(Debug, Default)]
-struct LossyUtf8Decoder {
+pub(crate) struct LossyUtf8Decoder {
     incomplete: Vec<u8>,
 }
 
@@ -130,13 +130,13 @@ impl LossyUtf8Decoder {
         self.decode(&input)
     }
 
-    fn decode(&mut self, input: &[u8]) -> Bytes {
+    pub(crate) fn decode(&mut self, input: &[u8]) -> Bytes {
         let mut bytes = std::mem::take(&mut self.incomplete);
         bytes.extend_from_slice(input);
         self.repair(bytes, false)
     }
 
-    fn finish(&mut self) -> Bytes {
+    pub(crate) fn finish(&mut self) -> Bytes {
         let bytes = std::mem::take(&mut self.incomplete);
         self.repair(bytes, true)
     }

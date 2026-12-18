@@ -11,13 +11,17 @@ use crate::error::{DataSourceError, DataSourceResult};
 use crate::options::r#gen::{
     JsonReadOptions, JsonReadPartialOptions, JsonWriteOptions, JsonWritePartialOptions,
 };
-use crate::options::{BuildPartialOptions, PartialOptions, ResolveOptions};
+use crate::options::{
+    BuildPartialOptions, PartialOptions, ResolveOptions, session_corrupt_record_column,
+};
 
 impl BuildPartialOptions<JsonReadPartialOptions> for JsonOptions {
     fn build_partial_options(self) -> DataSourceResult<JsonReadPartialOptions> {
         Ok(JsonReadPartialOptions {
             schema_infer_max_records: self.schema_infer_max_rec,
             compression: Some(self.compression.to_string()),
+            mode: None,
+            column_name_of_corrupt_record: None,
             drop_field_if_all_null: None,
             path_glob_filter: None,
         })
@@ -37,6 +41,8 @@ impl JsonReadOptions {
         let JsonReadOptions {
             schema_infer_max_records,
             compression,
+            mode: _,
+            column_name_of_corrupt_record: _,
             drop_field_if_all_null: _,
             path_glob_filter: _,
         } = self;
@@ -76,6 +82,9 @@ impl ResolveOptions for JsonReadOptions {
     fn resolve(ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         let mut partial = JsonReadPartialOptions::initialize();
         partial.merge(ctx.default_table_options().json.build_partial_options()?);
+        if let Some(column) = session_corrupt_record_column(ctx)? {
+            partial.column_name_of_corrupt_record = Some(column);
+        }
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }
@@ -100,7 +109,7 @@ mod tests {
     use datafusion_common::parsers::CompressionTypeVariant;
 
     use crate::options::r#gen::{JsonReadOptions, JsonWriteOptions};
-    use crate::options::{ResolveOptions, option_list};
+    use crate::options::{ParseMode, ResolveOptions, option_list};
 
     #[test]
     fn test_resolve_json_read_options() -> datafusion_common::Result<()> {
@@ -110,15 +119,26 @@ mod tests {
         let kv = option_list(&[
             ("schema_infer_max_records", "100"),
             ("compression", "bzip2"),
+            ("mode", "failfast"),
+            ("columnNameOfCorruptRecord", "bad_json"),
             ("dropFieldIfAllNull", "true"),
         ]);
         let options = JsonReadOptions::resolve(&state, vec![kv])?;
         assert!(options.drop_field_if_all_null);
+        assert_eq!(options.mode, ParseMode::FailFast);
+        assert_eq!(options.column_name_of_corrupt_record, "bad_json");
         let options = options
             .into_table_options()
             .map_err(datafusion_common::DataFusionError::from)?;
         assert_eq!(options.schema_infer_max_rec, Some(100));
         assert_eq!(options.compression, CompressionTypeVariant::BZIP2);
+
+        let default_options = JsonReadOptions::resolve(&state, vec![])?;
+        assert_eq!(default_options.mode, ParseMode::Permissive);
+        assert_eq!(
+            default_options.column_name_of_corrupt_record,
+            "_corrupt_record"
+        );
 
         Ok(())
     }

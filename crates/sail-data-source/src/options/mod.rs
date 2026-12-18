@@ -4,6 +4,7 @@ pub mod parsers;
 
 use datafusion::catalog::Session;
 use sail_common_datafusion::datasource::OptionLayer;
+use sail_common_datafusion::session::config::SessionConfigService;
 
 use crate::error::DataSourceResult;
 
@@ -43,11 +44,19 @@ pub fn is_file_table_option(format: &str, key: &str) -> bool {
 }
 
 /// The mode for dealing with corrupt records during parsing, as Spark's `ParseMode`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ParseMode {
+    #[default]
     Permissive,
     DropMalformed,
     FailFast,
+}
+
+pub(crate) fn session_corrupt_record_column(ctx: &dyn Session) -> DataSourceResult<Option<String>> {
+    let Some(service) = ctx.config().get_extension::<SessionConfigService>() else {
+        return Ok(None);
+    };
+    Ok(service.get_option("spark.sql.columnNameOfCorruptRecord")?)
 }
 
 /// A trait for resolving concrete options.

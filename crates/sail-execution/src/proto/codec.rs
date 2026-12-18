@@ -131,6 +131,7 @@ use sail_data_source::formats::avro::{AvroSink, AvroSource};
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
 use sail_data_source::formats::csv::CsvSource;
+use sail_data_source::formats::json::JsonSource as SailJsonSource;
 use sail_data_source::formats::noop::NoopSinkExec;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::formats::python::{
@@ -145,6 +146,7 @@ use sail_data_source::listing::commit::{FileWriteCommitExec, FileWriteOverwriteM
 use sail_data_source::listing::delete::FileDeleteExec;
 use sail_data_source::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use sail_data_source::listing::staged_commit::{StagedFileWriteCommitExec, StagedFileWriteExec};
+use sail_data_source::options::ParseMode;
 use sail_data_source::options::r#gen::RateReadOptions;
 use sail_delta_lake::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
@@ -790,16 +792,47 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .build();
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
+            NodeKind::SailJson(r#gen::SailJsonExecNode {
+                base_config,
+                file_compression_type,
+                mode,
+                column_name_of_corrupt_record,
+            }) => {
+                let file_compression_type: FileCompressionType =
+                    self.try_decode_file_compression_type(file_compression_type)?;
+                let mode = Self::try_decode_parse_mode(mode)?;
+                let base_config = try_decode_message(&base_config)?;
+                let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
+                let json_source = SailJsonSource::new(table_schema)
+                    .with_mode(mode)
+                    .with_column_name_of_corrupt_record(column_name_of_corrupt_record);
+                let source = parse_protobuf_file_scan_config(
+                    &base_config,
+                    &PhysicalPlanDecodeContext::new(ctx, self),
+                    proto_converter,
+                    Arc::new(json_source),
+                )?;
+                let source = FileScanConfigBuilder::from(source)
+                    .with_file_compression_type(file_compression_type)
+                    .build();
+                Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
+            }
             NodeKind::Csv(r#gen::CsvExecNode {
                 base_config,
                 options,
+                mode,
+                column_name_of_corrupt_record,
             }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
                 let options = try_decode_message::<gen_datafusion_common::CsvOptions>(&options)?;
                 let csv_options: CsvOptions = (&options).try_into()?;
+                let mode = Self::try_decode_parse_mode(mode)?;
                 let file_compression_type: FileCompressionType = csv_options.compression.into();
-                let source = CsvSource::new(table_schema).with_csv_options(csv_options);
+                let source = CsvSource::new(table_schema)
+                    .with_csv_options(csv_options)
+                    .with_mode(mode)
+                    .with_column_name_of_corrupt_record(column_name_of_corrupt_record);
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
@@ -3299,6 +3332,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     NodeKind::Csv(r#gen::CsvExecNode {
                         base_config,
                         options,
+                        mode: Self::try_encode_parse_mode(csv_source.mode()),
+                        column_name_of_corrupt_record: csv_source
+                            .column_name_of_corrupt_record()
+                            .to_string(),
                     })
                 } else if let Some(parquet_source) = file_source.downcast_ref::<ParquetSource>() {
                     // The Parquet node carries the adapter configuration separately.
@@ -3388,6 +3425,23 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     NodeKind::NdJson(r#gen::NdJsonExecNode {
                         base_config,
                         file_compression_type,
+                    })
+                } else if let Some(sail_json_source) = file_source.downcast_ref::<SailJsonSource>()
+                {
+                    let base_config = try_encode_message(serialize_file_scan_config(
+                        file_scan,
+                        self,
+                        proto_converter,
+                    )?)?;
+                    let file_compression_type =
+                        self.try_encode_file_compression_type(file_scan.file_compression_type)?;
+                    NodeKind::SailJson(r#gen::SailJsonExecNode {
+                        base_config,
+                        file_compression_type,
+                        mode: Self::try_encode_parse_mode(sail_json_source.mode()),
+                        column_name_of_corrupt_record: sail_json_source
+                            .column_name_of_corrupt_record()
+                            .to_string(),
                     })
                 } else if let Some(arrow_source) = file_source.downcast_ref::<ArrowSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
@@ -6381,6 +6435,24 @@ impl RemoteExecutionCodec {
             struct_field_matching: Self::try_encode_struct_field_matching(matching),
             cast_mode: Self::try_encode_schema_evolution_cast_mode(cast_mode),
         })
+    }
+
+    fn try_decode_parse_mode(mode: i32) -> Result<ParseMode> {
+        match r#gen::ParseMode::try_from(mode)
+            .map_err(|_| plan_datafusion_err!("invalid parse mode"))?
+        {
+            r#gen::ParseMode::Permissive => Ok(ParseMode::Permissive),
+            r#gen::ParseMode::DropMalformed => Ok(ParseMode::DropMalformed),
+            r#gen::ParseMode::FailFast => Ok(ParseMode::FailFast),
+        }
+    }
+
+    fn try_encode_parse_mode(mode: ParseMode) -> i32 {
+        (match mode {
+            ParseMode::Permissive => r#gen::ParseMode::Permissive,
+            ParseMode::DropMalformed => r#gen::ParseMode::DropMalformed,
+            ParseMode::FailFast => r#gen::ParseMode::FailFast,
+        }) as i32
     }
 
     fn try_decode_struct_field_matching(mode: i32) -> Result<StructFieldMatching> {
@@ -10048,7 +10120,12 @@ mod tests {
         };
         let mut expected_options = csv_options.clone();
         expected_options.compression = CompressionTypeVariant::GZIP;
-        let source = Arc::new(CsvSource::new(table_schema).with_csv_options(csv_options));
+        let source = Arc::new(
+            CsvSource::new(table_schema)
+                .with_csv_options(csv_options)
+                .with_mode(ParseMode::DropMalformed)
+                .with_column_name_of_corrupt_record("bad_csv".to_string()),
+        );
         let file_scan = FileScanConfigBuilder::new(
             datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
             source,
@@ -10070,6 +10147,52 @@ mod tests {
 
         assert_eq!(file_scan.file_compression_type, FileCompressionType::GZIP);
         assert_eq!(csv_source.options(), &expected_options);
+        assert_eq!(csv_source.mode(), ParseMode::DropMalformed);
+        assert_eq!(csv_source.column_name_of_corrupt_record(), "bad_csv");
+        Ok(())
+    }
+
+    #[test]
+    fn test_remote_plan_round_trip_preserves_sail_json_corrupt_options() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("bad_json", DataType::Utf8, true),
+        ]));
+        let table_schema = TableSchema::from(schema);
+        let codec = RemoteExecutionCodec;
+
+        for (mode, corrupt_col) in [
+            (ParseMode::Permissive, "_corrupt_record"),
+            (ParseMode::DropMalformed, "bad_json"),
+            (ParseMode::FailFast, ""),
+        ] {
+            let source = Arc::new(
+                SailJsonSource::new(table_schema.clone())
+                    .with_mode(mode)
+                    .with_column_name_of_corrupt_record(corrupt_col.to_string()),
+            );
+            let file_scan = FileScanConfigBuilder::new(
+                datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+                source,
+            )
+            .with_file_compression_type(FileCompressionType::ZSTD)
+            .build();
+            let plan = DataSourceExec::from_data_source(file_scan) as Arc<dyn ExecutionPlan>;
+
+            let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
+            let decoded =
+                crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+            let decoded = decoded
+                .downcast_ref::<DataSourceExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not a data source"))?;
+            let (file_scan, json_source) = decoded
+                .downcast_to_file_source::<SailJsonSource>()
+                .ok_or_else(|| plan_datafusion_err!("decoded file source is not Sail JSON"))?;
+
+            assert_eq!(file_scan.file_compression_type, FileCompressionType::ZSTD);
+            assert_eq!(json_source.mode(), mode);
+            assert_eq!(json_source.column_name_of_corrupt_record(), corrupt_col);
+        }
         Ok(())
     }
 

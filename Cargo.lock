@@ -7341,6 +7341,7 @@ dependencies = [
  "arrow-schema",
  "async-stream",
  "async-trait",
+ "base64 0.23.1",
  "bigdecimal",
  "bytes",
  "chrono",

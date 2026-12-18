@@ -18,6 +18,7 @@ use sail_common_datafusion::type_coercion::binary_type_coercion::type_union_coer
 
 use super::decoder::{CsvInputDecoder, decode_csv_input_stream};
 use super::source::CsvSource;
+use crate::formats::corrupt::{validate_corrupt_record_projection, validate_corrupt_record_schema};
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::{
     NanosecondTimestamps, SchemaSampling, infer_listing_compression, try_merge_normalized,
@@ -176,7 +177,10 @@ impl ReadFormat for CsvReadFormat {
         options.has_header = Some(has_header);
         options.newlines_in_values = Some(newlines_in_values);
 
-        let source = CsvSource::new(input.schema).with_csv_options(options.clone());
+        let source = CsvSource::new(input.schema)
+            .with_csv_options(options.clone())
+            .with_mode(self.options.mode)
+            .with_column_name_of_corrupt_record(self.options.column_name_of_corrupt_record.clone());
 
         let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))
             .with_file_groups(input.file_groups)
@@ -196,5 +200,26 @@ impl ReadFormat for CsvReadFormat {
 
     fn path_glob_filter(&self) -> Option<&str> {
         self.options.path_glob_filter.as_deref()
+    }
+
+    fn corrupt_record_column(&self) -> Option<&str> {
+        (!self.options.column_name_of_corrupt_record.is_empty())
+            .then_some(self.options.column_name_of_corrupt_record.as_str())
+    }
+
+    fn validate_schema(&self, file_schema: &Schema) -> Result<()> {
+        validate_corrupt_record_schema(file_schema, &self.options.column_name_of_corrupt_record)
+    }
+
+    fn validate_scan_projection(
+        &self,
+        file_schema: &Schema,
+        projection: Option<&[usize]>,
+    ) -> Result<()> {
+        validate_corrupt_record_projection(
+            file_schema,
+            &self.options.column_name_of_corrupt_record,
+            projection,
+        )
     }
 }
