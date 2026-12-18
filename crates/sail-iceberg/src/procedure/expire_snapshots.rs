@@ -9,7 +9,7 @@ use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 pub(super) use sail_common_datafusion::catalog::iceberg::strip_trailing_slashes;
@@ -17,7 +17,7 @@ use sail_common_datafusion::lakeprocedure::{LakeProcedureInvocation, LakeProcedu
 use url::Url;
 
 use super::arguments::{optional_bool, optional_i32};
-use crate::io::StoreContext;
+use crate::io::{DEFAULT_MANIFEST_FETCH_CONCURRENCY, StoreContext};
 use crate::spec::snapshots::{SnapshotReference, SnapshotRetention};
 use crate::spec::{
     DataContentType, Manifest, ManifestList, ManifestStatus, TableMetadata, TableRequirement,
@@ -650,110 +650,136 @@ async fn scan_inventory(
             InventoryScope::Expiration(Some(ids)) => ids.contains(&id),
             _ => true,
         };
+        let mut lists_to_fetch: Vec<Path> = Vec::new();
+        let mut queued_lists: HashSet<Path> = HashSet::new();
+        let mut inline_manifests: Vec<&str> = Vec::new();
         for snapshot in metadata
             .snapshots
             .iter()
             .filter(|s| is_selected(s.snapshot_id) == selected)
         {
-            let mut specs = HashSet::new();
             if snapshot.key_id.is_some() {
                 return plan_err!("Iceberg garbage collection requires unencrypted manifest lists");
             }
-            let (list_path, manifest_list) =
-                match (&snapshot.manifests, snapshot.manifest_list.is_empty()) {
-                    (Some(_), true) if matches!(&scope, InventoryScope::Orphans(_)) => (None, None),
-                    (None, false) => {
-                        let path = result.insert(
-                            &scope,
-                            store,
-                            url,
-                            &snapshot.manifest_list,
-                            InventoryEntry { kind: 4, selected },
-                            max_paths,
-                        )?;
-                        if let Some(specs) = lists.get(&path) {
-                            if !selected {
-                                result.specs.extend(specs);
-                            }
-                            continue;
+            match (&snapshot.manifests, snapshot.manifest_list.is_empty()) {
+                (Some(paths), true) if matches!(&scope, InventoryScope::Orphans(_)) => {
+                    inline_manifests.extend(paths.iter().map(String::as_str));
+                }
+                (None, false) => {
+                    let path = result.insert(
+                        &scope,
+                        store,
+                        url,
+                        &snapshot.manifest_list,
+                        InventoryEntry { kind: 4, selected },
+                        max_paths,
+                    )?;
+                    if let Some(specs) = lists.get(&path) {
+                        if !selected {
+                            result.specs.extend(specs);
                         }
-                        let bytes = store.base.get(&path).await?.bytes().await?;
-                        let list =
-                            ManifestList::parse_with_version(&bytes, metadata.format_version)
-                                .map_err(DataFusionError::Execution)?;
-                        (Some(path), Some(list))
+                        continue;
                     }
-                    _ => return plan_err!("Invalid or unsupported inline Iceberg manifests"),
-                };
-            let descriptors = manifest_list
-                .iter()
-                .flat_map(|list| list.entries())
-                .map(|d| {
-                    (
-                        d.manifest_path.as_str(),
-                        Some(d.partition_spec_id),
-                        d.key_metadata.is_some(),
-                    )
-                })
-                .chain(
-                    snapshot
-                        .manifests
-                        .iter()
-                        .take(usize::from(manifest_list.is_none()))
-                        .flatten()
-                        .map(|path| (path.as_str(), None, false)),
-                );
-            for (manifest_path, spec_id, encrypted) in descriptors {
-                if encrypted {
+                    if queued_lists.insert(path.clone()) {
+                        lists_to_fetch.push(path);
+                    }
+                }
+                _ => return plan_err!("Invalid or unsupported inline Iceberg manifests"),
+            }
+        }
+
+        let format_version = metadata.format_version;
+        let list_futures: Vec<_> = lists_to_fetch
+            .into_iter()
+            .map(|path| async move {
+                let bytes = store.base.get(&path).await?.bytes().await?;
+                let list = ManifestList::parse_with_version(&bytes, format_version)
+                    .map_err(DataFusionError::Execution)?;
+                Ok::<_, DataFusionError>((path, list))
+            })
+            .collect();
+        let fetched_lists: Vec<(Path, ManifestList)> = stream::iter(list_futures)
+            .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+            .try_collect()
+            .await?;
+
+        let mut manifests_to_fetch: Vec<Path> = Vec::new();
+        for (list_path, manifest_list) in fetched_lists {
+            let mut specs = HashSet::new();
+            for descriptor in manifest_list.entries() {
+                if descriptor.key_metadata.is_some() {
                     return plan_err!(
                         "Iceberg garbage collection does not support encrypted manifests"
                     );
                 }
-                specs.extend(spec_id);
+                specs.insert(descriptor.partition_spec_id);
                 let path = result.insert(
                     &scope,
                     store,
                     url,
-                    manifest_path,
+                    &descriptor.manifest_path,
                     InventoryEntry { kind: 3, selected },
                     max_paths,
                 )?;
-                if !manifests.insert(path.clone()) {
-                    continue;
-                }
-                let bytes = store.base.get(&path).await?.bytes().await?;
-                let manifest = Manifest::parse_avro(&bytes).map_err(DataFusionError::Execution)?;
-                for entry in manifest.entries() {
-                    if entry.data_file.key_metadata.is_some() {
-                        return plan_err!(
-                            "Iceberg garbage collection does not support encrypted files"
-                        );
-                    }
-                    if matches!(
-                        entry.status,
-                        ManifestStatus::Added | ManifestStatus::Existing
-                    ) {
-                        let kind = match entry.data_file.content {
-                            DataContentType::Data => 0,
-                            DataContentType::PositionDeletes => 1,
-                            DataContentType::EqualityDeletes => 2,
-                        };
-                        // Deletion vectors share physical Puffin containers: offsets are not identities.
-                        result.record(
-                            scope.location(store, url, &entry.data_file.file_path, false)?,
-                            InventoryEntry { kind, selected },
-                            max_paths,
-                        )?;
-                    }
+                if manifests.insert(path.clone()) {
+                    manifests_to_fetch.push(path);
                 }
             }
             if !selected {
                 result.specs.extend(&specs);
             }
-            if let Some(path) = list_path {
-                lists.insert(path, specs);
+            lists.insert(list_path, specs);
+        }
+        for manifest_path in inline_manifests {
+            let path = result.insert(
+                &scope,
+                store,
+                url,
+                manifest_path,
+                InventoryEntry { kind: 3, selected },
+                max_paths,
+            )?;
+            if manifests.insert(path.clone()) {
+                manifests_to_fetch.push(path);
             }
         }
+
+        let manifest_futures: Vec<_> = manifests_to_fetch
+            .into_iter()
+            .map(|path| async move {
+                let bytes = store.base.get(&path).await?.bytes().await?;
+                Manifest::decode_inventory_entries(&bytes).map_err(DataFusionError::Execution)
+            })
+            .collect();
+        let mut decoded_manifests =
+            stream::iter(manifest_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+
+        while let Some(entries) = decoded_manifests.try_next().await? {
+            for entry in entries {
+                if entry.has_key_metadata {
+                    return plan_err!(
+                        "Iceberg garbage collection does not support encrypted files"
+                    );
+                }
+                if matches!(
+                    entry.status,
+                    ManifestStatus::Added | ManifestStatus::Existing
+                ) {
+                    let kind = match entry.content {
+                        DataContentType::Data => 0,
+                        DataContentType::PositionDeletes => 1,
+                        DataContentType::EqualityDeletes => 2,
+                    };
+                    // Deletion vectors share physical Puffin containers: offsets are not identities.
+                    result.record(
+                        scope.location(store, url, &entry.file_path, false)?,
+                        InventoryEntry { kind, selected },
+                        max_paths,
+                    )?;
+                }
+            }
+        }
+
         for (id, raw, encrypted) in metadata
             .statistics
             .iter()

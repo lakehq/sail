@@ -104,7 +104,7 @@ fn restore_bounds(raw: Option<Vec<RawBound>>, decoded: &mut HashMap<i32, Datum>)
 pub(crate) async fn read_entries(
     store: &StoreContext,
     descriptor: &ManifestFile,
-    budget: &mut ManifestReadBudget,
+    budget: &ManifestReadBudget,
 ) -> Result<(ManifestMetadata, Vec<ManifestEntry>, bool)> {
     read_entries_with_bounds(store, descriptor, budget, true).await
 }
@@ -112,7 +112,7 @@ pub(crate) async fn read_entries(
 pub(super) async fn read_all_entries(
     store: &StoreContext,
     descriptor: &ManifestFile,
-    budget: &mut ManifestReadBudget,
+    budget: &ManifestReadBudget,
 ) -> Result<(ManifestMetadata, Vec<ManifestEntry>)> {
     let (metadata, entries, _) = read_entries_with_bounds(store, descriptor, budget, false).await?;
     Ok((metadata, entries))
@@ -121,7 +121,7 @@ pub(super) async fn read_all_entries(
 async fn read_entries_with_bounds(
     store: &StoreContext,
     descriptor: &ManifestFile,
-    budget: &mut ManifestReadBudget,
+    budget: &ManifestReadBudget,
     live_bounds_only: bool,
 ) -> Result<(ManifestMetadata, Vec<ManifestEntry>, bool)> {
     if descriptor.key_metadata.is_some() {
@@ -129,9 +129,15 @@ async fn read_entries_with_bounds(
     }
     let (manifest_metadata, decoded, _) = budget
         .read_manifest(store, &descriptor.manifest_path, |entry, value| {
-            apache_avro::from_value::<RawEntry>(value)
-                .map(|raw| (entry, raw))
-                .map_err(|error| format!("Avro decode manifest bounds error: {error}"))
+            let raw = if !live_bounds_only || entry.status != ManifestStatus::Deleted {
+                Some(
+                    apache_avro::from_value::<RawEntry>(value)
+                        .map_err(|error| format!("Avro decode manifest bounds error: {error}"))?,
+                )
+            } else {
+                None
+            };
+            Ok((entry, raw))
         })
         .await?;
     let (mut entries, raw_entries): (Vec<_>, Vec<_>) = decoded.into_iter().unzip();
@@ -147,7 +153,9 @@ async fn read_entries_with_bounds(
     // Inherit using the source format, before upgrading or discarding deleted entries.
     inherit_manifest_entries(descriptor, manifest_metadata.format_version, &mut entries)?;
     for (entry, raw) in entries.iter_mut().zip(raw_entries) {
-        if !live_bounds_only || EntrySelection::live().matches(entry) {
+        if let Some(raw) = raw
+            && (!live_bounds_only || EntrySelection::live().matches(entry))
+        {
             restore_bounds(
                 raw.data_file.lower_bounds,
                 &mut entry.data_file.lower_bounds,

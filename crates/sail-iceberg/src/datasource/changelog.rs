@@ -20,6 +20,7 @@ use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
+use futures::{StreamExt, TryStreamExt, stream};
 use sail_cache::scope::ScopedParquetFileReaderFactory;
 use url::Url;
 
@@ -163,20 +164,62 @@ impl IcebergChangelogScan {
             .map(|spec| (spec.spec_id(), spec.is_unpartitioned()))
             .collect();
 
+        // Preload unique manifest lists for all selected snapshots in parallel.
+        let mut unique_snapshots: HashMap<i64, &Snapshot> = HashMap::new();
+        for entry in &self.snapshots {
+            unique_snapshots
+                .entry(entry.snapshot.snapshot_id())
+                .or_insert(&entry.snapshot);
+        }
+        let list_futures: Vec<_> = unique_snapshots
+            .into_iter()
+            .map(|(id, snapshot)| {
+                let store_ctx = &store_ctx;
+                async move {
+                    let list = load_snapshot_manifest_list(store_ctx, snapshot).await?;
+                    Ok::<_, DataFusionError>((id, Arc::new(list)))
+                }
+            })
+            .collect();
+        let manifest_lists: HashMap<i64, Arc<crate::spec::ManifestList>> =
+            stream::iter(list_futures)
+                .buffered(concurrency.max(1))
+                .try_collect()
+                .await?;
+
         let mut branches: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
         for entry in &self.snapshots {
             let snapshot_id = entry.snapshot.snapshot_id();
-            let manifest_list = load_snapshot_manifest_list(&store_ctx, &entry.snapshot).await?;
+            let manifest_list = manifest_lists.get(&snapshot_id).ok_or_else(|| {
+                DataFusionError::Internal("Missing preloaded manifest list".into())
+            })?;
 
             let mut added_data_files: Vec<ManifestDataFile> = Vec::new();
             let mut deleted_data_files: Vec<ManifestDataFile> = Vec::new();
             let mut added_delete_files: Vec<DeleteFileRef> = Vec::new();
 
-            for manifest_file in manifest_list.entries() {
-                if manifest_file.added_snapshot_id != snapshot_id {
-                    continue;
-                }
-                let manifest = load_manifest(&store_ctx, &manifest_file.manifest_path).await?;
+            let added_manifests: Vec<_> = manifest_list
+                .entries()
+                .iter()
+                .filter(|m| m.added_snapshot_id == snapshot_id)
+                .collect();
+            let manifest_futures: Vec<_> = added_manifests
+                .into_iter()
+                .map(|manifest_file| {
+                    let store_ctx = &store_ctx;
+                    async move {
+                        let manifest =
+                            load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+                        Ok::<_, DataFusionError>((manifest_file, manifest))
+                    }
+                })
+                .collect();
+            let loaded_manifests: Vec<_> = stream::iter(manifest_futures)
+                .buffered(concurrency.max(1))
+                .try_collect()
+                .await?;
+
+            for (manifest_file, manifest) in loaded_manifests {
                 let partition_spec_id = manifest_file.partition_spec_id;
                 let parent_seq = manifest_file.sequence_number;
                 let is_unpartitioned_spec = unpartitioned_specs
@@ -340,7 +383,13 @@ impl IcebergChangelogScan {
             let parent_manifest_list = if needs_parent_index {
                 match (&entry.parent_snapshot, entry.snapshot.parent_snapshot_id()) {
                     (Some(parent), _) => {
-                        Some(load_snapshot_manifest_list(&store_ctx, parent).await?)
+                        if let Some(cached) = manifest_lists.get(&parent.snapshot_id()) {
+                            Some(Arc::clone(cached))
+                        } else {
+                            Some(Arc::new(
+                                load_snapshot_manifest_list(&store_ctx, parent).await?,
+                            ))
+                        }
                     }
                     (None, Some(parent_id)) => {
                         return plan_err!(
@@ -384,7 +433,7 @@ impl IcebergChangelogScan {
                 if parent_dropped_manifest {
                     let current_live_files = self
                         .base_scan
-                        .load_data_files_with_seq(&[], &store_ctx, &manifest_list, concurrency)
+                        .load_data_files_with_seq(&[], &store_ctx, manifest_list, concurrency)
                         .await?;
                     let current_live_paths: HashSet<String> = current_live_files
                         .into_iter()

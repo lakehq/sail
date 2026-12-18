@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result, exec_datafusion_err, not_impl_err, plan_err};
+use futures::{StreamExt, TryStreamExt, stream};
 use url::Url;
 
 use super::manifest::{
@@ -13,7 +14,10 @@ use super::snapshot::operation::{
     PreparedSnapshotOperation, ancestor_chain, main_snapshot_id, prepare_main_reference_update,
     snapshot_change_batch,
 };
-use crate::io::{ManifestReadBudget, StoreContext, load_snapshot_manifest_list_with_budget};
+use crate::io::{
+    DEFAULT_MANIFEST_FETCH_CONCURRENCY, ManifestReadBudget, StoreContext,
+    load_snapshot_manifest_list_with_budget,
+};
 use crate::operations::snapshot::assign_manifest_row_ids;
 use crate::operations::write::partition::build_partition_dir;
 use crate::spec::delete_index::PartitionKey;
@@ -303,7 +307,7 @@ impl<'a> Replay<'a> {
     }
 
     async fn manifest_list(
-        &mut self,
+        &self,
         store: &StoreContext,
         snapshot: &Snapshot,
     ) -> Result<Vec<ManifestFile>> {
@@ -311,7 +315,7 @@ impl<'a> Replay<'a> {
             return not_impl_err!("Cherry-pick cannot read encrypted Iceberg manifest lists");
         }
         Ok(
-            load_snapshot_manifest_list_with_budget(store, snapshot, &mut self.input)
+            load_snapshot_manifest_list_with_budget(store, snapshot, &self.input)
                 .await?
                 .into_entries(),
         )
@@ -324,16 +328,26 @@ impl<'a> Replay<'a> {
         dynamic: bool,
     ) -> Result<()> {
         let mut added_paths = HashSet::new();
-        for descriptor in self
+        let descriptors: Vec<_> = self
             .manifest_list(store, source)
             .await?
             .into_iter()
             .filter(|m| {
                 m.content == ManifestContentType::Data && m.added_snapshot_id == source.snapshot_id
             })
-        {
-            let (mut header, entries, _) =
-                read_entries(store, &descriptor, &mut self.input).await?;
+            .collect();
+        let load_futures: Vec<_> = descriptors
+            .into_iter()
+            .map(|descriptor| {
+                let input = &self.input;
+                async move { read_entries(store, &descriptor, input).await }
+            })
+            .collect();
+        let loaded: Vec<_> = stream::iter(load_futures)
+            .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+            .try_collect()
+            .await?;
+        for (mut header, entries, _) in loaded {
             header.format_version = self.context.version;
             let spec = UnboundPartitionSpec::from(&header.partition_spec);
             let schema = header.schema.clone();
@@ -371,19 +385,29 @@ impl<'a> Replay<'a> {
     }
 
     async fn validate_partitions(&mut self, store: &StoreContext, since: &Snapshot) -> Result<()> {
-        for manifest in self
+        let manifests: Vec<_> = self
             .manifest_list(store, since)
             .await?
             .into_iter()
             .filter(|m| {
                 m.content == ManifestContentType::Data && m.added_snapshot_id == since.snapshot_id
             })
-        {
-            let (header, mut entries, _) = self
-                .input
-                .read_manifest(store, &manifest.manifest_path, |entry, _| Ok(entry))
-                .await?;
-            inherit_manifest_entries(&manifest, header.format_version, &mut entries)?;
+            .collect();
+        let load_futures: Vec<_> = manifests
+            .into_iter()
+            .map(|manifest| {
+                let input = &self.input;
+                async move {
+                    let (header, mut entries, _) = input
+                        .read_manifest(store, &manifest.manifest_path, |entry, _| Ok(entry))
+                        .await?;
+                    inherit_manifest_entries(&manifest, header.format_version, &mut entries)?;
+                    Ok::<_, DataFusionError>(entries)
+                }
+            })
+            .collect();
+        let mut loaded = stream::iter(load_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+        while let Some(entries) = loaded.try_next().await? {
             for entry in entries {
                 let file = entry.data_file;
                 if entry.status == ManifestStatus::Added
@@ -416,14 +440,18 @@ impl<'a> Replay<'a> {
         let (data, deletes): (Vec<_>, Vec<_>) = parents
             .into_iter()
             .partition(|m| m.content == ManifestContentType::Data);
-        for descriptor in data {
-            self.filter_manifest(store, descriptor, !deleted_paths.is_empty(), |entry| {
+        let data_may_remove = !deleted_paths.is_empty();
+        self.filter_manifests(
+            store,
+            data,
+            |_| data_may_remove,
+            |entry| {
                 let path = &entry.data_file.file_path;
                 missing.remove(path);
                 deleted_paths.contains(path)
-            })
-            .await?;
-        }
+            },
+        )
+        .await?;
         if !missing.is_empty() {
             return plan_err!(
                 "Cannot cherry-pick overwrite: missing required files to delete: {missing:?}"
@@ -434,10 +462,11 @@ impl<'a> Replay<'a> {
             .iter()
             .map(|m| m.min_sequence_number)
             .fold(last_sequence, i64::min);
-        for descriptor in deletes {
-            let may_remove =
-                descriptor.min_sequence_number < min_sequence || !deleted_paths.is_empty();
-            self.filter_manifest(store, descriptor, may_remove, |entry| {
+        self.filter_manifests(
+            store,
+            deletes,
+            |descriptor| descriptor.min_sequence_number < min_sequence || !deleted_paths.is_empty(),
+            |entry| {
                 entry
                     .sequence_number
                     .is_some_and(|seq| seq > 0 && seq < min_sequence)
@@ -447,56 +476,79 @@ impl<'a> Replay<'a> {
                             .referenced_data_file
                             .as_ref()
                             .is_some_and(|path| deleted_paths.contains(path)))
-            })
-            .await?;
-        }
+            },
+        )
+        .await?;
         Ok(())
     }
 
-    async fn filter_manifest(
+    async fn filter_manifests(
         &mut self,
         store: &StoreContext,
-        mut descriptor: ManifestFile,
-        may_remove: bool,
+        descriptors: Vec<ManifestFile>,
+        may_remove: impl Fn(&ManifestFile) -> bool,
         mut remove: impl FnMut(&ManifestEntry) -> bool,
     ) -> Result<()> {
-        if descriptor.added_files_count == Some(0) && descriptor.existing_files_count == Some(0) {
-            return Ok(());
+        let version = self.context.version;
+        let mut to_read = Vec::new();
+        for descriptor in descriptors {
+            if descriptor.added_files_count == Some(0) && descriptor.existing_files_count == Some(0)
+            {
+                continue;
+            }
+            let fill_counts = version != FormatVersion::V1 && missing_counts(&descriptor);
+            if !may_remove(&descriptor) && !fill_counts {
+                self.manifests.push(descriptor);
+                continue;
+            }
+            to_read.push((descriptor, fill_counts));
         }
-        let fill_counts = self.context.version != FormatVersion::V1 && missing_counts(&descriptor);
-        if !may_remove && !fill_counts {
-            self.manifests.push(descriptor);
-            return Ok(());
+        let loaded: Vec<_> = stream::iter(
+            to_read
+                .into_iter()
+                .map(|(descriptor, fill_counts)| {
+                    let input = &self.input;
+                    async move {
+                        let (header, entries, _) = read_entries(store, &descriptor, input).await?;
+                        Ok::<_, DataFusionError>((descriptor, fill_counts, header, entries))
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect()
+        .await?;
+        for (mut descriptor, fill_counts, mut header, entries) in loaded {
+            if fill_counts {
+                populate_counts(&mut descriptor, &entries)?;
+            }
+            let (deleted, kept): (Vec<_>, Vec<_>) = entries
+                .into_iter()
+                .filter(|e| e.status != ManifestStatus::Deleted)
+                .partition(&mut remove);
+            if deleted.is_empty() {
+                self.manifests.push(descriptor);
+                continue;
+            }
+            header.format_version = self.context.version;
+            let spec = UnboundPartitionSpec::from(&header.partition_spec);
+            let schema = header.schema.clone();
+            let mut writer = ManifestWriter::new(Some(self.context.snapshot_id), None, header);
+            for entry in kept {
+                writer
+                    .add_existing_entry(entry)
+                    .map_err(DataFusionError::Execution)?;
+            }
+            for entry in deleted {
+                self.record(&entry.data_file, false, &spec, &schema)?;
+                writer
+                    .add_deleted_entry(entry)
+                    .map_err(DataFusionError::Execution)?;
+            }
+            self.replaced_manifests += 1;
+            self.write_manifest(writer)?;
         }
-        let (mut header, entries, _) = read_entries(store, &descriptor, &mut self.input).await?;
-        if fill_counts {
-            populate_counts(&mut descriptor, &entries)?;
-        }
-        let (deleted, kept): (Vec<_>, Vec<_>) = entries
-            .into_iter()
-            .filter(|e| e.status != ManifestStatus::Deleted)
-            .partition(&mut remove);
-        if deleted.is_empty() {
-            self.manifests.push(descriptor);
-            return Ok(());
-        }
-        header.format_version = self.context.version;
-        let spec = UnboundPartitionSpec::from(&header.partition_spec);
-        let schema = header.schema.clone();
-        let mut writer = ManifestWriter::new(Some(self.context.snapshot_id), None, header);
-        for entry in kept {
-            writer
-                .add_existing_entry(entry)
-                .map_err(DataFusionError::Execution)?;
-        }
-        for entry in deleted {
-            self.record(&entry.data_file, false, &spec, &schema)?;
-            writer
-                .add_deleted_entry(entry)
-                .map_err(DataFusionError::Execution)?;
-        }
-        self.replaced_manifests += 1;
-        self.write_manifest(writer)
+        Ok(())
     }
 
     fn write_manifest(&mut self, writer: ManifestWriter) -> Result<()> {
@@ -784,8 +836,8 @@ mod tests {
         // Always charge the object size even if a descriptor understates it.
         let mut descriptor = descriptors[0].clone();
         descriptor.manifest_length = 0;
-        let mut budget = ManifestReadBudget::new(1, 1);
-        let err = read_entries(&store, &descriptor, &mut budget)
+        let budget = ManifestReadBudget::new(1, 1);
+        let err = read_entries(&store, &descriptor, &budget)
             .await
             .expect_err("actual size");
         assert!(

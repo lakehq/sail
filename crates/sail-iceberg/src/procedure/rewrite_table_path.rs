@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use datafusion::arrow::array::{
-    Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
+    Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, StringBuilder,
+    StringViewArray,
 };
 use datafusion::common::{DataFusionError, Result, exec_err, not_impl_err, plan_err};
 use datafusion::execution::TaskContext;
+use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -30,7 +32,10 @@ use super::manifest::{
 use super::table::ProcedureTable;
 use crate::catalog_support::commit::{CatalogTableInfo, IcebergCatalogCommitCoordinator};
 use crate::io::puffin::{PUFFIN_MAGIC, append_puffin_footer};
-use crate::io::{ManifestReadBudget, StoreContext, load_snapshot_manifest_list_with_budget};
+use crate::io::{
+    DEFAULT_MANIFEST_FETCH_CONCURRENCY, ManifestReadBudget, StoreContext,
+    load_snapshot_manifest_list_with_budget,
+};
 use crate::lake_source::{
     catalog_managed_iceberg_from_properties, metadata_location_from_properties,
     resolve_iceberg_metadata_location,
@@ -38,8 +43,8 @@ use crate::lake_source::{
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, Datum, FormatVersion, ManifestContentType,
-    ManifestEntry, ManifestFile, ManifestStatus, ManifestWriter, PrimitiveLiteral, PrimitiveType,
-    Snapshot, TableMetadata,
+    ManifestEntry, ManifestFile, ManifestMetadata, ManifestStatus, ManifestWriter,
+    PrimitiveLiteral, PrimitiveType, Snapshot, TableMetadata,
 };
 use crate::table::metadata_loader::{
     decode_metadata_file, encode_metadata_file, table_metadata_location,
@@ -66,26 +71,29 @@ const POS_DELETE_ROW_FIELD_ID_STR: &str = "2147483544";
 
 const PUFFIN_FLAG_FOOTER_COMPRESSED: u32 = 1;
 
+type DecodedManifest = (ManifestMetadata, Vec<ManifestEntry>);
+
 struct PayloadBudget {
-    remaining_input_bytes: u64,
+    remaining_input_bytes: Mutex<u64>,
     max_output_bytes: usize,
 }
 
 impl PayloadBudget {
     fn new(max_input_bytes: u64, max_output_bytes: usize) -> Self {
         Self {
-            remaining_input_bytes: max_input_bytes,
+            remaining_input_bytes: Mutex::new(max_input_bytes),
             max_output_bytes,
         }
     }
 
-    fn consume_input(&mut self, bytes: u64) -> Result<()> {
-        self.remaining_input_bytes =
-            self.remaining_input_bytes
-                .checked_sub(bytes)
-                .ok_or_else(|| {
-                    DataFusionError::Execution("Delete file input byte limit exceeded".into())
-                })?;
+    fn consume_input(&self, bytes: u64) -> Result<()> {
+        let mut remaining = self
+            .remaining_input_bytes
+            .lock()
+            .map_err(|_| DataFusionError::Execution("Payload budget lock poisoned".into()))?;
+        *remaining = remaining.checked_sub(bytes).ok_or_else(|| {
+            DataFusionError::Execution("Delete file input byte limit exceeded".into())
+        })?;
         Ok(())
     }
 
@@ -323,20 +331,33 @@ pub(super) async fn execute(
         .filter(|snapshot| !start_snapshot_ids.contains(&snapshot.snapshot_id))
         .collect();
 
-    // 2. Read manifest lists of all valid snapshots and partition into newly rewritten vs reused.
-    let mut read_budget = ManifestReadBudget::new(MAX_INPUT_BYTES, MAX_ENTRIES);
-    let mut payload_budget = PayloadBudget::new(MAX_INPUT_BYTES, MAX_OUTPUT_BYTES);
+    // 2. Read manifest lists of all valid snapshots in parallel and partition into newly rewritten vs reused.
+    let read_budget = ManifestReadBudget::new(MAX_INPUT_BYTES, MAX_ENTRIES);
+    let payload_budget = PayloadBudget::new(MAX_INPUT_BYTES, MAX_OUTPUT_BYTES);
     let mut snapshot_manifests: HashMap<i64, Vec<ManifestFile>> = HashMap::new();
     let mut manifests_to_rewrite: BTreeMap<String, ManifestFile> = BTreeMap::new();
     let mut reused_manifests: BTreeMap<String, ManifestFile> = BTreeMap::new();
 
-    for snapshot in &valid_snapshots {
-        if snapshot.manifest_list.is_empty() && snapshot.manifests.is_none() {
-            continue;
-        }
-        let manifest_list =
-            load_snapshot_manifest_list_with_budget(&store, snapshot, &mut read_budget).await?;
-        let entries = manifest_list.into_entries();
+    let list_futures: Vec<_> = valid_snapshots
+        .iter()
+        .copied()
+        .filter(|snapshot| !(snapshot.manifest_list.is_empty() && snapshot.manifests.is_none()))
+        .map(|snapshot| {
+            let store = &store;
+            let read_budget = &read_budget;
+            async move {
+                let manifest_list =
+                    load_snapshot_manifest_list_with_budget(store, snapshot, read_budget).await?;
+                Ok::<_, DataFusionError>((snapshot.snapshot_id, manifest_list.into_entries()))
+            }
+        })
+        .collect();
+    let loaded_manifest_lists = futures::stream::iter(list_futures)
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    for (snapshot_id, entries) in loaded_manifest_lists {
         for mf in &entries {
             if manifest_committed_after(mf, start_sequence_number, &start_snapshot_ids) {
                 manifests_to_rewrite
@@ -348,28 +369,55 @@ pub(super) async fn execute(
                     .or_insert_with(|| mf.clone());
             }
         }
-        snapshot_manifests.insert(snapshot.snapshot_id, entries);
+        snapshot_manifests.insert(snapshot_id, entries);
     }
     for path in manifests_to_rewrite.keys() {
         reused_manifests.remove(path);
     }
 
-    // 3. Collect distinct position delete files from newly rewritten delete manifests and rewrite them to staging.
+    // 3. Read delete manifests concurrently (caching them for Step 4) and rewrite distinct position delete files.
+    let delete_manifest_refs: Vec<(bool, &ManifestFile)> = manifests_to_rewrite
+        .values()
+        .filter(|mf| mf.content == ManifestContentType::Deletes)
+        .map(|mf| (true, mf))
+        .chain(
+            reused_manifests
+                .values()
+                .filter(|mf| mf.content == ManifestContentType::Deletes)
+                .map(|mf| (false, mf)),
+        )
+        .collect();
+    let delete_manifest_futures: Vec<_> = delete_manifest_refs
+        .into_iter()
+        .map(|(is_rewritten, mf)| {
+            let store = &store;
+            let read_budget = &read_budget;
+            async move {
+                let decoded = read_all_entries(store, mf, read_budget).await?;
+                Ok::<_, DataFusionError>((is_rewritten, mf.manifest_path.clone(), decoded))
+            }
+        })
+        .collect();
+    let loaded_delete_manifests = futures::stream::iter(delete_manifest_futures)
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    let mut cached_delete_manifests: HashMap<String, DecodedManifest> =
+        HashMap::with_capacity(loaded_delete_manifests.len());
     let mut delete_files_by_identity: HashMap<(String, Option<i64>, Option<i64>), DataFile> =
         HashMap::new();
-    let mut uncopied_delete_files_for_sizing: HashMap<String, DataFile> = HashMap::new();
-    for mf in manifests_to_rewrite.values() {
-        if mf.content != ManifestContentType::Deletes {
-            continue;
-        }
-        let (_, entries) = read_all_entries(&store, mf, &mut read_budget).await?;
-        for entry in entries {
+    let mut sizing_only_delete_files: BTreeMap<String, DataFile> = BTreeMap::new();
+    for (is_rewritten, manifest_path, (manifest_metadata, entries)) in loaded_delete_manifests {
+        for entry in &entries {
             if matches!(
                 entry.status,
                 ManifestStatus::Added | ManifestStatus::Existing
             ) && entry.data_file.content == DataContentType::PositionDeletes
             {
-                if entry_committed_after(&entry, start_sequence_number, &start_snapshot_ids) {
+                if is_rewritten
+                    && entry_committed_after(entry, start_sequence_number, &start_snapshot_ids)
+                {
                     let key = (
                         entry.data_file.file_path.clone(),
                         entry.data_file.content_offset,
@@ -377,14 +425,15 @@ pub(super) async fn execute(
                     );
                     delete_files_by_identity
                         .entry(key)
-                        .or_insert(entry.data_file);
+                        .or_insert_with(|| entry.data_file.clone());
                 } else {
-                    uncopied_delete_files_for_sizing
+                    sizing_only_delete_files
                         .entry(entry.data_file.file_path.clone())
-                        .or_insert(entry.data_file);
+                        .or_insert_with(|| entry.data_file.clone());
                 }
             }
         }
+        cached_delete_manifests.insert(manifest_path, (manifest_metadata, entries));
     }
 
     let rewritten_delete_file_paths_count = i32::try_from(delete_files_by_identity.len())
@@ -397,128 +446,193 @@ pub(super) async fn execute(
             .entry(df.file_path.clone())
             .or_insert(df);
     }
+    sizing_only_delete_files.retain(|path, _| !physical_delete_files.contains_key(path));
 
     let mut rewritten_delete_file_sizes: HashMap<String, u64> =
-        HashMap::with_capacity(physical_delete_files.len());
-    for (source_path, delete_file) in physical_delete_files {
-        let rewritten_size = rewrite_position_delete_file(
-            ctx,
-            &store,
-            table_url,
-            delete_file,
-            &args.source_prefix,
-            &args.target_prefix,
-            &staging_dir,
-            true,
-            &mut payload_budget,
-        )
-        .await?;
-        rewritten_delete_file_sizes.insert(source_path, rewritten_size);
-    }
-
-    // Also measure rewritten delete file sizes for pre-start_version position delete entries
-    // in newly rewritten delete manifests (without staging them) so rewritten manifest lengths
-    // and file_size_in_bytes match the previously rewritten target files.
-    for (source_path, delete_file) in uncopied_delete_files_for_sizing {
-        if rewritten_delete_file_sizes.contains_key(&source_path) {
-            continue;
-        }
-        let rewritten_size = rewrite_position_delete_file(
-            ctx,
-            &store,
-            table_url,
-            &delete_file,
-            &args.source_prefix,
-            &args.target_prefix,
-            &staging_dir,
-            false,
-            &mut payload_budget,
-        )
-        .await?;
-        rewritten_delete_file_sizes.insert(source_path, rewritten_size);
-    }
-
-    // Also measure rewritten delete file sizes for reused delete manifests (without staging them)
-    // so reused manifest lengths match the previously rewritten target files.
-    for mf in reused_manifests.values() {
-        if mf.content != ManifestContentType::Deletes {
-            continue;
-        }
-        let (_, entries) = read_all_entries(&store, mf, &mut read_budget).await?;
-        for entry in entries {
-            if matches!(
-                entry.status,
-                ManifestStatus::Added | ManifestStatus::Existing
-            ) && entry.data_file.content == DataContentType::PositionDeletes
-                && !rewritten_delete_file_sizes.contains_key(&entry.data_file.file_path)
-            {
+        HashMap::with_capacity(physical_delete_files.len() + sizing_only_delete_files.len());
+    let staged_size_futures: Vec<_> = physical_delete_files
+        .into_iter()
+        .map(|(source_path, delete_file)| {
+            let store = &store;
+            let args = &args;
+            let staging_dir = &staging_dir;
+            let payload_budget = &payload_budget;
+            async move {
                 let rewritten_size = rewrite_position_delete_file(
                     ctx,
-                    &store,
+                    store,
                     table_url,
-                    &entry.data_file,
+                    delete_file,
                     &args.source_prefix,
                     &args.target_prefix,
-                    &staging_dir,
-                    false,
-                    &mut payload_budget,
+                    staging_dir,
+                    true,
+                    payload_budget,
                 )
                 .await?;
-                rewritten_delete_file_sizes.insert(entry.data_file.file_path, rewritten_size);
+                Ok::<_, DataFusionError>((source_path, rewritten_size))
             }
-        }
-    }
+        })
+        .collect();
+    let staged_sizes = futures::stream::iter(staged_size_futures)
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+    rewritten_delete_file_sizes.extend(staged_sizes);
 
-    // 4. Rebuild manifest files to staging (and compute rewritten lengths/counts for reused manifests).
+    // Also measure rewritten delete file sizes for pre-start_version and reused position delete entries
+    // (without staging them) so rewritten manifest lengths and file_size_in_bytes match target files.
+    let uncopied_size_futures: Vec<_> = sizing_only_delete_files
+        .into_iter()
+        .map(|(source_path, delete_file)| {
+            let store = &store;
+            let args = &args;
+            let staging_dir = &staging_dir;
+            let payload_budget = &payload_budget;
+            async move {
+                let rewritten_size = rewrite_position_delete_file(
+                    ctx,
+                    store,
+                    table_url,
+                    &delete_file,
+                    &args.source_prefix,
+                    &args.target_prefix,
+                    staging_dir,
+                    false,
+                    payload_budget,
+                )
+                .await?;
+                Ok::<_, DataFusionError>((source_path, rewritten_size))
+            }
+        })
+        .collect();
+    let uncopied_sizes = futures::stream::iter(uncopied_size_futures)
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+    rewritten_delete_file_sizes.extend(uncopied_sizes);
+
+    // 4. Rebuild manifest files to staging concurrently (and compute rewritten lengths/counts for reused manifests).
     let mut manifest_lengths: HashMap<String, i64> =
         HashMap::with_capacity(manifests_to_rewrite.len() + reused_manifests.len());
     let mut manifest_entries_for_counts: HashMap<String, Vec<ManifestEntry>> = HashMap::new();
 
-    for mf in manifests_to_rewrite.values() {
-        let (rewritten_len, entries) = rewrite_manifest_file(
-            ctx,
-            &store,
-            table_url,
-            mf,
-            start_sequence_number,
-            &start_snapshot_ids,
-            &args.source_prefix,
-            &args.target_prefix,
-            &staging_dir,
-            &rewritten_delete_file_sizes,
-            true,
-            &mut read_budget,
-            &mut copy_plan,
-        )
+    let rewrite_tasks: Vec<(&ManifestFile, Option<DecodedManifest>, bool)> = manifests_to_rewrite
+        .values()
+        .map(|mf| {
+            let cached = cached_delete_manifests.remove(&mf.manifest_path);
+            let need_entries =
+                end_metadata.format_version >= FormatVersion::V2 && missing_counts(mf);
+            (mf, cached, need_entries)
+        })
+        .collect();
+    let rewrite_futures: Vec<_> = rewrite_tasks
+        .into_iter()
+        .map(|(mf, cached, need_entries)| {
+            let store = &store;
+            let start_snapshot_ids = &start_snapshot_ids;
+            let args = &args;
+            let staging_dir = &staging_dir;
+            let rewritten_delete_file_sizes = &rewritten_delete_file_sizes;
+            let read_budget = &read_budget;
+            async move {
+                let mut local_copy_plan = BTreeSet::new();
+                let (rewritten_len, entries) = rewrite_manifest_file(
+                    ctx,
+                    store,
+                    table_url,
+                    mf,
+                    cached,
+                    need_entries,
+                    start_sequence_number,
+                    start_snapshot_ids,
+                    &args.source_prefix,
+                    &args.target_prefix,
+                    staging_dir,
+                    rewritten_delete_file_sizes,
+                    true,
+                    read_budget,
+                    &mut local_copy_plan,
+                )
+                .await?;
+                Ok::<_, DataFusionError>((
+                    mf.manifest_path.clone(),
+                    rewritten_len,
+                    need_entries,
+                    entries,
+                    local_copy_plan,
+                ))
+            }
+        })
+        .collect();
+    let rewritten_results = futures::stream::iter(rewrite_futures)
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect::<Vec<_>>()
         .await?;
-        manifest_lengths.insert(mf.manifest_path.clone(), rewritten_len);
-        if end_metadata.format_version >= FormatVersion::V2 && missing_counts(mf) {
-            manifest_entries_for_counts.insert(mf.manifest_path.clone(), entries);
+    for (path, rewritten_len, need_entries, entries, local_copy_plan) in rewritten_results {
+        copy_plan.extend(local_copy_plan);
+        if need_entries {
+            manifest_entries_for_counts.insert(path.clone(), entries);
         }
+        manifest_lengths.insert(path, rewritten_len);
     }
 
-    for mf in reused_manifests.values() {
-        let mut ignored_copy_plan = BTreeSet::new();
-        let (rewritten_len, entries) = rewrite_manifest_file(
-            ctx,
-            &store,
-            table_url,
-            mf,
-            start_sequence_number,
-            &start_snapshot_ids,
-            &args.source_prefix,
-            &args.target_prefix,
-            &staging_dir,
-            &rewritten_delete_file_sizes,
-            false,
-            &mut read_budget,
-            &mut ignored_copy_plan,
-        )
+    let reused_tasks: Vec<(&ManifestFile, Option<DecodedManifest>, bool)> = reused_manifests
+        .values()
+        .map(|mf| {
+            let cached = cached_delete_manifests.remove(&mf.manifest_path);
+            let need_entries =
+                end_metadata.format_version >= FormatVersion::V2 && missing_counts(mf);
+            (mf, cached, need_entries)
+        })
+        .collect();
+    let reused_futures: Vec<_> = reused_tasks
+        .into_iter()
+        .map(|(mf, cached, need_entries)| {
+            let store = &store;
+            let start_snapshot_ids = &start_snapshot_ids;
+            let args = &args;
+            let staging_dir = &staging_dir;
+            let rewritten_delete_file_sizes = &rewritten_delete_file_sizes;
+            let read_budget = &read_budget;
+            async move {
+                let mut ignored_copy_plan = BTreeSet::new();
+                let (rewritten_len, entries) = rewrite_manifest_file(
+                    ctx,
+                    store,
+                    table_url,
+                    mf,
+                    cached,
+                    need_entries,
+                    start_sequence_number,
+                    start_snapshot_ids,
+                    &args.source_prefix,
+                    &args.target_prefix,
+                    staging_dir,
+                    rewritten_delete_file_sizes,
+                    false,
+                    read_budget,
+                    &mut ignored_copy_plan,
+                )
+                .await?;
+                Ok::<_, DataFusionError>((
+                    mf.manifest_path.clone(),
+                    rewritten_len,
+                    need_entries,
+                    entries,
+                ))
+            }
+        })
+        .collect();
+    let reused_results = futures::stream::iter(reused_futures)
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect::<Vec<_>>()
         .await?;
-        manifest_lengths.insert(mf.manifest_path.clone(), rewritten_len);
-        if end_metadata.format_version >= FormatVersion::V2 && missing_counts(mf) {
-            manifest_entries_for_counts.insert(mf.manifest_path.clone(), entries);
+    for (path, rewritten_len, need_entries, entries) in reused_results {
+        if need_entries {
+            manifest_entries_for_counts.insert(path.clone(), entries);
         }
+        manifest_lengths.insert(path, rewritten_len);
     }
 
     let rewritten_manifest_file_paths_count = i32::try_from(manifests_to_rewrite.len())
@@ -526,7 +640,8 @@ pub(super) async fn execute(
     let rewritten_manifest_paths: HashSet<&str> =
         manifests_to_rewrite.keys().map(String::as_str).collect();
 
-    // 5. Rebuild manifest-list files to staging.
+    // 5. Rebuild manifest-list files to staging concurrently.
+    let mut manifest_list_tasks = Vec::new();
     for snapshot in &valid_snapshots {
         if snapshot.manifest_list.is_empty() {
             if let Some(paths) = &snapshot.manifests {
@@ -547,25 +662,48 @@ pub(super) async fn execute(
             }
             continue;
         }
-        let Some(entries) = snapshot_manifests.get(&snapshot.snapshot_id) else {
-            continue;
-        };
-        rewrite_manifest_list_file(
-            ctx,
-            &store,
-            table_url,
-            snapshot,
-            &end_metadata,
-            entries,
-            &manifest_lengths,
-            &rewritten_manifest_paths,
-            &manifest_entries_for_counts,
-            &args.source_prefix,
-            &args.target_prefix,
-            &staging_dir,
-            &mut copy_plan,
-        )
+        if let Some(entries) = snapshot_manifests.get(&snapshot.snapshot_id) {
+            manifest_list_tasks.push((*snapshot, entries));
+        }
+    }
+    let manifest_list_futures: Vec<_> = manifest_list_tasks
+        .into_iter()
+        .map(|(snapshot, entries)| {
+            let store = &store;
+            let end_metadata = &end_metadata;
+            let manifest_lengths = &manifest_lengths;
+            let rewritten_manifest_paths = &rewritten_manifest_paths;
+            let manifest_entries_for_counts = &manifest_entries_for_counts;
+            let args = &args;
+            let staging_dir = &staging_dir;
+            async move {
+                let mut local_copy_plan = BTreeSet::new();
+                rewrite_manifest_list_file(
+                    ctx,
+                    store,
+                    table_url,
+                    snapshot,
+                    end_metadata,
+                    entries,
+                    manifest_lengths,
+                    rewritten_manifest_paths,
+                    manifest_entries_for_counts,
+                    &args.source_prefix,
+                    &args.target_prefix,
+                    staging_dir,
+                    &mut local_copy_plan,
+                )
+                .await?;
+                Ok::<_, DataFusionError>(local_copy_plan)
+            }
+        })
+        .collect();
+    let manifest_list_copy_plans = futures::stream::iter(manifest_list_futures)
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect::<Vec<_>>()
         .await?;
+    for local_copy_plan in manifest_list_copy_plans {
+        copy_plan.extend(local_copy_plan);
     }
 
     // 6. Add statistics files copy plan for every rewritten version (excluding those in start version).
@@ -844,7 +982,7 @@ async fn read_object_bytes_bounded(
     ctx: &TaskContext,
     table_store: &StoreContext,
     location: &str,
-    budget: &mut PayloadBudget,
+    budget: &PayloadBudget,
 ) -> Result<Bytes> {
     let (store, path) = resolve_io(ctx, table_store, location).await?;
     let result = store
@@ -988,32 +1126,72 @@ async fn rewrite_version_files(
     )
     .await?;
 
-    let mut previous_paths = Vec::new();
-    for entry in end_metadata.metadata_log.iter().rev() {
-        if start_version_path == Some(entry.metadata_file.as_str()) {
-            break;
-        }
-        if !object_exists(ctx, store, &entry.metadata_file).await? {
-            return plan_err!("Version file {} doesn't exist", entry.metadata_file);
-        }
-        previous_paths.push(entry.metadata_file.clone());
+    let previous_paths: Vec<String> = end_metadata
+        .metadata_log
+        .iter()
+        .rev()
+        .take_while(|entry| start_version_path != Some(entry.metadata_file.as_str()))
+        .map(|entry| entry.metadata_file.clone())
+        .collect();
+
+    let previous_read_futures: Vec<_> = previous_paths
+        .into_iter()
+        .map(|version_path| async move {
+            if version_path.trim().is_empty() {
+                return plan_err!("Version file {version_path} doesn't exist");
+            }
+            let (obj_store, path) = resolve_io(ctx, store, &version_path).await?;
+            let raw = match obj_store.get(&path).await {
+                Ok(result) => result
+                    .bytes()
+                    .await
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?,
+                Err(object_store::Error::NotFound { .. }) => {
+                    return plan_err!("Version file {version_path} doesn't exist");
+                }
+                Err(error) => return Err(DataFusionError::External(Box::new(error))),
+            };
+            let decoded = decode_metadata_file(&version_path, &raw)
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            let metadata = TableMetadata::from_json(&decoded)
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            Ok::<_, DataFusionError>((version_path, metadata))
+        })
+        .collect();
+    let loaded_previous = futures::stream::iter(previous_read_futures)
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    for (_, metadata) in &loaded_previous {
+        collect_metadata_statistics_paths(metadata, statistics_paths);
     }
 
-    for version_path in previous_paths {
-        let metadata = read_table_metadata(ctx, store, &version_path).await?;
-        collect_metadata_statistics_paths(&metadata, statistics_paths);
-        rewrite_version_file(
-            ctx,
-            store,
-            table_url,
-            &metadata,
-            &version_path,
-            source_prefix,
-            target_prefix,
-            staging_dir,
-            copy_plan,
-        )
+    let staged_pair_futures: Vec<_> = loaded_previous
+        .iter()
+        .map(|(version_path, metadata)| async move {
+            let mut local_copy_plan = BTreeSet::new();
+            rewrite_version_file(
+                ctx,
+                store,
+                table_url,
+                metadata,
+                version_path,
+                source_prefix,
+                target_prefix,
+                staging_dir,
+                &mut local_copy_plan,
+            )
+            .await?;
+            Ok::<_, DataFusionError>(local_copy_plan)
+        })
+        .collect();
+    let staged_pairs = futures::stream::iter(staged_pair_futures)
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect::<Vec<_>>()
         .await?;
+    for local_copy_plan in staged_pairs {
+        copy_plan.extend(local_copy_plan);
     }
 
     Ok(())
@@ -1182,6 +1360,8 @@ async fn rewrite_manifest_file(
     store: &StoreContext,
     table_url: &Url,
     descriptor: &ManifestFile,
+    cached_manifest: Option<(ManifestMetadata, Vec<ManifestEntry>)>,
+    need_entries: bool,
     start_sequence_number: i64,
     start_snapshot_ids: &HashSet<i64>,
     source_prefix: &str,
@@ -1189,16 +1369,23 @@ async fn rewrite_manifest_file(
     staging_dir: &str,
     rewritten_delete_file_sizes: &HashMap<String, u64>,
     stage_output: bool,
-    read_budget: &mut ManifestReadBudget,
+    read_budget: &ManifestReadBudget,
     copy_plan: &mut BTreeSet<(String, String)>,
 ) -> Result<(i64, Vec<ManifestEntry>)> {
-    let (manifest_metadata, entries) = read_all_entries(store, descriptor, read_budget).await?;
+    let (manifest_metadata, entries) = match cached_manifest {
+        Some(decoded) => decoded,
+        None => read_all_entries(store, descriptor, read_budget).await?,
+    };
     let mut writer = ManifestWriter::new(
         Some(descriptor.added_snapshot_id),
         descriptor.key_metadata.clone(),
         manifest_metadata,
     );
-    let mut rewritten_entries = Vec::with_capacity(entries.len());
+    let mut rewritten_entries = if need_entries {
+        Vec::with_capacity(entries.len())
+    } else {
+        Vec::new()
+    };
 
     for mut entry in entries {
         let source_file_path = entry.data_file.file_path.clone();
@@ -1217,7 +1404,7 @@ async fn rewrite_manifest_file(
         }
 
         let target_file_path = new_path(&source_file_path, source_prefix, target_prefix)?;
-        entry.data_file.file_path = target_file_path.clone();
+        entry.data_file.file_path = target_file_path;
 
         let is_live = matches!(
             entry.status,
@@ -1265,7 +1452,9 @@ async fn rewrite_manifest_file(
             }
         }
 
-        rewritten_entries.push(entry.clone());
+        if need_entries {
+            rewritten_entries.push(entry.clone());
+        }
         writer.add_entry(entry);
     }
 
@@ -1399,7 +1588,7 @@ async fn rewrite_position_delete_file(
     target_prefix: &str,
     staging_dir: &str,
     stage_output: bool,
-    payload_budget: &mut PayloadBudget,
+    payload_budget: &PayloadBudget,
 ) -> Result<u64> {
     let path = &delete_file.file_path;
     if !path.starts_with(source_prefix) {
@@ -1627,7 +1816,8 @@ fn rewrite_parquet_position_delete_bytes(
             }
         }
 
-        let file_col = batch.column(file_idx);
+        let file_col =
+            StringColumnRef::try_from_array(batch.column(file_idx).as_ref(), delete_file_path)?;
         let pos_col = batch
             .column(pos_idx)
             .as_any()
@@ -1638,27 +1828,39 @@ fn rewrite_parquet_position_delete_bytes(
                 ))
             })?;
 
-        let mut rewritten_paths = Vec::with_capacity(batch.num_rows());
-        let mut positions = Vec::with_capacity(batch.num_rows());
-        for row in 0..batch.num_rows() {
-            let old_path = extract_string_value(file_col.as_ref(), row, delete_file_path)?;
-            if !old_path.starts_with(source_prefix) {
-                return plan_err!(
-                    "Expected delete file to be under the source prefix: {source_prefix} but was {old_path}"
+        let num_rows = batch.num_rows();
+        let has_null_pos = pos_col.null_count() > 0;
+        let mut rewritten_paths =
+            StringBuilder::with_capacity(num_rows, num_rows.saturating_mul(64));
+        let mut last_old_path: Option<&str> = None;
+        let mut last_new_path = String::new();
+        for row in 0..num_rows {
+            if file_col.is_null(row) {
+                return exec_err!(
+                    "Position-delete file {delete_file_path} contains null file_path"
                 );
             }
-            rewritten_paths.push(new_path(old_path, source_prefix, target_prefix)?);
-            if pos_col.is_null(row) {
+            let old_path = file_col.value(row);
+            if last_old_path != Some(old_path) {
+                if !old_path.starts_with(source_prefix) {
+                    return plan_err!(
+                        "Expected delete file to be under the source prefix: {source_prefix} but was {old_path}"
+                    );
+                }
+                last_new_path = new_path(old_path, source_prefix, target_prefix)?;
+                last_old_path = Some(old_path);
+            }
+            rewritten_paths.append_value(&last_new_path);
+            if has_null_pos && pos_col.is_null(row) {
                 return exec_err!("Position-delete file {delete_file_path} contains null position");
             }
-            positions.push(pos_col.value(row));
         }
 
         let out_batch = RecordBatch::try_new(
             Arc::clone(&output_schema),
             vec![
-                Arc::new(StringArray::from(rewritten_paths)),
-                Arc::new(Int64Array::from(positions)),
+                Arc::new(rewritten_paths.finish()),
+                Arc::clone(batch.column(pos_idx)),
             ],
         )?;
         arrow_writer
@@ -1682,26 +1884,45 @@ fn rewrite_parquet_position_delete_bytes(
     Ok(out)
 }
 
-fn extract_string_value<'a>(
-    array: &'a dyn Array,
-    row: usize,
-    delete_file_path: &str,
-) -> Result<&'a str> {
-    if array.is_null(row) {
-        return exec_err!("Position-delete file {delete_file_path} contains null file_path");
+enum StringColumnRef<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+}
+
+impl<'a> StringColumnRef<'a> {
+    fn try_from_array(array: &'a dyn Array, delete_file_path: &str) -> Result<Self> {
+        if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
+            return Ok(Self::Utf8(arr));
+        }
+        if let Some(arr) = array.as_any().downcast_ref::<LargeStringArray>() {
+            return Ok(Self::LargeUtf8(arr));
+        }
+        if let Some(arr) = array.as_any().downcast_ref::<StringViewArray>() {
+            return Ok(Self::Utf8View(arr));
+        }
+        exec_err!(
+            "Position-delete file {delete_file_path} '{POS_DELETE_FILE_PATH_COL}' column must be string"
+        )
     }
-    if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
-        return Ok(arr.value(row));
+
+    #[inline]
+    fn is_null(&self, row: usize) -> bool {
+        match self {
+            Self::Utf8(arr) => arr.is_null(row),
+            Self::LargeUtf8(arr) => arr.is_null(row),
+            Self::Utf8View(arr) => arr.is_null(row),
+        }
     }
-    if let Some(arr) = array.as_any().downcast_ref::<LargeStringArray>() {
-        return Ok(arr.value(row));
+
+    #[inline]
+    fn value(&self, row: usize) -> &'a str {
+        match self {
+            Self::Utf8(arr) => arr.value(row),
+            Self::LargeUtf8(arr) => arr.value(row),
+            Self::Utf8View(arr) => arr.value(row),
+        }
     }
-    if let Some(arr) = array.as_any().downcast_ref::<StringViewArray>() {
-        return Ok(arr.value(row));
-    }
-    exec_err!(
-        "Position-delete file {delete_file_path} '{POS_DELETE_FILE_PATH_COL}' column must be string"
-    )
 }
 
 fn format_csv_field(field: &str) -> String {

@@ -103,7 +103,7 @@ pub(crate) async fn scan_manifests(
         store,
         metadata,
         scope,
-        &mut ManifestReadBudget::new(u64::MAX, usize::MAX),
+        &ManifestReadBudget::new(u64::MAX, usize::MAX),
     )
     .await
 }
@@ -112,7 +112,7 @@ pub(crate) async fn scan_manifests_with_budget(
     store: &StoreContext,
     metadata: &TableMetadata,
     scope: &ManifestScope,
-    input: &mut ManifestReadBudget,
+    input: &ManifestReadBudget,
 ) -> Result<Vec<ManifestFile>> {
     let snapshots = match scope.snapshots {
         SnapshotScope::Current => metadata.current_snapshot().into_iter().collect::<Vec<_>>(),
@@ -125,8 +125,15 @@ pub(crate) async fn scan_manifests_with_budget(
     };
     let mut paths = HashSet::new();
     let mut manifests = vec![];
-    for snapshot in snapshots {
-        let list = load_snapshot_manifest_list_with_budget(store, snapshot, input).await?;
+    let list_futures: Vec<_> = snapshots
+        .into_iter()
+        .map(|snapshot| load_snapshot_manifest_list_with_budget(store, snapshot, input))
+        .collect();
+    let lists: Vec<_> = stream::iter(list_futures)
+        .buffered(crate::io::DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect()
+        .await?;
+    for list in lists {
         for manifest in list.into_entries() {
             if scope
                 .content
