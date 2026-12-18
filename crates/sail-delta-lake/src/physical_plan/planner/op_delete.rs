@@ -462,6 +462,9 @@ pub async fn build_delete_plan_mor(
             MERGE_ROW_INDEX_COLUMN,
             DeletionVectorRowOperationMode::Delete,
             version,
+            snapshot_state
+                .table_properties()
+                .deletion_vector_prefix_length(),
             Some(snapshot_state.physical_partition_columns()),
             Some(DeltaOperation::Delete {
                 predicate: condition.source,

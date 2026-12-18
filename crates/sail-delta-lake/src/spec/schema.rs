@@ -17,6 +17,43 @@ use crate::spec::{DeltaError as DeltaTableError, DeltaResult};
 
 pub type Schema = StructType;
 
+impl StructType {
+    /// Inherit only missing comments, keeping the new field types, nullability and identities.
+    pub(crate) fn inherit_comments(&mut self, previous: &Self) {
+        use sail_common::utils::string::spark_case_insensitive_name_key;
+
+        fn inherit_nested(new: &mut DataType, old: &DataType) {
+            match (new, old) {
+                (DataType::Struct(new), DataType::Struct(old)) => new.inherit_comments(old),
+                (DataType::Array(new), DataType::Array(old)) => {
+                    inherit_nested(&mut new.element_type, &old.element_type);
+                }
+                (DataType::Map(new), DataType::Map(old)) => {
+                    inherit_nested(&mut new.key_type, &old.key_type);
+                    inherit_nested(&mut new.value_type, &old.value_type);
+                }
+                _ => {}
+            }
+        }
+
+        let by_name = previous
+            .fields()
+            .map(|field| (spark_case_insensitive_name_key(&field.name), field))
+            .collect::<HashMap<_, _>>();
+        for field in self.fields.values_mut() {
+            if let Some(old) = by_name.get(&spark_case_insensitive_name_key(&field.name)) {
+                if let Some(comment) = old.metadata.get("comment") {
+                    field
+                        .metadata
+                        .entry("comment".into())
+                        .or_insert_with(|| comment.clone());
+                }
+                inherit_nested(&mut field.data_type, &old.data_type);
+            }
+        }
+    }
+}
+
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta-kernel-rs/blob/f105333a003232d7284f1a8f06cca3b6d6b232a9/kernel/src/schema/mod.rs#L42-L92

@@ -31,9 +31,10 @@ use object_store::path::Path;
 use parquet::arrow::AsyncArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
 use partitioning::partition_ranges;
+use rand::distr::{Alphanumeric, SampleString};
 use sail_common::utils::hive_partition::escape_path_name;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
 use stats::{FloatStatBounds, StatsSelection, create_add_with_float_bounds};
@@ -73,9 +74,68 @@ impl PartitionsExt for IndexMap<String, ScalarValue> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RandomPrefix {
+    length: u32,
+    max_length: u32,
+}
+
+impl RandomPrefix {
+    pub(crate) fn new(scheme: &str, length: u32) -> Self {
+        // The prefix is one ASCII path component. Bound allocations by NAME_MAX
+        // on local filesystems and the http::Uri length limit for remote stores.
+        // Individual stores can enforce tighter limits on the complete key.
+        let max_length = match scheme {
+            "file" => 255,
+            _ => u32::from(u16::MAX) - 1,
+        };
+        Self { length, max_length }
+    }
+
+    pub(crate) fn generate(self) -> DeltaResult<String> {
+        if self.length > self.max_length {
+            return Err(DeltaTableError::generic(format!(
+                "delta.randomPrefixLength {} exceeds the maximum path prefix length of {} bytes",
+                self.length, self.max_length
+            )));
+        }
+        Ok(Alphanumeric.sample_string(&mut rand::rng(), self.length as usize))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FileLayout {
+    pub random_prefix: RandomPrefix,
+    pub change_data: bool,
+}
+
+impl FileLayout {
+    // Generate the directory per file, including rollovers within the same partition.
+    pub(crate) fn relative_path(
+        self,
+        partition_segments: &[String],
+        file_name: String,
+    ) -> DeltaResult<String> {
+        if self.random_prefix.length > 0 {
+            return Ok(format!("{}/{file_name}", self.random_prefix.generate()?));
+        }
+        let mut path = String::new();
+        if self.change_data {
+            path.push_str("_change_data/");
+        }
+        for segment in partition_segments {
+            path.push_str(segment);
+            path.push('/');
+        }
+        path.push_str(&file_name);
+        Ok(path)
+    }
+}
+
 /// Configuration for the DeltaWriter
 #[derive(Debug, Clone)]
 pub struct WriterConfig {
+    pub(crate) layout: FileLayout,
     /// Schema of the delta table
     pub table_schema: ArrowSchemaRef,
     /// Logical column names the table is partitioned by (used for metadata/actions)
@@ -92,6 +152,7 @@ pub struct WriterConfig {
     pub write_batch_size: usize,
     /// Number of indexed columns for statistics
     pub num_indexed_cols: DataSkippingNumIndexedCols,
+    pub string_prefix_length: usize,
     /// Specific columns to collect stats from (overrides `num_indexed_cols`)
     pub stats_columns: Option<Vec<ColumnName>>,
     /// Pre-computed Delta-schema-level physical stats columns and min/max eligibility.
@@ -124,6 +185,7 @@ impl WriterConfig {
         });
 
         Self {
+            layout: FileLayout::default(),
             table_schema,
             partition_columns,
             physical_partition_columns,
@@ -132,11 +194,34 @@ impl WriterConfig {
             target_file_size,
             write_batch_size,
             num_indexed_cols,
+            string_prefix_length: stats::DEFAULT_STRING_PREFIX_LENGTH,
             stats_columns,
             selected_stats_columns: None,
             stats_excluded_columns,
             variant_shredding,
         }
+    }
+
+    pub(crate) fn with_parquet_settings(
+        mut self,
+        version: WriterVersion,
+        string_prefix_length: usize,
+    ) -> Self {
+        self.string_prefix_length = string_prefix_length;
+        // Delta derives its bounds from the footer. Preserve up to two prefixes
+        // of UTF-16 units (at most 3 UTF-8 bytes each) and a lookahead character.
+        let limit = string_prefix_length.saturating_mul(6).saturating_add(4);
+        let truncate = self
+            .writer_properties
+            .statistics_truncate_length()
+            .map(|n| n.max(limit));
+        self.writer_properties = self
+            .writer_properties
+            .into_builder()
+            .set_writer_version(version)
+            .set_statistics_truncate_length(truncate)
+            .build();
+        self
     }
 
     /// Configure pre-computed Delta physical statistics columns and min/max eligibility.
@@ -345,6 +430,7 @@ impl DeltaWriter {
 
         let config = PartitionWriterConfig::new(
             self.table_path.clone(),
+            self.config.layout,
             file_schema,
             partition_values,
             self.config.writer_properties.clone(),
@@ -360,6 +446,7 @@ impl DeltaWriter {
             self.config.stats_columns.clone(),
             self.config.stats_excluded_columns.clone(),
         )?;
+        writer.string_prefix_length = self.config.string_prefix_length;
         if let Some(selected_stats_columns) = self.config.selected_stats_columns.clone() {
             writer = writer.with_selected_stats_columns(selected_stats_columns);
         }
@@ -382,6 +469,7 @@ impl DeltaWriter {
 /// Configuration for partition writers
 #[derive(Debug, Clone)]
 pub struct PartitionWriterConfig {
+    layout: FileLayout,
     /// Table root path
     pub table_path: Path,
     /// Schema of the data written to disk
@@ -401,8 +489,9 @@ pub struct PartitionWriterConfig {
 }
 
 impl PartitionWriterConfig {
-    pub fn new(
+    fn new(
         table_path: Path,
+        layout: FileLayout,
         file_schema: ArrowSchemaRef,
         partition_values: IndexMap<String, ScalarValue>,
         writer_properties: WriterProperties,
@@ -410,10 +499,15 @@ impl PartitionWriterConfig {
         write_batch_size: usize,
         variant_shredding: VariantShreddingConfig,
     ) -> Self {
-        let partition_segments = partition_values.hive_partition_segments();
+        let partition_segments = if layout.random_prefix.length == 0 {
+            partition_values.hive_partition_segments()
+        } else {
+            vec![]
+        };
 
         Self {
             table_path,
+            layout,
             file_schema,
             partition_segments,
             partition_values,
@@ -439,6 +533,7 @@ pub struct PartitionWriter {
     part_counter: usize,
     files_written: Vec<Add>,
     num_indexed_cols: DataSkippingNumIndexedCols,
+    string_prefix_length: usize,
     stats_columns: Option<Vec<ColumnName>>,
     selected_stats_columns: Option<Vec<SelectedStatsColumn>>,
     stats_excluded_columns: HashSet<String>,
@@ -470,6 +565,7 @@ impl PartitionWriter {
             part_counter: 0,
             files_written: Vec::new(),
             num_indexed_cols,
+            string_prefix_length: stats::DEFAULT_STRING_PREFIX_LENGTH,
             stats_columns,
             selected_stats_columns: None,
             stats_excluded_columns,
@@ -909,16 +1005,20 @@ impl PartitionWriter {
             Compression::LZ4_RAW => ".lz4raw",
         };
 
+        let kind = if self.config.layout.change_data {
+            "cdc"
+        } else {
+            "part"
+        };
         let file_name = format!(
-            "part-{:05}-{}-c000{}.parquet",
+            "{kind}-{:05}-{}-c000{}.parquet",
             self.part_counter, self.writer_id, compression_suffix
         );
 
-        let relative_path = if self.config.partition_segments.is_empty() {
-            file_name.clone()
-        } else {
-            format!("{}/{}", self.config.partition_segments.join("/"), file_name)
-        };
+        let relative_path = self
+            .config
+            .layout
+            .relative_path(&self.config.partition_segments, file_name)?;
 
         let table_root = self.config.table_path.as_ref();
         let full_str = if table_root.is_empty() {
@@ -942,6 +1042,7 @@ impl PartitionWriter {
     ) -> Result<Add, DeltaTableError> {
         let selection = StatsSelection {
             num_indexed_cols: self.num_indexed_cols,
+            string_prefix_length: self.string_prefix_length,
             stats_columns: &self.stats_columns,
             selected_stats_columns: self.selected_stats_columns.as_deref(),
             stats_excluded_columns: &self.stats_excluded_columns,
@@ -1163,9 +1264,18 @@ mod tests {
     use parquet_variant_json::VariantToJson;
 
     use super::variant_shredding::VariantShreddingConfig;
-    use super::{DeltaWriter, WriterConfig};
+    use super::{DeltaWriter, RandomPrefix, WriterConfig};
     use crate::deletion_vector::z85::z85_decode;
     use crate::spec::{DataSkippingNumIndexedCols, DeltaError as DeltaTableError};
+
+    #[test]
+    fn random_prefix_limits_follow_storage_scheme() -> Result<(), DeltaTableError> {
+        assert_eq!(RandomPrefix::new("file", 255).generate()?.len(), 255);
+        assert!(RandomPrefix::new("file", 256).generate().is_err());
+        assert_eq!(RandomPrefix::new("memory", 512).generate()?.len(), 512);
+        assert!(RandomPrefix::new("memory", 65_535).generate().is_err());
+        Ok(())
+    }
 
     fn make_batch(values: Vec<i32>, parts: Vec<&str>) -> Result<RecordBatch, DeltaTableError> {
         let schema = Arc::new(Schema::new(vec![

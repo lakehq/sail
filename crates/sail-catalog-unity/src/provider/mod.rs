@@ -1137,11 +1137,12 @@ impl CatalogProvider for UnityCatalogProvider {
                 Some(res) => res,
                 None => load_fut.await,
             };
-            let prefetched = match load_res {
-                Ok(Ok(response)) => Some(ProbedTable::Response(Box::new(response.inner))),
-                Ok(Err(err)) => Some(ProbedTable::Error(Box::new(err))),
-                Err(_) => None,
-            };
+            // A failed credential refresh is terminal for this lookup. Treating it
+            // as a cache miss would send another request with the same credentials.
+            let prefetched = Some(match load_res? {
+                Ok(response) => ProbedTable::Response(Box::new(response.inner)),
+                Err(err) => ProbedTable::Error(Box::new(err)),
+            });
             let resolved = self
                 .resolve_lakehouse_table_with_prefetched(
                     database, table, &status, request, prefetched,

@@ -1588,6 +1588,7 @@ message DeletionVectorRowsWriterExecNode {
   bytes adds_input = 7;
   optional string partition_value_columns_json = 8;
   DeletionVectorRowOperationMode operation_mode = 9;
+  uint32 random_prefix_length = 10;
 }
 
 message PythonDataSourceInputPartition {

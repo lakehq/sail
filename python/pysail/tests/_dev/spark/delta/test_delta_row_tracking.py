@@ -1206,25 +1206,20 @@ def test_replace_table_retains_in_commit_timestamp_enablement_for_time_travel(sp
         assert v2_cfg["delta.inCommitTimestampEnablementVersion"] == "1"
         assert v2_cfg["delta.inCommitTimestampEnablementTimestamp"] == enablement_ts
 
-        # v3: DDL REPLACE TABLE repeating exact enablement provenance values succeeds.
-        spark.sql(
-            f"REPLACE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}' "
-            "TBLPROPERTIES ("
-            "'delta.enableInCommitTimestamps' = 'true', "
-            "'delta.inCommitTimestampEnablementVersion' = '1', "
-            f"'delta.inCommitTimestampEnablementTimestamp' = '{enablement_ts}'"
-            ")"
-        ).collect()
-        v3_cfg = _effective(path, "metaData")["configuration"]
-        assert v3_cfg["delta.inCommitTimestampEnablementVersion"] == "1"
-        assert v3_cfg["delta.inCommitTimestampEnablementTimestamp"] == enablement_ts
         spark.sql(f"INSERT INTO {name} VALUES (3)").collect()
 
-        # Partial unsets and conflicting overwrites of enablement provenance are rejected.
-        commits_before_bad = set(_commits(path))
+        # Even exact copies of the enablement provenance are internal in Delta 4.5.
+        commits_before_bad = _commits(path)
+        for key in ("delta.inCommitTimestampEnablementVersion", "delta.inCommitTimestampEnablementTimestamp"):
+            with pytest.raises(Exception, match="Cannot modify or partially unset"):
+                spark.sql(f"ALTER TABLE {name} UNSET TBLPROPERTIES ('{key}')").collect()
         for bad_sql in [
-            f"ALTER TABLE {name} UNSET TBLPROPERTIES ('delta.inCommitTimestampEnablementVersion')",
-            f"ALTER TABLE {name} UNSET TBLPROPERTIES ('delta.inCommitTimestampEnablementTimestamp')",
+            (
+                f"REPLACE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}' "
+                "TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true', "
+                "'delta.inCommitTimestampEnablementVersion' = '1', "
+                f"'delta.inCommitTimestampEnablementTimestamp' = '{enablement_ts}')"
+            ),
             f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.inCommitTimestampEnablementVersion' = '999')",
             (
                 f"REPLACE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}' "
@@ -1238,9 +1233,9 @@ def test_replace_table_retains_in_commit_timestamp_enablement_for_time_travel(sp
                 f"'delta.inCommitTimestampEnablementTimestamp' = '{enablement_ts}')"
             ),
         ]:
-            with pytest.raises(Exception, match=r"Cannot modify or partially unset"):
+            with pytest.raises(Exception, match="DELTA_CANNOT_MODIFY_TABLE_PROPERTY"):
                 spark.sql(bad_sql).collect()
-        assert set(_commits(path)) == commits_before_bad
+        assert _commits(path) == commits_before_bad
 
         # Time travel to a timestamp between v0's mtime and v1's enablement timestamp resolves v0.
         t_between = datetime.fromtimestamp(t0_sec + 10, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1273,7 +1268,7 @@ def test_replace_table_retains_in_commit_timestamp_enablement_for_time_travel(sp
                 "'delta.inCommitTimestampEnablementTimestamp' = '100')"
             ),
         ]:
-            with pytest.raises(Exception, match=r"Cannot modify or partially unset"):
+            with pytest.raises(Exception, match="DELTA_CANNOT_MODIFY_TABLE_PROPERTY"):
                 spark.sql(forge_sql).collect()
         assert list(_commits(v0_path)) == [0]
     finally:

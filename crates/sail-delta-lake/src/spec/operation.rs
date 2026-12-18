@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::spec::actions::CommitInfo;
-use crate::spec::{DeltaError as DeltaTableError, DeltaResult, Metadata, Protocol};
+use crate::spec::{DeltaError as DeltaTableError, DeltaResult, Metadata, Protocol, TableFeature};
 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
@@ -95,6 +95,19 @@ pub enum DeltaOperation {
         #[serde(default)]
         cluster_by: Vec<String>,
     },
+    DropFeature {
+        feature: TableFeature,
+        truncate_history: bool,
+    },
+    UnsetFeatureProperties {
+        properties: Vec<String>,
+    },
+    EmptyCommit {},
+    DeletionVectorTombstones {},
+    RowTrackingUnbackfill {},
+    DomainMetadataCleanup {
+        count: usize,
+    },
     Reorg {
         predicate: Option<String>,
     },
@@ -160,6 +173,9 @@ pub enum DeltaOperation {
         version: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         timestamp: Option<String>,
+        // Internal allocation floor from the target snapshot, not a history parameter.
+        #[serde(skip)]
+        row_id_high_water_mark: Option<i64>,
     },
     #[serde(rename_all = "camelCase")]
     SetTableProperties {
@@ -197,6 +213,11 @@ impl DeltaOperation {
             Self::Clone { .. } => "CLONE",
             Self::Convert { .. } => "CONVERT",
             Self::Optimize { .. } => "OPTIMIZE",
+            Self::DropFeature { .. } => "DROP FEATURE",
+            Self::EmptyCommit {} => "Empty Commit",
+            Self::DeletionVectorTombstones {} => "Deletion Vector Tombstones",
+            Self::RowTrackingUnbackfill {} => "ROW TRACKING UNBACKFILL",
+            Self::DomainMetadataCleanup { .. } => "DOMAIN METADATA CLEANUP",
             Self::Reorg { .. } => "REORG",
             Self::VacuumStart { .. } => "VACUUM START",
             Self::VacuumEnd { .. } => "VACUUM END",
@@ -219,7 +240,9 @@ impl DeltaOperation {
             Self::SetTableProperties { .. } => "SET TBLPROPERTIES",
             Self::AddConstraint { .. } => "ADD CONSTRAINT",
             Self::DropConstraint { .. } => "DROP CONSTRAINT",
-            Self::UnsetTableProperties { .. } => "UNSET TBLPROPERTIES",
+            Self::UnsetTableProperties { .. } | Self::UnsetFeatureProperties { .. } => {
+                "UNSET TBLPROPERTIES"
+            }
             Self::AlterColumn { .. } => "CHANGE COLUMN",
             Self::ClusterBy { .. } => "CLUSTER BY",
         }
@@ -278,6 +301,18 @@ impl DeltaOperation {
                 insert_json(&mut parameters, "clusterBy", cluster_by)?;
                 insert_opt(&mut parameters, "auto", Some(false));
             }
+            Self::DropFeature {
+                feature,
+                truncate_history,
+            } => {
+                insert_opt(&mut parameters, "featureName", Some(feature.as_str()));
+                insert_opt(&mut parameters, "truncateHistory", Some(truncate_history));
+            }
+            Self::RowTrackingUnbackfill {} => insert_opt(&mut parameters, "batchId", Some(0)),
+            Self::DomainMetadataCleanup { count } => {
+                insert_opt(&mut parameters, "domainMetadataRemovedCount", Some(count))
+            }
+            Self::EmptyCommit {} | Self::DeletionVectorTombstones {} => {}
             Self::Reorg { predicate } => {
                 insert_json(
                     &mut parameters,
@@ -386,7 +421,9 @@ impl DeltaOperation {
                 )?;
             }
             Self::Truncate {} | Self::FileSystemCheck {} => {}
-            Self::Restore { version, timestamp } => {
+            Self::Restore {
+                version, timestamp, ..
+            } => {
                 insert_opt(&mut parameters, "version", *version);
                 insert_opt(&mut parameters, "timestamp", timestamp.as_deref());
             }
@@ -401,6 +438,10 @@ impl DeltaOperation {
             Self::AddConstraint { name, expr } => {
                 insert_opt(&mut parameters, "name", Some(name));
                 insert_opt(&mut parameters, "expr", Some(expr));
+            }
+            Self::UnsetFeatureProperties { properties } => {
+                insert_json(&mut parameters, "properties", properties)?;
+                insert_opt(&mut parameters, "ifExists", Some(true));
             }
             Self::UnsetTableProperties { properties } => {
                 insert_json(&mut parameters, "properties", properties)?;
@@ -434,8 +475,12 @@ impl DeltaOperation {
             parameters
                 .into_iter()
                 .map(|(key, value)| {
-                    if matches!(self, Self::Reorg { .. }) && key == "applyPurge" {
+                    if matches!(self, Self::Reorg { .. }) && key == "applyPurge"
+                        || matches!(self, Self::UnsetFeatureProperties { .. }) && key == "ifExists"
+                    {
                         (key, Value::Bool(true))
+                    } else if matches!(self, Self::DropFeature { .. }) && key == "truncateHistory" {
+                        (key, Value::Bool(value == "true"))
                     } else {
                         (key, Value::String(value))
                     }
@@ -473,6 +518,12 @@ impl DeltaOperation {
             self,
             Self::FileSystemCheck {}
                 | Self::Optimize { .. }
+                | Self::DropFeature { .. }
+                | Self::UnsetFeatureProperties { .. }
+                | Self::EmptyCommit {}
+                | Self::DeletionVectorTombstones {}
+                | Self::RowTrackingUnbackfill {}
+                | Self::DomainMetadataCleanup { .. }
                 | Self::Reorg { .. }
                 | Self::VacuumStart { .. }
                 | Self::VacuumEnd {}
@@ -483,7 +534,16 @@ impl DeltaOperation {
         CommitInfo {
             operation: Some(self.name().into()),
             operation_parameters: self.operation_parameters().ok(),
-            info: if matches!(self, Self::Reorg { .. }) {
+            info: if matches!(
+                self,
+                Self::Reorg { .. }
+                    | Self::EmptyCommit {}
+                    | Self::DropFeature { .. }
+                    | Self::DeletionVectorTombstones {}
+                    | Self::RowTrackingUnbackfill {}
+                    | Self::DomainMetadataCleanup { .. }
+                    | Self::UnsetFeatureProperties { .. }
+            ) {
                 HashMap::from([("dataChange".to_string(), Value::Bool(false))])
             } else {
                 HashMap::new()

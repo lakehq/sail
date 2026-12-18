@@ -89,7 +89,16 @@ pub(crate) async fn plan(
     )
     .await?;
     super::maintenance::validate_snapshot(&snapshot, invocation, node.lakehouse_table.as_ref())?;
-    let purge = invocation.procedure.name == "reorg";
+    let drop = if invocation.procedure.name == "drop_feature" {
+        let drop = super::drop_feature::DropFeature::validate(&snapshot, invocation)?;
+        if !drop.needs_rewrite(&snapshot)? {
+            return DeltaMaintenanceExec::try_new(node.call.clone(), node.options.clone(), filter);
+        }
+        Some(drop)
+    } else {
+        None
+    };
+    let purge = invocation.procedure.name == "reorg" || drop.is_some();
     let is_full = optional_bool(invocation, "full")?.unwrap_or(false);
     let zorder_clause = optional_string(invocation, "zorder")?;
     let is_clustered = crate::clustering::is_liquid_clustered(&snapshot);
@@ -219,7 +228,15 @@ pub(crate) async fn plan(
     )?;
     let candidates = select_files(&snapshot, filter.as_ref())?;
     let considered = candidates.len();
-    let candidates = if purge {
+    let candidates = if let Some(drop) = &drop {
+        let candidates = drop
+            .rewrite_candidates(session, &snapshot, &log_store, candidates)
+            .await?;
+        if candidates.is_empty() {
+            return DeltaMaintenanceExec::try_new(node.call.clone(), node.options.clone(), filter);
+        }
+        candidates
+    } else if purge {
         super::reorg::files_to_purge(session, &snapshot, &log_store, candidates).await?
     } else {
         candidates
@@ -444,7 +461,7 @@ pub(crate) async fn plan(
         scan_config.enable_row_tracking(&snapshot, &schema, &row_tracking_cols);
     writer_options.materialized_row_tracking_columns = row_tracking_cols;
     let operation = rewrite_operation(invocation, &zorder_column_names, &clustering_column_names)?;
-    let write_context = prepare_delta_write_context(
+    let mut write_context = prepare_delta_write_context(
         snapshot.table_url(),
         Some(&snapshot),
         &writer_options,
@@ -457,6 +474,9 @@ pub(crate) async fn plan(
         Some(operation.clone()),
         None,
     )?;
+    if let Some(drop) = &drop {
+        drop.prepare_writer(&snapshot, &mut write_context)?;
+    }
     let num_bins = bins.len();
     let parallelism = session
         .config()
@@ -616,15 +636,40 @@ fn rewrite_operation(
     clustering_columns: &[String],
 ) -> Result<DeltaOperation> {
     let predicate = optional_string(invocation, "predicate")?.map(str::to_string);
-    Ok(if invocation.procedure.name == "reorg" {
-        DeltaOperation::Reorg { predicate }
-    } else {
-        DeltaOperation::Optimize {
-            predicate,
-            z_order_by: zorder_columns.to_vec(),
-            cluster_by: clustering_columns.to_vec(),
-        }
-    })
+    Ok(
+        if matches!(invocation.procedure.name.as_str(), "reorg" | "drop_feature") {
+            DeltaOperation::Reorg { predicate }
+        } else {
+            DeltaOperation::Optimize {
+                predicate,
+                z_order_by: zorder_columns.to_vec(),
+                cluster_by: clustering_columns.to_vec(),
+            }
+        },
+    )
+}
+
+pub(super) fn rewrite_actions(removed: &[Add], added: &[Add], finished: i64) -> Vec<CommitAction> {
+    let mut actions = added
+        .iter()
+        .cloned()
+        .map(|mut add| {
+            add.data_change = false;
+            CommitAction::Add(add)
+        })
+        .collect::<Vec<_>>();
+    actions.extend(removed.iter().cloned().map(|add| {
+        let mut remove = add.into_remove_with_options(
+            finished,
+            RemoveOptions {
+                extended_file_metadata: Some(true),
+                include_tags: true,
+            },
+        );
+        remove.data_change = false;
+        CommitAction::Remove(remove)
+    }));
+    actions
 }
 
 pub(super) async fn finish<C>(
@@ -654,25 +699,7 @@ where
     let operation = rewrite_operation(invocation, zorder_columns, clustering_columns)?;
     let finished = Utc::now().timestamp_millis();
     if !removed.is_empty() {
-        let mut actions = added
-            .iter()
-            .cloned()
-            .map(|mut add| {
-                add.data_change = false;
-                CommitAction::Add(add)
-            })
-            .collect::<Vec<_>>();
-        actions.extend(removed.iter().cloned().map(|add| {
-            let mut remove = add.into_remove_with_options(
-                finished,
-                RemoveOptions {
-                    extended_file_metadata: Some(true),
-                    include_tags: true,
-                },
-            );
-            remove.data_change = false;
-            CommitAction::Remove(remove)
-        }));
+        let actions = rewrite_actions(removed, &added, finished);
         let mut added_sizes = added.iter().map(|file| file.size).collect::<Vec<_>>();
         added_sizes.sort_unstable();
         let count = added_sizes.len();

@@ -392,6 +392,9 @@ pub(crate) async fn assemble_row_level_mor_plan(
                     sail_common_datafusion::datasource::MERGE_ROW_INDEX_COLUMN,
                     deletion_vector_operation_mode,
                     version,
+                    snapshot_state
+                        .table_properties()
+                        .deletion_vector_prefix_length(),
                     Some(snapshot_state.physical_partition_columns()),
                     operation,
                 ),
