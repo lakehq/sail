@@ -1298,12 +1298,8 @@ fn apply_identity_high_water_marks(
         return Ok((actions, false));
     }
 
-    let (updated_schema, changed) = update_identity_high_water_marks_in_schema(
-        schema,
-        &identity_columns,
-        &candidates,
-        false,
-    )?;
+    let (updated_schema, changed) =
+        update_identity_high_water_marks_in_schema(schema, &identity_columns, &candidates, false)?;
     if !changed {
         return Ok((actions, false));
     }

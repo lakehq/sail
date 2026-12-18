@@ -532,13 +532,9 @@ impl<'a> PreparedConflictChecker<'a> {
                     source: Box::new(source),
                 })?
                 .is_some_and(|cols| !cols.is_empty());
-        let is_whole_table_alter_column = matches!(
-            self.operation,
-            Some(DeltaOperation::AlterColumn { .. })
-        ) && matches!(
-            self.resolved_scope,
-            ResolvedReadScope::WholeTable
-        );
+        let is_whole_table_alter_column =
+            matches!(self.operation, Some(DeltaOperation::AlterColumn { .. }))
+                && matches!(self.resolved_scope, ResolvedReadScope::WholeTable);
         if (matches!(self.operation, Some(DeltaOperation::AddConstraint { .. }))
             || sets_nonempty_clustering_columns
             || is_whole_table_alter_column)

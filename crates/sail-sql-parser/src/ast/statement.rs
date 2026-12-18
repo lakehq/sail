@@ -29,9 +29,8 @@ use crate::ast::keywords::{
     Refresh, Rename, Reorg, Replace, Reset, Restore, Restrict, Retain, Row, Run, Schema, Schemas,
     Serde, Serdeproperties, Set, Shallow, Show, Sorted, Source, Start, Statistics, Stored, Sync,
     System, Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To,
-    Truncate,
-    Type, Uncache, Unset, Update, Use, User, Using, Vacuum, Values, Verbose, View, Views, When,
-    With, Zone, Zorder,
+    Truncate, Type, Uncache, Unset, Update, Use, User, Using, Vacuum, Values, Verbose, View, Views,
+    When, With, Zone, Zorder,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{

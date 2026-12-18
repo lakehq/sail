@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 
@@ -26,7 +27,7 @@ pub(crate) async fn sync_identity(
 ) -> Result<sail_common_datafusion::lakesource::LakeSourceAlterTableResult> {
     use datafusion::arrow::datatypes::Schema as ArrowSchema;
 
-    use crate::spec::{ColumnMetadataKey, DataType, MetadataValue, PrimitiveType, StructType};
+    use crate::spec::{ColumnMetadataKey, DataType, MetadataValue, PrimitiveType};
 
     if column_path.is_empty() {
         return plan_err!("ALTER COLUMN SYNC IDENTITY requires a column name");
@@ -56,7 +57,10 @@ pub(crate) async fn sync_identity(
         .can_write_to_protocol(snapshot.protocol())
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
-    let current_kernel = StructType::try_from(snapshot.schema())
+    // Preserve typed user metadata that can be lost in an Arrow round trip.
+    let current_kernel = snapshot
+        .metadata()
+        .parse_schema()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let target_name = &column_path[0];
     let matches: Vec<_> = current_kernel
@@ -65,7 +69,7 @@ pub(crate) async fn sync_identity(
             if case_sensitive {
                 field.name() == target_name
             } else {
-                field.name().eq_ignore_ascii_case(target_name)
+                spark_case_insensitive_name_eq(field.name(), target_name)
             }
         })
         .collect();
@@ -114,9 +118,15 @@ pub(crate) async fn sync_identity(
         std::slice::from_ref(&canonical_name),
     )
     .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let candidate =
-        scan_identity_column_extremum(ctx, &snapshot, &table.log_store(), &canonical_name, step > 0)
-            .await?;
+    let candidate = scan_identity_column_extremum(
+        ctx,
+        &snapshot,
+        &table.log_store(),
+        &current_kernel,
+        &canonical_name,
+        step > 0,
+    )
+    .await?;
 
     let allow_lowering =
         crate::options::session_allow_sync_identity_to_lower_high_water_mark(ctx.session_config())?;
@@ -174,6 +184,7 @@ async fn scan_identity_column_extremum(
     ctx: &TaskContext,
     snapshot: &DeltaSnapshot,
     log_store: &LogStoreRef,
+    logical_kernel: &crate::spec::StructType,
     column_name: &str,
     positive_step: bool,
 ) -> Result<Option<i64>> {
@@ -192,7 +203,6 @@ async fn scan_identity_column_extremum(
     };
     use crate::datasource::{DeltaScanConfig, build_file_scan_config};
     use crate::schema::{arrow_field_physical_name, get_physical_schema};
-    use crate::spec::StructType;
 
     if snapshot.adds().is_empty() {
         return Ok(None);
@@ -206,9 +216,7 @@ async fn scan_identity_column_extremum(
 
     let logical_arrow = snapshot.schema();
     let kmode = snapshot.effective_column_mapping_mode();
-    let logical_kernel =
-        StructType::try_from(logical_arrow).map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let physical_arrow = get_physical_schema(&logical_kernel, kmode)?;
+    let physical_arrow = get_physical_schema(logical_kernel, kmode)?;
     let physical_partition_cols: HashSet<String> = snapshot
         .metadata()
         .partition_columns()
@@ -258,7 +266,11 @@ async fn scan_identity_column_extremum(
     let task_ctx = session_state.task_ctx();
     let mut extremum: Option<i64> = None;
 
-    for partition in 0..scan_exec.properties().output_partitioning().partition_count() {
+    for partition in 0..scan_exec
+        .properties()
+        .output_partitioning()
+        .partition_count()
+    {
         let mut stream = scan_exec.execute(partition, Arc::clone(&task_ctx))?;
         while let Some(batch) = stream.try_next().await? {
             if batch.num_rows() == 0 {
