@@ -497,3 +497,38 @@ def test_identifier_fields_rely_does_not_persist_in_snapshot_views(spark, tmp_pa
         spark.catalog.dropTempView("rely_historical")
         spark.catalog.dropTempView("rely_live")
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_identifier_fields_rely_preserves_float_distinct_normalization(spark, tmp_path):
+    table = "rely_float_distinct_tbl"
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} ("
+            "id INT NOT NULL, "
+            "val STRING, "
+            "f DOUBLE, "
+            "nested STRUCT<f: DOUBLE>"
+            f") USING iceberg LOCATION '{location}' "
+            "TBLPROPERTIES ('identifier-fields.rely' = 'true')"
+        )
+        spark.sql(f"ALTER TABLE {table} SET IDENTIFIER FIELDS id")
+        spark.sql(
+            f"INSERT INTO {table} VALUES (1, 'a', CAST('-0.0' AS DOUBLE), named_struct('f', CAST('-0.0' AS DOUBLE)))"
+        )
+
+        # Non-float projection still eliminates DISTINCT.
+        assert not _has_aggregate_exec(spark.sql(f"SELECT DISTINCT id, val FROM {table}"))
+
+        # Top-level and nested float outputs retain DISTINCT so -0.0 normalizes to 0.0.
+        q_float = spark.sql(f"SELECT id, CAST(f AS STRING) AS fs FROM (SELECT DISTINCT id, f FROM {table})")
+        assert _has_aggregate_exec(q_float)
+        assert [(r.id, r.fs) for r in q_float.collect()] == [(1, "0.0")]
+
+        q_nested = spark.sql(
+            f"SELECT id, CAST(nested.f AS STRING) AS fs FROM (SELECT DISTINCT id, nested FROM {table})"
+        )
+        assert _has_aggregate_exec(q_nested)
+        assert [(r.id, r.fs) for r in q_nested.collect()] == [(1, "0.0")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

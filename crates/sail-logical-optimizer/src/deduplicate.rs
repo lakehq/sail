@@ -142,12 +142,20 @@ fn preserve_grouping_key(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> 
 /// Removes `DISTINCT` when any single-valued non-empty key subset of the output
 /// schema already guarantees unique rows across NULLs (for example a relied-upon
 /// primary key projected alongside payload columns).
+///
+/// Outputs containing floating-point leaves retain `DISTINCT` so grouping still
+/// normalizes `-0.0` to `+0.0`.
 fn eliminate_redundant_distinct(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     let LogicalPlan::Distinct(Distinct::All(input)) = plan else {
         return Ok(Transformed::no(plan));
     };
     let field_count = input.schema().fields().len();
     if field_count > 0
+        && !input
+            .schema()
+            .fields()
+            .iter()
+            .any(|field| contains_float(field.data_type()))
         && input.schema().functional_dependencies().iter().any(|dep| {
             dep.mode == Dependency::Single
                 && dep.is_valid_across_nulls(input.schema())
@@ -915,6 +923,28 @@ mod tests {
             .distinct()?
             .build()?;
         assert_eq!(aggregate_count(&rewrite(nullable)?.data)?, 1);
+
+        // Outputs containing floating-point leaves retain DISTINCT to preserve -0.0 normalization.
+        let float_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("f", DataType::Float64, true),
+            Field::new(
+                "nested",
+                DataType::Struct(vec![Field::new("x", DataType::Float32, true)].into()),
+                true,
+            ),
+        ]));
+        let float_pk = Arc::new(ConstrainedTable {
+            schema: float_schema,
+            constraints: Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]),
+        });
+        for cols in [vec![col("id"), col("f")], vec![col("id"), col("nested")]] {
+            let plan = LogicalPlanBuilder::scan("t", float_pk.clone(), None)?
+                .project(cols)?
+                .distinct()?
+                .build()?;
+            assert_eq!(aggregate_count(&rewrite(plan)?.data)?, 1);
+        }
         Ok(())
     }
 }

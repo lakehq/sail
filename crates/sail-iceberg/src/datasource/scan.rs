@@ -102,6 +102,9 @@ fn identifier_constraints(schema: &Schema, rely: bool) -> Constraints {
                         crate::spec::types::PrimitiveType::Float
                             | crate::spec::types::PrimitiveType::Double
                             | crate::spec::types::PrimitiveType::Unknown
+                            | crate::spec::types::PrimitiveType::Variant
+                            | crate::spec::types::PrimitiveType::Geometry { .. }
+                            | crate::spec::types::PrimitiveType::Geography { .. }
                     )
             )
         {
@@ -3325,24 +3328,29 @@ mod tests {
         .with_identifier_fields_rely(true);
         assert!(nested_scan.constraints().is_none());
 
-        // Deserialized schema with an invalid optional identifier field must not expose PK.
-        let invalid_schema: Schema = serde_json::from_value(serde_json::json!({
-            "type": "struct",
-            "schema-id": 0,
-            "fields": [
-                {"id": 1, "name": "opt_id", "required": false, "type": "int"}
-            ],
-            "identifier-field-ids": [1]
-        }))
-        .map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))?;
-        let invalid_scan = IcebergScan::new_empty(
-            "file:///tmp/rely-invalid/",
-            invalid_schema,
-            vec![PartitionSpec::unpartitioned_spec()],
-            0,
-        )?
-        .with_identifier_fields_rely(true);
-        assert!(invalid_scan.constraints().is_none());
+        // Deserialized schemas with unsupported identifier field types or optionality must not expose PK.
+        for field_spec in [
+            serde_json::json!({"id": 1, "name": "opt_id", "required": false, "type": "int"}),
+            serde_json::json!({"id": 1, "name": "v_id", "required": true, "type": "variant"}),
+            serde_json::json!({"id": 1, "name": "geom_id", "required": true, "type": "geometry"}),
+            serde_json::json!({"id": 1, "name": "geog_id", "required": true, "type": "geography"}),
+        ] {
+            let invalid_schema: Schema = serde_json::from_value(serde_json::json!({
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [field_spec],
+                "identifier-field-ids": [1]
+            }))
+            .map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))?;
+            let invalid_scan = IcebergScan::new_empty(
+                "file:///tmp/rely-invalid/",
+                invalid_schema,
+                vec![PartitionSpec::unpartitioned_spec()],
+                0,
+            )?
+            .with_identifier_fields_rely(true);
+            assert!(invalid_scan.constraints().is_none());
+        }
         Ok(())
     }
 }
