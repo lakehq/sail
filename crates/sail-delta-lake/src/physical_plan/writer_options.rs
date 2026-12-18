@@ -2,13 +2,17 @@
 
 use std::collections::HashMap;
 
+use datafusion_common::{Result, plan_err};
+use parquet::file::properties::WriterVersion;
 use sail_common_datafusion::catalog::CatalogTableColumnIdentity;
 use sail_common_datafusion::datasource::{
     MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, RowLevelCommand,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::options::PARQUET_WRITER_VERSION;
 use crate::options::r#gen::DeltaWriteOptions;
+use crate::spec::TableProperties;
 
 /// Options for the Delta Lake writer execution plan.
 ///
@@ -18,6 +22,12 @@ use crate::options::r#gen::DeltaWriteOptions;
 pub struct DeltaWriterExecOptions {
     pub target_file_size: u64,
     pub write_batch_size: std::num::NonZeroUsize,
+    #[serde(default)]
+    pub parquet_writer_version: Option<String>,
+    #[serde(default)]
+    pub session_parquet_writer_version: Option<String>,
+    #[serde(default)]
+    pub session_string_prefix_length: Option<String>,
     pub merge_schema: bool,
     pub change_data: bool,
     /// The planner added row-level operation tags or source counts to the input.
@@ -62,6 +72,9 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
         Self {
             target_file_size: options.target_file_size,
             write_batch_size: options.write_batch_size,
+            parquet_writer_version: options.parquet_writer_version,
+            session_parquet_writer_version: options.session_parquet_writer_version,
+            session_string_prefix_length: options.session_string_prefix_length,
             merge_schema: options.merge_schema,
             change_data: false,
             row_level_command: None,
@@ -85,6 +98,30 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
 }
 
 impl DeltaWriterExecOptions {
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/scala/org/apache/spark/sql/delta/util/TableParquetVersionOption.scala#L31-L61
+    pub(super) fn writer_version(&self, properties: &TableProperties) -> Result<WriterVersion> {
+        let explicit = self
+            .parquet_writer_version
+            .as_ref()
+            .or_else(|| properties.unknown_properties.get(PARQUET_WRITER_VERSION));
+        if explicit.is_none()
+            && let Some(version) = properties.parquet_format_version
+        {
+            return Ok(version);
+        }
+        match explicit
+            .or(self.session_parquet_writer_version.as_ref())
+            .map(String::as_str)
+        {
+            None | Some("v1" | "PARQUET_1_0") => Ok(WriterVersion::PARQUET_1_0),
+            Some("v2" | "PARQUET_2_0") => Ok(WriterVersion::PARQUET_2_0),
+            Some(value) => plan_err!("Invalid {PARQUET_WRITER_VERSION}: {value}"),
+        }
+    }
+    // SPDX-SnippetEnd
+
     pub(super) fn is_metric_column(&self, name: &str) -> bool {
         match name {
             OPERATION_COLUMN => {

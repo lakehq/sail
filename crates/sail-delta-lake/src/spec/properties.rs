@@ -9,6 +9,7 @@ use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::time::Duration;
 
+use parquet::file::properties::WriterVersion;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::domain_metadata::{
@@ -142,6 +143,8 @@ pub struct TableProperties {
     pub column_mapping_mode: Option<ColumnMappingMode>,
     pub data_skipping_num_indexed_cols: Option<DataSkippingNumIndexedCols>,
     pub data_skipping_stats_columns: Option<Vec<ColumnName>>,
+    pub data_skipping_string_prefix_length: Option<usize>,
+    pub parquet_format_version: Option<WriterVersion>,
     pub deleted_file_retention_duration: Option<Duration>,
     pub set_transaction_retention_duration: Option<Duration>,
     pub isolation_level: Option<IsolationLevel>,
@@ -448,6 +451,8 @@ pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str>
         | "column_mapping_mode"
         | "columnmappingmode"
         | "column_mapping" => Some("delta.columnMapping.mode"),
+        "delta.parquet.format.version" => Some("delta.parquet.format.version"),
+        "delta.dataskippingstringprefixlength" => Some("delta.dataSkippingStringPrefixLength"),
         "delta.dataskippingnumindexedcols"
         | "data_skipping_num_indexed_cols"
         | "dataskippingnumindexedcols" => Some("delta.dataSkippingNumIndexedCols"),
@@ -547,11 +552,13 @@ fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> Del
         // Delta Spark parses these settings as signed 32-bit integers, including
         // during post-commit checkpointing. Keep snapshot parsing permissive for
         // existing tables, but do not publish values that Spark cannot consume.
-        "delta.checkpointInterval" | "delta.dataSkippingNumIndexedCols" => {
-            let minimum = if key == "delta.checkpointInterval" {
-                1
-            } else {
-                -1
+        "delta.checkpointInterval"
+        | "delta.dataSkippingNumIndexedCols"
+        | "delta.dataSkippingStringPrefixLength" => {
+            let minimum = match key {
+                "delta.checkpointInterval" => 1,
+                "delta.dataSkippingNumIndexedCols" => -1,
+                _ => 0,
             };
             if value.parse::<i32>().is_ok_and(|n| n >= minimum) {
                 Ok(())
@@ -604,6 +611,7 @@ fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> Del
                 DeltaTableError::generic(format!("invalid value for {key}: expected integer"))
             })
         }
+        "delta.parquet.format.version" => parquet_format_version(value).map(|_| ()),
         "delta.columnMapping.mode" => ColumnMappingMode::try_from(value).map(|_| ()),
         "delta.dataSkippingStatsColumns" => ColumnName::parse_column_name_list(value).map(|_| ()),
         "delta.deletedFileRetentionDuration"
@@ -673,6 +681,13 @@ fn try_parse_table_property(props: &mut TableProperties, key: &str, value: &str)
         }
         "delta.columnMapping.mode" => {
             props.column_mapping_mode = ColumnMappingMode::try_from(value).ok()
+        }
+        "delta.parquet.format.version" => {
+            props.parquet_format_version = Some(parquet_format_version(value).ok()?)
+        }
+        "delta.dataSkippingStringPrefixLength" => {
+            props.data_skipping_string_prefix_length =
+                Some(usize::try_from(value.parse::<i32>().ok()?).ok()?)
         }
         "delta.dataSkippingNumIndexedCols" => {
             props.data_skipping_num_indexed_cols = DataSkippingNumIndexedCols::try_from(value).ok()
@@ -792,6 +807,58 @@ pub(crate) fn parse_interval(s: &str) -> Option<Duration> {
 }
 // SPDX-SnippetEnd
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/java/org/apache/spark/sql/delta/util/ParquetFormatVersion.java#L51-L75
+fn parquet_format_version(value: &str) -> DeltaResult<WriterVersion> {
+    let invalid = || {
+        DeltaTableError::generic(format!(
+            "invalid delta.parquet.format.version: {value}; expected a three-part version >= 1.0.0"
+        ))
+    };
+    let mut parts = value.splitn(3, '.');
+    let number = |part: &str| {
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        part.parse::<i32>().map_err(|_| invalid())
+    };
+    let major = number(parts.next().ok_or_else(invalid)?)?;
+    let minor = number(parts.next().ok_or_else(invalid)?)?;
+    let rest = parts.next().ok_or_else(invalid)?;
+    let (patch, suffix) = rest.split_at(
+        rest.find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len()),
+    );
+    // Parquet's build metadata matches Java regex .* and has no version precedence.
+    let suffix = if let Some((suffix, build)) = suffix.split_once('+') {
+        if build.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+            return Err(invalid());
+        }
+        suffix
+    } else {
+        suffix
+    };
+    // parquet-java parses every numeric prerelease identifier as a signed Int,
+    // even when the major/minor/patch alone determine the writer version.
+    if let Some((_, prerelease)) = suffix.split_once('-') {
+        for id in prerelease.split('.') {
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                id.parse::<i32>().map_err(|_| invalid())?;
+            }
+        }
+    }
+    let version = (major, minor, number(patch)?, suffix.is_empty());
+    if version >= (2, 12, 0, true) {
+        Ok(WriterVersion::PARQUET_2_0)
+    } else if version >= (1, 0, 0, true) {
+        Ok(WriterVersion::PARQUET_1_0)
+    } else {
+        Err(invalid())
+    }
+}
+// SPDX-SnippetEnd
+
 /// Resolve the effective `DataSkippingNumIndexedCols` for a given table configuration.
 pub fn resolve_data_skipping_num_indexed_cols(
     props: &TableProperties,
@@ -804,6 +871,33 @@ pub fn resolve_data_skipping_num_indexed_cols(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parquet_prerelease_identifiers_follow_java_integer_limits() -> DeltaResult<()> {
+        for invalid in [
+            "2.12.0-2147483648",
+            "2.12.1-rc.2147483648+build",
+            "2.12.0rc-1.2147483648",
+            "2.12.0+build\n",
+        ] {
+            assert!(parquet_format_version(invalid).is_err(), "{invalid:?}");
+        }
+        for prerelease in [
+            "2.12.0-2147483647",
+            "2.12.0-a2147483648",
+            "2.12.0-1+build.2147483648",
+        ] {
+            assert_eq!(
+                parquet_format_version(prerelease)?,
+                WriterVersion::PARQUET_1_0
+            );
+        }
+        assert_eq!(
+            parquet_format_version("2.12.0+build-2147483648")?,
+            WriterVersion::PARQUET_2_0
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_checkpoint_interval_default_is_ten() {
