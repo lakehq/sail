@@ -56,6 +56,8 @@ pub struct RowLevelWriteInfo {
     pub deletion_vector_plan: Option<Arc<dyn ExecutionPlan>>,
     /// How rows in `deletion_vector_plan` map to UPDATE and DELETE invalidations.
     pub deletion_vector_operation_mode: Option<DeletionVectorRowOperationMode>,
+    /// Whether a MERGE statement includes any `WHEN NOT MATCHED ... THEN INSERT` clauses.
+    pub has_insert_actions: bool,
     pub with_schema_evolution: bool,
     /// Commit operation metadata.
     pub operation: Option<DeltaOperation>,
@@ -252,7 +254,13 @@ pub async fn build_merge_plan_mor(
         expanded
     };
 
-    assemble_row_level_mor_plan(ctx, merge_info, writer_input).await
+    let writes_parquet = merge_info.has_insert_actions
+        || has_update_actions
+        || merge_info.change_data_plan.is_some()
+        || merge_info.change_data_preimage.is_some()
+        || merge_info.deletion_vector_plan.is_none();
+
+    assemble_row_level_mor_plan(ctx, merge_info, writer_input, writes_parquet).await
 }
 
 /// Assemble a row-level Merge-on-Read commit from changed data rows and row-index deletes.
@@ -260,6 +268,7 @@ pub(crate) async fn assemble_row_level_mor_plan(
     ctx: &PlannerContext<'_>,
     row_level_info: RowLevelWriteInfo,
     writer_input: Arc<dyn ExecutionPlan>,
+    writes_parquet: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let table = ctx.open_table().await?;
     let snapshot_state = table
@@ -280,7 +289,11 @@ pub(crate) async fn assemble_row_level_mor_plan(
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let partition_columns = snapshot_state.metadata().partition_columns().clone();
 
-    let mut options = DeltaWriterExecOptions::try_from(ctx.options().clone())?;
+    let mut options = if writes_parquet {
+        DeltaWriterExecOptions::try_from(ctx.options().clone())?
+    } else {
+        DeltaWriterExecOptions::for_metadata_only(ctx.options().clone())
+    };
     if row_level_info.with_schema_evolution {
         options.merge_schema = true;
     }

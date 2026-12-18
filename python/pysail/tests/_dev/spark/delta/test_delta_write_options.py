@@ -12,7 +12,7 @@ import pyspark.sql.functions as F  # noqa: N812
 import pytest
 from pyspark.sql.types import Row
 
-from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 from pysail.tests._dev.spark.delta.utils import _active_files, _effective, _settings, _table_name, _tree
 
 
@@ -1056,9 +1056,11 @@ def test_delta_compression_and_max_records_spark_interop(delta_jvm_spark, spark,
 def test_delta_non_writing_paths_ignore_session_parquet_write_configs(spark, tmp_path, session_conf, error_pattern):
     part_tbl = _table_name("delta_nonwrite_part")
     dv_tbl = _table_name("delta_nonwrite_dv")
+    dv_cdf_tbl = _table_name("delta_nonwrite_dv_cdf")
     cow_tbl = _table_name("delta_nonwrite_cow")
     part_path = tmp_path / "part_tbl"
     dv_path = tmp_path / "dv_tbl"
+    dv_cdf_path = tmp_path / "dv_cdf_tbl"
     cow_path = tmp_path / "cow_tbl"
 
     spark.sql(
@@ -1071,6 +1073,11 @@ def test_delta_non_writing_paths_ignore_session_parquet_write_configs(spark, tmp
         f"TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
     ).collect()
     spark.sql(
+        f"CREATE TABLE {dv_cdf_tbl} (id BIGINT, v STRING) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(dv_cdf_path))}' "
+        f"TBLPROPERTIES ('delta.enableDeletionVectors' = 'true', 'delta.enableChangeDataFeed' = 'true')"
+    ).collect()
+    spark.sql(
         f"CREATE TABLE {cow_tbl} (id BIGINT, v STRING) USING DELTA "
         f"LOCATION '{escape_sql_string_literal(str(cow_path))}'"
     ).collect()
@@ -1078,6 +1085,7 @@ def test_delta_non_writing_paths_ignore_session_parquet_write_configs(spark, tmp
     try:
         spark.sql(f"INSERT INTO {part_tbl} SELECT id, cast(id % 2 as string) FROM range(10)").collect()  # noqa: S608
         spark.sql(f"INSERT INTO {dv_tbl} SELECT id, 'a' FROM range(10)").collect()  # noqa: S608
+        spark.sql(f"INSERT INTO {dv_cdf_tbl} SELECT id, 'a' FROM range(10)").collect()  # noqa: S608
         spark.sql(f"INSERT INTO {cow_tbl} SELECT id, 'a' FROM range(10)").collect()  # noqa: S608
 
         with _settings(spark, **session_conf):
@@ -1099,9 +1107,60 @@ def test_delta_non_writing_paths_ignore_session_parquet_write_configs(spark, tmp
             spark.sql(f"DELETE FROM {dv_tbl} WHERE id < 3").collect()  # noqa: S608
             assert sorted(r.id for r in spark.table(dv_tbl).collect()) == list(range(3, 10))
 
-            # 5. mode("ignore") on an existing table is a no-op and succeeds.
+            # 5. Deletion-only Merge-on-Read MERGE with CDF disabled writes only deletion vectors.
+            dv_files_before = sorted(add.path for add in _active_files(dv_path))
+            spark.sql(
+                f"MERGE INTO {dv_tbl} t USING (SELECT id FROM range(3, 5)) s ON t.id = s.id "  # noqa: S608
+                f"WHEN MATCHED THEN DELETE"
+            ).collect()
+            assert sorted(r.id for r in spark.table(dv_tbl).collect()) == list(range(5, 10))
+            assert sorted(add.path for add in _active_files(dv_path)) == dv_files_before
+
+            spark.sql(
+                f"MERGE INTO {dv_tbl} t USING (SELECT id FROM range(5, 8)) s ON t.id = s.id "  # noqa: S608
+                f"WHEN NOT MATCHED BY SOURCE THEN DELETE"
+            ).collect()
+            assert sorted(r.id for r in spark.table(dv_tbl).collect()) == [5, 6, 7]
+            assert sorted(add.path for add in _active_files(dv_path)) == dv_files_before
+
+            # 6. Schema-only Delta path DDL succeeds without writing Parquet files.
+            ddl_path = tmp_path / "ddl_create_path"
+            ddl_ifne_path = tmp_path / "ddl_ifne_path"
+            ddl_like_path = tmp_path / "ddl_like_path"
+            spark.sql(
+                f"CREATE TABLE delta.`{escape_sql_identifier(str(ddl_path))}` (id BIGINT, v STRING) USING DELTA"
+            ).collect()
+            assert _active_files(ddl_path) == []
+            assert spark.read.format("delta").load(str(ddl_path)).columns == ["id", "v"]
+            assert spark.read.format("delta").load(str(ddl_path)).count() == 0
+
+            spark.sql(
+                f"CREATE TABLE IF NOT EXISTS delta.`{escape_sql_identifier(str(ddl_ifne_path))}` "
+                f"(id BIGINT, v STRING) USING DELTA"
+            ).collect()
+            spark.sql(
+                f"CREATE TABLE IF NOT EXISTS delta.`{escape_sql_identifier(str(ddl_ifne_path))}` "
+                f"(id BIGINT, v STRING) USING DELTA"
+            ).collect()
+            assert _active_files(ddl_ifne_path) == []
+            assert spark.read.format("delta").load(str(ddl_ifne_path)).columns == ["id", "v"]
+
+            spark.sql(
+                f"CREATE TABLE delta.`{escape_sql_identifier(str(ddl_like_path))}` LIKE {dv_tbl} USING DELTA"
+            ).collect()
+            assert _active_files(ddl_like_path) == []
+            assert spark.read.format("delta").load(str(ddl_like_path)).columns == ["id", "v"]
+
+            spark.sql(
+                f"REPLACE TABLE delta.`{escape_sql_identifier(str(ddl_path))}` "
+                f"(id BIGINT, v STRING, extra INT) USING DELTA"
+            ).collect()
+            assert _active_files(ddl_path) == []
+            assert spark.read.format("delta").load(str(ddl_path)).columns == ["id", "v", "extra"]
+
+            # 7. mode("ignore") on an existing table is a no-op and succeeds.
             spark.range(3).selectExpr("id", "'ignored' AS v").write.format("delta").mode("ignore").save(str(dv_path))
-            assert sorted(r.id for r in spark.table(dv_tbl).collect()) == list(range(3, 10))
+            assert sorted(r.id for r in spark.table(dv_tbl).collect()) == [5, 6, 7]
 
             # mode("error") on an existing table fails with table-exists rather than a session write-option error.
             with pytest.raises(Exception, match=r"(?i)already exists"):
@@ -1122,8 +1181,9 @@ def test_delta_non_writing_paths_ignore_session_parquet_write_configs(spark, tmp
             if "spark.sql.files.maxRecordsPerFile" in session_conf:
                 assert sorted(rows for _, rows, _, _, _ in ov_info) == [1, 3, 3]
 
-            # Actual Parquet writes (including 0-row DataFrame writes, mode("ignore") on a
-            # non-existent path, and non-partition-only CoW DELETE) fail cleanly and atomically.
+            # Actual Parquet writes (including 0-row DataFrame writes, 0-row CTAS, mode("ignore") on a
+            # non-existent path, non-partition-only CoW DELETE, CoW MERGE, MoR MERGE with INSERT/UPDATE
+            # or CDF enabled, and MoR UPDATE) fail cleanly and atomically.
             new_path = tmp_path / "actual_write_fails"
             with pytest.raises(Exception, match=error_pattern):
                 spark.range(3).write.format("delta").save(str(new_path))
@@ -1134,6 +1194,14 @@ def test_delta_non_writing_paths_ignore_session_parquet_write_configs(spark, tmp
                 spark.range(0).write.format("delta").save(str(empty_path))
             assert not _tree(empty_path)
 
+            ctas_empty_path = tmp_path / "ctas_empty_fails"
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(
+                    f"CREATE TABLE delta.`{escape_sql_identifier(str(ctas_empty_path))}` "  # noqa: S608
+                    f"USING DELTA AS SELECT id FROM range(0)"
+                ).collect()
+            assert not _tree(ctas_empty_path)
+
             ignore_new_path = tmp_path / "ignore_new_fails"
             with pytest.raises(Exception, match=error_pattern):
                 spark.range(3).write.format("delta").mode("ignore").save(str(ignore_new_path))
@@ -1143,7 +1211,39 @@ def test_delta_non_writing_paths_ignore_session_parquet_write_configs(spark, tmp
                 spark.sql(f"DELETE FROM {cow_tbl} WHERE id < 3").collect()  # noqa: S608
             assert spark.table(cow_tbl).count() == 10
 
-            # Explicit invalid write options remain eagerly rejected even on mode("ignore") no-ops.
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(
+                    f"MERGE INTO {cow_tbl} t USING (SELECT id FROM range(2)) s ON t.id = s.id "  # noqa: S608
+                    f"WHEN MATCHED THEN DELETE"
+                ).collect()
+            assert spark.table(cow_tbl).count() == 10
+
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(
+                    f"MERGE INTO {dv_tbl} t USING (SELECT id, 'x' AS v FROM range(5, 6)) s ON t.id = s.id "  # noqa: S608
+                    f"WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)"
+                ).collect()
+            assert sorted(r.id for r in spark.table(dv_tbl).collect()) == [5, 6, 7]
+
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(
+                    f"MERGE INTO {dv_tbl} t USING (SELECT id, 'u' AS v FROM range(5, 6)) s ON t.id = s.id "  # noqa: S608
+                    f"WHEN MATCHED THEN UPDATE SET v = s.v"
+                ).collect()
+            assert sorted((r.id, r.v) for r in spark.table(dv_tbl).collect()) == [(5, "a"), (6, "a"), (7, "a")]
+
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(
+                    f"MERGE INTO {dv_cdf_tbl} t USING (SELECT id FROM range(2)) s ON t.id = s.id "  # noqa: S608
+                    f"WHEN MATCHED THEN DELETE"
+                ).collect()
+            assert spark.table(dv_cdf_tbl).count() == 10
+
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(f"UPDATE {dv_tbl} SET v = 'u' WHERE id = 5").collect()  # noqa: S608
+            assert sorted((r.id, r.v) for r in spark.table(dv_tbl).collect()) == [(5, "a"), (6, "a"), (7, "a")]
+
+            # Explicit invalid write options remain eagerly rejected even on no-op or schema-only DDL paths.
             with pytest.raises(Exception, match=r"(?i)compression|invalid option"):
                 (
                     spark.range(3)
@@ -1153,7 +1253,15 @@ def test_delta_non_writing_paths_ignore_session_parquet_write_configs(spark, tmp
                     .option("compression", "lzo")
                     .save(str(dv_path))
                 )
+            bad_ddl_path = tmp_path / "bad_opt_ddl"
+            with pytest.raises(Exception, match=r"(?i)compression|invalid option"):
+                spark.sql(
+                    f"CREATE TABLE delta.`{escape_sql_identifier(str(bad_ddl_path))}` (id BIGINT) "
+                    f"USING DELTA OPTIONS ('compression' = 'lzo')"
+                ).collect()
+            assert not _tree(bad_ddl_path)
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {part_tbl}").collect()
         spark.sql(f"DROP TABLE IF EXISTS {dv_tbl}").collect()
+        spark.sql(f"DROP TABLE IF EXISTS {dv_cdf_tbl}").collect()
         spark.sql(f"DROP TABLE IF EXISTS {cow_tbl}").collect()

@@ -65,6 +65,8 @@ pub struct DeltaPlannerConfig {
     pub staged_create: Option<DeltaStagedCreate>,
     /// Whether the statement read its own target table at the current snapshot.
     pub reads_target_table: bool,
+    /// Whether this write is schema-only DDL that commits metadata without writing Parquet files.
+    pub metadata_only: bool,
 }
 
 impl DeltaPlannerConfig {
@@ -97,6 +99,7 @@ impl DeltaPlannerConfig {
             create_actions: None,
             staged_create: None,
             reads_target_table: false,
+            metadata_only: false,
         }
     }
 
@@ -177,6 +180,11 @@ impl DeltaPlannerConfig {
         self
     }
 
+    pub fn with_metadata_only(mut self, metadata_only: bool) -> Self {
+        self.metadata_only = metadata_only;
+        self
+    }
+
     pub fn with_table_definition_replace(
         mut self,
         table_definition_replace: Option<TableDefinitionReplace>,
@@ -218,6 +226,20 @@ impl<'a> PlannerContext<'a> {
 
     pub fn options(&self) -> &DeltaWriteOptions {
         &self.config.options
+    }
+
+    pub fn metadata_only(&self) -> bool {
+        self.config.metadata_only
+    }
+
+    pub fn writer_options(&self) -> Result<DeltaWriterExecOptions> {
+        if self.metadata_only() {
+            Ok(DeltaWriterExecOptions::for_metadata_only(
+                self.options().clone(),
+            ))
+        } else {
+            DeltaWriterExecOptions::try_from(self.options().clone())
+        }
     }
 
     pub fn partition_columns(&self) -> &[String] {
@@ -323,7 +345,8 @@ impl<'a> PlannerContext<'a> {
         operation_override: Option<crate::spec::DeltaOperation>,
         change_data_row_tags: bool,
     ) -> Result<DeltaWriteContext> {
-        let mut options = DeltaWriterExecOptions::try_from(self.options().clone())?
+        let mut options = self
+            .writer_options()?
             .with_generation_expressions(self.generation_expressions().clone())
             .with_default_expressions(self.default_expressions().clone())
             .with_target_nullability(self.target_nullability().clone())

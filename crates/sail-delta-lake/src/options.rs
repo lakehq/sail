@@ -414,6 +414,7 @@ mod tests {
             identity_columns_to_track: vec![],
             delta_append_predicate: None,
             sql_insert: false,
+            metadata_only: false,
             mode: SinkMode::OverwriteIf {
                 condition: Box::new(ExprWithSource::new(col("p").eq(lit(1)), None)),
             },

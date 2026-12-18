@@ -151,6 +151,7 @@ impl DataSource for IcebergLakeSource {
             delta_append_predicate: _,
             input,
             sql_insert,
+            metadata_only: _,
             mode,
             partition_by,
             bucket_by,

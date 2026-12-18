@@ -186,6 +186,7 @@ impl DataSource for DeltaLakeSource {
             identity_columns_to_track,
             delta_append_predicate,
             sql_insert,
+            metadata_only,
             mode,
             partition_by,
             bucket_by,
@@ -272,6 +273,7 @@ impl DataSource for DeltaLakeSource {
                     } else {
                         CommandOutput::Count
                     },
+                    metadata_only,
                     path,
                     mode,
                     partition_by,
@@ -754,6 +756,8 @@ pub struct DeltaWriteNodeOptions {
     pub append_predicate: Option<DeltaAppendPredicate>,
     pub identity_columns_to_track: Vec<String>,
     pub output: CommandOutput,
+    #[educe(Debug(ignore))]
+    pub metadata_only: bool,
     pub path: String,
     pub mode: SinkMode,
     pub partition_by: Vec<CatalogPartitionField>,
@@ -812,6 +816,9 @@ impl UserDefinedLogicalNodeCore for DeltaWriteNode {
         if let Some(check) = &self.options.replace_where_check {
             write!(f, ", check={check}")?;
         }
+        if self.options.metadata_only {
+            write!(f, ", metadata_only=true")?;
+        }
         Ok(())
     }
 
@@ -836,6 +843,7 @@ pub(crate) async fn plan_delta_write(
         append_predicate,
         identity_columns_to_track,
         output,
+        metadata_only,
         path,
         mode,
         partition_by,
@@ -1615,6 +1623,7 @@ pub(crate) async fn plan_delta_write(
         table_exists,
     )
     .with_output(output)
+    .with_metadata_only(metadata_only)
     .with_cluster_by(cluster_by)
     .with_generation_expressions(extract_generation_expressions(Some(logical_schema)))
     .with_default_expressions(extract_default_expressions(Some(logical_schema)))

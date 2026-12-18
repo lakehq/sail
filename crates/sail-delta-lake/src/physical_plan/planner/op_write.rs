@@ -79,7 +79,7 @@ async fn build_full_overwrite_plan(
     let writer: Arc<dyn ExecutionPlan> = Arc::new(DeltaWriterExec::new(
         plan,
         ctx.table_url().clone(),
-        DeltaWriterExecOptions::try_from(ctx.options().clone())?
+        ctx.writer_options()?
             .with_generation_expressions(ctx.generation_expressions().clone())
             .with_identity_columns(ctx.identity_columns().clone()),
         ctx.metadata_configuration().clone(),
