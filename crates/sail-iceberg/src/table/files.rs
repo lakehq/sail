@@ -228,6 +228,7 @@ pub(crate) async fn collect_live_files<T: Send>(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn collect_live_files_for_snapshot<T: Send>(
     store: &StoreContext,
     metadata: &TableMetadata,
@@ -241,6 +242,23 @@ pub(crate) async fn collect_live_files_for_snapshot<T: Send>(
         SnapshotScope::Snapshot(snapshot_id),
         concurrency,
         |entry| select(entry.data_file),
+    )
+    .await
+}
+
+pub(crate) async fn collect_live_entries_for_snapshot<T: Send>(
+    store: &StoreContext,
+    metadata: &TableMetadata,
+    snapshot_id: i64,
+    concurrency: usize,
+    select: impl Fn(ManifestEntry) -> Result<Option<T>> + Sync,
+) -> Result<Vec<T>> {
+    collect_live_entries_with_scope(
+        store,
+        metadata,
+        SnapshotScope::Snapshot(snapshot_id),
+        concurrency,
+        select,
     )
     .await
 }

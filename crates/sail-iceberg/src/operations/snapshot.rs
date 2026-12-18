@@ -1249,26 +1249,28 @@ impl<'a> SnapshotProducer<'a> {
             + removed_position_deletes.deletion_vectors
             + removed_position_deletes.equality_delete_files;
         if removed_delete_files > 0 {
-            summary = summary
-                .with_property(
-                    summary_properties::REMOVED_DELETE_FILES,
-                    removed_delete_files.to_string(),
-                )
-                .with_property(
-                    summary_properties::REMOVED_POSITION_DELETES,
-                    removed_position_deletes.positions.to_string(),
-                );
+            summary = summary.with_property(
+                summary_properties::REMOVED_DELETE_FILES,
+                removed_delete_files.to_string(),
+            );
+        }
+        if removed_position_deletes.positions > 0 {
+            summary = summary.with_property(
+                summary_properties::REMOVED_POSITION_DELETES,
+                removed_position_deletes.positions.to_string(),
+            );
         }
         if removed_position_deletes.equality_delete_files > 0 {
-            summary = summary
-                .with_property(
-                    summary_properties::REMOVED_EQUALITY_DELETE_FILES,
-                    removed_position_deletes.equality_delete_files.to_string(),
-                )
-                .with_property(
-                    summary_properties::REMOVED_EQUALITY_DELETES,
-                    removed_position_deletes.equality_deletes.to_string(),
-                );
+            summary = summary.with_property(
+                summary_properties::REMOVED_EQUALITY_DELETE_FILES,
+                removed_position_deletes.equality_delete_files.to_string(),
+            );
+        }
+        if removed_position_deletes.equality_deletes > 0 {
+            summary = summary.with_property(
+                summary_properties::REMOVED_EQUALITY_DELETES,
+                removed_position_deletes.equality_deletes.to_string(),
+            );
         }
         if removed_position_deletes.position_delete_files > 0 {
             summary = summary.with_property(

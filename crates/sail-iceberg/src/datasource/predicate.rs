@@ -32,7 +32,7 @@ impl Truth {
     pub(crate) fn may_match(self) -> bool {
         self.0 & 1 != 0
     }
-    fn all_match(self) -> bool {
+    pub(crate) fn all_match(self) -> bool {
         self == Self::TRUE
     }
 
