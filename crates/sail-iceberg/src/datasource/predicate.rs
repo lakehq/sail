@@ -7,6 +7,7 @@ use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::functions::math::nans::IsNanFunc;
 use datafusion::functions::string::starts_with::StartsWithFunc;
 use datafusion_common::ScalarValue;
+use datafusion_expr::utils::split_binary;
 use datafusion_expr::{BinaryExpr, Expr, Operator};
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
@@ -119,16 +120,18 @@ impl Predicate {
             Expr::Alias(alias) => Self::new(schema, &alias.expr),
             Expr::Literal(ScalarValue::Boolean(value), _) => Self::Constant(*value),
             Expr::Literal(value, _) if value.is_null() => Self::Constant(None),
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: Operator::And,
-                right,
-            }) => Self::And(vec![Self::new(schema, left), Self::new(schema, right)]),
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: Operator::Or,
-                right,
-            }) => Self::Or(vec![Self::new(schema, left), Self::new(schema, right)]),
+            Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or) => {
+                // Keep associative chains shallow when sending filters to workers.
+                let predicates = split_binary(expr, binary.op)
+                    .into_iter()
+                    .map(|child| Self::new(schema, child))
+                    .collect();
+                if binary.op == Operator::And {
+                    Self::And(predicates)
+                } else {
+                    Self::Or(predicates)
+                }
+            }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
                 let (field, scalar, op) = if let (Some(field), Expr::Literal(value, _)) =
                     (source_field(schema, left), right.as_ref())
@@ -515,7 +518,7 @@ fn source_field<'a>(
                     Type::Primitive(PrimitiveType::String),
                     DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
                 ) => Some(field),
-                (Type::Primitive(PrimitiveType::Int), DataType::Int64)
+                (Type::Primitive(PrimitiveType::Int), DataType::Int64 | DataType::Float64)
                 | (Type::Primitive(PrimitiveType::Float), DataType::Float64) => Some(field),
                 (
                     Type::Primitive(PrimitiveType::Decimal { precision, scale }),
@@ -558,6 +561,16 @@ fn predicate_scalar_to_literal(
             i32::try_from(*value)
                 .map(PrimitiveLiteral::Int)
                 .map_err(|_| format!("Int64 literal {value} overflows Iceberg int"))
+        }
+        (Type::Primitive(PrimitiveType::Int), ScalarValue::Float64(Some(value))) => {
+            let narrowed = *value as i32;
+            if f64::from(narrowed).to_bits() == value.to_bits() {
+                Ok(PrimitiveLiteral::Int(narrowed))
+            } else {
+                Err(format!(
+                    "Float64 literal {value} cannot be represented exactly as Iceberg int"
+                ))
+            }
         }
         (Type::Primitive(PrimitiveType::Float), ScalarValue::Float64(Some(value))) => {
             if value.is_nan() {
@@ -1541,6 +1554,35 @@ mod tests {
     }
 
     #[test]
+    fn long_mixed_overwrite_filter_round_trips() {
+        use crate::operations::conflict::OverwriteFilter;
+
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::optional(1, "i", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .expect("schema");
+        let disjunction = (1..80).fold(col("i").eq(lit(0)), |expr, i| expr.or(col("i").eq(lit(i))));
+        let expr = (1..80).fold(disjunction, |expr, i| expr.and(col("i").not_eq(lit(i))));
+        let predicate = Predicate::new(&schema, &expr);
+        for (value, expected) in [(0, Truth::TRUE), (1, Truth::FALSE), (80, Truth::FALSE)] {
+            let literal = Literal::Primitive(PrimitiveLiteral::Int(value));
+            let domain = Domain::value(Some(&literal));
+            assert_eq!(
+                predicate.evaluate(&|_, ty, op, _| domain.evaluate(op, ty)),
+                expected
+            );
+        }
+        let filter = OverwriteFilter::new(predicate);
+        let json = filter.to_json().expect("serialize filter");
+        assert_eq!(
+            OverwriteFilter::from_json(&json).expect("deserialize filter"),
+            filter
+        );
+    }
+
+    #[test]
     fn widened_casts_narrow_exact_scalars_and_reject_lossy_values() {
         use datafusion_expr::cast;
 
@@ -1574,6 +1616,23 @@ mod tests {
             )
             .supported()
         );
+
+        let widened = cast(col("i"), DataType::Float64);
+        for value in [i32::MIN, 0, i32::MAX] {
+            assert_eq!(
+                Predicate::new(&schema, &widened.clone().eq(lit(f64::from(value)))),
+                Predicate::new(&schema, &col("i").eq(lit(value))),
+            );
+        }
+        for value in [
+            1.5,
+            f64::from(i32::MAX) + 1.0,
+            f64::NAN,
+            f64::INFINITY,
+            -0.0,
+        ] {
+            assert!(!Predicate::new(&schema, &widened.clone().eq(lit(value))).supported());
+        }
 
         // Exact Float -> Float64 narrowing succeeds; lossy value returns Unknown.
         assert!(
