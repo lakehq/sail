@@ -587,21 +587,30 @@
 - key: compression
   description: |
     Compression codec to use when writing data files.
-  supported: false
-  rust_type: String
+    Valid values (case-insensitive): `uncompressed`, `none`, `snappy`, `gzip`, `brotli`, `lz4`, `lz4_raw`, `zstd`.
+    Overrides `spark.sql.parquet.compression.codec`. Defaults to `snappy`.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_compression
+  supported: true
+  rust_type: "Option<crate::options::DeltaCompressionCodec>"
   scopes:
     - write
   origins:
     - type: option
       keys:
         - compression
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_explicit_compression
 
 - key: max_records_per_file
   description: |
     Maximum number of records to write to a single file.
-  supported: false
-  rust_type: u64
+    Zero or negative values disable the limit and override `spark.sql.files.maxRecordsPerFile`.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
+  rust_type: "Option<i64>"
   scopes:
     - write
   origins:
@@ -609,7 +618,7 @@
       keys:
         - max_records_per_file
         - maxRecordsPerFile
-      parser: crate::options::parsers::parse_u64
+      parser: crate::options::parsers::parse_explicit_i64
 
 - key: write_partition_columns
   description: |

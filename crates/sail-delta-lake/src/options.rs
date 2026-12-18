@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::num::NonZeroU64;
+
 use datafusion::catalog::Session;
 use datafusion::prelude::SessionConfig;
+use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 use sail_common_datafusion::datasource::OptionLayer;
 use sail_common_datafusion::session::config::SessionConfigService;
 pub(crate) use sail_data_source::options::{BuildPartialOptions, PartialOptions, ResolveOptions};
@@ -17,13 +20,15 @@ pub(crate) mod parsers {
     pub(crate) use sail_data_source::options::parsers::*;
 
     pub(crate) use super::{
-        parse_delta_log_replay_strategy, parse_explicit_bool, parse_explicit_string,
-        parse_txn_version,
+        parse_delta_log_replay_strategy, parse_explicit_bool, parse_explicit_compression,
+        parse_explicit_i64, parse_explicit_string, parse_optional_compression, parse_txn_version,
     };
 }
 
 pub(crate) const PARQUET_WRITER_VERSION: &str = "parquet.writer.version";
 pub(crate) const STRING_PREFIX_LENGTH: &str = "spark.databricks.io.skipping.stringPrefixLength";
+const PARQUET_COMPRESSION_CODEC_CONFIG: &str = "spark.sql.parquet.compression.codec";
+const MAX_RECORDS_PER_FILE_CONFIG: &str = "spark.sql.files.maxRecordsPerFile";
 
 const USER_METADATA_CONFIG: &str = "spark.databricks.delta.commitInfo.userMetadata";
 const REPLACE_WHERE_CHECK_CONFIG: &str =
@@ -72,6 +77,74 @@ pub(crate) fn parse_explicit_bool(key: &str, value: &str) -> DataSourceResult<Op
 pub(crate) fn parse_explicit_string(_key: &str, value: &str) -> DataSourceResult<Option<String>> {
     // An empty string is an explicit value that overrides the session default.
     Ok(Some(value.to_string()))
+}
+
+pub(crate) fn parse_explicit_i64(key: &str, value: &str) -> DataSourceResult<Option<i64>> {
+    sail_data_source::options::parsers::parse_i64(key, value).map(Some)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaCompressionCodec {
+    Uncompressed,
+    #[default]
+    Snappy,
+    Gzip,
+    Brotli,
+    Lz4,
+    Lz4Raw,
+    Zstd,
+}
+
+impl DeltaCompressionCodec {
+    pub(crate) fn parse(key: &str, value: &str) -> DataSourceResult<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "uncompressed" | "none" => Ok(Self::Uncompressed),
+            "snappy" => Ok(Self::Snappy),
+            "gzip" => Ok(Self::Gzip),
+            "brotli" => Ok(Self::Brotli),
+            "lz4" => Ok(Self::Lz4),
+            "lz4_raw" => Ok(Self::Lz4Raw),
+            "zstd" => Ok(Self::Zstd),
+            _ => Err(DataSourceError::InvalidOption {
+                key: key.to_string(),
+                value: value.to_string(),
+                cause: Some(
+                    "expected one of: uncompressed, none, snappy, gzip, brotli, lz4, lz4_raw, zstd"
+                        .to_string(),
+                ),
+            }),
+        }
+    }
+
+    pub(crate) fn into_parquet_compression(self) -> Compression {
+        match self {
+            Self::Uncompressed => Compression::UNCOMPRESSED,
+            Self::Snappy => Compression::SNAPPY,
+            Self::Gzip => Compression::GZIP(GzipLevel::default()),
+            Self::Brotli => Compression::BROTLI(BrotliLevel::default()),
+            Self::Lz4 => Compression::LZ4,
+            Self::Lz4Raw => Compression::LZ4_RAW,
+            Self::Zstd => Compression::ZSTD(ZstdLevel::default()),
+        }
+    }
+}
+
+pub(crate) fn parse_optional_compression(
+    key: &str,
+    value: &str,
+) -> DataSourceResult<Option<DeltaCompressionCodec>> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    DeltaCompressionCodec::parse(key, value).map(Some)
+}
+
+pub(crate) fn parse_explicit_compression(
+    key: &str,
+    value: &str,
+) -> DataSourceResult<Option<DeltaCompressionCodec>> {
+    DeltaCompressionCodec::parse(key, value).map(Some)
 }
 
 pub(crate) fn parse_txn_version(key: &str, value: &str) -> DataSourceResult<Option<i64>> {
@@ -142,6 +215,16 @@ impl r#gen::DeltaWriteOptions {
     pub fn overwrite_schema_enabled(&self) -> bool {
         self.overwrite_schema.unwrap_or(false)
     }
+
+    pub fn effective_compression(&self) -> DeltaCompressionCodec {
+        self.compression.unwrap_or_default()
+    }
+
+    pub fn effective_max_records_per_file(&self) -> Option<NonZeroU64> {
+        self.max_records_per_file
+            .and_then(|value| u64::try_from(value).ok())
+            .and_then(NonZeroU64::new)
+    }
 }
 
 impl ResolveOptions for r#gen::DeltaWriteOptions {
@@ -160,14 +243,36 @@ impl ResolveOptions for r#gen::DeltaWriteOptions {
         if options.user_metadata.is_none() {
             options.user_metadata = session_user_metadata(ctx.config())?;
         }
-        // Capture session defaults on the driver. The writer applies them only when
-        // the effective table metadata has no override.
+        // Capture session defaults on the driver. Table properties still override
+        // `parquet.writer.version` and `stringPrefixLength` in the writer, while
+        // `compression` and `maxRecordsPerFile` follow write option > session > default.
         if let Some(service) = ctx.config().get_extension::<SessionConfigService>() {
             let mut defaults = service
-                .get_options(&[PARQUET_WRITER_VERSION, STRING_PREFIX_LENGTH])?
+                .get_options(&[
+                    PARQUET_WRITER_VERSION,
+                    STRING_PREFIX_LENGTH,
+                    PARQUET_COMPRESSION_CODEC_CONFIG,
+                    MAX_RECORDS_PER_FILE_CONFIG,
+                ])?
                 .into_iter();
             options.session_parquet_writer_version = defaults.next().flatten();
             options.session_string_prefix_length = defaults.next().flatten();
+            let session_compression = defaults.next().flatten();
+            let session_max_records_per_file = defaults.next().flatten();
+            if options.compression.is_none()
+                && let Some(value) = session_compression
+            {
+                options.compression = Some(DeltaCompressionCodec::parse(
+                    PARQUET_COMPRESSION_CODEC_CONFIG,
+                    &value,
+                )?);
+            }
+            if options.max_records_per_file.is_none()
+                && let Some(value) = session_max_records_per_file
+            {
+                options.max_records_per_file =
+                    parse_explicit_i64(MAX_RECORDS_PER_FILE_CONFIG, &value)?;
+            }
         }
         Ok(options)
     }
@@ -196,8 +301,15 @@ mod tests {
 
     impl SessionConfigProvider for Provider {
         fn get_options(&self, keys: &[&str]) -> Result<Vec<Option<String>>> {
-            if keys == [PARQUET_WRITER_VERSION, STRING_PREFIX_LENGTH] {
-                return Ok(vec![None, None]);
+            if keys
+                == [
+                    PARQUET_WRITER_VERSION,
+                    STRING_PREFIX_LENGTH,
+                    PARQUET_COMPRESSION_CODEC_CONFIG,
+                    MAX_RECORDS_PER_FILE_CONFIG,
+                ]
+            {
+                return Ok(vec![None, None, None, None]);
             }
             assert_eq!(keys, &[self.key.unwrap_or(USER_METADATA_CONFIG)]);
             self.reads.fetch_add(1, Ordering::SeqCst);
@@ -447,5 +559,162 @@ mod tests {
             Err(DataFusionError::Plan(message)) if message == "provider failed"
         ));
         assert_eq!(provider.reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[derive(Default)]
+    struct MapProvider(Mutex<std::collections::BTreeMap<String, String>>);
+
+    impl SessionConfigProvider for MapProvider {
+        fn get_options(&self, keys: &[&str]) -> Result<Vec<Option<String>>> {
+            let map = self.0.lock().unwrap();
+            Ok(keys.iter().map(|key| map.get(*key).cloned()).collect())
+        }
+
+        fn get_options_with_prefix(
+            &self,
+            prefix: &str,
+        ) -> Result<std::collections::BTreeMap<String, String>> {
+            let map = self.0.lock().unwrap();
+            Ok(map
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
+        }
+    }
+
+    fn state_with_map(entries: &[(&str, &str)]) -> SessionState {
+        let map = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let provider = Arc::new(MapProvider(Mutex::new(map)));
+        SessionStateBuilder::new()
+            .with_config(
+                SessionConfig::new().with_extension(Arc::new(SessionConfigService::new(provider))),
+            )
+            .build()
+    }
+
+    #[test]
+    fn compression_and_max_records_precedence_and_validation() {
+        // Default session (no provider) -> snappy and unlimited.
+        let empty_state = SessionStateBuilder::new().build();
+        let defaults = r#gen::DeltaWriteOptions::resolve(&empty_state, vec![]).unwrap();
+        assert_eq!(defaults.effective_compression(), DeltaCompressionCodec::Snappy);
+        assert_eq!(defaults.effective_max_records_per_file(), None);
+
+        // All valid codecs (case-insensitive) via write option.
+        for (raw, expected) in [
+            ("uncompressed", DeltaCompressionCodec::Uncompressed),
+            ("none", DeltaCompressionCodec::Uncompressed),
+            ("NONE", DeltaCompressionCodec::Uncompressed),
+            ("snappy", DeltaCompressionCodec::Snappy),
+            ("gzip", DeltaCompressionCodec::Gzip),
+            ("brotli", DeltaCompressionCodec::Brotli),
+            ("lz4", DeltaCompressionCodec::Lz4),
+            ("lz4_raw", DeltaCompressionCodec::Lz4Raw),
+            ("ZSTD", DeltaCompressionCodec::Zstd),
+        ] {
+            let resolved = r#gen::DeltaWriteOptions::resolve(
+                &empty_state,
+                vec![metadata_option("COMPRESSION", raw)],
+            )
+            .unwrap();
+            assert_eq!(resolved.effective_compression(), expected, "{raw}");
+        }
+
+        // Invalid compression write options are rejected.
+        for invalid in ["", "???", "lzo", "lz4raw", "invalid", "zstd(3)"] {
+            assert!(
+                r#gen::DeltaWriteOptions::resolve(
+                    &empty_state,
+                    vec![metadata_option("compression", invalid)],
+                )
+                .is_err(),
+                "{invalid:?}"
+            );
+        }
+
+        // Session config fallback and write-option override precedence.
+        let session_state = state_with_map(&[
+            (PARQUET_COMPRESSION_CODEC_CONFIG, "zstd"),
+            (MAX_RECORDS_PER_FILE_CONFIG, "5"),
+        ]);
+        let from_session = r#gen::DeltaWriteOptions::resolve(&session_state, vec![]).unwrap();
+        assert_eq!(
+            from_session.effective_compression(),
+            DeltaCompressionCodec::Zstd
+        );
+        assert_eq!(
+            from_session.effective_max_records_per_file(),
+            NonZeroU64::new(5)
+        );
+
+        // Write option overrides session config, including 0 and negative disabling the cap.
+        let overridden = r#gen::DeltaWriteOptions::resolve(
+            &session_state,
+            vec![
+                metadata_option("compression", "gzip"),
+                metadata_option("maxRecordsPerFile", "0"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            overridden.effective_compression(),
+            DeltaCompressionCodec::Gzip
+        );
+        assert_eq!(overridden.effective_max_records_per_file(), None);
+
+        for alias in ["maxRecordsPerFile", "MAXRECORDSPERFILE", "max_records_per_file"] {
+            let neg = r#gen::DeltaWriteOptions::resolve(
+                &session_state,
+                vec![metadata_option(alias, "-3")],
+            )
+            .unwrap();
+            assert_eq!(neg.effective_max_records_per_file(), None);
+
+            let pos = r#gen::DeltaWriteOptions::resolve(
+                &session_state,
+                vec![metadata_option(alias, "2")],
+            )
+            .unwrap();
+            assert_eq!(pos.effective_max_records_per_file(), NonZeroU64::new(2));
+        }
+
+        // TablePropertyList does not set compression or maxRecordsPerFile.
+        let from_table_props = r#gen::DeltaWriteOptions::resolve(
+            &empty_state,
+            vec![OptionLayer::TablePropertyList {
+                items: vec![
+                    ("option.compression".to_string(), "zstd".to_string()),
+                    ("compression".to_string(), "zstd".to_string()),
+                    ("option.maxRecordsPerFile".to_string(), "3".to_string()),
+                    ("maxRecordsPerFile".to_string(), "3".to_string()),
+                ],
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            from_table_props.effective_compression(),
+            DeltaCompressionCodec::Snappy
+        );
+        assert_eq!(from_table_props.effective_max_records_per_file(), None);
+
+        // Invalid maxRecordsPerFile write options and session values are rejected.
+        for invalid in ["", "abc", "1.5"] {
+            assert!(
+                r#gen::DeltaWriteOptions::resolve(
+                    &empty_state,
+                    vec![metadata_option("maxRecordsPerFile", invalid)],
+                )
+                .is_err(),
+                "{invalid:?}"
+            );
+        }
+        let bad_session_codec = state_with_map(&[(PARQUET_COMPRESSION_CODEC_CONFIG, "bogus")]);
+        assert!(r#gen::DeltaWriteOptions::resolve(&bad_session_codec, vec![]).is_err());
+        let bad_session_limit = state_with_map(&[(MAX_RECORDS_PER_FILE_CONFIG, "abc")]);
+        assert!(r#gen::DeltaWriteOptions::resolve(&bad_session_limit, vec![]).is_err());
     }
 }
