@@ -673,7 +673,7 @@ def test_vacuum_lite_monotonizes_surviving_pre_anchor_commits(spark, tmp_path, c
     if case == "ict-disabled-without-crc":
         writer = writer.option("delta.writeChecksumFile.enabled", "false")
     if case == "ict-disabled-with-dv-no-crc":
-        writer = writer.option("delta.enableDeletionVectors", "true")
+        writer = writer.option("delta.enableDeletionVectors", "true").option("delta.writeChecksumFile.enabled", "false")
     writer.save(str(path))
     if case == "ict-disabled-with-dv-no-crc":
         spark.sql(f"DELETE FROM {target} WHERE id = 1").collect()  # noqa: S608
@@ -745,6 +745,7 @@ def test_vacuum_lite_anchor_before_checkpoint_without_crc(spark, tmp_path, case)
             .write.format("delta")
             .option("delta.enableInCommitTimestamps", "true")
             .option("delta.enableDeletionVectors", "true")
+            .option("delta.writeChecksumFile.enabled", "false")
             .option("delta.enableChangeDataFeed", "true")
             .option("delta.checkpointInterval", "3")
             .save(str(path))
@@ -782,6 +783,7 @@ def test_vacuum_lite_anchor_before_checkpoint_without_crc(spark, tmp_path, case)
             .write.format("delta")
             .option("delta.enableInCommitTimestamps", "true")
             .option("delta.enableDeletionVectors", "true")
+            .option("delta.writeChecksumFile.enabled", "false")
             .option("delta.checkpointInterval", "5")
             .save(str(path))
         )

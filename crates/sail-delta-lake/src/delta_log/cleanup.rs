@@ -469,6 +469,8 @@ mod tests {
             txn_id: None,
             table_size_bytes: 0,
             num_files: 0,
+            num_deleted_records_opt: None,
+            num_deletion_vectors_opt: None,
             num_metadata: 1,
             num_protocol: 1,
             in_commit_timestamp_opt,
@@ -477,6 +479,7 @@ mod tests {
             metadata: metadata.clone(),
             protocol: protocol.clone(),
             file_size_histogram: None,
+            deleted_record_counts_histogram_opt: None,
             all_files: None,
         };
         store

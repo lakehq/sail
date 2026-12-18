@@ -2547,6 +2547,7 @@ mod tests {
             txns: Arc::default(),
             domain_metadata: Arc::default(),
             commit_timestamps: Arc::default(),
+            version_checksum: None,
         };
         let table_url = Url::parse("memory:///").map_err(DeltaTableError::generic_err)?;
         let log_store = default_logstore(store.clone(), store, &table_url, &StorageConfig);
@@ -2596,6 +2597,7 @@ mod tests {
             txns: Arc::default(),
             domain_metadata: Arc::default(),
             commit_timestamps: Arc::default(),
+            version_checksum: None,
         };
         let checkpoint_rows = vec![
             CheckpointActionRow {
