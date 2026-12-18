@@ -33,6 +33,7 @@ use crate::spec::inspection::{
 
 mod drop_feature;
 mod maintenance;
+mod managed;
 pub(crate) mod optimize;
 mod reorg;
 mod restore;

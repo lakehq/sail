@@ -157,10 +157,12 @@ See the [batch example](./examples#change-data-feed).
 | `OPTIMIZE` file compaction  | :white_check_mark: | File compaction with optional partition-column filters.      |
 | `REORG TABLE` with `PURGE`  | :white_check_mark: | Rewrites files containing deleted rows or dropped columns.   |
 | `OPTIMIZE FULL` / `ZORDER`  | :construction:     | —                                                            |
-| `RESTORE`                   | :construction:     | —                                                            |
+| `RESTORE`                   | :white_check_mark: | Restore a retained version by version number or timestamp.   |
 | Structured Streaming reads  | :construction:     | —                                                            |
 | Structured Streaming writes | :construction:     | —                                                            |
 
 For tables with the `catalogManaged` protocol feature, `REORG TABLE` requires the catalog to grant `DATA_REORGANIZATION` permission, and `VACUUM` must use the table name. Both `FULL` and `LITE` require an explicit `DATA_CLEANUP` grant and the latest ratified commits from the catalog, including for `DRY RUN`. A dry run returns candidate paths without changing data, history, or vacuum progress.
+
+For a catalog-managed table, use the table name in `RESTORE TABLE users TO VERSION AS OF 1` or `RESTORE TABLE users TO TIMESTAMP AS OF '2025-01-01 00:00:00'`. The catalog authorizes the restore as a data change. Restoring an earlier version creates a new commit. If another writer commits first, review the new history before retrying.
 
 Review `VACUUM ... DRY RUN` before deleting files needed by historical reads. Sail rechecks catalog permissions and the table version before each deletion batch. These checks and file deletion are separate operations. Keep the retention period longer than concurrent transactions and avoid restoring expired files during cleanup.
