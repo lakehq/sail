@@ -71,27 +71,33 @@ runs:
         tmp/mtime.jsonl
         TEXT
         EOF
+        src_hash="$(git ls-tree HEAD -- crates Cargo.toml Cargo.lock clippy.toml rustfmt.toml pyproject.toml .github/scripts/rustc-workspace-wrapper.sh | sha256sum | cut -c1-16)"
         echo "label=${{ steps.versions.outputs.rust_release }}-${{ runner.os }}-${{ runner.arch }}" >> "$GITHUB_OUTPUT"
         echo "hash=${{ hashFiles('**/Cargo.toml', 'Cargo.lock') }}" >> "$GITHUB_OUTPUT"
+        echo "src_hash=${src_hash}" >> "$GITHUB_OUTPUT"
       shell: bash
 
     - uses: actions/cache@v6
       id: cache
-      if: ${{ github.event_name == 'push' }}
+      if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       with:
         path: ${{ steps.config.outputs.path }}
-        key: ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}
-
-    # We save the cache only for push events, so that more cache space can be reserved
-    # for the default branch and cache eviction is less likely to happen.
-    # Pull request and scheduled runs restore caches saved on the default branch. The cache is still useful
-    # if the dependencies do not differ too much between the default branch and the feature branch.
-    - uses: actions/cache/restore@v6
-      if: ${{ github.event_name != 'push' }}
-      with:
-        path: ${{ steps.config.outputs.path }}
-        key: ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}
+        key: ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-${{ steps.config.outputs.src_hash }}
         restore-keys: |
+          ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}
+
+    # We save the cache only for push events on `main`, so that more cache space can be reserved
+    # for the default branch and cache eviction is less likely to happen.
+    # Pull request, tag push, and scheduled runs restore caches saved on the default branch.
+    # The cache is still useful if the dependencies do not differ too much between the default
+    # branch and the feature branch.
+    - uses: actions/cache/restore@v6
+      if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+      with:
+        path: ${{ steps.config.outputs.path }}
+        key: ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-${{ steps.config.outputs.src_hash }}
+        restore-keys: |
+          ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}
           ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-
 
     # Fetch unpacks registry crates so their original timestamps can be saved or
@@ -99,13 +105,6 @@ runs:
     - name: Fetch Rust dependencies
       run: |
         cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
-      shell: bash
-
-    - name: Save mtime
-      if: ${{ github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
-      run: |
-        mkdir -p tmp
-        .github/workflows/mtime/save_mtime.py > tmp/mtime.jsonl
       shell: bash
 
     - name: Restore mtime
@@ -116,6 +115,16 @@ runs:
         if [[ -f tmp/mtime.jsonl ]]; then
           .github/workflows/mtime/restore_mtime.py < tmp/mtime.jsonl
         fi
+      shell: bash
+
+    # Save mtime after restoring timestamps from any prefix-matched cache so
+    # unchanged files keep their cached timestamps while modified files record
+    # their new checkout timestamps for the upcoming build.
+    - name: Save mtime
+      if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+      run: |
+        mkdir -p tmp
+        .github/workflows/mtime/save_mtime.py > tmp/mtime.jsonl
       shell: bash
 
     # Incremental compilation is not beneficial for CI builds.
