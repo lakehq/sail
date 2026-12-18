@@ -44,6 +44,8 @@ Sail creates **version 2** Iceberg tables by default. Set the `format-version` t
 | Column type promotion and default DDL              | :white_check_mark: | Supported column changes include nested type promotions and `SET/DROP DEFAULT`. Defaults require format version 3 and typed literals. See [Table DDL](#table-ddl).                                                                                                                                                                    |
 | Commit conflict handling                           | :warning:          | Concurrent dynamic and predicate overwrites can retry when the affected partitions are disjoint. Conflicting changes require replanning.                                                                                                                                                                                              |
 
+For predicate overwrite, use literals that allow a lossless column conversion. For example, use `price < 1.1D` for a `FLOAT` column. A decimal literal such as `1.1` can cause a cast from `FLOAT` to `DECIMAL` that loses precision, which Sail rejects for this operation.
+
 ## Table DDL
 
 DDL support varies by catalog provider. See the [Iceberg DDL support matrix](../../catalog/index.md#iceberg) for supported operations and limitations.

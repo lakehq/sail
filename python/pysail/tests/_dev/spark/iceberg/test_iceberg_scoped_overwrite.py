@@ -112,16 +112,24 @@ def test_iceberg_predicate_overwrite_rewrites_only_candidate_partition(spark, tm
         ("BIGINT", "id < -1.5", [-1, 0, 1, 2]),
         ("BIGINT", "1.5 > id", [2]),
         ("BIGINT", "id <= 0.0000000001", [1, 2]),
+        ("DECIMAL(9,2)", "id < -0.999", [0, 1, 2]),
+        ("DECIMAL(9,2)", "id <= -0.001", [0, 1, 2]),
+        ("DECIMAL(9,2)", "0.001 > id", [1, 2]),
+        ("FLOAT", "id < 1.00000001D", [2]),
+        ("FLOAT", "id > -1.00000001D", [-2]),
+        ("FLOAT", "1.00000001D <= id", [-2, -1, 0, 1]),
+        ("FLOAT", "id <= -1.00000001D", [-1, 0, 1, 2]),
     ],
 )
-def test_iceberg_predicate_overwrite_widened_int(spark, tmp_path, id_type, condition, remaining):
-    table = "iceberg_predicate_overwrite_int"
+def test_iceberg_predicate_overwrite_widened_numeric(spark, tmp_path, id_type, condition, remaining):
+    table = "iceberg_predicate_overwrite_numeric"
     location = escape_sql_string_literal(str(tmp_path / table))
     spark.sql(f"CREATE TABLE {table} (id {id_type}) USING iceberg PARTITIONED BY (id) LOCATION '{location}'")
     try:
-        schema = f"id {id_type}"
-        spark.createDataFrame([(-2,), (-1,), (0,), (1,), (2,), (None,)], schema=schema).writeTo(table).append()
-        spark.createDataFrame([(3,)], schema=schema).writeTo(table).overwrite(F.expr(condition))
+        id_column = F.col("id").cast(id_type).alias("id")
+        data = spark.createDataFrame([(-2,), (-1,), (0,), (1,), (2,), (None,)], schema="id INT")
+        data.select(id_column).writeTo(table).append()
+        spark.range(3, 4).select(id_column).writeTo(table).overwrite(F.expr(condition))
         assert [row.id for row in spark.table(table).orderBy("id").collect()] == [None, *remaining, 3]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

@@ -564,9 +564,9 @@ fn source_field<'a>(
 }
 
 /// Convert a predicate literal scalar to the column's Iceberg primitive type,
-/// preserving the comparison after a lossless widening cast. For integer
-/// columns, `i < x` and `i >= x` use ceil(x), while `i > x` and `i <= x`
-/// use floor(x). Equality still requires an integral literal.
+/// preserving the comparison after a lossless widening cast. For ordered
+/// comparisons, round the bound up for `<` and `>=`, down for `>` and `<=`.
+/// Equality requires an exactly representable literal.
 fn predicate_scalar_to_literal(
     scalar: &ScalarValue,
     iceberg_type: &Type,
@@ -600,20 +600,9 @@ fn predicate_scalar_to_literal(
             Type::Primitive(integer @ (PrimitiveType::Int | PrimitiveType::Long)),
             ScalarValue::Decimal128(Some(value), _, scale),
         ) => {
-            let factor = u32::try_from(*scale)
-                .ok()
-                .and_then(|scale| 10i128.checked_pow(scale))
-                .ok_or_else(|| format!("Invalid decimal scale {scale}"))?;
-            let floor = value.div_euclid(factor);
-            let bound = if value.rem_euclid(factor) == 0 {
-                floor
-            } else {
-                match op {
-                    Operator::Lt | Operator::GtEq => floor + 1,
-                    Operator::Gt | Operator::LtEq => floor,
-                    _ => return Err("Decimal literal is not integral".to_string()),
-                }
-            };
+            let scale =
+                u32::try_from(*scale).map_err(|_| format!("Invalid decimal scale {scale}"))?;
+            let bound = reduce_decimal_scale(*value, scale, op)?;
             if *integer == PrimitiveType::Int {
                 i32::try_from(bound).map(PrimitiveLiteral::Int)
             } else {
@@ -630,28 +619,34 @@ fn predicate_scalar_to_literal(
                 };
                 Ok(PrimitiveLiteral::Float(OrderedFloat(nan)))
             } else {
-                let narrowed = *value as f32;
-                if f64::from(narrowed) == *value {
-                    Ok(PrimitiveLiteral::Float(OrderedFloat(narrowed)))
-                } else {
-                    Err(format!(
-                        "Float64 literal {value} cannot be represented exactly as Iceberg float"
-                    ))
-                }
+                let nearest = *value as f32;
+                let rounded = f64::from(nearest);
+                let bound = match op {
+                    Operator::Lt | Operator::GtEq if rounded < *value => nearest.next_up(),
+                    Operator::Gt | Operator::LtEq if rounded > *value => nearest.next_down(),
+                    Operator::Lt | Operator::GtEq | Operator::Gt | Operator::LtEq => nearest,
+                    _ if rounded == *value => nearest,
+                    _ => {
+                        return Err(format!(
+                            "Float64 literal {value} cannot be represented exactly as Iceberg float"
+                        ));
+                    }
+                };
+                Ok(PrimitiveLiteral::Float(OrderedFloat(bound)))
             }
         }
         (
             Type::Primitive(PrimitiveType::Decimal { precision, scale }),
             ScalarValue::Decimal32(Some(v), _, src_scale),
-        ) => rescale_decimal_literal(i128::from(*v), *src_scale, *precision, *scale),
+        ) => rescale_decimal_literal(i128::from(*v), *src_scale, *precision, *scale, op),
         (
             Type::Primitive(PrimitiveType::Decimal { precision, scale }),
             ScalarValue::Decimal64(Some(v), _, src_scale),
-        ) => rescale_decimal_literal(i128::from(*v), *src_scale, *precision, *scale),
+        ) => rescale_decimal_literal(i128::from(*v), *src_scale, *precision, *scale, op),
         (
             Type::Primitive(PrimitiveType::Decimal { precision, scale }),
             ScalarValue::Decimal128(Some(v), _, src_scale),
-        ) => rescale_decimal_literal(*v, *src_scale, *precision, *scale),
+        ) => rescale_decimal_literal(*v, *src_scale, *precision, *scale, op),
         // Arrow timezone-aware timestamps always store UTC epoch ticks regardless of
         // the display timezone label.
         (
@@ -688,24 +683,34 @@ fn predicate_scalar_to_literal(
     }
 }
 
+fn reduce_decimal_scale(value: i128, digits: u32, op: Operator) -> Result<i128, String> {
+    let factor = 10i128
+        .checked_pow(digits)
+        .ok_or_else(|| "Decimal scale difference overflow".to_string())?;
+    let floor = value.div_euclid(factor);
+    if value.rem_euclid(factor) == 0 {
+        return Ok(floor);
+    }
+    match op {
+        Operator::Lt | Operator::GtEq => Ok(floor + 1),
+        Operator::Gt | Operator::LtEq => Ok(floor),
+        _ => Err("Decimal literal loses precision when narrowed".to_string()),
+    }
+}
+
 fn rescale_decimal_literal(
     value: i128,
     source_scale: i8,
     target_precision: u32,
     target_scale: u32,
+    op: Operator,
 ) -> Result<PrimitiveLiteral, String> {
     let source_scale =
         u32::try_from(source_scale).map_err(|_| format!("Invalid decimal scale {source_scale}"))?;
     let rescaled = if source_scale == target_scale {
         value
     } else if source_scale > target_scale {
-        let factor = 10i128
-            .checked_pow(source_scale - target_scale)
-            .ok_or_else(|| "Decimal scale difference overflow".to_string())?;
-        if value % factor != 0 {
-            return Err("Decimal literal loses precision when narrowed".to_string());
-        }
-        value / factor
+        reduce_decimal_scale(value, source_scale - target_scale, op)?
     } else {
         let factor = 10i128
             .checked_pow(target_scale - source_scale)
@@ -1632,6 +1637,46 @@ mod tests {
     }
 
     #[test]
+    fn widened_float_ordering_preserves_adjacent_values() -> Result<(), String> {
+        let ty = Type::Primitive(PrimitiveType::Float);
+        for threshold in [
+            f64::NEG_INFINITY,
+            -f64::MAX,
+            -1.00000001,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            1.00000001,
+            f64::MAX,
+            f64::INFINITY,
+        ] {
+            let nearest = threshold as f32;
+            for op in [Operator::Lt, Operator::LtEq, Operator::Gt, Operator::GtEq] {
+                let scalar = ScalarValue::Float64(Some(threshold));
+                let PrimitiveLiteral::Float(bound) = predicate_scalar_to_literal(&scalar, &ty, op)?
+                else {
+                    return Err("expected a float bound".into());
+                };
+                let test = |x: f64, y: f64| match op {
+                    Operator::Lt => x < y,
+                    Operator::LtEq => x <= y,
+                    Operator::Gt => x > y,
+                    _ => x >= y,
+                };
+                for x in [nearest.next_down(), nearest, nearest.next_up()] {
+                    assert_eq!(
+                        test(f64::from(x), f64::from(bound.0)),
+                        test(f64::from(x), threshold),
+                        "{x:?} {op} {threshold:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn widened_casts_narrow_exact_scalars_and_reject_lossy_values() {
         use datafusion_expr::cast;
 
@@ -1697,6 +1742,16 @@ mod tests {
                     &Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right))),
                 )
             };
+            assert_eq!(
+                comparison(
+                    cast(col("d"), DataType::Decimal128(10, 3)),
+                    lit(ScalarValue::Decimal128(Some(-15), 10, 3)),
+                ),
+                comparison(
+                    col("d"),
+                    lit(ScalarValue::Decimal128(Some(i128::from(bound)), 6, 2))
+                ),
+            );
             let expected = comparison(col("i"), lit(bound));
             assert_eq!(comparison(widened.clone(), lit(-1.5f64)), expected);
             assert_eq!(comparison(decimal.clone(), fraction.clone()), expected);
