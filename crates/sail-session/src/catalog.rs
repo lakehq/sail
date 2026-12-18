@@ -18,8 +18,8 @@ use sail_catalog_glue::{GlueCatalogConfig, GlueCatalogProvider};
 use sail_catalog_hms::{HmsCatalogConfig, HmsCatalogProvider};
 use sail_catalog_iceberg::{
     IcebergRestCatalogOptions, IcebergRestCatalogProvider, OAuthCatalogCredentials, OAuthOptions,
-    REST_CATALOG_PROP_HEADER_PREFIX, SigV4Options, resolve_oauth_token_url, same_http_origin,
-    validate_custom_headers,
+    REST_CATALOG_PROP_HEADER_PREFIX, REST_CATALOG_PROP_PAGE_SIZE, SigV4Options,
+    resolve_oauth_token_url, same_http_origin, validate_custom_headers,
 };
 use sail_catalog_memory::MemoryCatalogProvider;
 use sail_catalog_onelake::{OneLakeApiKind, OneLakeCatalogProvider};
@@ -58,6 +58,7 @@ pub fn create_catalog_manager(
                     warehouse,
                     prefix,
                     namespace_separator,
+                    rest_page_size,
                     access_delegation,
                     bearer_access_token,
                     bearer_access_token_file,
@@ -84,6 +85,12 @@ pub fn create_catalog_manager(
                         properties.insert(
                             "namespace-separator".to_string(),
                             namespace_separator.to_string(),
+                        );
+                    }
+                    if let Some(rest_page_size) = rest_page_size {
+                        properties.insert(
+                            REST_CATALOG_PROP_PAGE_SIZE.to_string(),
+                            rest_page_size.to_string(),
                         );
                     }
                     if let Some(access_delegation) = access_delegation {

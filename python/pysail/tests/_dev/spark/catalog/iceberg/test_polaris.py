@@ -57,6 +57,7 @@ _POLARIS_CLIENT_SECRET = "s3cr3t"  # noqa: S105
 _POLARIS_CATALOG_NAME = "polaris_demo"
 _POLARIS_DEFAULT_PURGE_CATALOG_NAME = "polaris_default_purge"
 _POLARIS_NO_STS_CATALOG_NAME = "polaris_no_sts"
+_POLARIS_PAGINATED_CATALOG_NAME = "polaris_paginated"
 _POLARIS_ALT_CATALOG_NAME = "polaris_alt"
 _POLARIS_ROLE_ARN = "arn:aws:iam::000000000000:role/polaris"
 _BUCKET = "icebergdata"
@@ -105,6 +106,7 @@ def _bootstrap_polaris_catalog(
     catalog_name: str = _POLARIS_CATALOG_NAME,
     drop_with_purge_enabled: bool = True,
     sts_unavailable: bool = False,
+    max_list_page_size: int | None = None,
 ) -> str:
     """Exchange Polaris bootstrap credentials for OAuth2 token and provision the S3 catalog."""
     token_response = requests.post(
@@ -129,6 +131,8 @@ def _bootstrap_polaris_catalog(
     properties = {"default-base-location": catalog_location}
     if drop_with_purge_enabled:
         properties["polaris.config.drop-with-purge.enabled"] = "true"
+    if max_list_page_size is not None:
+        properties["polaris.config.list-pagination-max-page-size"] = str(max_list_page_size)
     storage_config_info: dict[str, Any] = {
         "storageType": "S3",
         "allowedLocations": [catalog_location],
@@ -234,6 +238,13 @@ def polaris_vended_stack() -> Generator[_PolarisVendedStack, None, None]:
                 _bootstrap_polaris_catalog(
                     polaris_endpoint,
                     silo,
+                    realm=_POLARIS_REALM,
+                    catalog_name=_POLARIS_PAGINATED_CATALOG_NAME,
+                    max_list_page_size=2,
+                )
+                _bootstrap_polaris_catalog(
+                    polaris_endpoint,
+                    silo,
                     realm=_POLARIS_ALT_REALM,
                     catalog_name=_POLARIS_ALT_CATALOG_NAME,
                 )
@@ -283,7 +294,21 @@ def remote(
         f'warehouse="{_POLARIS_CATALOG_NAME}", vended_credentials=true, '
         f'oauth_client_id="{_POLARIS_CLIENT_ID}", '
         f'oauth_client_secret="{_POLARIS_CLIENT_SECRET}", '
-        'oauth_scope="PRINCIPAL_ROLE:ALL"}]'
+        'oauth_scope="PRINCIPAL_ROLE:ALL"}, '
+        f'{{name="paginated_auto", type="iceberg-rest", uri="{polaris_vended_stack.catalog_uri}", '
+        f'warehouse="{_POLARIS_PAGINATED_CATALOG_NAME}", vended_credentials=true, '
+        f'access_delegation="{VENDED_ACCESS_DELEGATION}", '
+        f'oauth_client_id="{_POLARIS_CLIENT_ID}", '
+        f'oauth_client_secret="{_POLARIS_CLIENT_SECRET}", '
+        'oauth_scope="PRINCIPAL_ROLE:ALL", '
+        f'headers={{"Polaris-Realm"="{_POLARIS_REALM}"}}}}, '
+        f'{{name="paginated_explicit", type="iceberg-rest", uri="{polaris_vended_stack.catalog_uri}", '
+        f'warehouse="{_POLARIS_PAGINATED_CATALOG_NAME}", vended_credentials=true, '
+        f'access_delegation="{VENDED_ACCESS_DELEGATION}", rest_page_size=2, '
+        f'oauth_client_id="{_POLARIS_CLIENT_ID}", '
+        f'oauth_client_secret="{_POLARIS_CLIENT_SECRET}", '
+        'oauth_scope="PRINCIPAL_ROLE:ALL", '
+        f'headers={{"Polaris-Realm"="{_POLARIS_REALM}"}}}}]'
     )
     with isolated_spark_connect_server(
         mode=sail_mode,
@@ -514,3 +539,46 @@ def test_polaris_sts_unavailable_s3_endpoint_routing(
             assert [(r.id, r.v) for r in replaced_rows] == [(3, "c")]
         finally:
             session.sql(f"DROP NAMESPACE IF EXISTS no_sts.{ns} CASCADE").collect()
+
+
+def test_polaris_mandatory_pagination(
+    spark: SparkSession,
+    sail_mode: SailMode,
+) -> None:
+    """Verify SHOW NAMESPACES/TABLES/VIEWS and DROP NAMESPACE CASCADE under Polaris LIST_PAGINATION_MAX_PAGE_SIZE=2."""
+    root = f"page_root_{sail_mode.replace('-', '_')}"
+    child_names = [f"c{i}" for i in range(4)]
+    table_names = [f"t{i}" for i in range(4)]
+    view_names = [f"v{i}" for i in range(4)]
+
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS paginated_auto.{root}").collect()
+    try:
+        for child in child_names:
+            spark.sql(f"CREATE NAMESPACE IF NOT EXISTS paginated_auto.{root}.{child}").collect()
+        for tbl in table_names:
+            spark.sql(f"CREATE TABLE paginated_auto.{root}.{tbl} (id INT) USING iceberg").collect()
+        for view in view_names:
+            spark.sql(f"CREATE VIEW paginated_auto.{root}.{view} AS SELECT 1 AS id").collect()
+
+        # Both auto-fallback (no rest_page_size) and explicit rest_page_size=2 list all items.
+        for cat in ("paginated_auto", "paginated_explicit"):
+            spark.sql(f"USE CATALOG {cat}").collect()
+            ns_rows = spark.sql(f"SHOW NAMESPACES IN {root}").collect()
+            assert sorted(r[0] for r in ns_rows) == sorted(f"{root}.{c}" for c in child_names)
+
+            tbl_rows = spark.sql(f"SHOW TABLES IN {cat}.{root}").collect()
+            listed_tables = sorted(r.tableName for r in tbl_rows)
+            assert listed_tables == sorted(table_names + view_names)
+
+            view_rows = spark.sql(f"SHOW VIEWS IN {cat}.{root}").collect()
+            assert sorted(r.tableName for r in view_rows) == sorted(view_names)
+
+        # Cascading drop across paginated children/tables/views must also succeed.
+        spark.sql("USE CATALOG sail").collect()
+        spark.sql(f"DROP NAMESPACE paginated_auto.{root} CASCADE").collect()
+        spark.sql("USE CATALOG paginated_auto").collect()
+        remaining = [r[0] for r in spark.sql("SHOW NAMESPACES").collect()]
+        assert root not in remaining
+    finally:
+        spark.sql("USE CATALOG sail").collect()
+        spark.sql(f"DROP NAMESPACE IF EXISTS paginated_auto.{root} CASCADE").collect()

@@ -61,6 +61,11 @@ pub const REST_CATALOG_PROP_ACCESS_DELEGATION: &str = "access-delegation";
 
 pub const REST_CATALOG_PROP_PAGE_SIZE: &str = "rest-page-size";
 
+/// Upper-bound `pageSize` sent alongside an empty `pageToken` when retrying a list request
+/// whose unpaginated first call was rejected with `400 Bad Request` (for example Apache Polaris
+/// with `LIST_PAGINATION_MAX_PAGE_SIZE` configured). Servers cap `pageSize` to their own limit.
+const REST_CATALOG_FALLBACK_PAGE_SIZE: i32 = 1000;
+
 pub const REST_CATALOG_PROP_HEADER_PREFIX: &str = "header.";
 
 const REST_CATALOG_DEFAULT_NAMESPACE_SEPARATOR: &str = "\x1F";
@@ -683,7 +688,9 @@ impl IcebergRestCatalogProvider {
     /// `pageToken` alongside `pageSize` to explicitly opt in to pagination as required by
     /// the Iceberg REST specification. When `page_size` is `None`, the first request omits
     /// both parameters, while still following `next-page-token` if the server paginates by
-    /// default.
+    /// default. If the server rejects an unpaginated first request with `400 Bad Request`
+    /// (for example Apache Polaris when `LIST_PAGINATION_MAX_PAGE_SIZE` is configured and
+    /// the listing exceeds the limit), Sail retries once starting with an empty `pageToken`.
     ///
     /// Pagination stops when `next-page-token` is `None` (absent or `null`) or empty. A
     /// repeated `next-page-token` within the same listing is rejected to prevent infinite loops.
@@ -700,19 +707,33 @@ impl IcebergRestCatalogProvider {
         Extract: Fn(Resp) -> (Option<Vec<Item>>, Option<Box<PageToken>>),
     {
         let mut items = Vec::new();
-        let mut page_token = page_size.map(|_| PageToken(String::new()));
+        let mut effective_page_size = page_size;
+        let mut page_token = effective_page_size.map(|_| PageToken(String::new()));
         let mut seen_tokens = HashSet::new();
+        let mut retried_with_pagination = false;
 
         loop {
             let current_token = page_token.clone();
+            let current_page_size = effective_page_size;
             let response = match self
                 .with_auth_retry(|client| {
                     let token = current_token.clone();
-                    fetch_page(client, token, page_size)
+                    fetch_page(client, token, current_page_size)
                 })
                 .await?
             {
                 Ok(response) => response.inner,
+                Err(error)
+                    if current_token.is_none()
+                        && current_page_size.is_none()
+                        && !retried_with_pagination
+                        && error.status() == Some(reqwest::StatusCode::BAD_REQUEST) =>
+                {
+                    retried_with_pagination = true;
+                    effective_page_size = Some(REST_CATALOG_FALLBACK_PAGE_SIZE);
+                    page_token = Some(PageToken(String::new()));
+                    continue;
+                }
                 Err(error) => return Ok(Err(error)),
             };
 
@@ -8786,6 +8807,67 @@ mod tests {
             matches!(&err, CatalogError::External(msg) if msg.contains("duplicate next-page-token")),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_list_retries_with_empty_page_token_on_mandatory_pagination_400() {
+        let ctx = TestContext::new(None).await;
+        let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
+
+        // First unpaginated request rejected with 400 (e.g. Polaris LIST_PAGINATION_MAX_PAGE_SIZE).
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/ns1/tables"))
+            .and(query_param_is_missing("pageToken"))
+            .and(query_param_is_missing("pageSize"))
+            .respond_with(iceberg_error_response(400, "BadRequestException"))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        // Retry with pageToken="" and fallback pageSize returns page 1 + next-page-token.
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/ns1/tables"))
+            .and(query_param("pageToken", ""))
+            .and(query_param(
+                "pageSize",
+                REST_CATALOG_FALLBACK_PAGE_SIZE.to_string(),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "identifiers": [{ "namespace": ["ns1"], "name": "t1" }],
+                "next-page-token": "page-2"
+            })))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/ns1/tables"))
+            .and(query_param("pageToken", "page-2"))
+            .and(query_param(
+                "pageSize",
+                REST_CATALOG_FALLBACK_PAGE_SIZE.to_string(),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "identifiers": [{ "namespace": ["ns1"], "name": "t2" }],
+                "next-page-token": null
+            })))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        let tables = ctx.catalog.list_tables(&namespace).await.unwrap();
+        let names: Vec<_> = tables.into_iter().map(|t| t.name).collect();
+        assert_eq!(names, vec!["t1", "t2"]);
+
+        // Genuine 400 that also fails with pageToken="" still propagates as an error.
+        let bad_ns = Namespace::try_from(vec!["bad_ns".to_string()]).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/bad%5Fns/tables"))
+            .respond_with(iceberg_error_response(400, "BadRequestException"))
+            .expect(2)
+            .mount(&ctx.server)
+            .await;
+        assert!(ctx.catalog.list_tables(&bad_ns).await.is_err());
     }
 
     #[tokio::test]

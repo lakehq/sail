@@ -91,6 +91,6 @@ pub mod r#gen {
 
 pub use provider::{
     IcebergRestCatalogOptions, IcebergRestCatalogProvider, REST_CATALOG_PROP_HEADER_PREFIX,
-    REST_CATALOG_PROP_PREFIX, REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE,
-    validate_custom_headers,
+    REST_CATALOG_PROP_PAGE_SIZE, REST_CATALOG_PROP_PREFIX, REST_CATALOG_PROP_URI,
+    REST_CATALOG_PROP_WAREHOUSE, validate_custom_headers,
 };

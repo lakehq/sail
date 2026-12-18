@@ -973,6 +973,10 @@ pub enum CatalogType {
         prefix: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         namespace_separator: Option<String>,
+        /// Maximum number of items requested per page for paginated Iceberg REST list
+        /// endpoints (equivalent to Iceberg `rest-page-size`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rest_page_size: Option<i32>,
         /// The value of the `X-Iceberg-Access-Delegation` header sent when loading a table
         /// (and when creating or staging a table if `vended_credentials` is `true`). When
         /// `vended_credentials` is `true`, defaults to `vended-credentials` unless overridden

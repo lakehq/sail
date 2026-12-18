@@ -430,3 +430,23 @@ fn test_iceberg_rest_custom_headers_parse_and_redact() {
     assert!(rendered.contains("Polaris-Realm"), "{rendered}");
     assert!(rendered.contains("[REDACTED]"), "{rendered}");
 }
+
+#[test]
+fn test_iceberg_rest_page_size_parses() {
+    let catalog: CatalogType = toml::from_str(
+        r#"
+            type = "iceberg-rest"
+            name = "polaris"
+            uri = "http://localhost:8181/api/catalog"
+            rest_page_size = 50
+        "#,
+    )
+    .expect("Iceberg REST config with rest_page_size should parse from TOML");
+
+    match catalog {
+        CatalogType::IcebergRest { rest_page_size, .. } => {
+            assert_eq!(rest_page_size, Some(50));
+        }
+        other => panic!("unexpected catalog type: {other:?}"),
+    }
+}
