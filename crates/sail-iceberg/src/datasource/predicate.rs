@@ -165,8 +165,16 @@ impl Predicate {
                         _ => Self::Unknown,
                     };
                 }
-                let Ok(value) = predicate_scalar_to_literal(scalar, &field.field_type, op) else {
-                    return Self::Unknown;
+                let value = match predicate_scalar_to_literal(scalar, &field.field_type, op) {
+                    Ok(value) => value,
+                    // No column value, including NULL, can be null-safe equal
+                    // to a non-null literal outside the column's domain.
+                    Err(LiteralError::Unrepresentable)
+                        if matches!(op, Operator::IsNotDistinctFrom | Operator::IsDistinctFrom) =>
+                    {
+                        return Self::Constant(Some(op == Operator::IsDistinctFrom));
+                    }
+                    Err(_) => return Self::Unknown,
                 };
                 let operation = match op {
                     Operator::Eq
@@ -563,6 +571,12 @@ fn source_field<'a>(
     }
 }
 
+#[derive(Debug)]
+enum LiteralError {
+    Unrepresentable,
+    Unsupported,
+}
+
 /// Convert a predicate literal scalar to the column's Iceberg primitive type,
 /// preserving the comparison after a lossless widening cast. For ordered
 /// comparisons, round the bound up for `<` and `>=`, down for `>` and `<=`.
@@ -571,7 +585,7 @@ fn predicate_scalar_to_literal(
     scalar: &ScalarValue,
     iceberg_type: &Type,
     op: Operator,
-) -> Result<PrimitiveLiteral, String> {
+) -> Result<PrimitiveLiteral, LiteralError> {
     if let Ok(literal) = scalar_to_primitive_literal(scalar, iceberg_type) {
         return Ok(literal);
     }
@@ -579,7 +593,7 @@ fn predicate_scalar_to_literal(
         (Type::Primitive(PrimitiveType::Int), ScalarValue::Int64(Some(value))) => {
             i32::try_from(*value)
                 .map(PrimitiveLiteral::Int)
-                .map_err(|_| format!("Int64 literal {value} overflows Iceberg int"))
+                .map_err(|_| LiteralError::Unrepresentable)
         }
         (Type::Primitive(PrimitiveType::Int), ScalarValue::Float64(Some(value))) => {
             let bound = match op {
@@ -591,24 +605,21 @@ fn predicate_scalar_to_literal(
             if f64::from(narrowed) == bound {
                 Ok(PrimitiveLiteral::Int(narrowed))
             } else {
-                Err(format!(
-                    "Float64 literal {value} cannot be represented exactly as Iceberg int"
-                ))
+                Err(LiteralError::Unrepresentable)
             }
         }
         (
             Type::Primitive(integer @ (PrimitiveType::Int | PrimitiveType::Long)),
             ScalarValue::Decimal128(Some(value), _, scale),
         ) => {
-            let scale =
-                u32::try_from(*scale).map_err(|_| format!("Invalid decimal scale {scale}"))?;
+            let scale = u32::try_from(*scale).map_err(|_| LiteralError::Unsupported)?;
             let bound = reduce_decimal_scale(*value, scale, op)?;
             if *integer == PrimitiveType::Int {
                 i32::try_from(bound).map(PrimitiveLiteral::Int)
             } else {
                 i64::try_from(bound).map(PrimitiveLiteral::Long)
             }
-            .map_err(|_| format!("Decimal bound {bound} overflows Iceberg {integer}"))
+            .map_err(|_| LiteralError::Unrepresentable)
         }
         (Type::Primitive(PrimitiveType::Float), ScalarValue::Float64(Some(value))) => {
             if value.is_nan() {
@@ -626,11 +637,7 @@ fn predicate_scalar_to_literal(
                     Operator::Gt | Operator::LtEq if rounded > *value => nearest.next_down(),
                     Operator::Lt | Operator::GtEq | Operator::Gt | Operator::LtEq => nearest,
                     _ if rounded == *value => nearest,
-                    _ => {
-                        return Err(format!(
-                            "Float64 literal {value} cannot be represented exactly as Iceberg float"
-                        ));
-                    }
+                    _ => return Err(LiteralError::Unrepresentable),
                 };
                 Ok(PrimitiveLiteral::Float(OrderedFloat(bound)))
             }
@@ -663,30 +670,26 @@ fn predicate_scalar_to_literal(
         ) => value
             .checked_mul(1_000_000)
             .map(PrimitiveLiteral::Long)
-            .ok_or_else(|| "TimestampSecond literal overflows Iceberg timestamptz".to_string()),
+            .ok_or(LiteralError::Unsupported),
         (
             Type::Primitive(PrimitiveType::Timestamptz),
             ScalarValue::TimestampMillisecond(Some(value), Some(_)),
         ) => value
             .checked_mul(1_000)
             .map(PrimitiveLiteral::Long)
-            .ok_or_else(|| {
-                "TimestampMillisecond literal overflows Iceberg timestamptz".to_string()
-            }),
+            .ok_or(LiteralError::Unsupported),
         (
             Type::Primitive(PrimitiveType::Timestamptz),
             ScalarValue::TimestampNanosecond(Some(value), Some(_)),
         ) if value.rem_euclid(1_000) == 0 => Ok(PrimitiveLiteral::Long(value / 1_000)),
-        _ => Err(format!(
-            "Cannot convert scalar {scalar:?} to Iceberg type {iceberg_type}"
-        )),
+        _ => Err(LiteralError::Unsupported),
     }
 }
 
-fn reduce_decimal_scale(value: i128, digits: u32, op: Operator) -> Result<i128, String> {
+fn reduce_decimal_scale(value: i128, digits: u32, op: Operator) -> Result<i128, LiteralError> {
     let factor = 10i128
         .checked_pow(digits)
-        .ok_or_else(|| "Decimal scale difference overflow".to_string())?;
+        .ok_or(LiteralError::Unsupported)?;
     let floor = value.div_euclid(factor);
     if value.rem_euclid(factor) == 0 {
         return Ok(floor);
@@ -694,7 +697,7 @@ fn reduce_decimal_scale(value: i128, digits: u32, op: Operator) -> Result<i128, 
     match op {
         Operator::Lt | Operator::GtEq => Ok(floor + 1),
         Operator::Gt | Operator::LtEq => Ok(floor),
-        _ => Err("Decimal literal loses precision when narrowed".to_string()),
+        _ => Err(LiteralError::Unrepresentable),
     }
 }
 
@@ -704,9 +707,8 @@ fn rescale_decimal_literal(
     target_precision: u32,
     target_scale: u32,
     op: Operator,
-) -> Result<PrimitiveLiteral, String> {
-    let source_scale =
-        u32::try_from(source_scale).map_err(|_| format!("Invalid decimal scale {source_scale}"))?;
+) -> Result<PrimitiveLiteral, LiteralError> {
+    let source_scale = u32::try_from(source_scale).map_err(|_| LiteralError::Unsupported)?;
     let rescaled = if source_scale == target_scale {
         value
     } else if source_scale > target_scale {
@@ -714,16 +716,16 @@ fn rescale_decimal_literal(
     } else {
         let factor = 10i128
             .checked_pow(target_scale - source_scale)
-            .ok_or_else(|| "Decimal scale difference overflow".to_string())?;
+            .ok_or(LiteralError::Unsupported)?;
         value
             .checked_mul(factor)
-            .ok_or_else(|| "Decimal literal overflows target scale".to_string())?
+            .ok_or(LiteralError::Unrepresentable)?
     };
     if target_precision < 39
         && let Some(limit) = 10i128.checked_pow(target_precision)
         && rescaled.unsigned_abs() >= limit as u128
     {
-        return Err("Decimal literal exceeds target precision".to_string());
+        return Err(LiteralError::Unrepresentable);
     }
     Ok(PrimitiveLiteral::Int128(rescaled))
 }
@@ -1654,7 +1656,8 @@ mod tests {
             let nearest = threshold as f32;
             for op in [Operator::Lt, Operator::LtEq, Operator::Gt, Operator::GtEq] {
                 let scalar = ScalarValue::Float64(Some(threshold));
-                let PrimitiveLiteral::Float(bound) = predicate_scalar_to_literal(&scalar, &ty, op)?
+                let Ok(PrimitiveLiteral::Float(bound)) =
+                    predicate_scalar_to_literal(&scalar, &ty, op)
                 else {
                     return Err("expected a float bound".into());
                 };
@@ -1727,6 +1730,40 @@ mod tests {
             Predicate::new(&schema, &widened.clone().eq(lit(-0.0f64))),
             Predicate::new(&schema, &col("i").eq(lit(0))),
         );
+
+        for op in [Operator::IsNotDistinctFrom, Operator::IsDistinctFrom] {
+            let compare = |left: Expr, right: Expr| {
+                Predicate::new(
+                    &schema,
+                    &Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right))),
+                )
+            };
+            let impossible = Predicate::Constant(Some(op == Operator::IsDistinctFrom));
+            assert_eq!(compare(widened.clone(), lit(1.5f64)), impossible);
+            assert_eq!(
+                compare(cast(col("i"), DataType::Int64), lit(i64::MAX)),
+                impossible
+            );
+            assert_eq!(
+                compare(
+                    cast(col("d"), DataType::Decimal128(10, 2)),
+                    lit(ScalarValue::Decimal128(Some(10_000_000), 10, 2))
+                ),
+                impossible
+            );
+            assert_eq!(
+                compare(widened.clone(), lit(1.0f64)),
+                compare(col("i"), lit(1))
+            );
+            assert!(!compare(cast(col("big"), DataType::Float64), lit(1.5f64)).supported());
+            assert!(
+                !compare(
+                    col("ntz"),
+                    lit(ScalarValue::TimestampNanosecond(Some(1), None))
+                )
+                .supported()
+            );
+        }
 
         let decimal = cast(col("i"), DataType::Decimal128(11, 1));
         let fraction = lit(ScalarValue::Decimal128(Some(-15), 11, 1));

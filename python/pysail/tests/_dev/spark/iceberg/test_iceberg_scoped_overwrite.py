@@ -103,22 +103,31 @@ def test_iceberg_predicate_overwrite_rewrites_only_candidate_partition(spark, tm
 @pytest.mark.parametrize(
     ("id_type", "condition", "remaining"),
     [
-        ("INT", "id = 1.0D", [-2, -1, 0, 2]),
-        ("INT", "id = -0.0D", [-2, -1, 1, 2]),
-        ("INT", "id < 1.5D", [2]),
-        ("INT", "-1.5D <= id", [-2]),
-        ("INT", "id > -1.5", [-2]),
-        ("INT", "id <= -1.5", [-1, 0, 1, 2]),
-        ("BIGINT", "id < -1.5", [-1, 0, 1, 2]),
-        ("BIGINT", "1.5 > id", [2]),
-        ("BIGINT", "id <= 0.0000000001", [1, 2]),
-        ("DECIMAL(9,2)", "id < -0.999", [0, 1, 2]),
-        ("DECIMAL(9,2)", "id <= -0.001", [0, 1, 2]),
-        ("DECIMAL(9,2)", "0.001 > id", [1, 2]),
-        ("FLOAT", "id < 1.00000001D", [2]),
-        ("FLOAT", "id > -1.00000001D", [-2]),
-        ("FLOAT", "1.00000001D <= id", [-2, -1, 0, 1]),
-        ("FLOAT", "id <= -1.00000001D", [-1, 0, 1, 2]),
+        ("INT", "id = 1.0D", [None, -2, -1, 0, 2]),
+        ("INT", "id = -0.0D", [None, -2, -1, 1, 2]),
+        ("INT", "id < 1.5D", [None, 2]),
+        ("INT", "-1.5D <= id", [None, -2]),
+        ("INT", "id > -1.5", [None, -2]),
+        ("INT", "id <= -1.5", [None, -1, 0, 1, 2]),
+        ("BIGINT", "id < -1.5", [None, -1, 0, 1, 2]),
+        ("BIGINT", "1.5 > id", [None, 2]),
+        ("BIGINT", "id <= 0.0000000001", [None, 1, 2]),
+        ("DECIMAL(9,2)", "id < -0.999", [None, 0, 1, 2]),
+        ("DECIMAL(9,2)", "id <= -0.001", [None, 0, 1, 2]),
+        ("DECIMAL(9,2)", "0.001 > id", [None, 1, 2]),
+        ("FLOAT", "id < 1.00000001D", [None, 2]),
+        ("FLOAT", "id > -1.00000001D", [None, -2]),
+        ("FLOAT", "1.00000001D <= id", [None, -2, -1, 0, 1]),
+        ("FLOAT", "id <= -1.00000001D", [None, -1, 0, 1, 2]),
+        ("INT", "id <=> 1.2D", [None, -2, -1, 0, 1, 2]),
+        ("INT", "NOT (id <=> -1.5)", []),
+        ("INT", "id <=> 99999999999L", [None, -2, -1, 0, 1, 2]),
+        ("BIGINT", "id <=> -1.5", [None, -2, -1, 0, 1, 2]),
+        ("BIGINT", "id <=> 9223372036854775808.0", [None, -2, -1, 0, 1, 2]),
+        ("DECIMAL(9,2)", "id <=> 1.001", [None, -2, -1, 0, 1, 2]),
+        ("FLOAT", "NOT (id <=> 1.00000001D)", []),
+        ("FLOAT", "id <=> 1.0D", [None, -2, -1, 0, 2]),
+        ("INT", "NOT (id <=> 1.0D)", [1]),
     ],
 )
 def test_iceberg_predicate_overwrite_widened_numeric(spark, tmp_path, id_type, condition, remaining):
@@ -130,7 +139,7 @@ def test_iceberg_predicate_overwrite_widened_numeric(spark, tmp_path, id_type, c
         data = spark.createDataFrame([(-2,), (-1,), (0,), (1,), (2,), (None,)], schema="id INT")
         data.select(id_column).writeTo(table).append()
         spark.range(3, 4).select(id_column).writeTo(table).overwrite(F.expr(condition))
-        assert [row.id for row in spark.table(table).orderBy("id").collect()] == [None, *remaining, 3]
+        assert [row.id for row in spark.table(table).orderBy("id").collect()] == [*remaining, 3]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
