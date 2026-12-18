@@ -283,6 +283,7 @@ pub(super) struct WritePlanBuilder {
     table_comment: Option<String>,
     table_is_external: bool,
     pub(super) sql_insert: bool,
+    metadata_only: bool,
     write_v2_create_replace: bool,
     identity_columns_to_track: Vec<String>,
 }
@@ -305,6 +306,7 @@ impl WritePlanBuilder {
             table_comment: None,
             table_is_external: false,
             sql_insert: false,
+            metadata_only: false,
             write_v2_create_replace: false,
             identity_columns_to_track: Vec::new(),
         }
@@ -317,6 +319,11 @@ impl WritePlanBuilder {
 
     pub fn with_sql_insert(mut self) -> Self {
         self.sql_insert = true;
+        self
+    }
+
+    pub fn with_metadata_only(mut self) -> Self {
+        self.metadata_only = true;
         self
     }
 
@@ -480,6 +487,7 @@ impl PlanResolver<'_> {
             table_comment,
             table_is_external,
             sql_insert,
+            metadata_only,
             write_v2_create_replace,
             identity_columns_to_track,
         } = builder;
@@ -530,6 +538,7 @@ impl PlanResolver<'_> {
             identity_columns_to_track,
             delta_append_predicate: None,
             sql_insert,
+            metadata_only,
             // The mode will be set later so the value here is just a placeholder.
             mode: SinkMode::ErrorIfExists,
             partition_by: partition_by.clone(),

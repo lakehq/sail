@@ -514,7 +514,8 @@ impl PlanResolver<'_> {
             })
             .with_mode(write_mode)
             .with_format("delta".to_string())
-            .with_table_is_external(true);
+            .with_table_is_external(true)
+            .with_metadata_only();
         self.resolve_write_with_builder(empty_input, builder, state)
             .await
     }

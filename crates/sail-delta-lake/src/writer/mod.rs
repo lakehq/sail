@@ -12,6 +12,7 @@ pub(crate) mod variant_shredding;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -148,6 +149,8 @@ pub struct WriterConfig {
     pub writer_properties: WriterProperties,
     /// Size above which we will write a buffered parquet file to disk
     pub target_file_size: u64,
+    /// Maximum number of rows to write to a single parquet file (`None` = unlimited)
+    pub max_records_per_file: Option<NonZeroU64>,
     /// Row chunks passed to parquet writer
     pub write_batch_size: usize,
     /// Number of indexed columns for statistics
@@ -192,6 +195,7 @@ impl WriterConfig {
             materialize_partition_columns: true,
             writer_properties,
             target_file_size,
+            max_records_per_file: None,
             write_batch_size,
             num_indexed_cols,
             string_prefix_length: stats::DEFAULT_STRING_PREFIX_LENGTH,
@@ -221,6 +225,20 @@ impl WriterConfig {
             .set_writer_version(version)
             .set_statistics_truncate_length(truncate)
             .build();
+        self
+    }
+
+    pub fn with_compression(mut self, compression: Compression) -> Self {
+        self.writer_properties = self
+            .writer_properties
+            .into_builder()
+            .set_compression(compression)
+            .build();
+        self
+    }
+
+    pub fn with_max_records_per_file(mut self, max_records_per_file: Option<NonZeroU64>) -> Self {
+        self.max_records_per_file = max_records_per_file;
         self
     }
 
@@ -435,6 +453,7 @@ impl DeltaWriter {
             partition_values,
             self.config.writer_properties.clone(),
             self.config.target_file_size,
+            self.config.max_records_per_file,
             self.config.write_batch_size,
             self.config.variant_shredding.clone(),
         );
@@ -482,6 +501,8 @@ pub struct PartitionWriterConfig {
     pub writer_properties: WriterProperties,
     /// Size above which we will write a buffered parquet file to disk
     pub target_file_size: u64,
+    /// Maximum number of rows to write to a single parquet file (`None` = unlimited)
+    pub max_records_per_file: Option<NonZeroU64>,
     /// Row chunks passed to parquet writer
     pub write_batch_size: usize,
     /// Variant shredding behavior for this partition writer.
@@ -489,6 +510,7 @@ pub struct PartitionWriterConfig {
 }
 
 impl PartitionWriterConfig {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         table_path: Path,
         layout: FileLayout,
@@ -496,6 +518,7 @@ impl PartitionWriterConfig {
         partition_values: IndexMap<String, ScalarValue>,
         writer_properties: WriterProperties,
         target_file_size: u64,
+        max_records_per_file: Option<NonZeroU64>,
         write_batch_size: usize,
         variant_shredding: VariantShreddingConfig,
     ) -> Self {
@@ -513,6 +536,7 @@ impl PartitionWriterConfig {
             partition_values,
             writer_properties,
             target_file_size,
+            max_records_per_file,
             write_batch_size,
             variant_shredding,
         }
@@ -525,6 +549,7 @@ pub struct PartitionWriter {
     config: PartitionWriterConfig,
     current_path: Option<String>,
     arrow_writer: Option<AsyncArrowWriter<ParquetObjectSink>>,
+    current_file_rows: u64,
     physical_file_schema: ArrowSchemaRef,
     pending_batches: Vec<RecordBatch>,
     pending_rows: usize,
@@ -551,12 +576,13 @@ impl PartitionWriter {
     ) -> Result<Self, DeltaTableError> {
         let physical_file_schema = config.file_schema.clone();
         let variant_shredding_initialized = !config.variant_shredding.enabled;
-        let mut writer = Self {
+        Ok(Self {
             object_store,
             writer_id: Uuid::new_v4(),
             config,
             current_path: None,
             arrow_writer: None,
+            current_file_rows: 0,
             physical_file_schema,
             pending_batches: Vec::new(),
             pending_rows: 0,
@@ -571,11 +597,7 @@ impl PartitionWriter {
             stats_excluded_columns,
             repeated_null_counts: HashMap::new(),
             float_bounds: HashMap::new(),
-        };
-        if variant_shredding_initialized {
-            writer.reset_writer()?;
-        }
-        Ok(writer)
+        })
     }
 
     pub fn with_selected_stats_columns(
@@ -621,9 +643,11 @@ impl PartitionWriter {
     }
 
     async fn write_physical_batch(&mut self, batch: &RecordBatch) -> Result<(), DeltaTableError> {
-        if self.arrow_writer.is_none() {
+        if self.variant_shredding_plan.is_some()
+            && self.part_counter == 0
+            && self.arrow_writer.is_none()
+        {
             self.physical_file_schema = batch.schema();
-            self.reset_writer()?;
         }
         let batch = canonicalize_batch_float_nans(batch)?;
 
@@ -636,23 +660,44 @@ impl PartitionWriter {
         }
 
         let max_offset = batch.num_rows();
-        for offset in (0..max_offset).step_by(self.config.write_batch_size) {
-            let length = usize::min(self.config.write_batch_size, max_offset - offset);
+        let mut offset = 0;
+        while offset < max_offset {
+            if self.arrow_writer.is_none() {
+                self.reset_writer()?;
+            }
+            let remaining_in_batch = max_offset - offset;
+            let mut length = usize::min(self.config.write_batch_size, remaining_in_batch);
+            if let Some(max_records) = self.config.max_records_per_file {
+                let remaining_in_file = max_records.get().saturating_sub(self.current_file_rows);
+                if remaining_in_file == 0 {
+                    self.flush_open_writer().await?;
+                    continue;
+                }
+                let cap = usize::try_from(remaining_in_file).unwrap_or(usize::MAX);
+                length = usize::min(length, cap);
+            }
+
             let slice = batch.slice(offset, length);
             if let Some(writer) = self.arrow_writer.as_mut() {
                 writer.write(&slice).await.map_err(|e| {
                     DeltaTableError::generic(format!("Failed to write batch slice: {e}"))
                 })?;
             }
+            self.current_file_rows = self.current_file_rows.saturating_add(length as u64);
             self.accumulate_repeated_null_counts(&slice)?;
             self.accumulate_float_bounds(&slice)?;
+            offset += length;
 
-            // Check if need to flush after writing the slice
-            let estimated_size = self.arrow_writer.as_ref().map_or(0, |writer| {
+            let reached_record_limit = self
+                .config
+                .max_records_per_file
+                .is_some_and(|limit| self.current_file_rows >= limit.get());
+            let reached_size_limit = self.arrow_writer.as_ref().is_some_and(|writer| {
                 writer.bytes_written() as u64 + writer.in_progress_size() as u64
+                    >= self.config.target_file_size
             });
 
-            if estimated_size >= self.config.target_file_size {
+            if reached_record_limit || reached_size_limit {
                 self.flush_open_writer().await?;
             }
         }
@@ -916,7 +961,6 @@ impl PartitionWriter {
 
         if self.variant_shredding_plan.is_none() {
             self.physical_file_schema = self.config.file_schema.clone();
-            self.reset_writer()?;
         }
 
         Ok(())
@@ -954,22 +998,22 @@ impl PartitionWriter {
     }
 
     async fn flush_open_writer(&mut self) -> Result<(), DeltaTableError> {
-        if self.arrow_writer.is_none() {
+        let Some(mut writer) = self.arrow_writer.take() else {
             return Ok(());
-        }
-
-        let mut writer = self
-            .arrow_writer
-            .take()
-            .ok_or_else(|| DeltaTableError::generic("Arrow writer not available".to_string()))?;
+        };
         let relative_path = self
             .current_path
             .take()
             .ok_or_else(|| DeltaTableError::generic("File path not available".to_string()))?;
+        let current_rows = std::mem::take(&mut self.current_file_rows);
+        let repeated_null_counts = std::mem::take(&mut self.repeated_null_counts);
+        let float_bounds = std::mem::take(&mut self.float_bounds);
 
-        // Do not publish an empty object when closing a freshly reset writer.
-        if writer.in_progress_rows() == 0 && writer.flushed_row_groups().is_empty() {
-            self.reset_writer()?;
+        // Do not publish an empty object when closing a writer with no written rows.
+        if current_rows == 0
+            && writer.in_progress_rows() == 0
+            && writer.flushed_row_groups().is_empty()
+        {
             return Ok(());
         }
 
@@ -981,10 +1025,14 @@ impl PartitionWriter {
             i64::try_from(writer.bytes_written()).map_err(DeltaTableError::generic_err)?;
 
         // Create Add action with statistics
-        let add_action = self.create_add_action(&relative_path, file_size, &metadata)?;
+        let add_action = self.create_add_action(
+            &relative_path,
+            file_size,
+            &metadata,
+            &repeated_null_counts,
+            &float_bounds,
+        )?;
         self.files_written.push(add_action);
-
-        self.reset_writer()?;
 
         Ok(())
     }
@@ -1000,7 +1048,7 @@ impl PartitionWriter {
             Compression::GZIP(_) => ".gz",
             Compression::LZO => ".lzo",
             Compression::BROTLI(_) => ".br",
-            Compression::LZ4 => ".lz4",
+            Compression::LZ4 => ".lz4hadoop",
             Compression::ZSTD(_) => ".zstd",
             Compression::LZ4_RAW => ".lz4raw",
         };
@@ -1039,6 +1087,8 @@ impl PartitionWriter {
         path: &str,
         file_size: i64,
         metadata: &ParquetMetaData,
+        repeated_null_counts: &HashMap<ColumnName, u64>,
+        float_bounds: &HashMap<ColumnName, FloatStatBounds>,
     ) -> Result<Add, DeltaTableError> {
         let selection = StatsSelection {
             num_indexed_cols: self.num_indexed_cols,
@@ -1053,8 +1103,8 @@ impl PartitionWriter {
             file_size,
             metadata,
             &selection,
-            &self.repeated_null_counts,
-            &self.float_bounds,
+            repeated_null_counts,
+            float_bounds,
         )
     }
 
@@ -1070,6 +1120,7 @@ impl PartitionWriter {
         .map_err(|e| DeltaTableError::generic(format!("Failed to create new arrow writer: {e}")))?;
         self.current_path = Some(relative_path);
         self.arrow_writer = Some(arrow_writer);
+        self.current_file_rows = 0;
         self.repeated_null_counts.clear();
         self.float_bounds.clear();
         Ok(())
@@ -1632,6 +1683,229 @@ mod tests {
             .head(&Path::parse(format!("{table_path}/{decoded}"))?)
             .await?;
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn max_records_per_file_splits_single_and_multiple_batches_with_stats()
+    -> Result<(), DeltaTableError> {
+        use std::num::NonZeroU64;
+
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        // Test both max_records_per_file < write_batch_size and > write_batch_size,
+        // exact multiples, remainders, and cap = 1 across single and multi-batch writes.
+        for (write_batch_size, limit, batch_sizes, expected_rows) in [
+            (1024, 5, vec![12], vec![5, 5, 2]),
+            (1024, 5, vec![10], vec![5, 5]),
+            (1024, 1, vec![4], vec![1, 1, 1, 1]),
+            (3, 5, vec![12], vec![5, 5, 2]),
+            (1024, 5, vec![2, 2, 4, 3], vec![5, 5, 1]),
+        ] {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let table_path = Path::from("delta_table");
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            let config = WriterConfig::new(
+                schema.clone(),
+                vec![],
+                vec![],
+                None,
+                100 * 1024 * 1024,
+                write_batch_size,
+                DataSkippingNumIndexedCols::NumColumns(32),
+                None,
+                Default::default(),
+                VariantShreddingConfig::default(),
+            )
+            .with_max_records_per_file(NonZeroU64::new(limit));
+            let mut writer = DeltaWriter::new(Arc::clone(&store), table_path.clone(), config);
+
+            let mut next_id = 0_i32;
+            for count in batch_sizes {
+                let ids: Vec<i32> = (next_id..next_id + count).collect();
+                next_id += count;
+                let batch = RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(Int32Array::from(ids)) as ArrayRef],
+                )
+                .map_err(DeltaTableError::generic_err)?;
+                writer.write(&batch).await?;
+            }
+            let adds = writer.close().await?;
+            assert_eq!(adds.len(), expected_rows.len());
+
+            let mut actual_rows = Vec::new();
+            let mut all_ids = Vec::new();
+            let mut cursor = 0_i32;
+            for (add, expected_count) in adds.iter().zip(&expected_rows) {
+                let bytes = store
+                    .get(
+                        &Path::parse(format!("{table_path}/{}", add.path))
+                            .map_err(DeltaTableError::generic_err)?,
+                    )
+                    .await
+                    .map_err(DeltaTableError::generic_err)?
+                    .bytes()
+                    .await
+                    .map_err(DeltaTableError::generic_err)?;
+                let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)
+                    .map_err(DeltaTableError::generic_err)?;
+                let num_rows = builder.metadata().file_metadata().num_rows() as usize;
+                actual_rows.push(num_rows);
+                let stats_json: serde_json::Value =
+                    serde_json::from_str(add.stats.as_deref().unwrap_or_default())
+                        .map_err(DeltaTableError::generic_err)?;
+                assert_eq!(stats_json["numRecords"], serde_json::json!(*expected_count));
+                assert_eq!(stats_json["minValues"]["id"], serde_json::json!(cursor));
+                assert_eq!(
+                    stats_json["maxValues"]["id"],
+                    serde_json::json!(cursor + (*expected_count as i32) - 1)
+                );
+                cursor += *expected_count as i32;
+                for batch in builder.build().map_err(DeltaTableError::generic_err)? {
+                    let batch = batch.map_err(DeltaTableError::generic_err)?;
+                    let col = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .ok_or_else(|| DeltaTableError::generic("expected Int32Array"))?;
+                    all_ids.extend(col.values().iter().copied());
+                }
+            }
+            assert_eq!(actual_rows, expected_rows);
+            assert_eq!(all_ids, (0..next_id).collect::<Vec<_>>());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn max_records_per_file_is_enforced_per_partition() -> Result<(), DeltaTableError> {
+        use std::num::NonZeroU64;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let table_path = Path::from("delta_table");
+        let batch = make_batch(
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            vec!["a", "a", "a", "a", "a", "a", "a", "b", "b", "b", "b", "b"],
+        )?;
+        let config = WriterConfig::new(
+            batch.schema(),
+            vec!["part".to_string()],
+            vec!["part".to_string()],
+            None,
+            100 * 1024 * 1024,
+            1024,
+            DataSkippingNumIndexedCols::NumColumns(32),
+            None,
+            Default::default(),
+            VariantShreddingConfig::default(),
+        )
+        .with_max_records_per_file(NonZeroU64::new(3));
+        let mut writer = DeltaWriter::new(Arc::clone(&store), table_path, config);
+        writer.write(&batch).await?;
+        let adds = writer.close().await?;
+
+        let mut counts_by_part: std::collections::HashMap<String, Vec<i64>> =
+            std::collections::HashMap::new();
+        for add in adds {
+            let part = add.partition_values["part"].clone().unwrap_or_default();
+            let num_records = add
+                .get_stats()
+                .map_err(DeltaTableError::generic_err)?
+                .ok_or_else(|| DeltaTableError::generic("missing stats"))?
+                .num_records;
+            counts_by_part.entry(part).or_default().push(num_records);
+        }
+        assert_eq!(counts_by_part.get("a"), Some(&vec![3, 3, 1]));
+        assert_eq!(counts_by_part.get("b"), Some(&vec![3, 2]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_honors_all_supported_compression_codecs() -> Result<(), DeltaTableError> {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["alpha", "beta", "gamma", "delta"])) as ArrayRef,
+            ],
+        )
+        .map_err(DeltaTableError::generic_err)?;
+
+        for (compression, expected_suffix) in [
+            (Compression::UNCOMPRESSED, "-c000.parquet"),
+            (Compression::SNAPPY, "-c000.snappy.parquet"),
+            (Compression::GZIP(GzipLevel::default()), "-c000.gz.parquet"),
+            (
+                Compression::BROTLI(BrotliLevel::default()),
+                "-c000.br.parquet",
+            ),
+            (Compression::LZ4, "-c000.lz4hadoop.parquet"),
+            (Compression::LZ4_RAW, "-c000.lz4raw.parquet"),
+            (
+                Compression::ZSTD(ZstdLevel::default()),
+                "-c000.zstd.parquet",
+            ),
+        ] {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let table_path = Path::from("delta_table");
+            let config = WriterConfig::new(
+                schema.clone(),
+                vec![],
+                vec![],
+                None,
+                100 * 1024 * 1024,
+                1024,
+                DataSkippingNumIndexedCols::NumColumns(32),
+                None,
+                Default::default(),
+                VariantShreddingConfig::default(),
+            )
+            .with_compression(compression);
+            let mut writer = DeltaWriter::new(Arc::clone(&store), table_path.clone(), config);
+            writer.write(&batch).await?;
+            let adds = writer.close().await?;
+            assert_eq!(adds.len(), 1);
+            assert!(
+                adds[0].path.ends_with(expected_suffix),
+                "expected suffix {expected_suffix}, got {}",
+                adds[0].path
+            );
+
+            let bytes = store
+                .get(
+                    &Path::parse(format!("{table_path}/{}", adds[0].path))
+                        .map_err(DeltaTableError::generic_err)?,
+                )
+                .await
+                .map_err(DeltaTableError::generic_err)?
+                .bytes()
+                .await
+                .map_err(DeltaTableError::generic_err)?;
+            let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)
+                .map_err(DeltaTableError::generic_err)?;
+            for rg in builder.metadata().row_groups() {
+                for col in rg.columns() {
+                    assert_eq!(col.compression(), compression);
+                }
+            }
+            let read_rows: usize = builder
+                .build()
+                .map_err(DeltaTableError::generic_err)?
+                .map(|b| b.map(|batch| batch.num_rows()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(DeltaTableError::generic_err)?
+                .into_iter()
+                .sum();
+            assert_eq!(read_rows, 4);
+        }
         Ok(())
     }
 }

@@ -393,6 +393,8 @@ pub struct SinkInfo {
     pub identity_columns_to_track: Vec<String>,
     /// SQL INSERT has a format-selected result, unlike CTAS and internal writes.
     pub sql_insert: bool,
+    /// Schema-only table DDL that commits metadata without writing data files.
+    pub metadata_only: bool,
     pub mode: SinkMode,
     pub delta_append_predicate: Option<DeltaAppendPredicate>,
     pub partition_by: Vec<CatalogPartitionField>,

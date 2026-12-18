@@ -790,6 +790,8 @@ impl DeltaWriterExec {
                     options.session_string_prefix_length.as_deref(),
                 )?,
             )
+            .with_compression(options.compression.into_parquet_compression())
+            .with_max_records_per_file(options.max_records_per_file)
             .with_materialized_partition_columns(materialize_partitions)
             .with_selected_stats_columns(selected_stats_columns);
 
