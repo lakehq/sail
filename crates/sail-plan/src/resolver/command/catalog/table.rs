@@ -15,7 +15,7 @@ use sail_common_datafusion::catalog::delta::is_delta_coordinated_property;
 use sail_common_datafusion::catalog::display::is_user_table_property;
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
-    TableKind,
+    PartitionTransform, TableKind,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
@@ -669,8 +669,8 @@ impl PlanResolver<'_> {
             )
         };
         let is_external = is_external || delta_path.is_some();
-        let sort_by = self.resolve_catalog_table_sort(sort_by)?;
-        let bucket_by = self.resolve_catalog_table_bucket_by(bucket_by)?;
+        let sort_by = self.resolve_catalog_table_sort_for_columns(sort_by, &columns)?;
+        let bucket_by = self.resolve_catalog_table_bucket_by_for_columns(bucket_by, &columns)?;
         let cluster_by = cluster_by.map(|cols| {
             cols.into_iter()
                 .map(Vec::<String>::from)
@@ -972,6 +972,50 @@ impl PlanResolver<'_> {
         Ok((location, Some(reservation)))
     }
 
+    fn resolve_declared_table_column(
+        &self,
+        clause: &str,
+        name: &str,
+        columns: &[CreateTableColumnOptions],
+    ) -> PlanResult<String> {
+        if columns.is_empty() {
+            return Ok(name.to_string());
+        }
+        let mut exact = columns.iter().filter(|c| c.name == name);
+        match (exact.next(), exact.next()) {
+            (Some(column), None) => return Ok(column.name.clone()),
+            (Some(_), Some(_)) => {
+                return Err(PlanError::analysis(format!(
+                    "ambiguous {clause} column: {name}"
+                )));
+            }
+            (None, _) => {}
+        }
+        if !self.config.case_sensitive {
+            let mut matches = columns.iter().filter(|c| c.name.eq_ignore_ascii_case(name));
+            return match (matches.next(), matches.next()) {
+                (Some(column), None) => Ok(column.name.clone()),
+                (Some(_), Some(_)) => Err(PlanError::analysis(format!(
+                    "ambiguous {clause} column: {name}"
+                ))),
+                (None, _) => Err(PlanError::analysis(format!(
+                    "{clause} column not found: {name}"
+                ))),
+            };
+        }
+        Err(PlanError::analysis(format!(
+            "{clause} column not found: {name}"
+        )))
+    }
+
+    fn layout_column_dedup_key(&self, name: &str) -> String {
+        if self.config.case_sensitive {
+            name.to_string()
+        } else {
+            name.to_ascii_lowercase()
+        }
+    }
+
     fn resolve_catalog_table_partition_by(
         &self,
         partition_by: Vec<spec::PartitionColumn>,
@@ -979,17 +1023,41 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<Vec<CatalogPartitionField>> {
         let mut result = Vec::with_capacity(partition_by.len());
+        let mut seen: HashSet<(String, PartitionTransform)> = HashSet::new();
         for item in partition_by {
-            match item {
+            let field = match item {
                 spec::PartitionColumn::Expression(expr) => {
-                    result.push(self.resolve_partition_by_expression(expr)?);
+                    let mut field = self.resolve_partition_by_expression(expr)?;
+                    field.column = self.resolve_declared_table_column(
+                        "PARTITIONED BY",
+                        &field.column,
+                        columns,
+                    )?;
+                    field
                 }
                 spec::PartitionColumn::Definition(column) => {
                     let resolved = self.resolve_table_columns(vec![column], state)?.one()?;
-                    if let Some(existing) = columns
-                        .iter()
-                        .find(|c| c.name.eq_ignore_ascii_case(&resolved.name))
-                    {
+                    let existing =
+                        if let Some(exact) = columns.iter().find(|c| c.name == resolved.name) {
+                            Some(exact)
+                        } else if !self.config.case_sensitive {
+                            let mut matches = columns
+                                .iter()
+                                .filter(|c| c.name.eq_ignore_ascii_case(&resolved.name));
+                            match (matches.next(), matches.next()) {
+                                (Some(col), None) => Some(col),
+                                (Some(_), Some(_)) => {
+                                    return Err(PlanError::analysis(format!(
+                                        "ambiguous PARTITIONED BY column: {}",
+                                        resolved.name
+                                    )));
+                                }
+                                (None, _) => None,
+                            }
+                        } else {
+                            None
+                        };
+                    let column_name = if let Some(existing) = existing {
                         if existing.data_type != resolved.data_type {
                             return Err(PlanError::invalid(format!(
                                 "partition column '{}' has incompatible type: \
@@ -997,15 +1065,29 @@ impl PlanResolver<'_> {
                                 resolved.name, existing.data_type, resolved.data_type
                             )));
                         }
+                        existing.name.clone()
                     } else {
                         columns.push(resolved.clone());
-                    }
-                    result.push(CatalogPartitionField {
-                        column: resolved.name,
+                        resolved.name
+                    };
+                    CatalogPartitionField {
+                        column: column_name,
                         transform: None,
-                    });
+                    }
                 }
+            };
+            let normalized_transform = field.transform.unwrap_or(PartitionTransform::Identity);
+            let dedup_key = (
+                self.layout_column_dedup_key(&field.column),
+                normalized_transform,
+            );
+            if !seen.insert(dedup_key) {
+                return Err(PlanError::analysis(format!(
+                    "duplicate PARTITIONED BY field: {} ({normalized_transform:?})",
+                    field.column
+                )));
             }
+            result.push(field);
         }
         Ok(result)
     }
@@ -1128,6 +1210,15 @@ impl PlanResolver<'_> {
         &self,
         sort: Vec<spec::SortOrder>,
     ) -> PlanResult<Vec<CatalogTableSort>> {
+        self.resolve_catalog_table_sort_for_columns(sort, &[])
+    }
+
+    fn resolve_catalog_table_sort_for_columns(
+        &self,
+        sort: Vec<spec::SortOrder>,
+        columns: &[CreateTableColumnOptions],
+    ) -> PlanResult<Vec<CatalogTableSort>> {
+        let mut seen = HashSet::new();
         sort.into_iter()
             .map(|x| {
                 let spec::SortOrder {
@@ -1135,17 +1226,25 @@ impl PlanResolver<'_> {
                     direction,
                     null_ordering,
                 } = x;
-                let column = match *child {
+                let (column, dedup_key) = match *child {
                     spec::Expr::UnresolvedAttribute {
                         name,
                         plan_id: None,
                         is_metadata_column: false,
                     } => {
                         let name: Vec<String> = name.into();
-                        name.one()?
+                        let raw = name.one()?;
+                        let resolved =
+                            self.resolve_declared_table_column("SORTED BY", &raw, columns)?;
+                        let key = format!("col:{}", self.layout_column_dedup_key(&resolved));
+                        (resolved, key)
                     }
                     spec::Expr::UnresolvedFunction(function) => {
-                        resolve_catalog_sort_transform_function(function)?
+                        resolve_catalog_sort_transform_function(
+                            function,
+                            |col| self.resolve_declared_table_column("SORTED BY", col, columns),
+                            |col| self.layout_column_dedup_key(col),
+                        )?
                     }
                     _ => {
                         return Err(PlanError::unsupported(
@@ -1153,6 +1252,11 @@ impl PlanResolver<'_> {
                         ));
                     }
                 };
+                if !seen.insert(dedup_key) {
+                    return Err(PlanError::analysis(format!(
+                        "duplicate SORTED BY column: {column}"
+                    )));
+                }
                 let ascending = match direction {
                     spec::SortDirection::Ascending | spec::SortDirection::Unspecified => true,
                     spec::SortDirection::Descending => false,
@@ -1171,16 +1275,41 @@ impl PlanResolver<'_> {
         &self,
         bucket_by: Option<spec::SaveBucketBy>,
     ) -> PlanResult<Option<CatalogTableBucketBy>> {
-        Ok(bucket_by.map(|x| {
-            let spec::SaveBucketBy {
-                bucket_column_names,
-                num_buckets,
-            } = x;
-            CatalogTableBucketBy {
-                columns: bucket_column_names.into_iter().map(|x| x.into()).collect(),
-                num_buckets,
-            }
-        }))
+        self.resolve_catalog_table_bucket_by_for_columns(bucket_by, &[])
+    }
+
+    fn resolve_catalog_table_bucket_by_for_columns(
+        &self,
+        bucket_by: Option<spec::SaveBucketBy>,
+        columns: &[CreateTableColumnOptions],
+    ) -> PlanResult<Option<CatalogTableBucketBy>> {
+        bucket_by
+            .map(|x| {
+                let spec::SaveBucketBy {
+                    bucket_column_names,
+                    num_buckets,
+                } = x;
+                let mut seen = HashSet::new();
+                let resolved_columns = bucket_column_names
+                    .into_iter()
+                    .map(|col| {
+                        let raw: String = col.into();
+                        let resolved =
+                            self.resolve_declared_table_column("CLUSTERED BY", &raw, columns)?;
+                        if !seen.insert(self.layout_column_dedup_key(&resolved)) {
+                            return Err(PlanError::analysis(format!(
+                                "duplicate CLUSTERED BY column: {resolved}"
+                            )));
+                        }
+                        Ok(resolved)
+                    })
+                    .collect::<PlanResult<Vec<_>>>()?;
+                Ok(CatalogTableBucketBy {
+                    columns: resolved_columns,
+                    num_buckets,
+                })
+            })
+            .transpose()
     }
 
     pub(in super::super) async fn resolve_catalog_alter_table(
@@ -1332,11 +1461,16 @@ impl PlanResolver<'_> {
     }
 }
 
-/// Resolves a CREATE TABLE sort transform into the string format consumed by catalogs.
+/// Resolves a CREATE TABLE sort transform into the string format consumed by catalogs,
+/// returning `(formatted_expression, canonical_dedup_key)`.
 ///
 /// Supported transforms are year/month/day/hour (singular or plural), bucket(count, column),
 /// and truncate(width, column) or truncate(column, width).
-fn resolve_catalog_sort_transform_function(func: spec::UnresolvedFunction) -> PlanResult<String> {
+fn resolve_catalog_sort_transform_function(
+    func: spec::UnresolvedFunction,
+    resolve_column: impl Fn(&str) -> PlanResult<String>,
+    dedup_key: impl Fn(&str) -> String,
+) -> PlanResult<(String, String)> {
     let function_name: Vec<String> = func.function_name.into();
     let function_name = function_name.one()?;
     let function_name_lower = function_name.to_lowercase();
@@ -1348,17 +1482,38 @@ fn resolve_catalog_sort_transform_function(func: spec::UnresolvedFunction) -> Pl
                     "{function_name} sort transform expects a single column"
                 )));
             }
-            let column = extract_sort_column_from_args(&func.arguments, 0)?;
-            Ok(format!("{function_name_lower}({column})"))
+            let column = resolve_column(&extract_sort_column_from_args(&func.arguments, 0)?)?;
+            let canonical_fn = match function_name_lower.as_str() {
+                "year" | "years" => "years",
+                "month" | "months" => "months",
+                "day" | "days" => "days",
+                "hour" | "hours" => "hours",
+                _ => {
+                    return Err(PlanError::invalid(format!(
+                        "unsupported sort transform function: {function_name}"
+                    )));
+                }
+            };
+            Ok((
+                format!("{function_name_lower}({column})"),
+                format!("fn:{canonical_fn}({})", dedup_key(&column)),
+            ))
         }
         "bucket" => {
             let num_buckets = extract_sort_int_arg(&func.arguments, 0, "bucket count")?;
-            let column = extract_sort_column_from_args(&func.arguments, 1)?;
-            Ok(format!("bucket({num_buckets}, {column})"))
+            let column = resolve_column(&extract_sort_column_from_args(&func.arguments, 1)?)?;
+            Ok((
+                format!("bucket({num_buckets}, {column})"),
+                format!("fn:bucket({num_buckets}, {})", dedup_key(&column)),
+            ))
         }
         "truncate" => {
             let (column, width) = extract_sort_truncate_args(&func.arguments)?;
-            Ok(format!("truncate({width}, {column})"))
+            let column = resolve_column(&column)?;
+            Ok((
+                format!("truncate({width}, {column})"),
+                format!("fn:truncate({width}, {})", dedup_key(&column)),
+            ))
         }
         _ => Err(PlanError::invalid(format!(
             "unsupported sort transform function: {function_name}"
@@ -1445,4 +1600,265 @@ fn extract_sort_int_arg(args: &[spec::Expr], index: usize, description: &str) ->
         )));
     }
     Ok(value)
+}
+
+#[expect(clippy::unwrap_used)]
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::prelude::SessionContext;
+
+    use super::*;
+    use crate::config::PlanConfig;
+
+    fn make_col(name: &str) -> CreateTableColumnOptions {
+        CreateTableColumnOptions {
+            metadata: Default::default(),
+            name: name.to_string(),
+            data_type: DataType::Int32,
+            nullable: true,
+            comment: None,
+            default: None,
+            generated_always_as: None,
+            identity: None,
+        }
+    }
+
+    fn make_resolver(ctx: &SessionContext, case_sensitive: bool) -> PlanResolver<'_> {
+        let config = PlanConfig {
+            case_sensitive,
+            ..Default::default()
+        };
+        PlanResolver::new(ctx, Arc::new(config))
+    }
+
+    fn attr_expr(name: &str) -> spec::Expr {
+        spec::Expr::UnresolvedAttribute {
+            name: spec::ObjectName::bare(name),
+            plan_id: None,
+            is_metadata_column: false,
+        }
+    }
+
+    #[test]
+    fn resolve_partition_by_normalizes_case_and_rejects_missing_or_duplicate() {
+        let ctx = SessionContext::new();
+        let resolver = make_resolver(&ctx, false);
+        let mut state = PlanResolverState::new();
+        let mut cols = vec![make_col("id"), make_col("s")];
+
+        // Case-insensitive match normalizes `ID` -> `id`
+        let fields = resolver
+            .resolve_catalog_table_partition_by(
+                vec![spec::PartitionColumn::Expression(attr_expr("ID"))],
+                &mut cols,
+                &mut state,
+            )
+            .unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].column, "id");
+
+        // Missing column fails
+        let err = resolver
+            .resolve_catalog_table_partition_by(
+                vec![spec::PartitionColumn::Expression(attr_expr("nope"))],
+                &mut cols,
+                &mut state,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("PARTITIONED BY column not found"));
+
+        // Duplicate partition field (even differing in case) fails
+        let err = resolver
+            .resolve_catalog_table_partition_by(
+                vec![
+                    spec::PartitionColumn::Expression(attr_expr("id")),
+                    spec::PartitionColumn::Expression(attr_expr("ID")),
+                ],
+                &mut cols,
+                &mut state,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate PARTITIONED BY field"));
+
+        // Case-sensitive mode rejects `ID`
+        let cs_resolver = make_resolver(&ctx, true);
+        let err = cs_resolver
+            .resolve_catalog_table_partition_by(
+                vec![spec::PartitionColumn::Expression(attr_expr("ID"))],
+                &mut cols,
+                &mut state,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("PARTITIONED BY column not found"));
+    }
+
+    #[test]
+    fn resolve_declared_column_prefers_exact_match_and_detects_ambiguity() {
+        let ctx = SessionContext::new();
+        let resolver = make_resolver(&ctx, false);
+        let cols = vec![make_col("Id"), make_col("id")];
+
+        // Exact match wins
+        assert_eq!(
+            resolver
+                .resolve_declared_table_column("PARTITIONED BY", "id", &cols)
+                .unwrap(),
+            "id"
+        );
+        // Non-exact match against two case-variants is ambiguous
+        let err = resolver
+            .resolve_declared_table_column("PARTITIONED BY", "ID", &cols)
+            .unwrap_err();
+        assert!(err.to_string().contains("ambiguous PARTITIONED BY column"));
+    }
+
+    #[test]
+    fn resolve_bucket_and_sort_by_normalize_case_and_reject_missing_or_duplicate() {
+        let ctx = SessionContext::new();
+        let resolver = make_resolver(&ctx, false);
+        let cols = vec![make_col("id"), make_col("ts")];
+
+        // CLUSTERED BY normalizes `ID` -> `id`
+        let bucket = resolver
+            .resolve_catalog_table_bucket_by_for_columns(
+                Some(spec::SaveBucketBy {
+                    bucket_column_names: vec![spec::Identifier::from("ID")],
+                    num_buckets: 4,
+                }),
+                &cols,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(bucket.columns, vec!["id"]);
+
+        // Duplicate CLUSTERED BY column fails
+        let err = resolver
+            .resolve_catalog_table_bucket_by_for_columns(
+                Some(spec::SaveBucketBy {
+                    bucket_column_names: vec![
+                        spec::Identifier::from("id"),
+                        spec::Identifier::from("ID"),
+                    ],
+                    num_buckets: 4,
+                }),
+                &cols,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate CLUSTERED BY column"));
+
+        // SORTED BY plain column normalizes `ID` -> `id`
+        let sort = resolver
+            .resolve_catalog_table_sort_for_columns(
+                vec![spec::SortOrder {
+                    child: Box::new(attr_expr("ID")),
+                    direction: spec::SortDirection::Ascending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                }],
+                &cols,
+            )
+            .unwrap();
+        assert_eq!(sort[0].column, "id");
+
+        // SORTED BY missing column fails
+        let err = resolver
+            .resolve_catalog_table_sort_for_columns(
+                vec![spec::SortOrder {
+                    child: Box::new(attr_expr("nope")),
+                    direction: spec::SortDirection::Ascending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                }],
+                &cols,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("SORTED BY column not found"));
+
+        // Duplicate SORTED BY column fails (even without declared columns)
+        let err = resolver
+            .resolve_catalog_table_sort(vec![
+                spec::SortOrder {
+                    child: Box::new(attr_expr("id")),
+                    direction: spec::SortDirection::Ascending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                },
+                spec::SortOrder {
+                    child: Box::new(attr_expr("ID")),
+                    direction: spec::SortDirection::Descending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                },
+            ])
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate SORTED BY column"));
+
+        // SORTED BY transform normalizes column case and deduplicates year(TS) vs years(ts)
+        let fn_expr = |name: &str, col: &str| {
+            spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+                function_name: spec::ObjectName::bare(name),
+                arguments: vec![attr_expr(col)],
+                named_arguments: vec![],
+                is_distinct: false,
+                is_user_defined_function: false,
+                is_internal: None,
+                ignore_nulls: None,
+                filter: None,
+                order_by: None,
+            })
+        };
+        let sort_fn = resolver
+            .resolve_catalog_table_sort_for_columns(
+                vec![spec::SortOrder {
+                    child: Box::new(fn_expr("year", "TS")),
+                    direction: spec::SortDirection::Ascending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                }],
+                &cols,
+            )
+            .unwrap();
+        assert_eq!(sort_fn[0].column, "year(ts)");
+
+        let err = resolver
+            .resolve_catalog_table_sort_for_columns(
+                vec![
+                    spec::SortOrder {
+                        child: Box::new(fn_expr("year", "TS")),
+                        direction: spec::SortDirection::Ascending,
+                        null_ordering: spec::NullOrdering::Unspecified,
+                    },
+                    spec::SortOrder {
+                        child: Box::new(fn_expr("years", "ts")),
+                        direction: spec::SortDirection::Descending,
+                        null_ordering: spec::NullOrdering::Unspecified,
+                    },
+                ],
+                &cols,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate SORTED BY column"));
+
+        // Case-sensitive mode rejects mismatched case in CLUSTERED BY and SORTED BY
+        let cs_resolver = make_resolver(&ctx, true);
+        let err = cs_resolver
+            .resolve_catalog_table_bucket_by_for_columns(
+                Some(spec::SaveBucketBy {
+                    bucket_column_names: vec![spec::Identifier::from("ID")],
+                    num_buckets: 4,
+                }),
+                &cols,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("CLUSTERED BY column not found"));
+
+        let err = cs_resolver
+            .resolve_catalog_table_sort_for_columns(
+                vec![spec::SortOrder {
+                    child: Box::new(attr_expr("ID")),
+                    direction: spec::SortDirection::Ascending,
+                    null_ordering: spec::NullOrdering::Unspecified,
+                }],
+                &cols,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("SORTED BY column not found"));
+    }
 }
