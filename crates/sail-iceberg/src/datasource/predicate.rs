@@ -548,12 +548,18 @@ fn source_field<'a>(
                 (
                     Type::Primitive(integer @ (PrimitiveType::Int | PrimitiveType::Long)),
                     DataType::Decimal128(precision, scale),
-                ) if *scale >= 0
-                    && matches!(
-                        cast.expr.as_ref(),
-                        Expr::Column(_) | Expr::ScalarFunction(_)
-                    ) =>
-                {
+                ) if *scale >= 0 => {
+                    // The inner casts already preserve the original integer domain.
+                    // Converting a float to decimal can still round during scaling.
+                    let mut input = cast.expr.as_ref();
+                    while let Expr::Alias(alias) = input {
+                        input = &alias.expr;
+                    }
+                    if let Expr::Cast(inner) = input
+                        && inner.field.data_type().is_floating()
+                    {
+                        return None;
+                    }
                     let digits = if *integer == PrimitiveType::Int {
                         10
                     } else {
@@ -1850,6 +1856,18 @@ mod tests {
                 ),
                 comparison(col("big"), lit(i64::from(bound))),
             );
+        }
+        let wide = DataType::Decimal128(38, 28);
+        for inner in [long, decimal.clone()] {
+            let exact = cast(inner, wide.clone());
+            let literal = lit(ScalarValue::Decimal128(Some(10_i128.pow(28)), 38, 28));
+            assert_eq!(
+                Predicate::new(&schema, &exact.eq(literal)),
+                Predicate::new(&schema, &col("i").eq(lit(1))),
+            );
+        }
+        for inner in [widened.clone(), widened.alias("i")] {
+            assert!(!Predicate::new(&schema, &cast(inner, wide.clone()).is_null()).supported());
         }
         check_non_null(decimal.eq(fraction.clone()), false);
         for target in [DataType::Float32, DataType::Decimal128(10, 1)] {
