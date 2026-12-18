@@ -15,6 +15,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import time
 import uuid
@@ -2277,7 +2278,9 @@ def test_legacy_uc_multipage_bootstrap_ctas_adopt_and_no_credentials(
         cm_path = post_v0_observed[0]["location"]
         assert _published_versions(cm_path) == [0], _published_versions(cm_path)
         assert not _staged_delta_commit_files(cm_path, 1)
-        (v0_meta,) = _actions(_delta_commit_actions(cm_path, 0), "metaData")
+        v0_actions = _delta_commit_actions(cm_path, 0)
+        (v0_meta,) = _actions(v0_actions, "metaData")
+        v0_adds = _actions(v0_actions, "add")
         v0_fields = {f["name"]: f for f in json.loads(v0_meta["schemaString"])["fields"]}
         phys_id = v0_fields["id"]["metadata"]["delta.columnMapping.physicalName"]
         phys_p = v0_fields["p"]["metadata"]["delta.columnMapping.physicalName"]
@@ -2285,7 +2288,10 @@ def test_legacy_uc_multipage_bootstrap_ctas_adopt_and_no_credentials(
         assert phys_p != "p"
         pq_files = [p for p in cm_path.rglob("*.parquet") if "_delta_log" not in p.parts]
         assert pq_files
-        assert any(f"{phys_p}=grpA" in str(p) for p in pq_files), pq_files
+        assert any(add["partitionValues"] == {phys_p: "grpA"} for add in v0_adds), v0_adds
+        assert all(
+            re.fullmatch(r"[A-Za-z0-9]{2}/part-[^/]+\.parquet", p.relative_to(cm_path).as_posix()) for p in pq_files
+        ), pq_files
         assert phys_id in pq.read_schema(pq_files[0]).names
 
         # Failing Preview CTAS leaves ZERO zombie UC table registration (stages, fails during
