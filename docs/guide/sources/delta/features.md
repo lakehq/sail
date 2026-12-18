@@ -151,6 +151,7 @@ See the [batch example](./examples#change-data-feed).
 | --------------------------- | ------------------ | ------------------------------------------------------------ |
 | `DESCRIBE DETAIL`           | :white_check_mark: | Table metadata and current file statistics.                  |
 | `DESCRIBE HISTORY`          | :white_check_mark: | Retained commit information with an optional `LIMIT`.        |
+| `SHOW PARTITIONS`           | :white_check_mark: | Distinct partition values with optional partition filters.   |
 | `VACUUM FULL`               | :white_check_mark: | FULL-mode file discovery, retention controls, and `DRY RUN`. |
 | `VACUUM LITE`               | :white_check_mark: | Log-based file discovery, retention controls, and `DRY RUN`. |
 | `OPTIMIZE` file compaction  | :white_check_mark: | File compaction with optional partition-column filters.      |

@@ -88,6 +88,9 @@ impl PlanResolver<'_> {
                     pattern,
                 })
             }
+            CommandNode::ShowPartitions { table, partition } => {
+                self.resolve_show_partitions(table, partition, state).await
+            }
             CommandNode::ShowTableProperties { table, property } => {
                 self.resolve_show_table_properties(table, property).await
             }

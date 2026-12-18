@@ -1852,6 +1852,9 @@ impl DeltaLakeSource {
             required_protocol,
             existing_catalog_schema,
         } = delta_create.unwrap_or_default();
+        for (key, _) in &properties {
+            validate_user_ict_property(key)?;
+        }
         if replace {
             validate_replace_overwrite_schema_properties(&properties)?;
         }
@@ -1967,19 +1970,21 @@ impl DeltaLakeSource {
                     let existing_partitions = snapshot.metadata().partition_columns();
                     if !partition_columns_match(existing_partitions, &declared_partitions) {
                         return plan_err!(
-                            "Delta table already exists at {path} with different partition columns: \
+                            "[DELTA_CREATE_TABLE_WITH_DIFFERENT_PARTITIONING] Delta table already exists at {path} with different partition columns: \
                              existing {existing_partitions:?}, declared {declared_partitions:?}"
                         );
                     }
                 }
-                if let Some(requested_cluster_by) = &cluster_by {
-                    crate::clustering::validate_existing_table_clustering(
-                        snapshot,
-                        requested_cluster_by,
-                        false,
-                    )
-                    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-                }
+                let declared =
+                    delta_create_table_metadata_configuration(properties, &required_properties)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                validate_existing_delta_create_table_properties(
+                    snapshot,
+                    declared,
+                    cluster_by.as_deref(),
+                    !declared_schema.fields().is_empty(),
+                    &path,
+                )?;
                 return Ok(LakeSourceCreateTableResult {
                     schema: Some(Arc::new(snapshot.schema().clone())),
                     partition_by: Some(sail_common_datafusion::catalog::identity_partition_fields(
@@ -2157,6 +2162,11 @@ impl DeltaLakeSource {
         changes: Vec<(String, Option<String>)>,
         if_exists: bool,
     ) -> Result<bool> {
+        for (key, value) in &changes {
+            if value.is_some() {
+                validate_user_ict_property(key)?;
+            }
+        }
         if let Some((key, _)) = changes
             .iter()
             .find(|(key, _)| is_user_forbidden_reserved_delta_property(key))
@@ -2975,7 +2985,7 @@ fn reject_overwrite_schema_false_on_replace(overwrite_schema: Option<bool>) -> R
     Ok(())
 }
 
-fn validate_replace_overwrite_schema_properties(properties: &[(String, String)]) -> Result<()> {
+fn replace_overwrite_schema(properties: &[(String, String)]) -> Result<Option<bool>> {
     let mut overwrite_schema = None;
     for (key, value) in properties {
         if let Some(option_key) = key.strip_prefix("option.")
@@ -2985,11 +2995,16 @@ fn validate_replace_overwrite_schema_properties(properties: &[(String, String)])
             overwrite_schema = crate::options::parse_explicit_bool(option_key, value)?;
         }
     }
-    reject_overwrite_schema_false_on_replace(overwrite_schema)
+    Ok(overwrite_schema)
+}
+
+fn validate_replace_overwrite_schema_properties(properties: &[(String, String)]) -> Result<()> {
+    reject_overwrite_schema_false_on_replace(replace_overwrite_schema(properties)?)
 }
 
 pub(crate) struct DeltaTableDefinitionInput<'a> {
     pub kernel_schema: StructType,
+    pub overwrite_schema: bool,
     pub partition_columns: Vec<String>,
     pub cluster_by: Option<&'a [Vec<String>]>,
     pub configuration: HashMap<String, String>,
@@ -3027,6 +3042,9 @@ fn build_delta_table_definition_with_protocol(
     required_protocol: Option<&Protocol>,
 ) -> Result<BuiltDeltaTableDefinition> {
     let mut configuration = input.configuration;
+    for key in configuration.keys() {
+        validate_user_ict_property(key)?;
+    }
     if let Some(key) = configuration
         .keys()
         .find(|key| is_user_forbidden_reserved_delta_property(key))
@@ -3041,9 +3059,16 @@ fn build_delta_table_definition_with_protocol(
         return not_impl_err!("Enabling '{key}' is not supported");
     }
     let extracted_comment = extract_table_comment(&mut configuration);
-    let comment = input.comment.or(extracted_comment);
+    let mut comment = input.comment.or(extracted_comment);
+    let mut kernel_schema = input.kernel_schema;
 
     if let Some(snapshot) = input.existing_snapshot {
+        if comment.is_none() {
+            comment = snapshot.metadata().description().map(str::to_owned);
+        }
+        if !input.overwrite_schema {
+            kernel_schema.inherit_comments(&snapshot.metadata().parse_schema()?);
+        }
         configuration = delta_replace_configuration(
             snapshot,
             configuration,
@@ -3066,16 +3091,12 @@ fn build_delta_table_definition_with_protocol(
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .flatten()
             .unwrap_or(ColumnMappingBase::After(0));
-        let annotated = assign_column_mapping(
-            &input.kernel_schema,
-            effective_mode,
-            base,
-            &mut configuration,
-        )
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let annotated =
+            assign_column_mapping(&kernel_schema, effective_mode, base, &mut configuration)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
         (annotated.clone(), Some(annotated))
     } else {
-        (input.kernel_schema, None)
+        (kernel_schema, None)
     };
 
     let clustering_domain_metadata = if let Some(requested_cluster_by) = input.cluster_by {
@@ -3416,6 +3437,8 @@ fn create_table_protocol_and_metadata(
     {
         normalize_uc_managed_required_property_pairs(&mut properties);
     }
+    let overwrite_schema =
+        existing_snapshot.is_some() && replace_overwrite_schema(&properties)? == Some(true);
     let mut metadata_configuration =
         delta_create_table_metadata_configuration(properties, required_properties)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -3451,6 +3474,7 @@ fn create_table_protocol_and_metadata(
     build_delta_table_definition_with_protocol(
         DeltaTableDefinitionInput {
             kernel_schema,
+            overwrite_schema,
             partition_columns,
             cluster_by,
             configuration: metadata_configuration,
@@ -3526,6 +3550,20 @@ fn is_catalog_managed_feature_property(key: &str) -> bool {
     key.eq_ignore_ascii_case("delta.feature.catalogManaged")
         || key.eq_ignore_ascii_case("delta.feature.catalogOwned")
         || key.eq_ignore_ascii_case("delta.feature.catalogOwned-preview")
+}
+
+// Only explicit declarations are checked. Existing log metadata carries the provenance
+// of the first ICT commit through subsequent writes and table replacements.
+fn validate_user_ict_property(key: &str) -> Result<()> {
+    let key = key.strip_prefix("option.").unwrap_or(key);
+    if let Some(canonical) = canonicalize_table_property_key(key)
+        && IN_COMMIT_TIMESTAMP_PROPERTIES[1..].contains(&canonical)
+    {
+        return plan_err!(
+            "[DELTA_CANNOT_MODIFY_TABLE_PROPERTY] The Delta table configuration {canonical} cannot be specified by the user"
+        );
+    }
+    Ok(())
 }
 
 fn is_in_commit_timestamp_property(key: &str) -> bool {
@@ -3887,6 +3925,80 @@ fn delta_create_table_data_types_match(existing: &ArrowDataType, declared: &Arro
     }
 }
 
+// [CREDIT]: https://github.com/delta-io/delta/blob/259dcff22f8579e1b582bc667eb64954e7dc1e90/spark/src/main/scala/org/apache/spark/sql/delta/commands/CreateDeltaTableCommand.scala#L709-L744
+fn validate_existing_delta_create_table_properties(
+    snapshot: &DeltaSnapshot,
+    mut declared: HashMap<String, String>,
+    cluster_by: Option<&[Vec<String>]>,
+    has_schema: bool,
+    path: &str,
+) -> Result<()> {
+    // Spark's catalog includes CLUSTER BY in the properties, while the Delta log
+    // stores the logical paths in a separate domain, mapped to physical names.
+    let existing_is_clustered = crate::clustering::is_liquid_clustered(snapshot);
+    let clustering_matches = match cluster_by {
+        Some(requested) => {
+            existing_is_clustered
+                && crate::clustering::validate_existing_table_clustering(snapshot, requested, false)
+                    .is_ok()
+        }
+        None => !existing_is_clustered,
+    };
+    if has_schema && !clustering_matches {
+        return plan_err!(
+            "[DELTA_CREATE_TABLE_WITH_DIFFERENT_CLUSTERING] The specified clustering columns do not match the existing Delta table at {path}"
+        );
+    }
+    declared.retain(|key, _| !is_spark_v2_reserved_table_property(key));
+    if declared.is_empty() && cluster_by.is_none() {
+        // With no user properties, registration adopts the existing configuration.
+        return Ok(());
+    }
+
+    // Protocol directives are stored separately from the metadata configuration.
+    // Test for explicit declarations above: even protocol-only declarations request
+    // a comparison of the remaining (possibly empty) configuration.
+    declared.retain(|key, _| {
+        !crate::schema::manager::is_delta_protocol_property(key)
+            && !key.eq_ignore_ascii_case("delta.ignoreProtocolDefaults")
+    });
+    let mut existing = snapshot.metadata().configuration().clone();
+    if existing_is_clustered {
+        existing.retain(|key, _| {
+            !key.eq_ignore_ascii_case("delta.feature.clustering")
+                && !key.eq_ignore_ascii_case("delta.feature.domainMetadata")
+        });
+    }
+    const MAX_ID: &str = "delta.columnMapping.maxColumnId";
+    let conflicting_max_id = declared
+        .remove(MAX_ID)
+        .zip(existing.remove(MAX_ID))
+        .is_some_and(|(a, b)| a != b);
+
+    // Coordinated commits can introduce ICT as an implicit dependency.
+    if existing
+        .keys()
+        .any(|key| is_coordinated_commits_property(key))
+        && !declared
+            .keys()
+            .any(|key| is_coordinated_commits_property(key))
+    {
+        let keep_ict = declared
+            .keys()
+            .any(|key| is_in_commit_timestamp_property(key));
+        existing.retain(|key, _| {
+            !is_coordinated_commits_property(key)
+                && (keep_ict || !is_in_commit_timestamp_property(key))
+        });
+    }
+    if conflicting_max_id || !clustering_matches || declared != existing {
+        return plan_err!(
+            "[DELTA_CREATE_TABLE_WITH_DIFFERENT_PROPERTY] The specified properties do not match the existing Delta table at {path}"
+        );
+    }
+    Ok(())
+}
+
 fn validate_existing_delta_create_table_schema(
     existing: &Schema,
     declared: &Schema,
@@ -3896,7 +4008,7 @@ fn validate_existing_delta_create_table_schema(
     let declared_fields = declared.fields();
     if existing_fields.len() != declared_fields.len() {
         return plan_err!(
-            "Delta table already exists at {path} with a different schema: \
+            "[DELTA_CREATE_TABLE_SCHEME_MISMATCH] Delta table already exists at {path} with a different schema: \
              existing has {} fields, declared has {} fields",
             existing_fields.len(),
             declared_fields.len()
@@ -3905,11 +4017,13 @@ fn validate_existing_delta_create_table_schema(
     for (existing_field, declared_field) in existing_fields.iter().zip(declared_fields.iter()) {
         if !delta_create_table_fields_match(existing_field, declared_field, true) {
             return plan_err!(
-                "Delta table already exists at {path} with a different schema for field '{}': \
-                 existing {:?} nullable={}, declared {:?} nullable={}",
+                "[DELTA_CREATE_TABLE_SCHEME_MISMATCH] Delta table already exists at {path} with a different schema for field '{}': \
+                 existing '{}' {:?} nullable={}, declared '{}' {:?} nullable={}",
                 declared_field.name(),
+                existing_field.name(),
                 existing_field.data_type(),
                 existing_field.is_nullable(),
+                declared_field.name(),
                 declared_field.data_type(),
                 declared_field.is_nullable()
             );
@@ -4388,6 +4502,7 @@ fn split_delta_write_option_layers(
             OptionLayer::OptionList { items } => {
                 let mut clean_items = Vec::with_capacity(items.len());
                 for (key, value) in items {
+                    validate_user_ict_property(&key)?;
                     if key.eq_ignore_ascii_case(CATALOG_TABLE_OPTION) {
                         return plan_err!(
                             "Delta write option `{CATALOG_TABLE_OPTION}` is reserved for internal use"

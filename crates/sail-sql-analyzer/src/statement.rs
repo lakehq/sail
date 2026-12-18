@@ -644,6 +644,18 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
+        Statement::ShowPartitions {
+            name, partition, ..
+        } => {
+            let node = spec::CommandNode::ShowPartitions {
+                table: from_ast_object_name(name)?,
+                partition: partition
+                    .map(from_ast_partition)
+                    .transpose()?
+                    .unwrap_or_default(),
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
         Statement::ShowTableProperties { name, property, .. } => {
             let property = property
                 .map(|(_, key, _)| {
