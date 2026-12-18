@@ -44,7 +44,9 @@ Sail creates **version 2** Iceberg tables by default. Set the `format-version` t
 | Column type promotion and default DDL              | :white_check_mark: | Supported column changes include nested type promotions and `SET/DROP DEFAULT`. Defaults require format version 3 and typed literals. See [Table DDL](#table-ddl).                                                                                                                                                                    |
 | Commit conflict handling                           | :warning:          | Concurrent dynamic and predicate overwrites can retry when the affected partitions are disjoint. Conflicting changes require replanning.                                                                                                                                                                                              |
 
-For predicate overwrite, use literals that allow a lossless column conversion. For example, use `price < 1.1D` for a `FLOAT` column. A decimal literal such as `1.1` can cause a cast from `FLOAT` to `DECIMAL` that loses precision, which Sail rejects for this operation.
+For predicate overwrite, use literals that allow a lossless column conversion. For example, use `price < 1.1D` for a `FLOAT` or `DOUBLE` column. A decimal literal such as `1.1` can cause a cast to `DECIMAL` that loses precision. Sail also rejects casts from `BIGINT` to `DOUBLE` and decimal casts that reduce the number of available integer digits.
+
+A comparison can still use a literal outside the column’s range. For example, `id IN (1, 1.5, 2)` on an `INT` column matches only 1 and 2. Both this condition and its negation leave rows with a null `id` untouched.
 
 ## Table DDL
 

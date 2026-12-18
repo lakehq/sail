@@ -167,14 +167,33 @@ impl Predicate {
                 }
                 let value = match predicate_scalar_to_literal(scalar, &field.field_type, op) {
                     Ok(value) => value,
-                    // No column value, including NULL, can be null-safe equal
-                    // to a non-null literal outside the column's domain.
-                    Err(LiteralError::Unrepresentable)
-                        if matches!(op, Operator::IsNotDistinctFrom | Operator::IsDistinctFrom) =>
-                    {
-                        return Self::Constant(Some(op == Operator::IsDistinctFrom));
+                    Err(LiteralError::Unsupported) => return Self::Unknown,
+                    Err(error) => {
+                        let non_null_result = match (op, error) {
+                            (Operator::IsNotDistinctFrom | Operator::IsDistinctFrom, _) => {
+                                return Self::Constant(Some(op == Operator::IsDistinctFrom));
+                            }
+                            (Operator::Eq, _) => false,
+                            (Operator::NotEq, _) => true,
+                            (Operator::Lt | Operator::LtEq, LiteralError::OutOfRange { above }) => {
+                                above
+                            }
+                            (Operator::Gt | Operator::GtEq, LiteralError::OutOfRange { above }) => {
+                                !above
+                            }
+                            _ => return Self::Unknown,
+                        };
+                        // An impossible equality is FALSE for non-null rows and NULL
+                        // for null rows. Keep that distinction under NOT, IN and IS NULL.
+                        let is_null =
+                            Self::schema_leaf(schema, field.id, primitive, Operation::IsNull);
+                        let impossible = Self::And(vec![is_null, Self::Constant(None)]);
+                        return if non_null_result {
+                            impossible.negate()
+                        } else {
+                            impossible
+                        };
                     }
-                    Err(_) => return Self::Unknown,
                 };
                 let operation = match op {
                     Operator::Eq
@@ -573,7 +592,8 @@ fn source_field<'a>(
 
 #[derive(Debug)]
 enum LiteralError {
-    Unrepresentable,
+    Inexact,
+    OutOfRange { above: bool },
     Unsupported,
 }
 
@@ -593,7 +613,7 @@ fn predicate_scalar_to_literal(
         (Type::Primitive(PrimitiveType::Int), ScalarValue::Int64(Some(value))) => {
             i32::try_from(*value)
                 .map(PrimitiveLiteral::Int)
-                .map_err(|_| LiteralError::Unrepresentable)
+                .map_err(|_| LiteralError::OutOfRange { above: *value > 0 })
         }
         (Type::Primitive(PrimitiveType::Int), ScalarValue::Float64(Some(value))) => {
             let bound = match op {
@@ -604,8 +624,14 @@ fn predicate_scalar_to_literal(
             let narrowed = bound as i32;
             if f64::from(narrowed) == bound {
                 Ok(PrimitiveLiteral::Int(narrowed))
+            } else if bound.is_finite() && bound.fract() != 0.0 {
+                Err(LiteralError::Inexact)
             } else {
-                Err(LiteralError::Unrepresentable)
+                // Arrow totalOrder puts negative NaNs below all finite numbers
+                // and positive NaNs above them.
+                Err(LiteralError::OutOfRange {
+                    above: value.is_sign_positive(),
+                })
             }
         }
         (
@@ -619,7 +645,7 @@ fn predicate_scalar_to_literal(
             } else {
                 i64::try_from(bound).map(PrimitiveLiteral::Long)
             }
-            .map_err(|_| LiteralError::Unrepresentable)
+            .map_err(|_| LiteralError::OutOfRange { above: bound > 0 })
         }
         (Type::Primitive(PrimitiveType::Float), ScalarValue::Float64(Some(value))) => {
             if value.is_nan() {
@@ -637,7 +663,7 @@ fn predicate_scalar_to_literal(
                     Operator::Gt | Operator::LtEq if rounded > *value => nearest.next_down(),
                     Operator::Lt | Operator::GtEq | Operator::Gt | Operator::LtEq => nearest,
                     _ if rounded == *value => nearest,
-                    _ => return Err(LiteralError::Unrepresentable),
+                    _ => return Err(LiteralError::Inexact),
                 };
                 Ok(PrimitiveLiteral::Float(OrderedFloat(bound)))
             }
@@ -697,7 +723,7 @@ fn reduce_decimal_scale(value: i128, digits: u32, op: Operator) -> Result<i128, 
     match op {
         Operator::Lt | Operator::GtEq => Ok(floor + 1),
         Operator::Gt | Operator::LtEq => Ok(floor),
-        _ => Err(LiteralError::Unrepresentable),
+        _ => Err(LiteralError::Inexact),
     }
 }
 
@@ -719,13 +745,15 @@ fn rescale_decimal_literal(
             .ok_or(LiteralError::Unsupported)?;
         value
             .checked_mul(factor)
-            .ok_or(LiteralError::Unrepresentable)?
+            .ok_or(LiteralError::OutOfRange { above: value > 0 })?
     };
     if target_precision < 39
         && let Some(limit) = 10i128.checked_pow(target_precision)
         && rescaled.unsigned_abs() >= limit as u128
     {
-        return Err(LiteralError::Unrepresentable);
+        return Err(LiteralError::OutOfRange {
+            above: rescaled > 0,
+        });
     }
     Ok(PrimitiveLiteral::Int128(rescaled))
 }
@@ -1680,7 +1708,7 @@ mod tests {
     }
 
     #[test]
-    fn widened_casts_narrow_exact_scalars_and_reject_lossy_values() {
+    fn widened_casts_preserve_comparisons_and_reject_lossy_casts() {
         use datafusion_expr::cast;
 
         let schema = Schema::builder()
@@ -1703,17 +1731,37 @@ mod tests {
             .build()
             .expect("schema");
 
-        // Exact Int -> Int64 narrowing succeeds; overflow returns Unknown.
-        assert!(
-            Predicate::new(&schema, &cast(col("i"), DataType::Int64).lt_eq(lit(42i64))).supported()
-        );
-        assert!(
-            !Predicate::new(
-                &schema,
-                &cast(col("i"), DataType::Int64).lt(lit(3_000_000_000i64))
-            )
-            .supported()
-        );
+        let check_non_null = |expr: Expr, expected: bool| {
+            let predicate = Predicate::new(&schema, &expr);
+            for (nulls, outcome) in [
+                (Truth::TRUE, Truth::NULL),
+                (Truth::FALSE, Truth::boolean(expected)),
+                (
+                    Truth::TRUE.union(Truth::FALSE),
+                    Truth::NULL.union(Truth::boolean(expected)),
+                ),
+            ] {
+                assert_eq!(
+                    predicate.evaluate(&|_, _, operation, _| {
+                        assert_eq!(*operation, Operation::IsNull);
+                        nulls
+                    }),
+                    outcome,
+                    "{expr}"
+                );
+            }
+        };
+
+        let long = cast(col("i"), DataType::Int64);
+        assert!(Predicate::new(&schema, &long.clone().lt_eq(lit(42i64))).supported());
+        for (value, above) in [(i64::MIN, false), (i64::MAX, true)] {
+            check_non_null(long.clone().lt(lit(value)), above);
+            check_non_null(long.clone().lt_eq(lit(value)), above);
+            check_non_null(long.clone().gt(lit(value)), !above);
+            check_non_null(long.clone().gt_eq(lit(value)), !above);
+            check_non_null(long.clone().eq(lit(value)), false);
+            check_non_null(long.clone().not_eq(lit(value)), true);
+        }
 
         let widened = cast(col("i"), DataType::Float64);
         for value in [i32::MIN, 0, i32::MAX] {
@@ -1723,7 +1771,10 @@ mod tests {
             );
         }
         for value in [1.5, f64::from(i32::MAX) + 1.0, f64::NAN, f64::INFINITY] {
-            assert!(!Predicate::new(&schema, &widened.clone().eq(lit(value))).supported());
+            check_non_null(widened.clone().eq(lit(value)), false);
+        }
+        for value in [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            check_non_null(widened.clone().lt(lit(value)), value.is_sign_positive());
         }
 
         assert_eq!(
@@ -1800,7 +1851,7 @@ mod tests {
                 comparison(col("big"), lit(i64::from(bound))),
             );
         }
-        assert!(!Predicate::new(&schema, &decimal.eq(fraction.clone())).supported());
+        check_non_null(decimal.eq(fraction.clone()), false);
         for target in [DataType::Float32, DataType::Decimal128(10, 1)] {
             assert!(
                 !Predicate::new(&schema, &cast(col("i"), target).lt(fraction.clone())).supported()
@@ -1820,54 +1871,22 @@ mod tests {
             21,
             1,
         ));
-        assert!(!Predicate::new(&schema, &big.lt(above_max)).supported());
+        check_non_null(big.lt(above_max), true);
         for target in [DataType::Float64, DataType::Decimal128(19, 1)] {
             assert!(!Predicate::new(&schema, &cast(col("big"), target).is_null()).supported());
         }
 
-        // Exact Float -> Float64 narrowing succeeds; lossy value returns Unknown.
-        assert!(
-            Predicate::new(&schema, &cast(col("f"), DataType::Float64).eq(lit(1.5f64))).supported()
-        );
-        assert!(
-            !Predicate::new(&schema, &cast(col("f"), DataType::Float64).eq(lit(1.1f64)))
-                .supported()
-        );
+        let double = cast(col("f"), DataType::Float64);
+        assert!(Predicate::new(&schema, &double.clone().eq(lit(1.5f64))).supported());
+        check_non_null(double.eq(lit(1.1f64)), false);
 
-        // Decimal widening: 1.500 -> 1.50 succeeds; 1.505 (lossy) and overflow return Unknown.
-        assert!(
-            Predicate::new(
-                &schema,
-                &cast(col("d"), DataType::Decimal128(10, 3)).eq(lit(ScalarValue::Decimal128(
-                    Some(1500),
-                    10,
-                    3
-                )))
-            )
-            .supported()
-        );
-        assert!(
-            !Predicate::new(
-                &schema,
-                &cast(col("d"), DataType::Decimal128(10, 3)).eq(lit(ScalarValue::Decimal128(
-                    Some(1505),
-                    10,
-                    3
-                )))
-            )
-            .supported()
-        );
-        assert!(
-            !Predicate::new(
-                &schema,
-                &cast(col("d"), DataType::Decimal128(10, 2)).eq(lit(ScalarValue::Decimal128(
-                    Some(10_000_000),
-                    10,
-                    2
-                )))
-            )
-            .supported()
-        );
+        let finer = cast(col("d"), DataType::Decimal128(10, 3));
+        let scaled = |value| lit(ScalarValue::Decimal128(Some(value), 10, 3));
+        assert!(Predicate::new(&schema, &finer.clone().eq(scaled(1500))).supported());
+        check_non_null(finer.clone().eq(scaled(1505)), false);
+        check_non_null(finer.clone().eq(scaled(10_000_000)), false);
+        check_non_null(finer.clone().gt(scaled(-10_000_000)), true);
+        check_non_null(finer.lt(scaled(-10_000_000)), false);
 
         // Timestamptz with non-UTC display timezone label shares UTC epoch ticks; NTZ rejects TZ cast.
         let tz = Some(std::sync::Arc::from("America/New_York"));

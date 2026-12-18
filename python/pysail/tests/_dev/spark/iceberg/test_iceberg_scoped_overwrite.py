@@ -128,6 +128,23 @@ def test_iceberg_predicate_overwrite_rewrites_only_candidate_partition(spark, tm
         ("FLOAT", "NOT (id <=> 1.00000001D)", []),
         ("FLOAT", "id <=> 1.0D", [None, -2, -1, 0, 2]),
         ("INT", "NOT (id <=> 1.0D)", [1]),
+        ("INT", "id IN (1, 1.5, 2)", [None, -2, -1, 0]),
+        ("INT", "id IN (1, 1.5, NULL)", [None, -2, -1, 0, 2]),
+        ("INT", "id NOT IN (1, 1.5, NULL)", [None, -2, -1, 0, 1, 2]),
+        ("BIGINT", "id NOT IN (1, 1.5, 2)", [None, 1, 2]),
+        ("FLOAT", "id IN (1.00000001D, 2.0D)", [None, -2, -1, 0, 1]),
+        ("DECIMAL(9,2)", "id NOT IN (1.001, -1.00)", [None, -1]),
+        # Preserve SQL null semantics even when Spark Iceberg cannot translate the simplified comparison.
+        ("INT", "id = 1.2D", [None, -2, -1, 0, 1, 2]),
+        ("INT", "id <> 1.2D", [None]),
+        ("INT", "(id = 1.2D) IS NULL", [-2, -1, 0, 1, 2]),
+        ("INT", "id NOT IN (1.2D, 1.3D)", [None]),
+        ("INT", "2147483648.0 > id", [None]),
+        ("INT", "id < -2147483649.0", [None, -2, -1, 0, 1, 2]),
+        ("BIGINT", "id >= 9223372036854775808.0", [None, -2, -1, 0, 1, 2]),
+        ("BIGINT", "id > -9223372036854775809.0", [None]),
+        ("DECIMAL(9,2)", "id < 10000000.00", [None]),
+        ("DECIMAL(9,2)", "id < -10000000.00", [None, -2, -1, 0, 1, 2]),
     ],
 )
 def test_iceberg_predicate_overwrite_widened_numeric(spark, tmp_path, id_type, condition, remaining):
