@@ -209,6 +209,65 @@ def test_concurrent_predicate_overwrite_disjoint_partitions(
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 
+def test_concurrent_predicate_overwrite_transformed_and_evolved_specs(
+    spark: SparkSession,
+    tmp_path: Path,
+) -> None:
+    """Concurrent predicate overwrites on disjoint transformed partitions and evolved specs all commit."""
+    table_name = "iceberg_concurrent_pred_ow_evolved"
+    location = escape_sql_string_literal(str(tmp_path / table_name))
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, p1 STRING, p2 STRING)
+        USING iceberg
+        PARTITIONED BY (truncate(3, id))
+        LOCATION '{location}'
+        """
+    )
+    try:
+        # Seed under spec 0 (truncate(3, id)) across disjoint ranges [0, 3), [3, 6), [6, 9), [9, 12).
+        seed_rows = [(i * 3, f"g{i}", "old") for i in range(4)]
+        spark.createDataFrame(seed_rows, schema="id BIGINT, p1 STRING, p2 STRING").writeTo(table_name).append()
+
+        # Evolve partition spec to also partition by p1, then seed more rows under spec 1.
+        spark.sql(f"ALTER TABLE {table_name} ADD PARTITION FIELD p1")
+        seed_rows_v2 = [(i * 3 + 1, f"g{i}", "v2") for i in range(4)]
+        spark.createDataFrame(seed_rows_v2, schema="id BIGINT, p1 STRING, p2 STRING").writeTo(table_name).append()
+
+        def write(group: int) -> str | None:
+            try:
+                low = group * 3
+                high = low + 3
+                df = spark.createDataFrame(
+                    [(low, f"g{group}", "replaced"), (low + 2, f"g{group}", "replaced")],
+                    schema="id BIGINT, p1 STRING, p2 STRING",
+                )
+                df.writeTo(table_name).overwrite((F.col("id") >= low) & (F.col("id") < high))
+            except Exception as error:  # noqa: BLE001
+                return f"group-{group}: {error}"
+            else:
+                return None
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            errors = [err for err in pool.map(write, range(4)) if err is not None]
+
+        assert not errors, f"Concurrent evolved predicate overwrites failed: {errors}"
+        rows = [(r.id, r.p1, r.p2) for r in spark.table(table_name).orderBy("id").collect()]
+        assert rows == [
+            (0, "g0", "replaced"),
+            (2, "g0", "replaced"),
+            (3, "g1", "replaced"),
+            (5, "g1", "replaced"),
+            (6, "g2", "replaced"),
+            (8, "g2", "replaced"),
+            (9, "g3", "replaced"),
+            (11, "g3", "replaced"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
 def test_concurrent_appends_from_empty_table(
     spark: SparkSession,
     tmp_path: Path,

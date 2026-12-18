@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -39,9 +39,8 @@ use crate::operations::bootstrap::{
 };
 use crate::operations::conflict::{
     CommitRetryPolicy, OverwriteFilter, RowLevelCommitChanges, RowLevelConflictValidation,
-    canonical_partition_key, identity_partition_fields, is_unpartitioned_spec,
-    validate_dynamic_partition_overwrite, validate_predicate_overwrite,
-    validate_row_level_conflict,
+    canonical_partition_key, is_unpartitioned_spec, validate_dynamic_partition_overwrite,
+    validate_predicate_overwrite, validate_row_level_conflict,
 };
 use crate::operations::helpers::format_version_for_schema;
 use crate::operations::metadata_commit::{
@@ -767,8 +766,6 @@ impl IcebergCommitExec {
         commit_target: &SnapshotCommitTarget,
         overwrite_filter: &OverwriteFilter,
         removed_data_file_paths: &[String],
-        default_spec: &PartitionSpec,
-        schema: &IcebergSchema,
     ) -> Result<HashSet<DeleteFileIdentity>> {
         let Some(snapshot) = crate::wap::target_snapshot(table_metadata, commit_target)? else {
             return Ok(HashSet::new());
@@ -792,14 +789,13 @@ impl IcebergCommitExec {
         if live_delete_entries.is_empty() {
             return Ok(HashSet::new());
         }
-        Self::select_predicate_overwrite_delete_removals(
+        Ok(Self::select_predicate_overwrite_delete_removals(
             overwrite_filter,
             removed_data_file_paths,
             &live_data_entries,
             &live_delete_entries,
-            default_spec,
-            schema,
-        )
+            &table_metadata.partition_specs,
+        ))
     }
 
     fn select_predicate_overwrite_delete_removals(
@@ -807,21 +803,12 @@ impl IcebergCommitExec {
         removed_data_file_paths: &[String],
         live_data_entries: &[ManifestEntry],
         live_delete_entries: &[ManifestEntry],
-        default_spec: &PartitionSpec,
-        schema: &IcebergSchema,
-    ) -> Result<HashSet<DeleteFileIdentity>> {
-        let default_spec_id = default_spec.spec_id();
-        let partition_field_count = default_spec.fields().len();
-        if live_data_entries.iter().any(|entry| {
-            entry.data_file.partition_spec_id != default_spec_id
-                || entry.data_file.partition.len() != partition_field_count
-        }) {
-            return Err(DataFusionError::NotImplemented(
-                "predicate overwrite is not supported for Iceberg tables with incomparable live partition specs"
-                    .to_string(),
-            ));
-        }
-        let identity_fields = identity_partition_fields(default_spec);
+        partition_specs: &[PartitionSpec],
+    ) -> HashSet<DeleteFileIdentity> {
+        let specs_by_id: HashMap<i32, &PartitionSpec> = partition_specs
+            .iter()
+            .map(|spec| (spec.spec_id(), spec))
+            .collect();
         let removed_path_set: HashSet<&str> =
             removed_data_file_paths.iter().map(String::as_str).collect();
         let min_remaining_data_seq =
@@ -832,19 +819,14 @@ impl IcebergCommitExec {
             let references_removed_data = file.content == DataContentType::PositionDeletes
                 && crate::spec::delete_index::referenced_path(file)
                     .is_some_and(|path| removed_path_set.contains(path));
-            let matches_filter = if file.partition_spec_id == default_spec_id {
-                if file.partition.len() != partition_field_count {
-                    return Err(DataFusionError::NotImplemented(
-                        "predicate overwrite is not supported for Iceberg tables with incomparable live partition specs"
-                            .to_string(),
-                    ));
-                }
-                overwrite_filter.matches_file(file, schema, default_spec, &identity_fields)?
-            } else {
-                // Global equality deletes apply across partitions (only dropped when obsolete),
-                // and historical non-global deletes cannot apply to live data in `default_spec_id`.
-                false
-            };
+            let matches_filter = specs_by_id
+                .get(&file.partition_spec_id)
+                .is_some_and(|spec| {
+                    overwrite_filter
+                        .predicate()
+                        .partition(spec, &file.partition)
+                        .all_match()
+                });
             if references_removed_data
                 || matches_filter
                 || Self::delete_is_obsolete(entry, min_remaining_data_seq)
@@ -852,7 +834,7 @@ impl IcebergCommitExec {
                 removed_deletes.insert(DeleteFileIdentity::from_data_file(file));
             }
         }
-        Ok(removed_deletes)
+        removed_deletes
     }
 
     #[cfg(test)]
@@ -1391,16 +1373,6 @@ impl IcebergCommitExec {
                     attempt_removed_data_file_paths = data_paths;
                     attempt_removed_delete_files.extend(delete_ids);
                 } else if let Some(filter) = overwrite_filter.as_ref() {
-                    let default_spec = table_meta.default_partition_spec().ok_or_else(|| {
-                        DataFusionError::Plan(
-                            "Iceberg table metadata has no default partition spec".to_string(),
-                        )
-                    })?;
-                    let current_schema = table_meta.current_schema().ok_or_else(|| {
-                        DataFusionError::Plan(
-                            "Iceberg table metadata has no current schema".to_string(),
-                        )
-                    })?;
                     if let Some(starting_snapshot_id) = expected_snapshot_id {
                         validate_predicate_overwrite(
                             &store_ctx,
@@ -1408,8 +1380,7 @@ impl IcebergCommitExec {
                             &commit_target,
                             starting_snapshot_id,
                             filter,
-                            default_spec,
-                            current_schema,
+                            &attempt_removed_data_file_paths,
                         )
                         .await?;
                     }
@@ -1419,8 +1390,6 @@ impl IcebergCommitExec {
                         &commit_target,
                         filter,
                         &attempt_removed_data_file_paths,
-                        default_spec,
-                        current_schema,
                     )
                     .await?;
                     attempt_removed_delete_files.extend(delete_ids);
@@ -3402,10 +3371,6 @@ mod tests {
 
     #[test]
     fn scoped_overwrite_handles_historical_spec_deletes_when_live_data_uses_default_spec() {
-        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal as PhysLiteral};
-        use datafusion_common::ScalarValue;
-        use datafusion_expr::Operator;
-
         let unpartitioned_spec = PartitionSpec::unpartitioned_spec();
         let spec = identity_partition_spec();
         let all_specs = vec![unpartitioned_spec, spec.clone()];
@@ -3459,27 +3424,17 @@ mod tests {
         );
 
         // Predicate overwrite of partition 1 behaves identically.
-        let probe_schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, true),
-            Field::new("part", DataType::Int32, true),
-        ]));
-        let filter = OverwriteFilter::new(
-            Arc::new(BinaryExpr::new(
-                Arc::new(Column::new("part", 1)),
-                Operator::Eq,
-                Arc::new(PhysLiteral::new(ScalarValue::Int32(Some(1)))),
-            )),
-            probe_schema,
-        );
+        let filter = OverwriteFilter::new(crate::datasource::predicate::Predicate::new(
+            &schema,
+            &datafusion_expr::col("part").eq(datafusion_expr::lit(1i32)),
+        ));
         let pred_removed = IcebergCommitExec::select_predicate_overwrite_delete_removals(
             &filter,
             &["d1.parquet".to_string()],
             &live_data,
             &live_deletes,
-            &spec,
-            &schema,
-        )
-        .expect("predicate overwrite handles historical spec deletes");
+            &all_specs,
+        );
         assert_eq!(
             pred_removed,
             HashSet::from([DeleteFileIdentity::from_data_file(&obsolete_spec0_pos)])
@@ -3490,6 +3445,124 @@ mod tests {
         assert_eq!(
             IcebergCommitExec::min_remaining_data_sequence(&live_data_without_seq, &HashSet::new()),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn predicate_overwrite_delete_removals_preserve_partial_partition_and_scope_multi_spec() {
+        use crate::datasource::predicate::Predicate;
+        use crate::spec::Transform;
+
+        let unpartitioned_spec = PartitionSpec::unpartitioned_spec();
+        let trunc_spec = PartitionSpec::builder()
+            .with_spec_id(1)
+            .add_field_with_id(2, 1000, "part_trunc", Transform::Truncate(3))
+            .build();
+        let id_spec = PartitionSpec::builder()
+            .with_spec_id(2)
+            .add_field_with_id(2, 1001, "part", Transform::Identity)
+            .build();
+        let all_specs = vec![unpartitioned_spec, trunc_spec, id_spec];
+        let schema = identity_partition_schema(PrimitiveType::Int);
+
+        let entry = |file: DataFile, seq: i64| {
+            ManifestEntry::new(
+                crate::spec::ManifestStatus::Existing,
+                Some(seq),
+                Some(seq),
+                Some(seq),
+                file,
+            )
+        };
+
+        // Two files in spec 1 (part_trunc = 0) and one file in spec 2 (part = 1), plus spec 2 (part = 5).
+        let d_trunc_a = partitioned_data_file("trunc-a.parquet", 1, 0);
+        let d_trunc_b = partitioned_data_file("trunc-b.parquet", 1, 0);
+        let d_id_1 = partitioned_data_file("id-1.parquet", 2, 1);
+        let d_id_5 = partitioned_data_file("id-5.parquet", 2, 5);
+        let live_data = vec![
+            entry(d_trunc_a, 1),
+            entry(d_trunc_b, 1),
+            entry(d_id_1, 1),
+            entry(d_id_5, 1),
+        ];
+
+        let mut file_pos_trunc_a = partitioned_data_file("pos-trunc-a.parquet", 1, 0);
+        file_pos_trunc_a.content = DataContentType::PositionDeletes;
+        file_pos_trunc_a.referenced_data_file = Some("trunc-a.parquet".to_string());
+
+        let mut part_eq_trunc_0 = partitioned_data_file("eq-trunc-0.parquet", 1, 0);
+        part_eq_trunc_0.content = DataContentType::EqualityDeletes;
+        part_eq_trunc_0.equality_ids = vec![1];
+
+        let mut part_eq_id_1 = partitioned_data_file("eq-id-1.parquet", 2, 1);
+        part_eq_id_1.content = DataContentType::EqualityDeletes;
+        part_eq_id_1.equality_ids = vec![1];
+
+        let mut part_eq_id_5 = partitioned_data_file("eq-id-5.parquet", 2, 5);
+        part_eq_id_5.content = DataContentType::EqualityDeletes;
+        part_eq_id_5.equality_ids = vec![1];
+
+        let mut global_eq = partitioned_data_file("global-eq.parquet", 0, 0);
+        global_eq.partition.clear();
+        global_eq.content = DataContentType::EqualityDeletes;
+        global_eq.equality_ids = vec![1];
+
+        let live_deletes = vec![
+            entry(file_pos_trunc_a.clone(), 2),
+            entry(part_eq_trunc_0.clone(), 2),
+            entry(part_eq_id_1.clone(), 2),
+            entry(part_eq_id_5.clone(), 2),
+            entry(global_eq.clone(), 2),
+        ];
+
+        // 1. Predicate `part < 2` partially matches truncate(3, part)=0 (part=2 does not match),
+        //    fully matches spec-2 part=1, and does not match spec-2 part=5.
+        //    Only trunc-a and id-1 are removed; trunc-b (in truncate=0) and id-5 survive.
+        //    `eq-trunc-0` MUST be retained for surviving `trunc-b`, while `pos-trunc-a` and `eq-id-1` are dropped.
+        let partial_trunc_filter = OverwriteFilter::new(Predicate::new(
+            &schema,
+            &datafusion_expr::col("part").lt(datafusion_expr::lit(2i32)),
+        ));
+        let removed = IcebergCommitExec::select_predicate_overwrite_delete_removals(
+            &partial_trunc_filter,
+            &["trunc-a.parquet".to_string(), "id-1.parquet".to_string()],
+            &live_data,
+            &live_deletes,
+            &all_specs,
+        );
+        assert_eq!(
+            removed,
+            HashSet::from([
+                DeleteFileIdentity::from_data_file(&file_pos_trunc_a),
+                DeleteFileIdentity::from_data_file(&part_eq_id_1),
+            ])
+        );
+
+        // 2. Predicate `part < 3` proves ALL rows in truncate(3, part)=0 AND spec-2 part=1 match,
+        //    so `eq-trunc-0`, `pos-trunc-a`, and `eq-id-1` are all dropped while `eq-id-5` and `global-eq` stay.
+        let full_trunc_filter = OverwriteFilter::new(Predicate::new(
+            &schema,
+            &datafusion_expr::col("part").lt(datafusion_expr::lit(3i32)),
+        ));
+        let removed_full = IcebergCommitExec::select_predicate_overwrite_delete_removals(
+            &full_trunc_filter,
+            &[
+                "trunc-a.parquet".to_string(),
+                "trunc-b.parquet".to_string(),
+                "id-1.parquet".to_string(),
+            ],
+            &live_data,
+            &live_deletes,
+            &all_specs,
+        );
+        assert_eq!(
+            removed_full,
+            HashSet::from([
+                DeleteFileIdentity::from_data_file(&file_pos_trunc_a),
+                DeleteFileIdentity::from_data_file(&part_eq_trunc_0),
+                DeleteFileIdentity::from_data_file(&part_eq_id_1),
+            ])
         );
     }
 }

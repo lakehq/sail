@@ -204,9 +204,7 @@ impl IcebergScan {
                 let residual = filters
                     .iter()
                     .filter(|filter| {
-                        !Predicate::new(&self.schema, filter)
-                            .file(&data_file, spec)
-                            .all_match()
+                        !Predicate::new(&self.schema, filter).file_all_match(&data_file, spec)
                     })
                     .cloned()
                     .collect();

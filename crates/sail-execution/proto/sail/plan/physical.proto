@@ -1470,8 +1470,7 @@ message IcebergCommitExecNode {
 }
 
 message IcebergOverwriteFilter {
-  bytes predicate = 1;
-  bytes probe_schema = 2;
+  string predicate_json = 1;
 }
 
 message IcebergRewriteDataFilesOutput {
