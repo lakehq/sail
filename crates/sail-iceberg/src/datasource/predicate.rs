@@ -1063,6 +1063,15 @@ fn projected_may_match(
     domain: &Domain,
 ) -> bool {
     use Operation::*;
+    // Java Iceberg adds the width to a signed INT remainder before taking
+    // the modulus again. Above 2^30 that sum can overflow even for positive
+    // values. A LONG column may still have partitions written as INT.
+    if let Transform::Truncate(width) = transform
+        && width > (1 << 30)
+        && matches!(primitive, PrimitiveType::Int | PrimitiveType::Long)
+    {
+        return true;
+    }
     // Project TRUE and FALSE independently; complementing an inclusive
     // projection would discard rows in transform collisions.
     let operation = match (operation, negated) {
@@ -1551,6 +1560,38 @@ mod tests {
                     .partition(&spec, &[Some(partition.clone())])
                     .may_match()
             );
+        }
+    }
+
+    #[test]
+    fn large_java_int_truncate_partitions_remain_candidates_after_promotion() {
+        // Apache Iceberg 1.12.0 TruncateUtil.truncateInt(width, source).
+        for (width, source, partition) in [
+            ((1 << 30) + 1, 1_073_741_823, 2_147_483_646_i32),
+            (2_000_000_000, 400_000_000, -2_000_000_000),
+            (2_147_483_647, 400_000_000, -2_147_483_647),
+        ] {
+            let spec = PartitionSpec::builder()
+                .add_field_with_id(1, 1000, "p", Transform::Truncate(width))
+                .build();
+            let summary = FieldSummary::new(false)
+                .with_lower_bound_bytes(partition.to_le_bytes().to_vec())
+                .with_upper_bound_bytes(partition.to_le_bytes().to_vec());
+            let values = [Some(Literal::Primitive(PrimitiveLiteral::Int(partition)))];
+            for primitive in [PrimitiveType::Int, PrimitiveType::Long] {
+                let literal = |v| match primitive {
+                    PrimitiveType::Int => PrimitiveLiteral::Int(v),
+                    _ => PrimitiveLiteral::Long(i64::from(v)),
+                };
+                let eq = Predicate::leaf(1, &primitive, Operation::Eq(literal(source)));
+                assert!(
+                    eq.manifest(&spec, std::slice::from_ref(&summary))
+                        .may_match()
+                );
+                assert!(eq.partition(&spec, &values).may_match());
+                let negative = Predicate::leaf(1, &primitive, Operation::Lt(literal(0)));
+                assert!(!negative.partition(&spec, &values).all_match());
+            }
         }
     }
 
