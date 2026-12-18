@@ -1436,21 +1436,34 @@ impl IcebergRestCatalogProvider {
             metadata_location: metadata_file.to_owned(),
             overwrite: Some(false),
         };
+        let access_delegation = if self.options.vended_credentials {
+            config.access_delegation().map(ToOwned::to_owned)
+        } else {
+            None
+        };
         let response = self
             .with_auth_retry(|client| {
                 let prefix = prefix.clone();
                 let namespace = namespace.clone();
+                let access_delegation = access_delegation.clone();
                 let request = request.clone();
-                async move { client.register_table(prefix, namespace, request).await }
+                async move {
+                    client
+                        .register_table(prefix, namespace, access_delegation, request)
+                        .await
+                }
             })
             .await?;
         match response {
             Ok(response) => {
                 let result = response.inner;
                 if self.options.vended_credentials {
-                    // `register_table` does not send `X-Iceberg-Access-Delegation`; clear any
-                    // stale cached S3 defaults so the next delegated load repopulates them.
-                    self.table_s3_defaults.remove_table(database, table);
+                    if access_delegation.is_some() {
+                        self.table_s3_defaults
+                            .record(database, table, result.config.as_ref());
+                    } else {
+                        self.table_s3_defaults.remove_table(database, table);
+                    }
                 }
                 Ok(result)
             }
@@ -9187,6 +9200,132 @@ mod tests {
             ctx.catalog.get_view(&ns, "v1").await,
             Err(CatalogError::NotFound(CatalogObject::Namespace, _))
         ));
+    }
+
+    #[tokio::test]
+    async fn test_register_table_sends_access_delegation_when_vended_enabled() {
+        let ns = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let metadata_loc = "s3://bucket/warehouse/db1/reg/metadata/v1.metadata.json";
+        let response_body = serde_json::json!({
+            "metadata-location": metadata_loc,
+            "metadata": {
+                "format-version": 2,
+                "table-uuid": "11111111-1111-1111-1111-111111111111",
+                "location": "s3://bucket/warehouse/db1/reg",
+                "last-updated-ms": 1700000000000_i64,
+                "last-column-id": 1,
+                "schemas": [{
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [{ "id": 1, "name": "id", "required": false, "type": "int" }]
+                }],
+                "current-schema-id": 0,
+                "partition-specs": [{ "spec-id": 0, "fields": [] }],
+                "default-spec-id": 0,
+                "last-partition-id": 999,
+                "sort-orders": [{ "order-id": 0, "fields": [] }],
+                "default-sort-order-id": 0
+            },
+            "config": {
+                "s3.endpoint": "http://127.0.0.1:9000",
+                "client.region": "us-east-1",
+                "s3.path-style-access": "true"
+            },
+            "storage-credentials": [{
+                "prefix": "s3://bucket/warehouse/db1/reg",
+                "config": {
+                    "s3.access-key-id": "ASIA-TEST",
+                    "s3.secret-access-key": "SECRET-TEST",
+                    "s3.session-token": "TOKEN-TEST"
+                }
+            }]
+        });
+
+        // With vended_credentials=true, registerTable sends X-Iceberg-Access-Delegation,
+        // extracts initial vended credentials, and caches table S3 defaults.
+        let vended_ctx = TestContext::new_with_vended_credentials(None, HashMap::new(), true).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/register"))
+            .and(wiremock::matchers::header(
+                "X-Iceberg-Access-Delegation",
+                "vended-credentials",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response_body.clone()))
+            .expect(1)
+            .mount(&vended_ctx.server)
+            .await;
+
+        let (_, update) = vended_ctx
+            .catalog
+            .create_table_with_credentials(
+                &ns,
+                "reg",
+                CreateTableOptions {
+                    columns: vec![],
+                    comment: None,
+                    constraints: vec![],
+                    location: None,
+                    format: "iceberg".to_string(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode: sail_catalog::provider::CreateTableMode::Create,
+                    properties: vec![(METADATA_LOCATION_KEY.to_string(), metadata_loc.to_string())],
+                    is_external: true,
+                    is_write_precondition: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(update, TableStorageCredentialsUpdate::Provided(entries) if entries.len() == 1)
+        );
+        assert!(matches!(
+            vended_ctx.catalog.table_s3_defaults.get(&ns, "reg"),
+            Some(CachedTableS3Defaults::Known(ep)) if ep.url.as_deref() == Some("http://127.0.0.1:9000")
+        ));
+
+        // With vended_credentials=false, registerTable omits X-Iceberg-Access-Delegation.
+        let plain_ctx = TestContext::new_with_vended_credentials(None, HashMap::new(), false).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/register"))
+            .and(wiremock::matchers::header_exists(
+                "X-Iceberg-Access-Delegation",
+            ))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(0)
+            .mount(&plain_ctx.server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/register"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response_body))
+            .expect(1)
+            .mount(&plain_ctx.server)
+            .await;
+        let _ = plain_ctx
+            .catalog
+            .create_table_with_credentials(
+                &ns,
+                "reg",
+                CreateTableOptions {
+                    columns: vec![],
+                    comment: None,
+                    constraints: vec![],
+                    location: None,
+                    format: "iceberg".to_string(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode: sail_catalog::provider::CreateTableMode::Create,
+                    properties: vec![(METADATA_LOCATION_KEY.to_string(), metadata_loc.to_string())],
+                    is_external: true,
+                    is_write_precondition: false,
+                },
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

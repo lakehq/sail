@@ -856,6 +856,8 @@ paths:
         Register a table using given metadata file location.
 
       operationId: registerTable
+      parameters:
+        - $ref: '#/components/parameters/data-access'
       requestBody:
         required: true
         content:
