@@ -16,7 +16,7 @@ from pyspark.sql import Row
 from pyspark.sql import functions as f
 
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
-from pysail.tests._dev.spark.delta.utils import _table_name
+from pysail.tests._dev.spark.delta.utils import _settings, _table_name
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -409,8 +409,13 @@ def test_crc_dv_metrics_and_histogram_full_lifecycle(spark, tmp_path: Path) -> N
         _assert_crc_matches_active_adds(table_path, _latest_version(table_path), expect_dv_fields=True)
 
         # Dropping deletionVectors feature removes DV readability and omits DV metrics from .crc.
-        spark.sql(f"ALTER TABLE {table_name} DROP FEATURE deletionVectors")
+        before_drop = _latest_version(table_path)
+        with _settings(spark, **{"spark.databricks.delta.allFilesInCrc.enabled": "true"}):
+            spark.sql(f"ALTER TABLE {table_name} DROP FEATURE deletionVectors")
         _assert_crc_matches_active_adds(table_path, _latest_version(table_path), expect_dv_fields=False)
+        for version in range(before_drop + 1, _latest_version(table_path) + 1):
+            crc = _read_crc(table_path, version)
+            assert len(crc["allFiles"]) == crc["numFiles"]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
@@ -1029,3 +1034,173 @@ def test_crc_append_rebuilds_omitted_histogram_and_dv_metrics(spark, tmp_path: P
     if enable_dv:
         assert next_crc["numDeletionVectorsOpt"] == 1
         assert next_crc["numDeletedRecordsOpt"] == 2
+
+
+def _expected_crc_files(path: Path, version: int) -> list[dict[str, Any]]:
+    return [{**add, "dataChange": False} for add in _active_adds_at_version(path, version)]
+
+
+def test_crc_all_files_thresholds_and_fallback(spark, tmp_path: Path) -> None:
+    path = tmp_path / "thresholds"
+    prefix = "spark.databricks.delta.allFilesInCrc."
+
+    def append(version: int, *, included: bool) -> None:
+        spark.range(version, version + 1, numPartitions=1).write.mode("append").format("delta").save(str(path))
+        crc = _assert_crc_matches_active_adds(path, version, expect_dv_fields=False)
+        if included:
+            assert sorted(crc["allFiles"], key=lambda add: add["path"]) == sorted(
+                _expected_crc_files(path, version), key=lambda add: add["path"]
+            )
+        else:
+            assert "allFiles" not in crc
+
+    with _settings(spark, **{prefix + "enabled": "true", prefix + "thresholdNumFiles": "2"}):
+        append(0, included=True)
+        append(1, included=True)
+        append(2, included=False)
+        with _settings(spark, **{prefix + "thresholdNumFiles": "10"}):
+            # An existing fallback to full replay can seed a new complete list.
+            _crc_path(path, 2).unlink()
+            append(3, included=True)
+            with _settings(spark, **{prefix + "thresholdIndexedCols": "31"}):
+                append(4, included=False)
+    append(5, included=False)
+    assert [r.id for r in spark.read.format("delta").load(str(path)).orderBy("id").collect()] == list(range(6))
+
+
+def test_crc_all_files_reconciles_dv_updates_and_removes(spark, tmp_path: Path) -> None:
+    path = tmp_path / "actions"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    with _settings(spark, **{"spark.databricks.delta.allFilesInCrc.enabled": "true"}):
+        spark.sql(
+            f"CREATE TABLE {table} (id BIGINT) USING delta TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+        )
+        spark.range(10, numPartitions=1).write.format("delta").mode("append").save(str(path))
+        spark.sql(f"DELETE FROM {table} WHERE id < 5")
+        spark.sql(f"DELETE FROM {table} WHERE id = 7")
+        spark.sql(f"TRUNCATE TABLE {table}")
+    for version in range(5):
+        crc = _assert_crc_matches_active_adds(path, version, expect_dv_fields=True)
+        assert crc["allFiles"] == _expected_crc_files(path, version)
+    assert _read_crc(path, 3)["numDeletedRecordsOpt"] == 6
+    assert _read_crc(path, 4)["allFiles"] == []
+
+
+@pytest.mark.parametrize(
+    ("settings", "included"),
+    [
+        ({"delta.dataSkippingStatsColumns": "s.a"}, True),
+        ({"delta.dataSkippingStatsColumns": "s"}, False),
+        ({"delta.dataSkippingNumIndexedCols": "-1"}, False),
+        ({"delta.dataSkippingNumIndexedCols": "1"}, True),
+        (
+            {
+                "delta.dataSkippingNumIndexedCols": "1",
+                "delta.checkpoint.writeStatsAsJson": "false",
+                "delta.checkpoint.writeStatsAsStruct": "false",
+            },
+            False,
+        ),
+    ],
+)
+def test_crc_all_files_indexed_columns(spark, tmp_path: Path, settings, included) -> None:
+    path = tmp_path / "indexed"
+    prefix = "spark.databricks.delta.allFilesInCrc."
+    with _settings(spark, **{prefix + "enabled": "true", prefix + "thresholdIndexedCols": "1"}):
+        frame = spark.range(1).selectExpr("named_struct('a', id, 'b', id + 1) AS s")
+        frame.write.format("delta").options(**settings).save(str(path))
+    crc = _read_crc(path, 0)
+    assert ("allFiles" in crc) is included
+
+
+@pytest.mark.integration
+def test_crc_all_files_cross_engine_append(spark, delta_jvm_spark, tmp_path: Path) -> None:
+    path = tmp_path / "shared"
+    with _settings(spark, **{"spark.databricks.delta.allFilesInCrc.enabled": "true"}):
+        spark.range(4, numPartitions=1).write.format("delta").save(str(path))
+        assert _read_crc(path, 0)["allFiles"] == _expected_crc_files(path, 0)
+        assert sorted(delta_jvm_spark.read.format("delta").load(str(path)).collect()) == [(i,) for i in range(4)]
+        jvm = delta_jvm_spark._jvm  # noqa: SLF001
+        log = jvm.org.apache.spark.sql.delta.DeltaLog.forTable(delta_jvm_spark._jsparkSession, str(path))  # noqa: SLF001
+        state = log.snapshot()
+        assert state.validateFileListAgainstCRC(state.checksumOpt().get(), jvm.scala.Option.empty())
+        delta_jvm_spark.range(4, 8, numPartitions=1).write.format("delta").mode("append").save(str(path))
+        replay = spark.read.format("delta").option("metadataAsDataRead", "true").load(str(path))
+        assert replay.orderBy("id").collect() == [(i,) for i in range(8)]
+        spark.range(8, 12, numPartitions=1).write.format("delta").mode("append").save(str(path))
+        assert sorted(delta_jvm_spark.read.format("delta").load(str(path)).collect()) == [(i,) for i in range(12)]
+
+
+def test_crc_all_files_does_not_propagate_stale_dv(spark, tmp_path: Path) -> None:
+    path = tmp_path / "stale_dv"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    with _settings(spark, **{"spark.databricks.delta.allFilesInCrc.enabled": "true"}):
+        spark.range(9, numPartitions=1).write.format("delta").option("delta.enableDeletionVectors", "true").save(
+            str(path)
+        )
+        spark.sql(f"DELETE FROM {table} WHERE id < 6").collect()
+        shutil.copyfile(_crc_path(path, 0), _crc_path(path, 1))
+        spark.range(9, 11, numPartitions=1).write.format("delta").mode("append").save(str(path))
+    crc = _assert_crc_matches_active_adds(path, 2, expect_dv_fields=True)
+    assert crc["numDeletedRecordsOpt"] == 6
+    assert sorted(crc["allFiles"], key=lambda add: add["path"]) == sorted(
+        _expected_crc_files(path, 2), key=lambda add: add["path"]
+    )
+
+
+def test_crc_all_files_omits_dropped_column_stats(spark, tmp_path: Path) -> None:
+    path = tmp_path / "mapped"
+    table = _table_name("crc_drop")
+    try:
+        with _settings(spark, **{"spark.databricks.delta.allFilesInCrc.enabled": "true"}):
+            spark.sql(
+                f"CREATE TABLE {table} (id BIGINT, token STRING) USING delta "
+                f"LOCATION '{escape_sql_string_literal(str(path))}' TBLPROPERTIES ('delta.columnMapping.mode'='name')"
+            )
+            spark.sql(f"INSERT INTO {table} VALUES (1, 'secret')")
+            assert "secret" in json.dumps(_read_crc(path, 1)["allFiles"])
+            spark.sql(f"ALTER TABLE {table} DROP COLUMN token")
+            spark.sql(f"INSERT INTO {table} VALUES (2)")
+            for version in (2, 3):
+                assert "allFiles" not in _read_crc(path, version)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_crc_all_files_counts_required_clustering_columns(spark, tmp_path: Path, limit) -> None:
+    path = tmp_path / "clustered"
+    table = _table_name("crc_cluster")
+    prefix = "spark.databricks.delta.allFilesInCrc."
+    try:
+        with _settings(spark, **{prefix + "enabled": "true", prefix + "thresholdIndexedCols": str(limit)}):
+            spark.sql(
+                f"CREATE TABLE {table} USING delta CLUSTER BY (other) "
+                f"LOCATION '{escape_sql_string_literal(str(path))}' "
+                "TBLPROPERTIES ('delta.dataSkippingStatsColumns'='id') "
+                "AS SELECT id, id+1 AS other FROM range(5)"
+            )
+        version = _latest_version(path)
+        (add,) = _active_adds_at_version(path, version)
+        assert set(json.loads(add["stats"])["nullCount"]) == {"id", "other"}
+        assert ("allFiles" in _read_crc(path, version)) == (limit == 2)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_crc_all_files_respects_historical_stats_width(spark, tmp_path: Path) -> None:
+    path = tmp_path / "historical"
+    table = _table_name("crc_historical")
+    prefix = "spark.databricks.delta.allFilesInCrc."
+    try:
+        with _settings(spark, **{prefix + "enabled": "true", prefix + "thresholdIndexedCols": "1"}):
+            spark.sql(
+                f"CREATE TABLE {table} USING delta LOCATION '{escape_sql_string_literal(str(path))}' "
+                "TBLPROPERTIES ('delta.dataSkippingNumIndexedCols'='-1') "
+                "AS SELECT id, id+1 AS other FROM range(5)"
+            )
+            assert "allFiles" not in _read_crc(path, _latest_version(path))
+            spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.dataSkippingNumIndexedCols'='1')")
+            assert "allFiles" not in _read_crc(path, _latest_version(path))
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
