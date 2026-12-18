@@ -284,7 +284,9 @@ impl Table {
                 self.metadata.default_spec_id,
             )?;
             read_scan.set_table_metadata(&self.metadata)?;
-            return Ok(read_scan.with_metadata_as_data_read(options.metadata_as_data_read));
+            return Ok(read_scan
+                .with_metadata_as_data_read(options.metadata_as_data_read)
+                .with_identifier_fields_rely(options.identifier_fields_rely));
         }
         let (schema, snapshot, partition_specs) = self.scan_state(options)?;
         let mut read_scan = IcebergScan::new(
@@ -296,10 +298,13 @@ impl Table {
         )?;
         read_scan.set_table_metadata(&self.metadata)?;
         if let Some(start) = options.start_snapshot_id {
-            // The lazy manifest reader can only scan one snapshot.
+            // The lazy manifest reader can only scan one snapshot, and incremental appends
+            // can return multiple rows for the same identifier across snapshots.
             return read_scan.with_incremental_appends(start, &self.metadata);
         }
-        Ok(read_scan.with_metadata_as_data_read(options.metadata_as_data_read))
+        Ok(read_scan
+            .with_metadata_as_data_read(options.metadata_as_data_read)
+            .with_identifier_fields_rely(options.identifier_fields_rely))
     }
 
     /// Create a Transaction anchored at the current snapshot, if one exists.

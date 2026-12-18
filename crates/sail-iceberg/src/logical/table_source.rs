@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::Result;
+use datafusion::common::{Constraints, Result};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableSource};
 use sail_common_datafusion::datasource::MergeCapableSource;
 
@@ -105,6 +105,10 @@ impl MergeCapableSource for IcebergTableSource {
 impl TableSource for IcebergTableSource {
     fn schema(&self) -> SchemaRef {
         self.scan.schema()
+    }
+
+    fn constraints(&self) -> Option<&Constraints> {
+        self.scan.constraints()
     }
 
     fn supports_filters_pushdown(
