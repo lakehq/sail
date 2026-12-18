@@ -2672,11 +2672,10 @@ fn apply_default_to_field(field: &StructField, default: Option<String>) -> Struc
     }
 }
 
-pub(crate) fn operation_column_json(
-    schema: &StructType,
+pub(crate) fn operation_column_json_for_field(
+    field: &StructField,
     column_path: &[String],
 ) -> crate::spec::DeltaResult<serde_json::Value> {
-    let field = resolve_operation_column_field(schema, column_path)?;
     let metadata = serde_json::to_value(field.metadata()).map_err(DeltaTableError::generic_err)?;
     Ok(serde_json::json!({
         "name": column_path.join("."),
@@ -2684,6 +2683,14 @@ pub(crate) fn operation_column_json(
         "nullable": field.is_nullable(),
         "metadata": metadata,
     }))
+}
+
+pub(crate) fn operation_column_json(
+    schema: &StructType,
+    column_path: &[String],
+) -> crate::spec::DeltaResult<serde_json::Value> {
+    let field = resolve_operation_column_field(schema, column_path)?;
+    operation_column_json_for_field(&field, column_path)
 }
 
 pub(crate) fn ensure_not_catalog_managed_delta(

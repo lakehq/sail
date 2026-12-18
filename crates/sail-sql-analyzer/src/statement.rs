@@ -18,7 +18,8 @@ use sail_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral
 use sail_sql_parser::ast::operator::{Minus, Plus};
 use sail_sql_parser::ast::query::{IdentList, TemporalClause, WhereClause};
 use sail_sql_parser::ast::statement::{
-    AlterColumnOperation, AlterTableOperation, AlterViewOperation, AnalyzeTableModifier,
+    AlterColumnClause, AlterColumnOperation, AlterTableOperation, AlterViewOperation,
+    AnalyzeTableModifier,
     AsQueryClause, Assignment, AssignmentList, ClusterBySpec, ColumnAlteration,
     ColumnAlterationList, ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList,
     ColumnDefinitionOption, ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue,
@@ -3047,37 +3048,71 @@ fn from_ast_alter_table_operation(
                 if_exists: if_exists.is_some(),
             })
         }
-        AlterTableOperation::AlterColumn {
-            name,
-            operation: AlterColumnOperation::Type(_, data_type),
-            ..
-        } => Ok(spec::AlterTableOperation::AlterColumnType {
-            name: from_ast_object_name(name)?,
-            data_type: from_ast_data_type(data_type)?,
-        }),
-        AlterTableOperation::AlterColumn {
-            name,
-            operation: AlterColumnOperation::SetDefault(_, _, expr),
-            ..
-        } => Ok(spec::AlterTableOperation::AlterColumnDefault {
-            name: from_ast_object_name(name)?,
-            default: Some(expr.text().trim().to_string()),
-        }),
-        AlterTableOperation::AlterColumn {
-            name,
-            operation: AlterColumnOperation::DropDefault(_, _),
-            ..
-        } => Ok(spec::AlterTableOperation::AlterColumnDefault {
-            name: from_ast_object_name(name)?,
-            default: None,
-        }),
-        AlterTableOperation::AlterColumn {
-            name,
-            operation: AlterColumnOperation::SyncIdentity(_, _),
-            ..
-        } => Ok(spec::AlterTableOperation::SyncIdentity {
-            name: from_ast_object_name(name)?,
-        }),
+        AlterTableOperation::AlterColumn { clause, .. } => {
+            let (name, operation) = match clause {
+                AlterColumnClause::WithKeyword {
+                    name, operation, ..
+                }
+                | AlterColumnClause::WithoutKeyword { name, operation } => (name, operation),
+            };
+            match operation {
+                AlterColumnOperation::Type(_, data_type) => {
+                    Ok(spec::AlterTableOperation::AlterColumnType {
+                        name: from_ast_object_name(name)?,
+                        data_type: from_ast_data_type(data_type)?,
+                    })
+                }
+                AlterColumnOperation::SetDefault(_, _, expr) => {
+                    Ok(spec::AlterTableOperation::AlterColumnDefault {
+                        name: from_ast_object_name(name)?,
+                        default: Some(expr.text().trim().to_string()),
+                    })
+                }
+                AlterColumnOperation::DropDefault(_, _) => {
+                    Ok(spec::AlterTableOperation::AlterColumnDefault {
+                        name: from_ast_object_name(name)?,
+                        default: None,
+                    })
+                }
+                AlterColumnOperation::SyncIdentity(_, _) => {
+                    Ok(spec::AlterTableOperation::SyncIdentity {
+                        name: from_ast_object_name(name)?,
+                    })
+                }
+                AlterColumnOperation::Comment(_, value) => {
+                    Ok(spec::AlterTableOperation::AlterColumns {
+                        changes: vec![spec::ColumnChange::Comment {
+                            path: from_ast_object_name(name)?.into(),
+                            comment: Some(from_ast_string(value)?),
+                        }],
+                    })
+                }
+                AlterColumnOperation::SetNotNull(..) => {
+                    Ok(spec::AlterTableOperation::AlterColumns {
+                        changes: vec![spec::ColumnChange::Nullability {
+                            path: from_ast_object_name(name)?.into(),
+                            nullable: false,
+                        }],
+                    })
+                }
+                AlterColumnOperation::DropNotNull(..) => {
+                    Ok(spec::AlterTableOperation::AlterColumns {
+                        changes: vec![spec::ColumnChange::Nullability {
+                            path: from_ast_object_name(name)?.into(),
+                            nullable: true,
+                        }],
+                    })
+                }
+                AlterColumnOperation::Position(position) => {
+                    Ok(spec::AlterTableOperation::AlterColumns {
+                        changes: vec![spec::ColumnChange::Position {
+                            path: from_ast_object_name(name)?.into(),
+                            position: from_ast_column_position(position)?,
+                        }],
+                    })
+                }
+            }
+        }
         AlterTableOperation::AddConstraint {
             name, expression, ..
         } => {
@@ -3157,33 +3192,6 @@ fn from_ast_alter_table_operation(
                 })
                 .collect::<SqlResult<Vec<_>>>()?;
             Ok(spec::AlterTableOperation::AlterColumns { changes })
-        }
-        AlterTableOperation::AlterColumn {
-            name, operation, ..
-        } => {
-            let path = from_ast_object_name(name)?.into();
-            let change = match operation {
-                AlterColumnOperation::Comment(_, value) => spec::ColumnChange::Comment {
-                    path,
-                    comment: Some(from_ast_string(value)?),
-                },
-                AlterColumnOperation::SetNotNull(..) => spec::ColumnChange::Nullability {
-                    path,
-                    nullable: false,
-                },
-                AlterColumnOperation::DropNotNull(..) => spec::ColumnChange::Nullability {
-                    path,
-                    nullable: true,
-                },
-                AlterColumnOperation::Position(position) => spec::ColumnChange::Position {
-                    path,
-                    position: from_ast_column_position(position)?,
-                },
-                _ => return Err(SqlError::invalid("Unexpected ALTER COLUMN operation")),
-            };
-            Ok(spec::AlterTableOperation::AlterColumns {
-                changes: vec![change],
-            })
         }
         AlterTableOperation::AddColumns { items, .. } => {
             Ok(spec::AlterTableOperation::AlterColumns {

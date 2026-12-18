@@ -109,6 +109,11 @@ pub(crate) async fn sync_identity(
     }
 
     let canonical_name = field.name().clone();
+    let operation_column = crate::lake_source::operation_column_json_for_field(
+        field,
+        std::slice::from_ref(&canonical_name),
+    )
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let candidate =
         scan_identity_column_extremum(ctx, &snapshot, &table.log_store(), &canonical_name, step > 0)
             .await?;
@@ -137,8 +142,7 @@ pub(crate) async fn sync_identity(
     actions.push(CommitAction::Metadata(updated_metadata));
 
     let operation = DeltaOperation::AlterColumn {
-        column: crate::lake_source::operation_column_json(&updated_kernel, &[canonical_name])
-            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        column: operation_column,
         position: None,
     };
     let commit_properties = CommitProperties::from_session_config(ctx.session_config())?

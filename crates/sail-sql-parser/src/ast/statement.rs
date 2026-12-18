@@ -1114,10 +1114,8 @@ pub enum AlterTableOperation {
     },
     AlterColumn {
         alter: Either<Alter, Change>,
-        column: Option<Column>,
-        name: ObjectName,
         #[parser(function = |(e, d), o| compose((e, d), o))]
-        operation: AlterColumnOperation,
+        clause: AlterColumnClause,
     },
     ReplaceColumns {
         replace: Replace,
@@ -1194,6 +1192,22 @@ pub enum AlterViewOperation {
         properties: PropertyKeyList,
     },
     Query(#[parser(function = |(q, _), o| compose(q, o))] AsQueryClause),
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "(Expr, DataType)")]
+pub enum AlterColumnClause {
+    WithKeyword {
+        column: Column,
+        name: ObjectName,
+        #[parser(function = |(e, d), o| compose((e, d), o))]
+        operation: AlterColumnOperation,
+    },
+    WithoutKeyword {
+        name: ObjectName,
+        #[parser(function = |(e, d), o| compose((e, d), o))]
+        operation: AlterColumnOperation,
+    },
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]

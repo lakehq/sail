@@ -474,6 +474,26 @@ mod tests {
                 ObjectName::bare("t"),
                 ObjectName::bare("column"),
             ),
+            (
+                "ALTER TABLE t ALTER column SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t CHANGE column SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN column SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t ALTER column.a SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::from(["column", "a"]),
+            ),
         ] {
             assert_eq!(
                 from_ast_statement(parse_one_statement(sql)?)?,
@@ -481,6 +501,28 @@ mod tests {
                     table: expected_table,
                     if_exists: false,
                     operation: AlterTableOperation::SyncIdentity { name: expected_col },
+                })),
+                "{sql}"
+            );
+        }
+
+        // Non-SYNC ALTER COLUMN operations also work on an unquoted column literally named `column`.
+        for sql in [
+            "ALTER TABLE t ALTER column COMMENT 'hi'",
+            "ALTER TABLE t CHANGE column COMMENT 'hi'",
+            "ALTER TABLE t ALTER COLUMN column COMMENT 'hi'",
+        ] {
+            assert_eq!(
+                from_ast_statement(parse_one_statement(sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::AlterTable {
+                    table: ObjectName::bare("t"),
+                    if_exists: false,
+                    operation: AlterTableOperation::AlterColumns {
+                        changes: vec![sail_common::spec::ColumnChange::Comment {
+                            path: vec!["column".to_string()],
+                            comment: Some("hi".to_string()),
+                        }],
+                    },
                 })),
                 "{sql}"
             );

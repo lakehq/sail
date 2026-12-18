@@ -22,6 +22,36 @@
               }
             },
             {
+              "name": "AlterColumnClause",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Column)"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "AlterColumnOperation"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "AlterColumnOperation"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
               "name": "AlterColumnOperation",
               "node": {
                 "choice": [
@@ -415,13 +445,7 @@
                         "nonTerminal": "Either(Keyword(Alter), Keyword(Change))"
                       },
                       {
-                        "nonTerminal": "Option(Keyword(Column))"
-                      },
-                      {
-                        "nonTerminal": "ObjectName"
-                      },
-                      {
-                        "nonTerminal": "AlterColumnOperation"
+                        "nonTerminal": "AlterColumnClause"
                       }
                     ]
                   },
@@ -8195,14 +8219,6 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Keyword(Both)"
-                }
-              }
-            },
-            {
-              "name": "Option(Keyword(Column))",
-              "node": {
-                "optional": {
-                  "nonTerminal": "Keyword(Column)"
                 }
               }
             },
