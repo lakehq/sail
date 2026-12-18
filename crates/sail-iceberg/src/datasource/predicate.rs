@@ -893,7 +893,7 @@ impl Domain {
                 || (floating(primitive) && summary.contains_nan != Some(false)),
         }
     }
-    fn evaluate(&self, operation: &Operation, _primitive: &PrimitiveType) -> Truth {
+    fn evaluate(&self, operation: &Operation, primitive: &PrimitiveType) -> Truth {
         let mut result = Truth(0);
         if self.null {
             result = result.union(match operation {
@@ -914,11 +914,15 @@ impl Domain {
             });
         }
         if self.ordinary {
-            result = result.union(self.ordinary_truth(
-                operation,
-                self.lower.as_ref(),
-                self.upper.as_ref(),
-            ));
+            let (lower, upper) = match primitive {
+                // Spatial bounds encode bounding-box coordinates, while rows contain WKB.
+                PrimitiveType::Geometry { .. } | PrimitiveType::Geography { .. } => (None, None),
+                // Java Iceberg orders UUIDs by two signed longs. Arrow compares unsigned
+                // bytes, so only exact values are independent of the ordering.
+                PrimitiveType::Uuid if self.lower != self.upper => (None, None),
+                _ => (self.lower.as_ref(), self.upper.as_ref()),
+            };
+            result = result.union(self.ordinary_truth(operation, lower, upper));
         }
         result
     }
@@ -1390,6 +1394,83 @@ mod tests {
             );
             assert_eq!(serde_json::to_vec(&decoded).expect("re-encode"), bytes);
         }
+    }
+
+    #[test]
+    fn spatial_and_uuid_metrics_cannot_prove_binary_comparisons() {
+        use crate::spec::Datum;
+
+        // WKB POINT (0 0) and its Iceberg bounding box encode the same point differently.
+        let mut point = vec![1, 1, 0, 0, 0];
+        point.extend([0; 16]);
+        let high = (1_u128 << 127).to_be_bytes().to_vec();
+        let low = (1_u128 << 126).to_be_bytes().to_vec();
+        for (primitive, lower, upper, value) in [
+            (
+                PrimitiveType::Geometry { crs: None },
+                vec![0; 16],
+                vec![0; 16],
+                ScalarValue::LargeBinary(Some(point.clone())),
+            ),
+            (
+                PrimitiveType::Geography {
+                    crs: None,
+                    algorithm: None,
+                },
+                vec![0; 16],
+                vec![0; 16],
+                ScalarValue::LargeBinary(Some(point)),
+            ),
+            (
+                PrimitiveType::Uuid,
+                high,
+                low.clone(),
+                ScalarValue::FixedSizeBinary(16, Some(low)),
+            ),
+        ] {
+            let schema = Schema::builder()
+                .with_fields([
+                    NestedField::optional(1, "v", Type::Primitive(primitive.clone())).into(),
+                ])
+                .build()
+                .expect("schema");
+            let mut file: DataFile = serde_json::from_value(serde_json::json!({
+                "content": "DATA", "file_path": "data.parquet", "file_format": "PARQUET",
+                "partition": [], "record_count": 2, "file_size_in_bytes": 100, "partition_spec_id": 0
+            })).expect("data file");
+            file.null_value_counts.insert(1, 0);
+            let bound = |bytes: &[u8]| {
+                Datum::new(
+                    primitive.clone(),
+                    primitive.literal_from_bytes(bytes).expect("bound"),
+                )
+            };
+            file.lower_bounds.insert(1, bound(&lower));
+            file.upper_bounds.insert(1, bound(&upper));
+            let eq = Predicate::new(&schema, &col("v").eq(lit(value)));
+            assert!(eq.supported());
+            assert!(eq.file(&file, None).may_match());
+            assert!(!eq.negate().file_all_match(&file, None));
+            assert!(Predicate::new(&schema, &col("v").is_not_null()).file_all_match(&file, None));
+        }
+    }
+
+    #[test]
+    fn uuid_manifest_range_preserves_candidates_and_identity_partitions_remain_exact() {
+        let primitive = PrimitiveType::Uuid;
+        let spec = PartitionSpec::builder()
+            .add_field_with_id(1, 1000, "u", Transform::Identity)
+            .build();
+        let high = 1_u128 << 127;
+        let low = 1_u128 << 126;
+        let summary = FieldSummary::new(false)
+            .with_lower_bound_bytes(high.to_be_bytes().to_vec())
+            .with_upper_bound_bytes(low.to_be_bytes().to_vec());
+        let eq = Predicate::leaf(1, &primitive, Operation::Eq(PrimitiveLiteral::UInt128(low)));
+        assert!(eq.manifest(&spec, &[summary]).may_match());
+        let partition = |value| [Some(Literal::Primitive(PrimitiveLiteral::UInt128(value)))];
+        assert!(eq.partition(&spec, &partition(low)).all_match());
+        assert!(!eq.partition(&spec, &partition(high)).may_match());
     }
 
     #[test]
