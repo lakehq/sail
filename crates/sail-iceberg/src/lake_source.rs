@@ -1681,6 +1681,11 @@ async fn build_iceberg_scan(ctx: &dyn Session, info: SourceInfo) -> Result<Arc<I
     let (table, mut iceberg_options) =
         load_iceberg_read_table(ctx, info, IcebergReadPurpose::DataScan).await?;
     crate::wap::apply_wap_read_branch(ctx, table.metadata(), &mut iceberg_options)?;
+    // Temporary views retain versioned scans across statements. Do not freeze a
+    // session-dependent primary key on a scan that will not be resolved again.
+    iceberg_options.identifier_fields_rely =
+        !iceberg_options_select_table_version(&iceberg_options)
+            && crate::options::resolve_identifier_fields_rely(ctx, &table.metadata().properties)?;
     Ok(Arc::new(table.new_scan(&iceberg_options)?))
 }
 

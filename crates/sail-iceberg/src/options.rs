@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, NaiveDateTime};
 use datafusion::catalog::Session;
@@ -18,6 +18,40 @@ use crate::spec::snapshots::summary::validate_snapshot_properties;
 const SNAPSHOT_PROPERTY_PREFIX: &str = "snapshot-property.";
 /// Iceberg's Spark runtime reads this prefix as `SparkSQLProperties.SNAPSHOT_PROPERTY_PREFIX`.
 const SESSION_SNAPSHOT_PROPERTY_PREFIX: &str = "spark.sql.iceberg.snapshot-property.";
+pub(crate) const IDENTIFIER_FIELDS_RELY_PROPERTY: &str = "identifier-fields.rely";
+pub(crate) const SESSION_IDENTIFIER_FIELDS_RELY: &str = "spark.sql.iceberg.identifier-fields-rely";
+pub(crate) const SESSION_IDENTIFIER_FIELDS_RELY_CAMEL: &str =
+    "spark.sql.iceberg.identifierFieldsRely";
+
+/// Matches Iceberg `SparkConfParser.BooleanConfParser` (`Boolean.parseBoolean`):
+/// only `"true"` (case-insensitive) evaluates to `true`.
+pub(crate) fn parse_lenient_bool(_key: &str, value: &str) -> DataSourceResult<bool> {
+    Ok(value.eq_ignore_ascii_case("true"))
+}
+
+/// Resolve effective `identifier-fields.rely` following Iceberg `SparkReadConf` precedence:
+/// session config (`spark.sql.iceberg.identifier-fields-rely`, camelCase fallback
+/// `spark.sql.iceberg.identifierFieldsRely`) > table property (`identifier-fields.rely`) > `false`.
+pub(crate) fn resolve_identifier_fields_rely(
+    ctx: &dyn Session,
+    table_properties: &HashMap<String, String>,
+) -> datafusion::common::Result<bool> {
+    if let Some(service) = ctx.config().get_extension::<SessionConfigService>() {
+        let values = service.get_options(&[
+            SESSION_IDENTIFIER_FIELDS_RELY,
+            SESSION_IDENTIFIER_FIELDS_RELY_CAMEL,
+        ])?;
+        if let Some(value) = values.first().and_then(|v| v.as_deref()) {
+            return Ok(value.eq_ignore_ascii_case("true"));
+        }
+        if let Some(value) = values.get(1).and_then(|v| v.as_deref()) {
+            return Ok(value.eq_ignore_ascii_case("true"));
+        }
+    }
+    Ok(table_properties
+        .get(IDENTIFIER_FIELDS_RELY_PROPERTY)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true")))
+}
 
 fn is_snapshot_property_option(key: &str) -> bool {
     key.get(..SNAPSHOT_PROPERTY_PREFIX.len())
@@ -279,7 +313,13 @@ mod tests {
 
     impl SessionConfigProvider for Provider {
         fn get_options(&self, keys: &[&str]) -> datafusion_common::Result<Vec<Option<String>>> {
-            Ok(vec![None; keys.len()])
+            if self.fail {
+                return Err(DataFusionError::Plan("provider failed".to_string()));
+            }
+            Ok(keys
+                .iter()
+                .map(|key| self.options.get(*key).cloned())
+                .collect())
         }
 
         fn get_options_with_prefix(
@@ -463,6 +503,60 @@ mod tests {
                 items: vec![("versionAsOf".into(), "audit".into())],
             }])?;
         assert_eq!(plain.start_snapshot_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn identifier_fields_rely_precedence_and_lenient_booleans() -> datafusion::common::Result<()> {
+        let state_with = |entries: &[(&str, &str)]| {
+            let options = entries
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            let service = SessionConfigService::new(Arc::new(Provider {
+                options,
+                fail: false,
+            }));
+            SessionStateBuilder::new()
+                .with_config(SessionConfig::new().with_extension(Arc::new(service)))
+                .build()
+        };
+
+        let mut table_props = HashMap::new();
+        let empty_state = state_with(&[]);
+        assert!(!resolve_identifier_fields_rely(&empty_state, &table_props)?);
+
+        table_props.insert(IDENTIFIER_FIELDS_RELY_PROPERTY.into(), "TRUE".into());
+        assert!(resolve_identifier_fields_rely(&empty_state, &table_props)?);
+
+        table_props.insert(IDENTIFIER_FIELDS_RELY_PROPERTY.into(), "notabool".into());
+        assert!(!resolve_identifier_fields_rely(&empty_state, &table_props)?);
+
+        // Session config overrides table property (both false and true, kebab > camelCase).
+        table_props.insert(IDENTIFIER_FIELDS_RELY_PROPERTY.into(), "true".into());
+        assert!(resolve_identifier_fields_rely(&empty_state, &table_props)?);
+
+        assert!(!resolve_identifier_fields_rely(
+            &state_with(&[(SESSION_IDENTIFIER_FIELDS_RELY_CAMEL, "false")]),
+            &table_props,
+        )?);
+        assert!(resolve_identifier_fields_rely(
+            &state_with(&[
+                (SESSION_IDENTIFIER_FIELDS_RELY_CAMEL, "false"),
+                (SESSION_IDENTIFIER_FIELDS_RELY, "true"),
+            ]),
+            &table_props,
+        )?);
+        assert!(!resolve_identifier_fields_rely(
+            &state_with(&[(SESSION_IDENTIFIER_FIELDS_RELY, "notabool")]),
+            &table_props,
+        )?);
+
+        table_props.clear();
+        assert!(resolve_identifier_fields_rely(
+            &state_with(&[(SESSION_IDENTIFIER_FIELDS_RELY_CAMEL, "true")]),
+            &table_props,
+        )?);
         Ok(())
     }
 }
