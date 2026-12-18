@@ -35,6 +35,12 @@ use crate::stream::writer::{TaskStreamChannelSink, TaskStreamWriteState};
 /// single `put()` RPC.
 const DEFAULT_MULTIPART_CHUNK_SIZE: usize = 5 * 1024 * 1024;
 
+/// Default maximum number of parts per multipart upload (S3's hard limit).
+const DEFAULT_MAX_MULTIPART_PARTS: usize = 10_000;
+
+/// Size in bytes of the Arrow IPC stream end-of-stream continuation marker written by `finish()`.
+const ARROW_IPC_EOS_BYTES: usize = 8;
+
 /// Chunk size (1 MiB) for streaming reads from `GetResultPayload::File`.
 /// `GetResult::into_stream()` reads local files in 8 KiB `spawn_blocking` hops; larger blocks
 /// keep memory bounded while avoiding excessive blocking-pool overhead on `file://` shuffle paths.
@@ -156,6 +162,14 @@ impl StorageStreamManager {
                                             .decoder
                                             .finish()
                                             .map_err(|e| TaskStreamError::External(Arc::new(e)))?;
+                                        if state.decoder.schema().is_none() {
+                                            return Err(TaskStreamError::External(Arc::new(
+                                                DataFusionError::Execution(
+                                                    "storage shuffle file missing Arrow IPC schema"
+                                                        .to_string(),
+                                                ),
+                                            )));
+                                        }
                                         state.byte_stream = None;
                                         state.pending = Buffer::from(&[][..]);
                                         state.saw_bytes = false;
@@ -313,9 +327,11 @@ struct StorageStreamSink {
     options: IpcWriteOptions,
     max_file_size: usize,
     chunk_size: usize,
+    max_multipart_parts: usize,
     writer: Option<StreamWriter<Vec<u8>>>,
     upload: Option<Box<dyn MultipartUpload>>,
     written_file_bytes: usize,
+    uploaded_parts: usize,
     file_index: usize,
     has_batches: bool,
     failed: bool,
@@ -329,11 +345,22 @@ impl StorageStreamSink {
         options: IpcWriteOptions,
         max_file_size: usize,
     ) -> Self {
-        // Respect S3's 10,000-part limit even if `max_file_size` exceeds ~48.8 GiB.
-        let chunk_size = DEFAULT_MULTIPART_CHUNK_SIZE.max(max_file_size.div_ceil(10_000));
-        Self::with_chunk_size(store, prefix, schema, options, max_file_size, chunk_size)
+        // Scale chunk size when `max_file_size` exceeds ~48.8 GiB so typical files fit within
+        // S3's 10,000-part limit; `write()` and `flush_file()` also enforce the part budget.
+        let chunk_size = DEFAULT_MULTIPART_CHUNK_SIZE
+            .max(max_file_size.div_ceil(DEFAULT_MAX_MULTIPART_PARTS - 1));
+        Self::with_limits(
+            store,
+            prefix,
+            schema,
+            options,
+            max_file_size,
+            chunk_size,
+            DEFAULT_MAX_MULTIPART_PARTS,
+        )
     }
 
+    #[cfg(test)]
     fn with_chunk_size(
         store: Arc<dyn ObjectStore>,
         prefix: Path,
@@ -342,6 +369,26 @@ impl StorageStreamSink {
         max_file_size: usize,
         chunk_size: usize,
     ) -> Self {
+        Self::with_limits(
+            store,
+            prefix,
+            schema,
+            options,
+            max_file_size,
+            chunk_size,
+            DEFAULT_MAX_MULTIPART_PARTS,
+        )
+    }
+
+    fn with_limits(
+        store: Arc<dyn ObjectStore>,
+        prefix: Path,
+        schema: SchemaRef,
+        options: IpcWriteOptions,
+        max_file_size: usize,
+        chunk_size: usize,
+        max_multipart_parts: usize,
+    ) -> Self {
         Self {
             store,
             prefix,
@@ -349,9 +396,11 @@ impl StorageStreamSink {
             options,
             max_file_size,
             chunk_size: chunk_size.max(1),
+            max_multipart_parts: max_multipart_parts.max(1),
             writer: None,
             upload: None,
             written_file_bytes: 0,
+            uploaded_parts: 0,
             file_index: 0,
             has_batches: false,
             failed: false,
@@ -373,13 +422,17 @@ impl StorageStreamSink {
         self.writer = None;
         self.has_batches = false;
         self.written_file_bytes = 0;
+        self.uploaded_parts = 0;
     }
 
     async fn reset_file_state(&mut self) {
-        if let Some(mut upload) = self.upload.take()
-            && let Err(err) = upload.abort().await
-        {
-            warn!("failed to abort storage shuffle multipart upload: {err}");
+        // Borrow `self.upload` in place until `abort().await` completes so that if this
+        // future is cancelled mid-abort, `Drop` still sees `self.upload` and retries abort.
+        if let Some(upload) = self.upload.as_mut() {
+            if let Err(err) = upload.abort().await {
+                warn!("failed to abort storage shuffle multipart upload: {err}");
+            }
+            self.upload = None;
         }
         self.clear_buffer();
     }
@@ -428,6 +481,7 @@ impl StorageStreamSink {
                 return Err(DataFusionError::External(Box::new(error)));
             }
             self.written_file_bytes = self.written_file_bytes.saturating_add(part_len);
+            self.uploaded_parts = self.uploaded_parts.saturating_add(1);
         }
         if !bytes.is_empty()
             && let Some(writer) = self.writer.as_mut()
@@ -472,6 +526,17 @@ impl StorageStreamSink {
             self.ensure_multipart_upload().await?;
         }
 
+        if self.upload.is_some() {
+            let remaining_parts = bytes.len().div_ceil(self.chunk_size);
+            if self.uploaded_parts.saturating_add(remaining_parts) > self.max_multipart_parts {
+                self.fail_and_reset().await;
+                return Err(DataFusionError::Execution(format!(
+                    "storage shuffle file exceeds maximum multipart part limit ({})",
+                    self.max_multipart_parts
+                )));
+            }
+        }
+
         let result = if let Some(upload) = self.upload.as_mut() {
             let mut upload_res = Ok(());
             while bytes.len() > self.chunk_size {
@@ -480,12 +545,16 @@ impl StorageStreamSink {
                     upload_res = Err(DataFusionError::External(Box::new(err)));
                     break;
                 }
+                self.uploaded_parts = self.uploaded_parts.saturating_add(1);
             }
             if upload_res.is_ok() && !bytes.is_empty() {
                 upload_res = upload
                     .put_part(PutPayload::from(bytes))
                     .await
                     .map_err(|e| DataFusionError::External(Box::new(e)));
+                if upload_res.is_ok() {
+                    self.uploaded_parts = self.uploaded_parts.saturating_add(1);
+                }
             }
             match upload_res {
                 Ok(()) => upload
@@ -508,6 +577,7 @@ impl StorageStreamSink {
             Ok(()) => {
                 self.upload = None;
                 self.written_file_bytes = 0;
+                self.uploaded_parts = 0;
                 self.file_index += 1;
                 self.failed = false;
                 Ok(())
@@ -544,6 +614,27 @@ impl TaskStreamChannelSink for StorageStreamSink {
                 "storage shuffle sink is in a failed state".to_string(),
             ));
         }
+        if self.has_batches
+            && let Some(writer) = self.writer.as_ref()
+        {
+            // Estimate whether appending this batch could reach `max_multipart_parts`
+            // (accounting for per-column IPC framing + 8-byte EOS) and rotate proactively
+            // before writing if so. Note: `get_array_memory_size()` may overestimate for
+            // sliced batches, which only triggers an earlier safe rotation.
+            let framing_slack = 1024usize.saturating_add(batch.num_columns().saturating_mul(64));
+            let est_bytes = writer
+                .get_ref()
+                .len()
+                .saturating_add(batch.get_array_memory_size())
+                .saturating_add(framing_slack)
+                .saturating_add(ARROW_IPC_EOS_BYTES);
+            let est_parts = self
+                .uploaded_parts
+                .saturating_add(est_bytes.div_ceil(self.chunk_size));
+            if est_parts >= self.max_multipart_parts {
+                self.flush_file().await?;
+            }
+        }
         if self.writer.is_none() {
             match self.new_writer() {
                 Ok(writer) => self.writer = Some(writer),
@@ -565,7 +656,16 @@ impl TaskStreamChannelSink for StorageStreamSink {
             writer.get_ref().len()
         };
         let total_file_bytes = self.written_file_bytes.saturating_add(buffer_len);
-        if total_file_bytes >= self.max_file_size {
+        // Reserve room for the trailing partial chunk plus the 8-byte Arrow IPC EOS marker
+        // so finalizing this file never exceeds `max_multipart_parts`.
+        let projected_final_parts = self.uploaded_parts.saturating_add(
+            buffer_len
+                .saturating_add(ARROW_IPC_EOS_BYTES)
+                .div_ceil(self.chunk_size),
+        );
+        if total_file_bytes >= self.max_file_size
+            || projected_final_parts >= self.max_multipart_parts
+        {
             self.flush_file().await?;
         } else if buffer_len >= self.chunk_size {
             self.flush_multipart_chunks().await?;
@@ -681,6 +781,7 @@ mod tests {
         part_sizes: Arc<Mutex<Vec<Vec<usize>>>>,
         fail_put_part_on_call: Arc<AtomicUsize>,
         stall_put_part_on_call: Arc<AtomicUsize>,
+        stall_abort_on_call: Arc<AtomicUsize>,
         fail_complete: Arc<AtomicBool>,
     }
 
@@ -717,7 +818,11 @@ mod tests {
         }
 
         async fn abort(&mut self) -> object_store::Result<()> {
-            self.abort_calls.fetch_add(1, Ordering::SeqCst);
+            let call = self.abort_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let stall_on = self.stall_abort_on_call.load(Ordering::SeqCst);
+            if stall_on != 0 && call == stall_on {
+                std::future::pending::<()>().await;
+            }
             self.inner.abort().await
         }
     }
@@ -733,6 +838,7 @@ mod tests {
         part_sizes: Arc<Mutex<Vec<Vec<usize>>>>,
         fail_put_part_on_call: Arc<AtomicUsize>,
         stall_put_part_on_call: Arc<AtomicUsize>,
+        stall_abort_on_call: Arc<AtomicUsize>,
         fail_complete: Arc<AtomicBool>,
     }
 
@@ -748,6 +854,7 @@ mod tests {
                 part_sizes: Arc::new(Mutex::new(Vec::new())),
                 fail_put_part_on_call: Arc::new(AtomicUsize::new(0)),
                 stall_put_part_on_call: Arc::new(AtomicUsize::new(0)),
+                stall_abort_on_call: Arc::new(AtomicUsize::new(0)),
                 fail_complete: Arc::new(AtomicBool::new(false)),
             }
         }
@@ -792,6 +899,7 @@ mod tests {
                 part_sizes: Arc::clone(&self.part_sizes),
                 fail_put_part_on_call: Arc::clone(&self.fail_put_part_on_call),
                 stall_put_part_on_call: Arc::clone(&self.stall_put_part_on_call),
+                stall_abort_on_call: Arc::clone(&self.stall_abort_on_call),
                 fail_complete: Arc::clone(&self.fail_complete),
             }))
         }
@@ -1160,6 +1268,163 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("empty storage shuffle file"));
+    }
+
+    #[tokio::test]
+    async fn eos_only_ipc_stream_without_schema_returns_error() {
+        let store = Arc::new(InMemory::new());
+        let context = test_context(Arc::clone(&store) as Arc<dyn ObjectStore>);
+        let manager = StorageStreamManager::new(
+            Some("memory:///shuffle".to_string()),
+            "session-1".to_string(),
+            1024 * 1024,
+            ShuffleCompression::None,
+        );
+        let key = test_key(15);
+        let schema = test_schema();
+        let (_, prefix) = manager.store_and_prefix(&key, &context).unwrap();
+        let file_path = prefix.join("part-00000000000000000000.arrow");
+        // Arrow IPC stream EOS continuation marker with no schema message preceding it.
+        let eos_only = vec![0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00];
+        store
+            .put(&file_path, PutPayload::from(eos_only))
+            .await
+            .unwrap();
+
+        let err = manager
+            .fetch_stream(key, schema, &context)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("missing Arrow IPC schema"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_abort_preserves_upload_for_drop_cleanup() {
+        let store = Arc::new(ChunkedObjectStore::new(64));
+        store.stall_abort_on_call.store(1, Ordering::SeqCst);
+        let schema = test_schema();
+        let options = ShuffleCompression::None.ipc_write_options().unwrap();
+        let prefix = Path::from("shuffle/session-1/job-1/stage-2/partition-3/attempt-4/channel-16");
+        let mut sink = Box::new(StorageStreamSink::with_chunk_size(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            prefix,
+            schema,
+            options,
+            64 * 1024,
+            256,
+        ));
+        sink.write(test_batch((0..200).collect())).await.unwrap();
+        assert!(sink.upload.is_some());
+
+        // Cancel `reset_file_state()` mid-abort; `self.upload` must remain intact so `Drop`
+        // spawns a retry abort.
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            sink.reset_file_state(),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert_eq!(store.abort_calls.load(Ordering::SeqCst), 1);
+        assert!(sink.upload.is_some());
+
+        drop(sink);
+        for _ in 0..200 {
+            if store.abort_calls.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(store.abort_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn multipart_rotates_before_exceeding_max_parts_budget() {
+        let store = Arc::new(ChunkedObjectStore::new(31));
+        let context = test_context(Arc::clone(&store) as Arc<dyn ObjectStore>);
+        let schema = test_schema();
+        let key = test_key(17);
+        let manager = StorageStreamManager::new(
+            Some("memory:///shuffle".to_string()),
+            "session-1".to_string(),
+            1024 * 1024,
+            ShuffleCompression::None,
+        );
+        let (_, prefix) = manager.store_and_prefix(&key, &context).unwrap();
+        let options = ShuffleCompression::None.ipc_write_options().unwrap();
+        let max_parts = 4;
+        // `max_file_size` is huge (1 MiB), so rotation must be driven purely by `max_parts = 4`.
+        let mut sink = Box::new(StorageStreamSink::with_limits(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            prefix,
+            Arc::clone(&schema),
+            options,
+            1024 * 1024,
+            512,
+            max_parts,
+        ));
+        let expected: Vec<RecordBatch> = (0..12)
+            .map(|i| test_batch(((i * 100)..((i + 1) * 100)).collect()))
+            .collect();
+        for batch in &expected {
+            sink.write(batch.clone()).await.unwrap();
+        }
+        sink.commit().await.unwrap();
+
+        let sizes = store.part_sizes.lock().unwrap().clone();
+        assert!(
+            sizes.len() >= 2,
+            "expected rotation into >= 2 files when capped at {max_parts} parts"
+        );
+        for parts in &sizes {
+            assert!(!parts.is_empty());
+            assert!(
+                parts.len() <= max_parts,
+                "upload used {} parts, exceeding limit {max_parts}",
+                parts.len()
+            );
+            for &size in &parts[..parts.len() - 1] {
+                assert_eq!(size, 512);
+            }
+            assert!((1..=512).contains(parts.last().unwrap()));
+        }
+
+        let actual = manager
+            .fetch_stream(key, schema, &context)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn single_batch_exceeding_max_parts_fails_aborts_and_poisons_sink() {
+        let store = Arc::new(ChunkedObjectStore::new(64));
+        let schema = test_schema();
+        let options = ShuffleCompression::None.ipc_write_options().unwrap();
+        let prefix = Path::from("shuffle/session-1/job-1/stage-2/partition-3/attempt-4/channel-18");
+        let mut sink = Box::new(StorageStreamSink::with_limits(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            prefix,
+            schema,
+            options,
+            64 * 1024,
+            64,
+            2,
+        ));
+
+        let err = sink
+            .write(test_batch((0..256).collect()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("maximum multipart part limit"));
+        assert_eq!(store.abort_calls.load(Ordering::SeqCst), 1);
+
+        let next_err = sink.write(test_batch(vec![1])).await.unwrap_err();
+        assert!(next_err.to_string().contains("failed state"));
+        assert!(sink.commit().await.is_err());
     }
 
     #[tokio::test]
