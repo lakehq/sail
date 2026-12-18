@@ -11,6 +11,7 @@ fn test_deserialize_hive_metastore_catalog_type() {
             "type": "hive_metastore",
             "name": "hms",
             "uris": ["127.0.0.1:9083"],
+            "version": "3.1",
             "thrift_transport": "framed",
             "auth": "kerberos",
             "kerberos_service_principal": "hive-metastore/_HOST@EXAMPLE.COM",
@@ -24,6 +25,7 @@ fn test_deserialize_hive_metastore_catalog_type() {
         CatalogType::HiveMetastore {
             name,
             uris,
+            version,
             thrift_transport,
             auth,
             kerberos_service_principal,
@@ -34,6 +36,7 @@ fn test_deserialize_hive_metastore_catalog_type() {
         } => {
             assert_eq!(name, "hms");
             assert_eq!(uris, vec!["127.0.0.1:9083"]);
+            assert_eq!(version.as_deref(), Some("3.1"));
             assert_eq!(thrift_transport.as_deref(), Some("framed"));
             assert_eq!(auth.as_deref(), Some("kerberos"));
             assert_eq!(
@@ -81,11 +84,13 @@ fn test_deserialize_hms_catalog_defaults_to_none_auth() {
 
     match catalog {
         CatalogType::HiveMetastore {
+            version,
             auth,
             min_sasl_qop,
             connect_timeout_secs,
             ..
         } => {
+            assert!(version.is_none());
             assert!(auth.is_none());
             assert!(min_sasl_qop.is_none());
             assert!(connect_timeout_secs.is_none());
