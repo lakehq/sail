@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
 use std::sync::Arc;
 
 use apache_avro::types::Value;
@@ -22,7 +23,7 @@ fn external(error: impl std::error::Error + Send + Sync + 'static) -> DataFusion
     DataFusionError::External(Box::new(error))
 }
 
-pub(super) fn write(
+pub(crate) fn write(
     batch: &RecordBatch,
     fields: &StructType,
     partition: &StructType,
@@ -106,7 +107,7 @@ fn encode_record(fields: &StructType, columns: &[ArrayRef], row: usize) -> Resul
     Ok(Value::Record(record))
 }
 
-pub(super) fn read(data: &[u8], fields: &StructType, schema: SchemaRef) -> Result<RecordBatch> {
+pub(crate) fn read(data: &[u8], fields: &StructType, schema: SchemaRef) -> Result<RecordBatch> {
     if let Some(physical) = crate::spec::manifest::stats_avro_physical_header(data)
         .map_err(DataFusionError::Execution)?
     {
@@ -117,6 +118,165 @@ pub(super) fn read(data: &[u8], fields: &StructType, schema: SchemaRef) -> Resul
         }
     }
     read_records(data, fields, schema)
+}
+
+fn extract_present_partition_field_ids(source: &AvroSchema) -> Option<HashSet<i32>> {
+    let AvroSchema::Record(record) = source else {
+        return None;
+    };
+    let part_field = record.fields.iter().find(|field| {
+        field
+            .custom_attributes
+            .get("field-id")
+            .and_then(serde_json::Value::as_i64)
+            == Some(1)
+    })?;
+    let part_record = match &part_field.schema {
+        AvroSchema::Record(record) => record,
+        AvroSchema::Union(union) => union.variants().iter().find_map(|variant| match variant {
+            AvroSchema::Record(record) => Some(record),
+            _ => None,
+        })?,
+        _ => return None,
+    };
+    let mut ids = HashSet::with_capacity(part_record.fields.len());
+    for field in &part_record.fields {
+        let id = field
+            .custom_attributes
+            .get("field-id")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|id| i32::try_from(id).ok())?;
+        ids.insert(id);
+    }
+    Some(ids)
+}
+
+const AVRO_STATS_BATCH_ROWS: usize = 1024;
+
+pub(crate) struct AvroPartitionStatsBatches {
+    reader: Reader<'static, Cursor<Vec<u8>>>,
+    source: AvroSchema,
+    fields: StructType,
+    schema: SchemaRef,
+    present_partition_field_ids: HashSet<i32>,
+    max_batch_bytes: usize,
+    total_rows: usize,
+    pending_row: Option<(Vec<ScalarValue>, usize)>,
+    done: bool,
+}
+
+impl AvroPartitionStatsBatches {
+    pub(crate) fn present_partition_field_ids(&self) -> &HashSet<i32> {
+        &self.present_partition_field_ids
+    }
+
+    pub(crate) fn open(
+        bytes: Vec<u8>,
+        fields: StructType,
+        schema: SchemaRef,
+        max_batch_bytes: usize,
+    ) -> Result<Self> {
+        let reader = Reader::new(Cursor::new(bytes)).map_err(external)?;
+        let source = reader.writer_schema().clone();
+        let present_partition_field_ids = extract_present_partition_field_ids(&source)
+            .ok_or_else(|| exec_datafusion_err!("Missing partition struct in Avro schema"))?;
+        Ok(Self {
+            reader,
+            source,
+            fields,
+            schema,
+            present_partition_field_ids,
+            max_batch_bytes,
+            total_rows: 0,
+            pending_row: None,
+            done: false,
+        })
+    }
+
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if self.done {
+            return Ok(None);
+        }
+        let mut columns = vec![vec![]; self.fields.fields().len()];
+        let mut batch_rows = 0usize;
+        let mut batch_bytes = 0usize;
+
+        if let Some((row, row_bytes)) = self.pending_row.take() {
+            if row_bytes > self.max_batch_bytes {
+                self.done = true;
+                return resources_err!(
+                    "Iceberg partition statistics Avro batch exceeds {} bytes",
+                    self.max_batch_bytes
+                );
+            }
+            for (values, value) in columns.iter_mut().zip(row) {
+                values.push(value);
+            }
+            batch_rows = 1;
+            batch_bytes = row_bytes;
+        }
+
+        while batch_rows < AVRO_STATS_BATCH_ROWS {
+            let Some(raw) = self.reader.next() else {
+                self.done = true;
+                break;
+            };
+            if self.total_rows >= super::partition::MAX_GROUPS {
+                self.done = true;
+                return resources_err!(
+                    "Iceberg partition statistics group limit ({}) exceeded",
+                    super::partition::MAX_GROUPS
+                );
+            }
+            let row = decode_record(raw.map_err(external)?, &self.source, &self.fields)?;
+            let row_bytes = ScalarValue::size_of_vec(&row);
+            if row_bytes > self.max_batch_bytes {
+                self.done = true;
+                return resources_err!(
+                    "Iceberg partition statistics Avro batch exceeds {} bytes",
+                    self.max_batch_bytes
+                );
+            }
+            self.total_rows += 1;
+            if batch_rows > 0 && batch_bytes.saturating_add(row_bytes) > self.max_batch_bytes {
+                self.pending_row = Some((row, row_bytes));
+                break;
+            }
+            for (values, value) in columns.iter_mut().zip(row) {
+                values.push(value);
+            }
+            batch_rows += 1;
+            batch_bytes = batch_bytes.saturating_add(row_bytes);
+        }
+
+        if batch_rows == 0 {
+            return Ok(None);
+        }
+        let arrays = columns
+            .into_iter()
+            .map(ScalarValue::iter_to_array)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(RecordBatch::try_new(self.schema.clone(), arrays)?))
+    }
+}
+
+impl Iterator for AvroPartitionStatsBatches {
+    type Item = Result<RecordBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_batch().transpose()
+    }
+}
+
+/// Opens a streaming Avro partition statistics reader enforcing `max_batch_bytes`
+/// per decoded batch and exposing the writer schema's partition field IDs.
+pub(crate) fn open_batches(
+    bytes: Vec<u8>,
+    fields: StructType,
+    schema: SchemaRef,
+    max_batch_bytes: usize,
+) -> Result<AvroPartitionStatsBatches> {
+    AvroPartitionStatsBatches::open(bytes, fields, schema, max_batch_bytes)
 }
 
 fn read_records(data: &[u8], fields: &StructType, schema: SchemaRef) -> Result<RecordBatch> {

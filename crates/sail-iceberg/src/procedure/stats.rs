@@ -18,9 +18,12 @@ use crate::spec::{
     SnapshotReference, SnapshotRetention, TableMetadata, TableRequirement, TableUpdate,
 };
 
+#[cfg(test)]
+pub(crate) mod alpha;
+#[cfg(not(test))]
 mod alpha;
-mod avro;
-mod partition;
+pub(crate) mod avro;
+pub(crate) mod partition;
 mod table;
 
 pub(crate) enum ComputeStats {

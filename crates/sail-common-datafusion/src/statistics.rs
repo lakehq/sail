@@ -28,14 +28,12 @@ pub fn aggregate_statistics<'a>(
             let mut stats = ColumnStatistics::new_unknown();
             stats.null_count = files
                 .iter()
-                .try_fold(0usize, |sum, file| {
-                    let Precision::Exact(nulls) = file.column_statistics.get(index)?.null_count
-                    else {
-                        return None;
-                    };
-                    sum.checked_add(nulls)
+                .try_fold(Precision::Exact(0), |sum, file| {
+                    match file.column_statistics.get(index)?.null_count {
+                        Precision::Absent => None,
+                        nulls => Some(sum.add(&nulls)),
+                    }
                 })
-                .map(Precision::Exact)
                 .unwrap_or(Precision::Absent);
             stats.byte_size = files
                 .iter()

@@ -205,7 +205,7 @@ impl Counters {
     }
 }
 
-fn stats_schema(partition: StructType, v3: bool) -> StructType {
+pub(crate) fn stats_schema(partition: StructType, v3: bool) -> StructType {
     let int = Type::Primitive(PrimitiveType::Int);
     let long = Type::Primitive(PrimitiveType::Long);
     let mut fields = vec![

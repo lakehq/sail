@@ -100,6 +100,7 @@ message ExtendedPhysicalPlanNode {
     StagedFileWriteCommitExecNode staged_file_write_commit = 83;
     StagedFileWriteExecNode staged_file_write = 84;
     AvroSinkExecNode avro_sink = 85;
+    IcebergStatisticsExecNode iceberg_statistics = 86;
   }
 }
 
@@ -1508,6 +1509,10 @@ message IcebergScanByDataFilesExecNode {
 }
 
 message IcebergMetadataScanExecNode {
+  bytes input = 1;
+}
+
+message IcebergStatisticsExecNode {
   bytes input = 1;
 }
 

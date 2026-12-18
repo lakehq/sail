@@ -36,7 +36,7 @@ mod rewrite_position_delete_files;
 mod rewrite_sort;
 mod rewrite_table_path;
 pub(crate) mod snapshot;
-mod stats;
+pub(crate) mod stats;
 pub(crate) mod table;
 
 use arguments::{
