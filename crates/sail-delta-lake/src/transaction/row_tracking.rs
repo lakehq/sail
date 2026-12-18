@@ -87,10 +87,10 @@ pub(super) fn validate_no_manual_row_tracking_domain(actions: &[CommitAction]) -
     Ok(())
 }
 
-/// Verifies at commit time that enabling row tracking on an existing table removes every active
+/// Verifies at commit time that enabling row tracking removes or replaces every active
 /// untracked file from `read_snapshot` (requiring `require_files` to be loaded so the check
 /// cannot silently pass against an unloaded file list).
-pub(super) fn validate_untracked_files_removed(
+pub(super) fn validate_untracked_files_replaced(
     read_snapshot: Option<&Arc<DeltaSnapshot>>,
     actions: &[CommitAction],
     protocol: &Protocol,
@@ -101,7 +101,9 @@ pub(super) fn validate_untracked_files_removed(
     };
     let supported = supports_row_tracking(protocol);
     let enabled = row_tracking_enabled(metadata.configuration());
+    let suspended = row_tracking_suspended(metadata.configuration());
     let enabling_row_tracking = supported
+        && !suspended
         && (!supports_row_tracking(snapshot.protocol())
             || (enabled && !row_tracking_enabled(snapshot.metadata().configuration())));
     if !enabling_row_tracking {
@@ -113,19 +115,24 @@ pub(super) fn validate_untracked_files_removed(
                 .to_string(),
         ));
     }
-    let removed_keys: HashSet<LogicalFileKey> = actions
+    let replaced_keys: HashSet<LogicalFileKey> = actions
         .iter()
         .filter_map(|action| match action {
             CommitAction::Remove(remove) => Some(logical_file_key(
                 &remove.path,
                 remove.deletion_vector.as_ref(),
             )),
+            CommitAction::Add(add)
+                if add.base_row_id.is_some() && add.default_row_commit_version.is_some() =>
+            {
+                Some(logical_file_key(&add.path, add.deletion_vector.as_ref()))
+            }
             _ => None,
         })
         .collect();
     let has_remaining_untracked_file = snapshot.adds().iter().any(|add| {
         (add.base_row_id.is_none() || add.default_row_commit_version.is_none())
-            && !removed_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
+            && !replaced_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
     });
     if has_remaining_untracked_file {
         return Err(DeltaError::Unsupported(
@@ -174,7 +181,15 @@ pub(super) fn assign_row_tracking(
         .unwrap_or(MISSING_ROW_ID_HIGH_WATER_MARK);
     RowTrackingDomain::try_new(committed_high_water_mark)?;
 
-    let mut high_water_mark = committed_high_water_mark;
+    // Dropping row tracking removes its domain. RESTORE may bring back files
+    // with IDs already assigned, including ranges above the current watermark.
+    let mut high_water_mark = match operation {
+        DeltaOperation::Restore {
+            row_id_high_water_mark: Some(restored),
+            ..
+        } => committed_high_water_mark.max(*restored),
+        _ => committed_high_water_mark,
+    };
     let mut adds_new_rows = false;
     for action in actions.iter_mut() {
         let CommitAction::Add(add) = action else {
@@ -298,6 +313,13 @@ pub(crate) fn validate_row_tracking(
     }
     if let Some(snapshot) = read_snapshot
         && supports_row_tracking(snapshot.protocol())
+        && !matches!(
+            operation,
+            DeltaOperation::DropFeature {
+                feature: TableFeature::RowTracking,
+                ..
+            }
+        )
     {
         for key in [
             MATERIALIZED_ROW_ID_COLUMN_NAME_KEY,
@@ -325,8 +347,9 @@ pub(crate) fn validate_row_tracking(
         || matches!(operation, DeltaOperation::Clone { .. });
     if let Some(snapshot) = read_snapshot
         && !replaces_or_overwrites_table
-        // RESTORE can re-enable tracking. validate_untracked_files_removed still
-        // verifies every file that survives the restore has tracking metadata.
+        // RESTORE can re-enable tracking. validate_untracked_files_replaced still
+        // verifies every file that survives the restore has tracking metadata
+        // unless row tracking is suspended.
         && !matches!(operation, DeltaOperation::Restore { .. })
         && supported
         && (!supports_row_tracking(snapshot.protocol())
@@ -500,6 +523,75 @@ mod tests {
             },
         )?;
         assert_eq!(preserved_tag(&actions).as_deref(), Some("true"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn validate_untracked_files_replaced_allows_suspended_row_tracking() -> DeltaResult<()> {
+        use object_store::memory::InMemory;
+        use url::Url;
+
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::snapshot::DeltaSnapshotConfig;
+        use crate::transaction::CommitBuilder;
+
+        let store = Arc::new(InMemory::new());
+        let url =
+            Url::parse("memory:///rt_suspended_validate/").map_err(DeltaError::generic_err)?;
+        let log_store = default_logstore(store.clone(), store, &url, &StorageConfig);
+        let plain_protocol = Protocol::new(1, 2, None, None);
+        let plain_metadata = test_metadata(&[])?;
+
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(plain_protocol.clone()),
+                CommitAction::Metadata(plain_metadata.clone()),
+                CommitAction::Add(add_file("shared.parquet", 3)),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: url.to_string(),
+                    protocol: Box::new(plain_protocol),
+                    metadata: Box::new(plain_metadata),
+                },
+            )
+            .await?;
+
+        let snapshot = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                None,
+                None,
+            )
+            .await?,
+        );
+        let rt_protocol = row_tracking_protocol();
+        let suspended_metadata = test_metadata(&[
+            (ENABLE_ROW_TRACKING_KEY, "false"),
+            (ROW_TRACKING_SUSPENDED_KEY, "true"),
+            (MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, "_rid"),
+            (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY, "_rcv"),
+        ])?;
+        validate_untracked_files_replaced(Some(&snapshot), &[], &rt_protocol, &suspended_metadata)?;
+
+        let active_metadata = test_metadata(&[
+            (ENABLE_ROW_TRACKING_KEY, "true"),
+            (MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, "_rid"),
+            (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY, "_rcv"),
+        ])?;
+        let err =
+            validate_untracked_files_replaced(Some(&snapshot), &[], &rt_protocol, &active_metadata)
+                .err()
+                .ok_or_else(|| DeltaError::generic("expected untracked files error"))?;
+        assert!(
+            err.to_string()
+                .contains("active files without row tracking remain"),
+            "{err}"
+        );
         Ok(())
     }
 }

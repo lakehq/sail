@@ -3127,7 +3127,8 @@ fn build_delta_table_definition_with_protocol(
                 "Upgrading an existing Delta table to catalogManaged is not supported"
             );
         }
-        metadata = strip_protocol_properties(metadata);
+        metadata = strip_protocol_properties(metadata)
+            .with_checkpoint_protection_from(Some(snapshot.metadata()));
         (protocol, emit_protocol)
     } else {
         let mut protocol =

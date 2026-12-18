@@ -155,7 +155,7 @@ def test_feature_support_upgrades_reader_writer_dependencies(spark, lifecycle_ta
     assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
 
 
-@pytest.mark.parametrize("feature", ["abc", "checkpointProtection"])
+@pytest.mark.parametrize("feature", ["abc", "unknownFeature"])
 def test_unsupported_feature_preserves_protocol_and_files(spark, lifecycle_table, feature):
     name, path = lifecycle_table
     spark.sql(f"INSERT INTO {name} VALUES (1)").collect()  # noqa: S608

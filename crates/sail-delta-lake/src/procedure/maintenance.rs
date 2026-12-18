@@ -128,7 +128,7 @@ impl DeltaMaintenanceExec {
         call.validate()?;
         if !matches!(
             call.invocation.procedure.name.as_str(),
-            "optimize" | "reorg" | "vacuum" | "restore"
+            "optimize" | "reorg" | "drop_feature" | "vacuum" | "restore"
         ) {
             return plan_err!("Unknown Delta maintenance operation");
         }
@@ -158,7 +158,7 @@ impl DeltaMaintenanceExec {
     ) -> Result<Self> {
         if !matches!(
             self.call.invocation.procedure.name.as_str(),
-            "optimize" | "reorg"
+            "optimize" | "reorg" | "drop_feature"
         ) || input.schema() != crate::physical_plan::delta_action_schema()?
             || plan.version < 0
             || plan.parallelism == 0
@@ -322,7 +322,18 @@ async fn execute(
     .await?;
     validate_snapshot(&snapshot, &call.invocation, info.lakehouse_table.as_ref())?;
     match call.invocation.procedure.name.as_str() {
-        "optimize" | "reorg" => {
+        "drop_feature" if optimize.is_none() => {
+            super::drop_feature::execute(
+                &session,
+                snapshot,
+                log_store,
+                &call.invocation,
+                crate::options::session_user_metadata(context.session_config())?,
+                None,
+            )
+            .await
+        }
+        "optimize" | "reorg" | "drop_feature" => {
             let (Some(input), Some(plan)) = (input, optimize) else {
                 return internal_err!("OPTIMIZE is missing its rewrite plan");
             };
@@ -333,6 +344,17 @@ async fn execute(
             let mut added = Vec::new();
             while let Some(batch) = output.try_next().await? {
                 added.extend(crate::physical_plan::decode_adds_from_batch(&batch)?);
+            }
+            if call.invocation.procedure.name == "drop_feature" {
+                return super::drop_feature::execute(
+                    &session,
+                    snapshot,
+                    log_store,
+                    &call.invocation,
+                    crate::options::session_user_metadata(context.session_config())?,
+                    Some((plan, added)),
+                )
+                .await;
             }
             optimize::finish(
                 context.as_ref(),

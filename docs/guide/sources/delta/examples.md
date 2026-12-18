@@ -300,6 +300,24 @@ REORG TABLE metrics WHERE year = 2025 APPLY (PURGE);
 
 Omit `WHERE` to check the whole table. If no files need rewriting, the command leaves the table version unchanged. A rewrite preserves row IDs and commit versions when row tracking is enabled and produces no change feed rows. Historical snapshots can still read the original files until `VACUUM` removes them after the retention period.
 
+### Dropping a table feature
+
+For a table with deletion vectors, the following statement rewrites files with deleted rows, creates checkpoints, and drops `deletionVectors` from the protocol. Older snapshots remain available under the table's retention policy.
+
+```sql
+ALTER TABLE users DROP FEATURE deletionVectors;
+```
+
+The new protocol requires writers to support `checkpointProtection`. To allow older writers that lack this feature, wait for the retention period and then run the following statement.
+
+```sql
+ALTER TABLE users DROP FEATURE checkpointProtection TRUNCATE HISTORY;
+```
+
+`TRUNCATE HISTORY` can permanently remove older log versions and prevent time travel to them. Its retention period defaults to 24 hours and is set by `delta.dropFeatureTruncateHistory.retentionDuration`. Keep this period longer than any concurrent transaction.
+
+You can also specify `TRUNCATE HISTORY` on the original `DROP FEATURE deletionVectors` statement. The first attempt may commit cleanup and report that the retention period must pass. Run the same statement again after the wait to finish dropping the feature.
+
 ## Column Mapping
 
 Column mapping lets a Delta table track columns by name or ID independently of their Parquet field names. Choose `name` or `id` when creating the table. These examples use separate locations:

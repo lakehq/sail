@@ -41,7 +41,7 @@ pub(super) async fn execute(
         config: current_snapshot.load_config().clone(),
         log_store: log_store.clone(),
     };
-    let (target_version, operation) = match (version, timestamp_micros) {
+    let (target_version, timestamp) = match (version, timestamp_micros) {
         (Some(_), Some(_)) => {
             return plan_err!("RESTORE cannot specify both VERSION and TIMESTAMP");
         }
@@ -58,13 +58,7 @@ pub(super) async fn execute(
                     "Cannot restore table to version {v}: latest version is {latest}"
                 );
             }
-            (
-                v,
-                DeltaOperation::Restore {
-                    version: Some(v),
-                    timestamp: None,
-                },
-            )
+            (v, None)
         }
         (None, Some(micros)) => {
             let datetime = Utc.timestamp_micros(micros).single().ok_or_else(|| {
@@ -92,13 +86,7 @@ pub(super) async fn execute(
                     "[DELTA_CANNOT_RESTORE_TIMESTAMP_GREATER] Cannot restore table to timestamp {timestamp_str} because it is after the latest version ({resolved_version})"
                 );
             }
-            (
-                resolved_version,
-                DeltaOperation::Restore {
-                    version: None,
-                    timestamp: Some(timestamp_str),
-                },
-            )
+            (resolved_version, Some(timestamp_str))
         }
     };
 
@@ -134,11 +122,30 @@ pub(super) async fn execute(
         );
     }
 
+    let tracked_target = target_snapshot
+        .protocol()
+        .supports_writer_feature(&crate::spec::TableFeature::RowTracking)
+        && !crate::spec::row_tracking_suspended(target_snapshot.metadata().configuration());
+    let operation = DeltaOperation::Restore {
+        version,
+        timestamp,
+        row_id_high_water_mark: if tracked_target {
+            target_snapshot.row_tracking_high_water_mark()?
+        } else {
+            None
+        },
+    };
+
     // Diff active logical files by (normalized path, deletion vector).
-    let current_keys: HashSet<LogicalFileKey> = current_snapshot
+    let current_files: HashMap<LogicalFileKey, &Add> = current_snapshot
         .adds()
         .iter()
-        .map(|add| logical_file_key(&add.path, add.deletion_vector.as_ref()))
+        .map(|add| {
+            (
+                logical_file_key(&add.path, add.deletion_vector.as_ref()),
+                add,
+            )
+        })
         .collect();
     let target_keys: HashSet<LogicalFileKey> = target_snapshot
         .adds()
@@ -153,13 +160,38 @@ pub(super) async fn execute(
             !target_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
         })
         .collect();
-    let files_to_add: Vec<&Add> = target_snapshot
-        .adds()
-        .iter()
-        .filter(|add| {
-            !current_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
-        })
-        .collect();
+    let mut files_to_add = vec![];
+    let mut tracking_updates = vec![];
+    for target in target_snapshot.adds() {
+        let key = logical_file_key(&target.path, target.deletion_vector.as_ref());
+        if let Some(&current) = current_files.get(&key) {
+            // DROP FEATURE rowTracking clears tracking fields without changing file
+            // identity. Recommit shared files to recover their original row IDs.
+            if tracked_target
+                && target.base_row_id.is_some()
+                && (current.base_row_id != target.base_row_id
+                    || current.default_row_commit_version != target.default_row_commit_version)
+            {
+                tracking_updates.push(target);
+            }
+        } else {
+            files_to_add.push(target);
+        }
+    }
+
+    let data_change = !files_to_remove.is_empty() || !files_to_add.is_empty();
+    // Delta requires one dataChange flag for every file action in a commit.
+    // When other files change, a recommitted Add would make CDF readers
+    // report unchanged rows as inserts. RESTORE does not write explicit CDC files.
+    if data_change
+        && !tracking_updates.is_empty()
+        && (crate::change_data_feed::enabled(current_snapshot.metadata())
+            || crate::change_data_feed::enabled(target_snapshot.metadata()))
+    {
+        return plan_err!(
+            "Cannot RESTORE row tracking on shared files while changing data with Change Data Feed enabled"
+        );
+    }
 
     let ignore_missing_files = options
         .get("spark.sql.files.ignoreMissingFiles")
@@ -220,6 +252,8 @@ pub(super) async fn execute(
         );
         restored_metadata = restored_metadata.with_configuration(configuration);
     }
+    restored_metadata =
+        restored_metadata.with_checkpoint_protection_from(Some(current_snapshot.metadata()));
     if &restored_metadata != current_snapshot.metadata() {
         actions.push(CommitAction::Metadata(restored_metadata));
     }
@@ -251,6 +285,13 @@ pub(super) async fn execute(
     }
 
     let deletion_timestamp = Utc::now().timestamp_millis();
+    // Delta forbids a Remove and an Add with the same (path, DV) in one
+    // log entry. A single Add replaces the metadata of a shared file.
+    for target in tracking_updates {
+        let mut add = target.clone();
+        add.data_change = data_change;
+        actions.push(CommitAction::Add(add));
+    }
     for add in &files_to_remove {
         actions.push(CommitAction::Remove(
             (*add).clone().into_remove_with_options(

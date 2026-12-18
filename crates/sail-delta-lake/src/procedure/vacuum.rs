@@ -492,7 +492,7 @@ fn action_path(root: &Url, path: &str) -> Result<Option<Path>> {
     relative_path(root, &url)
 }
 
-fn relative_path(root: &Url, url: &Url) -> Result<Option<Path>> {
+pub(super) fn relative_path(root: &Url, url: &Url) -> Result<Option<Path>> {
     if root.scheme() != url.scheme()
         || root.host_str() != url.host_str()
         || root.port() != url.port()

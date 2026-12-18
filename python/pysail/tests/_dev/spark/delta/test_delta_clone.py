@@ -1503,3 +1503,34 @@ def test_clone_protocol_overrides_do_not_downgrade_existing_protocol(spark, tmp_
     assert protocol["minReaderVersion"] == 3
     assert protocol["minWriterVersion"] == 7
     assert [r.id for r in spark.table(dest).collect()] == [1]
+
+
+def test_clone_checkpoint_protection_is_local_to_destination(spark, tmp_path):
+    src = tmp_path / "source"
+    dst = tmp_path / "destination"
+    source = _identifier(src)
+    destination = _identifier(dst)
+    marker = "delta.requireCheckpointProtectionBeforeVersion"
+    props = "TBLPROPERTIES ('delta.enableDeletionVectors'='true')"
+    spark.sql(f"CREATE TABLE {source} (id INT) USING delta {props}")
+    spark.sql(f"INSERT INTO {source} VALUES (1)")
+    spark.sql(f"ALTER TABLE {source} DROP FEATURE deletionVectors")
+    source_boundary = _effective(src, "metaData")["configuration"][marker]
+    before = _tree(src)
+
+    spark.sql(f"CREATE TABLE {destination} SHALLOW CLONE {source}")
+    assert set(_commits(dst)) == {0}
+    assert "checkpointProtection" in _effective(dst, "protocol")["writerFeatures"]
+    assert marker not in _effective(dst, "metaData")["configuration"]
+    spark.sql(f"ALTER TABLE {destination} DROP FEATURE checkpointProtection TRUNCATE HISTORY")
+    assert "checkpointProtection" not in _effective(dst, "protocol").get("writerFeatures", [])
+    assert spark.sql(f"SELECT * FROM {destination}").collect() == [(1,)]
+
+    spark.sql(f"ALTER TABLE {destination} SET TBLPROPERTIES ('delta.enableDeletionVectors'='true')")
+    spark.sql(f"ALTER TABLE {destination} DROP FEATURE deletionVectors")
+    destination_boundary = _effective(dst, "metaData")["configuration"][marker]
+    assert destination_boundary != source_boundary
+    spark.sql(f"CREATE OR REPLACE TABLE {destination} SHALLOW CLONE {source}")
+    assert _effective(dst, "metaData")["configuration"][marker] == destination_boundary
+    assert spark.sql(f"SELECT * FROM {destination}").collect() == [(1,)]
+    assert _tree(src) == before
