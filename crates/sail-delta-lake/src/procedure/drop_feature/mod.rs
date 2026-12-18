@@ -231,9 +231,9 @@ impl Downgrade {
         CommitBuilder::from(
             crate::transaction::CommitProperties::default()
                 .with_user_metadata(self.user_metadata.clone())
-                .without_checkpoint(),
+                .without_checkpoint()
+                .with_max_retries(0),
         )
-        .with_max_retries(0)
         .with_actions(actions)
         .build(Some(self.snapshot.clone()), self.log.clone(), operation)
         .await?;
