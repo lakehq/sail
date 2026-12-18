@@ -129,6 +129,8 @@ pub struct TableProperties {
     pub enable_in_commit_timestamps: Option<bool>,
     pub enable_type_widening: Option<bool>,
     pub enable_variant_shredding: Option<bool>,
+    pub randomize_file_prefixes: Option<bool>,
+    pub random_prefix_length: Option<u32>,
     pub write_partition_columns_to_parquet: Option<bool>,
     pub enable_materialize_partition_columns_feature: Option<bool>,
     pub enable_row_tracking: Option<bool>,
@@ -213,6 +215,19 @@ impl TableProperties {
 
     pub fn enable_variant_shredding(&self) -> bool {
         self.enable_variant_shredding.unwrap_or(false)
+    }
+
+    // Column mapping forces random directories for data and change files only.
+    pub(crate) fn data_file_prefix_length(&self, mode: ColumnMappingMode) -> u32 {
+        if mode != ColumnMappingMode::None || self.randomize_file_prefixes == Some(true) {
+            self.random_prefix_length.unwrap_or(2)
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn deletion_vector_prefix_length(&self) -> u32 {
+        self.data_file_prefix_length(ColumnMappingMode::None)
     }
 
     pub fn enable_row_tracking(&self) -> bool {
@@ -344,14 +359,6 @@ pub(crate) fn canonicalize_and_validate_alter_table_properties(
         };
         let value = canonicalize_and_validate_table_property_value(&key, value)?;
         canonicalized.insert(key, value);
-    }
-    if canonicalized
-        .get("delta.randomizeFilePrefixes")
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-    {
-        return Err(DeltaTableError::generic(
-            "delta.randomizeFilePrefixes=true is not supported by the Delta writer",
-        ));
     }
     Ok(canonicalized)
 }
@@ -577,14 +584,13 @@ fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> Del
                     ))
                 })
         }
-        "delta.randomPrefixLength" => value
-            .parse::<i32>()
-            .ok()
-            .filter(|length| *length > 0)
-            .map(|_| ())
-            .ok_or_else(|| {
-                DeltaTableError::generic("delta.randomPrefixLength needs to be greater than 0")
-            }),
+        "delta.randomPrefixLength" => {
+            parse_random_prefix_length(value)
+                .map(|_| ())
+                .ok_or_else(|| {
+                    DeltaTableError::generic("delta.randomPrefixLength needs to be greater than 0")
+                })
+        }
         "delta.checkpointPolicy" => CheckpointPolicy::from_str(value).map(|_| ()),
         "delta.inCommitTimestampEnablementVersion" => {
             parse_non_negative_i64(value).map(|_| ()).ok_or_else(|| {
@@ -641,6 +647,10 @@ fn try_parse_table_property(props: &mut TableProperties, key: &str, value: &str)
         }
         "delta.enableTypeWidening" => props.enable_type_widening = Some(parse_bool(value)?),
         "delta.enableVariantShredding" => props.enable_variant_shredding = Some(parse_bool(value)?),
+        "delta.randomizeFilePrefixes" => props.randomize_file_prefixes = Some(parse_bool(value)?),
+        "delta.randomPrefixLength" => {
+            props.random_prefix_length = Some(parse_random_prefix_length(value)?)
+        }
         "delta.writePartitionColumnsToParquet" => {
             props.write_partition_columns_to_parquet = Some(parse_bool(value)?)
         }
@@ -715,6 +725,14 @@ fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 // SPDX-SnippetEnd
+
+fn parse_random_prefix_length(value: &str) -> Option<u32> {
+    value
+        .parse::<i32>()
+        .ok()
+        .filter(|length| *length > 0)
+        .map(|length| length as u32)
+}
 
 fn parse_i64(s: &str) -> Option<i64> {
     s.parse().ok()
