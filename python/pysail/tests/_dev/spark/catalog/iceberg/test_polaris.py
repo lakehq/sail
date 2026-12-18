@@ -582,3 +582,47 @@ def test_polaris_mandatory_pagination(
     finally:
         spark.sql("USE CATALOG sail").collect()
         spark.sql(f"DROP NAMESPACE IF EXISTS paginated_auto.{root} CASCADE").collect()
+
+
+def test_polaris_error_semantics(
+    spark: SparkSession,
+    sail_mode: SailMode,
+) -> None:
+    """Verify Iceberg REST 404/409 responses map to standard Spark SQL semantics against Polaris."""
+    ns = f"err_sem_{sail_mode.replace('-', '_')}"
+    missing_ns = f"no_such_ns_{sail_mode.replace('-', '_')}"
+
+    # SHOW NAMESPACES IN missing namespace returns empty rather than failing.
+    spark.sql("USE CATALOG sail").collect()
+    assert spark.sql(f"SHOW NAMESPACES IN {missing_ns}").collect() == []
+
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{ns}").collect()
+    try:
+        # Missing source table on RENAME TO raises typed not-found error.
+        with pytest.raises(Exception, match="not found"):
+            spark.sql(f"ALTER TABLE sail.{ns}.does_not_exist RENAME TO sail.{ns}.still_missing").collect()
+
+        # Creating a duplicate namespace, dropping missing table/view, and renaming onto an existing
+        # table raise clean typed errors (not generic external errors).
+        spark.sql(f"CREATE TABLE sail.{ns}.t1 (id INT) USING iceberg").collect()
+        spark.sql(f"CREATE TABLE sail.{ns}.t2 (id INT) USING iceberg").collect()
+        spark.sql(f"CREATE VIEW sail.{ns}.v1 AS SELECT 1 AS id").collect()
+        spark.sql(f"CREATE VIEW IF NOT EXISTS sail.{ns}.v1 AS SELECT 2 AS id").collect()
+        assert [r.id for r in spark.sql(f"SELECT id FROM sail.{ns}.v1").collect()] == [1]  # noqa: S608
+
+        with pytest.raises(Exception, match="already exists"):
+            spark.sql(f"CREATE NAMESPACE sail.{ns}").collect()
+
+        with pytest.raises(Exception, match="already exists"):
+            spark.sql(f"ALTER TABLE sail.{ns}.t1 RENAME TO sail.{ns}.t2").collect()
+
+        with pytest.raises(Exception, match="not found"):
+            spark.sql(f"DROP TABLE sail.{ns}.missing_tbl").collect()
+
+        with pytest.raises(Exception, match="not found"):
+            spark.sql(f"DROP VIEW sail.{ns}.missing_view").collect()
+
+        with pytest.raises(Exception, match="not found"):
+            spark.sql(f"CREATE TABLE sail.{missing_ns}.t (id INT) USING iceberg").collect()
+    finally:
+        spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns} CASCADE").collect()

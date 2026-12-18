@@ -1000,7 +1000,7 @@ impl IcebergRestCatalogProvider {
             )
         };
         match error_type.trim() {
-            "NoSuchTableException" => Some(table_not_found()),
+            "NoSuchTableException" | "NoSuchIcebergTableException" => Some(table_not_found()),
             "NoSuchNamespaceException" => Some(namespace_not_found()),
             "EntityNotFoundException" => {
                 // Glue uses one error type for multiple entities. Only a missing
@@ -1463,6 +1463,11 @@ impl IcebergRestCatalogProvider {
                         CatalogObject::Table,
                         table.to_owned(),
                     ))
+                } else if error.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                    Err(CatalogError::NotFound(
+                        CatalogObject::Namespace,
+                        quote_namespace_if_needed(database),
+                    ))
                 } else if Self::commit_state_is_unknown(&error) {
                     Err(CatalogError::CommitStateUnknown(
                         format!(
@@ -1781,14 +1786,25 @@ impl IcebergRestCatalogProvider {
         .map(|response| response.inner)
         .map_err(|e| match e.status().map(|status| status.as_u16()) {
             Some(405 | 406 | 501) => CatalogError::NotSupported("get view".to_string()),
-            Some(404) => CatalogError::NotFound(
-                CatalogObject::View,
-                format!(
-                    "{}.{}",
-                    quote_namespace_if_needed(database),
-                    quote_name_if_needed(view)
-                ),
-            ),
+            Some(404) => {
+                if e.error_type()
+                    .is_some_and(|t| t.trim() == "NoSuchNamespaceException")
+                {
+                    CatalogError::NotFound(
+                        CatalogObject::Namespace,
+                        quote_namespace_if_needed(database),
+                    )
+                } else {
+                    CatalogError::NotFound(
+                        CatalogObject::View,
+                        format!(
+                            "{}.{}",
+                            quote_namespace_if_needed(database),
+                            quote_name_if_needed(view)
+                        ),
+                    )
+                }
+            }
             Some(401) => CatalogError::Unauthorized(format!("Failed to load view: {e}")),
             Some(403) => CatalogError::Forbidden(format!("Failed to load view: {e}")),
             Some(429) => CatalogError::RateLimited(format!("Failed to load view: {e}")),
@@ -2201,6 +2217,18 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     Err(err) => Err(err),
                 }
             }
+            Err(e) if e.status() == Some(reqwest::StatusCode::CONFLICT) => {
+                Err(CatalogError::AlreadyExists(
+                    CatalogObject::Namespace,
+                    quote_namespace_if_needed(database),
+                ))
+            }
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Namespace,
+                    quote_namespace_if_needed(database),
+                ))
+            }
             Err(e) => Err(Self::map_http_status_error(
                 e.status(),
                 format!("Failed to create namespace: {e}"),
@@ -2266,8 +2294,17 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let namespaces = self
             .list_all_namespaces(catalog_config, parent)
             .await?
-            .map_err(|e| {
-                Self::map_http_status_error(e.status(), format!("Failed to list namespaces: {e}"))
+            .map_err(|e| match prefix {
+                Some(parent_ns) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                    CatalogError::NotFound(
+                        CatalogObject::Namespace,
+                        quote_namespace_if_needed(parent_ns),
+                    )
+                }
+                _ => Self::map_http_status_error(
+                    e.status(),
+                    format!("Failed to list namespaces: {e}"),
+                ),
             })?;
 
         Ok(namespaces
@@ -2757,6 +2794,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                         table.to_string(),
                     ));
                 }
+                if error.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                    return Err(CatalogError::NotFound(
+                        CatalogObject::Namespace,
+                        quote_namespace_if_needed(database),
+                    ));
+                }
                 return Err(Self::map_http_status_error(
                     error.status(),
                     format!(
@@ -2920,6 +2963,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                                 self.sanitized_api_error(&error)
                             )));
                         }
+                        if error.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                            return Err(CatalogError::NotFound(
+                                CatalogObject::Namespace,
+                                quote_namespace_if_needed(database),
+                            ));
+                        }
                         return Err(Self::map_http_status_error(
                             error.status(),
                             format!(
@@ -3048,7 +3097,14 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .list_all_table_identifiers(catalog_config, namespace)
             .await?
             .map_err(|e| {
-                Self::map_http_status_error(e.status(), format!("Failed to list tables: {e}"))
+                if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                    CatalogError::NotFound(
+                        CatalogObject::Namespace,
+                        quote_namespace_if_needed(database),
+                    )
+                } else {
+                    Self::map_http_status_error(e.status(), format!("Failed to list tables: {e}"))
+                }
             })?;
 
         Ok(identifiers
@@ -3106,6 +3162,22 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 self.table_s3_defaults.remove_table(database, table);
                 Ok(())
             }
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                if let Some(error_type) = e.error_type()
+                    && let Some(not_found) =
+                        Self::map_not_found_error(database, table, error_type, e.message())
+                {
+                    return Err(not_found);
+                }
+                Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    format!(
+                        "{}.{}",
+                        quote_namespace_if_needed(database),
+                        quote_name_if_needed(table)
+                    ),
+                ))
+            }
             Err(e) => Err(Self::map_http_status_error(
                 e.status(),
                 format!("Failed to drop table: {e}"),
@@ -3143,8 +3215,37 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             self.table_s3_defaults
                 .remove_table(destination_database, destination_table);
         })
-        .map_err(|e| {
-            Self::map_http_status_error(e.status(), format!("Failed to rename Iceberg table: {e}"))
+        .map_err(|e| match e.status() {
+            Some(reqwest::StatusCode::NOT_FOUND) => {
+                if e.error_type()
+                    .is_some_and(|t| t.trim() == "NoSuchNamespaceException")
+                {
+                    CatalogError::NotFound(
+                        CatalogObject::Namespace,
+                        quote_namespace_if_needed(destination_database),
+                    )
+                } else {
+                    CatalogError::NotFound(
+                        CatalogObject::Table,
+                        format!(
+                            "{}.{}",
+                            quote_namespace_if_needed(database),
+                            quote_name_if_needed(table)
+                        ),
+                    )
+                }
+            }
+            Some(reqwest::StatusCode::CONFLICT) => CatalogError::AlreadyExists(
+                CatalogObject::Table,
+                format!(
+                    "{}.{}",
+                    quote_namespace_if_needed(destination_database),
+                    quote_name_if_needed(destination_table)
+                ),
+            ),
+            status => {
+                Self::map_http_status_error(status, format!("Failed to rename Iceberg table: {e}"))
+            }
         })
     }
 
@@ -3672,7 +3773,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
         let prefix = catalog_config.prefix().map(ToOwned::to_owned);
         let namespace = catalog_config.namespace_string(database)?;
-        let result = self
+        let result = match self
             .with_auth_retry(|client| {
                 let prefix = prefix.clone();
                 let namespace = namespace.clone();
@@ -3680,11 +3781,50 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 async move { client.create_view(prefix, namespace, request).await }
             })
             .await?
-            .map(|response| response.inner)
-            .map_err(|e| match e.status().map(|status| status.as_u16()) {
-                Some(405 | 406 | 501) => CatalogError::NotSupported("create view".to_string()),
-                _ => Self::map_http_status_error(e.status(), format!("Failed to create view: {e}")),
-            })?;
+        {
+            Ok(response) => response.inner,
+            Err(e) if e.status() == Some(reqwest::StatusCode::CONFLICT) && if_not_exists => {
+                match self.load_view_result(database, view).await {
+                    Ok(existing) => existing,
+                    Err(CatalogError::NotFound(_, _)) => {
+                        return Err(CatalogError::AlreadyExists(
+                            CatalogObject::View,
+                            format!(
+                                "{}.{}",
+                                quote_namespace_if_needed(database),
+                                quote_name_if_needed(view)
+                            ),
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(e) if e.status() == Some(reqwest::StatusCode::CONFLICT) => {
+                return Err(CatalogError::AlreadyExists(
+                    CatalogObject::View,
+                    format!(
+                        "{}.{}",
+                        quote_namespace_if_needed(database),
+                        quote_name_if_needed(view)
+                    ),
+                ));
+            }
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                return Err(CatalogError::NotFound(
+                    CatalogObject::Namespace,
+                    quote_namespace_if_needed(database),
+                ));
+            }
+            Err(e) => {
+                return Err(match e.status().map(|status| status.as_u16()) {
+                    Some(405 | 406 | 501) => CatalogError::NotSupported("create view".to_string()),
+                    _ => Self::map_http_status_error(
+                        e.status(),
+                        format!("Failed to create view: {e}"),
+                    ),
+                });
+            }
+        };
 
         Self::load_view_result_to_status(&self.name, database, view, result)
     }
@@ -3759,6 +3899,25 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         {
             Ok(_) => Ok(()),
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                if e.error_type()
+                    .is_some_and(|t| t.trim() == "NoSuchNamespaceException")
+                {
+                    Err(CatalogError::NotFound(
+                        CatalogObject::Namespace,
+                        quote_namespace_if_needed(database),
+                    ))
+                } else {
+                    Err(CatalogError::NotFound(
+                        CatalogObject::View,
+                        format!(
+                            "{}.{}",
+                            quote_namespace_if_needed(database),
+                            quote_name_if_needed(view)
+                        ),
+                    ))
+                }
+            }
             Err(e)
                 if matches!(
                     e.status(),
@@ -8039,9 +8198,10 @@ mod tests {
             )
             .await;
 
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("status code 409 Conflict"));
+        assert!(matches!(
+            result,
+            Err(CatalogError::AlreadyExists(CatalogObject::Namespace, ref name)) if name == "db1"
+        ));
 
         Mock::given(method("POST"))
             .and(path(ctx.path("/namespaces").as_str()))
@@ -8868,6 +9028,165 @@ mod tests {
             .mount(&ctx.server)
             .await;
         assert!(ctx.catalog.list_tables(&bad_ns).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_typed_404_and_409_error_mapping() {
+        let ctx = TestContext::new(None).await;
+        let ns = Namespace::try_from(vec!["missing".to_string()]).unwrap();
+        let dst = Namespace::try_from(vec!["dst".to_string()]).unwrap();
+
+        // list_databases(Some(missing)) -> NotFound(Namespace)
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces"))
+            .and(query_param("parent", "missing"))
+            .respond_with(iceberg_error_response(404, "NoSuchNamespaceException"))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        assert!(matches!(
+            ctx.catalog.list_databases(Some(&ns)).await,
+            Err(CatalogError::NotFound(CatalogObject::Namespace, _))
+        ));
+
+        // list_tables(missing) -> NotFound(Namespace)
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/missing/tables"))
+            .respond_with(iceberg_error_response(404, "NoSuchNamespaceException"))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        assert!(matches!(
+            ctx.catalog.list_tables(&ns).await,
+            Err(CatalogError::NotFound(CatalogObject::Namespace, _))
+        ));
+
+        // get_table with NoSuchIcebergTableException -> NotFound(Table)
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/missing/tables/fed"))
+            .respond_with(iceberg_error_response(404, "NoSuchIcebergTableException"))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        assert!(matches!(
+            ctx.catalog.get_table(&ns, "fed").await,
+            Err(CatalogError::NotFound(CatalogObject::Table, _))
+        ));
+
+        // rename_table 404 (missing table) -> NotFound(Table)
+        Mock::given(method("POST"))
+            .and(path("/v1/tables/rename"))
+            .respond_with(iceberg_error_response(404, "NoSuchTableException"))
+            .up_to_n_times(1)
+            .mount(&ctx.server)
+            .await;
+        assert!(matches!(
+            ctx.catalog.rename_table(&ns, "src", &dst, "t").await,
+            Err(CatalogError::NotFound(CatalogObject::Table, _))
+        ));
+
+        // rename_table 409 -> AlreadyExists(Table)
+        Mock::given(method("POST"))
+            .and(path("/v1/tables/rename"))
+            .respond_with(iceberg_error_response(409, "AlreadyExistsException"))
+            .up_to_n_times(1)
+            .mount(&ctx.server)
+            .await;
+        assert!(matches!(
+            ctx.catalog.rename_table(&ns, "src", &dst, "t").await,
+            Err(CatalogError::AlreadyExists(CatalogObject::Table, _))
+        ));
+
+        // drop_table 404 with if_exists=false -> NotFound(Table)
+        Mock::given(method("DELETE"))
+            .and(path("/v1/namespaces/missing/tables/gone"))
+            .respond_with(iceberg_error_response(404, "NoSuchTableException"))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        assert!(matches!(
+            ctx.catalog
+                .drop_table(
+                    &ns,
+                    "gone",
+                    DropTableOptions {
+                        if_exists: false,
+                        purge: false,
+                    }
+                )
+                .await,
+            Err(CatalogError::NotFound(CatalogObject::Table, _))
+        ));
+
+        // drop_view 404 with if_exists=false -> NotFound(View)
+        Mock::given(method("DELETE"))
+            .and(path("/v1/namespaces/missing/views/gone"))
+            .respond_with(iceberg_error_response(404, "NoSuchViewException"))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        assert!(matches!(
+            ctx.catalog
+                .drop_view(&ns, "gone", DropViewOptions { if_exists: false })
+                .await,
+            Err(CatalogError::NotFound(CatalogObject::View, _))
+        ));
+
+        // create_database 409 (if_not_exists=false) -> AlreadyExists(Namespace)
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces"))
+            .respond_with(iceberg_error_response(409, "AlreadyExistsException"))
+            .up_to_n_times(1)
+            .mount(&ctx.server)
+            .await;
+        assert!(matches!(
+            ctx.catalog
+                .create_database(
+                    &ns,
+                    CreateDatabaseOptions {
+                        if_not_exists: false,
+                        comment: None,
+                        location: None,
+                        properties: vec![],
+                    }
+                )
+                .await,
+            Err(CatalogError::AlreadyExists(CatalogObject::Namespace, _))
+        ));
+
+        // create_database 404 (missing parent) -> NotFound(Namespace)
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces"))
+            .respond_with(iceberg_error_response(404, "NoSuchNamespaceException"))
+            .up_to_n_times(1)
+            .mount(&ctx.server)
+            .await;
+        assert!(matches!(
+            ctx.catalog
+                .create_database(
+                    &ns,
+                    CreateDatabaseOptions {
+                        if_not_exists: false,
+                        comment: None,
+                        location: None,
+                        properties: vec![],
+                    }
+                )
+                .await,
+            Err(CatalogError::NotFound(CatalogObject::Namespace, _))
+        ));
+
+        // load_view_result 404 NoSuchNamespaceException -> NotFound(Namespace)
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/missing/views/v1"))
+            .respond_with(iceberg_error_response(404, "NoSuchNamespaceException"))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        assert!(matches!(
+            ctx.catalog.get_view(&ns, "v1").await,
+            Err(CatalogError::NotFound(CatalogObject::Namespace, _))
+        ));
     }
 
     #[tokio::test]
