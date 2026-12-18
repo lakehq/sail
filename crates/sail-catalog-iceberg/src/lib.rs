@@ -6,7 +6,7 @@ mod oauth;
 mod provider;
 mod sigv4;
 mod sigv4_state;
-pub use oauth::{OAuthCatalogCredentials, OAuthOptions, resolve_oauth_token_url};
+pub use oauth::{OAuthCatalogCredentials, OAuthOptions, resolve_oauth_token_url, same_http_origin};
 pub use sigv4_state::SigV4Options;
 
 #[expect(unused_imports)]
@@ -90,6 +90,7 @@ pub mod r#gen {
 }
 
 pub use provider::{
-    IcebergRestCatalogOptions, IcebergRestCatalogProvider, REST_CATALOG_PROP_PREFIX,
-    REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE,
+    IcebergRestCatalogOptions, IcebergRestCatalogProvider, REST_CATALOG_PROP_HEADER_PREFIX,
+    REST_CATALOG_PROP_PREFIX, REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE,
+    validate_custom_headers,
 };

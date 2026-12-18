@@ -58,6 +58,8 @@ pub const REST_CATALOG_PROP_ACCESS_DELEGATION: &str = "access-delegation";
 
 pub const REST_CATALOG_PROP_PAGE_SIZE: &str = "rest-page-size";
 
+pub const REST_CATALOG_PROP_HEADER_PREFIX: &str = "header.";
+
 const REST_CATALOG_DEFAULT_NAMESPACE_SEPARATOR: &str = "\x1F";
 const REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION: &str = "header.X-Iceberg-Access-Delegation";
 const REST_ACCESS_DELEGATION_NONE: &str = "none";
@@ -187,10 +189,88 @@ fn normalize_catalog_endpoint(raw: &str) -> Option<String> {
     Some(format!("{} {}", method.to_ascii_uppercase(), path))
 }
 
+fn strip_header_property_name(key: &str) -> Option<&str> {
+    let prefix_len = REST_CATALOG_PROP_HEADER_PREFIX.len();
+    if key.len() >= prefix_len
+        && key[..prefix_len].eq_ignore_ascii_case(REST_CATALOG_PROP_HEADER_PREFIX)
+    {
+        Some(&key[prefix_len..])
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_reserved_custom_header(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("authorization")
+        || trimmed.eq_ignore_ascii_case("proxy-authorization")
+        || trimmed.eq_ignore_ascii_case("host")
+        || trimmed.eq_ignore_ascii_case("content-length")
+        || trimmed.eq_ignore_ascii_case("content-type")
+        || trimmed.eq_ignore_ascii_case("transfer-encoding")
+        || trimmed.eq_ignore_ascii_case("connection")
+        || trimmed.eq_ignore_ascii_case("user-agent")
+        || trimmed.eq_ignore_ascii_case("accept")
+        || trimmed.eq_ignore_ascii_case("x-iceberg-access-delegation")
+}
+
+pub(crate) fn validate_custom_header(
+    name: &str,
+    value: &str,
+) -> CatalogResult<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() || trimmed_name != name {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Invalid Iceberg REST catalog custom header name '{name}'"
+        )));
+    }
+    if is_reserved_custom_header(trimmed_name) {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Iceberg REST catalog custom header '{trimmed_name}' is reserved and cannot be configured via 'headers'"
+        )));
+    }
+    let header_name =
+        reqwest::header::HeaderName::from_bytes(trimmed_name.as_bytes()).map_err(|e| {
+            CatalogError::InvalidArgument(format!(
+                "Invalid Iceberg REST catalog custom header name '{trimmed_name}': {e}"
+            ))
+        })?;
+    let mut header_value = reqwest::header::HeaderValue::from_str(value).map_err(|e| {
+        CatalogError::InvalidArgument(format!(
+            "Invalid Iceberg REST catalog custom header value for '{trimmed_name}': {e}"
+        ))
+    })?;
+    if is_secret_config_key(&format!("{REST_CATALOG_PROP_HEADER_PREFIX}{trimmed_name}")) {
+        header_value.set_sensitive(true);
+    }
+    Ok((header_name, header_value))
+}
+
+pub fn validate_custom_headers(
+    headers: &std::collections::BTreeMap<String, secrecy::SecretString>,
+) -> CatalogResult<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>> {
+    use secrecy::ExposeSecret;
+
+    let mut seen = HashSet::new();
+    let mut validated = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        let (header_name, header_value) = validate_custom_header(name, value.expose_secret())?;
+        if !seen.insert(header_name.as_str().to_string()) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Duplicate Iceberg REST catalog custom header '{name}' (header names are case-insensitive)"
+            )));
+        }
+        validated.push((header_name, header_value));
+    }
+    Ok(validated)
+}
+
 /// Merges one Iceberg REST config layer into `target`, folding both `access-delegation`
 /// and case-insensitive `header.X-Iceberg-Access-Delegation` into canonical
 /// `access-delegation` within the layer so strict `defaults -> client -> overrides`
 /// precedence (`ConfigResponse.java`) applies uniformly across both keys.
+/// Other `header.<name>` properties are canonicalized to lowercase header names so
+/// case-insensitive overrides apply cleanly across layers.
 /// When `skip_access_delegation` is `true`, both access-delegation keys are ignored.
 fn merge_config_layer(
     target: &mut HashMap<String, String>,
@@ -225,6 +305,14 @@ fn merge_config_layer(
                     layer_header_delegation = Some((key, value));
                 }
             }
+            continue;
+        }
+        if let Some(header_name) = strip_header_property_name(&key) {
+            let canonical_key = format!(
+                "{REST_CATALOG_PROP_HEADER_PREFIX}{}",
+                header_name.to_ascii_lowercase()
+            );
+            target.insert(canonical_key, value);
             continue;
         }
         target.insert(key, value);
@@ -352,6 +440,29 @@ impl CatalogConfig<'_> {
         Ok(result)
     }
 
+    /// Custom HTTP headers derived from non-reserved `header.<name>` properties.
+    fn custom_headers(
+        &self,
+    ) -> CatalogResult<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>> {
+        let mut entries: Vec<(&str, &str)> = self
+            .properties
+            .iter()
+            .filter_map(|(key, value)| {
+                let name = strip_header_property_name(key)?;
+                if is_reserved_custom_header(name) {
+                    return None;
+                }
+                Some((name, value.as_str()))
+            })
+            .collect();
+        entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        let mut headers = Vec::with_capacity(entries.len());
+        for (name, value) in entries {
+            headers.push(validate_custom_header(name, value)?);
+        }
+        Ok(headers)
+    }
+
     fn page_size(&self) -> CatalogResult<Option<i32>> {
         match self
             .properties
@@ -410,6 +521,20 @@ pub struct IcebergRestCatalogProvider {
 
 impl IcebergRestCatalogProvider {
     pub fn new(name: String, options: IcebergRestCatalogOptions) -> CatalogResult<Self> {
+        let mut seen_custom_headers = HashSet::new();
+        for (key, value) in &options.properties {
+            if let Some(header_name) = strip_header_property_name(key) {
+                if header_name.eq_ignore_ascii_case("x-iceberg-access-delegation") {
+                    continue;
+                }
+                let (parsed_name, _) = validate_custom_header(header_name, value)?;
+                if !seen_custom_headers.insert(parsed_name.as_str().to_string()) {
+                    return Err(CatalogError::InvalidArgument(format!(
+                        "Duplicate Iceberg REST catalog custom header '{header_name}' (header names are case-insensitive)"
+                    )));
+                }
+            }
+        }
         let http_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -438,6 +563,9 @@ impl IcebergRestCatalogProvider {
             ))
         })?;
         let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in catalog_config.custom_headers()? {
+            headers.insert(name, value);
+        }
         headers.insert(
             reqwest::header::USER_AGENT,
             reqwest::header::HeaderValue::from_static(SAIL_USER_AGENT),
@@ -8837,6 +8965,7 @@ mod tests {
             scope: None,
             audience: None,
             resource: None,
+            headers: Default::default(),
         })
         .unwrap();
         let properties = HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.uri())]);
@@ -8911,6 +9040,7 @@ mod tests {
             scope: None,
             audience: None,
             resource: None,
+            headers: Default::default(),
         })
         .unwrap();
         let properties = HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.uri())]);
@@ -9054,5 +9184,131 @@ mod tests {
         assert!(matches!(outcome, LakehouseCommitOutcome::Committed { .. }));
         assert_eq!(commit_saw_content_length.load(Ordering::SeqCst), 1);
         assert_eq!(commit_saw_chunked.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn custom_headers_sent_on_oauth_config_and_catalog_requests_with_layer_precedence() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/oauth/tokens"))
+            .and(header("polaris-realm", "REALM_B"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "realm-b-tok",
+                "token_type": "bearer",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .and(header("authorization", "Bearer realm-b-tok"))
+            .and(header("polaris-realm", "REALM_B"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "defaults": {
+                    "header.polaris-realm": "DEFAULT_REALM",
+                    "header.X-From-Defaults": "default-val"
+                },
+                "overrides": {
+                    "header.X-From-Overrides": "override-val",
+                    "header.Authorization": "Bearer spoofed"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/db1"))
+            .and(header("authorization", "Bearer realm-b-tok"))
+            .and(header("polaris-realm", "REALM_B"))
+            .and(header("x-from-defaults", "default-val"))
+            .and(header("x-from-overrides", "override-val"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "namespace": ["db1"],
+                "properties": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let oauth = crate::OAuthCatalogCredentials::try_new(crate::OAuthOptions {
+            token_url: crate::resolve_oauth_token_url(&server.uri(), None).unwrap(),
+            client_id: Some("cid".to_string()),
+            client_secret: secrecy::SecretString::from("csec".to_string()),
+            scope: Some("PRINCIPAL_ROLE:ALL".to_string()),
+            audience: None,
+            resource: None,
+            headers: std::collections::BTreeMap::from([(
+                "Polaris-Realm".to_string(),
+                secrecy::SecretString::from("REALM_B".to_string()),
+            )]),
+        })
+        .unwrap();
+        let properties = HashMap::from([
+            (REST_CATALOG_PROP_URI.to_string(), server.uri()),
+            ("header.Polaris-Realm".to_string(), "REALM_B".to_string()),
+        ]);
+        let catalog = IcebergRestCatalogProvider::new(
+            "polaris".to_string(),
+            IcebergRestCatalogOptions {
+                credentials: Arc::new(oauth),
+                properties,
+                sigv4: None,
+                vended_credentials: false,
+            },
+        )
+        .unwrap();
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let status = catalog.get_database(&namespace).await.unwrap();
+        assert_eq!(status.database, vec!["db1".to_string()]);
+    }
+
+    #[test]
+    fn custom_header_validation_rejects_reserved_invalid_and_duplicate_names() {
+        for (key, value) in [
+            ("header.Authorization", "Bearer tok"),
+            ("header.Host", "evil.example.com"),
+            ("header.User-Agent", "spoof"),
+            ("header.", "empty"),
+            ("header.Bad Name", "val"),
+            ("header.X-Good", "line1\r\nInjected: 1"),
+        ] {
+            let err = IcebergRestCatalogProvider::new(
+                "test".to_string(),
+                test_options(HashMap::from([
+                    (
+                        REST_CATALOG_PROP_URI.to_string(),
+                        "http://localhost:8181".to_string(),
+                    ),
+                    (key.to_string(), value.to_string()),
+                ])),
+            );
+            assert!(
+                matches!(err, Err(CatalogError::InvalidArgument(_))),
+                "expected InvalidArgument for {key}={value:?}"
+            );
+        }
+
+        let access_delegation_err = validate_custom_headers(&std::collections::BTreeMap::from([(
+            "X-Iceberg-Access-Delegation".to_string(),
+            secrecy::SecretString::from("vended-credentials".to_string()),
+        )]));
+        assert!(matches!(
+            access_delegation_err,
+            Err(CatalogError::InvalidArgument(_))
+        ));
+
+        let dup = IcebergRestCatalogProvider::new(
+            "test".to_string(),
+            test_options(HashMap::from([
+                (
+                    REST_CATALOG_PROP_URI.to_string(),
+                    "http://localhost:8181".to_string(),
+                ),
+                ("header.Polaris-Realm".to_string(), "A".to_string()),
+                ("header.polaris-realm".to_string(), "B".to_string()),
+            ])),
+        );
+        assert!(matches!(dup, Err(CatalogError::InvalidArgument(_))));
     }
 }

@@ -51,9 +51,11 @@ pytestmark = pytest.mark.timeout(600)
 
 _POLARIS_IMAGE = "apache/polaris:1.9.1"
 _POLARIS_REALM = "POLARIS"
+_POLARIS_ALT_REALM = "ALT_REALM"
 _POLARIS_CLIENT_ID = "root"
 _POLARIS_CLIENT_SECRET = "s3cr3t"  # noqa: S105
 _POLARIS_CATALOG_NAME = "polaris_demo"
+_POLARIS_ALT_CATALOG_NAME = "polaris_alt"
 _POLARIS_ROLE_ARN = "arn:aws:iam::000000000000:role/polaris"
 _BUCKET = "icebergdata"
 
@@ -93,7 +95,14 @@ class _PolarisVendedStack:
         )
 
 
-def _bootstrap_polaris_catalog(polaris_endpoint: str, silo: SiloStsService) -> str:
+def _bootstrap_polaris_catalog(
+    polaris_endpoint: str,
+    silo: SiloStsService,
+    *,
+    realm: str = _POLARIS_REALM,
+    catalog_name: str = _POLARIS_CATALOG_NAME,
+    drop_with_purge_enabled: bool = True,
+) -> str:
     """Exchange Polaris bootstrap credentials for OAuth2 token and provision the S3 STS catalog."""
     token_response = requests.post(
         f"{polaris_endpoint}/api/catalog/v1/oauth/tokens",
@@ -103,28 +112,28 @@ def _bootstrap_polaris_catalog(polaris_endpoint: str, silo: SiloStsService) -> s
             "client_secret": _POLARIS_CLIENT_SECRET,
             "scope": "PRINCIPAL_ROLE:ALL",
         },
-        headers={"Polaris-Realm": _POLARIS_REALM},
+        headers={"Polaris-Realm": realm},
         timeout=30,
     )
     token_response.raise_for_status()
     access_token = str(token_response.json()["access_token"])
     auth_headers = {
         "Authorization": f"Bearer {access_token}",
-        "Polaris-Realm": _POLARIS_REALM,
+        "Polaris-Realm": realm,
     }
 
-    catalog_location = f"s3://{silo.bucket}/polaris"
+    catalog_location = f"s3://{silo.bucket}/{catalog_name}"
+    properties = {"default-base-location": catalog_location}
+    if drop_with_purge_enabled:
+        properties["polaris.config.drop-with-purge.enabled"] = "true"
     requests.post(
         f"{polaris_endpoint}/api/management/v1/catalogs",
         json={
             "catalog": {
-                "name": _POLARIS_CATALOG_NAME,
+                "name": catalog_name,
                 "type": "INTERNAL",
                 "readOnly": False,
-                "properties": {
-                    "default-base-location": catalog_location,
-                    "polaris.config.drop-with-purge.enabled": "true",
-                },
+                "properties": properties,
                 "storageConfigInfo": {
                     "storageType": "S3",
                     "allowedLocations": [catalog_location],
@@ -145,17 +154,17 @@ def _bootstrap_polaris_catalog(polaris_endpoint: str, silo: SiloStsService) -> s
     for method, path, payload in (
         (
             "POST",
-            f"/api/management/v1/catalogs/{_POLARIS_CATALOG_NAME}/catalog-roles",
+            f"/api/management/v1/catalogs/{catalog_name}/catalog-roles",
             {"catalogRole": {"name": "cat_admin"}},
         ),
         (
             "PUT",
-            f"/api/management/v1/catalogs/{_POLARIS_CATALOG_NAME}/catalog-roles/cat_admin/grants",
+            f"/api/management/v1/catalogs/{catalog_name}/catalog-roles/cat_admin/grants",
             {"grant": {"type": "catalog", "privilege": "CATALOG_MANAGE_CONTENT"}},
         ),
         (
             "PUT",
-            f"/api/management/v1/principal-roles/service_admin/catalog-roles/{_POLARIS_CATALOG_NAME}",
+            f"/api/management/v1/principal-roles/service_admin/catalog-roles/{catalog_name}",
             {"catalogRole": {"name": "cat_admin"}},
         ),
     ):
@@ -184,9 +193,13 @@ def polaris_vended_stack() -> Generator[_PolarisVendedStack, None, None]:
                 .with_exposed_ports(8181, 8182)
                 .with_env(
                     "POLARIS_BOOTSTRAP_CREDENTIALS",
-                    f"{_POLARIS_REALM},{_POLARIS_CLIENT_ID},{_POLARIS_CLIENT_SECRET}",
+                    (
+                        f"{_POLARIS_REALM},{_POLARIS_CLIENT_ID},{_POLARIS_CLIENT_SECRET};"
+                        f"{_POLARIS_ALT_REALM},{_POLARIS_CLIENT_ID},{_POLARIS_CLIENT_SECRET}"
+                    ),
                 )
-                .with_env("POLARIS_REALM_CONTEXT_REALMS", _POLARIS_REALM)
+                .with_env("POLARIS_REALM_CONTEXT_REALMS", f"{_POLARIS_REALM},{_POLARIS_ALT_REALM}")
+                .with_env("POLARIS_REALM_CONTEXT_REQUIRE_HEADER", "true")
                 .with_env("AWS_ACCESS_KEY_ID", SILO_ADMIN_USER)
                 .with_env("AWS_SECRET_ACCESS_KEY", SILO_ADMIN_PASSWORD)
                 .with_env("AWS_REGION", SILO_REGION)
@@ -197,6 +210,12 @@ def polaris_vended_stack() -> Generator[_PolarisVendedStack, None, None]:
             with polaris:
                 polaris_endpoint = f"http://{published_host(polaris)}:{polaris.get_exposed_port(8181)}"
                 access_token = _bootstrap_polaris_catalog(polaris_endpoint, silo)
+                _bootstrap_polaris_catalog(
+                    polaris_endpoint,
+                    silo,
+                    realm=_POLARIS_ALT_REALM,
+                    catalog_name=_POLARIS_ALT_CATALOG_NAME,
+                )
                 yield _PolarisVendedStack(
                     polaris_endpoint=polaris_endpoint,
                     access_token=access_token,
@@ -223,11 +242,27 @@ def remote(
         f'access_delegation="{VENDED_ACCESS_DELEGATION}", '
         f'oauth_client_id="{_POLARIS_CLIENT_ID}", '
         f'oauth_client_secret="{_POLARIS_CLIENT_SECRET}", '
+        'oauth_scope="PRINCIPAL_ROLE:ALL", '
+        f'headers={{"Polaris-Realm"="{_POLARIS_REALM}"}}}}, '
+        f'{{name="alt_realm", type="iceberg-rest", uri="{polaris_vended_stack.catalog_uri}", '
+        f'warehouse="{_POLARIS_ALT_CATALOG_NAME}", vended_credentials=true, '
+        f'access_delegation="{VENDED_ACCESS_DELEGATION}", '
+        f'oauth_client_id="{_POLARIS_CLIENT_ID}", '
+        f'oauth_client_secret="{_POLARIS_CLIENT_SECRET}", '
+        'oauth_scope="PRINCIPAL_ROLE:ALL", '
+        f'headers={{"Polaris-Realm"="{_POLARIS_ALT_REALM}"}}}}, '
+        f'{{name="missing_realm", type="iceberg-rest", uri="{polaris_vended_stack.catalog_uri}", '
+        f'warehouse="{_POLARIS_CATALOG_NAME}", vended_credentials=true, '
+        f'oauth_client_id="{_POLARIS_CLIENT_ID}", '
+        f'oauth_client_secret="{_POLARIS_CLIENT_SECRET}", '
         'oauth_scope="PRINCIPAL_ROLE:ALL"}]'
     )
     with isolated_spark_connect_server(
         mode=sail_mode,
-        envs={"SAIL_CATALOG__LIST": catalog_config},
+        envs={
+            "SAIL_CATALOG__LIST": catalog_config,
+            "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+        },
     ) as server:
         yield server.remote
 
@@ -265,3 +300,20 @@ def test_polaris_sts_cross_table_isolation_and_drop_eviction(
         polaris_vended_stack.silo,
         prefix="pol_iso",
     )
+
+
+def test_polaris_require_header_and_multi_realm(spark: SparkSession) -> None:
+    """Verify Polaris-Realm header works across realms and fails cleanly when omitted under require-header=true."""
+    with pytest.raises(Exception, match=r"(?i)(realm|404|missing)"):
+        spark.sql("SHOW NAMESPACES IN missing_realm").collect()
+
+    ns = "alt_realm_ns"
+    tbl = f"alt_realm.{ns}.items"
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS alt_realm.{ns}").collect()
+    try:
+        spark.sql(f"CREATE TABLE {tbl} (id INT, label STRING) USING iceberg").collect()
+        spark.sql(f"INSERT INTO {tbl} VALUES (1, 'alt_ok')").collect()  # noqa: S608
+        rows = spark.sql(f"SELECT id, label FROM {tbl}").collect()  # noqa: S608
+        assert [(r.id, r.label) for r in rows] == [(1, "alt_ok")]
+    finally:
+        spark.sql(f"DROP NAMESPACE IF EXISTS alt_realm.{ns} CASCADE").collect()

@@ -390,3 +390,43 @@ fn test_iceberg_rest_oauth_config_deserializes_and_redacts_secret() {
     assert!(!serialized_secret_only.contains_key("oauth_client_id"));
     assert!(!serialized_secret_only.to_string().contains("secret-pat"));
 }
+
+#[test]
+fn test_iceberg_rest_custom_headers_parse_and_redact() {
+    let catalog: CatalogType = toml::from_str(
+        r#"
+            type = "iceberg-rest"
+            name = "polaris"
+            uri = "http://localhost:8181/api/catalog"
+            warehouse = "prod"
+            [headers]
+            Polaris-Realm = "REALM_B"
+            X-Api-Key = "super-secret-api-key"
+        "#,
+    )
+    .expect("Iceberg REST config with custom headers should parse from TOML");
+
+    match &catalog {
+        CatalogType::IcebergRest { headers, .. } => {
+            assert_eq!(
+                headers
+                    .get("Polaris-Realm")
+                    .map(ExposeSecret::expose_secret),
+                Some("REALM_B")
+            );
+            assert_eq!(
+                headers.get("X-Api-Key").map(ExposeSecret::expose_secret),
+                Some("super-secret-api-key")
+            );
+        }
+        other => panic!("unexpected catalog type: {other:?}"),
+    }
+
+    let serialized =
+        toml::Table::try_from(&catalog).expect("config with custom headers should serialize");
+    let rendered = serialized.to_string();
+    assert!(!rendered.contains("super-secret-api-key"), "{rendered}");
+    assert!(!rendered.contains("REALM_B"), "{rendered}");
+    assert!(rendered.contains("Polaris-Realm"), "{rendered}");
+    assert!(rendered.contains("[REDACTED]"), "{rendered}");
+}

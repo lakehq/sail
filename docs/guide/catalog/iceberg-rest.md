@@ -31,6 +31,7 @@ An Iceberg REST catalog can be configured using the following options.
 - `sigv4_enabled` (optional): Whether to sign every request with [AWS Signature Version 4](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv.html) (SigV4). Use this option for Iceberg REST endpoints that verify SigV4, such as Amazon S3 Tables and RustFS. The default is `false`.
 - `signing_region` (optional): The AWS region used for signing, such as `us-east-1`. If this option is not set, Sail resolves the region from the AWS default region provider chain, such as the `AWS_REGION` environment variable or the AWS profile.
 - `signing_name` (optional): The service name used for signing. The default is `execute-api`. Use `s3tables` for Amazon S3 Tables and `s3` for RustFS.
+- `headers` (optional): A map of custom HTTP headers to send on catalog requests, including `/v1/config` and same-origin OAuth 2.0 token requests (for example `Polaris-Realm` for multi-realm or `polaris.realm-context.require-header=true` Apache Polaris deployments). Reserved headers managed by Sail (`Authorization`, `Proxy-Authorization`, `Host`, `Content-Length`, `Content-Type`, `Transfer-Encoding`, `Connection`, `User-Agent`, `Accept`, and `X-Iceberg-Access-Delegation`) cannot be set here.
 
 See [Common Options](./index.md#common-options) for caching and other common options.
 
@@ -62,6 +63,12 @@ This example uses OAuth 2.0 client credentials against the default catalog token
 
 ```bash
 export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://catalog.example.com/api/catalog", warehouse="warehouse", oauth_client_id="...", oauth_client_secret="...", oauth_scope="PRINCIPAL_ROLE:ALL"}]'
+```
+
+This example connects to a multi-realm Apache Polaris deployment (or one with `polaris.realm-context.require-header=true`) by sending the `Polaris-Realm` header on both OAuth token requests and catalog API requests.
+
+```bash
+export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="polaris", uri="https://catalog.example.com/api/catalog", warehouse="warehouse", oauth_client_id="...", oauth_client_secret="...", oauth_scope="PRINCIPAL_ROLE:ALL", headers={"Polaris-Realm"="PROD_REALM"}, vended_credentials=true}]'
 ```
 
 This example connects to Snowflake Horizon Catalog using a Programmatic Access Token (PAT) as a secret-only OAuth credential with vended storage credentials enabled. Set `warehouse` to the Snowflake database name. Note that unquoted Snowflake database, schema, and table names are uppercase.
