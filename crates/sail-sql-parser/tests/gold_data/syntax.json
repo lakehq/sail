@@ -22,6 +22,36 @@
               }
             },
             {
+              "name": "AlterColumnClause",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Column)"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "AlterColumnOperation"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "AlterColumnOperation"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
               "name": "AlterColumnOperation",
               "node": {
                 "choice": [
@@ -98,6 +128,16 @@
                       },
                       {
                         "nonTerminal": "Keyword(Default)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Sync)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Identity)"
                       }
                     ]
                   }
@@ -405,13 +445,7 @@
                         "nonTerminal": "Either(Keyword(Alter), Keyword(Change))"
                       },
                       {
-                        "nonTerminal": "Keyword(Column)"
-                      },
-                      {
-                        "nonTerminal": "ObjectName"
-                      },
-                      {
-                        "nonTerminal": "AlterColumnOperation"
+                        "nonTerminal": "AlterColumnClause"
                       }
                     ]
                   },
@@ -6648,6 +6682,14 @@
               "node": {
                 "terminal": {
                   "keyword": "SUBSTRING"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Sync)",
+              "node": {
+                "terminal": {
+                  "keyword": "SYNC"
                 }
               }
             },

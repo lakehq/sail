@@ -1081,6 +1081,7 @@ impl CatalogCommand {
                     options,
                     AlterTableOptions::SetTableProperties { .. }
                         | AlterTableOptions::UnsetTableProperties { .. }
+                        | AlterTableOptions::SyncIdentity { .. }
                 ) && let Some(path) = manager.delta_table_path(&table).await?
                 {
                     ctx.extension::<DataSourceRegistry>()?
@@ -1164,6 +1165,24 @@ impl CatalogCommand {
                     return Err(CatalogError::NotSupported(
                         "Snapshot references require an Iceberg table with a location".into(),
                     ));
+                }
+                if matches!(options, AlterTableOptions::SyncIdentity { .. }) {
+                    if !matches!(table_status.kind, TableKind::Table { .. }) {
+                        return Err(CatalogError::InvalidArgument(format!(
+                            "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'ALTER TABLE ... ALTER COLUMN' expects a table but `{}` is a view.",
+                            table.join(".")
+                        )));
+                    }
+                    if location.is_none()
+                        || !format
+                            .as_deref()
+                            .is_some_and(|format| format.eq_ignore_ascii_case("delta"))
+                    {
+                        return Err(CatalogError::NotSupported(
+                            "[DELTA_IDENTITY_COLUMNS_ALTER_NON_DELTA_FORMAT] ALTER TABLE ALTER COLUMN SYNC IDENTITY is only supported by Delta."
+                                .into(),
+                        ));
+                    }
                 }
                 if format
                     .as_deref()

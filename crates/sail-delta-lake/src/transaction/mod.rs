@@ -1395,6 +1395,8 @@ pub struct PostCommitHookProperties {
     cleanup_expired_logs: Option<bool>,
 }
 
+pub(crate) const IDENTITY_COMMITINFO_TAG: &str = "delta.identity.schemaUpdate";
+
 #[derive(Clone, Debug)]
 /// End user facing interface to be used by operations on the table.
 /// Enable controlling commit behaviour and modifying metadata that is written during a commit.
@@ -1445,6 +1447,21 @@ impl CommitProperties {
     /// Set the user-defined commit metadata string written to `commitInfo.userMetadata`.
     pub(crate) fn with_user_metadata(mut self, user_metadata: Option<String>) -> Self {
         self.user_metadata = user_metadata;
+        self
+    }
+
+    /// Attach a string tag written to `commitInfo.tags`.
+    pub(crate) fn with_tag(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let entry = self
+            .app_metadata
+            .entry("tags".to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(serde_json::Map::new());
+        }
+        if let Value::Object(map) = entry {
+            map.insert(key.into(), Value::String(value.into()));
+        }
         self
     }
 

@@ -1486,6 +1486,9 @@ pub enum AlterTableOperation {
         name: ObjectName,
         default: Option<String>,
     },
+    SyncIdentity {
+        name: ObjectName,
+    },
     DropCheckConstraint {
         name: Identifier,
         if_exists: bool,

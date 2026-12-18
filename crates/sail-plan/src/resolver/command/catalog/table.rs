@@ -1301,6 +1301,10 @@ impl PlanResolver<'_> {
                     default,
                 }
             }
+            spec::AlterTableOperation::SyncIdentity { name } => AlterTableOptions::SyncIdentity {
+                name: name.into(),
+                case_sensitive: self.config.case_sensitive,
+            },
             spec::AlterTableOperation::DropCheckConstraint { name, if_exists } => {
                 AlterTableOptions::DropCheckConstraint {
                     name: String::from(name).to_lowercase(),

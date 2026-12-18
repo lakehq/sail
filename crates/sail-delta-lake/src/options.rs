@@ -33,11 +33,23 @@ const MAX_RECORDS_PER_FILE_CONFIG: &str = "spark.sql.files.maxRecordsPerFile";
 const USER_METADATA_CONFIG: &str = "spark.databricks.delta.commitInfo.userMetadata";
 const REPLACE_WHERE_CHECK_CONFIG: &str =
     "spark.databricks.delta.replaceWhere.constraintCheck.enabled";
+const ALLOW_SYNC_IDENTITY_TO_LOWER_HIGH_WATER_MARK_CONFIG: &str =
+    "spark.databricks.delta.identityColumn.allowSyncIdentityToLowerHighWaterMark.enabled";
 
 pub(crate) fn session_replace_where_constraint_check(
     config: &SessionConfig,
 ) -> datafusion_common::Result<bool> {
     session_bool(config, REPLACE_WHERE_CHECK_CONFIG, true)
+}
+
+pub(crate) fn session_allow_sync_identity_to_lower_high_water_mark(
+    config: &SessionConfig,
+) -> datafusion_common::Result<bool> {
+    session_bool(
+        config,
+        ALLOW_SYNC_IDENTITY_TO_LOWER_HIGH_WATER_MARK_CONFIG,
+        false,
+    )
 }
 
 pub(crate) fn session_bool(

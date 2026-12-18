@@ -27,10 +27,10 @@ use crate::ast::keywords::{
     Merge, Name, Namespace, Namespaces, No, Noscan, Not, Null, On, Optimize, Options, Or,
     Outputformat, Overwrite, Partition, Partitioned, Partitions, Properties, Purge, Recover,
     Refresh, Rename, Reorg, Replace, Reset, Restore, Restrict, Retain, Row, Run, Schema, Schemas,
-    Serde, Serdeproperties, Set, Shallow, Show, Sorted, Source, Start, Statistics, Stored, System,
-    Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate,
-    Type, Uncache, Unset, Update, Use, User, Using, Vacuum, Values, Verbose, View, Views, When,
-    With, Zone, Zorder,
+    Serde, Serdeproperties, Set, Shallow, Show, Sorted, Source, Start, Statistics, Stored, Sync,
+    System, Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To,
+    Truncate, Type, Uncache, Unset, Update, Use, User, Using, Vacuum, Values, Verbose, View, Views,
+    When, With, Zone, Zorder,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
@@ -1113,10 +1113,8 @@ pub enum AlterTableOperation {
     },
     AlterColumn {
         alter: Either<Alter, Change>,
-        column: Column,
-        name: ObjectName,
         #[parser(function = |(e, d), o| compose((e, d), o))]
-        operation: AlterColumnOperation,
+        clause: AlterColumnClause,
     },
     ReplaceColumns {
         replace: Replace,
@@ -1197,6 +1195,22 @@ pub enum AlterViewOperation {
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "(Expr, DataType)")]
+pub enum AlterColumnClause {
+    WithKeyword {
+        column: Column,
+        name: ObjectName,
+        #[parser(function = |(e, d), o| compose((e, d), o))]
+        operation: AlterColumnOperation,
+    },
+    WithoutKeyword {
+        name: ObjectName,
+        #[parser(function = |(e, d), o| compose((e, d), o))]
+        operation: AlterColumnOperation,
+    },
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "(Expr, DataType)")]
 pub enum AlterColumnOperation {
     Type(Type, #[parser(function = |(_, d), _| d)] DataType),
     Comment(Comment, StringLiteral),
@@ -1205,6 +1219,7 @@ pub enum AlterColumnOperation {
     Position(ColumnPosition),
     SetDefault(Set, Default, #[parser(function = |(e, _), _| e)] Expr),
     DropDefault(Drop, Default),
+    SyncIdentity(Sync, Identity),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]

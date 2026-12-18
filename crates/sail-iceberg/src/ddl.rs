@@ -261,6 +261,11 @@ fn catalog_alter_options(
         LakeSourceAlterTableOperation::ClusterBy { .. } => {
             return not_impl_err!("CLUSTER BY for Iceberg tables");
         }
+        LakeSourceAlterTableOperation::SyncIdentity { .. } => {
+            return not_impl_err!(
+                "[DELTA_IDENTITY_COLUMNS_ALTER_NON_DELTA_FORMAT] ALTER TABLE ALTER COLUMN SYNC IDENTITY is only supported by Delta."
+            );
+        }
     })
 }
 
@@ -407,6 +412,11 @@ pub(crate) fn apply_operation(
         }
         LakeSourceAlterTableOperation::ClusterBy { .. } => {
             not_impl_err!("CLUSTER BY for Iceberg tables")
+        }
+        LakeSourceAlterTableOperation::SyncIdentity { .. } => {
+            not_impl_err!(
+                "[DELTA_IDENTITY_COLUMNS_ALTER_NON_DELTA_FORMAT] ALTER TABLE ALTER COLUMN SYNC IDENTITY is only supported by Delta."
+            )
         }
     }
 }
