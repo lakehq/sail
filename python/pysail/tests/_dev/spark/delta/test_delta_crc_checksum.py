@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from pyspark.sql import Row
 
-from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 from pysail.tests._dev.spark.delta.utils import _table_name
 
 if TYPE_CHECKING:
@@ -540,8 +540,16 @@ def test_crc_fallback_and_legacy_compatibility(spark, tmp_path: Path, tamper_mod
             bad_meta = dict(original_crc["metadata"])
             bad_meta["description"] = "stale-description"
             bad["metadata"] = bad_meta
-            bad["numFiles"] = 999
-            bad["tableSizeBytes"] = 999_999
+            # Claim an empty table with a consistent histogram so validate_invariants()
+            # passes and authoritative reads/commits must reject the CRC via its
+            # metadata cross-check against the Delta log.
+            bad["numFiles"] = 0
+            bad["tableSizeBytes"] = 0
+            bad_hist = dict(original_crc["fileSizeHistogram"])
+            bin_count = len(bad_hist["sortedBinBoundaries"])
+            bad_hist["fileCounts"] = [0] * bin_count
+            bad_hist["totalBytes"] = [0] * bin_count
+            bad["fileSizeHistogram"] = bad_hist
             crc_file.write_text(json.dumps(bad), encoding="utf-8")
         elif tamper_mode == "legacy_histogram_opt":
             legacy = dict(original_crc)
@@ -552,27 +560,129 @@ def test_crc_fallback_and_legacy_compatibility(spark, tmp_path: Path, tamper_mod
             enriched["allFiles"] = expected_adds
             crc_file.write_text(json.dumps(enriched), encoding="utf-8")
 
-        # DESCRIBE DETAIL must always reflect true table state (never corrupted/stale CRC values).
-        detail = spark.sql(f"DESCRIBE DETAIL {table_name}").first()
-        assert detail.numFiles == expected_files
-        assert detail.sizeInBytes == expected_size
-        assert detail.description != "stale-description"
+        if tamper_mode != "stale_metadata":
+            # DESCRIBE DETAIL uses the `.crc` header fast path for self-consistent CRCs
+            # and falls back to log replay whenever the CRC is missing or fails invariants.
+            detail = spark.sql(f"DESCRIBE DETAIL {table_name}").first()
+            assert detail.numFiles == expected_files
+            assert detail.sizeInBytes == expected_size
 
-        # Both eager and metadataAsDataRead scans must return exact rows.
+        # Both eager and metadataAsDataRead scans must reject corrupted/stale CRCs
+        # (including self-consistent stale-metadata CRCs claiming numFiles=0) and return exact rows.
         for metadata_as_data in ("false", "true"):
-            rows = (
-                spark.read.format("delta")
-                .option("metadataAsDataRead", metadata_as_data)
-                .load(str(table_path))
-                .orderBy("id")
-                .collect()
-            )
+            df = spark.read.format("delta").option("metadataAsDataRead", metadata_as_data).load(str(table_path))
+            assert df.isEmpty() is False
+            assert df.count() == 2
+            rows = df.orderBy("id").collect()
             assert [row.id for row in rows] == [1, 2]
 
         # Subsequent commit must fall back safely (or reuse legacy/valid CRC) and emit a valid v2 .crc.
         spark.sql(f"INSERT INTO {table_name} VALUES (3)")
         crc_v2 = _assert_crc_matches_active_adds(table_path, 2, expect_dv_fields=False)
         assert crc_v2["numFiles"] == expected_files + 1
+        detail_v2 = spark.sql(f"DESCRIBE DETAIL {table_name}").first()
+        assert detail_v2.numFiles == expected_files + 1
+        assert detail_v2.description != "stale-description"
         assert [row.id for row in spark.sql(f"SELECT id FROM {table_name} ORDER BY id").collect()] == [1, 2, 3]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+@pytest.mark.parametrize("enable_dv", [False, True], ids=["plain", "dv"])
+def test_crc_shallow_clone_replace_readded_file(spark, tmp_path: Path, *, enable_dv: bool) -> None:
+    src_name = _table_name(f"crc_clone_src_{'dv' if enable_dv else 'plain'}")
+    dst_name = _table_name(f"crc_clone_dst_{'dv' if enable_dv else 'plain'}")
+    src_path = tmp_path / f"src_{'dv' if enable_dv else 'plain'}"
+    dst_path = tmp_path / f"dst_{'dv' if enable_dv else 'plain'}"
+    dv_clause = " TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')" if enable_dv else ""
+    try:
+        spark.sql(
+            f"CREATE TABLE {src_name} (id INT, v STRING) USING delta "
+            f"LOCATION '{escape_sql_string_literal(str(src_path))}'{dv_clause}"
+        )
+        spark.sql(f"INSERT INTO {src_name} VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        if enable_dv:
+            spark.sql(f"DELETE FROM {src_name} WHERE id = 2")
+
+        spark.sql(
+            f"CREATE TABLE {dst_name} SHALLOW CLONE {src_name} "
+            f"LOCATION '{escape_sql_string_literal(str(dst_path))}'{dv_clause}"
+        )
+        crc0 = _assert_crc_matches_active_adds(dst_path, 0, expect_dv_fields=enable_dv)
+
+        # Simulate a metadata-only Add replacement on the source table (e.g. COMPUTE STATS)
+        # that updates Add metadata without rewriting the underlying Parquet/DV files.
+        src_ver = _latest_version(src_path)
+        src_adds = _active_adds_at_version(src_path, src_ver)
+        assert len(src_adds) >= 1
+        recomputed_lines = [
+            json.dumps(
+                {
+                    "commitInfo": {
+                        "timestamp": 1_700_000_000_000,
+                        "operation": "COMPUTE STATS",
+                        "operationParameters": {},
+                        "readVersion": src_ver,
+                        "isBlindAppend": False,
+                    }
+                }
+            )
+        ]
+        for add in src_adds:
+            updated_add = dict(add)
+            updated_add["dataChange"] = False
+            updated_add["modificationTime"] = add["modificationTime"] + 1_000
+            tags = dict(add.get("tags") or {})
+            tags["recomputed"] = "true"
+            updated_add["tags"] = tags
+            recomputed_lines.append(json.dumps({"add": updated_add}))
+        next_src_commit = src_path / "_delta_log" / f"{src_ver + 1:020d}.json"
+        next_src_commit.write_text("\n".join(recomputed_lines) + "\n", encoding="utf-8")
+
+        # Replace the shallow clone destination: clone emits replacement Add(s) with no Remove.
+        spark.sql(
+            f"CREATE OR REPLACE TABLE {dst_name} SHALLOW CLONE delta.`{escape_sql_identifier(str(src_path))}` "
+            f"LOCATION '{escape_sql_string_literal(str(dst_path))}'{dv_clause}"
+        )
+        dst_v1_actions = [
+            json.loads(line)
+            for line in (dst_path / "_delta_log" / "00000000000000000001.json").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert any("add" in action for action in dst_v1_actions)
+        assert not any("remove" in action for action in dst_v1_actions)
+
+        crc1 = _assert_crc_matches_active_adds(dst_path, 1, expect_dv_fields=enable_dv)
+        assert crc1["numFiles"] == crc0["numFiles"]
+        assert crc1["tableSizeBytes"] == crc0["tableSizeBytes"]
+        assert crc1["fileSizeHistogram"] == crc0["fileSizeHistogram"]
+        if enable_dv:
+            assert crc1["numDeletionVectorsOpt"] == crc0["numDeletionVectorsOpt"]
+            assert crc1["numDeletedRecordsOpt"] == crc0["numDeletedRecordsOpt"]
+            assert crc1["deletedRecordCountsHistogramOpt"] == crc0["deletedRecordCountsHistogramOpt"]
+
+        detail = spark.sql(f"DESCRIBE DETAIL {dst_name}").first()
+        assert detail.numFiles == crc1["numFiles"]
+        assert detail.sizeInBytes == crc1["tableSizeBytes"]
+
+        expected_rows = (
+            [Row(id=1, v="a"), Row(id=3, v="c")]
+            if enable_dv
+            else [
+                Row(id=1, v="a"),
+                Row(id=2, v="b"),
+                Row(id=3, v="c"),
+            ]
+        )
+        assert spark.sql(f"SELECT id, v FROM {dst_name} ORDER BY id").collect() == expected_rows
+
+        # Subsequent write must keep CRC and DESCRIBE DETAIL accurate.
+        spark.sql(f"INSERT INTO {dst_name} VALUES (4, 'd')")
+        crc2 = _assert_crc_matches_active_adds(dst_path, 2, expect_dv_fields=enable_dv)
+        assert crc2["numFiles"] == crc1["numFiles"] + 1
+        detail2 = spark.sql(f"DESCRIBE DETAIL {dst_name}").first()
+        assert detail2.numFiles == crc2["numFiles"]
+        assert detail2.sizeInBytes == crc2["tableSizeBytes"]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dst_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {src_name}")

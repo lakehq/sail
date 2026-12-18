@@ -31,7 +31,7 @@ use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig};
 use crate::spec::checksum::DeletionVectorChecksumStats;
 use crate::spec::{
     Action, CLUSTERING_DOMAIN_NAME, CommitAction, DeletedRecordCountsHistogram, DeltaError,
-    DeltaOperation, DeltaResult, ExistingClusteringContext, FileSizeHistogram,
+    DeltaOperation, DeltaResult, ExistingClusteringContext, FileSizeHistogram, LogicalFileKey,
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PREFIX, MATERIALIZED_ROW_ID_COLUMN_NAME_KEY,
     MATERIALIZED_ROW_ID_COLUMN_NAME_PREFIX, Metadata, Protocol, SaveMode, TableFeature,
@@ -2249,7 +2249,8 @@ impl PostCommit {
     /// Returns `None` when the CRC should be skipped (unsupported protocol features). Falls back
     /// to [`Self::build_full_checksum_fallback`] when the previous CRC is missing/corrupt and no
     /// full pre-commit snapshot is available, when a [`CommitAction::Remove`] action lacks a
-    /// `size` field, or when post-delta invariants fail.
+    /// `size` field, when an [`CommitAction::Add`] replaces an already-active logical file
+    /// without a matching [`CommitAction::Remove`], or when post-delta invariants fail.
     async fn build_incremental_checksum(
         &self,
         post_commit_snapshot: Option<&DeltaSnapshot>,
@@ -2280,13 +2281,15 @@ impl PostCommit {
             return None;
         }
 
-        // Both unbackfill and RESTORE with row tracking can re-add active files with new row
-        // tracking metadata. Counting them again would inflate later checksums.
+        // Operations that can re-add active logical files without a matching Remove would
+        // double-count replaced files under simple incremental deltas.
         if matches!(
             self.data.operation,
             DeltaOperation::RowTrackingUnbackfill {}
         ) || (matches!(self.data.operation, DeltaOperation::Restore { .. })
             && protocol.supports_writer_feature(&TableFeature::RowTracking))
+            || (matches!(self.data.operation, DeltaOperation::DropFeature { .. })
+                && actions.iter().any(|a| matches!(a, CommitAction::Add(_))))
         {
             return self.build_full_checksum_fallback().await;
         }
@@ -2302,6 +2305,8 @@ impl PostCommit {
         let mut has_dv_in_commit = false;
         let mut add_deltas: Vec<(i64, i64, i64)> = Vec::new();
         let mut remove_deltas: Vec<(i64, i64, i64)> = Vec::new();
+        let mut add_keys: HashSet<LogicalFileKey> = HashSet::new();
+        let mut remove_keys: HashSet<LogicalFileKey> = HashSet::new();
 
         for action in actions {
             match action {
@@ -2312,6 +2317,15 @@ impl PostCommit {
                             self.version, add.size
                         );
                         return None;
+                    }
+                    let key = logical_file_key(&add.path, add.deletion_vector.as_ref());
+                    if !add_keys.insert(key) {
+                        debug!(
+                            "Incremental CRC: duplicate Add logical file key at version {}; \
+                             falling back to full-snapshot CRC computation",
+                            self.version
+                        );
+                        return self.build_full_checksum_fallback().await;
                     }
                     let (dv_count, dv_cardinality) = match &add.deletion_vector {
                         Some(dv) => {
@@ -2334,6 +2348,15 @@ impl PostCommit {
                 }
                 CommitAction::Remove(_) if ignore_remove_files => {}
                 CommitAction::Remove(remove) => {
+                    let key = logical_file_key(&remove.path, remove.deletion_vector.as_ref());
+                    if !remove_keys.insert(key) {
+                        debug!(
+                            "Incremental CRC: duplicate Remove logical file key at version {}; \
+                             falling back to full-snapshot CRC computation",
+                            self.version
+                        );
+                        return self.build_full_checksum_fallback().await;
+                    }
                     delta_num_files = delta_num_files.checked_sub(1)?;
                     let size = match remove.size {
                         Some(size) if size >= 0 => size,
@@ -2376,6 +2399,18 @@ impl PostCommit {
                 }
                 _ => {}
             }
+        }
+
+        if !add_keys.is_empty()
+            && !remove_keys.is_empty()
+            && add_keys.iter().any(|key| remove_keys.contains(key))
+        {
+            debug!(
+                "Incremental CRC: Add and Remove share a logical file key at version {}; \
+                 falling back to full-snapshot CRC computation",
+                self.version
+            );
+            return self.build_full_checksum_fallback().await;
         }
 
         let apply_file_size_deltas = |histogram: &mut FileSizeHistogram| -> Option<()> {
@@ -2426,7 +2461,8 @@ impl PostCommit {
 
         // For version 0 (table creation), we don't need a previous CRC.
         if self.version == 0 {
-            if delta_num_files < 0
+            if !remove_keys.is_empty()
+                || delta_num_files < 0
                 || delta_size_bytes < 0
                 || (delta_num_files == 0 && delta_size_bytes != 0)
             {
@@ -2507,6 +2543,44 @@ impl PostCommit {
             .table_data
             .as_deref()
             .filter(|s| s.version() == prev_version);
+
+        if let Some(snapshot) = prev_snapshot.filter(|s| s.load_config().require_files) {
+            if !add_keys.is_empty() || !remove_keys.is_empty() {
+                let mut matched_removes = 0usize;
+                for prev_add in snapshot.adds() {
+                    let key = logical_file_key(&prev_add.path, prev_add.deletion_vector.as_ref());
+                    if add_keys.contains(&key) {
+                        debug!(
+                            "Incremental CRC: Add replaces an already-active logical file at version {}; \
+                             falling back to full-snapshot CRC computation",
+                            self.version
+                        );
+                        return self.build_full_checksum_fallback().await;
+                    }
+                    if remove_keys.contains(&key) {
+                        matched_removes += 1;
+                    }
+                }
+                if matched_removes != remove_keys.len() {
+                    debug!(
+                        "Incremental CRC: Remove references a non-active logical file at version {}; \
+                         falling back to full-snapshot CRC computation",
+                        self.version
+                    );
+                    return self.build_full_checksum_fallback().await;
+                }
+            }
+        } else if matches!(self.data.operation, DeltaOperation::Clone { .. })
+            && !add_keys.is_empty()
+        {
+            debug!(
+                "Incremental CRC: Clone replace without loaded pre-commit active files at version {}; \
+                 falling back to full-snapshot CRC computation",
+                self.version
+            );
+            return self.build_full_checksum_fallback().await;
+        }
+
         let prev_checksum = if let Some(cached) = prev_snapshot.and_then(|s| s.version_checksum()) {
             cached.clone()
         } else {
@@ -6082,6 +6156,320 @@ mod tests {
                 .as_ref()
                 .map(|h| h.deleted_record_counts.clone()),
             Some(vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clone_replace_readded_active_file_does_not_double_count_checksum() -> DeltaResult<()> {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let counting = Arc::new(CountingStore::new(inner));
+        let store: Arc<dyn ObjectStore> = counting.clone();
+        let log_store = test_log_store(store);
+
+        let protocol = Protocol::new(1, 2, None, None);
+        let metadata = test_metadata([]);
+        let f1 = Add {
+            path: "memory:///src/f1.parquet".to_string(),
+            size: 700,
+            modification_time: 100,
+            stats: Some(r#"{"numRecords":2}"#.to_string()),
+            ..commit_test_add("memory:///src/f1.parquet")
+        };
+
+        let clone_op = |source_version| DeltaOperation::Clone {
+            source: "memory:///src".to_string(),
+            source_version,
+            is_shallow: true,
+        };
+
+        // v0: initial SHALLOW CLONE
+        let _v0 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol),
+                CommitAction::Metadata(metadata),
+                CommitAction::Add(f1.clone()),
+            ])
+            .build(None, log_store.clone(), clone_op(0))
+            .await?;
+        let crc0 = read_version_checksum(&log_store, 0).await;
+        assert_eq!(crc0.num_files, 1);
+        assert_eq!(crc0.table_size_bytes, 700);
+        assert_eq!(crc0.file_size_histogram.as_ref().unwrap().file_counts[0], 1);
+        assert_eq!(
+            crc0.file_size_histogram.as_ref().unwrap().total_bytes[0],
+            700
+        );
+
+        // v1: CREATE OR REPLACE ... SHALLOW CLONE with loaded pre-commit snapshot (require_files=true)
+        // emitting a replacement Add with updated stats and no matching Remove.
+        let snap0_full = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                Some(0),
+                None,
+            )
+            .await?,
+        );
+        let f1_recomputed = Add {
+            modification_time: 200,
+            stats: Some(r#"{"numRecords":2,"minValues":{"id":1}}"#.to_string()),
+            ..f1.clone()
+        };
+        let v1 = CommitBuilder::default()
+            .with_actions(vec![CommitAction::Add(f1_recomputed.clone())])
+            .build(Some(snap0_full), log_store.clone(), clone_op(1))
+            .await?;
+        let crc1 = read_version_checksum(&log_store, 1).await;
+        assert!(crc1.validate_invariants());
+        assert_eq!(crc1.num_files, 1);
+        assert_eq!(crc1.table_size_bytes, 700);
+        assert_eq!(crc1.file_size_histogram.as_ref().unwrap().file_counts[0], 1);
+        assert_eq!(
+            crc1.file_size_histogram.as_ref().unwrap().total_bytes[0],
+            700
+        );
+
+        // v2: Clone replace without loaded pre-commit active files (header-only snapshot) still falls back safely.
+        let f1_recomputed_again = Add {
+            modification_time: 300,
+            stats: Some(r#"{"numRecords":2,"maxValues":{"id":2}}"#.to_string()),
+            ..f1_recomputed.clone()
+        };
+        let _v2 = CommitBuilder::default()
+            .with_actions(vec![CommitAction::Add(f1_recomputed_again.clone())])
+            .build(v1.snapshot, log_store.clone(), clone_op(2))
+            .await?;
+        let crc2 = read_version_checksum(&log_store, 2).await;
+        assert!(crc2.validate_invariants());
+        assert_eq!(crc2.num_files, 1);
+        assert_eq!(crc2.table_size_bytes, 700);
+        assert_eq!(crc2.file_size_histogram.as_ref().unwrap().file_counts[0], 1);
+        assert_eq!(
+            crc2.file_size_histogram.as_ref().unwrap().total_bytes[0],
+            700
+        );
+
+        // v3: Disjoint Clone replace with loaded pre-commit snapshot stays incremental (no v0 replay).
+        let snap2_full = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                Some(2),
+                None,
+            )
+            .await?,
+        );
+        let f2 = Add {
+            path: "memory:///src/f2.parquet".to_string(),
+            size: 10_000,
+            ..commit_test_add("memory:///src/f2.parquet")
+        };
+        counting.clear_gets();
+        let _v3 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Remove(f1_recomputed_again.into_remove(400)),
+                CommitAction::Add(f2),
+            ])
+            .build(Some(snap2_full), log_store.clone(), clone_op(3))
+            .await?;
+        assert_eq!(
+            counting.get_count("00000000000000000000.json"),
+            0,
+            "disjoint Clone replace with loaded pre-commit files should stay incremental"
+        );
+        let crc3 = read_version_checksum(&log_store, 3).await;
+        assert!(crc3.validate_invariants());
+        assert_eq!(crc3.num_files, 1);
+        assert_eq!(crc3.table_size_bytes, 10_000);
+        assert_eq!(crc3.file_size_histogram.as_ref().unwrap().file_counts[0], 0);
+        assert_eq!(crc3.file_size_histogram.as_ref().unwrap().file_counts[1], 1);
+        assert_eq!(
+            crc3.file_size_histogram.as_ref().unwrap().total_bytes[1],
+            10_000
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clone_replace_readded_dv_file_preserves_dv_checksum_stats() -> DeltaResult<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log_store = test_log_store(store);
+
+        let protocol = Protocol::new(
+            3,
+            7,
+            Some(vec![TableFeature::DeletionVectors]),
+            Some(vec![TableFeature::DeletionVectors]),
+        );
+        let metadata = test_metadata([("delta.enableDeletionVectors", "true")]);
+
+        let f1 = Add {
+            path: "memory:///src/f1.parquet".to_string(),
+            size: 711,
+            stats: Some(r#"{"numRecords":3}"#.to_string()),
+            ..commit_test_add("memory:///src/f1.parquet")
+        };
+        let f2_dv = Add {
+            path: "memory:///src/f2.parquet".to_string(),
+            size: 10_000,
+            stats: Some(r#"{"numRecords":50}"#.to_string()),
+            deletion_vector: Some(crate::spec::DeletionVectorDescriptor {
+                storage_type: crate::spec::StorageType::Inline,
+                path_or_inline_dv: "dv_clone".to_string(),
+                offset: None,
+                size_in_bytes: 10,
+                cardinality: 15,
+            }),
+            ..commit_test_add("memory:///src/f2.parquet")
+        };
+
+        let clone_op = |source_version| DeltaOperation::Clone {
+            source: "memory:///src".to_string(),
+            source_version,
+            is_shallow: true,
+        };
+
+        // v0: initial DV-enabled SHALLOW CLONE (one plain file + one file with DV cardinality=15)
+        let _v0 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol),
+                CommitAction::Metadata(metadata),
+                CommitAction::Add(f1.clone()),
+                CommitAction::Add(f2_dv.clone()),
+            ])
+            .build(None, log_store.clone(), clone_op(0))
+            .await?;
+
+        // v1: Replace clone re-emits both active files with updated stats and no Remove
+        let snap0_full = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                Some(0),
+                None,
+            )
+            .await?,
+        );
+        let f1_updated = Add {
+            stats: Some(r#"{"numRecords":3,"minValues":{"id":1}}"#.to_string()),
+            ..f1
+        };
+        let f2_dv_updated = Add {
+            stats: Some(r#"{"numRecords":50,"minValues":{"id":10}}"#.to_string()),
+            ..f2_dv
+        };
+        let v1 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Add(f1_updated),
+                CommitAction::Add(f2_dv_updated),
+            ])
+            .build(Some(snap0_full), log_store.clone(), clone_op(1))
+            .await?;
+        let crc1 = read_version_checksum(&log_store, 1).await;
+        assert!(crc1.validate_invariants());
+        assert_eq!(crc1.num_files, 2);
+        assert_eq!(crc1.table_size_bytes, 10_711);
+        assert_eq!(crc1.num_deletion_vectors_opt, Some(1));
+        assert_eq!(crc1.num_deleted_records_opt, Some(15));
+        assert_eq!(
+            crc1.deleted_record_counts_histogram_opt
+                .as_ref()
+                .map(|h| h.deleted_record_counts.clone()),
+            Some(vec![1, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+        );
+        let hist1 = crc1.file_size_histogram.as_ref().unwrap();
+        assert_eq!(hist1.file_counts[0], 1);
+        assert_eq!(hist1.total_bytes[0], 711);
+        assert_eq!(hist1.file_counts[1], 1);
+        assert_eq!(hist1.total_bytes[1], 10_000);
+
+        // v2: Subsequent append builds cleanly on v1.crc
+        let f3 = Add {
+            path: "f3.parquet".to_string(),
+            size: 500,
+            ..commit_test_add("f3.parquet")
+        };
+        let _v2 = CommitBuilder::default()
+            .with_actions(vec![CommitAction::Add(f3)])
+            .build(v1.snapshot, log_store.clone(), append_operation())
+            .await?;
+        let crc2 = read_version_checksum(&log_store, 2).await;
+        assert!(crc2.validate_invariants());
+        assert_eq!(crc2.num_files, 3);
+        assert_eq!(crc2.table_size_bytes, 11_211);
+        assert_eq!(crc2.num_deletion_vectors_opt, Some(1));
+        assert_eq!(crc2.num_deleted_records_opt, Some(15));
+        assert_eq!(
+            crc2.deleted_record_counts_histogram_opt
+                .as_ref()
+                .map(|h| h.deleted_record_counts.clone()),
+            Some(vec![2, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacement_add_without_remove_on_generic_operation_falls_back_cleanly()
+    -> DeltaResult<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log_store = test_log_store(store);
+
+        let protocol = Protocol::new(1, 2, None, None);
+        let metadata = test_metadata([]);
+        let f1 = Add {
+            path: "f1.parquet".to_string(),
+            size: 1_024,
+            stats: Some(r#"{"numRecords":10}"#.to_string()),
+            ..commit_test_add("f1.parquet")
+        };
+
+        let _v0 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+                CommitAction::Add(f1.clone()),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: "memory:///".to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await?;
+
+        // Re-adding an already-active logical file without Remove on a generic Write commit
+        // must be detected against the loaded pre-commit snapshot and reconciled accurately.
+        let snap0_full = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                Some(0),
+                None,
+            )
+            .await?,
+        );
+        let f1_replaced = Add {
+            stats: Some(r#"{"numRecords":10,"minValues":{"id":1}}"#.to_string()),
+            ..f1
+        };
+        let _v1 = CommitBuilder::default()
+            .with_actions(vec![CommitAction::Add(f1_replaced)])
+            .build(Some(snap0_full), log_store.clone(), append_operation())
+            .await?;
+        let crc1 = read_version_checksum(&log_store, 1).await;
+        assert!(crc1.validate_invariants());
+        assert_eq!(crc1.num_files, 1);
+        assert_eq!(crc1.table_size_bytes, 1_024);
+        assert_eq!(crc1.file_size_histogram.as_ref().unwrap().file_counts[0], 1);
+        assert_eq!(
+            crc1.file_size_histogram.as_ref().unwrap().total_bytes[0],
+            1_024
         );
         Ok(())
     }
