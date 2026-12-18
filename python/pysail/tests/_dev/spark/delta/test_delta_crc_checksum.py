@@ -833,3 +833,160 @@ def test_crc_stale_metadata_time_travel_metadata_as_data_read(spark, tmp_path: P
         spark.sql(f"DROP TABLE IF EXISTS {detail_first_table}")
         spark.sql(f"DROP TABLE IF EXISTS {sql_tt_table}")
         spark.sql(f"DROP TABLE IF EXISTS {setup_table}")
+
+
+def test_crc_previous_version_with_matching_header_cannot_decide_scan_results(spark, tmp_path: Path) -> None:
+    setup = tmp_path / "setup"
+    table = _table_name("crc_previous")
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, p INT) USING delta PARTITIONED BY (p) "
+            f"LOCATION '{escape_sql_string_literal(str(setup))}'"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1, 1), (2, 1)")
+        spark.sql(f"INSERT INTO {table} VALUES (3, 2)")
+        # Appends leave the header unchanged. Neither an empty CRC nor an older
+        # allFiles list proves which files belong to the requested version.
+        path = tmp_path / "cold"
+        shutil.copytree(setup, path)
+        previous = _read_crc(path, 1)
+        previous["allFiles"] = _active_adds_at_version(path, 1)
+        _crc_path(path, 2).write_text(json.dumps(previous), encoding="utf-8")
+        shutil.copyfile(_crc_path(path, 0), _crc_path(path, 1))
+
+        reader = spark.read.format("delta").option("metadataAsDataRead", "true")
+        latest = reader.load(str(path))
+        assert latest.count() == 3
+        assert latest.filter("p = 2").count() == 1
+        assert latest.groupBy("p").count().orderBy("p").collect() == [Row(p=1, count=2), Row(p=2, count=1)]
+        historical = reader.option("versionAsOf", 1).load(str(path))
+        assert historical.isEmpty() is False
+        assert historical.count() == 2
+        assert historical.filter("p = 1").count() == 2
+        assert historical.groupBy("p").count().collect() == [Row(p=1, count=2)]
+        assert [row.id for row in historical.orderBy("id").collect()] == [1, 2]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_crc_dv_append_preserves_transaction_history_when_previous_crc_omits_it(spark, tmp_path: Path) -> None:
+    path = tmp_path / "dv_txns"
+
+    def append(app_id: str, start: int) -> None:
+        (
+            spark.range(start, start + 3)
+            .coalesce(1)
+            .write.format("delta")
+            .mode("append")
+            .options(txnAppId=app_id, txnVersion=1)
+            .save(str(path))
+        )
+
+    spark.sql(
+        f"CREATE TABLE delta.`{escape_sql_identifier(str(path))}` (id BIGINT) USING delta "
+        "TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+    )
+    append("first", 0)
+    spark.sql(f"DELETE FROM delta.`{escape_sql_identifier(str(path))}` WHERE id = 0")
+    crc = _assert_crc_matches_active_adds(path, 2, expect_dv_fields=True)
+    assert crc["numDeletionVectorsOpt"] == 1
+    # Delta-Spark can include allFiles while omitting the optional transaction list.
+    crc["allFiles"] = _active_adds_at_version(path, 2)
+    crc.pop("setTransactions", None)
+    _crc_path(path, 2).write_text(json.dumps(crc), encoding="utf-8")
+
+    append("second", 3)
+    result = _assert_crc_matches_active_adds(path, 3, expect_dv_fields=True)
+    if result.get("setTransactions") is not None:
+        assert sorted((txn["appId"], txn["version"]) for txn in result["setTransactions"]) == [
+            ("first", 1),
+            ("second", 1),
+        ]
+    append("first", 0)
+    assert _latest_version(path) == 3
+    assert [r.id for r in spark.read.format("delta").load(str(path)).orderBy("id").collect()] == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("metric", ["size", "deleted"])
+def test_crc_append_rebuilds_impossible_histogram(spark, tmp_path: Path, metric: str) -> None:
+    path = tmp_path / metric
+    spark.range(10).coalesce(1).write.format("delta").option("delta.enableDeletionVectors", "true").save(str(path))
+    spark.sql(f"DELETE FROM delta.`{escape_sql_identifier(str(path))}` WHERE id = 0")
+    crc = _assert_crc_matches_active_adds(path, 1, expect_dv_fields=True)
+    assert crc["numDeletedRecordsOpt"] == 1
+    if metric == "size":
+        histogram = crc["fileSizeHistogram"]
+        assert histogram["fileCounts"][0] == 1
+        for key in ("fileCounts", "totalBytes"):
+            histogram[key][1], histogram[key][0] = histogram[key][0], 0
+    else:
+        crc["numDeletedRecordsOpt"] = 999
+    _crc_path(path, 1).write_text(json.dumps(crc), encoding="utf-8")
+    spark.range(10, 11).write.format("delta").mode("append").save(str(path))
+    _assert_crc_matches_active_adds(path, 2, expect_dv_fields=True)
+
+
+def test_crc_omits_expiring_transactions(spark, tmp_path: Path) -> None:
+    path = tmp_path / "expiry"
+    for version in range(2):
+        spark.range(1).write.format("delta").mode("append").options(
+            **{"delta.setTransactionRetentionDuration": "interval 0 seconds", "txnAppId": "app", "txnVersion": "1"}
+        ).save(str(path))
+        assert _read_crc(path, version).get("setTransactions") is None
+    assert spark.read.format("delta").load(str(path)).count() == 2
+
+
+@pytest.mark.parametrize("operation", ["append", "delete"])
+def test_crc_dv_baseline_matches_available_files(spark, tmp_path: Path, operation: str) -> None:
+    setup = tmp_path / "setup"
+    path = tmp_path / "cold"
+    source = f"delta.`{escape_sql_identifier(str(setup))}`"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {source} (id BIGINT, p INT) USING delta PARTITIONED BY (p) "
+        "TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+    )
+    spark.range(1, 7).selectExpr("id", "int(id > 3) AS p").coalesce(1).write.format("delta").mode("append").save(
+        str(setup)
+    )
+    spark.sql(f"DELETE FROM {source} WHERE id = 2")
+    shutil.copytree(setup, path)
+    # The DV update changes neither the data files' sizes nor their count.
+    old = _read_crc(path, 1)
+    if operation == "append":
+        old["allFiles"] = _active_adds_at_version(path, 2)
+    _crc_path(path, 2).write_text(json.dumps(old), encoding="utf-8")
+    if operation == "delete":
+        spark.sql(f"DELETE FROM {target} WHERE id = 5")
+    else:
+        spark.sql(f"INSERT INTO {target} VALUES (7, 2)")
+    result = _assert_crc_matches_active_adds(path, 3, expect_dv_fields=True)
+    assert result["numDeletedRecordsOpt"] == (2 if operation == "delete" else 1)
+
+
+@pytest.mark.parametrize("invalid", ["schema", "mapping", "partition", "duplicate_file"])
+def test_crc_detail_and_append_reject_invalid_header_or_files(spark, tmp_path: Path, invalid: str) -> None:
+    setup = tmp_path / "setup"
+    path = tmp_path / "cold"
+    spark.range(3).coalesce(1).write.format("delta").save(str(setup))
+    shutil.copytree(setup, path)
+    crc = _read_crc(path, 0)
+    original_size = crc["tableSizeBytes"]
+    if invalid == "schema":
+        crc["metadata"]["schemaString"] = "{invalid"
+    elif invalid == "mapping":
+        crc["metadata"]["configuration"]["delta.columnMapping.mode"] = "name"
+    elif invalid == "partition":
+        crc["metadata"]["partitionColumns"] = ["missing"]
+    else:
+        files = _active_adds_at_version(path, 0) * 2
+        crc.update(allFiles=files, numFiles=2, tableSizeBytes=2 * original_size)
+        crc["fileSizeHistogram"] = _expected_file_size_histogram(files)
+    _crc_path(path, 0).write_text(json.dumps(crc), encoding="utf-8")
+
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    detail = spark.sql(f"DESCRIBE DETAIL {target}").first()
+    assert (detail.numFiles, detail.sizeInBytes, detail.partitionColumns) == (1, original_size, [])
+    spark.sql(f"INSERT INTO {target} VALUES (3)")
+    _assert_crc_matches_active_adds(path, 1, expect_dv_fields=False)
+    assert [r.id for r in spark.read.format("delta").load(str(path)).orderBy("id").collect()] == list(range(4))

@@ -57,11 +57,8 @@ impl DeltaSnapshot {
         }
     }
 
-    /// Derives table-level DataFusion statistics from a validated [`VersionChecksum`] without
-    /// scanning log/checkpoint file lists. Returns `None` unless this snapshot's header was loaded
-    /// authoritatively from the Delta log. Uses `allFiles` when present and valid; otherwise
-    /// reports `total_byte_size` (and `Exact(0)` rows only when `num_files == 0`), leaving
-    /// non-empty row counts and column statistics `Absent` rather than fabricating estimates.
+    /// A matching log header does not verify the active files. Even an empty checksum
+    /// or one containing allFiles can only provide estimates until file replay.
     pub(crate) fn datafusion_table_statistics_from_checksum(
         &self,
         checksum: &VersionChecksum,
@@ -72,18 +69,13 @@ impl DeltaSnapshot {
         if let Some(all_files) = checksum.all_files.as_deref()
             && let Ok(files) = self.build_files_batch_from_adds(all_files)
             && let Ok(pruning_stats) = SnapshotPruningStats::try_new(&files, self)
-            && let Some(mut statistics) = pruning_stats.statistics()
+            && let Some(statistics) = pruning_stats.statistics()
         {
-            statistics.column_statistics = statistics
-                .column_statistics
-                .into_iter()
-                .map(ColumnStatistics::to_inexact)
-                .collect();
-            return Some(statistics);
+            return Some(statistics.to_inexact());
         }
 
-        let num_rows = if checksum.num_files == 0 && checksum.table_size_bytes == 0 {
-            Precision::Exact(0)
+        let num_rows = if checksum.num_files == 0 {
+            Precision::Inexact(0)
         } else {
             Precision::Absent
         };

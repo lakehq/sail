@@ -356,9 +356,6 @@ pub async fn create_delta_source(
             .await?,
         ));
     }
-    if !snapshot.load_config().require_files {
-        let _ = snapshot.load_validated_checksum(log_store.as_ref()).await;
-    }
     Ok(Arc::new(DeltaTableSource::try_new(
         snapshot,
         log_store,

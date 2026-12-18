@@ -222,23 +222,29 @@ impl DeltaSnapshot {
         // A hint of a later version does not describe the target version.
         let replay_hint = replay_hint.filter(|hint| hint.version <= target_version);
         if !config.require_files {
-            match load_replayed_table_header(
+            let header = load_replayed_table_header(
                 target_version,
                 log_store,
                 replay_hint,
                 config.catalog_managed_commits.as_ref(),
                 header_mode,
             )
-            .await
-            {
-                Ok(Some(replayed)) => {
-                    return Self::from_replayed_header(
-                        log_store,
-                        config,
-                        replayed,
-                        header_mode == HeaderLoadMode::AuthoritativeLogOnly,
-                    );
-                }
+            .await;
+            // A checksum can deserialize successfully but contain an unusable schema.
+            // Treat conversion failures like other fast-path failures.
+            match header.and_then(|header| {
+                header
+                    .map(|replayed| {
+                        Self::from_replayed_header(
+                            log_store,
+                            config.clone(),
+                            replayed,
+                            header_mode == HeaderLoadMode::AuthoritativeLogOnly,
+                        )
+                    })
+                    .transpose()
+            }) {
+                Ok(Some(snapshot)) => return Ok(snapshot),
                 Ok(None) => {}
                 Err(err) if header_mode == HeaderLoadMode::AuthoritativeLogOnly => {
                     return Err(err);
@@ -301,6 +307,9 @@ impl DeltaSnapshot {
         let (arrow_schema, table_properties) = Self::replayed_schema(&replayed.metadata)?;
         let version_checksum = OnceCell::new();
         if let Some(checksum) = replayed.version_checksum {
+            for column in replayed.metadata.partition_columns() {
+                arrow_schema.field_with_name(column)?;
+            }
             let _ = version_checksum.set(Some(checksum));
         }
 
@@ -569,17 +578,8 @@ impl DeltaSnapshot {
             .flatten()
     }
 
-    /// Returns whether this snapshot is known to contain zero active files based on a `.crc`
-    /// that was cross-checked against an authoritative Delta log header.
-    pub(crate) fn is_known_empty_from_validated_checksum(&self) -> bool {
-        self.validated_version_checksum()
-            .is_some_and(|c| c.num_files == 0 && c.table_size_bytes == 0)
-    }
-
-    /// Loads and validates `{version}.crc` on demand if not already cached on this snapshot.
-    /// Cross-checks the checksum against this snapshot's authoritative protocol, metadata, and
-    /// domain metadata so stale or mismatched checksum files are never reused. Returns `None`
-    /// without trusting `.crc` if this snapshot's header was not loaded authoritatively.
+    /// Checks the checksum against the log header, without replaying active files.
+    /// A previous version can have the same protocol, metadata and domain metadata.
     pub(crate) async fn load_validated_checksum(
         &self,
         log_store: &dyn LogStore,
@@ -2191,7 +2191,7 @@ mod tests {
                 .unwrap();
 
         // ExactChecksum-only snapshots are never treated as authoritative for DataFusion
-        // statistics or metadata-aggregate empty fast paths.
+        // statistics.
         assert!(header_snapshot.datafusion_table_statistics().is_none());
         assert!(
             header_snapshot
@@ -2203,7 +2203,6 @@ mod tests {
                 .datafusion_table_statistics_from_checksum(&empty_crc)
                 .is_none()
         );
-        assert!(!header_snapshot.is_known_empty_from_validated_checksum());
 
         // Authoritative load + load_validated_checksum cross-checks protocol/metadata and enables
         // DataFusion statistics reuse when the CRC matches the authoritative Delta log.
@@ -2221,25 +2220,24 @@ mod tests {
         assert!(loaded.is_some());
         assert!(authoritative.validated_version_checksum().is_some());
         assert_eq!(authoritative.num_files_if_known(), Some(2));
-        assert!(!authoritative.is_known_empty_from_validated_checksum());
 
         // Non-empty CRC without allFiles reports byte size without fabricating row counts.
         let crc_stats = authoritative.datafusion_table_statistics().unwrap();
         assert_eq!(crc_stats.num_rows, Precision::Absent);
         assert_eq!(crc_stats.total_byte_size, Precision::Inexact(20));
 
-        // CRC with allFiles (Delta-Spark format) yields exact logical row counts.
+        // CRC with allFiles (Delta-Spark format) provides a logical row estimate.
         let all_files_stats = authoritative
             .datafusion_table_statistics_from_checksum(&crc_with_files)
             .unwrap();
-        assert_eq!(all_files_stats.num_rows, Precision::Exact(13));
+        assert_eq!(all_files_stats.num_rows, Precision::Inexact(13));
         assert_eq!(all_files_stats.total_byte_size, Precision::Inexact(20));
 
-        // Empty CRC reports Exact(0) rows and Inexact(0) bytes on an authoritative snapshot.
+        // Matching headers alone cannot prove that a table is empty.
         let empty_stats = authoritative
             .datafusion_table_statistics_from_checksum(&empty_crc)
             .unwrap();
-        assert_eq!(empty_stats.num_rows, Precision::Exact(0));
+        assert_eq!(empty_stats.num_rows, Precision::Inexact(0));
         assert_eq!(empty_stats.total_byte_size, Precision::Inexact(0));
 
         // Self-consistent stale CRC claiming numFiles=0, tableSizeBytes=0:
@@ -2277,7 +2275,6 @@ mod tests {
                 .datafusion_table_statistics_from_checksum(&stale_empty_crc)
                 .is_none()
         );
-        assert!(!fast_stale.is_known_empty_from_validated_checksum());
 
         let authoritative_stale =
             DeltaSnapshot::try_new_authoritative(log_store.as_ref(), header_cfg.clone(), Some(0))
@@ -2292,10 +2289,9 @@ mod tests {
         );
         assert!(authoritative_stale.validated_version_checksum().is_none());
         assert!(authoritative_stale.datafusion_table_statistics().is_none());
-        assert!(!authoritative_stale.is_known_empty_from_validated_checksum());
         assert_eq!(authoritative_stale.num_files_if_known(), None);
 
-        // Authoritative empty table with matching empty CRC enables the empty fast path.
+        // A genuinely empty table still provides estimates on a header-only load.
         let empty_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let empty_log_store = default_logstore(
             empty_store.clone(),
@@ -2329,9 +2325,8 @@ mod tests {
                 .await
                 .is_some()
         );
-        assert!(authoritative_empty.is_known_empty_from_validated_checksum());
         let authoritative_empty_stats = authoritative_empty.datafusion_table_statistics().unwrap();
-        assert_eq!(authoritative_empty_stats.num_rows, Precision::Exact(0));
+        assert_eq!(authoritative_empty_stats.num_rows, Precision::Inexact(0));
         assert_eq!(
             authoritative_empty_stats.total_byte_size,
             Precision::Inexact(0)

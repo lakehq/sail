@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/7d2762ec74bf7571e43123316722b343a70cb2fd/PROTOCOL.md
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -155,6 +155,17 @@ pub struct FileSizeHistogram {
     pub total_bytes: Vec<i64>,
 }
 
+// Bin lower bounds are inclusive. The last bin extends through i64::MAX.
+// Widen before multiplication so even a malformed count cannot wrap the bounds.
+fn bin_total_bounds(lower_bounds: &[i64], index: usize, count: i64) -> (i128, i128) {
+    let min = lower_bounds[index];
+    let max = lower_bounds
+        .get(index + 1)
+        .map_or(i64::MAX, |next| next - 1);
+    let count = i128::from(count);
+    (count * i128::from(min), count * i128::from(max))
+}
+
 impl FileSizeHistogram {
     /// Creates an empty histogram initialized with the default Delta-Spark bin boundaries.
     pub fn empty_default() -> Self {
@@ -208,7 +219,7 @@ impl FileSizeHistogram {
         Some(())
     }
 
-    /// Validates structural and non-negativity invariants of the histogram.
+    /// Checks bin shape, ordering, and whether the file sizes can yield each byte total.
     pub fn is_valid(&self) -> bool {
         if self.sorted_bin_boundaries.is_empty()
             || self.sorted_bin_boundaries[0] != 0
@@ -227,7 +238,11 @@ impl FileSizeHistogram {
         self.file_counts
             .iter()
             .zip(&self.total_bytes)
-            .all(|(&count, &bytes)| count >= 0 && bytes >= 0 && (count > 0 || bytes == 0))
+            .enumerate()
+            .all(|(index, (&count, &bytes))| {
+                let (min, max) = bin_total_bounds(&self.sorted_bin_boundaries, index, count);
+                count >= 0 && (min..=max).contains(&i128::from(bytes))
+            })
     }
 
     /// Checks whether the histogram sums match the given file count and table byte size.
@@ -461,11 +476,22 @@ impl VersionChecksum {
             if !dv_histogram.is_valid() || !dv_histogram.matches_file_count(self.num_files) {
                 return false;
             }
+            let counts = &dv_histogram.deleted_record_counts;
+            let nonempty = self.num_files - counts[0];
+            if self.num_deletion_vectors_opt.is_some_and(|n| n < nonempty) {
+                return false;
+            }
             if let Some(deleted_records) = self.num_deleted_records_opt {
-                if deleted_records == 0 && dv_histogram.deleted_record_counts[0] != self.num_files {
-                    return false;
+                let bounds = &DELETED_RECORD_COUNTS_HISTOGRAM_BOUNDARIES
+                    [..DELETED_RECORD_COUNTS_HISTOGRAM_BINS];
+                let (mut min, mut max) = (0, 0);
+                // The checked file count bounds the sum of the products by i64::MAX squared.
+                for (index, &count) in counts.iter().enumerate() {
+                    let (low, high) = bin_total_bounds(bounds, index, count);
+                    min += low;
+                    max += high;
                 }
-                if deleted_records > 0 && dv_histogram.deleted_record_counts[0] == self.num_files {
+                if !(min..=max).contains(&i128::from(deleted_records)) {
                     return false;
                 }
             }
@@ -474,10 +500,40 @@ impl VersionChecksum {
             if i64::try_from(all_files.len()).ok() != Some(self.num_files) {
                 return false;
             }
+            // Reconciled active files have unique paths, even across DV changes.
+            let mut paths = HashSet::with_capacity(all_files.len());
+            let mut remaining = self.file_size_histogram.clone();
             let total_size = all_files.iter().try_fold(0i64, |acc, add| {
-                (add.size >= 0).then(|| acc.checked_add(add.size)).flatten()
+                if add.size < 0
+                    || add.path.is_empty()
+                    || !paths.insert(crate::spec::utils::path_comparison_key(&add.path))
+                {
+                    return None;
+                }
+                if let Some(histogram) = &mut remaining {
+                    histogram.remove(add.size)?;
+                }
+                acc.checked_add(add.size)
             });
-            if total_size != Some(self.table_size_bytes) {
+            // Totals match, so every bin must be empty after removing allFiles.
+            if total_size != Some(self.table_size_bytes) || remaining.is_some_and(|h| !h.is_valid())
+            {
+                return false;
+            }
+            let Some(stats) = DeletionVectorChecksumStats::from_adds(all_files) else {
+                return false;
+            };
+            if self
+                .num_deletion_vectors_opt
+                .is_some_and(|n| n != stats.num_deletion_vectors)
+                || self
+                    .num_deleted_records_opt
+                    .is_some_and(|n| n != stats.num_deleted_records)
+                || self
+                    .deleted_record_counts_histogram_opt
+                    .as_ref()
+                    .is_some_and(|h| h != &stats.deleted_record_counts_histogram)
+            {
                 return false;
             }
         }

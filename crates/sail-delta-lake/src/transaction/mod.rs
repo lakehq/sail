@@ -2535,9 +2535,6 @@ impl PostCommit {
             return Some(checksum);
         }
 
-        // Reuse the previous version's CRC (preferring an already cached CRC on the pre-commit
-        // snapshot to avoid an extra storage GET, and falling back to computing from an in-memory
-        // full pre-commit snapshot before doing a full log replay).
         let prev_version = self.version.checked_sub(1)?;
         let prev_snapshot = self
             .table_data
@@ -2581,7 +2578,13 @@ impl PostCommit {
             return self.build_full_checksum_fallback().await;
         }
 
-        let prev_checksum = if let Some(cached) = prev_snapshot.and_then(|s| s.version_checksum()) {
+        // A DV update can leave file sizes and counts unchanged. Prefer the active
+        // files already loaded for DML over a potentially stale checksum.
+        let prev_checksum = if let Some(snapshot) =
+            prev_snapshot.filter(|s| s.load_config().require_files)
+        {
+            snapshot.build_version_checksum(None, None).ok()??
+        } else if let Some(cached) = prev_snapshot.and_then(|s| s.version_checksum()) {
             cached.clone()
         } else {
             let store = self.log_store.object_store(None);
@@ -2611,18 +2614,10 @@ impl PostCommit {
                     None
                 }
             };
-            match loaded_prev {
-                Some(checksum) => checksum,
-                None => {
-                    if let Some(snapshot) = prev_snapshot.filter(|s| s.load_config().require_files)
-                        && let Ok(Some(built)) = snapshot.build_version_checksum(None, None)
-                    {
-                        built
-                    } else {
-                        return self.build_full_checksum_fallback().await;
-                    }
-                }
-            }
+            let Some(checksum) = loaded_prev else {
+                return self.build_full_checksum_fallback().await;
+            };
+            checksum
         };
 
         // Validate prev_checksum baseline invariants before applying incremental deltas.
@@ -2669,12 +2664,7 @@ impl PostCommit {
         let mut file_size_histogram = prev_checksum
             .file_size_histogram
             .clone()
-            .or_else(|| (prev_checksum.num_files == 0).then(FileSizeHistogram::empty_default))
-            .or_else(|| {
-                prev_snapshot
-                    .filter(|s| s.load_config().require_files)
-                    .and_then(DeltaSnapshot::file_size_histogram_if_known)
-            });
+            .or_else(|| (prev_checksum.num_files == 0).then(FileSizeHistogram::empty_default));
         if let Some(histogram) = file_size_histogram.as_mut()
             && apply_file_size_deltas(histogram).is_none()
         {
@@ -2760,18 +2750,25 @@ impl PostCommit {
             (None, None, None)
         };
 
-        // Merge set_transactions: previous + commit updates (commit wins by app_id).
-        let mut txn_map: HashMap<String, Transaction> = prev_checksum
-            .set_transactions
-            .unwrap_or_default()
-            .into_iter()
-            .map(|t| (t.app_id.clone(), t))
-            .collect();
-        for txn in commit_txns {
-            txn_map.insert(txn.app_id.clone(), txn);
-        }
-        let mut set_transactions: Vec<Transaction> = txn_map.into_values().collect();
-        set_transactions.sort_by(|a, b| a.app_id.cmp(&b.app_id).then(a.version.cmp(&b.version)));
+        // An omitted transaction list is unknown, not empty. A partial list lets
+        // readers reapply transactions that were already committed by other apps.
+        let set_transactions = prev_snapshot
+            .filter(|s| s.has_authoritative_header())
+            .map(|s| s.app_txns().clone())
+            .or_else(|| {
+                prev_checksum
+                    .set_transactions
+                    .map(|txns| txns.into_iter().map(|t| (t.app_id.clone(), t)).collect())
+            })
+            .map(|mut txns| {
+                for txn in commit_txns {
+                    txns.insert(txn.app_id.clone(), txn);
+                }
+                let mut sorted: Vec<_> = txns.into_values().collect();
+                sorted.sort_by(|a, b| a.app_id.cmp(&b.app_id));
+                sorted
+            })
+            .filter(|txns| !txns.is_empty());
 
         // Merge domain metadata only when the previous baseline is known. Per PROTOCOL.md,
         // `domainMetadata: None` in a CRC means it was omitted (not empty), so never synthesize
@@ -2824,7 +2821,7 @@ impl PostCommit {
             num_metadata: 1,
             num_protocol: 1,
             in_commit_timestamp_opt: self.data.version_checksum_in_commit_timestamp(),
-            set_transactions: (!set_transactions.is_empty()).then_some(set_transactions),
+            set_transactions,
             domain_metadata,
             metadata: metadata.clone(),
             protocol: protocol.clone(),
@@ -2954,7 +2951,7 @@ impl PostCommit {
             return;
         }
 
-        let checksum = match self.build_incremental_checksum(post_commit_snapshot).await {
+        let mut checksum = match self.build_incremental_checksum(post_commit_snapshot).await {
             Some(c) => c,
             None => {
                 debug!(
@@ -2964,6 +2961,21 @@ impl PostCommit {
                 return;
             }
         };
+
+        // Transaction expiry is time-dependent. Let readers apply retention from the log.
+        if checksum.set_transactions.is_some()
+            && (checksum
+                .metadata
+                .configuration()
+                .contains_key("delta.setTransactionRetentionDuration")
+                || self.table_data.as_ref().is_some_and(|s| {
+                    s.table_properties()
+                        .set_transaction_retention_duration
+                        .is_some()
+                }))
+        {
+            checksum.set_transactions = None;
+        }
 
         let crc_path = checksum_path(self.version);
         let checksum_bytes = match serde_json::to_vec(&checksum) {
