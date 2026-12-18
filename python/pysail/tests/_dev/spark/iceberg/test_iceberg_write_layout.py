@@ -4,28 +4,44 @@
 
 from __future__ import annotations
 
+import json
+import math
+import struct
 from datetime import datetime
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pyspark.sql.functions as F  # noqa: N812
 import pytest
-from pyiceberg.manifest import ManifestContent
+from pyiceberg.avro.file import AvroFile
+from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, read_manifest_list
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import StaticTable
 from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform
-from pyiceberg.types import FixedType, LongType, NestedField, TimestampType, UUIDType
+from pyiceberg.typedef import Record
+from pyiceberg.types import (
+    DoubleType,
+    FixedType,
+    FloatType,
+    IntegerType,
+    LongType,
+    NestedField,
+    TimestampType,
+    UUIDType,
+)
 
 from pysail.testing._dev.spark.steps.iceberg import (
     _current_deletion_vectors,
     _current_snapshot,
     _find_latest_metadata,
     _latest_metadata_path,
+    _pyarrow_input_file,
 )
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.iceberg.utils import (
+    WindowsLocalPyArrowFileIO,
     _current_manifest_entries,
     _local_file_path,
     pyiceberg_file_io_properties,
@@ -478,3 +494,375 @@ def test_iceberg_row_group_sizing_honors_bytes_without_1m_row_cap(spark, tmp_pat
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {ctas_name}")
         spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def _raw_manifest_nan_schema_and_counts(table_path):
+    metadata = _find_latest_metadata(table_path)
+    snapshot = _current_snapshot(metadata)
+    io = WindowsLocalPyArrowFileIO()
+    results = []
+    for manifest in read_manifest_list(_pyarrow_input_file(io, snapshot["manifest-list"])):
+        if manifest.content != ManifestContent.DATA:
+            continue
+        with AvroFile(_pyarrow_input_file(io, manifest.manifest_path), None) as reader:
+            avro_schema = json.loads(reader.header.meta["avro.schema"])
+            entry_fields = [f["name"] for f in avro_schema["fields"]]
+            status_idx = entry_fields.index("status")
+            data_file_idx = entry_fields.index("data_file")
+            data_file_fields = avro_schema["fields"][data_file_idx]["type"]["fields"]
+            nan_idx = next(i for i, f in enumerate(data_file_fields) if f["name"] == "nan_value_counts")
+            nan_field = data_file_fields[nan_idx]
+            assert nan_field["field-id"] == 137
+            item_fields = next(t["items"]["fields"] for t in nan_field["type"] if isinstance(t, dict))
+            assert [(f["name"], f["field-id"]) for f in item_fields] == [("key", 138), ("value", 139)]
+            results.extend(entry[data_file_idx][nan_idx] for entry in reader if entry[status_idx] != 2)
+    return results
+
+
+@pytest.mark.parametrize("format_version", [1, 2, 3])
+def test_file_nan_value_counts_for_top_level_nested_and_edge_values(spark, tmp_path, format_version):
+    name = f"iceberg_nan_counts_v{format_version}"
+    path = tmp_path / name
+    location = escape_sql_string_literal(str(path))
+    spark.sql(
+        f"""
+        CREATE TABLE {name} (
+            id INT,
+            f FLOAT,
+            d DOUBLE,
+            s STRUCT<sf: FLOAT, sd: DOUBLE, si: INT>,
+            arr ARRAY<DOUBLE>,
+            m MAP<STRING, DOUBLE>
+        ) USING iceberg
+        LOCATION '{location}'
+        TBLPROPERTIES ('format-version'='{format_version}')
+        """
+    )
+    try:
+        # 1. Mixed finite, NaN, NULL, NULL parent struct, infinities, and list/map NaNs
+        spark.sql(
+            f"""
+            INSERT INTO {name}
+            SELECT /*+ COALESCE(1) */ * FROM VALUES
+                (1, CAST(1.5 AS FLOAT), CAST(2.5 AS DOUBLE),
+                 named_struct('sf', CAST('NaN' AS FLOAT), 'sd', CAST('-Infinity' AS DOUBLE), 'si', 10),
+                 array(CAST('NaN' AS DOUBLE), CAST(1.0 AS DOUBLE)), map('k', CAST('NaN' AS DOUBLE))),
+                (2, CAST('NaN' AS FLOAT), CAST(NULL AS DOUBLE),
+                 CAST(NULL AS STRUCT<sf: FLOAT, sd: DOUBLE, si: INT>),
+                 array(CAST(2.0 AS DOUBLE)), map('k', CAST(2.0 AS DOUBLE))),
+                (3, CAST(NULL AS FLOAT), CAST('NaN' AS DOUBLE),
+                 named_struct('sf', CAST('NaN' AS FLOAT), 'sd', CAST('Infinity' AS DOUBLE), 'si', 20),
+                 array(CAST('NaN' AS DOUBLE)), map('k', CAST('NaN' AS DOUBLE)))
+            AS t(id, f, d, s, arr, m)
+            """
+        ).collect()
+
+        entries = _current_manifest_entries(path, ManifestContent.DATA)
+        assert len(entries) == 1
+        data_file = entries[0].data_file
+        metadata = _find_latest_metadata(path)
+        fields = metadata["schemas"][-1]["fields"]
+        f_id = next(f["id"] for f in fields if f["name"] == "f")
+        d_id = next(f["id"] for f in fields if f["name"] == "d")
+        s_fields = next(f["type"]["fields"] for f in fields if f["name"] == "s")
+        sf_id = next(f["id"] for f in s_fields if f["name"] == "sf")
+        sd_id = next(f["id"] for f in s_fields if f["name"] == "sd")
+
+        # Top-level and struct-nested float/double fields record NaN counts; non-floats and list/map leaves do not.
+        assert data_file.nan_value_counts == {f_id: 1, d_id: 1, sf_id: 2, sd_id: 0}
+        assert data_file.lower_bounds[f_id] == struct.pack("<f", 1.5)
+        assert data_file.upper_bounds[f_id] == struct.pack("<f", 1.5)
+        assert data_file.lower_bounds[d_id] == struct.pack("<d", 2.5)
+        assert data_file.upper_bounds[d_id] == struct.pack("<d", 2.5)
+        assert sf_id not in (data_file.lower_bounds or {})
+        assert sf_id not in (data_file.upper_bounds or {})
+        assert data_file.lower_bounds[sd_id] == struct.pack("<d", float("-inf"))
+        assert data_file.upper_bounds[sd_id] == struct.pack("<d", float("inf"))
+
+        # Verify raw Avro manifest encoding for field 137 (nan_value_counts).
+        raw_nan_maps = _raw_manifest_nan_schema_and_counts(path)
+        assert raw_nan_maps == [{f_id: 1, d_id: 1, sf_id: 2, sd_id: 0}]
+
+        # Verify metadata tables (.files and .entries) expose nan_value_counts and readable_metrics.
+        for relation in ("files", "entries"):
+            prefix = "data_file." if relation == "entries" else ""
+            row = spark.table(f"{name}.{relation}").select(f"{prefix}nan_value_counts", "readable_metrics").first()
+            assert row[0] == {f_id: 1, d_id: 1, sf_id: 2, sd_id: 0}
+            rm = row.readable_metrics.asDict(recursive=True)
+            assert rm["id"]["nan_value_count"] is None
+            assert rm["f"]["nan_value_count"] == 1
+            assert rm["f"]["lower_bound"] == 1.5
+            assert rm["f"]["upper_bound"] == 1.5
+            assert rm["d"]["nan_value_count"] == 1
+            assert rm["d"]["lower_bound"] == 2.5
+            assert rm["d"]["upper_bound"] == 2.5
+            assert rm["s.sf"]["nan_value_count"] == 2
+            assert rm["s.sf"]["lower_bound"] is None
+            assert rm["s.sf"]["upper_bound"] is None
+            assert rm["s.sd"]["nan_value_count"] == 0
+            assert rm["s.sd"]["lower_bound"] == float("-inf")
+            assert rm["s.sd"]["upper_bound"] == float("inf")
+            assert rm["arr.element"]["nan_value_count"] is None
+            assert rm["m.value"]["nan_value_count"] is None
+
+        # Independent PyIceberg readback succeeds.
+        static_table = StaticTable.from_metadata(
+            _latest_metadata_path(path).as_uri(), properties=pyiceberg_file_io_properties()
+        )
+        assert static_table.scan().to_arrow().num_rows == 3
+
+        # 2. All-NaN, all-NULL, and signed-zero files
+        edge_name = f"{name}_edges"
+        edge_path = tmp_path / edge_name
+        edge_location = escape_sql_string_literal(str(edge_path))
+        spark.sql(
+            f"""
+            CREATE TABLE {edge_name} (f FLOAT, d DOUBLE) USING iceberg
+            LOCATION '{edge_location}'
+            TBLPROPERTIES ('format-version'='{format_version}')
+            """
+        )
+        try:
+            spark.sql(
+                f"INSERT INTO {edge_name} SELECT /*+ COALESCE(1) */ * FROM VALUES "
+                "(CAST('NaN' AS FLOAT), CAST('NaN' AS DOUBLE)), "
+                "(CAST('NaN' AS FLOAT), CAST('NaN' AS DOUBLE)) AS t(f, d)"
+            ).collect()
+            spark.sql(
+                f"INSERT INTO {edge_name} SELECT /*+ COALESCE(1) */ * FROM VALUES "
+                "(CAST(NULL AS FLOAT), CAST(NULL AS DOUBLE)), "
+                "(CAST(NULL AS FLOAT), CAST(NULL AS DOUBLE)) AS t(f, d)"
+            ).collect()
+            spark.createDataFrame([(0.0, 0.0), (-0.0, -0.0)], "f FLOAT, d DOUBLE").coalesce(1).write.format(
+                "iceberg"
+            ).mode("append").save(edge_path.as_uri())
+
+            edge_entries = _current_manifest_entries(edge_path, ManifestContent.DATA)
+            assert len(edge_entries) == 3
+            by_kind = {}
+            for entry in edge_entries:
+                df = entry.data_file
+                if df.null_value_counts == {1: 2, 2: 2}:
+                    by_kind["all_null"] = df
+                elif df.nan_value_counts == {1: 2, 2: 2}:
+                    by_kind["all_nan"] = df
+                else:
+                    by_kind["signed_zero"] = df
+            assert set(by_kind) == {"all_null", "all_nan", "signed_zero"}
+
+            # All-NULL records explicit 0 NaNs and omits bounds.
+            assert by_kind["all_null"].nan_value_counts == {1: 0, 2: 0}
+            assert not by_kind["all_null"].lower_bounds
+            assert not by_kind["all_null"].upper_bounds
+
+            # All-NaN records 2 NaNs and omits bounds (NaN is forbidden in bounds).
+            assert by_kind["all_nan"].nan_value_counts == {1: 2, 2: 2}
+            assert not by_kind["all_nan"].lower_bounds
+            assert not by_kind["all_nan"].upper_bounds
+
+            # Signed zero preserves -0.0 <= +0.0 total order in bounds.
+            assert by_kind["signed_zero"].nan_value_counts == {1: 0, 2: 0}
+            assert by_kind["signed_zero"].lower_bounds[1] == struct.pack("<f", -0.0)
+            assert by_kind["signed_zero"].upper_bounds[1] == struct.pack("<f", 0.0)
+            assert by_kind["signed_zero"].lower_bounds[2] == struct.pack("<d", -0.0)
+            assert by_kind["signed_zero"].upper_bounds[2] == struct.pack("<d", 0.0)
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {edge_name}")
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("mode", ["none", "counts", "truncate(4)", "full"])
+def test_file_nan_value_counts_respect_metrics_modes(spark, tmp_path, mode):
+    name = f"iceberg_nan_mode_{mode.replace('(', '_').replace(')', '')}"
+    path = tmp_path / name
+    location = escape_sql_string_literal(str(path))
+    spark.sql(
+        f"""
+        CREATE TABLE {name} (
+            f_default FLOAT,
+            f_counts FLOAT,
+            d_full DOUBLE,
+            s STRUCT<sd_none: DOUBLE, sd_counts: DOUBLE>
+        ) USING iceberg
+        LOCATION '{location}'
+        TBLPROPERTIES (
+            'write.metadata.metrics.default'='{mode}',
+            'write.metadata.metrics.column.f_counts'='counts',
+            'write.metadata.metrics.column.d_full'='full',
+            'write.metadata.metrics.column.s.sd_none'='none',
+            'write.metadata.metrics.column.s.sd_counts'='counts'
+        )
+        """
+    )
+    try:
+        spark.sql(
+            f"""
+            INSERT INTO {name}
+            SELECT /*+ COALESCE(1) */ * FROM VALUES
+                (CAST('NaN' AS FLOAT), CAST('NaN' AS FLOAT), CAST(1.0 AS DOUBLE),
+                 named_struct('sd_none', CAST('NaN' AS DOUBLE), 'sd_counts', CAST('NaN' AS DOUBLE))),
+                (CAST(2.0 AS FLOAT), CAST(3.0 AS FLOAT), CAST(4.0 AS DOUBLE),
+                 named_struct('sd_none', CAST(5.0 AS DOUBLE), 'sd_counts', CAST(6.0 AS DOUBLE)))
+            AS t(f_default, f_counts, d_full, s)
+            """
+        ).collect()
+
+        entries = _current_manifest_entries(path, ManifestContent.DATA)
+        assert len(entries) == 1
+        df = entries[0].data_file
+        metadata = _find_latest_metadata(path)
+        fields = metadata["schemas"][-1]["fields"]
+        f_default_id = next(f["id"] for f in fields if f["name"] == "f_default")
+        f_counts_id = next(f["id"] for f in fields if f["name"] == "f_counts")
+        d_full_id = next(f["id"] for f in fields if f["name"] == "d_full")
+        s_fields = next(f["type"]["fields"] for f in fields if f["name"] == "s")
+        sd_none_id = next(f["id"] for f in s_fields if f["name"] == "sd_none")
+        sd_counts_id = next(f["id"] for f in s_fields if f["name"] == "sd_counts")
+
+        expected_nan = {f_counts_id: 1, d_full_id: 0, sd_counts_id: 1}
+        if mode != "none":
+            expected_nan[f_default_id] = 1
+        assert df.nan_value_counts == expected_nan
+        assert sd_none_id not in (df.nan_value_counts or {})
+
+        expected_bound_ids = {d_full_id}
+        if mode in {"truncate(4)", "full"}:
+            expected_bound_ids.add(f_default_id)
+        assert set(df.lower_bounds or {}) == expected_bound_ids
+        assert set(df.upper_bounds or {}) == expected_bound_ids
+
+        # Unknown (mode=none) stays NULL in readable_metrics while zero stays 0.
+        rm = spark.table(f"{name}.files").select("readable_metrics").first().readable_metrics.asDict(recursive=True)
+        assert rm["s.sd_none"]["nan_value_count"] is None
+        assert rm["s.sd_counts"]["nan_value_count"] == 1
+        assert rm["d_full"]["nan_value_count"] == 0
+        assert rm["f_default"]["nan_value_count"] == (None if mode == "none" else 1)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_dml_and_rewrite_data_files_populate_nan_value_counts(spark, tmp_path, sql_catalog):
+    name = "iceberg_nan_dml_rewrite"
+    identifier = f"default.{name}"
+    table = sql_catalog.create_table(
+        identifier,
+        Schema(
+            NestedField(1, "id", IntegerType()),
+            NestedField(2, "f", FloatType()),
+            NestedField(3, "d", DoubleType()),
+        ),
+        properties={"format-version": "2"},
+    )
+    try:
+        # Append an older file with NO nan_value_counts recorded.
+        old_path = tmp_path / "legacy_no_nan.parquet"
+        arrow_schema = pa.schema(
+            [
+                pa.field("id", pa.int32(), metadata={b"PARQUET:field_id": b"1"}),
+                pa.field("f", pa.float32(), metadata={b"PARQUET:field_id": b"2"}),
+                pa.field("d", pa.float64(), metadata={b"PARQUET:field_id": b"3"}),
+            ]
+        )
+        pq.write_table(
+            pa.Table.from_arrays(
+                [
+                    pa.array([1, 2], pa.int32()),
+                    pa.array([1.0, 2.0], pa.float32()),
+                    pa.array([10.0, 20.0], pa.float64()),
+                ],
+                schema=arrow_schema,
+            ),
+            old_path,
+        )
+        with table.transaction() as tx, tx.update_snapshot().fast_append() as append:
+            append.append_data_file(
+                DataFile.from_args(
+                    content=DataFileContent.DATA,
+                    file_path=old_path.as_uri(),
+                    file_format=FileFormat.PARQUET,
+                    partition=Record(),
+                    record_count=2,
+                    file_size_in_bytes=old_path.stat().st_size,
+                    spec_id=table.spec().spec_id,
+                    value_counts={1: 2, 2: 2, 3: 2},
+                    null_value_counts={1: 0, 2: 0, 3: 0},
+                    lower_bounds={
+                        1: struct.pack("<i", 1),
+                        2: struct.pack("<f", 1.0),
+                        3: struct.pack("<d", 10.0),
+                    },
+                    upper_bounds={
+                        1: struct.pack("<i", 2),
+                        2: struct.pack("<f", 2.0),
+                        3: struct.pack("<d", 20.0),
+                    },
+                )
+            )
+
+        location = escape_sql_string_literal(table.location())
+        spark.sql(f"CREATE TABLE {name} USING iceberg LOCATION '{location}'")
+
+        # Append a Sail file with a NaN value and verify old vs new file metrics remain distinguishable.
+        spark.sql(
+            f"INSERT INTO {name} SELECT /*+ COALESCE(1) */ * FROM VALUES "
+            "(3, CAST('NaN' AS FLOAT), CAST(30.0 AS DOUBLE)), "
+            "(4, CAST(4.0 AS FLOAT), CAST('NaN' AS DOUBLE)) AS t(id, f, d)"
+        ).collect()
+        file_rows = (
+            spark.table(f"{name}.files")
+            .select(
+                "file_path",
+                "nan_value_counts",
+                "readable_metrics.f.nan_value_count",
+                "readable_metrics.d.nan_value_count",
+            )
+            .collect()
+        )
+        assert len(file_rows) == 2
+        old_row = next(r for r in file_rows if r.file_path.endswith("legacy_no_nan.parquet"))
+        new_row = next(r for r in file_rows if not r.file_path.endswith("legacy_no_nan.parquet"))
+        assert old_row.nan_value_counts is None
+        assert old_row[2] is None
+        assert old_row[3] is None
+        assert new_row.nan_value_counts == {2: 1, 3: 1}
+        assert new_row[2] == 1
+        assert new_row[3] == 1
+
+        # Copy-on-write UPDATE rewrites affected files with accurate nan_value_counts.
+        spark.sql(f"UPDATE {name} SET f = CAST(5.0 AS FLOAT) WHERE id = 3").collect()
+        updated_rows = spark.table(f"{name}.files").select("nan_value_counts", "record_count").collect()
+        assert any(r.nan_value_counts == {2: 0, 3: 1} for r in updated_rows)
+
+        # rewrite_data_files backfills nan_value_counts for the compacted legacy + new files.
+        spark.sql(
+            f"CALL system.rewrite_data_files(table => '{name}', options => map('min-input-files', '1'))"
+        ).collect()
+        compacted_entries = _current_manifest_entries(_local_file_path(table.location()), ManifestContent.DATA)
+        assert len(compacted_entries) == 1
+        assert compacted_entries[0].data_file.nan_value_counts == {2: 0, 3: 1}
+        assert compacted_entries[0].data_file.lower_bounds[2] == struct.pack("<f", 1.0)
+        assert compacted_entries[0].data_file.upper_bounds[2] == struct.pack("<f", 5.0)
+        assert compacted_entries[0].data_file.lower_bounds[3] == struct.pack("<d", 10.0)
+        assert compacted_entries[0].data_file.upper_bounds[3] == struct.pack("<d", 30.0)
+
+        # Copy-on-write DELETE WHERE d < 100 preserves the NaN row (NaN < 100 is false).
+        spark.sql(f"DELETE FROM {name} WHERE d < CAST(100.0 AS DOUBLE)").collect()
+        remaining = spark.sql(f"SELECT id, f, d FROM {name}").collect()
+        assert len(remaining) == 1
+        assert remaining[0].id == 4
+        assert remaining[0].f == 4.0
+        assert math.isnan(remaining[0].d)
+        after_delete = _current_manifest_entries(_local_file_path(table.location()), ManifestContent.DATA)
+        assert len(after_delete) == 1
+        assert after_delete[0].data_file.nan_value_counts == {2: 0, 3: 1}
+        assert 3 not in (after_delete[0].data_file.lower_bounds or {})
+        assert 3 not in (after_delete[0].data_file.upper_bounds or {})
+
+        # Copy-on-write DELETE on a NaN-free Sail file removes the file via metadata when all rows match.
+        spark.sql(f"DELETE FROM {name} WHERE f < CAST(10.0 AS FLOAT)").collect()
+        assert spark.table(name).collect() == []
+        assert _current_manifest_entries(_local_file_path(table.location()), ManifestContent.DATA) == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+        sql_catalog.drop_table(identifier)
