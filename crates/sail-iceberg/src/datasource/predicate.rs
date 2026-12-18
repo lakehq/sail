@@ -165,7 +165,7 @@ impl Predicate {
                         _ => Self::Unknown,
                     };
                 }
-                let Ok(value) = predicate_scalar_to_literal(scalar, &field.field_type) else {
+                let Ok(value) = predicate_scalar_to_literal(scalar, &field.field_type, op) else {
                     return Self::Unknown;
                 };
                 let operation = match op {
@@ -518,6 +518,16 @@ fn source_field<'a>(
                     Type::Primitive(PrimitiveType::String),
                     DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
                 ) => Some(field),
+                (Type::Primitive(PrimitiveType::Int), DataType::Decimal128(precision, scale))
+                    if *scale >= 0
+                        && i16::from(*precision) - i16::from(*scale) >= 10
+                        && matches!(
+                            cast.expr.as_ref(),
+                            Expr::Column(_) | Expr::ScalarFunction(_)
+                        ) =>
+                {
+                    Some(field)
+                }
                 (Type::Primitive(PrimitiveType::Int), DataType::Int64 | DataType::Float64)
                 | (Type::Primitive(PrimitiveType::Float), DataType::Float64) => Some(field),
                 (
@@ -548,10 +558,13 @@ fn source_field<'a>(
 }
 
 /// Convert a predicate literal scalar to the column's Iceberg primitive type,
-/// allowing exact narrowing of values produced by lossless widening casts.
+/// preserving the comparison after a lossless widening cast. For integer
+/// columns, `i < x` and `i >= x` use ceil(x), while `i > x` and `i <= x`
+/// use floor(x). Equality still requires an integral literal.
 fn predicate_scalar_to_literal(
     scalar: &ScalarValue,
     iceberg_type: &Type,
+    op: Operator,
 ) -> Result<PrimitiveLiteral, String> {
     if let Ok(literal) = scalar_to_primitive_literal(scalar, iceberg_type) {
         return Ok(literal);
@@ -563,14 +576,38 @@ fn predicate_scalar_to_literal(
                 .map_err(|_| format!("Int64 literal {value} overflows Iceberg int"))
         }
         (Type::Primitive(PrimitiveType::Int), ScalarValue::Float64(Some(value))) => {
-            let narrowed = *value as i32;
-            if f64::from(narrowed).to_bits() == value.to_bits() {
+            let bound = match op {
+                Operator::Lt | Operator::GtEq => value.ceil(),
+                Operator::Gt | Operator::LtEq => value.floor(),
+                _ => *value,
+            };
+            let narrowed = bound as i32;
+            if f64::from(narrowed) == bound {
                 Ok(PrimitiveLiteral::Int(narrowed))
             } else {
                 Err(format!(
                     "Float64 literal {value} cannot be represented exactly as Iceberg int"
                 ))
             }
+        }
+        (Type::Primitive(PrimitiveType::Int), ScalarValue::Decimal128(Some(value), _, scale)) => {
+            let factor = u32::try_from(*scale)
+                .ok()
+                .and_then(|scale| 10i128.checked_pow(scale))
+                .ok_or_else(|| format!("Invalid decimal scale {scale}"))?;
+            let floor = value.div_euclid(factor);
+            let bound = if value.rem_euclid(factor) == 0 {
+                floor
+            } else {
+                match op {
+                    Operator::Lt | Operator::GtEq => floor + 1,
+                    Operator::Gt | Operator::LtEq => floor,
+                    _ => return Err("Decimal literal is not integral".to_string()),
+                }
+            };
+            i32::try_from(bound)
+                .map(PrimitiveLiteral::Int)
+                .map_err(|_| format!("Decimal bound {bound} overflows Iceberg int"))
         }
         (Type::Primitive(PrimitiveType::Float), ScalarValue::Float64(Some(value))) => {
             if value.is_nan() {
@@ -1624,14 +1661,38 @@ mod tests {
                 Predicate::new(&schema, &col("i").eq(lit(value))),
             );
         }
-        for value in [
-            1.5,
-            f64::from(i32::MAX) + 1.0,
-            f64::NAN,
-            f64::INFINITY,
-            -0.0,
-        ] {
+        for value in [1.5, f64::from(i32::MAX) + 1.0, f64::NAN, f64::INFINITY] {
             assert!(!Predicate::new(&schema, &widened.clone().eq(lit(value))).supported());
+        }
+
+        assert_eq!(
+            Predicate::new(&schema, &widened.clone().eq(lit(-0.0f64))),
+            Predicate::new(&schema, &col("i").eq(lit(0))),
+        );
+
+        let decimal = cast(col("i"), DataType::Decimal128(11, 1));
+        let fraction = lit(ScalarValue::Decimal128(Some(-15), 11, 1));
+        for (op, bound) in [
+            (Operator::Lt, -1),
+            (Operator::GtEq, -1),
+            (Operator::Gt, -2),
+            (Operator::LtEq, -2),
+        ] {
+            let comparison = |left: Expr, right: Expr| {
+                Predicate::new(
+                    &schema,
+                    &Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right))),
+                )
+            };
+            let expected = comparison(col("i"), lit(bound));
+            assert_eq!(comparison(widened.clone(), lit(-1.5f64)), expected);
+            assert_eq!(comparison(decimal.clone(), fraction.clone()), expected);
+        }
+        assert!(!Predicate::new(&schema, &decimal.eq(fraction.clone())).supported());
+        for target in [DataType::Float32, DataType::Decimal128(10, 1)] {
+            assert!(
+                !Predicate::new(&schema, &cast(col("i"), target).lt(fraction.clone())).supported()
+            );
         }
 
         // Exact Float -> Float64 narrowing succeeds; lossy value returns Unknown.

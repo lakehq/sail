@@ -100,14 +100,25 @@ def test_iceberg_predicate_overwrite_rewrites_only_candidate_partition(spark, tm
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 
-def test_iceberg_predicate_overwrite_widened_int(spark, tmp_path):
+@pytest.mark.parametrize(
+    ("condition", "remaining"),
+    [
+        ("id = 1.0D", [-2, -1, 0, 2]),
+        ("id = -0.0D", [-2, -1, 1, 2]),
+        ("id < 1.5D", [2]),
+        ("-1.5D <= id", [-2]),
+        ("id > -1.5", [-2]),
+        ("id <= -1.5", [-1, 0, 1, 2]),
+    ],
+)
+def test_iceberg_predicate_overwrite_widened_int(spark, tmp_path, condition, remaining):
     table = "iceberg_predicate_overwrite_int"
     location = escape_sql_string_literal(str(tmp_path / table))
     spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg PARTITIONED BY (id) LOCATION '{location}'")
     try:
-        spark.sql(f"INSERT INTO {table} VALUES (1), (2), (NULL)")
-        spark.sql("SELECT 3 AS id").writeTo(table).overwrite(F.col("id") == 1.0)
-        assert [row.id for row in spark.table(table).orderBy("id").collect()] == [None, 2, 3]
+        spark.sql("VALUES (-2), (-1), (0), (1), (2), (NULL) AS data(id)").writeTo(table).append()
+        spark.sql("SELECT 3 AS id").writeTo(table).overwrite(F.expr(condition))
+        assert [row.id for row in spark.table(table).orderBy("id").collect()] == [None, *remaining, 3]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
