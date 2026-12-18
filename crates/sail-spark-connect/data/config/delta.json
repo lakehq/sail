@@ -4,6 +4,11 @@
     "doc": "Optional user-defined metadata to include in Delta commitInfo."
   },
   {
+    "key": "spark.databricks.delta.identityColumn.allowSyncIdentityToLowerHighWaterMark.enabled",
+    "doc": "Allow ALTER TABLE ALTER COLUMN SYNC IDENTITY to lower an identity column high water mark.",
+    "defaultValue": "false"
+  },
+  {
     "key": "spark.databricks.delta.optimize.maxDeletedRowsRatio",
     "doc": "OPTIMIZE rewrites files whose deleted-row ratio exceeds this threshold.",
     "defaultValue": "0.05"

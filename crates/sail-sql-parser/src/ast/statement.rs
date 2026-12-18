@@ -27,8 +27,9 @@ use crate::ast::keywords::{
     Merge, Name, Namespace, Namespaces, No, Noscan, Not, Null, On, Optimize, Options, Or,
     Outputformat, Overwrite, Partition, Partitioned, Partitions, Properties, Purge, Recover,
     Refresh, Rename, Reorg, Replace, Reset, Restore, Restrict, Retain, Row, Run, Schema, Schemas,
-    Serde, Serdeproperties, Set, Shallow, Show, Sorted, Source, Start, Statistics, Stored, System,
-    Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate,
+    Serde, Serdeproperties, Set, Shallow, Show, Sorted, Source, Start, Statistics, Stored, Sync,
+    System, Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To,
+    Truncate,
     Type, Uncache, Unset, Update, Use, User, Using, Vacuum, Values, Verbose, View, Views, When,
     With, Zone, Zorder,
 };
@@ -1113,7 +1114,7 @@ pub enum AlterTableOperation {
     },
     AlterColumn {
         alter: Either<Alter, Change>,
-        column: Column,
+        column: Option<Column>,
         name: ObjectName,
         #[parser(function = |(e, d), o| compose((e, d), o))]
         operation: AlterColumnOperation,
@@ -1205,6 +1206,7 @@ pub enum AlterColumnOperation {
     Position(ColumnPosition),
     SetDefault(Set, Default, #[parser(function = |(e, _), _| e)] Expr),
     DropDefault(Drop, Default),
+    SyncIdentity(Sync, Identity),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]

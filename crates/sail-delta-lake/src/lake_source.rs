@@ -735,6 +735,19 @@ impl LakeSource for DeltaLakeSource {
                 )
                 .await
             }
+            LakeSourceAlterTableOperation::SyncIdentity {
+                column_path,
+                case_sensitive,
+            } => {
+                return crate::ddl::sync_identity(
+                    ctx,
+                    path,
+                    lakehouse_table.as_ref(),
+                    &column_path,
+                    case_sensitive,
+                )
+                .await;
+            }
         }?;
         Ok(
             sail_common_datafusion::lakesource::LakeSourceAlterTableResult {

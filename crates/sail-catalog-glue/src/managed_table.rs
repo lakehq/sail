@@ -235,7 +235,7 @@ pub(crate) fn apply_alter_table_options(
                 "CHECK constraints are handled by lake sources".to_string(),
             ));
         }
-        AlterTableOptions::ClusterBy { .. } => {}
+        AlterTableOptions::ClusterBy { .. } | AlterTableOptions::SyncIdentity { .. } => {}
     }
     Ok(parameters)
 }

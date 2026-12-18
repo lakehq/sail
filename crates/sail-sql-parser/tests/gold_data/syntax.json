@@ -100,6 +100,16 @@
                         "nonTerminal": "Keyword(Default)"
                       }
                     ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Sync)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Identity)"
+                      }
+                    ]
                   }
                 ]
               }
@@ -405,7 +415,7 @@
                         "nonTerminal": "Either(Keyword(Alter), Keyword(Change))"
                       },
                       {
-                        "nonTerminal": "Keyword(Column)"
+                        "nonTerminal": "Option(Keyword(Column))"
                       },
                       {
                         "nonTerminal": "ObjectName"
@@ -6652,6 +6662,14 @@
               }
             },
             {
+              "name": "Keyword(Sync)",
+              "node": {
+                "terminal": {
+                  "keyword": "SYNC"
+                }
+              }
+            },
+            {
               "name": "Keyword(System)",
               "node": {
                 "terminal": {
@@ -8177,6 +8195,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Keyword(Both)"
+                }
+              }
+            },
+            {
+              "name": "Option(Keyword(Column))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Keyword(Column)"
                 }
               }
             },

@@ -1287,8 +1287,12 @@ fn apply_identity_high_water_marks(
         return Ok(actions);
     }
 
-    let (updated_schema, changed) =
-        update_identity_high_water_marks_in_schema(schema, &identity_columns, &candidates)?;
+    let (updated_schema, changed) = update_identity_high_water_marks_in_schema(
+        schema,
+        &identity_columns,
+        &candidates,
+        false,
+    )?;
     if !changed {
         return Ok(actions);
     }
@@ -1434,7 +1438,7 @@ pub(crate) fn merge_identity_high_water_marks(
         })
         .collect();
     let (schema, changed) =
-        update_identity_high_water_marks_in_schema(schema, &identities, &candidates)?;
+        update_identity_high_water_marks_in_schema(schema, &identities, &candidates, false)?;
     if changed {
         Ok(incoming.clone().with_schema(&schema)?)
     } else {
@@ -1442,10 +1446,25 @@ pub(crate) fn merge_identity_high_water_marks(
     }
 }
 
+pub(crate) fn sync_identity_high_water_mark_in_schema(
+    schema: StructType,
+    column_name: &str,
+    candidate: Option<i64>,
+    allow_lowering: bool,
+) -> Result<(StructType, bool)> {
+    let Some(candidate) = candidate else {
+        return Ok((schema, false));
+    };
+    let identities = collect_identity_columns_for_commit(&schema)?;
+    let candidates = HashMap::from([(column_name.to_string(), candidate)]);
+    update_identity_high_water_marks_in_schema(schema, &identities, &candidates, allow_lowering)
+}
+
 fn update_identity_high_water_marks_in_schema(
     schema: StructType,
     identity_columns: &[IdentityColumnCommitInfo],
     candidates: &HashMap<String, i64>,
+    allow_lowering: bool,
 ) -> Result<(StructType, bool)> {
     let identity_by_name = identity_columns
         .iter()
@@ -1465,9 +1484,9 @@ fn update_identity_high_water_marks_in_schema(
                 identity_value_is_before_start(candidate, identity.start, identity.step);
             let rounded = round_identity_high_water_mark(identity.start, identity.step, candidate)?;
             let new_high_water_mark = match identity.high_water_mark {
-                Some(old) if identity.step > 0 => old.max(rounded),
-                Some(old) => old.min(rounded),
-                None => rounded,
+                Some(old) if !allow_lowering && identity.step > 0 => old.max(rounded),
+                Some(old) if !allow_lowering => old.min(rounded),
+                _ => rounded,
             };
             let old_bad = identity.high_water_mark.is_some_and(|old| {
                 identity_value_is_before_start(old, identity.start, identity.step)
@@ -1661,6 +1680,130 @@ mod identity_tests {
         ] {
             assert!(round_identity_high_water_mark(start, step, value).is_err());
         }
+    }
+
+    #[test]
+    fn sync_identity_high_water_mark_matches_delta_spark() -> Result<()> {
+        use crate::spec::{DataType, MetadataValue, StructField, StructType};
+
+        let make_schema = |start: i64, step: i64, allow_explicit: bool, hwm: Option<i64>| {
+            let mut metadata = HashMap::from([
+                (
+                    ColumnMetadataKey::IdentityStart.as_ref().to_string(),
+                    MetadataValue::Number(start),
+                ),
+                (
+                    ColumnMetadataKey::IdentityStep.as_ref().to_string(),
+                    MetadataValue::Number(step),
+                ),
+                (
+                    ColumnMetadataKey::IdentityAllowExplicitInsert
+                        .as_ref()
+                        .to_string(),
+                    MetadataValue::Boolean(allow_explicit),
+                ),
+            ]);
+            if let Some(hwm) = hwm {
+                metadata.insert(
+                    ColumnMetadataKey::IdentityHighWaterMark
+                        .as_ref()
+                        .to_string(),
+                    MetadataValue::Number(hwm),
+                );
+            }
+            StructType::try_new([StructField {
+                name: "id".to_string(),
+                data_type: DataType::LONG,
+                nullable: true,
+                metadata,
+            }])
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+        };
+
+        type SyncCase = (i64, i64, Option<i64>, Option<i64>, Option<i64>);
+
+        for allow_explicit in [false, true] {
+            for allow_lowering in [false, true] {
+                let cases: &[SyncCase] = &[
+                    // Empty / null candidate leaves watermark unchanged.
+                    (1, 3, None, None, None),
+                    (1, 3, Some(4), None, Some(4)),
+                    // existing = None, positive step
+                    (1, 3, None, Some(2), Some(4)),
+                    (1, 3, None, Some(0), None),
+                    (1, 3, None, Some(1), Some(1)),
+                    (1, 3, None, Some(7), Some(7)),
+                    // existing = None, negative step
+                    (1, -3, None, Some(-1), Some(-2)),
+                    (1, -3, None, Some(2), None),
+                    (1, -3, None, Some(1), Some(1)),
+                    (1, -3, None, Some(-5), Some(-5)),
+                    // existing = Some, positive step
+                    (1, 3, Some(4), Some(5), Some(7)),
+                    (1, 3, Some(4), Some(0), Some(4)),
+                    (1, 3, Some(-5), Some(-2), Some(-2)),
+                    (1, 3, Some(-5), Some(0), Some(1)),
+                    (
+                        1,
+                        3,
+                        Some(-5),
+                        Some(-9),
+                        if allow_lowering { Some(-8) } else { Some(-5) },
+                    ),
+                    (
+                        1,
+                        3,
+                        Some(4),
+                        Some(1),
+                        if allow_lowering { Some(1) } else { Some(4) },
+                    ),
+                    (1, 3, Some(4), Some(7), Some(7)),
+                    // existing = Some, negative step
+                    (1, -3, Some(-2), Some(-3), Some(-5)),
+                    (1, -3, Some(-2), Some(2), Some(-2)),
+                    (1, -3, Some(7), Some(4), Some(4)),
+                    (1, -3, Some(7), Some(6), Some(4)),
+                    (
+                        1,
+                        -3,
+                        Some(7),
+                        Some(11),
+                        if allow_lowering { Some(10) } else { Some(7) },
+                    ),
+                    (
+                        1,
+                        -3,
+                        Some(-2),
+                        Some(1),
+                        if allow_lowering { Some(1) } else { Some(-2) },
+                    ),
+                    (1, -3, Some(-2), Some(-5), Some(-5)),
+                ];
+                for &(start, step, existing, candidate, expected) in cases {
+                    let schema = make_schema(start, step, allow_explicit, existing)?;
+                    let (updated, _) = sync_identity_high_water_mark_in_schema(
+                        schema,
+                        "id",
+                        candidate,
+                        allow_lowering,
+                    )?;
+                    let actual = updated
+                        .field("id")
+                        .and_then(|f| metadata_i64(f, &ColumnMetadataKey::IdentityHighWaterMark));
+                    assert_eq!(
+                        actual, expected,
+                        "start={start}, step={step}, existing={existing:?}, candidate={candidate:?}, allow_lowering={allow_lowering}"
+                    );
+                }
+            }
+        }
+
+        // Overflow on rounding fails cleanly.
+        let schema = make_schema(1, 10, true, None)?;
+        assert!(
+            sync_identity_high_water_mark_in_schema(schema, "id", Some(i64::MAX), false).is_err()
+        );
+        Ok(())
     }
 }
 

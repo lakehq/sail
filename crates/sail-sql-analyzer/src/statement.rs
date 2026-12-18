@@ -3071,6 +3071,13 @@ fn from_ast_alter_table_operation(
             name: from_ast_object_name(name)?,
             default: None,
         }),
+        AlterTableOperation::AlterColumn {
+            name,
+            operation: AlterColumnOperation::SyncIdentity(_, _),
+            ..
+        } => Ok(spec::AlterTableOperation::SyncIdentity {
+            name: from_ast_object_name(name)?,
+        }),
         AlterTableOperation::AddConstraint {
             name, expression, ..
         } => {

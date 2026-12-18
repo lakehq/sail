@@ -189,6 +189,14 @@ impl WinningCommitSummary {
             .and_then(|info| info.is_blind_append)
             .unwrap_or(false)
     }
+
+    pub fn is_identity_only_metadata_update(&self) -> bool {
+        self.commit_info
+            .as_ref()
+            .and_then(|info| info.tags.as_ref())
+            .and_then(|tags| tags.get(super::IDENTITY_COMMITINFO_TAG))
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    }
 }
 
 /// Pre-resolved read scope compiled once per transaction before checking one or more
@@ -364,10 +372,15 @@ impl<'a> PreparedConflictChecker<'a> {
         &self,
         winning: &WinningCommitSummary,
     ) -> Result<(), CommitConflictError> {
-        // Any metadata update in a winning commit conflicts with concurrent transactions
-        // (including when both transactions update metadata, e.g. identity high-water marks).
         if winning.has_metadata_updates() {
-            return Err(CommitConflictError::MetadataChanged);
+            // Match Delta Spark ConflictChecker.checkNoMetadataUpdates: a winning commit that
+            // only updates IDENTITY high water marks does not conflict with a concurrent
+            // transaction that performs no metadata update.
+            let tolerate_identity_only =
+                winning.is_identity_only_metadata_update() && !self.metadata_changed;
+            if !tolerate_identity_only {
+                return Err(CommitConflictError::MetadataChanged);
+            }
         }
         Ok(())
     }
@@ -1168,5 +1181,86 @@ mod tests {
             checker.check_winning_commit(&concurrent_append),
             Err(CommitConflictError::ConcurrentAppend)
         ));
+    }
+
+    #[tokio::test]
+    async fn sync_identity_conflict_rules() {
+        let base_add = test_add("base.parquet", None, true);
+        let snapshot =
+            create_test_snapshot(vec![], IsolationLevel::Serializable, vec![base_add.clone()])
+                .await;
+        let sync_op = DeltaOperation::AlterColumn {
+            column: serde_json::json!({"name": "id"}),
+            position: None,
+        };
+        let sync_actions = vec![CommitAction::Metadata(snapshot.metadata().clone())];
+        let sync_scope = CommitReadScope::WholeTable;
+        let sync_checker =
+            PreparedConflictChecker::new(&snapshot, &sync_actions, &sync_scope, Some(&sync_op));
+
+        // Concurrent append conflicts with SYNC IDENTITY.
+        let win_append = winning_summary(
+            vec![Action::Add(test_add("new.parquet", None, true))],
+            true,
+        );
+        assert!(matches!(
+            sync_checker.check_winning_commit(&win_append),
+            Err(CommitConflictError::ConcurrentAppend)
+        ));
+
+        // Concurrent delete conflicts with SYNC IDENTITY.
+        let win_delete = winning_summary(
+            vec![Action::Remove(Remove {
+                path: base_add.path.clone(),
+                data_change: true,
+                deletion_timestamp: Some(1),
+                extended_file_metadata: Some(true),
+                partition_values: Some(HashMap::new()),
+                size: Some(base_add.size),
+                stats: None,
+                tags: None,
+                deletion_vector: None,
+                base_row_id: None,
+                default_row_commit_version: None,
+            })],
+            false,
+        );
+        assert!(matches!(
+            sync_checker.check_winning_commit(&win_delete),
+            Err(CommitConflictError::ConcurrentDeleteRead)
+        ));
+
+        // Winning SYNC IDENTITY (tagged identity-only metadata update) conflicts with another
+        // metadata-updating transaction, but does NOT conflict with a concurrent non-metadata append.
+        let win_sync = WinningCommitSummary {
+            actions: vec![Action::Metadata(snapshot.metadata().clone())],
+            commit_info: Some(CommitInfo {
+                is_blind_append: Some(false),
+                tags: Some(HashMap::from([(
+                    super::super::IDENTITY_COMMITINFO_TAG.to_string(),
+                    "true".to_string(),
+                )])),
+                ..Default::default()
+            }),
+        };
+        assert!(matches!(
+            sync_checker.check_winning_commit(&win_sync),
+            Err(CommitConflictError::MetadataChanged)
+        ));
+
+        let append_op = DeltaOperation::Write {
+            mode: SaveMode::Append,
+            partition_by: None,
+            predicate: None,
+            overwrite_scope: None,
+        };
+        let append_actions = vec![CommitAction::Add(test_add("explicit.parquet", None, true))];
+        let append_checker = PreparedConflictChecker::new(
+            &snapshot,
+            &append_actions,
+            &CommitReadScope::None,
+            Some(&append_op),
+        );
+        assert!(append_checker.check_winning_commit(&win_sync).is_ok());
     }
 }

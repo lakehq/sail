@@ -17,6 +17,282 @@ use crate::table::{
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 
+pub(crate) async fn sync_identity(
+    ctx: &TaskContext,
+    path: &str,
+    lakehouse: Option<&LakehouseExecutionContext>,
+    column_path: &[String],
+    case_sensitive: bool,
+) -> Result<sail_common_datafusion::lakesource::LakeSourceAlterTableResult> {
+    use datafusion::arrow::datatypes::Schema as ArrowSchema;
+
+    use crate::spec::{ColumnMetadataKey, DataType, MetadataValue, PrimitiveType, StructType};
+
+    if column_path.is_empty() {
+        return plan_err!("ALTER COLUMN SYNC IDENTITY requires a column name");
+    }
+    if column_path.len() > 1 {
+        return plan_err!(
+            "IDENTITY column cannot be a nested column: '{}'",
+            column_path.join(".")
+        );
+    }
+
+    let table = open_table_with_files(ctx, path, lakehouse, true).await?;
+    let snapshot = table
+        .snapshot()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .clone();
+    if resolved_delta_catalog_context(lakehouse).is_none() {
+        crate::lake_source::ensure_not_catalog_managed_delta(
+            &snapshot,
+            "ALTER TABLE ALTER COLUMN SYNC IDENTITY",
+        )?;
+    }
+    snapshot
+        .ensure_data_read_supported()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    crate::transaction::PROTOCOL
+        .can_write_to_protocol(snapshot.protocol())
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+    let current_kernel = StructType::try_from(snapshot.schema())
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let target_name = &column_path[0];
+    let matches: Vec<_> = current_kernel
+        .fields()
+        .filter(|field| {
+            if case_sensitive {
+                field.name() == target_name
+            } else {
+                field.name().eq_ignore_ascii_case(target_name)
+            }
+        })
+        .collect();
+    let field = match matches.as_slice() {
+        [field] => *field,
+        [] => {
+            return plan_err!(
+                "[UNRESOLVED_COLUMN] Column '{}' not found in table schema",
+                target_name
+            );
+        }
+        _ => {
+            return plan_err!("Ambiguous column name '{}' in table schema", target_name);
+        }
+    };
+
+    let parse_i64 = |key: &ColumnMetadataKey| match field.metadata.get(key.as_ref())? {
+        MetadataValue::Number(v) => Some(*v),
+        MetadataValue::String(v) => v.parse().ok(),
+        _ => None,
+    };
+    let parse_bool = |key: &ColumnMetadataKey| match field.metadata.get(key.as_ref())? {
+        MetadataValue::Boolean(v) => Some(*v),
+        MetadataValue::String(v) => v.parse().ok(),
+        _ => None,
+    };
+    let (Some(_start), Some(step), Some(_allow_explicit)) = (
+        parse_i64(&ColumnMetadataKey::IdentityStart),
+        parse_i64(&ColumnMetadataKey::IdentityStep),
+        parse_bool(&ColumnMetadataKey::IdentityAllowExplicitInsert),
+    ) else {
+        return plan_err!(
+            "[DELTA_IDENTITY_COLUMNS_ALTER_NON_IDENTITY_COLUMN] ALTER TABLE ALTER COLUMN SYNC IDENTITY cannot be called on non IDENTITY columns."
+        );
+    };
+    if step == 0 {
+        return plan_err!("identity column `{}` has invalid step 0", field.name());
+    }
+    if field.data_type() != &DataType::Primitive(PrimitiveType::Long) {
+        return plan_err!("identity column `{}` must be BIGINT", field.name());
+    }
+
+    let canonical_name = field.name().clone();
+    let candidate =
+        scan_identity_column_extremum(ctx, &snapshot, &table.log_store(), &canonical_name, step > 0)
+            .await?;
+
+    let allow_lowering =
+        crate::options::session_allow_sync_identity_to_lower_high_water_mark(ctx.session_config())?;
+    let (updated_kernel, _changed) = crate::physical_plan::sync_identity_high_water_mark_in_schema(
+        current_kernel,
+        &canonical_name,
+        candidate,
+        allow_lowering,
+    )?;
+
+    let updated_metadata = snapshot
+        .metadata()
+        .clone()
+        .with_schema(&updated_kernel)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let (protocol, protocol_upgraded) =
+        crate::schema::manager::protocol_for_existing_table(snapshot.protocol(), &updated_metadata)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let mut actions = Vec::new();
+    if protocol_upgraded {
+        actions.push(CommitAction::Protocol(protocol));
+    }
+    actions.push(CommitAction::Metadata(updated_metadata));
+
+    let operation = DeltaOperation::AlterColumn {
+        column: crate::lake_source::operation_column_json(&updated_kernel, &[canonical_name])
+            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        position: None,
+    };
+    let commit_properties = CommitProperties::from_session_config(ctx.session_config())?
+        .with_reads_target_table(true)
+        .with_read_scope(Some(crate::transaction::CommitReadScope::WholeTable))
+        .with_tag(crate::transaction::IDENTITY_COMMITINFO_TAG, "true");
+
+    let catalog_updated = commit_with_properties(
+        ctx,
+        lakehouse,
+        snapshot,
+        table.log_store(),
+        actions,
+        operation,
+        commit_properties,
+    )
+    .await?;
+    let schema = Arc::new(ArrowSchema::try_from(&updated_kernel)?);
+    Ok(
+        sail_common_datafusion::lakesource::LakeSourceAlterTableResult {
+            catalog_updated,
+            schema: Some(schema),
+            ..Default::default()
+        },
+    )
+}
+
+async fn scan_identity_column_extremum(
+    ctx: &TaskContext,
+    snapshot: &DeltaSnapshot,
+    log_store: &LogStoreRef,
+    column_name: &str,
+    positive_step: bool,
+) -> Result<Option<i64>> {
+    use std::collections::HashSet;
+
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::compute;
+    use datafusion::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::session_state::SessionStateBuilder;
+    use datafusion::physical_plan::ExecutionPlan;
+    use futures::TryStreamExt;
+
+    use crate::datasource::scan::{
+        FileScanParams, TableStatsMode, file_scan_projection_for_schema,
+    };
+    use crate::datasource::{DeltaScanConfig, build_file_scan_config};
+    use crate::schema::{arrow_field_physical_name, get_physical_schema};
+    use crate::spec::StructType;
+
+    if snapshot.adds().is_empty() {
+        return Ok(None);
+    }
+
+    let session_state = SessionStateBuilder::new()
+        .with_session_id(ctx.session_id())
+        .with_config(ctx.session_config().clone())
+        .with_runtime_env(ctx.runtime_env())
+        .build();
+
+    let logical_arrow = snapshot.schema();
+    let kmode = snapshot.effective_column_mapping_mode();
+    let logical_kernel =
+        StructType::try_from(logical_arrow).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let physical_arrow = get_physical_schema(&logical_kernel, kmode)?;
+    let physical_partition_cols: HashSet<String> = snapshot
+        .metadata()
+        .partition_columns()
+        .iter()
+        .map(|col| {
+            logical_arrow
+                .field_with_name(col)
+                .map(|f| arrow_field_physical_name(f, kmode).to_string())
+                .unwrap_or_else(|_| col.clone())
+        })
+        .collect();
+    let file_fields = physical_arrow
+        .fields()
+        .iter()
+        .filter(|f| !physical_partition_cols.contains(f.name()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let file_schema = Arc::new(ArrowSchema::new(file_fields));
+
+    let scan_config = DeltaScanConfig {
+        schema: Some(Arc::new(logical_arrow.clone())),
+        ..Default::default()
+    };
+    let logical_field = logical_arrow.field_with_name(column_name)?;
+    let output_schema = Arc::new(ArrowSchema::new(vec![Arc::new(logical_field.clone())]));
+    let file_projection =
+        file_scan_projection_for_schema(snapshot, &scan_config, &file_schema, &output_schema)?;
+
+    let file_scan_config = build_file_scan_config(
+        snapshot,
+        log_store,
+        snapshot.adds(),
+        &scan_config,
+        FileScanParams {
+            projection: Some(&file_projection),
+            limit: None,
+            pushdown_filter: None,
+            sort_order: None,
+            table_stats_mode: TableStatsMode::AddsOnly,
+        },
+        &session_state,
+        file_schema,
+    )
+    .await?;
+
+    let scan_exec = DataSourceExec::from_data_source(file_scan_config);
+    let task_ctx = session_state.task_ctx();
+    let mut extremum: Option<i64> = None;
+
+    for partition in 0..scan_exec.properties().output_partitioning().partition_count() {
+        let mut stream = scan_exec.execute(partition, Arc::clone(&task_ctx))?;
+        while let Some(batch) = stream.try_next().await? {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let array = batch.column(0);
+            let casted;
+            let int_array = if let Some(arr) = array.as_any().downcast_ref::<Int64Array>() {
+                arr
+            } else {
+                casted = compute::cast(array, &ArrowDataType::Int64)?;
+                casted
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(format!(
+                            "expected Int64 array when scanning identity column '{column_name}'"
+                        ))
+                    })?
+            };
+            let batch_val = if positive_step {
+                compute::max(int_array)
+            } else {
+                compute::min(int_array)
+            };
+            if let Some(val) = batch_val {
+                extremum = Some(match extremum {
+                    Some(curr) if positive_step => curr.max(val),
+                    Some(curr) => curr.min(val),
+                    None => val,
+                });
+            }
+        }
+    }
+
+    Ok(extremum)
+}
+
 pub(crate) async fn alter_clustering(
     ctx: &TaskContext,
     path: &str,
@@ -895,11 +1171,14 @@ async fn open_table_with_files<C>(
 where
     C: SessionExtensionAccessor + ?Sized,
 {
-    let url = if lakehouse.is_some() {
+    let mut url = if lakehouse.is_some() {
         crate::lake_source::parse_location_to_url(path)?
     } else {
         sail_data_source::resolve_table_url(path.to_string())?
     };
+    if !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
     let store = ctx.runtime_env().object_store_registry.get_store(&url)?;
     let log_store = create_logstore_with_object_store(store, url.clone(), StorageConfig)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
@@ -926,9 +1205,33 @@ pub(crate) async fn commit<C>(
 where
     C: SessionExtensionAccessor + ?Sized,
 {
-    crate::table::ensure_not_upgrading_to_catalog_managed(Some(snapshot.as_ref()), &actions)?;
     let session_config = ctx.session_config();
     let commit_properties = CommitProperties::from_session_config(&session_config)?;
+    commit_with_properties(
+        ctx,
+        lakehouse,
+        snapshot,
+        log_store,
+        actions,
+        operation,
+        commit_properties,
+    )
+    .await
+}
+
+async fn commit_with_properties<C>(
+    ctx: &C,
+    lakehouse: Option<&LakehouseExecutionContext>,
+    snapshot: Arc<DeltaSnapshot>,
+    log_store: LogStoreRef,
+    actions: Vec<CommitAction>,
+    operation: DeltaOperation,
+    commit_properties: CommitProperties,
+) -> Result<bool>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    crate::table::ensure_not_upgrading_to_catalog_managed(Some(snapshot.as_ref()), &actions)?;
     let Some(lakehouse) = resolved_delta_catalog_context(lakehouse)
         .filter(|_| is_catalog_managed_commit(Some(snapshot.as_ref()), &actions))
     else {
