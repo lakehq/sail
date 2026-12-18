@@ -5340,6 +5340,14 @@
               }
             },
             {
+              "name": "Keyword(Feature)",
+              "node": {
+                "terminal": {
+                  "keyword": "FEATURE"
+                }
+              }
+            },
+            {
               "name": "Keyword(Field)",
               "node": {
                 "terminal": {
@@ -8741,6 +8749,14 @@
               }
             },
             {
+              "name": "Option(Tuple(Keyword(Truncate), Keyword(History)))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(Truncate), Keyword(History))"
+                }
+              }
+            },
+            {
               "name": "Option(Tuple(Keyword(Using), Identifier))",
               "node": {
                 "optional": {
@@ -10905,6 +10921,31 @@
                         "nonTerminal": "ObjectName"
                       },
                       {
+                        "nonTerminal": "Keyword(Drop)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Feature)"
+                      },
+                      {
+                        "nonTerminal": "Either(Identifier, StringLiteral)"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(Truncate), Keyword(History)))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Alter)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Table)"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
                         "nonTerminal": "AlterTableOperation"
                       }
                     ]
@@ -10935,6 +10976,22 @@
                       },
                       {
                         "nonTerminal": "Keyword(Table)"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "Option(PartitionClause)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Show)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Partitions)"
                       },
                       {
                         "nonTerminal": "ObjectName"
@@ -12982,6 +13039,19 @@
                   },
                   {
                     "nonTerminal": "IntervalYearMonthUnit"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(Keyword(Truncate), Keyword(History))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Truncate)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(History)"
                   }
                 ]
               }

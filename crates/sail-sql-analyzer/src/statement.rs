@@ -569,6 +569,30 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
+        Statement::AlterTableDropFeature {
+            target,
+            name,
+            truncate_history,
+            ..
+        } => delta_table_procedure(
+            "drop_feature",
+            Either::Right(target),
+            vec![
+                (
+                    "feature".into(),
+                    lakehouse_string(match name {
+                        Either::Left(name) => name.value,
+                        Either::Right(name) => from_ast_string(name)?,
+                    }),
+                ),
+                (
+                    "truncate_history".into(),
+                    spec::Expr::Literal(spec::Literal::Boolean {
+                        value: Some(truncate_history.is_some()),
+                    }),
+                ),
+            ],
+        ),
         Statement::AlterTable {
             alter: _,
             table: _,
@@ -617,6 +641,18 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let node = spec::CommandNode::TruncateTable {
                 table: from_ast_object_name(name)?,
                 partition,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::ShowPartitions {
+            name, partition, ..
+        } => {
+            let node = spec::CommandNode::ShowPartitions {
+                table: from_ast_object_name(name)?,
+                partition: partition
+                    .map(from_ast_partition)
+                    .transpose()?
+                    .unwrap_or_default(),
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }

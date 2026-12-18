@@ -128,6 +128,21 @@ def _active_files(path):
     return [Row(**{"deletionVector": None, **add}) for add in files.values()]
 
 
+def _check_parquet_pages(path, add, *, v2):
+    file = path / add.path
+    assert file.stat().st_size == add.size
+    parquet = pq.ParquetFile(file, page_checksum_verification=True)
+    with file.open("rb") as stream:
+        for index in range(parquet.num_row_groups):
+            group = parquet.metadata.row_group(index)
+            for column in range(group.num_columns):
+                stream.seek(group.column(column).data_page_offset)
+                # Thrift Compact PageHeader.type (field 1, I32), followed by zigzag
+                # encoded DATA_PAGE (0) or DATA_PAGE_V2 (3).
+                assert stream.read(2) == (b"\x15\x06" if v2 else b"\x15\x00")
+    return parquet.read().to_pylist()
+
+
 def _paths(rows):
     # Hadoop Path strings are physical paths; preserve literal percent escapes during OS conversion.
     return {os.path.normpath(url2pathname(quote(row.path.removeprefix("file:"), safe="/:"))) for row in rows}

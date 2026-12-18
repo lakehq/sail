@@ -22,6 +22,9 @@ pub(crate) mod parsers {
     };
 }
 
+pub(crate) const PARQUET_WRITER_VERSION: &str = "parquet.writer.version";
+pub(crate) const STRING_PREFIX_LENGTH: &str = "spark.databricks.io.skipping.stringPrefixLength";
+
 const USER_METADATA_CONFIG: &str = "spark.databricks.delta.commitInfo.userMetadata";
 const REPLACE_WHERE_CHECK_CONFIG: &str =
     "spark.databricks.delta.replaceWhere.constraintCheck.enabled";
@@ -157,6 +160,15 @@ impl ResolveOptions for r#gen::DeltaWriteOptions {
         if options.user_metadata.is_none() {
             options.user_metadata = session_user_metadata(ctx.config())?;
         }
+        // Capture session defaults on the driver. The writer applies them only when
+        // the effective table metadata has no override.
+        if let Some(service) = ctx.config().get_extension::<SessionConfigService>() {
+            let mut defaults = service
+                .get_options(&[PARQUET_WRITER_VERSION, STRING_PREFIX_LENGTH])?
+                .into_iter();
+            options.session_parquet_writer_version = defaults.next().flatten();
+            options.session_string_prefix_length = defaults.next().flatten();
+        }
         Ok(options)
     }
 }
@@ -184,6 +196,9 @@ mod tests {
 
     impl SessionConfigProvider for Provider {
         fn get_options(&self, keys: &[&str]) -> Result<Vec<Option<String>>> {
+            if keys == [PARQUET_WRITER_VERSION, STRING_PREFIX_LENGTH] {
+                return Ok(vec![None, None]);
+            }
             assert_eq!(keys, &[self.key.unwrap_or(USER_METADATA_CONFIG)]);
             self.reads.fetch_add(1, Ordering::SeqCst);
             if self.fail {

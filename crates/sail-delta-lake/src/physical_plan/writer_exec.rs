@@ -59,7 +59,7 @@ use crate::spec::{
 };
 use crate::transaction::OperationMetrics;
 use crate::writer::variant_shredding::{VariantShreddingConfig, variant_top_level_columns};
-use crate::writer::{DeltaWriter, WriterConfig, parquet_file_schema};
+use crate::writer::{DeltaWriter, FileLayout, RandomPrefix, WriterConfig, parquet_file_schema};
 
 /// Counts internal row intent tags before they are stripped from writer input.
 ///
@@ -771,7 +771,7 @@ impl DeltaWriterExec {
                 || effective_protocol.is_some_and(|protocol| {
                     protocol.supports_writer_feature(&TableFeature::MaterializePartitionColumns)
                 });
-            let writer_config = WriterConfig::new(
+            let mut writer_config = WriterConfig::new(
                 writer_schema.clone(),
                 partition_columns.clone(),
                 physical_partition_columns.clone(),
@@ -783,25 +783,35 @@ impl DeltaWriterExec {
                 stats_excluded_columns,
                 variant_shredding,
             )
+            .with_parquet_settings(
+                options.writer_version(&table_properties)?,
+                crate::writer::stats::string_prefix_length(
+                    &table_properties,
+                    options.session_string_prefix_length.as_deref(),
+                )?,
+            )
             .with_materialized_partition_columns(materialize_partitions)
             .with_selected_stats_columns(selected_stats_columns);
 
             let writer_path = object_store::path::Path::from_url_path(table_url.path())?;
-            let writer_path = if options.change_data {
-                writer_path.join("_change_data")
-            } else {
-                writer_path
+            let change_layout = FileLayout {
+                random_prefix: RandomPrefix::new(
+                    table_url.scheme(),
+                    table_properties.data_file_prefix_length(kernel_mode),
+                ),
+                change_data: true,
+            };
+            writer_config.layout = FileLayout {
+                change_data: options.change_data,
+                ..change_layout
             };
             let integrated_change_data =
                 options.change_data_row_tags || options.merge_change_data_preimage.is_some();
             let mut change_writer = integrated_change_data.then(|| {
                 let mut config = writer_config.clone();
                 config.table_schema = change_data_schema(&data_schema);
-                DeltaWriter::new_unordered(
-                    object_store.clone(),
-                    writer_path.clone().join("_change_data"),
-                    config,
-                )
+                config.layout = change_layout;
+                DeltaWriter::new_unordered(object_store.clone(), writer_path.clone(), config)
             });
             let mut writer =
                 DeltaWriter::new(object_store.clone(), writer_path.clone(), writer_config);
@@ -979,73 +989,28 @@ impl DeltaWriterExec {
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let close_time_ms = close_start.elapsed().as_millis() as u64;
 
-            if options.change_data {
-                let mut actions = add_actions
-                    .into_iter()
-                    .map(|add| {
-                        Action::Cdc(crate::spec::AddCDCFile {
-                            path: format!("_change_data/{}", add.path),
-                            partition_values: add.partition_values,
-                            size: add.size,
-                            data_change: false,
-                            tags: None,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                if actions.is_empty() {
-                    // An empty CDC file also suppresses inferred changes from copied data files.
-                    let file_name = format!("cdc-{}.parquet", uuid::Uuid::new_v4());
-                    let properties = parquet::file::properties::WriterProperties::builder()
-                        .set_created_by(SAIL_PARQUET_CREATED_BY.to_string())
-                        .build();
-                    let parquet = parquet::arrow::ArrowWriter::try_new(
-                        Vec::new(),
-                        parquet_file_schema(
-                            &writer_schema,
-                            &physical_partition_columns,
-                            materialize_partitions,
-                        )?,
-                        Some(properties),
-                    )?;
-                    let bytes = parquet.into_inner()?;
-                    let size = i64::try_from(bytes.len())
-                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                    object_store
-                        .put(&writer_path.clone().join(file_name.as_str()), bytes.into())
-                        .await?;
-                    actions.push(Action::Cdc(crate::spec::AddCDCFile {
-                        path: format!("_change_data/{file_name}"),
-                        size,
-                        data_change: false,
-                        partition_values: physical_partition_columns
-                            .iter()
-                            .map(|name| (name.clone(), None))
-                            .collect(),
-                        tags: None,
-                    }));
-                }
-                let operation_metrics = Self::change_data_metrics(&actions)?;
-                return encode_actions(
-                    actions,
-                    Some(ExecCommitMeta {
-                        row_count: 0,
-                        operation: None,
-                        operation_metrics,
-                        identity_high_water_marks: None,
-                    }),
-                );
-            }
+            let (add_actions, changes) = if options.change_data {
+                (vec![], Some(add_actions))
+            } else {
+                let changes = match change_writer {
+                    Some(writer) => Some(
+                        writer
+                            .close()
+                            .await
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                    ),
+                    None => None,
+                };
+                (add_actions, changes)
+            };
 
             let mut cdc_actions = Vec::new();
-            if let Some(change_writer) = change_writer {
-                cdc_actions = change_writer
-                    .close()
-                    .await
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            if let Some(changes) = changes {
+                cdc_actions = changes
                     .into_iter()
                     .map(|add| {
                         Action::Cdc(crate::spec::AddCDCFile {
-                            path: format!("_change_data/{}", add.path),
+                            path: add.path,
                             partition_values: add.partition_values,
                             size: add.size,
                             data_change: false,
@@ -1053,16 +1018,23 @@ impl DeltaWriterExec {
                         })
                     })
                     .collect();
-                if cdc_actions.is_empty() && !options.replace_matching {
+                if cdc_actions.is_empty() && (options.change_data || !options.replace_matching) {
                     // Suppress Add/Remove inference for a rewrite with no change events.
-                    let file_name = format!("cdc-{}.parquet", uuid::Uuid::new_v4());
+                    let relative_path = change_layout
+                        .relative_path(&[], format!("cdc-{}.parquet", uuid::Uuid::new_v4()))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     let properties = parquet::file::properties::WriterProperties::builder()
                         .set_created_by(SAIL_PARQUET_CREATED_BY.to_string())
                         .build();
+                    let schema = if options.change_data {
+                        writer_schema
+                    } else {
+                        change_data_schema(&data_schema)
+                    };
                     let parquet = parquet::arrow::ArrowWriter::try_new(
                         Vec::new(),
                         parquet_file_schema(
-                            &change_data_schema(&data_schema),
+                            &schema,
                             &physical_partition_columns,
                             materialize_partitions,
                         )?,
@@ -1073,12 +1045,14 @@ impl DeltaWriterExec {
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     object_store
                         .put(
-                            &writer_path.join("_change_data").join(file_name.as_str()),
+                            &object_store::path::Path::parse(format!(
+                                "{writer_path}/{relative_path}"
+                            ))?,
                             bytes.into(),
                         )
                         .await?;
                     cdc_actions.push(Action::Cdc(crate::spec::AddCDCFile {
-                        path: format!("_change_data/{file_name}"),
+                        path: relative_path,
                         size,
                         data_change: false,
                         partition_values: physical_partition_columns
@@ -1088,6 +1062,18 @@ impl DeltaWriterExec {
                         tags: None,
                     }));
                 }
+            }
+            if options.change_data {
+                let operation_metrics = Self::change_data_metrics(&cdc_actions)?;
+                return encode_actions(
+                    cdc_actions,
+                    Some(ExecCommitMeta {
+                        row_count: 0,
+                        operation: None,
+                        operation_metrics,
+                        identity_high_water_marks: None,
+                    }),
+                );
             }
             let num_added_files: u64 = add_actions.len() as u64;
             let num_added_bytes: u64 = add_actions

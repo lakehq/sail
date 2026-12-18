@@ -10,7 +10,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, UpdateVersi
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::{action_path, managed, protect, relative_path};
+use super::{action_path, protect, relative_path};
 use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::delta_log::{
     LogStoreRef, complete_checkpoint_file_sets, get_actions, in_commit_timestamp_from_actions,
@@ -380,7 +380,7 @@ async fn read_actions(
             .await?
             .bytes()
             .await?;
-        managed::verify_commit_size(commit, bytes.len() as u64)?;
+        crate::procedure::managed::verify_commit_size(commit, bytes.len() as u64)?;
         return get_actions(version, &bytes);
     }
     let bytes = log_store

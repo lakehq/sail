@@ -544,6 +544,46 @@
         - partitionOverwriteMode
       parser: crate::options::parsers::parse_string
 
+- key: parquet_writer_version
+  description: |
+    Parquet writer version for this write, overriding the table's format version.
+  supported: true
+  rust_type: "Option<String>"
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  scopes:
+    - write
+  origins:
+    - type: option
+      keys:
+        - parquet.writer.version
+      parser: crate::options::parsers::parse_explicit_string
+
+- key: session_parquet_writer_version
+  description: |
+    Session fallback for parquet.writer.version when no table property is set.
+  supported: true
+  rust_type: "Option<String>"
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  scopes:
+    - write
+  origins: []
+
+- key: session_string_prefix_length
+  description: |
+    Session fallback for the data skipping string prefix length.
+  supported: true
+  rust_type: "Option<String>"
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  scopes:
+    - write
+  origins: []
+
 - key: compression
   description: |
     Compression codec to use when writing data files.

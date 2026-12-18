@@ -39,6 +39,17 @@ The Delta protocol defines separate requirements for readers and writers. Older 
 
 DDL support varies by catalog provider. See the [Delta Lake DDL support matrix](../../catalog/index.md#delta-lake) for supported operations and limitations.
 
+### Dropping a table feature
+
+`ALTER TABLE ... DROP FEATURE` accepts the feature name as it appears in the Delta protocol. Sail rejects this operation on tables with the `catalogManaged` feature.
+
+- Dropping `deletionVectors`, `columnMapping`, `typeWidening`, `typeWidening-preview`, `v2Checkpoint`, or `vacuumProtocolCheck` adds `checkpointProtection` by default. Use [`TRUNCATE HISTORY`](./examples#dropping-a-table-feature) to remove that protection or to drop one of these features without adding it.
+- Dropping `checkConstraints`, `domainMetadata`, `inCommitTimestamp`, `materializePartitionColumns`, or `rowTracking` does not require history truncation. Remove check constraints before dropping `checkConstraints`. Row tracking and clustering both require `domainMetadata`.
+- After dropping row tracking, `RESTORE` can recover the original row IDs and their high-water mark. With Change Data Feed enabled, Sail rejects a restore that would both change data and restore tracking metadata on shared files. Otherwise, the change feed would report unchanged rows as inserts.
+- Sail can rewrite data files when dropping deletion vectors, column mapping, or type widening. Dropping column mapping requires valid unmapped column names and is unsupported on clustered tables.
+
+Checkpoint protection applies to versions in one table's transaction log. `REPLACE TABLE`, `RESTORE`, and replacement clones preserve the destination's protection boundary. A new shallow clone inherits the writer feature and starts with no protected history. This differs from Delta Spark 4.5, which can copy the source version into a new clone or clear the boundary on replacement.
+
 ## DML Operations
 
 | Operation                                       | Copy-on-write      | Deletion vectors   | Notes                                                                                                                                        |
@@ -85,6 +96,7 @@ The write behavior of individual table features varies. The table below shows wh
 | Generated columns (`generatedColumns`)                       | :white_check_mark: | Computes omitted values and validates explicitly supplied values.                                                                                                                                                                                                                                                                              |
 | Default columns (`allowColumnDefaults`)                      | :white_check_mark: | Omitted columns and explicit `DEFAULT`. `ALTER COLUMN SET/DROP DEFAULT`.                                                                                                                                                                                                                                                                       |
 | Identity columns (`identityColumns`)                         | :white_check_mark: | Non-partition `BIGINT` columns with nonzero positive or negative steps. `GENERATED ALWAYS` rejects explicit values. `BY DEFAULT` accepts them.                                                                                                                                                                                                 |
+| Checkpoint protection (`checkpointProtection`)               | :white_check_mark: | Retains protected checkpoints until log cleanup can expire the history before the last protected downgrade in one operation.                                                                                                                                                                                                                   |
 | In-commit timestamps (`inCommitTimestamp`)                   | :white_check_mark: | Writes commit timestamps and uses enablement metadata for time travel.                                                                                                                                                                                                                                                                         |
 | Change Data Feed (`changeDataFeed`)                          | :white_check_mark: | Generates changes for supported writes and DML when enabled. See [Change Data Feed](#change-data-feed) for batch reads using `readChangeFeed`.                                                                                                                                                                                                 |
 | Row tracking (`rowTracking`)                                 | :construction:     | Writes assign row IDs and row commit versions. Rewritten rows get new row IDs. Row IDs cannot be read. Only `REPLACE TABLE` and `CREATE OR REPLACE TABLE` can enable row tracking on an existing table. On Unity Catalog managed tables, their `AS SELECT` forms and the DataFrameWriterV2 `replace` and `createOrReplace` can also enable it. |
@@ -139,15 +151,18 @@ See the [batch example](./examples#change-data-feed).
 | --------------------------- | ------------------ | ------------------------------------------------------------ |
 | `DESCRIBE DETAIL`           | :white_check_mark: | Table metadata and current file statistics.                  |
 | `DESCRIBE HISTORY`          | :white_check_mark: | Retained commit information with an optional `LIMIT`.        |
+| `SHOW PARTITIONS`           | :white_check_mark: | Distinct partition values with optional partition filters.   |
 | `VACUUM FULL`               | :white_check_mark: | FULL-mode file discovery, retention controls, and `DRY RUN`. |
 | `VACUUM LITE`               | :white_check_mark: | Log-based file discovery, retention controls, and `DRY RUN`. |
 | `OPTIMIZE` file compaction  | :white_check_mark: | File compaction with optional partition-column filters.      |
 | `REORG TABLE` with `PURGE`  | :white_check_mark: | Rewrites files containing deleted rows or dropped columns.   |
 | `OPTIMIZE FULL` / `ZORDER`  | :construction:     | —                                                            |
-| `RESTORE`                   | :construction:     | —                                                            |
+| `RESTORE`                   | :white_check_mark: | Restore a retained version by version number or timestamp.   |
 | Structured Streaming reads  | :construction:     | —                                                            |
 | Structured Streaming writes | :construction:     | —                                                            |
 
 For tables with the `catalogManaged` protocol feature, `REORG TABLE` requires the catalog to grant `DATA_REORGANIZATION` permission, and `VACUUM` must use the table name. Both `FULL` and `LITE` require an explicit `DATA_CLEANUP` grant and the latest ratified commits from the catalog, including for `DRY RUN`. A dry run returns candidate paths without changing data, history, or vacuum progress.
+
+For a catalog-managed table, use the table name in `RESTORE TABLE users TO VERSION AS OF 1` or `RESTORE TABLE users TO TIMESTAMP AS OF '2025-01-01 00:00:00'`. The catalog authorizes the restore as a data change. Restoring an earlier version creates a new commit. If another writer commits first, review the new history before retrying.
 
 Review `VACUUM ... DRY RUN` before deleting files needed by historical reads. Sail rechecks catalog permissions and the table version before each deletion batch. These checks and file deletion are separate operations. Keep the retention period longer than concurrent transactions and avoid restoring expired files during cleanup.

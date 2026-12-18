@@ -27,6 +27,7 @@ pub enum TableFeature {
     DeletionVectors,
     RowTracking,
     MaterializePartitionColumns,
+    CheckpointProtection,
     DomainMetadata,
     #[serde(rename = "v2Checkpoint")]
     V2Checkpoint,
@@ -73,6 +74,7 @@ impl TableFeature {
             Self::ColumnMapping => "columnMapping",
             Self::DeletionVectors => "deletionVectors",
             Self::RowTracking => "rowTracking",
+            Self::CheckpointProtection => "checkpointProtection",
             Self::MaterializePartitionColumns => "materializePartitionColumns",
             Self::DomainMetadata => "domainMetadata",
             Self::V2Checkpoint => "v2Checkpoint",
@@ -105,6 +107,7 @@ impl TableFeature {
             "columnmapping" => Ok(Self::ColumnMapping),
             "deletionvectors" => Ok(Self::DeletionVectors),
             "rowtracking" => Ok(Self::RowTracking),
+            "checkpointprotection" => Ok(Self::CheckpointProtection),
             "materializepartitioncolumns" => Ok(Self::MaterializePartitionColumns),
             "domainmetadata" => Ok(Self::DomainMetadata),
             "v2checkpoint" => Ok(Self::V2Checkpoint),

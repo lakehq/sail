@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from urllib.parse import unquote
@@ -154,7 +155,10 @@ def test_cdf_update_delete_merge(spark, tmp_path, deletion_vectors, column_mappi
         assert cdc
         for action in cdc:
             assert action["dataChange"] is False
-            assert action["path"].startswith("_change_data/")
+            if column_mapping == "none":
+                assert action["path"].startswith("_change_data/")
+            else:
+                assert re.fullmatch(r"[A-Za-z0-9]{2}/cdc-[^/]+\.parquet", action["path"])
             filename = path / unquote(action["path"])
             assert filename.stat().st_size == action["size"]
             assert "_change_type" in pq.ParquetFile(filename).schema_arrow.names
@@ -919,6 +923,78 @@ def test_cdf_reserved_columns(spark, tmp_path, column):
         ).save(str(tmp_path / column))
 
 
+# Delta 4.5.0 CDCReaderSuite checks every metadata transition, including empty commits.
+@pytest.mark.parametrize("change", ["partition", "rename"])
+def test_cdf_rejects_intermediate_metadata_when_endpoints_agree(spark, tmp_path, change):
+    table = "cdf_intermediate_metadata"
+    location = escape_sql_string_literal(str(tmp_path / table))
+    properties = f"LOCATION '{location}' TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    try:
+        if change == "partition":
+            for column in ["a", "b", "a"]:
+                spark.sql(
+                    f"CREATE OR REPLACE TABLE {table} (a INT, b INT) USING delta PARTITIONED BY ({column}) {properties}"
+                )
+            message = "incompatible partition schema at version 1"
+        else:
+            spark.sql(
+                f"CREATE TABLE {table} (a INT, b INT) USING delta LOCATION '{location}' "
+                "TBLPROPERTIES ('delta.enableChangeDataFeed'='true', 'delta.columnMapping.mode'='name')"
+            )
+            spark.sql(f"ALTER TABLE {table} RENAME COLUMN b TO c")
+            spark.sql(f"ALTER TABLE {table} RENAME COLUMN c TO b")
+            message = "incompatible schema at version 1"
+        with pytest.raises(Exception, match=message):
+            spark.sql(f"SELECT * FROM table_changes('{table}', 0, 2)").collect()  # noqa: S608
+        assert spark.sql(f"SELECT * FROM table_changes('{table}', 2, 2)").collect() == []  # noqa: S608
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("prior_data", [False, True])
+def test_cdf_initial_partition_setup(spark, tmp_path, prior_data):
+    table = "cdf_initial_partition"
+    location = escape_sql_string_literal(str(tmp_path / table))
+    properties = f"LOCATION '{location}' TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    try:
+        spark.sql(f"CREATE TABLE {table} (a INT, b INT) USING delta {properties}")
+        if prior_data:
+            spark.sql("INSERT INTO cdf_initial_partition VALUES (1, 10)")
+            spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('note'='populated')")
+        spark.sql(f"REPLACE TABLE {table} (a INT, b INT) USING delta PARTITIONED BY (b) {properties}")
+        spark.sql("INSERT INTO cdf_initial_partition VALUES (2, 20)")
+        query = f"SELECT a, b, _change_type FROM table_changes('{table}', 0)"  # noqa: S608
+        if prior_data:
+            with pytest.raises(Exception, match="incompatible partition schema"):
+                spark.sql(query).collect()
+            # Version 2 has no file actions but its snapshot still contains the first row.
+            with pytest.raises(Exception, match="incompatible partition schema at version 2"):
+                spark.sql("SELECT * FROM table_changes('cdf_initial_partition', 2)").collect()
+        else:
+            assert spark.sql(query).collect() == [(2, 20, "insert")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_cdf_rejects_inferred_deletes_across_partition_change_at_start(spark, tmp_path):
+    table = "cdf_repartitioned"
+    path = tmp_path / table
+    properties = (
+        f"LOCATION '{escape_sql_string_literal(str(path))}' TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT, a INT, b INT) USING delta PARTITIONED BY (a) {properties}")
+        spark.sql("INSERT INTO cdf_repartitioned VALUES (1,22,33)")
+        spark.sql(f"REPLACE TABLE {table} (id INT, a INT, b INT) USING delta PARTITIONED BY (b) {properties}")
+        spark.sql("INSERT INTO cdf_repartitioned VALUES (2,44,55)")
+        # Reading the removed file with the replacement partition layout would return NULL for b.
+        with pytest.raises(Exception, match="incompatible partition schema"):
+            _feed(spark, path, 2, 3).collect()
+        assert _feed(spark, path, 3, 3).select("id", "a", "b", "_change_type").collect() == [(2, 44, 55, "insert")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_cdf_additive_schema(spark, tmp_path):
     path = tmp_path / "cdf_schema"
     spark.createDataFrame([(0,)], "id LONG").write.format("delta").option("delta.enableChangeDataFeed", "true").save(
@@ -1000,6 +1076,78 @@ def test_cdf_inferred_deletion_vectors(spark, tmp_path):
         (4, "delete", 1),
         (6, "delete", 2),
     ]
+
+
+@pytest.mark.parametrize("prior_data", [False, True])
+def test_cdf_column_mapping_upgrade(spark, tmp_path, prior_data):
+    path = tmp_path / "mapping_upgrade"
+    table = "cdf_mapping_upgrade"
+    location = escape_sql_string_literal(str(path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, x STRUCT<a:INT>) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+        )
+        if prior_data:
+            spark.sql(f"INSERT INTO {table} VALUES (1, named_struct('a', 1))")  # noqa: S608
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.columnMapping.mode'='name')")
+        spark.sql(f"INSERT INTO {table} VALUES (2, named_struct('a', 2))")  # noqa: S608
+        rows = _feed(spark, path).select("id", "x.a").orderBy("id").collect()
+        assert rows == ([(1, 1), (2, 2)] if prior_data else [(2, 2)])
+        spark.sql(f"ALTER TABLE {table} RENAME COLUMN x.a TO b")
+        with pytest.raises(Exception, match="incompatible schema"):
+            _feed(spark, path).collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("mode", ["name", "id"])
+@pytest.mark.parametrize("populated", [False, True])
+def test_cdf_replacement_with_reassigned_column_ids(spark, tmp_path, mode, populated):
+    # Delta 4.5 CDCReaderSuite permits ID changes across an empty replacement with stable physical names.
+    path = tmp_path / "reassigned_ids"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (acct INT, balance INT) USING delta "
+        f"TBLPROPERTIES ('delta.columnMapping.mode'='{mode}', 'delta.enableChangeDataFeed'='true')"
+    )
+    metadata = next(action["metaData"] for action in _actions(path, 0) if "metaData" in action)
+    schema = json.loads(metadata["schemaString"])
+    for field, column_id in zip(schema["fields"], [2, 1], strict=True):
+        field["metadata"]["delta.columnMapping.id"] = column_id
+    metadata["schemaString"] = json.dumps(schema)
+    metadata["id"] = "cf1a3c50-1054-4bff-b197-91db8c9c1f88"
+    replacement = [{"metaData": metadata}]
+    version = 1
+    if populated:
+        spark.sql(f"INSERT INTO {table} VALUES (3, 400)")  # noqa: S608
+        for action in _actions(path, 1):
+            if "add" in action:
+                add = action["add"]
+                replacement.append(
+                    {"remove": {"path": add["path"], "dataChange": True, "size": add["size"], "partitionValues": {}}}
+                )
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('note'='before replacement')")
+        version = 3
+    (path / "_delta_log" / f"{version:020}.json").write_text("".join(json.dumps(a) + "\n" for a in replacement))
+    spark.sql(f"INSERT INTO {table} VALUES (1, 200)")  # noqa: S608
+    for start in sorted({0, version - 1, version}):
+        if populated and mode == "id":
+            # Reading old rows by the reassigned IDs would swap acct and balance.
+            with pytest.raises(Exception, match="incompatible schema"):
+                _feed(spark, path, start, version + 1).collect()
+            continue
+        rows = (
+            _feed(spark, path, start, version + 1)
+            .select("acct", "balance", "_change_type", "_commit_version")
+            .collect()
+        )
+        expected = [(1, 200, "insert", version + 1)]
+        if populated:
+            expected.append((3, 400, "delete", version))
+            if start == 0:
+                expected.append((3, 400, "insert", 1))
+        assert sorted(rows) == sorted(expected)
 
 
 def test_cdf_column_mapping_historical_schema(spark, tmp_path):

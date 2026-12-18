@@ -119,9 +119,11 @@ HMS refers to [Hive Metastore](./hms).
 | `ALTER TABLE ... SET LOCATION`                                          |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
 | `COMMENT ON TABLE/COLUMN`                                               |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
 | `CREATE/ALTER TABLE ... CLUSTER BY`                                     |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `ALTER TABLE ... DROP FEATURE`                                          |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
+| `ALTER TABLE ... DROP FEATURE [TRUNCATE HISTORY]`                       |     :warning:      |     :warning:      |     :warning:      | :construction: |   :construction:   |     :warning:      | :construction: |
 | `CREATE [OR REPLACE] TABLE ... SHALLOW CLONE`                           |     :warning:      |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
 | `CONVERT TO DELTA`                                                      |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
+
+`DROP FEATURE` also supports path targets. See [Dropping a table feature](../sources/delta/features#dropping-a-table-feature) for supported features and retention requirements.
 
 Shallow clone also supports path targets. Source and destination must share a storage authority. See the [Delta Lake feature matrix](../sources/delta/features#dml-operations) for protocol limits.
 

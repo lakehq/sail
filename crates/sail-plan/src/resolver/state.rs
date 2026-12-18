@@ -290,6 +290,8 @@ impl FieldInfo {
 #[derive(Debug, Clone, Default)]
 pub(super) struct PlanResolverStateConfig {
     pub arrow_allow_large_var_types: bool,
+    /// Check resolved built-in scalar calls before they are lowered to DataFusion expressions.
+    pub validate_scalar_function: Option<fn(&str) -> PlanResult<()>>,
     /// Keep source columns in COUNT arguments while resolving SQL PIVOT aggregates.
     /// Implicit pivot grouping needs those references before the aggregate is rewritten.
     pub preserve_count_argument_columns: bool,
