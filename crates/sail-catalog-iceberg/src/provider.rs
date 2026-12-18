@@ -2136,74 +2136,199 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
         let DropDatabaseOptions { if_exists, cascade } = options;
         let prefix = catalog_config.prefix().map(ToOwned::to_owned);
-        let ns_string = catalog_config.namespace_string(database)?;
-        let drop_namespace = || async {
-            match self
-                .with_auth_retry(|client| {
-                    let prefix = prefix.clone();
-                    let ns_string = ns_string.clone();
-                    async move { client.drop_namespace(prefix, ns_string).await }
-                })
-                .await?
-            {
-                Ok(_) => {
-                    self.table_s3_defaults.remove_namespace(database);
-                    Ok(())
+
+        let drop_single_namespace = |target: &Namespace, allow_not_found: bool| {
+            let prefix = prefix.clone();
+            let target = target.clone();
+            async move {
+                let ns_string = catalog_config.namespace_string(&target)?;
+                match self
+                    .with_auth_retry(|client| {
+                        let prefix = prefix.clone();
+                        let ns_string = ns_string.clone();
+                        async move { client.drop_namespace(prefix, ns_string).await }
+                    })
+                    .await?
+                {
+                    Ok(_) => {
+                        self.table_s3_defaults.remove_namespace(&target);
+                        Ok(())
+                    }
+                    Err(e)
+                        if e.status() == Some(reqwest::StatusCode::NOT_FOUND)
+                            && allow_not_found =>
+                    {
+                        self.table_s3_defaults.remove_namespace(&target);
+                        Ok(())
+                    }
+                    Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                        Err(CatalogError::NotFound(
+                            CatalogObject::Namespace,
+                            quote_namespace_if_needed(&target),
+                        ))
+                    }
+                    Err(e) if e.status() == Some(reqwest::StatusCode::CONFLICT) => {
+                        Err(CatalogError::Conflict(format!(
+                            "Namespace {} is not empty: {}",
+                            quote_namespace_if_needed(&target),
+                            self.sanitized_api_error(&e)
+                        )))
+                    }
+                    Err(e) => Err(Self::map_http_status_error(
+                        e.status(),
+                        format!("Failed to drop namespace: {e}"),
+                    )),
                 }
-                Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => {
-                    self.table_s3_defaults.remove_namespace(database);
-                    Ok(())
-                }
-                Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Namespace,
-                        quote_namespace_if_needed(database),
-                    ))
-                }
-                Err(e) if e.status() == Some(reqwest::StatusCode::CONFLICT) => {
-                    Err(CatalogError::Conflict(format!(
-                        "Namespace {} is not empty: {}",
-                        quote_namespace_if_needed(database),
-                        self.sanitized_api_error(&e)
-                    )))
-                }
-                Err(e) => Err(Self::map_http_status_error(
-                    e.status(),
-                    format!("Failed to drop namespace: {e}"),
-                )),
             }
         };
 
-        if cascade {
-            // For CASCADE, first drop all tables and views in the namespace before dropping the namespace.
-            // Each request re-reads the credential and retries once on a 401, so a token that rotates
-            // partway through the cascade is recovered per request instead of leaving a partial drop.
+        if !cascade {
+            return drop_single_namespace(database, if_exists).await;
+        }
+
+        // Collect all descendant namespaces in post-order (deepest children first) so catalogs
+        // that enforce hierarchical emptiness (such as Apache Polaris) can drop nested trees.
+        let mut post_order = Vec::new();
+        let mut visited = HashSet::new();
+        let mut stack = vec![(database.clone(), false)];
+        visited.insert(Vec::<String>::from(database.clone()));
+
+        while let Some((current, expanded)) = stack.pop() {
+            if expanded {
+                post_order.push(current);
+                continue;
+            }
+            let current_parts = Vec::<String>::from(current.clone());
+            let current_ns_string = catalog_config.namespace_string(&current)?;
+            let children = match self
+                .list_all_namespaces(catalog_config, Some(current_ns_string))
+                .await?
+            {
+                Ok(namespaces) => namespaces,
+                Err(e)
+                    if matches!(
+                        e.status(),
+                        Some(
+                            reqwest::StatusCode::NOT_FOUND
+                                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                                | reqwest::StatusCode::NOT_ACCEPTABLE
+                                | reqwest::StatusCode::NOT_IMPLEMENTED
+                        )
+                    ) =>
+                {
+                    Vec::new()
+                }
+                Err(e) => {
+                    return Err(Self::map_http_status_error(
+                        e.status(),
+                        format!(
+                            "Failed to list child namespaces while cascading namespace drop: {e}"
+                        ),
+                    ));
+                }
+            };
+            stack.push((current, true));
+            for child in children {
+                let child_parts: Vec<String> = child.into();
+                // Guard against servers that ignore the `parent` query parameter.
+                if child_parts.len() <= current_parts.len()
+                    || child_parts[..current_parts.len()] != current_parts[..]
+                {
+                    continue;
+                }
+                if visited.insert(child_parts.clone())
+                    && let Ok(child_ns) = Namespace::try_from(child_parts)
+                {
+                    stack.push((child_ns, false));
+                }
+            }
+        }
+
+        // Prefer purging tables when supported, but fall back to non-purge drops if the catalog
+        // disables purge (for example Apache Polaris defaults `drop-with-purge.enabled` to false).
+        let mut prefer_purge = catalog_config
+            .properties
+            .get("polaris.config.drop-with-purge.enabled")
+            .map(|v| !v.trim().eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+
+        let total = post_order.len();
+        for (index, target) in post_order.into_iter().enumerate() {
+            let is_root = index + 1 == total;
+            let ns_string = catalog_config.namespace_string(&target)?;
+            let mut namespace_missing = false;
+
+            // For CASCADE, first drop all tables and views in the namespace before dropping it.
+            // Each request re-reads the credential and retries once on a 401, so a token that
+            // rotates partway through the cascade is recovered per request.
             match self
                 .list_all_table_identifiers(catalog_config, ns_string.clone())
                 .await?
             {
                 Ok(identifiers) => {
                     for identifier in identifiers {
-                        match self
+                        let initial_purge = prefer_purge;
+                        let drop_result = self
                             .with_auth_retry(|client| {
                                 let prefix = prefix.clone();
                                 let ns_string = ns_string.clone();
                                 let name = identifier.name.clone();
                                 async move {
-                                    client.drop_table(prefix, ns_string, name, Some(true)).await
+                                    client
+                                        .drop_table(prefix, ns_string, name, Some(initial_purge))
+                                        .await
                                 }
                             })
-                            .await?
-                        {
+                            .await?;
+
+                        let final_result = match drop_result {
+                            Err(e)
+                                if initial_purge
+                                    && matches!(
+                                        e.status(),
+                                        Some(
+                                            reqwest::StatusCode::FORBIDDEN
+                                                | reqwest::StatusCode::BAD_REQUEST
+                                                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                                                | reqwest::StatusCode::NOT_IMPLEMENTED
+                                        )
+                                    ) =>
+                            {
+                                let fallback = self
+                                    .with_auth_retry(|client| {
+                                        let prefix = prefix.clone();
+                                        let ns_string = ns_string.clone();
+                                        let name = identifier.name.clone();
+                                        async move {
+                                            client
+                                                .drop_table(prefix, ns_string, name, Some(false))
+                                                .await
+                                        }
+                                    })
+                                    .await?;
+                                if fallback.is_ok()
+                                    || matches!(
+                                        &fallback,
+                                        Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND)
+                                    )
+                                {
+                                    prefer_purge = false;
+                                }
+                                fallback
+                            }
+                            other => other,
+                        };
+
+                        match final_result {
                             Ok(_) => {
                                 self.table_s3_defaults
-                                    .remove_table(database, &identifier.name);
+                                    .remove_table(&target, &identifier.name);
                             }
                             // The table was already removed (a concurrent drop), which is
                             // an acceptable outcome for a cascade, so keep going.
                             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
                                 self.table_s3_defaults
-                                    .remove_table(database, &identifier.name);
+                                    .remove_table(&target, &identifier.name);
                             }
                             Err(e) => {
                                 return Err(Self::map_http_status_error(
@@ -2218,9 +2343,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     }
                 }
                 // The namespace itself is already gone. Skip the optional views endpoint and
-                // fall through to drop_namespace, which applies canonical if_exists handling.
+                // fall through to drop_single_namespace, which applies canonical if_exists handling.
                 Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
-                    return drop_namespace().await;
+                    namespace_missing = true;
                 }
                 Err(e) => {
                     return Err(Self::map_http_status_error(
@@ -2229,62 +2354,63 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     ));
                 }
             }
-            match self
-                .list_all_view_identifiers(catalog_config, ns_string.clone())
-                .await?
-            {
-                Ok(identifiers) => {
-                    for identifier in identifiers {
-                        match self
-                            .with_auth_retry(|client| {
-                                let prefix = prefix.clone();
-                                let ns_string = ns_string.clone();
-                                let name = identifier.name.clone();
-                                async move { client.drop_view(prefix, ns_string, name).await }
-                            })
-                            .await?
-                        {
-                            Ok(_) => {}
-                            // The view was already removed (a concurrent drop), which is
-                            // an acceptable outcome for a cascade, so keep going.
-                            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {}
-                            Err(e) => {
-                                return Err(Self::map_http_status_error(
-                                    e.status(),
-                                    format!(
-                                        "Failed to drop view '{}' while cascading namespace drop: {e}",
-                                        identifier.name
-                                    ),
-                                ));
+
+            if !namespace_missing {
+                match self
+                    .list_all_view_identifiers(catalog_config, ns_string.clone())
+                    .await?
+                {
+                    Ok(identifiers) => {
+                        for identifier in identifiers {
+                            match self
+                                .with_auth_retry(|client| {
+                                    let prefix = prefix.clone();
+                                    let ns_string = ns_string.clone();
+                                    let name = identifier.name.clone();
+                                    async move { client.drop_view(prefix, ns_string, name).await }
+                                })
+                                .await?
+                            {
+                                Ok(_) => {}
+                                // The view was already removed (a concurrent drop), which is
+                                // an acceptable outcome for a cascade, so keep going.
+                                Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {}
+                                Err(e) => {
+                                    return Err(Self::map_http_status_error(
+                                        e.status(),
+                                        format!(
+                                            "Failed to drop view '{}' while cascading namespace drop: {e}",
+                                            identifier.name
+                                        ),
+                                    ));
+                                }
                             }
                         }
                     }
-                }
-                // The namespace itself is already gone; fall through to drop_namespace,
-                // which applies the canonical if_exists handling below.
-                Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {}
-                // The views endpoint is optional in the Iceberg REST spec, so a catalog
-                // that does not implement it answers 405, 406, or 501. There are then no views
-                // to cascade, so tolerate it and continue to the namespace drop. The tables
-                // endpoint is mandatory, so the list_tables arm above does not tolerate these
-                // statuses and a 405, 406, or 501 there is surfaced as a genuine failure.
-                Err(e)
-                    if matches!(
-                        e.status(),
-                        Some(reqwest::StatusCode::METHOD_NOT_ALLOWED)
-                            | Some(reqwest::StatusCode::NOT_ACCEPTABLE)
-                            | Some(reqwest::StatusCode::NOT_IMPLEMENTED)
-                    ) => {}
-                Err(e) => {
-                    return Err(Self::map_http_status_error(
-                        e.status(),
-                        format!("Failed to list views while cascading namespace drop: {e}"),
-                    ));
+                    // The namespace itself is already gone; fall through to drop_single_namespace.
+                    Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {}
+                    // The views endpoint is optional in the Iceberg REST spec, so a catalog
+                    // that does not implement it answers 405, 406, or 501.
+                    Err(e)
+                        if matches!(
+                            e.status(),
+                            Some(reqwest::StatusCode::METHOD_NOT_ALLOWED)
+                                | Some(reqwest::StatusCode::NOT_ACCEPTABLE)
+                                | Some(reqwest::StatusCode::NOT_IMPLEMENTED)
+                        ) => {}
+                    Err(e) => {
+                        return Err(Self::map_http_status_error(
+                            e.status(),
+                            format!("Failed to list views while cascading namespace drop: {e}"),
+                        ));
+                    }
                 }
             }
+
+            drop_single_namespace(&target, !is_root || if_exists).await?;
         }
 
-        drop_namespace().await
+        Ok(())
     }
 
     async fn register_iceberg_table(
@@ -9310,5 +9436,185 @@ mod tests {
             ])),
         );
         assert!(matches!(dup, Err(CatalogError::InvalidArgument(_))));
+    }
+
+    #[tokio::test]
+    async fn test_drop_database_cascade_recursive_child_namespaces_and_purge_fallback() {
+        let ctx = TestContext::new(Some("polaris")).await;
+        let parent = Namespace::try_from(vec!["parent".to_string()]).unwrap();
+        let child_encoded = "parent%1Fchild";
+
+        // Listing children of `parent` returns `parent.child` plus an unrelated root namespace
+        // that must be ignored.
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces").as_str()))
+            .and(query_param("parent", "parent"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "namespaces": [["parent", "child"], ["unrelated"]]
+            })))
+            .mount(&ctx.server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces").as_str()))
+            .and(query_param("parent", "parent\x1Fchild"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "namespaces": []
+            })))
+            .mount(&ctx.server)
+            .await;
+
+        ctx.mock_get_json(
+            &ctx.path(&format!("/namespaces/{child_encoded}/tables")),
+            serde_json::json!({
+                "identifiers": [
+                    { "namespace": ["parent", "child"], "name": "t1" },
+                    { "namespace": ["parent", "child"], "name": "t2" }
+                ]
+            }),
+        )
+        .await;
+
+        // First table rejects purgeRequested=true with 403 (default Polaris behavior), then
+        // succeeds on purgeRequested=false. Second table goes straight to purgeRequested=false.
+        Mock::given(method("DELETE"))
+            .and(path(
+                ctx.path(&format!("/namespaces/{child_encoded}/tables/t1"))
+                    .as_str(),
+            ))
+            .and(query_param("purgeRequested", "true"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Unable to purge entity: t1",
+                    "type": "ForbiddenException",
+                    "code": 403
+                }
+            })))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(
+                ctx.path(&format!("/namespaces/{child_encoded}/tables/t1"))
+                    .as_str(),
+            ))
+            .and(query_param("purgeRequested", "false"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(
+                ctx.path(&format!("/namespaces/{child_encoded}/tables/t2"))
+                    .as_str(),
+            ))
+            .and(query_param("purgeRequested", "false"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        ctx.mock_get_json(
+            &ctx.path(&format!("/namespaces/{child_encoded}/views")),
+            serde_json::json!({ "identifiers": [] }),
+        )
+        .await;
+        Mock::given(method("DELETE"))
+            .and(path(
+                ctx.path(&format!("/namespaces/{child_encoded}")).as_str(),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        ctx.mock_get_json(
+            &ctx.path("/namespaces/parent/tables"),
+            serde_json::json!({ "identifiers": [] }),
+        )
+        .await;
+        ctx.mock_get_json(
+            &ctx.path("/namespaces/parent/views"),
+            serde_json::json!({ "identifiers": [] }),
+        )
+        .await;
+        Mock::given(method("DELETE"))
+            .and(path(ctx.path("/namespaces/parent").as_str()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        // Unrelated namespace must never be touched.
+        Mock::given(method("DELETE"))
+            .and(path(ctx.path("/namespaces/unrelated").as_str()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&ctx.server)
+            .await;
+
+        ctx.catalog
+            .drop_database(
+                &parent,
+                DropDatabaseOptions {
+                    if_exists: false,
+                    cascade: true,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_drop_database_cascade_preserves_genuine_403_on_table_drop() {
+        let ctx = TestContext::new(Some("polaris")).await;
+        let ns = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
+
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces").as_str()))
+            .and(query_param("parent", "ns1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "namespaces": []
+            })))
+            .mount(&ctx.server)
+            .await;
+        ctx.mock_get_json(
+            &ctx.path("/namespaces/ns1/tables"),
+            serde_json::json!({
+                "identifiers": [{ "namespace": ["ns1"], "name": "protected" }]
+            }),
+        )
+        .await;
+        Mock::given(method("DELETE"))
+            .and(path(ctx.path("/namespaces/ns1/tables/protected").as_str()))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Not authorized for TABLE_DROP",
+                    "type": "ForbiddenException",
+                    "code": 403
+                }
+            })))
+            .expect(2)
+            .mount(&ctx.server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(ctx.path("/namespaces/ns1").as_str()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&ctx.server)
+            .await;
+
+        let err = ctx
+            .catalog
+            .drop_database(
+                &ns,
+                DropDatabaseOptions {
+                    if_exists: false,
+                    cascade: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::Forbidden(_)), "{err:?}");
     }
 }

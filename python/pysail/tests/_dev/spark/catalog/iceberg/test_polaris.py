@@ -55,6 +55,7 @@ _POLARIS_ALT_REALM = "ALT_REALM"
 _POLARIS_CLIENT_ID = "root"
 _POLARIS_CLIENT_SECRET = "s3cr3t"  # noqa: S105
 _POLARIS_CATALOG_NAME = "polaris_demo"
+_POLARIS_DEFAULT_PURGE_CATALOG_NAME = "polaris_default_purge"
 _POLARIS_ALT_CATALOG_NAME = "polaris_alt"
 _POLARIS_ROLE_ARN = "arn:aws:iam::000000000000:role/polaris"
 _BUCKET = "icebergdata"
@@ -213,6 +214,13 @@ def polaris_vended_stack() -> Generator[_PolarisVendedStack, None, None]:
                 _bootstrap_polaris_catalog(
                     polaris_endpoint,
                     silo,
+                    realm=_POLARIS_REALM,
+                    catalog_name=_POLARIS_DEFAULT_PURGE_CATALOG_NAME,
+                    drop_with_purge_enabled=False,
+                )
+                _bootstrap_polaris_catalog(
+                    polaris_endpoint,
+                    silo,
                     realm=_POLARIS_ALT_REALM,
                     catalog_name=_POLARIS_ALT_CATALOG_NAME,
                 )
@@ -239,6 +247,13 @@ def remote(
     catalog_config = (
         f'[{{name="sail", type="iceberg-rest", uri="{polaris_vended_stack.catalog_uri}", '
         f'warehouse="{_POLARIS_CATALOG_NAME}", vended_credentials=true, '
+        f'access_delegation="{VENDED_ACCESS_DELEGATION}", '
+        f'oauth_client_id="{_POLARIS_CLIENT_ID}", '
+        f'oauth_client_secret="{_POLARIS_CLIENT_SECRET}", '
+        'oauth_scope="PRINCIPAL_ROLE:ALL", '
+        f'headers={{"Polaris-Realm"="{_POLARIS_REALM}"}}}}, '
+        f'{{name="default_purge", type="iceberg-rest", uri="{polaris_vended_stack.catalog_uri}", '
+        f'warehouse="{_POLARIS_DEFAULT_PURGE_CATALOG_NAME}", vended_credentials=true, '
         f'access_delegation="{VENDED_ACCESS_DELEGATION}", '
         f'oauth_client_id="{_POLARIS_CLIENT_ID}", '
         f'oauth_client_secret="{_POLARIS_CLIENT_SECRET}", '
@@ -368,6 +383,28 @@ def test_polaris_multilevel_namespace_queries_and_dml(spark: SparkSession) -> No
         v_rows = spark.sql(f"SELECT id, val FROM {v1} ORDER BY id").collect()  # noqa: S608
         assert [(r.id, r.val) for r in v_rows] == [(3, "c"), (4, "d")]
     finally:
-        spark.sql(f"DROP NAMESPACE IF EXISTS sail.{leaf} CASCADE").collect()
-        spark.sql(f"DROP NAMESPACE IF EXISTS sail.{mid} CASCADE").collect()
         spark.sql(f"DROP NAMESPACE IF EXISTS sail.{root} CASCADE").collect()
+
+
+def test_polaris_drop_namespace_cascade_default_purge_and_nested(spark: SparkSession) -> None:
+    """Verify DROP NAMESPACE CASCADE works on default Polaris (drop-with-purge=false) and nested trees."""
+    root = "casc_default_root"
+    child = f"{root}.nested"
+    spark.sql(f"CREATE NAMESPACE default_purge.{root}").collect()
+    spark.sql(f"CREATE NAMESPACE default_purge.{child}").collect()
+    try:
+        spark.sql(f"CREATE TABLE default_purge.{root}.t_root (id INT) USING iceberg").collect()
+        spark.sql(f"INSERT INTO default_purge.{root}.t_root VALUES (1)").collect()  # noqa: S608
+        spark.sql(f"CREATE TABLE default_purge.{child}.t_child (id INT) USING iceberg").collect()
+        spark.sql(f"INSERT INTO default_purge.{child}.t_child VALUES (2)").collect()  # noqa: S608
+        spark.sql(
+            f"CREATE VIEW default_purge.{child}.v_child AS SELECT id FROM default_purge.{child}.t_child"  # noqa: S608
+        ).collect()
+
+        # Single recursive CASCADE must remove nested child namespaces, views, and tables
+        # even when Polaris disables drop-with-purge by default.
+        spark.sql(f"DROP NAMESPACE default_purge.{root} CASCADE").collect()
+        listed = [r[0] for r in spark.sql("SHOW NAMESPACES IN default_purge").collect()]
+        assert root not in listed
+    finally:
+        spark.sql(f"DROP NAMESPACE IF EXISTS default_purge.{root} CASCADE").collect()
