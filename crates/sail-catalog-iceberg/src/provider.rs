@@ -12,8 +12,9 @@ use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{
     BeginTableAccessRequest, LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest,
-    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate,
+    LakehouseCreatePlan, LakehouseCreateRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+    plan_lakehouse_create_from_requirement,
 };
 use sail_catalog::openapi::{REDACTED, sanitize_url};
 use sail_catalog::provider::{
@@ -39,7 +40,8 @@ use sail_iceberg::{
 use tokio::sync::OnceCell;
 
 use crate::credentials::{
-    RefreshedStorageCredential, extract_table_s3_defaults,
+    RefreshedStorageCredential, ambient_s3_endpoint_configured, extract_table_s3_defaults,
+    extract_table_s3_environment_route_from_endpoint, extract_table_s3_environment_routes,
     extract_table_storage_credentials_with_locations, is_secret_config_key, is_url_config_key,
     parent_directory_location, remote_signing_enabled as credentials_remote_signing_enabled,
     select_refreshed_storage_credential,
@@ -84,6 +86,7 @@ type TableS3DefaultsKey = (Vec<String>, String);
 struct TableS3DefaultsCacheInner {
     entries: HashMap<TableS3DefaultsKey, CachedTableS3Defaults>,
     order: VecDeque<TableS3DefaultsKey>,
+    last_valid_endpoint: Option<S3Endpoint>,
 }
 
 /// Bounded per-table cache of non-secret `LoadTableResult.config` S3 transport defaults,
@@ -136,6 +139,31 @@ impl TableS3DefaultsCache {
         }
         guard.order.push_back(key.clone());
         guard.entries.insert(key, value);
+    }
+
+    fn record_catalog_endpoint(&self, table_config: Option<&HashMap<String, String>>) {
+        let Some(endpoint) = extract_table_s3_defaults(table_config) else {
+            return;
+        };
+        if endpoint
+            .url
+            .as_deref()
+            .is_some_and(|url| S3Endpoint::validate_url(url).is_ok())
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.last_valid_endpoint = Some(endpoint);
+        }
+    }
+
+    fn last_valid_endpoint(&self) -> Option<S3Endpoint> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.last_valid_endpoint.clone()
     }
 
     fn remove_table(&self, database: &Namespace, table: &str) {
@@ -1252,13 +1280,32 @@ impl IcebergRestCatalogProvider {
         catalog_config: &CatalogConfig<'_>,
         result: &crate::r#gen::LoadTableResult,
     ) -> CatalogResult<TableStorageCredentialsUpdate> {
-        if !self.options.vended_credentials {
-            return Ok(TableStorageCredentialsUpdate::NotLoaded);
-        }
+        self.table_s3_defaults
+            .record_catalog_endpoint(result.config.as_ref());
         let Some(table_location) = result.metadata.location.as_deref() else {
-            return Ok(TableStorageCredentialsUpdate::NoneIssued);
+            return Ok(if self.options.vended_credentials {
+                TableStorageCredentialsUpdate::NoneIssued
+            } else {
+                TableStorageCredentialsUpdate::NotLoaded
+            });
         };
         let additional_locations = Self::collect_additional_table_locations(result);
+        if !self.options.vended_credentials {
+            if ambient_s3_endpoint_configured() {
+                return Ok(TableStorageCredentialsUpdate::NotLoaded);
+            }
+            let routes = extract_table_s3_environment_routes(
+                table_location,
+                &additional_locations,
+                catalog_config.properties.as_ref(),
+                result.config.as_ref(),
+            );
+            return Ok(if routes.is_empty() {
+                TableStorageCredentialsUpdate::NotLoaded
+            } else {
+                TableStorageCredentialsUpdate::Provided(routes)
+            });
+        }
         let credentials = extract_table_storage_credentials_with_locations(
             table_location,
             &additional_locations,
@@ -1266,9 +1313,35 @@ impl IcebergRestCatalogProvider {
             result.config.as_ref(),
             result.storage_credentials.as_deref(),
         )?;
-        Ok(TableStorageCredentialsUpdate::from_authoritative(
-            (!credentials.is_empty()).then_some(credentials),
-        ))
+        if !credentials.is_empty() {
+            return Ok(TableStorageCredentialsUpdate::Provided(credentials));
+        }
+        let any_remote_signing =
+            Self::remote_signing_enabled(result.config.as_ref(), catalog_config)
+                || result
+                    .storage_credentials
+                    .as_deref()
+                    .is_some_and(|entries| {
+                        entries.iter().any(|entry| {
+                            credentials_remote_signing_enabled(
+                                Some(&entry.config),
+                                result.config.as_ref(),
+                                catalog_config.properties.as_ref(),
+                            )
+                        })
+                    });
+        if !any_remote_signing && !ambient_s3_endpoint_configured() {
+            let routes = extract_table_s3_environment_routes(
+                table_location,
+                &additional_locations,
+                catalog_config.properties.as_ref(),
+                result.config.as_ref(),
+            );
+            if !routes.is_empty() {
+                return Ok(TableStorageCredentialsUpdate::Provided(routes));
+            }
+        }
+        Ok(TableStorageCredentialsUpdate::NoneIssued)
     }
 
     fn validate_create_table_access_session_requirements(
@@ -1928,6 +2001,46 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             capabilities.push(LakehouseCapability::CatalogManagedCreate);
         }
         capabilities
+    }
+
+    async fn plan_lakehouse_create(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: LakehouseCreateRequest,
+    ) -> CatalogResult<LakehouseCreatePlan> {
+        let _ = (database, table);
+        let requirement = self.create_table_metadata_requirement(&request.options)?;
+        let mut plan = plan_lakehouse_create_from_requirement(
+            self.get_name(),
+            request.catalog_table,
+            &request.options,
+            requirement,
+            &self.lakehouse_capabilities(),
+        );
+        if !ambient_s3_endpoint_configured()
+            && let Some(location) = plan.table.status.location.as_deref()
+        {
+            let catalog_config = self.resolved_catalog_config().await?;
+            let mut routes = extract_table_s3_environment_routes(
+                location,
+                &[],
+                catalog_config.properties.as_ref(),
+                None,
+            );
+            if routes.is_empty()
+                && !Self::remote_signing_enabled(None, catalog_config)
+                && let Some(endpoint) = self.table_s3_defaults.last_valid_endpoint()
+                && let Some(route) =
+                    extract_table_s3_environment_route_from_endpoint(location, &endpoint)
+            {
+                routes.push(route);
+            }
+            if !routes.is_empty() {
+                plan.table.initial_credentials = TableStorageCredentialsUpdate::Provided(routes);
+            }
+        }
+        Ok(plan)
     }
 
     async fn get_lakehouse_table(

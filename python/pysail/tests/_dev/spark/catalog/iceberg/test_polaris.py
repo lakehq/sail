@@ -56,6 +56,7 @@ _POLARIS_CLIENT_ID = "root"
 _POLARIS_CLIENT_SECRET = "s3cr3t"  # noqa: S105
 _POLARIS_CATALOG_NAME = "polaris_demo"
 _POLARIS_DEFAULT_PURGE_CATALOG_NAME = "polaris_default_purge"
+_POLARIS_NO_STS_CATALOG_NAME = "polaris_no_sts"
 _POLARIS_ALT_CATALOG_NAME = "polaris_alt"
 _POLARIS_ROLE_ARN = "arn:aws:iam::000000000000:role/polaris"
 _BUCKET = "icebergdata"
@@ -103,8 +104,9 @@ def _bootstrap_polaris_catalog(
     realm: str = _POLARIS_REALM,
     catalog_name: str = _POLARIS_CATALOG_NAME,
     drop_with_purge_enabled: bool = True,
+    sts_unavailable: bool = False,
 ) -> str:
-    """Exchange Polaris bootstrap credentials for OAuth2 token and provision the S3 STS catalog."""
+    """Exchange Polaris bootstrap credentials for OAuth2 token and provision the S3 catalog."""
     token_response = requests.post(
         f"{polaris_endpoint}/api/catalog/v1/oauth/tokens",
         data={
@@ -127,6 +129,20 @@ def _bootstrap_polaris_catalog(
     properties = {"default-base-location": catalog_location}
     if drop_with_purge_enabled:
         properties["polaris.config.drop-with-purge.enabled"] = "true"
+    storage_config_info: dict[str, Any] = {
+        "storageType": "S3",
+        "allowedLocations": [catalog_location],
+        "region": SILO_REGION,
+        "endpoint": silo.host_endpoint,
+        "endpointInternal": SILO_INTERNAL_ENDPOINT,
+        "pathStyleAccess": True,
+        "kmsUnavailable": True,
+    }
+    if sts_unavailable:
+        storage_config_info["stsUnavailable"] = True
+    else:
+        storage_config_info["roleArn"] = _POLARIS_ROLE_ARN
+        storage_config_info["stsEndpoint"] = SILO_INTERNAL_ENDPOINT
     requests.post(
         f"{polaris_endpoint}/api/management/v1/catalogs",
         json={
@@ -135,17 +151,7 @@ def _bootstrap_polaris_catalog(
                 "type": "INTERNAL",
                 "readOnly": False,
                 "properties": properties,
-                "storageConfigInfo": {
-                    "storageType": "S3",
-                    "allowedLocations": [catalog_location],
-                    "roleArn": _POLARIS_ROLE_ARN,
-                    "region": SILO_REGION,
-                    "endpoint": silo.host_endpoint,
-                    "endpointInternal": SILO_INTERNAL_ENDPOINT,
-                    "stsEndpoint": SILO_INTERNAL_ENDPOINT,
-                    "pathStyleAccess": True,
-                    "kmsUnavailable": True,
-                },
+                "storageConfigInfo": storage_config_info,
             }
         },
         headers=auth_headers,
@@ -217,6 +223,13 @@ def polaris_vended_stack() -> Generator[_PolarisVendedStack, None, None]:
                     realm=_POLARIS_REALM,
                     catalog_name=_POLARIS_DEFAULT_PURGE_CATALOG_NAME,
                     drop_with_purge_enabled=False,
+                )
+                _bootstrap_polaris_catalog(
+                    polaris_endpoint,
+                    silo,
+                    realm=_POLARIS_REALM,
+                    catalog_name=_POLARIS_NO_STS_CATALOG_NAME,
+                    sts_unavailable=True,
                 )
                 _bootstrap_polaris_catalog(
                     polaris_endpoint,
@@ -445,3 +458,59 @@ def test_polaris_view_default_namespace_resolution(
     finally:
         spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns1} CASCADE").collect()
         spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns2} CASCADE").collect()
+
+
+def test_polaris_sts_unavailable_s3_endpoint_routing(
+    sail_mode: SailMode,
+    polaris_vended_stack: _PolarisVendedStack,
+) -> None:
+    """Verify Polaris stsUnavailable catalogs route S3 via LoadTableResult.config without AWS_ENDPOINT."""
+    catalog_config = (
+        f'[{{name="no_sts", type="iceberg-rest", uri="{polaris_vended_stack.catalog_uri}", '
+        f'warehouse="{_POLARIS_NO_STS_CATALOG_NAME}", vended_credentials=false, '
+        f'oauth_client_id="{_POLARIS_CLIENT_ID}", '
+        f'oauth_client_secret="{_POLARIS_CLIENT_SECRET}", '
+        'oauth_scope="PRINCIPAL_ROLE:ALL", '
+        f'headers={{"Polaris-Realm"="{_POLARIS_REALM}"}}}}]'
+    )
+    with (
+        isolated_spark_connect_server(
+            mode=sail_mode,
+            envs={
+                "SAIL_CATALOG__LIST": catalog_config,
+                "SAIL_CATALOG__DEFAULT_CATALOG": "no_sts",
+                "AWS_ACCESS_KEY_ID": SILO_ADMIN_USER,
+                "AWS_SECRET_ACCESS_KEY": SILO_ADMIN_PASSWORD,
+                "AWS_REGION": SILO_REGION,
+                "AWS_ALLOW_HTTP": "true",
+            },
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        session = sessions.create()
+        ns = f"no_sts_ns_{sail_mode.replace('-', '_')}"
+        session.sql(f"CREATE NAMESPACE IF NOT EXISTS no_sts.{ns}").collect()
+        try:
+            session.sql(f"CREATE TABLE no_sts.{ns}.items (id INT, v STRING) USING iceberg").collect()
+            session.sql(f"INSERT INTO no_sts.{ns}.items VALUES (1, 'a'), (2, 'b')").collect()  # noqa: S608
+            rows = session.sql(f"SELECT id, v FROM no_sts.{ns}.items ORDER BY id").collect()  # noqa: S608
+            assert [(r.id, r.v) for r in rows] == [(1, "a"), (2, "b")]
+
+            # Verify CTAS and CREATE OR REPLACE TABLE AS SELECT without AWS_ENDPOINT.
+            session.sql(
+                f"CREATE TABLE no_sts.{ns}.copied USING iceberg AS SELECT id, v FROM no_sts.{ns}.items"  # noqa: S608
+            ).collect()
+            copied_rows = session.sql(
+                f"SELECT id, v FROM no_sts.{ns}.copied ORDER BY id"  # noqa: S608
+            ).collect()
+            assert [(r.id, r.v) for r in copied_rows] == [(1, "a"), (2, "b")]
+
+            session.sql(
+                f"CREATE OR REPLACE TABLE no_sts.{ns}.copied USING iceberg AS SELECT CAST(3 AS INT) AS id, 'c' AS v"
+            ).collect()
+            replaced_rows = session.sql(
+                f"SELECT id, v FROM no_sts.{ns}.copied ORDER BY id"  # noqa: S608
+            ).collect()
+            assert [(r.id, r.v) for r in replaced_rows] == [(3, "c")]
+        finally:
+            session.sql(f"DROP NAMESPACE IF EXISTS no_sts.{ns} CASCADE").collect()

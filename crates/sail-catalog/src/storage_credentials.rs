@@ -6,8 +6,8 @@ use std::time::Duration;
 use object_store::path::Path;
 use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, ReplacementAuthority,
-    ScopedStorageCredentials, ScopedTableStorageCredentials, StorageAccess, StorageLocationPrefix,
-    TableAccessCleanup, TableStorageCredentials,
+    ScopedStorageCredentials, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
+    StorageLocationPrefix, TableAccessCleanup, TableStorageCredentials,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_object_store::{
@@ -185,6 +185,10 @@ pub async fn install_create_plan_storage_credentials<C: SessionExtensionAccessor
         create_plan.materialization,
         LakehouseCreateMaterialization::None
     ) && create_plan.staged.is_none()
+        && !matches!(
+            create_plan.table.initial_credentials,
+            TableStorageCredentialsUpdate::Provided(_)
+        )
     {
         return Ok(None);
     }
@@ -382,10 +386,22 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             CredentialSource::Manager { manager, table },
         )
     };
-    if !provider.vended_credentials_enabled()
-        || !provider
-            .lakehouse_capabilities()
-            .contains(&LakehouseCapability::CredentialVending)
+    let s3_environment_only = matches!(
+        &action,
+        Some(InstallAction::Provided(entries))
+            if entries.iter().all(|entry| matches!(
+                &entry.credentials,
+                ScopedStorageCredentials::Vended(TableStorageCredentials {
+                    credential: StorageCredential::S3Environment { .. },
+                    ..
+                })
+            ))
+    );
+    if !s3_environment_only
+        && (!provider.vended_credentials_enabled()
+            || !provider
+                .lakehouse_capabilities()
+                .contains(&LakehouseCapability::CredentialVending))
     {
         return Ok(None);
     }
@@ -1228,6 +1244,44 @@ mod tests {
         );
         assert!(provider.requests.lock().unwrap().is_empty());
         assert_eq!(vended.routes_version(), 0);
+    }
+
+    #[tokio::test]
+    async fn disabled_vended_credentials_allows_s3_environment_endpoint_routes() {
+        let resolved = test_resolved_table();
+        let reference = vec!["default".to_string(), "items".to_string()];
+
+        let provider = Arc::new(TtlCatalog {
+            response: || Ok(None),
+            requests: Mutex::new(Vec::new()),
+            vended_credentials: false,
+        });
+        let (ctx, _manager, vended) = test_session(Arc::clone(&provider));
+
+        let entry = ScopedTableStorageCredentials::vended(
+            LOCATION,
+            TableStorageCredentials {
+                credential: StorageCredential::S3Environment {
+                    endpoint: sail_common_datafusion::catalog::S3EnvironmentEndpoint {
+                        url: "http://127.0.0.1:9000".to_string(),
+                        region: Some("us-east-1".to_string()),
+                        path_style_access: Some(true),
+                    },
+                },
+                expires_at_ms: None,
+                access: StorageAccess::ReadWrite,
+            },
+        );
+        install_table_storage_credentials(
+            &ctx,
+            &reference,
+            &resolved,
+            TableStorageCredentialsUpdate::Provided(vec![entry]),
+        )
+        .await
+        .unwrap();
+        assert!(provider.requests.lock().unwrap().is_empty());
+        assert_eq!(vended.routes_version(), 1);
     }
 
     #[tokio::test]
