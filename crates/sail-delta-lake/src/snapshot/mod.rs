@@ -78,6 +78,8 @@ pub struct DeltaSnapshot {
     commit_timestamps: Arc<BTreeMap<i64, i64>>,
     files_batch: OnceCell<RecordBatch>,
     version_checksum: OnceCell<Option<Arc<VersionChecksum>>>,
+    /// Whether `adds` and `removes` were materialized from a full log replay.
+    files_loaded: bool,
     /// Whether `protocol`, `metadata`, and `domain_metadata` were loaded from the
     /// authoritative Delta log (rather than a `.crc` checksum fast path).
     authoritative_header: bool,
@@ -120,6 +122,7 @@ impl Clone for DeltaSnapshot {
             commit_timestamps: Arc::clone(&self.commit_timestamps),
             files_batch,
             version_checksum,
+            files_loaded: self.files_loaded,
             authoritative_header: self.authoritative_header,
         }
     }
@@ -154,6 +157,7 @@ impl DeltaSnapshot {
             commit_timestamps: Arc::new(commit_timestamps),
             files_batch: OnceCell::new(),
             version_checksum: OnceCell::new(),
+            files_loaded: false,
             authoritative_header: false,
         })
     }
@@ -328,6 +332,7 @@ impl DeltaSnapshot {
             commit_timestamps: replayed.commit_timestamps,
             files_batch: OnceCell::new(),
             version_checksum,
+            files_loaded: false,
             authoritative_header,
         })
     }
@@ -367,6 +372,7 @@ impl DeltaSnapshot {
             commit_timestamps: Arc::new(commit_timestamps),
             files_batch: OnceCell::new(),
             version_checksum: OnceCell::new(),
+            files_loaded: true,
             authoritative_header: true,
         })
     }
@@ -670,9 +676,14 @@ impl DeltaSnapshot {
         Some(checksum)
     }
 
+    /// Returns whether active files (`adds`/`removes`) were materialized from a full log replay.
+    pub(crate) fn has_loaded_files(&self) -> bool {
+        self.files_loaded
+    }
+
     /// Returns the number of active files if known from loaded file state or a validated `.crc`.
     pub fn num_files_if_known(&self) -> Option<i64> {
-        if self.config.require_files {
+        if self.files_loaded {
             i64::try_from(self.adds.len()).ok()
         } else {
             self.version_checksum().map(|c| c.num_files)
@@ -681,7 +692,7 @@ impl DeltaSnapshot {
 
     /// Returns the total active file byte size if known from loaded file state or a validated `.crc`.
     pub fn table_size_bytes_if_known(&self) -> Option<i64> {
-        if self.config.require_files {
+        if self.files_loaded {
             self.adds
                 .iter()
                 .try_fold(0i64, |acc, add| acc.checked_add(add.size))
@@ -692,7 +703,7 @@ impl DeltaSnapshot {
 
     /// Returns the file size histogram if known from loaded file state or a validated `.crc`.
     pub fn file_size_histogram_if_known(&self) -> Option<FileSizeHistogram> {
-        if self.config.require_files {
+        if self.files_loaded {
             FileSizeHistogram::from_file_sizes(self.adds.iter().map(|add| add.size))
         } else {
             self.version_checksum()
@@ -702,7 +713,7 @@ impl DeltaSnapshot {
 
     /// Returns the count of active deletion vectors if known from loaded file state or `.crc`.
     pub fn num_deletion_vectors_if_known(&self) -> Option<i64> {
-        if self.config.require_files {
+        if self.files_loaded {
             if !deletion_vectors_readable(&self.protocol, &self.metadata) {
                 return None;
             }
@@ -720,7 +731,7 @@ impl DeltaSnapshot {
 
     /// Returns the count of records deleted via deletion vectors if known from loaded state or `.crc`.
     pub fn num_deleted_records_if_known(&self) -> Option<i64> {
-        if self.config.require_files {
+        if self.files_loaded {
             if !deletion_vectors_readable(&self.protocol, &self.metadata) {
                 return None;
             }
@@ -740,7 +751,7 @@ impl DeltaSnapshot {
 
     /// Returns the deleted record counts histogram if known from loaded state or `.crc`.
     pub fn deleted_record_counts_histogram_if_known(&self) -> Option<DeletedRecordCountsHistogram> {
-        if self.config.require_files {
+        if self.files_loaded {
             if !deletion_vectors_readable(&self.protocol, &self.metadata) {
                 return None;
             }
@@ -768,7 +779,7 @@ impl DeltaSnapshot {
             );
             return Ok(None);
         }
-        if !self.config.require_files {
+        if !self.files_loaded {
             return Ok(self.version_checksum().cloned().map(|mut checksum| {
                 checksum.txn_id = txn_id;
                 if in_commit_timestamp_opt.is_some() {
@@ -1274,6 +1285,7 @@ mod tests {
             commit_timestamps: Arc::new(BTreeMap::new()),
             files_batch: OnceCell::new(),
             version_checksum: OnceCell::new(),
+            files_loaded: true,
             authoritative_header: true,
         }
     }

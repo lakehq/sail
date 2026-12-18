@@ -2541,7 +2541,7 @@ impl PostCommit {
             .as_deref()
             .filter(|s| s.version() == prev_version);
 
-        if let Some(snapshot) = prev_snapshot.filter(|s| s.load_config().require_files) {
+        if let Some(snapshot) = prev_snapshot.filter(|s| s.has_loaded_files()) {
             if !add_keys.is_empty() || !remove_keys.is_empty() {
                 let mut matched_removes = 0usize;
                 for prev_add in snapshot.adds() {
@@ -2580,9 +2580,7 @@ impl PostCommit {
 
         // A DV update can leave file sizes and counts unchanged. Prefer the active
         // files already loaded for DML over a potentially stale checksum.
-        let prev_checksum = if let Some(snapshot) =
-            prev_snapshot.filter(|s| s.load_config().require_files)
-        {
+        let prev_checksum = if let Some(snapshot) = prev_snapshot.filter(|s| s.has_loaded_files()) {
             snapshot.build_version_checksum(None, None).ok()??
         } else if let Some(cached) = prev_snapshot.and_then(|s| s.version_checksum()) {
             cached.clone()
@@ -2721,7 +2719,7 @@ impl PostCommit {
                         .map(|hist| (0, 0, hist))
                 }
                 _ => prev_snapshot
-                    .filter(|s| s.load_config().require_files)
+                    .filter(|s| s.has_loaded_files())
                     .and_then(|s| DeletionVectorChecksumStats::from_adds(s.adds().iter()))
                     .map(|stats| {
                         (

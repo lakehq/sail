@@ -341,4 +341,149 @@ mod tests {
             "expected HEAD on commit .json for lastModified, got: {recorded_heads:?}"
         );
     }
+
+    #[tokio::test]
+    async fn detail_load_state_without_usable_crc_replays_log_only_once() {
+        use datafusion::common::Constraints;
+        use datafusion::prelude::SessionContext;
+        use sail_common_datafusion::datasource::SourceInfo;
+
+        use crate::inspection::load_state;
+        use crate::spec::inspection::DeltaInspectionType;
+
+        for (case_name, corrupt_crc) in [("missing_crc", false), ("corrupt_crc", true)] {
+            let inner = Arc::new(InMemory::new());
+            let gets = Arc::new(Mutex::new(Vec::new()));
+            let heads = Arc::new(Mutex::new(Vec::new()));
+            let store: Arc<dyn ObjectStore> = Arc::new(TrackingStore {
+                inner: inner.clone(),
+                gets: gets.clone(),
+                heads: heads.clone(),
+            });
+            let prefix = format!("detail_no_crc_{case_name}");
+            let table_url = Url::parse(&format!("memory:///{prefix}/")).unwrap();
+            let store_root = Url::parse("memory:///").unwrap();
+
+            let protocol = Protocol::new(1, 2, None, None);
+            let schema = StructType::try_new(vec![StructField::new(
+                "id",
+                DataType::Primitive(PrimitiveType::Long),
+                true,
+            )])
+            .unwrap();
+            let metadata = Metadata::try_new(
+                Some("detail_no_crc_tbl".to_string()),
+                None,
+                schema,
+                vec![],
+                1_700_000_000_000,
+                HashMap::new(),
+            )
+            .unwrap()
+            .with_table_id(format!("detail-no-crc-{case_name}"));
+            let add0 = Add {
+                path: "part-0.parquet".to_string(),
+                partition_values: HashMap::new(),
+                size: 1200,
+                modification_time: 1_700_000_000_000,
+                data_change: true,
+                stats: None,
+                tags: None,
+                deletion_vector: None,
+                base_row_id: None,
+                default_row_commit_version: None,
+                clustering_provider: None,
+                commit_version: None,
+                commit_timestamp: None,
+            };
+            let add1 = Add {
+                path: "part-1.parquet".to_string(),
+                size: 3400,
+                ..add0.clone()
+            };
+            let commit0_bytes = format!(
+                "{}\n{}\n{}\n",
+                serde_json::to_string(&Action::Protocol(protocol)).unwrap(),
+                serde_json::to_string(&Action::Metadata(metadata)).unwrap(),
+                serde_json::to_string(&Action::Add(add0)).unwrap(),
+            );
+            let commit1_bytes = format!("{}\n", serde_json::to_string(&Action::Add(add1)).unwrap());
+            let commit0_path = Path::from(format!("{prefix}/{}", commit_path(0)));
+            let commit1_path = Path::from(format!("{prefix}/{}", commit_path(1)));
+            inner
+                .put(&commit0_path, commit0_bytes.into())
+                .await
+                .unwrap();
+            inner
+                .put(&commit1_path, commit1_bytes.into())
+                .await
+                .unwrap();
+            if corrupt_crc {
+                let crc1_path = Path::from(format!("{prefix}/{}", checksum_path(1)));
+                inner
+                    .put(&crc1_path, "{not valid json".into())
+                    .await
+                    .unwrap();
+            }
+
+            let ctx = SessionContext::new();
+            ctx.runtime_env().register_object_store(&store_root, store);
+            let session = ctx.state();
+            let info = SourceInfo {
+                paths: vec![table_url.to_string()],
+                lakehouse_table: None,
+                schema: None,
+                constraints: Constraints::default(),
+                partition_by: vec![],
+                bucket_by: None,
+                sort_order: vec![],
+                options: vec![],
+                read_case_sensitive: false,
+                snapshot_pins: None,
+            };
+
+            let state = load_state(&session, info, DeltaInspectionType::Detail)
+                .await
+                .unwrap();
+            assert!(
+                state.snapshot.has_loaded_files(),
+                "{case_name}: fallback replay should record materialized files"
+            );
+            let detail_batch = batch(&state).await.unwrap();
+            let num_files = detail_batch
+                .column_by_name("numFiles")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0);
+            let size_in_bytes = detail_batch
+                .column_by_name("sizeInBytes")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0);
+            assert_eq!(num_files, 2, "{case_name}");
+            assert_eq!(size_in_bytes, 4600, "{case_name}");
+
+            let recorded_gets = gets.lock().unwrap().clone();
+            let commit0_reads = recorded_gets
+                .iter()
+                .filter(|p| p.ends_with("00000000000000000000.json"))
+                .count();
+            let commit1_reads = recorded_gets
+                .iter()
+                .filter(|p| p.ends_with("00000000000000000001.json"))
+                .count();
+            assert_eq!(
+                commit0_reads, 1,
+                "{case_name}: expected single replay of v0 commit, got GETs: {recorded_gets:?}"
+            );
+            assert_eq!(
+                commit1_reads, 1,
+                "{case_name}: expected single replay of v1 commit, got GETs: {recorded_gets:?}"
+            );
+        }
+    }
 }
