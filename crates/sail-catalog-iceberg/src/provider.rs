@@ -490,7 +490,7 @@ impl CatalogConfig<'_> {
                 Some((name, value.as_str()))
             })
             .collect();
-        entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        entries.sort_unstable_by_key(|(a, _)| *a);
         let mut headers = Vec::with_capacity(entries.len());
         for (name, value) in entries {
             headers.push(validate_custom_header(name, value)?);
@@ -9359,8 +9359,9 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/namespaces/db1/tables"))
             .and(|req: &wiremock::Request| {
-                let body: serde_json::Value =
-                    serde_json::from_slice(&req.body).expect("valid JSON body");
+                let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                    return false;
+                };
                 body["properties"]["format-version"] == "3"
                     && body["schema"]["fields"][0]["initial-default"] == 42
                     && body["schema"]["fields"][0]["write-default"] == 42
