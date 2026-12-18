@@ -398,7 +398,8 @@ impl CatalogConfig<'_> {
     fn warehouse(&self) -> Option<String> {
         self.properties
             .get(REST_CATALOG_PROP_WAREHOUSE)
-            .map(|value| value.trim_end_matches('/').to_string())
+            .map(|value| value.trim().trim_end_matches('/').to_string())
+            .filter(|value| !value.is_empty())
     }
 
     fn prefix(&self) -> Option<&str> {
@@ -669,7 +670,13 @@ impl IcebergRestCatalogProvider {
             )
             .await?;
             let result = call(client).await;
-            if !matches!(&result, Err(e) if e.status() == Some(reqwest::StatusCode::UNAUTHORIZED)) {
+            if !matches!(
+                &result,
+                Err(e) if matches!(
+                    e.status().map(|s| s.as_u16()),
+                    Some(401 | 419)
+                )
+            ) {
                 return Ok(result);
             }
             if let Some(rejected) = token.as_deref() {
@@ -1030,6 +1037,7 @@ impl IcebergRestCatalogProvider {
         match status {
             Some(reqwest::StatusCode::UNAUTHORIZED) => CatalogError::Unauthorized(message),
             Some(reqwest::StatusCode::FORBIDDEN) => CatalogError::Forbidden(message),
+            Some(status) if status.as_u16() == 419 => CatalogError::AuthExpired(message),
             Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => CatalogError::RateLimited(message),
             _ => CatalogError::External(message),
         }
@@ -1820,6 +1828,7 @@ impl IcebergRestCatalogProvider {
             }
             Some(401) => CatalogError::Unauthorized(format!("Failed to load view: {e}")),
             Some(403) => CatalogError::Forbidden(format!("Failed to load view: {e}")),
+            Some(419) => CatalogError::AuthExpired(format!("Failed to load view: {e}")),
             Some(429) => CatalogError::RateLimited(format!("Failed to load view: {e}")),
             _ => CatalogError::External(format!(
                 "Failed to load view {}.{}: {e}",
@@ -3619,15 +3628,17 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     {
                         return Err(not_found);
                     }
-                    let unsupported = matches!(
-                        error.status(),
+                    let unsupported = match error.status() {
                         Some(
-                            reqwest::StatusCode::NOT_FOUND
-                                | reqwest::StatusCode::METHOD_NOT_ALLOWED
-                                | reqwest::StatusCode::NOT_ACCEPTABLE
-                                | reqwest::StatusCode::NOT_IMPLEMENTED
-                        )
-                    );
+                            reqwest::StatusCode::METHOD_NOT_ALLOWED
+                            | reqwest::StatusCode::NOT_ACCEPTABLE
+                            | reqwest::StatusCode::NOT_IMPLEMENTED,
+                        ) => true,
+                        Some(reqwest::StatusCode::NOT_FOUND) => {
+                            catalog_config.supports_load_credentials() != Some(true)
+                        }
+                        _ => false,
+                    };
                     if !unsupported {
                         let message = format!(
                             "Failed to load storage credentials for table {}.{}: {}",
@@ -9419,6 +9430,100 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status.name, "v3_tbl");
+    }
+
+    #[tokio::test]
+    async fn test_empty_warehouse_is_filtered_and_419_retries_and_maps_to_auth_expired() {
+        let empty_wh = load_merged_test_config(
+            HashMap::new(),
+            HashMap::from([(REST_CATALOG_PROP_WAREHOUSE.to_string(), "  / ".to_string())]),
+            HashMap::new(),
+            None,
+        )
+        .await;
+        assert_eq!(empty_wh.warehouse(), None);
+
+        // HTTP 419 triggers token invalidation + one retry, and maps to AuthExpired if retry also fails.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "defaults": {},
+                "overrides": {}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces"))
+            .respond_with(ResponseTemplate::new(419).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Authentication timeout",
+                    "type": "AuthenticationTimeoutException",
+                    "code": 419
+                }
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let catalog = IcebergRestCatalogProvider::new(
+            "test".to_string(),
+            test_options(HashMap::from([(
+                REST_CATALOG_PROP_URI.to_string(),
+                server.uri(),
+            )])),
+        )
+        .unwrap();
+        assert!(matches!(
+            catalog.list_databases(None).await,
+            Err(CatalogError::AuthExpired(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_advertised_load_credentials_does_not_latch_unsupported_on_non_iceberg_404() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "defaults": {},
+                "overrides": {},
+                "endpoints": ["GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials"]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/db1/tables/t1/credentials"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("proxy route not found"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let catalog = IcebergRestCatalogProvider::new(
+            "test".to_string(),
+            test_options_with_vended_credentials(
+                HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.uri())]),
+                true,
+            ),
+        )
+        .unwrap();
+        let ns = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let err = catalog
+            .get_table_storage_credentials(
+                &ns,
+                "t1",
+                TableStorageCredentialsRequest {
+                    format: sail_common_datafusion::catalog::LakehouseFormat::Iceberg,
+                    table_id: None,
+                    location: "s3://bucket/db1/t1".to_string(),
+                    access: sail_common_datafusion::catalog::StorageAccess::Read,
+                    staging_table_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::External(_)), "{err:?}");
+        assert!(!catalog.load_credentials_unsupported.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
