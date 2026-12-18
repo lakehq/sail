@@ -335,7 +335,7 @@ use sail_iceberg::physical_plan::{
     IcebergEqualityDeleteWriterExec, IcebergFileTasksExec, IcebergManifestScanExec,
     IcebergMergeMetadataExec, IcebergMetadataRelationExec, IcebergMetadataScanExec,
     IcebergPartitionTransformExpr, IcebergProcedureExec, IcebergRewriteExec,
-    IcebergScanByDataFilesExec, IcebergWriterExec, IcebergZOrderExpr,
+    IcebergScanByDataFilesExec, IcebergStatisticsExec, IcebergWriterExec, IcebergZOrderExpr,
 };
 use sail_iceberg::spec::Transform as IcebergTransform;
 use sail_iceberg::{IcebergWriteContext, IcebergWriterExecOptions, SnapshotUpdateKind};
@@ -2548,6 +2548,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
                 Ok(Arc::new(IcebergMetadataScanExec::new(input)))
             }
+            NodeKind::IcebergStatistics(r#gen::IcebergStatisticsExecNode { input }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                Ok(Arc::new(IcebergStatisticsExec::new(input, Vec::new())))
+            }
             NodeKind::IcebergDeleteApply(r#gen::IcebergDeleteApplyExecNode {
                 input,
                 data_file_path,
@@ -4244,6 +4249,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Arc::clone(metadata_scan.input()),
             )?;
             NodeKind::IcebergMetadataScan(r#gen::IcebergMetadataScanExecNode { input })
+        } else if let Some(statistics) = node.downcast_ref::<IcebergStatisticsExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                Arc::clone(statistics.input()),
+            )?;
+            NodeKind::IcebergStatistics(r#gen::IcebergStatisticsExecNode { input })
         } else if let Some(delete_apply) = node.downcast_ref::<IcebergDeleteApplyExec>() {
             let input = try_encode_physical_plan_with_converter(
                 self,

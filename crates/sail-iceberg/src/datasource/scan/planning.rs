@@ -51,6 +51,15 @@ pub(crate) struct IcebergScanPlan {
 }
 
 impl IcebergScanPlan {
+    #[cfg(test)]
+    pub(crate) fn from_tasks(tasks: Vec<IcebergFileScanTask>) -> Self {
+        Self {
+            tasks,
+            filters: Vec::new(),
+            limit: None,
+        }
+    }
+
     pub fn matches(&self, filters: &[Expr], limit: Option<usize>) -> bool {
         self.filters == filters && self.limit == limit
     }

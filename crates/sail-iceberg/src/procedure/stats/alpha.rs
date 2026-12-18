@@ -9,7 +9,7 @@ const MAX_THETA: u64 = i64::MAX as u64;
 // [CREDIT]: https://github.com/apache/datasketches-java/blob/6.2.0/src/main/java/org/apache/datasketches/theta/HeapAlphaSketch.java
 // Puffin requires the Alpha update family. The serialized blob is an ordered compact
 // Theta sketch, which can be read and unioned by other DataSketches implementations.
-pub(super) struct AlphaSketch {
+pub(crate) struct AlphaSketch {
     hashes: HashSet<u64>,
     theta: u64,
 }
@@ -24,7 +24,7 @@ impl Default for AlphaSketch {
 }
 
 impl AlphaSketch {
-    pub(super) fn update(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn update(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -42,7 +42,7 @@ impl AlphaSketch {
         Ok(())
     }
 
-    pub(super) fn compact(self) -> (Vec<u8>, i64) {
+    pub(crate) fn compact(self) -> (Vec<u8>, i64) {
         let mut hashes: Vec<_> = self
             .hashes
             .into_iter()

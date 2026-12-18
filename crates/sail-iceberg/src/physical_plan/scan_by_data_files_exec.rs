@@ -24,6 +24,7 @@ use datafusion::physical_expr::{Distribution, EquivalenceProperties, PhysicalExp
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
@@ -605,6 +606,8 @@ pub struct IcebergScanByDataFilesExec {
     input_file_projection: Option<ProjectionExprs>,
     /// Whether each upstream partition owns a complete rewrite group.
     preserve_file_groups: bool,
+    /// Planner statistics for the projected output schema (driver-side planning only).
+    statistics: Statistics,
     /// Cached plan properties.
     cache: Arc<PlanProperties>,
 }
@@ -629,6 +632,7 @@ impl IcebergScanByDataFilesExec {
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
+        let statistics = Statistics::new_unknown(output_schema.as_ref());
         Ok(Self {
             input,
             table_url,
@@ -640,6 +644,7 @@ impl IcebergScanByDataFilesExec {
             limit,
             input_file_projection: None,
             preserve_file_groups: false,
+            statistics,
             cache,
         })
     }
@@ -680,6 +685,9 @@ impl IcebergScanByDataFilesExec {
             Some(projection) => Arc::new(projection.project_schema(&self.scan_output_schema)?),
             None => Arc::clone(&self.scan_output_schema),
         };
+        if projection.is_some() {
+            self.statistics = Statistics::new_unknown(self.output_schema.as_ref());
+        }
         self.input_file_projection = projection;
         self.cache = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&self.output_schema)),
@@ -698,6 +706,15 @@ impl IcebergScanByDataFilesExec {
 
     pub fn preserve_file_groups(mut self) -> Self {
         self.preserve_file_groups = true;
+        self
+    }
+
+    pub fn with_output_statistics(mut self, statistics: Statistics) -> Self {
+        if statistics.column_statistics.len() == self.output_schema.fields().len() {
+            self.statistics = statistics;
+        } else {
+            self.statistics = Statistics::new_unknown(self.output_schema.as_ref());
+        }
         self
     }
 
@@ -807,6 +824,18 @@ impl ExecutionPlan for IcebergScanByDataFilesExec {
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![!self.preserve_file_groups]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        if args.partition().is_none() {
+            Ok(Arc::new(self.statistics.clone()))
+        } else {
+            Ok(Arc::new(Statistics::new_unknown(self.schema().as_ref())))
+        }
     }
 
     fn execute(

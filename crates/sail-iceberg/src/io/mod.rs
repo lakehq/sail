@@ -101,8 +101,25 @@ impl StoreContext {
         ctx: &datafusion::execution::TaskContext,
         location: &str,
     ) -> Result<(Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
+        self.statistics_object_with_runtime(ctx.runtime_env().as_ref(), location)
+    }
+
+    /// Resolve a statistics file for a planning session.
+    pub(crate) fn statistics_object_for_session(
+        &self,
+        session: &dyn Session,
+        location: &str,
+    ) -> Result<(Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
+        self.statistics_object_with_runtime(session.runtime_env().as_ref(), location)
+    }
+
+    fn statistics_object_with_runtime(
+        &self,
+        runtime: &datafusion::execution::runtime_env::RuntimeEnv,
+        location: &str,
+    ) -> Result<(Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
         if let Some(url) = crate::utils::parse_absolute_url(location) {
-            let store = ctx.runtime_env().object_store_registry.get_store(&url)?;
+            let store = runtime.object_store_registry.get_store(&url)?;
             let path = self.statistics_uri_path(&url, location)?;
             Ok((store, path))
         } else {
