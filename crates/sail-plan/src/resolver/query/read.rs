@@ -17,7 +17,10 @@ use sail_catalog::lakehouse::{
     LakehouseResolvedTable, ResolveLakehouseTableRequest, TableAccessPurpose,
 };
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::provider::CatalogProvider;
+use sail_catalog::provider::{
+    CatalogProvider, VIEW_DEFAULT_CATALOG_METADATA_KEY, VIEW_DEFAULT_NAMESPACE_METADATA_KEY,
+    decode_view_default_namespace,
+};
 use sail_common::spec;
 use sail_common_datafusion::catalog::{
     LakehouseOperation, TableColumnStatus, TableKind, TableStatus,
@@ -181,6 +184,14 @@ impl PlanResolver<'_> {
         reference: &[String],
         state: &mut PlanResolverState,
     ) -> Result<CatalogTableLookup, CatalogError> {
+        if let Some(view_ctx) = state.current_view_resolution_context().cloned() {
+            let table = manager.resolve_fully_qualified_object_name_with_defaults(
+                view_ctx.default_catalog.as_deref(),
+                view_ctx.default_namespace.as_deref(),
+                reference,
+            )?;
+            return Self::lookup_catalog_object(manager, table, state).await;
+        }
         let key = WrittenLookupKey::new(reference, false);
         if let Some(lookup) = state.get_written_lookup(&key) {
             return Ok(lookup);
@@ -234,6 +245,23 @@ impl PlanResolver<'_> {
         reference: &[String],
         state: &mut PlanResolverState,
     ) -> Result<CatalogTableLookup, CatalogError> {
+        if let Some(view_ctx) = state.current_view_resolution_context().cloned() {
+            let table = manager.resolve_fully_qualified_object_name_with_defaults(
+                view_ctx.default_catalog.as_deref(),
+                view_ctx.default_namespace.as_deref(),
+                reference,
+            )?;
+            let lookup = match state.get_catalog_table_lookup(None, &table) {
+                Some(lookup) if lookup.1.is_some() => lookup,
+                _ => {
+                    let (status, resolved) = manager
+                        .get_lakehouse_table(&table, Self::catalog_table_lookup_request(&table))
+                        .await?;
+                    state.share_catalog_table(None, table, status, resolved)
+                }
+            };
+            return Ok(lookup);
+        }
         let key = WrittenLookupKey::new(reference, true);
         if let Some(lookup) = state.get_written_lookup(&key)
             && lookup.1.is_some()
@@ -453,10 +481,20 @@ impl PlanResolver<'_> {
                         "SQL time travel is not supported for views",
                     ));
                 }
+                let default_catalog = status
+                    .catalog_metadata_value(VIEW_DEFAULT_CATALOG_METADATA_KEY)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| status.catalog.clone());
+                let default_namespace = status
+                    .catalog_metadata_value(VIEW_DEFAULT_NAMESPACE_METADATA_KEY)
+                    .and_then(decode_view_default_namespace)
+                    .or_else(|| (!status.database.is_empty()).then(|| status.database.clone()));
                 self.resolve_table_view(
                     definition.clone(),
                     columns.clone(),
                     table_reference.clone(),
+                    default_catalog,
+                    default_namespace,
                     state,
                 )
                 .await?
@@ -660,14 +698,23 @@ impl PlanResolver<'_> {
         definition: String,
         columns: Vec<TableColumnStatus>,
         table_reference: TableReference,
+        default_catalog: Option<String>,
+        default_namespace: Option<Vec<String>>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let ast = sail_sql_analyzer::parser::parse_one_statement(&definition)?;
         let spec_plan = sail_sql_analyzer::statement::from_ast_statement(ast)?;
-        let plan = match spec_plan {
-            spec::Plan::Query(query_plan) => self.resolve_query_plan(query_plan, state).await?,
-            _ => {
-                return Err(PlanError::invalid("view definition must be a query"));
+        let plan = {
+            let mut view_scope =
+                state.enter_view_resolution_scope(default_catalog, default_namespace);
+            match spec_plan {
+                spec::Plan::Query(query_plan) => {
+                    self.resolve_query_plan(query_plan, view_scope.state())
+                        .await?
+                }
+                _ => {
+                    return Err(PlanError::invalid("view definition must be a query"));
+                }
             }
         };
         let plan =

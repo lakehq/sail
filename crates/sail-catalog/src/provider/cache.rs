@@ -1198,6 +1198,8 @@ mod tests {
             replace: false,
             comment: None,
             properties: vec![],
+            default_catalog: None,
+            default_namespace: None,
         };
         provider.create_view(&ns, "v2", view_options).await.unwrap();
 

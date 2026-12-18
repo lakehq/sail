@@ -20,7 +20,8 @@ use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CatalogProvider, CreateDatabaseOptions,
     CreateTableColumnOptions, CreateTableOptions, CreateViewColumnOptions, CreateViewOptions,
     DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace, PartitionTransform,
-    RegisteredIcebergSnapshot, StageTableOptions,
+    RegisteredIcebergSnapshot, StageTableOptions, VIEW_DEFAULT_CATALOG_METADATA_KEY,
+    VIEW_DEFAULT_NAMESPACE_METADATA_KEY,
 };
 use sail_catalog::utils::{get_property, quote_name_if_needed, quote_namespace_if_needed};
 use sail_common::utils::http::SAIL_USER_AGENT;
@@ -1872,6 +1873,26 @@ impl IcebergRestCatalogProvider {
 
         let properties: Vec<_> = properties.into_iter().collect();
 
+        let mut catalog_metadata = Vec::new();
+        if let Some(version) = current_version {
+            if let Some(default_catalog) = version
+                .default_catalog
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                catalog_metadata.push((
+                    VIEW_DEFAULT_CATALOG_METADATA_KEY.to_string(),
+                    default_catalog.to_string(),
+                ));
+            }
+            if !version.default_namespace.0.is_empty()
+                && let Ok(encoded) = serde_json::to_string(&version.default_namespace.0)
+            {
+                catalog_metadata.push((VIEW_DEFAULT_NAMESPACE_METADATA_KEY.to_string(), encoded));
+            }
+        }
+
         Ok(TableStatus {
             catalog: Some(catalog.to_string()),
             database: database.clone().into(),
@@ -1882,7 +1903,7 @@ impl IcebergRestCatalogProvider {
                 comment,
                 properties,
             },
-            catalog_metadata: vec![],
+            catalog_metadata,
         })
     }
 }
@@ -3399,6 +3420,8 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             replace,
             comment,
             properties,
+            default_catalog,
+            default_namespace,
         } = options;
 
         let existing = if if_not_exists || replace {
@@ -3456,6 +3479,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
 
+        let view_default_catalog = default_catalog
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty() && c != &self.name);
+        let view_default_namespace = default_namespace
+            .filter(|ns| !ns.is_empty())
+            .unwrap_or_else(|| database.clone().into());
+
         let view_version = crate::r#gen::ViewVersion {
             version_id: 1,
             timestamp_ms,
@@ -3464,8 +3494,8 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             representations: vec![crate::r#gen::ViewRepresentation::SqlViewRepresentation(
                 Box::new(sql_representation),
             )],
-            default_catalog: None,
-            default_namespace: Box::new(database.clone().into()),
+            default_catalog: view_default_catalog,
+            default_namespace: Box::new(crate::r#gen::Namespace(view_default_namespace)),
         };
 
         let mut props = HashMap::new();
@@ -5319,6 +5349,8 @@ mod tests {
                         replace: false,
                         comment: None,
                         properties: vec![],
+                        default_catalog: None,
+                        default_namespace: None,
                     },
                 )
                 .await
@@ -5398,6 +5430,8 @@ mod tests {
                     replace: true,
                     comment: None,
                     properties: vec![],
+                    default_catalog: None,
+                    default_namespace: None,
                 },
             )
             .await
@@ -6623,6 +6657,8 @@ mod tests {
             if_not_exists: false,
             comment: None,
             properties: vec![],
+            default_catalog: None,
+            default_namespace: None,
         }
     }
 

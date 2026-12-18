@@ -74,6 +74,13 @@ impl PlanResolver<'_> {
                 })
                 .collect()
         };
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let default_catalog = manager.default_catalog().ok().map(|c| c.to_string());
+        let default_namespace = manager
+            .default_database()
+            .ok()
+            .map(Vec::<String>::from)
+            .filter(|ns| !ns.is_empty());
         let command = CatalogCommand::CreateView {
             view: view.into(),
             options: CreateViewOptions {
@@ -83,6 +90,8 @@ impl PlanResolver<'_> {
                 if_not_exists,
                 replace,
                 properties,
+                default_catalog,
+                default_namespace,
             },
         };
         self.resolve_catalog_command(command)

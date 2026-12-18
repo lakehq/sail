@@ -145,8 +145,21 @@ impl CatalogManager {
         &self,
         object: &[T],
     ) -> CatalogResult<Vec<String>> {
+        self.resolve_fully_qualified_object_name_with_defaults(None, None, object)
+    }
+
+    pub fn resolve_fully_qualified_object_name_with_defaults<T: AsRef<str>>(
+        &self,
+        default_catalog: Option<&str>,
+        default_namespace: Option<&[String]>,
+        object: &[T],
+    ) -> CatalogResult<Vec<String>> {
         let state = self.state()?;
-        let (catalog, database, name) = state.resolve_object_reference(object)?;
+        let (catalog, database, name) = state.resolve_object_reference_with_defaults(
+            default_catalog,
+            default_namespace,
+            object,
+        )?;
         let mut parts = vec![catalog.to_string()];
         parts.extend(Vec::<String>::from(database));
         parts.push(name.to_string());
@@ -260,6 +273,16 @@ impl CatalogManagerState {
         default_catalog: &str,
         reference: &[T],
     ) -> CatalogResult<(Arc<str>, Namespace, Arc<str>)> {
+        self.resolve_object_reference_with_defaults(Some(default_catalog), None, reference)
+    }
+
+    pub fn resolve_object_reference_with_defaults<T: AsRef<str>>(
+        &self,
+        default_catalog: Option<&str>,
+        default_namespace: Option<&[String]>,
+        reference: &[T],
+    ) -> CatalogResult<(Arc<str>, Namespace, Arc<str>)> {
+        let default_catalog = default_catalog.unwrap_or(self.default_catalog.as_ref());
         let provider = self.get_catalog(default_catalog)?;
         match reference {
             [] => Err(CatalogError::InvalidArgument(
@@ -268,7 +291,9 @@ impl CatalogManagerState {
             [name] => {
                 let table = name.as_ref().into();
                 let catalog = Arc::from(default_catalog);
-                let database = if default_catalog == self.default_catalog.as_ref() {
+                let database = if let Some(ns) = default_namespace.filter(|ns| !ns.is_empty()) {
+                    ns.try_into()?
+                } else if default_catalog == self.default_catalog.as_ref() {
                     self.default_database.clone()
                 } else {
                     provider.default_namespace()

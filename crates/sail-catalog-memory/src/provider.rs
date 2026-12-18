@@ -1224,6 +1224,8 @@ impl CatalogProvider for MemoryCatalogProvider {
             replace,
             comment,
             properties,
+            default_catalog,
+            default_namespace,
         } = options;
         let mut db = self.databases.get_mut(database).ok_or_else(|| {
             CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
@@ -1265,6 +1267,22 @@ impl CatalogProvider for MemoryCatalogProvider {
                 }
             })
             .collect();
+        let mut catalog_metadata = Vec::new();
+        if let Some(default_catalog) = default_catalog.filter(|c| !c.is_empty()) {
+            catalog_metadata.push((
+                sail_catalog::provider::VIEW_DEFAULT_CATALOG_METADATA_KEY.to_string(),
+                default_catalog,
+            ));
+        }
+        if let Some(default_namespace) = default_namespace.as_deref()
+            && let Some(encoded) =
+                sail_catalog::provider::encode_view_default_namespace(default_namespace)
+        {
+            catalog_metadata.push((
+                sail_catalog::provider::VIEW_DEFAULT_NAMESPACE_METADATA_KEY.to_string(),
+                encoded,
+            ));
+        }
         let status = TableStatus {
             catalog: Some(self.name.clone()),
             database: database.clone().into(),
@@ -1275,7 +1293,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                 comment,
                 properties: properties.into_iter().collect(),
             },
-            catalog_metadata: vec![],
+            catalog_metadata,
         };
         db.views.insert(view.to_string(), status.clone());
         db.changed(view);

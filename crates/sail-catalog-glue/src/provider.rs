@@ -2474,6 +2474,8 @@ impl CatalogProvider for GlueCatalogProvider {
             replace,
             comment,
             properties,
+            default_catalog: _,
+            default_namespace: _,
         } = options;
 
         if replace {

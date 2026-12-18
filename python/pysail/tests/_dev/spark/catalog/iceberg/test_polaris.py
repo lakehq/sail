@@ -408,3 +408,40 @@ def test_polaris_drop_namespace_cascade_default_purge_and_nested(spark: SparkSes
         assert root not in listed
     finally:
         spark.sql(f"DROP NAMESPACE IF EXISTS default_purge.{root} CASCADE").collect()
+
+
+def test_polaris_view_default_namespace_resolution(
+    spark: SparkSession,
+    new_session: SparkSession,
+) -> None:
+    """Verify Iceberg views preserve default-namespace and resolve unqualified tables from any session namespace."""
+    ns1 = "view_ctx_ns1"
+    ns2 = "view_ctx_ns2"
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{ns1}").collect()
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{ns2}").collect()
+    try:
+        spark.sql(f"CREATE TABLE sail.{ns1}.shared_tbl (id INT, src STRING) USING iceberg").collect()
+        spark.sql(f"INSERT INTO sail.{ns1}.shared_tbl VALUES (1, 'from_ns1')").collect()  # noqa: S608
+        spark.sql(f"CREATE TABLE sail.{ns2}.shared_tbl (id INT, src STRING) USING iceberg").collect()
+        spark.sql(f"INSERT INTO sail.{ns2}.shared_tbl VALUES (1, 'from_ns2')").collect()  # noqa: S608
+
+        # Create a view in ns2 while current namespace is ns1, referencing unqualified `shared_tbl`.
+        spark.sql(f"USE sail.{ns1}").collect()
+        spark.sql(f"CREATE VIEW sail.{ns1}.v_local AS SELECT id, src FROM shared_tbl").collect()  # noqa: S608
+        spark.sql(f"CREATE VIEW sail.{ns2}.v_cross AS SELECT id, src FROM shared_tbl").collect()  # noqa: S608
+
+        # Fresh session switches to ns2 and queries both views, plus joins the view with ns2's own `shared_tbl`.
+        new_session.sql(f"USE sail.{ns2}").collect()
+        local_rows = new_session.sql(f"SELECT id, src FROM sail.{ns1}.v_local").collect()  # noqa: S608
+        assert [(r.id, r.src) for r in local_rows] == [(1, "from_ns1")]
+
+        cross_rows = new_session.sql(f"SELECT id, src FROM sail.{ns2}.v_cross").collect()  # noqa: S608
+        assert [(r.id, r.src) for r in cross_rows] == [(1, "from_ns1")]
+
+        joined = new_session.sql(
+            f"SELECT v.src AS view_src, t.src AS outer_src FROM sail.{ns2}.v_cross v JOIN shared_tbl t ON v.id = t.id"  # noqa: S608
+        ).collect()
+        assert [(r.view_src, r.outer_src) for r in joined] == [("from_ns1", "from_ns2")]
+    finally:
+        spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns1} CASCADE").collect()
+        spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns2} CASCADE").collect()

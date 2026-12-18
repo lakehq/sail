@@ -501,6 +501,8 @@ pub(crate) fn build_view(
         replace: _,
         comment,
         properties,
+        default_catalog: _,
+        default_namespace: _,
     } = options;
 
     let mut parameters = vec_to_map(properties);
@@ -2722,6 +2724,8 @@ mod tests {
                 replace: false,
                 comment: None,
                 properties: vec![],
+                default_catalog: None,
+                default_namespace: None,
             },
         )
         .unwrap();

@@ -380,6 +380,15 @@ pub(super) struct PlanResolverState {
     shared_catalog_tables: HashMap<SharedCatalogTableKey, CatalogTableLookup>,
     /// Live table origins recorded while resolving a temporary view definition.
     view_definition: Option<ViewDefinitionReads>,
+    /// Active persistent view resolution context (default catalog and namespace)
+    /// used to resolve unqualified table references inside expanded view SQL.
+    view_resolution_context: Option<ViewResolutionContext>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ViewResolutionContext {
+    pub default_catalog: Option<String>,
+    pub default_namespace: Option<Vec<String>>,
 }
 
 /// A catalog table or view, with the lakehouse resolution of a catalog table, shared via `Arc`
@@ -426,6 +435,7 @@ impl PlanResolverState {
             catalog_table_lookups: HashMap::new(),
             shared_catalog_tables: HashMap::new(),
             view_definition: None,
+            view_resolution_context: None,
         }
     }
 
@@ -987,6 +997,27 @@ impl PlanResolverState {
         }
     }
 
+    pub fn current_view_resolution_context(&self) -> Option<&ViewResolutionContext> {
+        self.view_resolution_context.as_ref()
+    }
+
+    /// Enters a scope where unqualified catalog object references resolve against
+    /// a persistent view's default catalog and namespace.
+    pub fn enter_view_resolution_scope(
+        &mut self,
+        default_catalog: Option<String>,
+        default_namespace: Option<Vec<String>>,
+    ) -> ViewResolutionScope<'_> {
+        let previous = self.view_resolution_context.replace(ViewResolutionContext {
+            default_catalog,
+            default_namespace,
+        });
+        ViewResolutionScope {
+            state: self,
+            previous,
+        }
+    }
+
     /// Enters a scope where named and positional parameter values are set.
     /// The previous parameter values are restored when the scope is dropped.
     pub fn enter_param_values_scope(
@@ -1048,6 +1079,23 @@ impl MissingInputScope<'_> {
 impl Drop for MissingInputScope<'_> {
     fn drop(&mut self) {
         self.state.missing_input_resolution = self.previous.take();
+    }
+}
+
+pub(crate) struct ViewResolutionScope<'a> {
+    state: &'a mut PlanResolverState,
+    previous: Option<ViewResolutionContext>,
+}
+
+impl ViewResolutionScope<'_> {
+    pub(crate) fn state(&mut self) -> &mut PlanResolverState {
+        self.state
+    }
+}
+
+impl Drop for ViewResolutionScope<'_> {
+    fn drop(&mut self) {
+        self.state.view_resolution_context = self.previous.take();
     }
 }
 

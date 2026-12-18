@@ -280,6 +280,8 @@ impl PyCatalogProvider {
             replace,
             comment,
             properties: properties.unwrap_or_default(),
+            default_catalog: None,
+            default_namespace: None,
         };
         let catalog = self.catalog.clone();
         let runtime = self.runtime.clone();

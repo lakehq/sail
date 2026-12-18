@@ -185,6 +185,24 @@ pub struct DropTableOptions {
     pub purge: bool,
 }
 
+/// Internal `TableStatus.catalog_metadata` keys carrying the default catalog
+/// and JSON-encoded default namespace recorded on persistent views.
+pub const VIEW_DEFAULT_CATALOG_METADATA_KEY: &str = "view.default_catalog";
+pub const VIEW_DEFAULT_NAMESPACE_METADATA_KEY: &str = "view.default_namespace";
+
+pub fn encode_view_default_namespace(namespace: &[String]) -> Option<String> {
+    if namespace.is_empty() {
+        return None;
+    }
+    serde_json::to_string(namespace).ok()
+}
+
+pub fn decode_view_default_namespace(raw: &str) -> Option<Vec<String>> {
+    serde_json::from_str::<Vec<String>>(raw)
+        .ok()
+        .filter(|ns| !ns.is_empty())
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CreateViewOptions {
     pub columns: Vec<CreateViewColumnOptions>,
@@ -193,6 +211,10 @@ pub struct CreateViewOptions {
     pub replace: bool,
     pub comment: Option<String>,
     pub properties: Vec<(String, String)>,
+    #[serde(default)]
+    pub default_catalog: Option<String>,
+    #[serde(default)]
+    pub default_namespace: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
