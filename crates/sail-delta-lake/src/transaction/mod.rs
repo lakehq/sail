@@ -2846,8 +2846,9 @@ impl PostCommit {
     /// Full-snapshot fallback for CRC computation.
     ///
     /// Called when the incremental chain is broken (prev CRC missing or corrupt, or a
-    /// Remove action has no size). When a pre-commit snapshot (`table_data`) is available
-    /// it is updated by one version (reads only the new commit file).
+    /// Remove action has no size). Replays the authoritative full snapshot for `self.version`
+    /// (`DeltaSnapshot::update` performs a full authoritative replay from the latest checkpoint
+    /// or version 0 whenever `require_files == true`).
     async fn build_full_checksum_fallback(&self) -> Option<VersionChecksum> {
         debug!(
             "CRC full-snapshot fallback: loading full snapshot for version {}",

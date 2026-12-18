@@ -166,9 +166,7 @@ fn metadata_file_indices(
         return Ok(None);
     }
     if !snapshot.load_config().require_files {
-        if snapshot.num_files_if_known() == Some(0)
-            && snapshot.table_size_bytes_if_known() == Some(0)
-        {
+        if snapshot.is_known_empty_from_validated_checksum() {
             return Ok(Some(Vec::new()));
         }
         return Ok(None);
@@ -347,9 +345,7 @@ fn rewrite_metadata_grouping(
                 schema: Arc::clone(&weighted_schema),
             }),
         }
-    } else if source.snapshot().num_files_if_known() == Some(0)
-        && source.snapshot().table_size_bytes_if_known() == Some(0)
-    {
+    } else if source.snapshot().is_known_empty_from_validated_checksum() {
         LogicalPlan::EmptyRelation(EmptyRelation {
             produce_one_row: false,
             schema: Arc::clone(&weighted_schema),

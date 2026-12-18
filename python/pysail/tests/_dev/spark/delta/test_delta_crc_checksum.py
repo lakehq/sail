@@ -6,10 +6,14 @@ from __future__ import annotations
 
 import bisect
 import json
+import os
+import shutil
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from pyspark.sql import Row
+from pyspark.sql import functions as f
 
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 from pysail.tests._dev.spark.delta.utils import _table_name
@@ -686,3 +690,146 @@ def test_crc_shallow_clone_replace_readded_file(spark, tmp_path: Path, *, enable
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {dst_name}")
         spark.sql(f"DROP TABLE IF EXISTS {src_name}")
+
+
+def _write_stale_empty_crc(table_path: Path, version: int) -> None:
+    crc_file = _crc_path(table_path, version)
+    original_crc = _read_crc(table_path, version)
+    bad = dict(original_crc)
+    bad_meta = dict(original_crc["metadata"])
+    bad_meta["description"] = "stale-description"
+    bad["metadata"] = bad_meta
+    bad["numFiles"] = 0
+    bad["tableSizeBytes"] = 0
+    bad_hist = dict(original_crc["fileSizeHistogram"])
+    bin_count = len(bad_hist["sortedBinBoundaries"])
+    bad_hist["fileCounts"] = [0] * bin_count
+    bad_hist["totalBytes"] = [0] * bin_count
+    bad["fileSizeHistogram"] = bad_hist
+    crc_file.write_text(json.dumps(bad), encoding="utf-8")
+
+
+def _set_distinct_commit_mtimes(table_path: Path, versions: list[int]) -> dict[int, str]:
+    now = datetime.now(tz=timezone.utc).replace(microsecond=0)
+    timestamps: dict[int, str] = {}
+    total = len(versions)
+    for idx, version in enumerate(versions):
+        commit_dt = now - timedelta(seconds=(total - idx) * 30)
+        ts_sec = commit_dt.timestamp()
+        commit_file = table_path / "_delta_log" / f"{version:020d}.json"
+        os.utime(commit_file, (ts_sec, ts_sec))
+        timestamps[version] = commit_dt.isoformat()
+    return timestamps
+
+
+def test_crc_stale_metadata_time_travel_metadata_as_data_read(spark, tmp_path: Path) -> None:
+    """Fresh-cache time-travel metadataAsDataRead queries must reject stale self-consistent CRCs."""
+    setup_table = _table_name("crc_tt_setup")
+    sql_tt_table = _table_name("crc_tt_sql")
+    detail_first_table = _table_name("crc_tt_detail_first")
+    setup_path = tmp_path / "setup"
+    df_version_path = tmp_path / "cold_df_version"
+    df_ts_path = tmp_path / "cold_df_timestamp"
+    sql_path = tmp_path / "cold_sql"
+    detail_first_path = tmp_path / "cold_detail_first"
+    try:
+        spark.sql(
+            f"CREATE TABLE {setup_table} (id INT) USING delta LOCATION '{escape_sql_string_literal(str(setup_path))}'"
+        )
+        spark.sql(f"INSERT INTO {setup_table} VALUES (1), (2)")
+        spark.sql(f"INSERT INTO {setup_table} VALUES (3)")
+
+        # Create completely cold copies never seen by this session's DeltaSnapshotCache,
+        # and poison v1.crc with self-consistent stale metadata claiming an empty table.
+        for path in (df_version_path, df_ts_path, sql_path):
+            shutil.copytree(setup_path, path)
+            _write_stale_empty_crc(path, 1)
+
+        # 1. DataFrame versionAsOf with metadataAsDataRead=true on a cold path.
+        df_v1 = (
+            spark.read.format("delta")
+            .option("versionAsOf", 1)
+            .option("metadataAsDataRead", "true")
+            .load(str(df_version_path))
+        )
+        assert df_v1.isEmpty() is False
+        assert df_v1.count() == 2
+        assert [r.id for r in df_v1.orderBy("id").collect()] == [1, 2]
+        agg_v1 = df_v1.agg(f.min("id").alias("min_id"), f.max("id").alias("max_id")).first()
+        assert (agg_v1.min_id, agg_v1.max_id) == (1, 2)
+
+        # 2. DataFrame timestampAsOf with metadataAsDataRead=true on a cold path.
+        ts_by_version = _set_distinct_commit_mtimes(df_ts_path, [0, 1, 2])
+        df_ts1 = (
+            spark.read.format("delta")
+            .option("timestampAsOf", ts_by_version[1])
+            .option("metadataAsDataRead", "true")
+            .load(str(df_ts_path))
+        )
+        assert df_ts1.isEmpty() is False
+        assert df_ts1.count() == 2
+        assert [r.id for r in df_ts1.orderBy("id").collect()] == [1, 2]
+        agg_ts1 = df_ts1.agg(f.min("id").alias("min_id"), f.max("id").alias("max_id")).first()
+        assert (agg_ts1.min_id, agg_ts1.max_id) == (1, 2)
+
+        # 3. SQL VERSION AS OF / TIMESTAMP AS OF on a cold table with metadataAsDataRead='true'.
+        sql_ts_by_version = _set_distinct_commit_mtimes(sql_path, [0, 1, 2])
+        spark.sql(
+            f"CREATE TABLE {sql_tt_table} USING delta "
+            f"LOCATION '{escape_sql_string_literal(str(sql_path))}' "
+            "OPTIONS (metadataAsDataRead 'true')"
+        )
+        sql_v1_agg = spark.sql(
+            f"SELECT COUNT(*) AS cnt, MIN(id) AS min_id, MAX(id) AS max_id FROM {sql_tt_table} VERSION AS OF 1"
+        ).first()
+        assert (sql_v1_agg.cnt, sql_v1_agg.min_id, sql_v1_agg.max_id) == (2, 1, 2)
+        assert [r.id for r in spark.sql(f"SELECT id FROM {sql_tt_table} VERSION AS OF 1 ORDER BY id").collect()] == [
+            1,
+            2,
+        ]
+        assert len(spark.sql(f"SELECT 1 FROM {sql_tt_table} VERSION AS OF 1 LIMIT 1").collect()) == 1
+
+        sql_ts1_agg = spark.sql(
+            f"SELECT COUNT(*) AS cnt, MIN(id) AS min_id, MAX(id) AS max_id "
+            f"FROM {sql_tt_table} TIMESTAMP AS OF '{escape_sql_string_literal(sql_ts_by_version[1])}'"
+        ).first()
+        assert (sql_ts1_agg.cnt, sql_ts1_agg.min_id, sql_ts1_agg.max_id) == (2, 1, 2)
+        assert [
+            r.id
+            for r in spark.sql(
+                f"SELECT id FROM {sql_tt_table} TIMESTAMP AS OF "
+                f"'{escape_sql_string_literal(sql_ts_by_version[1])}' ORDER BY id"
+            ).collect()
+        ] == [1, 2]
+
+        # 4. Warming DeltaSnapshotCache via DESCRIBE DETAIL (non-authoritative ExactChecksum)
+        # must not poison subsequent metadataAsDataRead=true latest or versionAsOf reads.
+        spark.sql(
+            f"CREATE TABLE {detail_first_table} (id INT) USING delta "
+            f"LOCATION '{escape_sql_string_literal(str(detail_first_path))}'"
+        )
+        spark.sql(f"INSERT INTO {detail_first_table} VALUES (1), (2)")
+        detail_cold_path = tmp_path / "cold_detail_first_copy"
+        shutil.copytree(detail_first_path, detail_cold_path)
+        _write_stale_empty_crc(detail_cold_path, 1)
+
+        detail_row = spark.sql(f"DESCRIBE DETAIL delta.`{escape_sql_identifier(str(detail_cold_path))}`").first()
+        assert detail_row.numFiles == 0
+        assert detail_row.description == "stale-description"
+
+        for df_after_detail in (
+            spark.read.format("delta").option("metadataAsDataRead", "true").load(str(detail_cold_path)),
+            spark.read.format("delta")
+            .option("versionAsOf", 1)
+            .option("metadataAsDataRead", "true")
+            .load(str(detail_cold_path)),
+        ):
+            assert df_after_detail.isEmpty() is False
+            assert df_after_detail.count() == 2
+            assert [r.id for r in df_after_detail.orderBy("id").collect()] == [1, 2]
+            agg = df_after_detail.agg(f.min("id").alias("min_id"), f.max("id").alias("max_id")).first()
+            assert (agg.min_id, agg.max_id) == (1, 2)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {detail_first_table}")
+        spark.sql(f"DROP TABLE IF EXISTS {sql_tt_table}")
+        spark.sql(f"DROP TABLE IF EXISTS {setup_table}")

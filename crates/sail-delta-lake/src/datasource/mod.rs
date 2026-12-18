@@ -52,19 +52,23 @@ impl DeltaSnapshot {
         if self.load_config().require_files {
             self.datafusion_table_statistics_for_adds(self.adds())
         } else {
-            self.version_checksum()
-                .map(|checksum| self.datafusion_table_statistics_from_checksum(checksum))
+            self.validated_version_checksum()
+                .and_then(|checksum| self.datafusion_table_statistics_from_checksum(checksum))
         }
     }
 
     /// Derives table-level DataFusion statistics from a validated [`VersionChecksum`] without
-    /// scanning log/checkpoint file lists. Uses `allFiles` when present and valid; otherwise
+    /// scanning log/checkpoint file lists. Returns `None` unless this snapshot's header was loaded
+    /// authoritatively from the Delta log. Uses `allFiles` when present and valid; otherwise
     /// reports `total_byte_size` (and `Exact(0)` rows only when `num_files == 0`), leaving
     /// non-empty row counts and column statistics `Absent` rather than fabricating estimates.
     pub(crate) fn datafusion_table_statistics_from_checksum(
         &self,
         checksum: &VersionChecksum,
-    ) -> Statistics {
+    ) -> Option<Statistics> {
+        if !self.has_authoritative_header() {
+            return None;
+        }
         if let Some(all_files) = checksum.all_files.as_deref()
             && let Ok(files) = self.build_files_batch_from_adds(all_files)
             && let Ok(pruning_stats) = SnapshotPruningStats::try_new(&files, self)
@@ -75,7 +79,7 @@ impl DeltaSnapshot {
                 .into_iter()
                 .map(ColumnStatistics::to_inexact)
                 .collect();
-            return statistics;
+            return Some(statistics);
         }
 
         let num_rows = if checksum.num_files == 0 && checksum.table_size_bytes == 0 {
@@ -87,11 +91,11 @@ impl DeltaSnapshot {
             .map(Precision::Inexact)
             .unwrap_or(Precision::Absent);
         let column_statistics = vec![ColumnStatistics::new_unknown(); self.schema().fields().len()];
-        Statistics {
+        Some(Statistics {
             num_rows,
             total_byte_size,
             column_statistics,
-        }
+        })
     }
 
     pub(crate) fn datafusion_table_statistics_for_adds(&self, adds: &[Add]) -> Option<Statistics> {
