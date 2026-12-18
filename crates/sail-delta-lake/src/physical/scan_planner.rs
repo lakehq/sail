@@ -17,7 +17,6 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use sail_common_datafusion::schema_evolution::SchemaEvolutionCastColumnExpr;
-use sail_data_source::options::ResolveOptions;
 
 use crate::datasource::pruning::{partition_filter_mask, select_files_for_limit};
 use crate::datasource::scan::{
@@ -467,8 +466,8 @@ async fn build_replayed_adds_input(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let table_url = log_store.config().location.clone();
     let partition_columns = snapshot.metadata().partition_columns();
-    let mut planner_options = DeltaWriteOptions::resolve(session, Vec::new())?;
-    planner_options.delta_log_replay_strategy = config.delta_log_replay_strategy;
+    let planner_options =
+        DeltaWriteOptions::with_log_replay_strategy(config.delta_log_replay_strategy)?;
     let planner_ctx = PlannerContext::new(
         session,
         DeltaPlannerConfig::new(

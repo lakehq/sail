@@ -1021,3 +1021,118 @@ def test_delta_compression_and_max_records_spark_interop(delta_jvm_spark, spark,
     sail_rows = spark.read.format("delta").load(str(path)).orderBy("id").collect()
     expected = [(i, str(i % 2), "sail") for i in range(10)] + [(i, str(i % 2), "spark") for i in range(10, 20)]
     assert [(r.id, r.p, r.src) for r in sail_rows] == expected
+
+
+@pytest.mark.parametrize(
+    ("session_conf", "error_pattern"),
+    [
+        ({"spark.sql.parquet.compression.codec": "lzo"}, r"(?i)compression|invalid option"),
+        ({"spark.sql.parquet.compression.codec": "zstd(3)"}, r"(?i)compression|invalid option"),
+        ({"spark.sql.parquet.compression.codec": "bogus"}, r"(?i)compression|invalid option"),
+        ({"spark.sql.files.maxRecordsPerFile": "not_a_number"}, r"(?i)maxRecordsPerFile|invalid option"),
+    ],
+)
+def test_delta_non_writing_paths_ignore_session_parquet_write_configs(spark, tmp_path, session_conf, error_pattern):
+    part_tbl = _table_name("delta_nonwrite_part")
+    dv_tbl = _table_name("delta_nonwrite_dv")
+    cow_tbl = _table_name("delta_nonwrite_cow")
+    part_path = tmp_path / "part_tbl"
+    dv_path = tmp_path / "dv_tbl"
+    cow_path = tmp_path / "cow_tbl"
+
+    spark.sql(
+        f"CREATE TABLE {part_tbl} (id BIGINT, p STRING) USING DELTA "
+        f"PARTITIONED BY (p) LOCATION '{escape_sql_string_literal(str(part_path))}'"
+    ).collect()
+    spark.sql(
+        f"CREATE TABLE {dv_tbl} (id BIGINT, v STRING) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(dv_path))}' "
+        f"TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+    ).collect()
+    spark.sql(
+        f"CREATE TABLE {cow_tbl} (id BIGINT, v STRING) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(cow_path))}'"
+    ).collect()
+
+    try:
+        spark.sql(f"INSERT INTO {part_tbl} SELECT id, cast(id % 2 as string) FROM range(10)").collect()  # noqa: S608
+        spark.sql(f"INSERT INTO {dv_tbl} SELECT id, 'a' FROM range(10)").collect()  # noqa: S608
+        spark.sql(f"INSERT INTO {cow_tbl} SELECT id, 'a' FROM range(10)").collect()  # noqa: S608
+
+        with _settings(spark, **session_conf):
+            # 1. Pure reads with metadata_as_data_read=true (SELECT *, SELECT COUNT(*), filtered read).
+            mad_df = spark.read.format("delta").option("metadata_as_data_read", "true").load(str(part_path))
+            assert mad_df.count() == 10
+            assert len(mad_df.collect()) == 10
+            assert mad_df.where("p = '0'").count() == 5
+
+            # 2. Partition-only DELETE succeeds without writing Parquet files.
+            spark.sql(f"DELETE FROM {part_tbl} WHERE p = '0'").collect()  # noqa: S608
+            assert sorted(r.id for r in spark.table(part_tbl).collect()) == [1, 3, 5, 7, 9]
+
+            # 3. TRUNCATE TABLE succeeds without writing Parquet files.
+            spark.sql(f"TRUNCATE TABLE {part_tbl}").collect()
+            assert spark.table(part_tbl).count() == 0
+
+            # 4. DV-only DELETE writes a deletion vector without writing Parquet files.
+            spark.sql(f"DELETE FROM {dv_tbl} WHERE id < 3").collect()  # noqa: S608
+            assert sorted(r.id for r in spark.table(dv_tbl).collect()) == list(range(3, 10))
+
+            # 5. mode("ignore") on an existing table is a no-op and succeeds.
+            spark.range(3).selectExpr("id", "'ignored' AS v").write.format("delta").mode("ignore").save(str(dv_path))
+            assert sorted(r.id for r in spark.table(dv_tbl).collect()) == list(range(3, 10))
+
+            # mode("error") on an existing table fails with table-exists rather than a session write-option error.
+            with pytest.raises(Exception, match=r"(?i)already exists"):
+                spark.range(3).selectExpr("id", "'err' AS v").write.format("delta").mode("error").save(str(dv_path))
+
+            # Explicit write options override the unsupported/invalid session config individually.
+            override_path = tmp_path / "override_ok"
+            writer = spark.range(7).coalesce(1).write.format("delta")
+            if "spark.sql.parquet.compression.codec" in session_conf:
+                writer = writer.option("compression", "gzip")
+            if "spark.sql.files.maxRecordsPerFile" in session_conf:
+                writer = writer.option("maxRecordsPerFile", "3")
+            writer.save(str(override_path))
+            ov_info = _inspect_active_parquet_files(override_path)
+            assert sum(rows for _, rows, _, _, _ in ov_info) == 7
+            if "spark.sql.parquet.compression.codec" in session_conf:
+                assert all(codecs == {"GZIP"} for _, _, codecs, _, _ in ov_info)
+            if "spark.sql.files.maxRecordsPerFile" in session_conf:
+                assert sorted(rows for _, rows, _, _, _ in ov_info) == [1, 3, 3]
+
+            # Actual Parquet writes (including 0-row DataFrame writes, mode("ignore") on a
+            # non-existent path, and non-partition-only CoW DELETE) fail cleanly and atomically.
+            new_path = tmp_path / "actual_write_fails"
+            with pytest.raises(Exception, match=error_pattern):
+                spark.range(3).write.format("delta").save(str(new_path))
+            assert not _tree(new_path)
+
+            empty_path = tmp_path / "empty_write_fails"
+            with pytest.raises(Exception, match=error_pattern):
+                spark.range(0).write.format("delta").save(str(empty_path))
+            assert not _tree(empty_path)
+
+            ignore_new_path = tmp_path / "ignore_new_fails"
+            with pytest.raises(Exception, match=error_pattern):
+                spark.range(3).write.format("delta").mode("ignore").save(str(ignore_new_path))
+            assert not _tree(ignore_new_path)
+
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(f"DELETE FROM {cow_tbl} WHERE id < 3").collect()  # noqa: S608
+            assert spark.table(cow_tbl).count() == 10
+
+            # Explicit invalid write options remain eagerly rejected even on mode("ignore") no-ops.
+            with pytest.raises(Exception, match=r"(?i)compression|invalid option"):
+                (
+                    spark.range(3)
+                    .selectExpr("id", "'x' AS v")
+                    .write.format("delta")
+                    .mode("ignore")
+                    .option("compression", "lzo")
+                    .save(str(dv_path))
+                )
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {part_tbl}").collect()
+        spark.sql(f"DROP TABLE IF EXISTS {dv_tbl}").collect()
+        spark.sql(f"DROP TABLE IF EXISTS {cow_tbl}").collect()

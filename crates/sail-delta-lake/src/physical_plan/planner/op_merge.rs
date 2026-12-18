@@ -111,7 +111,7 @@ pub(crate) async fn build_row_level_rewrite_plan(
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let partition_columns = snapshot_state.metadata().partition_columns().clone();
 
-    let mut options = DeltaWriterExecOptions::from(ctx.options().clone());
+    let mut options = DeltaWriterExecOptions::try_from(ctx.options().clone())?;
     if row_level_info.with_schema_evolution {
         options.merge_schema = true;
     }
@@ -280,7 +280,7 @@ pub(crate) async fn assemble_row_level_mor_plan(
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let partition_columns = snapshot_state.metadata().partition_columns().clone();
 
-    let mut options = DeltaWriterExecOptions::from(ctx.options().clone());
+    let mut options = DeltaWriterExecOptions::try_from(ctx.options().clone())?;
     if row_level_info.with_schema_evolution {
         options.merge_schema = true;
     }

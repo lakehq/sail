@@ -321,7 +321,7 @@ pub fn build_standard_write_layers(
     let writer = Arc::new(DeltaWriterExec::new(
         plan,
         ctx.table_url().clone(),
-        DeltaWriterExecOptions::from(ctx.options().clone())
+        DeltaWriterExecOptions::try_from(ctx.options().clone())?
             .with_generation_expressions(ctx.generation_expressions().clone())
             .with_identity_columns(ctx.identity_columns().clone()),
         ctx.metadata_configuration().clone(),

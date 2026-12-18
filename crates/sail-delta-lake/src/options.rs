@@ -212,18 +212,41 @@ impl ResolveOptions for r#gen::DeltaReadOptions {
 }
 
 impl r#gen::DeltaWriteOptions {
+    /// Construct default write options for pure read-side log replay without consulting
+    /// write-only session configs.
+    pub(crate) fn with_log_replay_strategy(
+        strategy: DeltaLogReplayStrategy,
+    ) -> DataSourceResult<Self> {
+        let mut options = r#gen::DeltaWritePartialOptions::initialize().finalize()?;
+        options.delta_log_replay_strategy = strategy;
+        Ok(options)
+    }
+
     pub fn overwrite_schema_enabled(&self) -> bool {
         self.overwrite_schema.unwrap_or(false)
     }
 
-    pub fn effective_compression(&self) -> DeltaCompressionCodec {
-        self.compression.unwrap_or_default()
+    pub fn effective_compression(&self) -> DataSourceResult<DeltaCompressionCodec> {
+        if let Some(codec) = self.compression {
+            return Ok(codec);
+        }
+        match self.session_compression.as_deref() {
+            Some(value) => DeltaCompressionCodec::parse(PARQUET_COMPRESSION_CODEC_CONFIG, value),
+            None => Ok(DeltaCompressionCodec::default()),
+        }
     }
 
-    pub fn effective_max_records_per_file(&self) -> Option<NonZeroU64> {
-        self.max_records_per_file
-            .and_then(|value| u64::try_from(value).ok())
-            .and_then(NonZeroU64::new)
+    pub fn effective_max_records_per_file(&self) -> DataSourceResult<Option<NonZeroU64>> {
+        let value = if let Some(limit) = self.max_records_per_file {
+            Some(limit)
+        } else if let Some(raw) = self.session_max_records_per_file.as_deref() {
+            parse_explicit_i64(MAX_RECORDS_PER_FILE_CONFIG, raw)?
+        } else {
+            None
+        };
+        Ok(value
+            .and_then(|v| u64::try_from(v).ok())
+            .and_then(NonZeroU64::new))
     }
 }
 
@@ -243,9 +266,10 @@ impl ResolveOptions for r#gen::DeltaWriteOptions {
         if options.user_metadata.is_none() {
             options.user_metadata = session_user_metadata(ctx.config())?;
         }
-        // Capture session defaults on the driver. Table properties still override
-        // `parquet.writer.version` and `stringPrefixLength` in the writer, while
-        // `compression` and `maxRecordsPerFile` follow write option > session > default.
+        // Capture raw session defaults on the driver without eagerly validating write-only
+        // Parquet settings; non-writing operations (TRUNCATE, partition/DV-only DELETE,
+        // mode("ignore") no-ops) must not fail on write-only session configs, while
+        // Parquet-writing plans validate them when building `DeltaWriterExecOptions`.
         if let Some(service) = ctx.config().get_extension::<SessionConfigService>() {
             let mut defaults = service
                 .get_options(&[
@@ -257,22 +281,8 @@ impl ResolveOptions for r#gen::DeltaWriteOptions {
                 .into_iter();
             options.session_parquet_writer_version = defaults.next().flatten();
             options.session_string_prefix_length = defaults.next().flatten();
-            let session_compression = defaults.next().flatten();
-            let session_max_records_per_file = defaults.next().flatten();
-            if options.compression.is_none()
-                && let Some(value) = session_compression
-            {
-                options.compression = Some(DeltaCompressionCodec::parse(
-                    PARQUET_COMPRESSION_CODEC_CONFIG,
-                    &value,
-                )?);
-            }
-            if options.max_records_per_file.is_none()
-                && let Some(value) = session_max_records_per_file
-            {
-                options.max_records_per_file =
-                    parse_explicit_i64(MAX_RECORDS_PER_FILE_CONFIG, &value)?;
-            }
+            options.session_compression = defaults.next().flatten();
+            options.session_max_records_per_file = defaults.next().flatten();
         }
         Ok(options)
     }
@@ -598,11 +608,27 @@ mod tests {
 
     #[test]
     fn compression_and_max_records_precedence_and_validation() {
+        use crate::physical_plan::DeltaWriterExecOptions;
+
         // Default session (no provider) -> snappy and unlimited.
         let empty_state = SessionStateBuilder::new().build();
         let defaults = r#gen::DeltaWriteOptions::resolve(&empty_state, vec![]).unwrap();
-        assert_eq!(defaults.effective_compression(), DeltaCompressionCodec::Snappy);
-        assert_eq!(defaults.effective_max_records_per_file(), None);
+        assert_eq!(
+            defaults.effective_compression().unwrap(),
+            DeltaCompressionCodec::Snappy
+        );
+        assert_eq!(defaults.effective_max_records_per_file().unwrap(), None);
+
+        // Read-side log replay helper sets strategy without touching session configs.
+        let replay =
+            r#gen::DeltaWriteOptions::with_log_replay_strategy(DeltaLogReplayStrategy::Hash)
+                .unwrap();
+        assert_eq!(
+            replay.delta_log_replay_strategy,
+            DeltaLogReplayStrategy::Hash
+        );
+        assert_eq!(replay.session_compression, None);
+        assert_eq!(replay.session_max_records_per_file, None);
 
         // All valid codecs (case-insensitive) via write option.
         for (raw, expected) in [
@@ -621,10 +647,10 @@ mod tests {
                 vec![metadata_option("COMPRESSION", raw)],
             )
             .unwrap();
-            assert_eq!(resolved.effective_compression(), expected, "{raw}");
+            assert_eq!(resolved.effective_compression().unwrap(), expected, "{raw}");
         }
 
-        // Invalid compression write options are rejected.
+        // Invalid explicit compression write options are eagerly rejected in resolve().
         for invalid in ["", "???", "lzo", "lz4raw", "invalid", "zstd(3)"] {
             assert!(
                 r#gen::DeltaWriteOptions::resolve(
@@ -643,13 +669,16 @@ mod tests {
         ]);
         let from_session = r#gen::DeltaWriteOptions::resolve(&session_state, vec![]).unwrap();
         assert_eq!(
-            from_session.effective_compression(),
+            from_session.effective_compression().unwrap(),
             DeltaCompressionCodec::Zstd
         );
         assert_eq!(
-            from_session.effective_max_records_per_file(),
+            from_session.effective_max_records_per_file().unwrap(),
             NonZeroU64::new(5)
         );
+        let writer_opts = DeltaWriterExecOptions::try_from(from_session).unwrap();
+        assert_eq!(writer_opts.compression, DeltaCompressionCodec::Zstd);
+        assert_eq!(writer_opts.max_records_per_file, NonZeroU64::new(5));
 
         // Write option overrides session config, including 0 and negative disabling the cap.
         let overridden = r#gen::DeltaWriteOptions::resolve(
@@ -661,25 +690,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            overridden.effective_compression(),
+            overridden.effective_compression().unwrap(),
             DeltaCompressionCodec::Gzip
         );
-        assert_eq!(overridden.effective_max_records_per_file(), None);
+        assert_eq!(overridden.effective_max_records_per_file().unwrap(), None);
 
-        for alias in ["maxRecordsPerFile", "MAXRECORDSPERFILE", "max_records_per_file"] {
+        for alias in [
+            "maxRecordsPerFile",
+            "MAXRECORDSPERFILE",
+            "max_records_per_file",
+        ] {
             let neg = r#gen::DeltaWriteOptions::resolve(
                 &session_state,
                 vec![metadata_option(alias, "-3")],
             )
             .unwrap();
-            assert_eq!(neg.effective_max_records_per_file(), None);
+            assert_eq!(neg.effective_max_records_per_file().unwrap(), None);
 
             let pos = r#gen::DeltaWriteOptions::resolve(
                 &session_state,
                 vec![metadata_option(alias, "2")],
             )
             .unwrap();
-            assert_eq!(pos.effective_max_records_per_file(), NonZeroU64::new(2));
+            assert_eq!(
+                pos.effective_max_records_per_file().unwrap(),
+                NonZeroU64::new(2)
+            );
         }
 
         // TablePropertyList does not set compression or maxRecordsPerFile.
@@ -696,12 +732,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            from_table_props.effective_compression(),
+            from_table_props.effective_compression().unwrap(),
             DeltaCompressionCodec::Snappy
         );
-        assert_eq!(from_table_props.effective_max_records_per_file(), None);
+        assert_eq!(
+            from_table_props.effective_max_records_per_file().unwrap(),
+            None
+        );
 
-        // Invalid maxRecordsPerFile write options and session values are rejected.
+        // Invalid explicit maxRecordsPerFile write options are eagerly rejected in resolve().
         for invalid in ["", "abc", "1.5"] {
             assert!(
                 r#gen::DeltaWriteOptions::resolve(
@@ -712,9 +751,50 @@ mod tests {
                 "{invalid:?}"
             );
         }
-        let bad_session_codec = state_with_map(&[(PARQUET_COMPRESSION_CODEC_CONFIG, "bogus")]);
-        assert!(r#gen::DeltaWriteOptions::resolve(&bad_session_codec, vec![]).is_err());
-        let bad_session_limit = state_with_map(&[(MAX_RECORDS_PER_FILE_CONFIG, "abc")]);
-        assert!(r#gen::DeltaWriteOptions::resolve(&bad_session_limit, vec![]).is_err());
+
+        // Unsupported/invalid session write configs are captured raw in resolve() so
+        // non-writing paths succeed, and rejected when building DeltaWriterExecOptions.
+        for bad_codec in ["lzo", "zstd(3)", "bogus"] {
+            let bad_session_codec =
+                state_with_map(&[(PARQUET_COMPRESSION_CODEC_CONFIG, bad_codec)]);
+            let resolved = r#gen::DeltaWriteOptions::resolve(&bad_session_codec, vec![]).unwrap();
+            assert_eq!(resolved.session_compression.as_deref(), Some(bad_codec));
+            assert!(resolved.effective_compression().is_err(), "{bad_codec}");
+            assert!(
+                DeltaWriterExecOptions::try_from(resolved.clone()).is_err(),
+                "{bad_codec}"
+            );
+            let meta_only = DeltaWriterExecOptions::for_metadata_only(resolved);
+            assert_eq!(meta_only.compression, DeltaCompressionCodec::Snappy);
+
+            // Explicit write option overrides unsupported/invalid session codec.
+            let overridden = r#gen::DeltaWriteOptions::resolve(
+                &bad_session_codec,
+                vec![metadata_option("compression", "gzip")],
+            )
+            .unwrap();
+            let writer_opts = DeltaWriterExecOptions::try_from(overridden).unwrap();
+            assert_eq!(writer_opts.compression, DeltaCompressionCodec::Gzip);
+        }
+
+        let bad_session_limit = state_with_map(&[(MAX_RECORDS_PER_FILE_CONFIG, "not_a_number")]);
+        let resolved_limit = r#gen::DeltaWriteOptions::resolve(&bad_session_limit, vec![]).unwrap();
+        assert_eq!(
+            resolved_limit.session_max_records_per_file.as_deref(),
+            Some("not_a_number")
+        );
+        assert!(resolved_limit.effective_max_records_per_file().is_err());
+        assert!(DeltaWriterExecOptions::try_from(resolved_limit.clone()).is_err());
+        let meta_only = DeltaWriterExecOptions::for_metadata_only(resolved_limit);
+        assert_eq!(meta_only.max_records_per_file, None);
+
+        // Explicit maxRecordsPerFile overrides invalid session value (including 0 disabling cap).
+        let overridden_limit = r#gen::DeltaWriteOptions::resolve(
+            &bad_session_limit,
+            vec![metadata_option("maxRecordsPerFile", "0")],
+        )
+        .unwrap();
+        let writer_opts = DeltaWriterExecOptions::try_from(overridden_limit).unwrap();
+        assert_eq!(writer_opts.max_records_per_file, None);
     }
 }

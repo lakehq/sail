@@ -444,8 +444,12 @@ pub(crate) async fn plan(
         }
     }
     let removed = bins.iter().flatten().cloned().collect::<Vec<_>>();
-    let mut writer_options =
-        DeltaWriterExecOptions::from(DeltaWriteOptions::resolve(session, vec![])?);
+    let delta_options = DeltaWriteOptions::resolve(session, vec![])?;
+    let mut writer_options = if removed.is_empty() {
+        DeltaWriterExecOptions::for_metadata_only(delta_options)
+    } else {
+        DeltaWriterExecOptions::try_from(delta_options)?
+    };
     writer_options.target_file_size = max_size as u64;
     if is_clustered && !logical_clustering_cols.is_empty() {
         writer_options.clustering_provider =

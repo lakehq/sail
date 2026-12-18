@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
-use datafusion_common::{Result, plan_err};
+use datafusion_common::{DataFusionError, Result, plan_err};
 use parquet::file::properties::WriterVersion;
 use sail_common_datafusion::catalog::CatalogTableColumnIdentity;
 use sail_common_datafusion::datasource::{
@@ -72,18 +72,47 @@ pub struct DeltaWriterExecOptions {
     pub materialized_row_tracking_columns: Option<(String, String)>,
 }
 
-impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
-    fn from(options: DeltaWriteOptions) -> Self {
-        let compression = options.effective_compression();
-        let max_records_per_file = options.effective_max_records_per_file();
+impl TryFrom<DeltaWriteOptions> for DeltaWriterExecOptions {
+    type Error = DataFusionError;
+
+    fn try_from(options: DeltaWriteOptions) -> Result<Self> {
+        let compression = options.effective_compression()?;
+        let max_records_per_file = options.effective_max_records_per_file()?;
+        Ok(Self::from_resolved(
+            options,
+            compression,
+            max_records_per_file,
+            true,
+        ))
+    }
+}
+
+impl DeltaWriterExecOptions {
+    /// Build writer options for metadata-only plans (such as partition-only `DELETE` or
+    /// no-op `OPTIMIZE`) that keep `DeltaWriterExec` in the plan shape but never write
+    /// Parquet files. Session-level Parquet write settings are intentionally ignored.
+    pub(crate) fn for_metadata_only(options: DeltaWriteOptions) -> Self {
+        Self::from_resolved(options, DeltaCompressionCodec::default(), None, false)
+    }
+
+    fn from_resolved(
+        options: DeltaWriteOptions,
+        compression: DeltaCompressionCodec,
+        max_records_per_file: Option<NonZeroU64>,
+        include_session_parquet_settings: bool,
+    ) -> Self {
         Self {
             target_file_size: options.target_file_size,
             write_batch_size: options.write_batch_size,
             compression,
             max_records_per_file,
             parquet_writer_version: options.parquet_writer_version,
-            session_parquet_writer_version: options.session_parquet_writer_version,
-            session_string_prefix_length: options.session_string_prefix_length,
+            session_parquet_writer_version: include_session_parquet_settings
+                .then_some(options.session_parquet_writer_version)
+                .flatten(),
+            session_string_prefix_length: include_session_parquet_settings
+                .then_some(options.session_string_prefix_length)
+                .flatten(),
             merge_schema: options.merge_schema,
             change_data: false,
             row_level_command: None,
@@ -104,9 +133,6 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
             materialized_row_tracking_columns: None,
         }
     }
-}
-
-impl DeltaWriterExecOptions {
     // SPDX-SnippetBegin
     // SPDX-License-Identifier: Apache-2.0
     // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/scala/org/apache/spark/sql/delta/util/TableParquetVersionOption.scala#L31-L61

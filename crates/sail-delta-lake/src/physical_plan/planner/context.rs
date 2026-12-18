@@ -323,7 +323,7 @@ impl<'a> PlannerContext<'a> {
         operation_override: Option<crate::spec::DeltaOperation>,
         change_data_row_tags: bool,
     ) -> Result<DeltaWriteContext> {
-        let mut options = DeltaWriterExecOptions::from(self.options().clone())
+        let mut options = DeltaWriterExecOptions::try_from(self.options().clone())?
             .with_generation_expressions(self.generation_expressions().clone())
             .with_default_expressions(self.default_expressions().clone())
             .with_target_nullability(self.target_nullability().clone())

@@ -345,7 +345,7 @@ pub(crate) async fn build_replace_plan(
     let rows = Arc::new(ProjectionExec::try_new(projection, rows)?);
     let rows = prepare_delta_writer_input(rows, ctx.partition_columns(), sort_order)?;
 
-    let mut options = DeltaWriterExecOptions::from(ctx.options().clone())
+    let mut options = DeltaWriterExecOptions::try_from(ctx.options().clone())?
         .with_generation_expressions(ctx.generation_expressions().clone())
         .with_identity_columns(ctx.identity_columns().clone());
     options.change_data_row_tags = change_data;

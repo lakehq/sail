@@ -584,6 +584,30 @@
     - write
   origins: []
 
+- key: session_compression
+  description: |
+    Session fallback for `spark.sql.parquet.compression.codec` when no write option is set.
+  supported: true
+  rust_type: "Option<String>"
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  scopes:
+    - write
+  origins: []
+
+- key: session_max_records_per_file
+  description: |
+    Session fallback for `spark.sql.files.maxRecordsPerFile` when no write option is set.
+  supported: true
+  rust_type: "Option<String>"
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  scopes:
+    - write
+  origins: []
+
 - key: compression
   description: |
     Compression codec to use when writing data files.
