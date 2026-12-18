@@ -779,7 +779,9 @@ impl IcebergCommitExec {
             },
         )
         .await?;
-        if delete_manifests.is_empty() {
+        if delete_manifests.iter().all(|manifest| {
+            manifest.added_files_count == Some(0) && manifest.existing_files_count == Some(0)
+        }) {
             return Ok(HashSet::new());
         }
         let (live_data_entries, live_delete_entries) =
