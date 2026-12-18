@@ -91,7 +91,6 @@ pub enum DeltaCompressionCodec {
     Snappy,
     Gzip,
     Brotli,
-    Lz4,
     Lz4Raw,
     Zstd,
 }
@@ -103,8 +102,9 @@ impl DeltaCompressionCodec {
             "snappy" => Ok(Self::Snappy),
             "gzip" => Ok(Self::Gzip),
             "brotli" => Ok(Self::Brotli),
-            "lz4" => Ok(Self::Lz4),
-            "lz4_raw" => Ok(Self::Lz4Raw),
+            // parquet-rs emits one Hadoop LZ4 block per page. Large pages exceed
+            // Hadoop's default 256 KiB decompression buffer, so use standard LZ4_RAW.
+            "lz4" | "lz4_raw" => Ok(Self::Lz4Raw),
             "zstd" => Ok(Self::Zstd),
             _ => Err(DataSourceError::InvalidOption {
                 key: key.to_string(),
@@ -123,7 +123,6 @@ impl DeltaCompressionCodec {
             Self::Snappy => Compression::SNAPPY,
             Self::Gzip => Compression::GZIP(GzipLevel::default()),
             Self::Brotli => Compression::BROTLI(BrotliLevel::default()),
-            Self::Lz4 => Compression::LZ4,
             Self::Lz4Raw => Compression::LZ4_RAW,
             Self::Zstd => Compression::ZSTD(ZstdLevel::default()),
         }
@@ -638,7 +637,7 @@ mod tests {
             ("snappy", DeltaCompressionCodec::Snappy),
             ("gzip", DeltaCompressionCodec::Gzip),
             ("brotli", DeltaCompressionCodec::Brotli),
-            ("lz4", DeltaCompressionCodec::Lz4),
+            ("lz4", DeltaCompressionCodec::Lz4Raw),
             ("lz4_raw", DeltaCompressionCodec::Lz4Raw),
             ("ZSTD", DeltaCompressionCodec::Zstd),
         ] {

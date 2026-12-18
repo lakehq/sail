@@ -612,6 +612,8 @@
   description: |
     Compression codec to use when writing data files.
     Valid values (case-insensitive): `uncompressed`, `none`, `snappy`, `gzip`, `brotli`, `lz4`, `lz4_raw`, `zstd`.
+    Both `lz4` and `lz4_raw` write standard Parquet `LZ4_RAW` files with the `.lz4raw.parquet`
+    suffix so Spark can read pages larger than the default Hadoop LZ4 buffer.
     Overrides `spark.sql.parquet.compression.codec`. Defaults to `snappy`.
   default:
     value: ""

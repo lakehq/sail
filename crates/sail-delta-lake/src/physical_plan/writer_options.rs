@@ -260,7 +260,6 @@ mod tests {
             DeltaCompressionCodec::Snappy,
             DeltaCompressionCodec::Gzip,
             DeltaCompressionCodec::Brotli,
-            DeltaCompressionCodec::Lz4,
             DeltaCompressionCodec::Lz4Raw,
             DeltaCompressionCodec::Zstd,
         ] {

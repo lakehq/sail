@@ -586,7 +586,7 @@ def test_delta_compression_write_options(spark, tmp_path):
         ("snappy", "SNAPPY", "-c000.snappy.parquet"),
         ("gzip", "GZIP", "-c000.gz.parquet"),
         ("brotli", "BROTLI", "-c000.br.parquet"),
-        ("lz4", None, "-c000.lz4hadoop.parquet"),
+        ("lz4", "LZ4", "-c000.lz4raw.parquet"),
         ("lz4_raw", "LZ4", "-c000.lz4raw.parquet"),
         ("zstd", "ZSTD", "-c000.zstd.parquet"),
         ("ZSTD", "ZSTD", "-c000.zstd.parquet"),
@@ -604,8 +604,7 @@ def test_delta_compression_write_options(spark, tmp_path):
         ((rel_path, rows, codecs, _, _),) = _inspect_active_parquet_files(path)
         assert rel_path.endswith(expected_suffix), (codec_opt, rel_path)
         assert rows == 10
-        if expected_codec is not None:
-            assert codecs == {expected_codec}, (codec_opt, codecs)
+        assert codecs == {expected_codec}, (codec_opt, codecs)
         read_back = spark.read.format("delta").load(str(path)).orderBy("id").collect()
         assert [(r.id, r.s) for r in read_back] == [(i, f"val_{i}") for i in range(10)]
 
@@ -634,6 +633,26 @@ def test_delta_compression_write_options(spark, tmp_path):
     ((rel_path, _, codecs, _, _),) = _inspect_active_parquet_files(ignored_path)
     assert rel_path.endswith("-c000.snappy.parquet")
     assert codecs == {"SNAPPY"}
+
+
+def test_delta_lz4_large_pages(spark, tmp_path):
+    # One value already exceeds Hadoop's default 256 KiB LZ4 decompression buffer.
+    path = tmp_path / "large_lz4"
+    payload = bytes(range(256)) * 1200
+    rows = [(i, payload) for i in range(3)]
+    with _settings(spark, **{"spark.sql.parquet.compression.codec": "lz4"}):
+        (
+            spark.createDataFrame(rows, "id long, payload binary")
+            .coalesce(1)
+            .write.format("delta")
+            .option("maxRecordsPerFile", 2)
+            .save(str(path))
+        )
+
+    files = _inspect_active_parquet_files(path)
+    assert sorted(count for _, count, _, _, _ in files) == [1, 2]
+    assert all(codecs == {"LZ4"} and name.endswith(".lz4raw.parquet") for name, _, codecs, _, _ in files)
+    assert sorted((r.id, r.payload) for r in spark.read.format("delta").load(str(path)).collect()) == rows
 
 
 @pytest.mark.parametrize("bad_codec", ["", "???", "invalid_codec", "lz4raw", "lzo", "zstd(3)"])
@@ -991,23 +1010,25 @@ def test_delta_tblproperties_and_write_to_v2_options(spark, tmp_path):
 
 
 @pytest.mark.integration
-def test_delta_compression_and_max_records_spark_interop(delta_jvm_spark, spark, tmp_path):
+@pytest.mark.parametrize("compression", ["zstd", "lz4"])
+def test_delta_compression_and_max_records_spark_interop(delta_jvm_spark, spark, tmp_path, compression):
     from pysail.testing._dev.spark.utils.jvm import classic_spark_mode
 
     path = tmp_path / "shared_file_sizing"
+    source = "x" * (300_000 if compression == "lz4" else 4)
     (
         spark.range(10)
-        .selectExpr("id", "cast(id % 2 as string) AS p", "'sail' AS src")
+        .selectExpr("id", "cast(id % 2 as string) AS p", f"repeat('x', {len(source)}) AS src")
         .coalesce(1)
         .write.format("delta")
         .partitionBy("p")
-        .option("compression", "zstd")
+        .option("compression", compression)
         .option("maxRecordsPerFile", "3")
         .save(str(path))
     )
     with classic_spark_mode():
         spark_rows = delta_jvm_spark.read.format("delta").load(str(path)).orderBy("id").collect()
-        assert [(r.id, r.p, r.src) for r in spark_rows] == [(i, str(i % 2), "sail") for i in range(10)]
+        assert [(r.id, r.p, r.src) for r in spark_rows] == [(i, str(i % 2), source) for i in range(10)]
         (
             delta_jvm_spark.range(10, 20)
             .selectExpr("id", "cast(id % 2 as string) AS p", "'spark' AS src")
@@ -1019,7 +1040,7 @@ def test_delta_compression_and_max_records_spark_interop(delta_jvm_spark, spark,
             .save(str(path))
         )
     sail_rows = spark.read.format("delta").load(str(path)).orderBy("id").collect()
-    expected = [(i, str(i % 2), "sail") for i in range(10)] + [(i, str(i % 2), "spark") for i in range(10, 20)]
+    expected = [(i, str(i % 2), source) for i in range(10)] + [(i, str(i % 2), "spark") for i in range(10, 20)]
     assert [(r.id, r.p, r.src) for r in sail_rows] == expected
 
 
