@@ -19,7 +19,10 @@ def _computed_correlation_cast(plan):
         match.group(1)
         for line in plan.splitlines()
         if line.lstrip().startswith("Projection:")
-        for match in re.finditer(r"CAST\((.*?)\) AS __sail_correlation_key_\d+", line)
+        for match in re.finditer(
+            r"(?:CAST|spark_container_temporal_cast)\((.*?)\) AS __sail_correlation_key_\d+",
+            line,
+        )
     )
     # Restoring a grouped private key is not a cast of each original input row.
     return any("__sail_correlation_key_" not in expression for expression in casts)
@@ -178,7 +181,7 @@ def test_exact_nested_cast_correlation_preserves_key_strategy(spark, source, tar
         ("BINARY", "STRING", "X'6162'", "'ab'", True),
         ("DATE", "TIMESTAMP_NTZ", "DATE '2000-01-02'", "TIMESTAMP_NTZ '2000-01-02 00:00:00'", True),
         ("DECIMAL(19,0)", "BIGINT", "9223372036854775807", "9223372036854775807L", True),
-        ("ARRAY<DATE>", "ARRAY<STRING>", "array(DATE '2000-01-02',NULL)", "array('2000-01-02',NULL)", False),
+        ("ARRAY<DATE>", "ARRAY<STRING>", "array(DATE '2000-01-02',NULL)", "array('2000-01-02',NULL)", True),
         pytest.param(
             "MAP<STRING,INT>",
             "MAP<STRING,BIGINT>",
@@ -200,7 +203,7 @@ def test_additional_casts_preserve_values_and_key_strategy(spark, source, target
     if not is_jvm_spark():
         plan = _optimized_plan(spark, query)
         assert _computed_correlation_cast(plan) is computed
-        assert "CAST(" in plan  # The final equality still uses the requested target type.
+        assert "CAST(" in plan or "spark_container_temporal_cast(" in plan
 
 
 @pytest.mark.parametrize(

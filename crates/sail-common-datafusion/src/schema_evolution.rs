@@ -2649,7 +2649,16 @@ fn cast_array_with_schema_evolution_inner(
         let source_without_timezone = DataType::Timestamp(*source_unit, None);
         let source = cast_array_recursively(source, &source_without_timezone)?;
         let target_without_timezone = DataType::Timestamp(*target_unit, None);
-        let scaled = cast_with_options(&source, &target_without_timezone, cast_options)?;
+        let scaled = if let Some(downscaled) =
+            crate::array::record_batch::downscale_temporal_or_duration_euclid(
+                &source,
+                &target_without_timezone,
+                cast_options.safe,
+            )? {
+            downscaled
+        } else {
+            cast_with_options(&source, &target_without_timezone, cast_options)?
+        };
         return cast_array_recursively(&scaled, target_field.data_type());
     }
 
@@ -2775,11 +2784,23 @@ fn cast_array_with_schema_evolution_inner(
             matching,
             cast_mode,
         ),
-        _ => Ok(cast_with_options(
-            source,
-            target_field.data_type(),
-            cast_options,
-        )?),
+        _ => {
+            if let Some(downscaled) =
+                crate::array::record_batch::downscale_temporal_or_duration_euclid(
+                    source,
+                    target_field.data_type(),
+                    cast_options.safe,
+                )?
+            {
+                Ok(downscaled)
+            } else {
+                Ok(cast_with_options(
+                    source,
+                    target_field.data_type(),
+                    cast_options,
+                )?)
+            }
+        }
     }
 }
 

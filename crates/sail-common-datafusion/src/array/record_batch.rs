@@ -4,17 +4,19 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, DictionaryArray, FixedSizeListArray, GenericListArray, GenericListViewArray,
-    LargeListArray, ListArray, MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch,
-    RecordBatchOptions, RunArray, StructArray, UnionArray, downcast_dictionary_array, make_array,
-    new_null_array,
+    Array, ArrayData, ArrayRef, AsArray, DictionaryArray, FixedSizeListArray, GenericListArray,
+    GenericListViewArray, LargeListArray, ListArray, MapArray, NullBufferBuilder, OffsetSizeTrait,
+    PrimitiveArray, RecordBatch, RecordBatchOptions, RunArray, StructArray, UnionArray,
+    downcast_dictionary_array, make_array, new_null_array,
 };
-use datafusion::arrow::buffer::OffsetBuffer;
+use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
-    ArrowTimestampType, DataType, FieldRef, Fields, Int16Type, Int32Type, Int64Type,
-    RunEndIndexType, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UnionFields,
+    ArrowPrimitiveType, ArrowTimestampType, DataType, Date32Type, Date64Type,
+    DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType, DurationSecondType,
+    FieldRef, Fields, Int16Type, Int32Type, Int64Type, RunEndIndexType, Schema, SchemaRef,
+    TimeUnit, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType, UnionFields,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::ipc::reader::StreamReader;
@@ -114,6 +116,280 @@ where
     ))
 }
 
+#[inline]
+pub const fn time_unit_downscale_divisor(from: TimeUnit, to: TimeUnit) -> Option<i64> {
+    match (from, to) {
+        (TimeUnit::Nanosecond, TimeUnit::Microsecond)
+        | (TimeUnit::Microsecond, TimeUnit::Millisecond)
+        | (TimeUnit::Millisecond, TimeUnit::Second) => Some(1_000),
+        (TimeUnit::Nanosecond, TimeUnit::Millisecond)
+        | (TimeUnit::Microsecond, TimeUnit::Second) => Some(1_000_000),
+        (TimeUnit::Nanosecond, TimeUnit::Second) => Some(1_000_000_000),
+        _ => None,
+    }
+}
+
+fn downscale_i64_primitive<S, T>(src: &ArrayRef, divisor: i64) -> Result<PrimitiveArray<T>>
+where
+    S: ArrowPrimitiveType<Native = i64>,
+    T: ArrowPrimitiveType<Native = i64>,
+{
+    let prim = src.as_primitive_opt::<S>().ok_or_else(|| {
+        DataFusionError::Internal(format!(
+            "Failed to downcast array of type {:?} for Euclidean downscale",
+            src.data_type()
+        ))
+    })?;
+    Ok(prim.unary::<_, T>(|v| v.div_euclid(divisor)))
+}
+
+/// Downscales `Timestamp(u1, tz1) -> Timestamp(u2, tz2)` (when `u1 > u2` and both share the same
+/// `Some(_)` vs `None` timezone family), `Duration(u1) -> Duration(u2)` (when `u1 > u2`), or
+/// `Date64 -> Date32` using Euclidean `div_euclid` floor division so pre-1970 negative ticks never
+/// round toward `0`.
+pub fn downscale_temporal_or_duration_euclid(
+    src: &ArrayRef,
+    target_type: &DataType,
+    safe: bool,
+) -> Result<Option<ArrayRef>> {
+    match (src.data_type(), target_type) {
+        (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2))
+            if tz1.is_some() == tz2.is_some() =>
+        {
+            let Some(divisor) = time_unit_downscale_divisor(*u1, *u2) else {
+                return Ok(None);
+            };
+            let array: ArrayRef = match (u1, u2) {
+                (TimeUnit::Nanosecond, TimeUnit::Microsecond) => Arc::new(
+                    downscale_i64_primitive::<TimestampNanosecondType, TimestampMicrosecondType>(
+                        src, divisor,
+                    )?
+                    .with_timezone_opt(tz2.clone()),
+                ),
+                (TimeUnit::Nanosecond, TimeUnit::Millisecond) => Arc::new(
+                    downscale_i64_primitive::<TimestampNanosecondType, TimestampMillisecondType>(
+                        src, divisor,
+                    )?
+                    .with_timezone_opt(tz2.clone()),
+                ),
+                (TimeUnit::Nanosecond, TimeUnit::Second) => Arc::new(
+                    downscale_i64_primitive::<TimestampNanosecondType, TimestampSecondType>(
+                        src, divisor,
+                    )?
+                    .with_timezone_opt(tz2.clone()),
+                ),
+                (TimeUnit::Microsecond, TimeUnit::Millisecond) => Arc::new(
+                    downscale_i64_primitive::<TimestampMicrosecondType, TimestampMillisecondType>(
+                        src, divisor,
+                    )?
+                    .with_timezone_opt(tz2.clone()),
+                ),
+                (TimeUnit::Microsecond, TimeUnit::Second) => Arc::new(
+                    downscale_i64_primitive::<TimestampMicrosecondType, TimestampSecondType>(
+                        src, divisor,
+                    )?
+                    .with_timezone_opt(tz2.clone()),
+                ),
+                (TimeUnit::Millisecond, TimeUnit::Second) => Arc::new(
+                    downscale_i64_primitive::<TimestampMillisecondType, TimestampSecondType>(
+                        src, divisor,
+                    )?
+                    .with_timezone_opt(tz2.clone()),
+                ),
+                _ => return Ok(None),
+            };
+            Ok(Some(array))
+        }
+        (DataType::Duration(u1), DataType::Duration(u2)) => {
+            let Some(divisor) = time_unit_downscale_divisor(*u1, *u2) else {
+                return Ok(None);
+            };
+            let array: ArrayRef = match (u1, u2) {
+                (TimeUnit::Nanosecond, TimeUnit::Microsecond) => {
+                    Arc::new(downscale_i64_primitive::<
+                        DurationNanosecondType,
+                        DurationMicrosecondType,
+                    >(src, divisor)?)
+                }
+                (TimeUnit::Nanosecond, TimeUnit::Millisecond) => {
+                    Arc::new(downscale_i64_primitive::<
+                        DurationNanosecondType,
+                        DurationMillisecondType,
+                    >(src, divisor)?)
+                }
+                (TimeUnit::Nanosecond, TimeUnit::Second) => {
+                    Arc::new(downscale_i64_primitive::<
+                        DurationNanosecondType,
+                        DurationSecondType,
+                    >(src, divisor)?)
+                }
+                (TimeUnit::Microsecond, TimeUnit::Millisecond) => {
+                    Arc::new(downscale_i64_primitive::<
+                        DurationMicrosecondType,
+                        DurationMillisecondType,
+                    >(src, divisor)?)
+                }
+                (TimeUnit::Microsecond, TimeUnit::Second) => {
+                    Arc::new(downscale_i64_primitive::<
+                        DurationMicrosecondType,
+                        DurationSecondType,
+                    >(src, divisor)?)
+                }
+                (TimeUnit::Millisecond, TimeUnit::Second) => {
+                    Arc::new(downscale_i64_primitive::<
+                        DurationMillisecondType,
+                        DurationSecondType,
+                    >(src, divisor)?)
+                }
+                _ => return Ok(None),
+            };
+            Ok(Some(array))
+        }
+        (DataType::Date64, DataType::Date32) => {
+            let prim = src.as_primitive_opt::<Date64Type>().ok_or_else(|| {
+                DataFusionError::Internal("Failed to downcast Date64Array".to_string())
+            })?;
+            let mut values = Vec::with_capacity(prim.len());
+            let mut nulls = NullBufferBuilder::new(prim.len());
+            for (i, &ms) in prim.values().iter().enumerate() {
+                if prim.is_null(i) {
+                    values.push(0);
+                    nulls.append_null();
+                } else {
+                    let days = ms.div_euclid(86_400_000);
+                    match i32::try_from(days) {
+                        Ok(d) => {
+                            values.push(d);
+                            nulls.append_non_null();
+                        }
+                        Err(_) if safe => {
+                            values.push(0);
+                            nulls.append_null();
+                        }
+                        Err(_) => {
+                            return Err(DataFusionError::ArrowError(
+                                Box::new(ArrowError::ArithmeticOverflow(format!(
+                                    "[DATETIME_OVERFLOW] Date64 value {ms} overflows Date32"
+                                ))),
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(Some(Arc::new(PrimitiveArray::<Date32Type>::new(
+                ScalarBuffer::from(values),
+                nulls.finish(),
+            ))))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Zero-copy recursive normalization of `DataType::Timestamp(unit, Some(_))` labels to
+/// `Some("UTC")` across all 10 Arrow container types.
+pub fn normalize_data_type_timestamps_to_utc(data_type: &DataType) -> DataType {
+    let norm_field = |f: &FieldRef| normalize_field_timestamps_to_utc(f);
+    match data_type {
+        DataType::Timestamp(unit, Some(tz)) if tz.as_ref() != "UTC" => {
+            DataType::Timestamp(*unit, Some(Arc::from("UTC")))
+        }
+        DataType::List(f) => DataType::List(norm_field(f)),
+        DataType::LargeList(f) => DataType::LargeList(norm_field(f)),
+        DataType::FixedSizeList(f, size) => DataType::FixedSizeList(norm_field(f), *size),
+        DataType::ListView(f) => DataType::ListView(norm_field(f)),
+        DataType::LargeListView(f) => DataType::LargeListView(norm_field(f)),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(norm_field).collect()),
+        DataType::Map(entries, sorted) => DataType::Map(norm_field(entries), *sorted),
+        DataType::Dictionary(k, v) => DataType::Dictionary(
+            k.clone(),
+            Box::new(normalize_data_type_timestamps_to_utc(v)),
+        ),
+        DataType::RunEndEncoded(run_ends, values) => {
+            DataType::RunEndEncoded(Arc::clone(run_ends), norm_field(values))
+        }
+        DataType::Union(fields, mode) => DataType::Union(
+            fields.iter().map(|(id, f)| (id, norm_field(f))).collect(),
+            *mode,
+        ),
+        other => other.clone(),
+    }
+}
+
+pub fn normalize_field_timestamps_to_utc(field: &FieldRef) -> FieldRef {
+    let new_dt = normalize_data_type_timestamps_to_utc(field.data_type());
+    if &new_dt == field.data_type() {
+        Arc::clone(field)
+    } else {
+        Arc::new(field.as_ref().clone().with_data_type(new_dt))
+    }
+}
+
+pub fn normalize_schema_timestamps_to_utc(schema: &Schema) -> Schema {
+    Schema::new_with_metadata(
+        schema
+            .fields()
+            .iter()
+            .map(normalize_field_timestamps_to_utc)
+            .collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    )
+}
+
+fn normalize_array_data_timestamps_to_utc(
+    data: ArrayData,
+    target_type: DataType,
+) -> Result<ArrayData> {
+    if &target_type == data.data_type() {
+        return Ok(data);
+    }
+    let children = data
+        .child_data()
+        .iter()
+        .map(|child| {
+            let child_dt = normalize_data_type_timestamps_to_utc(child.data_type());
+            normalize_array_data_timestamps_to_utc(child.clone(), child_dt)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(data
+        .into_builder()
+        .data_type(target_type)
+        .child_data(children)
+        .build()?)
+}
+
+/// Zero-copy recursive re-labelling of `DataType::Timestamp(unit, Some(_))` to `Some("UTC")`
+/// across all Arrow containers.
+pub fn normalize_array_timestamps_to_utc(array: &ArrayRef) -> Result<ArrayRef> {
+    let target_type = normalize_data_type_timestamps_to_utc(array.data_type());
+    if &target_type == array.data_type() {
+        return Ok(Arc::clone(array));
+    }
+    Ok(make_array(normalize_array_data_timestamps_to_utc(
+        array.to_data(),
+        target_type,
+    )?))
+}
+
+/// Zero-copy recursive re-labelling of `DataType::Timestamp(unit, Some(_))` to `Some("UTC")`
+/// on a `RecordBatch`.
+pub fn normalize_record_batch_timestamps_to_utc(batch: &RecordBatch) -> Result<RecordBatch> {
+    let new_schema = Arc::new(normalize_schema_timestamps_to_utc(batch.schema().as_ref()));
+    if new_schema.as_ref() == batch.schema().as_ref() {
+        return Ok(batch.clone());
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .map(normalize_array_timestamps_to_utc)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new_with_options(
+        new_schema,
+        columns,
+        &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
+    )?)
+}
+
 pub fn cast_array_recursively(src: &ArrayRef, target_type: &DataType) -> Result<ArrayRef> {
     let src_type = src.data_type();
     if src_type == target_type {
@@ -154,6 +430,9 @@ pub fn cast_array_recursively(src: &ArrayRef, target_type: &DataType) -> Result<
             cast_map_array(src, target_field, *sorted)
         }
         _ => {
+            if let Some(scaled) = downscale_temporal_or_duration_euclid(src, target_type, false)? {
+                return Ok(scaled);
+            }
             let casted = cast(src, target_type)?;
             Ok(casted)
         }
@@ -167,6 +446,31 @@ pub fn cast_array_positionally_recursively(
     let src_type = src.data_type();
     if src_type == target_type {
         return Ok(src.clone());
+    }
+
+    if let (
+        DataType::Timestamp(src_unit, Some(_)),
+        DataType::Timestamp(target_unit, Some(target_tz)),
+    ) = (src_type, target_type)
+        && src_unit == target_unit
+    {
+        return match src_unit {
+            TimeUnit::Second => {
+                adjust_timestamp_timezone::<TimestampSecondType>(src, Some(Arc::clone(target_tz)))
+            }
+            TimeUnit::Millisecond => adjust_timestamp_timezone::<TimestampMillisecondType>(
+                src,
+                Some(Arc::clone(target_tz)),
+            ),
+            TimeUnit::Microsecond => adjust_timestamp_timezone::<TimestampMicrosecondType>(
+                src,
+                Some(Arc::clone(target_tz)),
+            ),
+            TimeUnit::Nanosecond => adjust_timestamp_timezone::<TimestampNanosecondType>(
+                src,
+                Some(Arc::clone(target_tz)),
+            ),
+        };
     }
 
     match (src_type, target_type) {
@@ -216,6 +520,9 @@ pub fn cast_array_positionally_recursively(
             cast_union_array_positionally(src, target_fields)
         }
         _ => {
+            if let Some(scaled) = downscale_temporal_or_duration_euclid(src, target_type, false)? {
+                return Ok(scaled);
+            }
             let casted = cast(src, target_type)?;
             Ok(casted)
         }

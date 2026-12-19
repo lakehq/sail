@@ -13,7 +13,10 @@ use futures::{Stream, StreamExt};
 use pyo3::exceptions::{PyRuntimeError, PyStopIteration};
 use pyo3::prelude::PyAnyMethods;
 use pyo3::{IntoPyObject, Py, PyAny, PyRef, PyRefMut, PyResult, Python, pyclass, pymethods};
-use sail_common_datafusion::array::record_batch::cast_record_batch_positionally;
+use sail_common_datafusion::array::record_batch::{
+    cast_record_batch_positionally, normalize_record_batch_timestamps_to_utc,
+};
+use sail_common_datafusion::schema::PySparkWireOptions;
 use tokio::runtime::Handle;
 use tokio::select;
 use tokio::sync::{mpsc, oneshot};
@@ -41,7 +44,7 @@ impl PyInputStreamState {
 struct PyInputStream {
     state: Arc<tokio::sync::Mutex<PyInputStreamState>>,
     handle: Handle,
-    large_var_types: bool,
+    wire_options: PySparkWireOptions,
 }
 
 impl PyInputStream {
@@ -49,7 +52,7 @@ impl PyInputStream {
         input: SendableRecordBatchStream,
         signal: oneshot::Receiver<()>,
         handle: Handle,
-        large_var_types: bool,
+        wire_options: PySparkWireOptions,
     ) -> Self {
         Self {
             state: Arc::new(tokio::sync::Mutex::new(PyInputStreamState {
@@ -57,7 +60,7 @@ impl PyInputStream {
                 signal,
             })),
             handle,
-            large_var_types,
+            wire_options,
         }
     }
 }
@@ -71,7 +74,7 @@ impl PyInputStream {
     fn __next__(self_: PyRefMut<'_, Self>) -> PyResult<Py<PyAny>> {
         let state = Arc::clone(&self_.state);
         let handle = self_.handle.clone();
-        let large_var_types = self_.large_var_types;
+        let wire_options = self_.wire_options.clone();
         let py = self_.py();
         py.detach(|| {
             handle.block_on(async {
@@ -83,7 +86,7 @@ impl PyInputStream {
                     .map(|x| x.map_err(|e| PyRuntimeError::new_err(e.to_string())))
             })
         })
-        .map(|x| x.and_then(|x| x.try_to_py(py, large_var_types).map(|batch| batch.unbind())))
+        .map(|x| x.and_then(|x| x.try_to_py(py, &wire_options).map(|batch| batch.unbind())))
         .unwrap_or(Err(PyStopIteration::new_err("")))
     }
 }
@@ -109,7 +112,7 @@ impl PyMapStream {
         input: SendableRecordBatchStream,
         function: Py<PyAny>,
         output_schema: SchemaRef,
-        large_var_types: bool,
+        wire_options: PySparkWireOptions,
     ) -> Self {
         let (output_tx, output_rx) = mpsc::channel(Self::OUTPUT_CHANNEL_BUFFER);
         let (signal_tx, signal_rx) = oneshot::channel();
@@ -127,7 +130,7 @@ impl PyMapStream {
                     signal_rx,
                     output_tx.clone(),
                     handle,
-                    large_var_types,
+                    wire_options,
                 )
             }) {
                 Ok(()) => {}
@@ -154,13 +157,13 @@ impl PyMapStream {
         signal: oneshot::Receiver<()>,
         sender: mpsc::Sender<Result<RecordBatch>>,
         handle: Handle,
-        large_var_types: bool,
+        wire_options: PySparkWireOptions,
     ) -> PyUdfResult<()> {
         // Create a Python iterator from the input record batch stream and call the function.
         // We could have wrap each record batch in a single-element list and call the function
         // for each record batch, but that does not work if the user wants to maintain state
         // across record batches.
-        let input = PyInputStream::new(input, signal, handle, large_var_types);
+        let input = PyInputStream::new(input, signal, handle, wire_options);
         let input = input.into_pyobject(py)?;
         let output = function.call1(py, (input,))?.into_bound(py);
         for batch in output.try_iter()? {
@@ -174,6 +177,7 @@ impl PyMapStream {
                 .detach(|| {
                     let batch = batch
                         .map_err(|e| DataFusionError::External(e.into()))
+                        .and_then(|x| normalize_record_batch_timestamps_to_utc(&x))
                         .and_then(|x| {
                             cast_record_batch_positionally(x, Arc::clone(&output_schema))
                         });

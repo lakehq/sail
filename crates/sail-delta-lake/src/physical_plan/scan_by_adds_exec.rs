@@ -336,10 +336,13 @@ impl ScanByAddsStreamState {
         let mut metadata_batches = Vec::new();
         if self.input_file_projection.is_none()
             && let Some(aggregate) = &self.scan_config.metadata_aggregate
-            && let Some(metadata) = snapshot.summarize_metadata_files(
+            && let Some(metadata) = snapshot.summarize_metadata_files_with_timezone(
                 &adds,
                 &aggregate.group_columns,
                 ADD_SCAN_CHUNK_FILES,
+                &sail_common_datafusion::session::time_zone::session_spark_time_zone(
+                    self.context.session_config().options(),
+                ),
             )
         {
             metadata_batches = metadata_record_batches(

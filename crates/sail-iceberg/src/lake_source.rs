@@ -134,6 +134,11 @@ impl DataSource for IcebergLakeSource {
         )?;
         crate::table::metadata_loader::MetadataFileCodec::from_properties(&properties)?;
         let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
+        writer_options.session_is_utc =
+            sail_common_datafusion::session::time_zone::session_spark_time_zone(
+                ctx.config_options(),
+            )
+            .is_fixed_zero_offset();
         writer_options.apply_variant_shredding_option_presence(variant_shredding_option_presence);
         writer_options.target_file_size(&properties)?;
         writer_options.parquet_properties(&properties)?;
@@ -1025,14 +1030,12 @@ fn convert_uuid_write_input(
     Ok(Arc::new(ProjectionExec::try_new(expressions, input)?))
 }
 
-/// Relabels TIMESTAMP values with UTC, including in nested fields, like Delta's schema
-/// normalization, except where `target`, the type of the existing column, is TIMESTAMP_NTZ.
+/// Relabels TIMESTAMP values with canonical UTC, including in nested fields, while
+/// [`SchemaEvolver`] validates cross-kind `TIMESTAMP_LTZ <-> TIMESTAMP_NTZ` compatibility against
+/// whether the active Spark session time zone is zero-offset UTC.
 fn relabel_timestamp_field(field: &ArrowField, target: Option<&DataType>) -> ArrowField {
     let data_type = match (field.data_type(), target) {
-        (DataType::Timestamp(_, Some(_)), Some(DataType::Timestamp(_, None))) => {
-            field.data_type().clone()
-        }
-        (DataType::Timestamp(unit, Some(tz)), _) if !matches!(tz.as_ref(), "UTC" | "+00:00") => {
+        (DataType::Timestamp(unit, Some(tz)), _) if tz.as_ref() != "UTC" => {
             DataType::Timestamp(*unit, Some("UTC".into()))
         }
         (data_type, target) => relabel_nested_timestamp_fields(data_type, target),
@@ -1394,6 +1397,9 @@ pub(crate) async fn plan_iceberg_write(
     let replaces_schema = replacement.is_some()
         || (matches!(mode, PhysicalSinkMode::Overwrite) && iceberg_options.overwrite_schema);
     let mut options = IcebergWriterExecOptions::from(iceberg_options);
+    options.session_is_utc =
+        sail_common_datafusion::session::time_zone::session_spark_time_zone(ctx.config_options())
+            .is_fixed_zero_offset();
     options.apply_variant_shredding_option_presence(variant_shredding_option_presence);
     options.table_properties = table_properties;
     if let Some(wap_id) = resolved_write_target.wap_id {

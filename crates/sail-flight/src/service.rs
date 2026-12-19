@@ -10,8 +10,8 @@ use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt, SqlInfo, TicketS
 use arrow_flight::{
     FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, Ticket,
 };
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::execution::SendableRecordBatchStream;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::execution::{FunctionRegistry, SendableRecordBatchStream, SessionState};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{Stream, StreamExt, stream};
 use log::{debug, info};
@@ -20,11 +20,15 @@ use sail_common::runtime::HandleExt;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
+use sail_common_datafusion::session::time_zone::{
+    session_ansi_mode, session_time_zone, set_spark_session_time_zone,
+    set_spark_session_time_zone_and_ansi_mode, spark_session_ansi_mode,
+};
 use sail_plan::config::PlanConfig;
 use sail_plan::resolve_and_execute_plan;
 use sail_session::session_manager::SessionManager;
 use sail_session::shutdown;
-use sail_sql_analyzer::parser::parse_one_statement;
+use sail_sql_analyzer::parser::{parse_native_config_value, parse_one_statement};
 use sail_sql_analyzer::statement::from_ast_statement;
 use sail_telemetry::metrics::MetricRegistry;
 use sail_telemetry::telemetry::global_metrics;
@@ -84,22 +88,68 @@ impl SailFlightSqlService {
             )
             .await
             .map_err(|e| Status::internal(format!("session error: {e}")))?;
-        // Flight has no Spark session time zone: it is the DataFusion time zone, which
-        // `SET timezone` sets, so that the resolver and the optimizer cannot disagree on it.
-        let time_zone = ctx
-            .state_ref()
-            .read()
-            .config()
-            .options()
-            .execution
-            .time_zone
-            .clone();
-        let config = match time_zone {
-            Some(time_zone) => {
-                Arc::new((*config).clone().with_session_timezone(time_zone.as_str()))
+
+        if let spec::Plan::Command(cmd) = &plan {
+            match &cmd.node {
+                spec::CommandNode::SetVariable { variable, value }
+                    if is_timezone_variable(variable) =>
+                {
+                    let unquoted =
+                        parse_native_config_value(value).unwrap_or_else(|_| value.clone());
+                    {
+                        let state_ref = ctx.state_ref();
+                        let mut state = state_ref.write();
+                        set_spark_session_time_zone(state.config_mut().options_mut(), &unquoted)
+                            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                        update_config_dependent_functions(&mut state).map_err(|e| {
+                            Status::internal(format!("session function update error: {e}"))
+                        })?;
+                    }
+                    let schema: SchemaRef = Arc::new(Schema::empty());
+                    let stream: SendableRecordBatchStream = Box::pin(
+                        RecordBatchStreamAdapter::new(Arc::clone(&schema), stream::empty()),
+                    );
+                    return Ok((schema, stream));
+                }
+                spec::CommandNode::ResetVariable {
+                    variable: Some(variable),
+                } if is_timezone_variable(variable) => {
+                    {
+                        let state_ref = ctx.state_ref();
+                        let mut state = state_ref.write();
+                        set_spark_session_time_zone(state.config_mut().options_mut(), "UTC")
+                            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                        update_config_dependent_functions(&mut state).map_err(|e| {
+                            Status::internal(format!("session function update error: {e}"))
+                        })?;
+                    }
+                    let schema: SchemaRef = Arc::new(Schema::empty());
+                    let stream: SendableRecordBatchStream = Box::pin(
+                        RecordBatchStreamAdapter::new(Arc::clone(&schema), stream::empty()),
+                    );
+                    return Ok((schema, stream));
+                }
+                _ => {}
             }
-            None => config,
+        }
+
+        let (time_zone, ansi_mode) = {
+            let state_ref = ctx.state_ref();
+            let state = state_ref.read();
+            let options = state.config().options();
+            (
+                session_time_zone(options).map(str::to_string),
+                session_ansi_mode(options),
+            )
         };
+        let mut plan_config = (*config).clone();
+        plan_config.ansi_mode = ansi_mode;
+        if let Some(time_zone) = time_zone {
+            plan_config = plan_config
+                .with_session_timezone(time_zone.as_str())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        }
+        let config = Arc::new(plan_config);
         let (plan, _) = resolve_and_execute_plan(&ctx, config, plan)
             .await
             .map_err(|e| Status::internal(format!("plan error: {e}")))?;
@@ -139,6 +189,33 @@ impl SailFlightSqlService {
                     batches.push(
                         result.map_err(|e| Status::internal(format!("execution error: {e}")))?,
                     );
+                }
+                let needs_sync = {
+                    let state_ref = ctx.state_ref();
+                    let state = state_ref.read();
+                    let options = state.config().options();
+                    let current_ansi = options.execution.enable_ansi_mode;
+                    if spark_session_ansi_mode(options) != Some(current_ansi) {
+                        Some((
+                            session_time_zone(options).unwrap_or("UTC").to_string(),
+                            current_ansi,
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((tz, current_ansi)) = needs_sync {
+                    let state_ref = ctx.state_ref();
+                    let mut state = state_ref.write();
+                    set_spark_session_time_zone_and_ansi_mode(
+                        state.config_mut().options_mut(),
+                        &tz,
+                        current_ansi,
+                    )
+                    .map_err(|e| Status::internal(format!("session config sync error: {e}")))?;
+                    update_config_dependent_functions(&mut state).map_err(|e| {
+                        Status::internal(format!("session function update error: {e}"))
+                    })?;
                 }
                 Box::pin(RecordBatchStreamAdapter::new(
                     schema.clone(),
@@ -253,4 +330,24 @@ impl FlightSqlService for SailFlightSqlService {
     }
 
     async fn register_sql_info(&self, _id: i32, _result: &SqlInfo) {}
+}
+
+fn is_timezone_variable(variable: &str) -> bool {
+    variable.eq_ignore_ascii_case("timezone")
+        || variable.eq_ignore_ascii_case("time.zone")
+        || variable.eq_ignore_ascii_case("datafusion.execution.time_zone")
+        || variable.eq_ignore_ascii_case("spark.sql.session.timeZone")
+}
+
+fn update_config_dependent_functions(state: &mut SessionState) -> datafusion::common::Result<()> {
+    let options = state.config().options();
+    let functions: Vec<_> = state
+        .scalar_functions()
+        .values()
+        .filter_map(|function| function.inner().with_updated_config(options).map(Arc::new))
+        .collect();
+    for function in functions {
+        state.register_udf(function)?;
+    }
+    Ok(())
 }

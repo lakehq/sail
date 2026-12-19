@@ -101,8 +101,7 @@ Feature: DATE_TRUNC output type
         | result              |
         | 2015-03-01 00:00:00 |
 
-    # Sail rejects the column: Sail errors: Granularity of `date_trunc` must be non-null scalar Utf8
-    @function(columnargs) @sail-bug
+    @function(columnargs)
     Scenario Outline: Date_trunc: <case>
       When query
         """

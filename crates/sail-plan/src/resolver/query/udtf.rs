@@ -7,7 +7,6 @@ use datafusion_common::{ScalarValue, TableReference};
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::{Expr, ExprSchemable, Extension, LogicalPlan, Projection};
 use sail_common::spec;
-use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::udf::StreamUDF;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::table_input::TableInput;
@@ -151,7 +150,6 @@ impl PlanResolver<'_> {
                 // Extract literal values from argument expressions.
                 // Each projection is wrapped in an Alias after `rewrite_named_expressions`,
                 // so we need to unwrap the alias to get the inner expression.
-                let literal_evaluator = LiteralEvaluator::new();
                 let arg_literals: Vec<Option<ScalarValue>> = projections[passthrough_columns..]
                     .iter()
                     .map(|e| {
@@ -162,7 +160,8 @@ impl PlanResolver<'_> {
                         if inner.is_volatile() {
                             return None;
                         }
-                        literal_evaluator.evaluate(inner).ok()
+                        self.evaluate_constant_expr(inner.clone(), plan.schema())
+                            .ok()
                     })
                     .collect();
                 PySparkUdtfPayload::analyze(
@@ -173,7 +172,7 @@ impl PlanResolver<'_> {
                     &arg_literals,
                     kwargs,
                     &argument_is_tables,
-                    self.config.pyspark_udf_config.arrow_use_large_var_types,
+                    self.config.pyspark_udf_config.as_ref(),
                 )?
             }
         };

@@ -1189,14 +1189,52 @@ impl SparkTimeZone {
                 TimeUnit::Nanosecond => i128::from(utc_ticks),
             }
         } else {
-            let (civil, prev_offset_secs) =
+            let (mut civil, mut prev_offset_secs) =
                 self.utc_to_local_civil_and_offset(utc_ticks, unit).ok()?;
-            let (mut y, mut m, mut d) = (civil.year, civil.month, civil.day);
             if months != 0 {
-                (y, m, d) = add_months_civil(y, m, d, i64::from(months))?;
+                let (my, mm, md) =
+                    add_months_civil(civil.year, civil.month, civil.day, i64::from(months))?;
+                if days != 0 {
+                    let mid_micros_of_sec = civil.nanosecond / 1_000;
+                    let mid_sub_micro_ns = civil.nanosecond % 1_000;
+                    if let Some(mid_local_micros) = civil_to_micros_i128(
+                        my,
+                        mm,
+                        md,
+                        civil.hour,
+                        civil.minute,
+                        civil.second,
+                        mid_micros_of_sec,
+                    ) && let Some(mid_utc_micros) = self.local_to_utc_micros_i128_with_options(
+                        mid_local_micros,
+                        Some(prev_offset_secs),
+                        false,
+                    ) && let Ok((mut mid_civil, mid_offset_secs)) =
+                        self.utc_to_local_civil_and_offset(mid_utc_micros, TimeUnit::Microsecond)
+                    {
+                        mid_civil.nanosecond = mid_civil.nanosecond
+                            - (mid_civil.nanosecond % 1_000)
+                            + mid_sub_micro_ns;
+                        civil = mid_civil;
+                        prev_offset_secs = mid_offset_secs;
+                    } else {
+                        civil.year = my;
+                        civil.month = mm;
+                        civil.day = md;
+                    }
+                } else {
+                    civil.year = my;
+                    civil.month = mm;
+                    civil.day = md;
+                }
             }
-            let base_days = days_from_civil_i128(y, m, d)?.checked_add(i128::from(days))?;
-            let (ny, nm, nd) = civil_from_days_i128(base_days)?;
+            let (ny, nm, nd) = if days != 0 {
+                let base_days = days_from_civil_i128(civil.year, civil.month, civil.day)?
+                    .checked_add(i128::from(days))?;
+                civil_from_days_i128(base_days)?
+            } else {
+                (civil.year, civil.month, civil.day)
+            };
             let micros_of_sec = civil.nanosecond / 1_000;
             let sub_micro_ns = i128::from(civil.nanosecond % 1_000);
             let new_local_micros = civil_to_micros_i128(

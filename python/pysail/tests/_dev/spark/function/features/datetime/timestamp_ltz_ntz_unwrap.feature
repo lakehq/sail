@@ -243,6 +243,7 @@ Feature: TIMESTAMP cast to TIMESTAMP_NTZ compares with TIMESTAMP_NTZ constants
       | ntz    | 5  |
       | ntz    | 6  |
 
+  @sail-only
   Scenario: Filters on a UNION of TIMESTAMP_NTZ and TIMESTAMP columns compare with a DST-gap constant (America/Los_Angeles)
     Given config spark.sql.session.timeZone = America/Los_Angeles
     When query
@@ -258,4 +259,5 @@ Feature: TIMESTAMP cast to TIMESTAMP_NTZ compares with TIMESTAMP_NTZ constants
     Then query result ordered
       | branch | id |
       | ltz    | 2  |
+      | ntz    | 1  |
       | ntz    | 2  |

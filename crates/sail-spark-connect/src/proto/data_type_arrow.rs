@@ -3,6 +3,10 @@
 use datafusion::arrow::datatypes as adt;
 use sail_common::geoarrow::extension::{GeoArrowMetadata, GeoArrowWkbType};
 use sail_common::spec;
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::metadata::{
+    field_has_parquet_timestamp_nanos, field_spark_interval_metadata,
+};
 use sail_common_datafusion::variant::is_variant_storage_field;
 
 use crate::error::{SparkError, SparkResult};
@@ -75,6 +79,18 @@ impl TryFrom<adt::Field> for sdt::StructField {
     type Error = SparkError;
 
     fn try_from(field: adt::Field) -> SparkResult<sdt::StructField> {
+        let leaf_dt = unwrap_dictionary_and_ree(field.data_type());
+        if field_has_parquet_timestamp_nanos(&field)
+            && matches!(
+                leaf_dt,
+                adt::DataType::Timestamp(adt::TimeUnit::Nanosecond, _)
+            )
+        {
+            return Err(SparkError::unsupported(format!(
+                "cast {leaf_dt:?} to Spark data type"
+            )));
+        }
+
         let udt_metadata = field.metadata().get(spec::SAIL_SPARK_UDT_METADATA_KEY);
         let extension_type_name = field.extension_type_name();
 
@@ -113,9 +129,7 @@ impl TryFrom<adt::Field> for sdt::StructField {
                     type_variation_reference: 0,
                 })),
             }
-        } else if let Some(metadata) = field.metadata().get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
-        {
-            let metadata = spec::SparkIntervalMetadata::from_json(metadata)?;
+        } else if let Some(metadata) = field_spark_interval_metadata(&field)? {
             spark_interval_data_type(field.data_type(), metadata)?
         } else {
             field.data_type().clone().try_into()?
@@ -123,7 +137,7 @@ impl TryFrom<adt::Field> for sdt::StructField {
         Ok(sdt::StructField {
             name: field.name().clone(),
             data_type: Some(data_type),
-            nullable: field.is_nullable(),
+            nullable: field.is_nullable() || unpacked_values_nullable(field.data_type()),
             metadata: field.metadata().get(spec::SPARK_METADATA_JSON_KEY).cloned(),
         })
     }
@@ -133,6 +147,7 @@ fn spark_interval_data_type(
     arrow_type: &adt::DataType,
     metadata: spec::SparkIntervalMetadata,
 ) -> SparkResult<DataType> {
+    let arrow_type = unwrap_dictionary_and_ree(arrow_type);
     let interval_unit = metadata.interval_unit();
     let kind = match metadata {
         spec::SparkIntervalMetadata::YearMonth {
@@ -148,7 +163,16 @@ fn spark_interval_data_type(
         spec::SparkIntervalMetadata::DayTime {
             start_field,
             end_field,
-        } if arrow_type == &adt::DataType::Duration(adt::TimeUnit::Microsecond) => {
+        } if matches!(
+            arrow_type,
+            adt::DataType::Duration(
+                adt::TimeUnit::Second
+                    | adt::TimeUnit::Millisecond
+                    | adt::TimeUnit::Microsecond
+                    | adt::TimeUnit::Nanosecond,
+            ) | adt::DataType::Interval(adt::IntervalUnit::DayTime)
+        ) =>
+        {
             sdt::Kind::DayTimeInterval(sdt::DayTimeInterval {
                 start_field: Some(start_field as i32),
                 end_field: Some(end_field as i32),
@@ -187,10 +211,11 @@ impl TryFrom<adt::DataType> for DataType {
             adt::DataType::UInt16 | adt::DataType::Int16 => Kind::Short(sdt::Short::default()),
             adt::DataType::UInt32 | adt::DataType::Int32 => Kind::Integer(sdt::Integer::default()),
             adt::DataType::UInt64 | adt::DataType::Int64 => Kind::Long(sdt::Long::default()),
-            adt::DataType::Float16 => return Err(error(&data_type)),
-            adt::DataType::Float32 => Kind::Float(sdt::Float::default()),
+            adt::DataType::Float16 | adt::DataType::Float32 => Kind::Float(sdt::Float::default()),
             adt::DataType::Float64 => Kind::Double(sdt::Double::default()),
-            adt::DataType::Decimal128(precision, scale)
+            adt::DataType::Decimal32(precision, scale)
+            | adt::DataType::Decimal64(precision, scale)
+            | adt::DataType::Decimal128(precision, scale)
             | adt::DataType::Decimal256(precision, scale) => Kind::Decimal(sdt::Decimal {
                 scale: Some(scale as i32),
                 precision: Some(precision as i32),
@@ -202,19 +227,21 @@ impl TryFrom<adt::DataType> for DataType {
             adt::DataType::Utf8 | adt::DataType::LargeUtf8 | adt::DataType::Utf8View => {
                 Kind::String(sdt::String::default())
             }
-            adt::DataType::Date32 => Kind::Date(sdt::Date::default()),
-            adt::DataType::Date64 => return Err(error(&data_type)),
-            adt::DataType::Timestamp(adt::TimeUnit::Microsecond, None) => {
-                Kind::TimestampNtz(sdt::TimestampNtz::default())
-            }
-            adt::DataType::Timestamp(adt::TimeUnit::Microsecond, Some(_)) => {
-                Kind::Timestamp(sdt::Timestamp::default())
-            }
-            adt::DataType::Timestamp(adt::TimeUnit::Second, _)
-            | adt::DataType::Timestamp(adt::TimeUnit::Millisecond, _)
-            | adt::DataType::Timestamp(adt::TimeUnit::Nanosecond, _) => {
-                return Err(error(&data_type));
-            }
+            adt::DataType::Date32 | adt::DataType::Date64 => Kind::Date(sdt::Date::default()),
+            adt::DataType::Timestamp(
+                adt::TimeUnit::Second
+                | adt::TimeUnit::Millisecond
+                | adt::TimeUnit::Microsecond
+                | adt::TimeUnit::Nanosecond,
+                None,
+            ) => Kind::TimestampNtz(sdt::TimestampNtz::default()),
+            adt::DataType::Timestamp(
+                adt::TimeUnit::Second
+                | adt::TimeUnit::Millisecond
+                | adt::TimeUnit::Microsecond
+                | adt::TimeUnit::Nanosecond,
+                Some(_),
+            ) => Kind::Timestamp(sdt::Timestamp::default()),
             adt::DataType::Time32(adt::TimeUnit::Second) => Kind::Time(sdt::Time {
                 precision: Some(0),
                 type_variation_reference: 0,
@@ -227,7 +254,10 @@ impl TryFrom<adt::DataType> for DataType {
                 precision: Some(6),
                 type_variation_reference: 0,
             }),
-            adt::DataType::Time64(adt::TimeUnit::Nanosecond) => return Err(error(&data_type)),
+            adt::DataType::Time64(adt::TimeUnit::Nanosecond) => Kind::Time(sdt::Time {
+                precision: Some(9),
+                type_variation_reference: 0,
+            }),
             adt::DataType::Time32(_) | adt::DataType::Time64(_) => return Err(error(&data_type)),
             adt::DataType::Interval(adt::IntervalUnit::MonthDayNano) => {
                 Kind::CalendarInterval(sdt::CalendarInterval::default())
@@ -239,23 +269,17 @@ impl TryFrom<adt::DataType> for DataType {
                     type_variation_reference: 0,
                 })
             }
-            adt::DataType::Interval(adt::IntervalUnit::DayTime) => {
-                Kind::DayTimeInterval(sdt::DayTimeInterval {
-                    start_field: Some(spec::DayTimeIntervalField::Day as i32),
-                    end_field: Some(spec::DayTimeIntervalField::Second as i32),
-                    type_variation_reference: 0,
-                })
-            }
-            adt::DataType::Duration(adt::TimeUnit::Microsecond) => {
-                Kind::DayTimeInterval(sdt::DayTimeInterval {
-                    start_field: Some(spec::DayTimeIntervalField::Day as i32),
-                    end_field: Some(spec::DayTimeIntervalField::Second as i32),
-                    type_variation_reference: 0,
-                })
-            }
-            adt::DataType::Duration(
-                adt::TimeUnit::Second | adt::TimeUnit::Millisecond | adt::TimeUnit::Nanosecond,
-            ) => return Err(error(&data_type)),
+            adt::DataType::Interval(adt::IntervalUnit::DayTime)
+            | adt::DataType::Duration(
+                adt::TimeUnit::Second
+                | adt::TimeUnit::Millisecond
+                | adt::TimeUnit::Microsecond
+                | adt::TimeUnit::Nanosecond,
+            ) => Kind::DayTimeInterval(sdt::DayTimeInterval {
+                start_field: Some(spec::DayTimeIntervalField::Day as i32),
+                end_field: Some(spec::DayTimeIntervalField::Second as i32),
+                type_variation_reference: 0,
+            }),
             adt::DataType::List(field)
             | adt::DataType::FixedSizeList(field, _)
             | adt::DataType::LargeList(field)
@@ -293,11 +317,15 @@ impl TryFrom<adt::DataType> for DataType {
                     type_variation_reference: 0,
                 }))
             }
-            adt::DataType::Union { .. }
-            | adt::DataType::Dictionary { .. }
-            | adt::DataType::RunEndEncoded(_, _)
-            | adt::DataType::Decimal32(_, _)
-            | adt::DataType::Decimal64(_, _) => return Err(error(&data_type)),
+            adt::DataType::Dictionary(_, value) => {
+                return DataType::try_from(value.as_ref().clone());
+            }
+            adt::DataType::RunEndEncoded(_, ref values) => {
+                return sdt::StructField::try_from(values.as_ref().clone())?
+                    .data_type
+                    .ok_or_else(|| error(&data_type));
+            }
+            adt::DataType::Union { .. } => return Err(error(&data_type)),
         };
         Ok(DataType { kind: Some(kind) })
     }
@@ -529,6 +557,18 @@ mod tests {
                 })),
             }
         );
+
+        // Time64 Nanosecond -> TIME(9)
+        let arrow_type = adt::DataType::Time64(adt::TimeUnit::Nanosecond);
+        assert_eq!(
+            DataType::try_from(arrow_type)?,
+            DataType {
+                kind: Some(Kind::Time(Time {
+                    precision: Some(9),
+                    type_variation_reference: 0,
+                })),
+            }
+        );
         Ok(())
     }
 
@@ -546,10 +586,6 @@ mod tests {
         assert!(DataType::try_from(arrow_type).is_err());
 
         let arrow_type = adt::DataType::Time64(adt::TimeUnit::Millisecond);
-        assert!(DataType::try_from(arrow_type).is_err());
-
-        // Time64 Nanosecond - valid Arrow but rejected by Spark (only precision 0, 3, 6 supported)
-        let arrow_type = adt::DataType::Time64(adt::TimeUnit::Nanosecond);
         assert!(DataType::try_from(arrow_type).is_err());
     }
 

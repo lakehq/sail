@@ -221,12 +221,18 @@ pub(crate) async fn plan_delta_scan(
                 files
             };
             if let Some(predicate) = pruning_predicate.as_ref() {
-                let pruning_mask = crate::datasource::pruning::prune_adds_by_physical_predicate(
-                    files.as_ref(),
-                    Arc::clone(&full_logical_schema),
-                    Arc::clone(predicate),
-                    kmode,
-                )?;
+                let session_tz =
+                    sail_common_datafusion::session::time_zone::session_spark_time_zone(
+                        session.config_options(),
+                    );
+                let pruning_mask =
+                    crate::datasource::pruning::prune_adds_by_physical_predicate_with_timezone(
+                        files.as_ref(),
+                        Arc::clone(&full_logical_schema),
+                        Arc::clone(predicate),
+                        kmode,
+                        &session_tz,
+                    )?;
                 let pruned_files = match Arc::try_unwrap(files) {
                     Ok(files) => files
                         .into_iter()

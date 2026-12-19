@@ -19,7 +19,7 @@ use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
-use crate::shared_cte::inline_deterministic_references;
+use crate::shared_cte::{analyze_view_plan_with_ctes, inline_deterministic_references};
 
 impl PlanResolver<'_> {
     pub(in super::super) async fn resolve_catalog_create_view(
@@ -152,6 +152,8 @@ impl PlanResolver<'_> {
         // so that each read of the view reloads current snapshots through the reading
         // statement's shared lookup cache and snapshot pins.
         let input = Self::store_view_plan(input, &reads)?;
+        let view_config = self.effective_config_options()?;
+        let input = analyze_view_plan_with_ctes(input, &view_config)?;
         let input: CatalogLogicalPlanId = self
             .ctx
             .extension::<CatalogManager>()?

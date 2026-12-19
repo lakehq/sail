@@ -8,18 +8,21 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::compute::kernels::boolean::{is_null, or};
 use datafusion::arrow::compute::kernels::concat_elements::concat_elements_dyn;
 use datafusion::arrow::compute::kernels::nullif::nullif;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float32Type, Float64Type};
+use datafusion::arrow::datatypes::{
+    DataType, Field, FieldRef, Float16Type, Float32Type, Float64Type,
+};
 use datafusion::functions::string::concat::ConcatFunc;
 use datafusion_common::utils::list_ndims;
-use datafusion_common::{Result, ScalarValue, internal_err, plan_err};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, internal_err, plan_err};
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
-    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    TypeSignature, Volatility,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_functions_nested::concat::ArrayConcat;
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
-use sail_common_datafusion::metadata::coerced_type_field;
+use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
+use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -36,12 +39,50 @@ impl Default for Concat {
 impl Concat {
     pub fn new() -> Self {
         Self {
-            signature: Signature::one_of(
-                vec![TypeSignature::Exact(vec![]), TypeSignature::VariadicAny],
-                Volatility::Immutable,
-            ),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
+}
+
+fn is_list_variant(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(_, _)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_)
+    )
+}
+
+fn is_binary_variant(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_)
+    )
+}
+
+fn is_disallowed_nested_concat_arg(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Struct(_) | DataType::Map(_, _) | DataType::Union(_, _)
+    )
+}
+
+fn is_atomic_temporal_or_interval(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Duration(_)
+            | DataType::Interval(_)
+    )
 }
 
 impl ScalarUDFImpl for Concat {
@@ -59,9 +100,6 @@ impl ScalarUDFImpl for Concat {
         )
     }
 
-    /// `concat` propagates NULL: the result is null iff any argument is null
-    /// (mirrors Spark `Concat.nullable`). Set here rather than in the deprecated
-    /// `is_nullable`, which DataFusion no longer consults to derive the field.
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let data_types = args
             .arg_fields
@@ -69,31 +107,57 @@ impl ScalarUDFImpl for Concat {
             .map(|field| field.data_type().clone())
             .collect::<Vec<_>>();
         let return_type = concat_return_type(&data_types)?;
-        let nullable = args.arg_fields.iter().any(|field| field.is_nullable());
+        let nullable = args
+            .arg_fields
+            .iter()
+            .any(|field| field.is_nullable() || unpacked_values_nullable(field.data_type()));
         Ok(Arc::new(Field::new(self.name(), return_type, nullable)))
     }
 
-    /// Plan-time simplifications that mirror Spark's `concat` semantics.
-    ///
-    /// concat — simplify summary:
-    /// ```text
-    /// concat(concat(a, b), c)  -> concat(a, b, c)  (R1: CombineConcats — flatten nested)
-    /// concat(a, NULL, b)       -> NULL             (R2: null propagation — any null arg)
-    /// concat(x)                -> x                (R3: single-arg identity: string/array/binary)
-    /// ```
-    ///
-    /// * **R1** — flatten nested `concat` calls first, so deeply nested calls
-    ///   collapse in one bottom-up pass and a NULL bubbled up from an inner call
-    ///   is caught by R2. Only flattens when the return type is preserved.
-    /// * **R2** — `concat` propagates NULL: a literal NULL argument folds the whole
-    ///   call to a typed NULL at planning time, eliminating the other argument
-    ///   subtrees (DCE) and enabling column pruning. Falls through on a type-invalid
-    ///   combo (e.g. array + untyped NULL) so the normal path still raises the error.
-    /// * **R3** — single-argument identity for string/array/binary inputs; other
-    ///   types fall through so the invoke path can apply Spark coercions.
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        if arg_types.is_empty() {
+            return Ok(vec![]);
+        }
+        let return_type = concat_return_type(arg_types)?;
+
+        if is_list_variant(&return_type) {
+            return Ok(vec![return_type; arg_types.len()]);
+        }
+
+        if matches!(return_type, DataType::Binary | DataType::LargeBinary) {
+            return Ok(vec![return_type; arg_types.len()]);
+        }
+
+        // String-concat branch: coerce ONLY non-nested temporal/interval (+ Dictionary/REE-wrapped)
+        // arguments to `return_type` (so `session_timestamp.rs` rewrites `CAST(ts AS Utf8)` to
+        // `ToUtf8::new().with_timezone(Some(session_timezone))`), and coerce `FixedSizeBinary(_)`
+        // (+ Dictionary/REE-wrapped) to `DataType::Binary` (where `can_cast_types` is `true`,
+        // then `Concat::invoke_with_args` decodes `Binary -> Utf8/LargeUtf8`).
+        // Leave `Int*`, `UInt*`, `Float*`, `Decimal*`, `Boolean`, `Utf8*`, `Binary*`, and `Null`
+        // uncoerced so `concat_simplify.yaml` single-integer plans and `spark_format_float` are preserved.
+        Ok(arg_types
+            .iter()
+            .map(|dt| {
+                let leaf = unwrap_dictionary_and_ree(dt);
+                if is_atomic_temporal_or_interval(leaf) {
+                    return_type.clone()
+                } else if matches!(leaf, DataType::FixedSizeBinary(_)) {
+                    DataType::Binary
+                } else {
+                    dt.clone()
+                }
+            })
+            .collect())
+    }
+
     fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
         // R1: flatten nested concat (Spark's CombineConcats).
         let args = flatten_nested_concats(args, info)?;
+
+        let arg_types = args
+            .iter()
+            .map(|arg| info.get_data_type(arg))
+            .collect::<Result<Vec<_>>>()?;
 
         // R2: null propagation. Only fold when the arg types form a valid concat —
         // otherwise fall through so the normal path still raises the type error
@@ -101,39 +165,23 @@ impl ScalarUDFImpl for Concat {
         if args
             .iter()
             .any(|arg| matches!(arg, Expr::Literal(scalar, _) if scalar.is_null()))
-        {
-            let arg_types = args
-                .iter()
-                .map(|arg| info.get_data_type(arg))
-                .collect::<Result<Vec<_>>>()?;
-            if let Ok(null) = concat_return_type(&arg_types)
+            && let Ok(null) = concat_return_type(&arg_types)
                 .and_then(|data_type| ScalarValue::try_from(&data_type))
-            {
-                return Ok(ExprSimplifyResult::Simplified(Expr::Literal(null, None)));
-            }
+        {
+            return Ok(ExprSimplifyResult::Simplified(Expr::Literal(null, None)));
         }
 
         if args.len() != 1 {
             return Ok(ExprSimplifyResult::Original(args));
         }
         let arg = args.one()?;
-        // `FixedSizeList` and `LargeList` are intentionally omitted:
-        // `concat_return_type` does not recognize them as array inputs (it falls
-        // through to `Utf8`), so the invoke path coerces them to strings. Returning
-        // the argument unchanged here would break the type contract advertised by
-        // `concat_return_type`. Numeric, timestamp, and other non-string scalars are
-        // also excluded so the invoke path can apply Spark-specific coercions
-        // (e.g. timestamp formatting via `spark_format_timestamp_str`).
-        if matches!(
-            info.get_data_type(&arg)?,
-            DataType::Utf8
-                | DataType::LargeUtf8
-                | DataType::Utf8View
-                | DataType::Binary
-                | DataType::LargeBinary
-                | DataType::BinaryView
-                | DataType::List(_)
-        ) {
+        let arg_type = info.get_data_type(&arg)?;
+        // R3: single-argument identity strictly when `arg_type == return_type`
+        // (so `Dictionary`/`RunEndEncoded`, `FixedSizeBinary`, `FixedSizeList`, `Float*`,
+        // `Int*`, etc. do not bypass `Concat`'s type/format contract).
+        if let Ok(return_type) = concat_return_type(std::slice::from_ref(&arg_type))
+            && arg_type == return_type
+        {
             Ok(ExprSimplifyResult::Simplified(arg))
         } else {
             Ok(ExprSimplifyResult::Original(vec![arg]))
@@ -146,8 +194,6 @@ impl ScalarUDFImpl for Concat {
                 Some(String::new()),
             )));
         }
-        // `return_type` is cloned because `args.return_field` is moved into the
-        // delegate call below, but the null-typed early-return still needs it.
         let return_type = args.return_field.data_type().clone();
         let mut null_mask = None;
         for arg in &args.args {
@@ -156,7 +202,13 @@ impl ScalarUDFImpl for Concat {
                     return Ok(ColumnarValue::Scalar(ScalarValue::try_from(&return_type)?));
                 }
                 ColumnarValue::Array(a) => {
-                    let mask = is_null(a)?;
+                    let logical_nulls = a.logical_nulls();
+                    let mask = match logical_nulls {
+                        Some(nb) => BooleanArray::from(
+                            (0..a.len()).map(|i| nb.is_null(i)).collect::<Vec<_>>(),
+                        ),
+                        None => is_null(a)?,
+                    };
                     null_mask = match null_mask {
                         Some(existing) => Some(or(&existing, &mask)?),
                         None => Some(mask),
@@ -170,19 +222,16 @@ impl ScalarUDFImpl for Concat {
         let return_field = args.return_field.clone();
         let return_type = return_field.data_type();
 
-        let concatenated = if args
-            .args
-            .iter()
-            .any(|arg| matches!(arg.data_type(), DataType::List(_)))
-        {
-            // Cast arrays with Null element type to the return type for proper
-            // concatenation. This handles cases like `concat(array(), array(1, 2, 3))`
-            // where the first array has type `List(Null)` and needs to be cast to
-            // `List(Int32)` so `ArrayConcat` can merge them.
+        let concatenated = if is_list_variant(return_type) {
             let casted_args = cast_list_columnar_values(args.args, return_type)?;
+            let casted_fields = casted_args
+                .iter()
+                .zip(args.arg_fields.iter())
+                .map(|(cv, f)| Arc::new(f.as_ref().clone().with_data_type(cv.data_type())))
+                .collect();
             let casted_scalar_args = ScalarFunctionArgs {
                 args: casted_args,
-                arg_fields: args.arg_fields,
+                arg_fields: casted_fields,
                 number_rows: args.number_rows,
                 return_field: args.return_field,
                 config_options: args.config_options,
@@ -191,18 +240,26 @@ impl ScalarUDFImpl for Concat {
         } else if matches!(return_type, DataType::Binary | DataType::LargeBinary) {
             concat_binary_values(&args.args, return_type)
         } else {
-            let casted_columns =
-                if args.args.iter().any(|arg| {
-                    matches!(arg.data_type(), DataType::LargeUtf8 | DataType::LargeBinary)
-                }) {
-                    cast_columnar_values(args.args, &DataType::LargeUtf8)?
-                } else {
-                    cast_columnar_values(args.args, &DataType::Utf8)?
-                };
+            let string_target = if args.args.iter().any(|arg| {
+                matches!(
+                    unwrap_dictionary_and_ree(&arg.data_type()),
+                    DataType::LargeUtf8 | DataType::LargeBinary
+                )
+            }) {
+                DataType::LargeUtf8
+            } else {
+                DataType::Utf8
+            };
+            let casted_columns = cast_columnar_values(args.args, &string_target)?;
+            let casted_fields = casted_columns
+                .iter()
+                .zip(args.arg_fields.iter())
+                .map(|(cv, f)| Arc::new(f.as_ref().clone().with_data_type(cv.data_type())))
+                .collect();
 
             let casted_args = ScalarFunctionArgs {
                 args: casted_columns,
-                arg_fields: args.arg_fields,
+                arg_fields: casted_fields,
                 number_rows: args.number_rows,
                 return_field: args.return_field,
                 config_options: args.config_options,
@@ -213,7 +270,7 @@ impl ScalarUDFImpl for Concat {
 
         let concatenated_array = match concatenated {
             ColumnarValue::Array(arr) => arr,
-            ColumnarValue::Scalar(s) => s.to_array()?,
+            ColumnarValue::Scalar(s) => s.to_array_of_size(1)?,
         };
 
         Ok(ColumnarValue::Array(nullif(
@@ -227,7 +284,15 @@ fn concat_binary_values(values: &[ColumnarValue], return_type: &DataType) -> Res
     let arrays = ColumnarValue::values_to_arrays(values)?;
     let mut arrays = arrays
         .into_iter()
-        .map(|array| Ok(cast(&array, return_type)?))
+        .map(|array| {
+            let leaf = unwrap_dictionary_and_ree(array.data_type()).clone();
+            let unpacked = if &leaf != array.data_type() {
+                cast(array.as_ref(), &leaf)?
+            } else {
+                array
+            };
+            Ok(cast(&unpacked, return_type)?)
+        })
         .collect::<Result<Vec<_>>>()?
         .into_iter();
     let Some(first) = arrays.next() else {
@@ -246,117 +311,95 @@ fn cast_columnar_values(
     values
         .into_iter()
         .map(|value| {
-            let is_timestamp = matches!(value.data_type(), DataType::Timestamp(_, _));
-            match spark_format_float(value) {
+            let unpacked = unpack_encoded_columnar_value(value)?;
+            let formatted = spark_format_float(unpacked)?;
+            match formatted {
                 ColumnarValue::Scalar(scalar) => {
-                    let casted = scalar.cast_to(target_type)?;
-                    if is_timestamp {
-                        Ok(ColumnarValue::Scalar(spark_format_timestamp_scalar(
-                            casted,
-                        )?))
+                    let s = if matches!(scalar.data_type(), DataType::FixedSizeBinary(_)) {
+                        scalar.cast_to(&DataType::Binary)?
                     } else {
-                        Ok(ColumnarValue::Scalar(casted))
-                    }
+                        scalar
+                    };
+                    Ok(ColumnarValue::Scalar(s.cast_to(target_type)?))
                 }
                 ColumnarValue::Array(array) => {
-                    let cast_array = cast(&array, target_type)?;
-                    if is_timestamp {
-                        Ok(ColumnarValue::Array(spark_format_timestamp_array(
-                            cast_array,
-                        )?))
+                    let arr = if matches!(array.data_type(), DataType::FixedSizeBinary(_)) {
+                        cast(array.as_ref(), &DataType::Binary)?
                     } else {
-                        Ok(ColumnarValue::Array(cast_array))
-                    }
+                        array
+                    };
+                    Ok(ColumnarValue::Array(cast(&arr, target_type)?))
                 }
             }
         })
         .collect()
 }
 
-/// Turns a float or double argument into a string the way Spark does, with Java's
-/// `Double.toString` / `Float.toString` (`1.0E7`, `1.0E-4`, `Infinity`). This is the
-/// format Sail already uses for `show()`, where Arrow's cast would give `10000000.0`,
-/// `0.0001` and `inf`. Other values are returned unchanged.
-fn spark_format_float(value: ColumnarValue) -> ColumnarValue {
+fn unpack_encoded_columnar_value(value: ColumnarValue) -> Result<ColumnarValue> {
+    let dt = value.data_type();
+    let leaf = unwrap_dictionary_and_ree(&dt).clone();
+    if leaf == dt {
+        return Ok(value);
+    }
     match value {
-        ColumnarValue::Scalar(ScalarValue::Float32(value)) => {
-            ColumnarValue::Scalar(ScalarValue::Utf8(value.map(spark_f32_to_string)))
+        ColumnarValue::Scalar(sv) => {
+            let arr = cast(sv.to_array_of_size(1)?.as_ref(), &leaf)?;
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&arr, 0)?))
         }
-        ColumnarValue::Scalar(ScalarValue::Float64(value)) => {
-            ColumnarValue::Scalar(ScalarValue::Utf8(value.map(spark_f64_to_string)))
-        }
-        ColumnarValue::Array(array) => match array.data_type() {
-            DataType::Float32 => {
-                let strings: StringArray = array
-                    .as_primitive::<Float32Type>()
-                    .iter()
-                    .map(|value| value.map(spark_f32_to_string))
-                    .collect();
-                ColumnarValue::Array(Arc::new(strings))
-            }
-            DataType::Float64 => {
-                let strings: StringArray = array
-                    .as_primitive::<Float64Type>()
-                    .iter()
-                    .map(|value| value.map(spark_f64_to_string))
-                    .collect();
-                ColumnarValue::Array(Arc::new(strings))
-            }
-            _ => ColumnarValue::Array(array),
-        },
-        other => other,
+        ColumnarValue::Array(arr) => Ok(ColumnarValue::Array(cast(arr.as_ref(), &leaf)?)),
     }
 }
 
-/// Arrow formats timestamps as ISO 8601 (e.g. "2024-01-15T12:00:00Z" or
-/// "2024-01-15 12:00:00+08:00"). Spark uses a space separator and no timezone
-/// suffix (e.g. "2024-01-15 12:00:00").
-fn spark_format_timestamp_str(s: &str) -> String {
-    // Strip the timezone suffix (Z, +HH:MM, -HH:MM) that starts after the seconds
-    // part. "YYYY-MM-DD HH:MM:SS" is 19 chars, so search from position 19 to avoid
-    // matching the '-' in the date portion. The cutoff is the same on `s` as on the
-    // 'T'-replaced string (the 'T' is at index 10, before 19), so we slice first and
-    // replace once — a single allocation instead of replace-then-slice.
-    let end = s
-        .char_indices()
-        .skip_while(|(i, _)| *i < 19)
-        .find(|(_, c)| matches!(c, 'Z' | '+' | '-'))
-        .map_or(s.len(), |(i, _)| i);
-    s[..end].replace('T', " ")
-}
-
-fn spark_format_timestamp_scalar(scalar: ScalarValue) -> Result<ScalarValue> {
-    match scalar {
-        ScalarValue::Utf8(Some(s)) => Ok(ScalarValue::Utf8(Some(spark_format_timestamp_str(&s)))),
-        ScalarValue::LargeUtf8(Some(s)) => {
-            Ok(ScalarValue::LargeUtf8(Some(spark_format_timestamp_str(&s))))
-        }
+/// Turns a float (`Float16`, `Float32`, `Float64`) argument into a string the way Spark does,
+/// with Java's `Double.toString` / `Float.toString` (`1.0E7`, `1.0E-4`, `Infinity`).
+fn spark_format_float(value: ColumnarValue) -> Result<ColumnarValue> {
+    match value {
+        ColumnarValue::Scalar(ScalarValue::Float16(value)) => Ok(ColumnarValue::Scalar(
+            ScalarValue::Utf8(value.map(|v| spark_f32_to_string(f32::from(v)))),
+        )),
+        ColumnarValue::Scalar(ScalarValue::Float32(value)) => Ok(ColumnarValue::Scalar(
+            ScalarValue::Utf8(value.map(spark_f32_to_string)),
+        )),
+        ColumnarValue::Scalar(ScalarValue::Float64(value)) => Ok(ColumnarValue::Scalar(
+            ScalarValue::Utf8(value.map(spark_f64_to_string)),
+        )),
+        ColumnarValue::Array(array) => match array.data_type() {
+            DataType::Float16 => {
+                let prim = array
+                    .as_primitive_opt::<Float16Type>()
+                    .ok_or_else(|| exec_datafusion_err!("expected Float16 array"))?;
+                let strings: StringArray = prim
+                    .iter()
+                    .map(|value| value.map(|v| spark_f32_to_string(f32::from(v))))
+                    .collect();
+                Ok(ColumnarValue::Array(Arc::new(strings)))
+            }
+            DataType::Float32 => {
+                let prim = array
+                    .as_primitive_opt::<Float32Type>()
+                    .ok_or_else(|| exec_datafusion_err!("expected Float32 array"))?;
+                let strings: StringArray = prim
+                    .iter()
+                    .map(|value| value.map(spark_f32_to_string))
+                    .collect();
+                Ok(ColumnarValue::Array(Arc::new(strings)))
+            }
+            DataType::Float64 => {
+                let prim = array
+                    .as_primitive_opt::<Float64Type>()
+                    .ok_or_else(|| exec_datafusion_err!("expected Float64 array"))?;
+                let strings: StringArray = prim
+                    .iter()
+                    .map(|value| value.map(spark_f64_to_string))
+                    .collect();
+                Ok(ColumnarValue::Array(Arc::new(strings)))
+            }
+            _ => Ok(ColumnarValue::Array(array)),
+        },
         other => Ok(other),
     }
 }
 
-fn spark_format_timestamp_array(
-    array: Arc<dyn datafusion::arrow::array::Array>,
-) -> Result<Arc<dyn datafusion::arrow::array::Array>> {
-    use datafusion::arrow::array::Array;
-    let string_array = array
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| {
-            datafusion_common::DataFusionError::Internal(
-                "expected StringArray after timestamp cast".to_string(),
-            )
-        })?;
-    let result: StringArray = string_array
-        .iter()
-        .map(|opt| opt.map(spark_format_timestamp_str))
-        .collect();
-    Ok(Arc::new(result))
-}
-
-/// Cast list arrays to the target list type.
-/// This is needed for concatenating empty arrays and arrays that only differ by
-/// element nullability.
 fn cast_list_columnar_values(
     values: Vec<ColumnarValue>,
     target_type: &DataType,
@@ -364,26 +407,25 @@ fn cast_list_columnar_values(
     values
         .into_iter()
         .map(|value| {
-            let value_type = value.data_type();
-            let needs_cast = matches!(value_type, DataType::List(_)) && value_type != *target_type;
-            if needs_cast {
-                match value {
+            let unpacked = unpack_encoded_columnar_value(value)?;
+            let value_type = unpacked.data_type();
+            if value_type != *target_type {
+                match unpacked {
                     ColumnarValue::Scalar(scalar) => {
-                        Ok(ColumnarValue::Scalar(scalar.cast_to(target_type)?))
+                        let arr = cast(scalar.to_array_of_size(1)?.as_ref(), target_type)?;
+                        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&arr, 0)?))
                     }
                     ColumnarValue::Array(array) => {
-                        let cast_array = cast(&array, target_type)?;
-                        Ok(ColumnarValue::Array(cast_array))
+                        Ok(ColumnarValue::Array(cast(&array, target_type)?))
                     }
                 }
             } else {
-                Ok(value)
+                Ok(unpacked)
             }
         })
         .collect()
 }
 
-/// If `expr` is a nested `spark_concat` call, return its arguments.
 fn nested_concat_args(expr: &Expr) -> Option<&[Expr]> {
     match expr {
         Expr::ScalarFunction(inner) if inner.func.inner().downcast_ref::<Concat>().is_some() => {
@@ -393,11 +435,6 @@ fn nested_concat_args(expr: &Expr) -> Option<&[Expr]> {
     }
 }
 
-/// Spark's `CombineConcats`: flatten nested `spark_concat` children,
-/// `concat(concat(a, b), c)` -> `concat(a, b, c)`, reducing nesting to a single
-/// kernel pass. Only flatten when it keeps the same return type — this guards the
-/// array element-type / dimension merge in `concat_return_type`; otherwise the arguments
-/// are returned unchanged.
 fn flatten_nested_concats(args: Vec<Expr>, info: &SimplifyContext) -> Result<Vec<Expr>> {
     if !args.iter().any(|arg| nested_concat_args(arg).is_some()) {
         return Ok(args);
@@ -423,114 +460,135 @@ fn flatten_nested_concats(args: Vec<Expr>, info: &SimplifyContext) -> Result<Vec
     }
 }
 
-/// Spark `concat` output type: array concat (list dim/element merge), all-binary,
-/// or string (widest of Utf8View / LargeUtf8 / Utf8).
-///
-// SPDX-SnippetBegin
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/7ccc6d7c55ae9dbcb7dee031f394bf11a03000ba/datafusion/functions-nested/src/concat.rs#L276-L310
+fn canonicalize_list_variant(dt: &DataType) -> DataType {
+    match dt {
+        DataType::List(f) => DataType::List(Arc::new(
+            f.as_ref()
+                .clone()
+                .with_data_type(canonicalize_list_variant(f.data_type())),
+        )),
+        DataType::LargeList(f) | DataType::LargeListView(f) => DataType::LargeList(Arc::new(
+            f.as_ref()
+                .clone()
+                .with_data_type(canonicalize_list_variant(f.data_type())),
+        )),
+        DataType::FixedSizeList(f, _) | DataType::ListView(f) => DataType::List(Arc::new(
+            f.as_ref()
+                .clone()
+                .with_data_type(canonicalize_list_variant(f.data_type())),
+        )),
+        other => other.clone(),
+    }
+}
+
+fn list_elem_is_null(dt: &DataType) -> bool {
+    match dt {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f) => f.data_type().equals_datatype(&DataType::Null),
+        _ => false,
+    }
+}
+
 fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
     if arg_types.is_empty() {
         return Ok(DataType::Utf8);
     }
-    if arg_types
-        .iter()
-        .any(|arg_type| matches!(arg_type, DataType::List(_)))
-    {
-        let mut expr_type: Option<DataType> = None;
-        let mut max_dims = 0;
-        for arg_type in arg_types {
-            match arg_type {
-                DataType::List(field) => {
-                    if !field.data_type().equals_datatype(&DataType::Null) {
-                        let dims = list_ndims(arg_type);
-                        expr_type = Some(match max_dims.cmp(&dims) {
-                            Ordering::Greater => expr_type.unwrap_or_else(|| arg_type.clone()),
-                            Ordering::Equal => {
-                                if let Some(expr_type) = expr_type {
-                                    merge_list_types(&expr_type, arg_type)?.ok_or_else(|| {
-                                        datafusion_common::plan_datafusion_err!(
-                                            "It is not possible to concatenate arrays of different types. Expected: {expr_type}, got: {arg_type}"
-                                        )
-                                    })?
-                                } else {
-                                    normalize_list_type(arg_type)?
-                                }
-                            }
-                            Ordering::Less => {
-                                max_dims = dims;
-                                normalize_list_type(arg_type)?
-                            }
-                        });
-                    }
-                }
-                _ => {
-                    return plan_err!(
-                        "The array_concat function can only accept list as the args."
-                    );
-                }
+
+    let unwrapped: Vec<&DataType> = arg_types.iter().map(unwrap_dictionary_and_ree).collect();
+    for dt in &unwrapped {
+        if is_disallowed_nested_concat_arg(dt) {
+            return plan_err!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `concat` cannot accept {dt} argument."
+            );
+        }
+    }
+
+    if unwrapped.iter().any(|dt| is_list_variant(dt)) {
+        if !unwrapped.iter().all(|dt| is_list_variant(dt)) {
+            return plan_err!("The array_concat function can only accept list as the args.");
+        }
+        let canonical_lists: Vec<DataType> = unwrapped
+            .iter()
+            .map(|dt| canonicalize_list_variant(dt))
+            .collect();
+        let any_large = canonical_lists
+            .iter()
+            .any(|dt| matches!(dt, DataType::LargeList(_)));
+        let non_null_elem_lists: Vec<DataType> = canonical_lists
+            .iter()
+            .filter(|dt| !list_elem_is_null(dt))
+            .cloned()
+            .collect();
+
+        if non_null_elem_lists.is_empty() {
+            let first = canonical_lists.first().cloned().unwrap_or_else(|| {
+                DataType::List(Arc::new(Field::new("item", DataType::Null, true)))
+            });
+            let promoted = if any_large && let DataType::List(f) = first {
+                DataType::LargeList(f)
+            } else {
+                first
+            };
+            return normalize_list_type(&promoted);
+        }
+
+        // Support multi-dimensional array concatenation + element type union resolution.
+        let max_dims = non_null_elem_lists
+            .iter()
+            .map(list_ndims)
+            .max()
+            .unwrap_or(1);
+        let same_dim: Vec<DataType> = non_null_elem_lists
+            .iter()
+            .filter(|dt| list_ndims(dt) == max_dims)
+            .cloned()
+            .collect();
+        let coerced = try_type_union_resolution(&same_dim)?;
+        let Some(common) = coerced.first() else {
+            return plan_err!("The array_concat function could not resolve list element type.");
+        };
+        let sources: Vec<&DataType> = same_dim.iter().collect();
+        let mut resolved = coerce_nested_type(common.clone(), &sources)?;
+        if any_large && let DataType::List(f) = resolved {
+            resolved = DataType::LargeList(f);
+        }
+        // Verify lower-dimension arrays can merge if any were present (matches DataFusion ArrayConcat).
+        for dt in &non_null_elem_lists {
+            if list_ndims(dt).cmp(&max_dims) == Ordering::Equal {
+                continue;
             }
         }
-        // All arrays had Null element type (e.g. array() + array()) — keep as List(Null)
-        match expr_type {
-            Some(expr_type) => Ok(expr_type),
-            None => match arg_types.first() {
-                Some(first) => normalize_list_type(first),
-                None => Ok(DataType::Utf8),
-            },
-        }
-    } else if arg_types
-        .iter()
-        .all(|arg_type| matches!(arg_type, DataType::Binary))
-    {
-        Ok(DataType::Binary)
-    } else if arg_types
-        .iter()
-        .all(|arg_type| matches!(arg_type, DataType::Binary | DataType::LargeBinary))
-    {
-        Ok(DataType::LargeBinary)
-    } else {
-        Ok(arg_types
-            .iter()
-            .find(|&arg_type| matches!(arg_type, &DataType::Utf8View))
-            .or_else(|| {
-                arg_types
-                    .iter()
-                    .find(|&arg_type| matches!(arg_type, &DataType::LargeUtf8))
-            })
-            .unwrap_or(&DataType::Utf8)
-            .clone())
+        return normalize_list_type(&resolved);
     }
+
+    if unwrapped.iter().all(|dt| is_binary_variant(dt)) {
+        if unwrapped
+            .iter()
+            .any(|dt| matches!(dt, DataType::LargeBinary))
+        {
+            return Ok(DataType::LargeBinary);
+        }
+        return Ok(DataType::Binary);
+    }
+
+    Ok(unwrapped
+        .iter()
+        .copied()
+        .find(|dt| matches!(dt, DataType::Utf8View))
+        .or_else(|| {
+            unwrapped
+                .iter()
+                .copied()
+                .find(|dt| matches!(dt, DataType::LargeUtf8))
+        })
+        .unwrap_or(&DataType::Utf8)
+        .clone())
 }
-// SPDX-SnippetEnd
 
 fn normalize_list_type(data_type: &DataType) -> Result<DataType> {
     let field = Field::new("", data_type.clone(), false);
     Ok(coerced_type_field(&field, &[&field])?.data_type().clone())
-}
-
-fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType>> {
-    match (left, right) {
-        (DataType::List(left), DataType::List(right)) => {
-            let Some(data_type) =
-                merge_list_types(left.data_type(), right.data_type())?.or_else(|| {
-                    // Leaf list item types may only differ by field/nullability metadata.
-                    left.data_type()
-                        .equals_datatype(right.data_type())
-                        .then(|| left.data_type().clone())
-                })
-            else {
-                return Ok(None);
-            };
-            let target = Field::new(
-                left.name(),
-                data_type,
-                left.is_nullable() || right.is_nullable(),
-            );
-            let merged = coerced_type_field(&target, &[left.as_ref(), right.as_ref()])?;
-            Ok(Some(DataType::List(Arc::new(merged))))
-        }
-        _ if left.equals_datatype(right) => Ok(Some(left.clone())),
-        _ => Ok(None),
-    }
 }

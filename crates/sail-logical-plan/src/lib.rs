@@ -12,6 +12,7 @@ pub mod repartition;
 pub mod row_level;
 pub mod schema_pivot;
 pub mod seeded_random;
+pub mod session_timestamp;
 pub mod show_string;
 pub mod sort;
 pub mod spark_partition_id;

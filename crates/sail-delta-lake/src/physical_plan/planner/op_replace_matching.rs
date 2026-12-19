@@ -7,14 +7,12 @@ use datafusion::catalog::Session;
 use datafusion::common::{Column, DataFusionError, Result, ToDFSchema, plan_err};
 use datafusion::functions_aggregate::bool_and_or::bool_or_udaf;
 use datafusion::functions_window::row_number::row_number_udwf;
-use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::utils::{
     can_hash, conjunction, find_valid_equijoin_key_pair, split_conjunction_owned,
 };
 use datafusion::logical_expr::{
     Expr, ExprSchemable, Operator, ScalarUDF, WindowFrame, WindowFunctionDefinition, lit, when,
 };
-use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::expressions::{Column as PhysicalColumn, Literal};
 use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -196,14 +194,10 @@ pub(crate) async fn build_replace_plan(
         metadata
             .extend([id, version].map(|name| Arc::new(Field::new(name, DataType::Int64, true))));
     }
-    let timezone = ctx
-        .session()
-        .config()
-        .options()
-        .execution
-        .time_zone
-        .as_ref()
-        .map(|tz| tz.as_str());
+    let timezone = sail_common_datafusion::session::time_zone::session_time_zone(
+        ctx.session().config_options(),
+    );
+    let config_options = ctx.session().config().options();
     let align = |schema: SchemaRef, source: bool| -> Result<_> {
         let mut projection = Vec::with_capacity(target.fields().len() + metadata.len());
         for field in target.fields().iter().chain(&metadata) {
@@ -232,8 +226,10 @@ pub(crate) async fn build_replace_plan(
                     Arc::new(PhysicalColumn::new(from.name(), index)),
                     from.data_type(),
                     field.data_type(),
+                    schema.as_ref(),
                     timezone,
-                )
+                    config_options,
+                )?
             } else if is_metadata || ctx.options().merge_schema {
                 Arc::new(Literal::new(ScalarValue::try_from(field.data_type())?))
             } else {
@@ -585,14 +581,11 @@ fn predicate_mark_join(
     let right = DFSchema::try_from_qualified_schema("target", &target.schema())?;
     let schema = Arc::new(left.join(&right)?);
     // The condition lives outside the logical plan, so fold statement-time
-    // functions with the same execution clock as the source query.
-    let context = SimplifyContext::builder()
-        .with_schema(schema.clone())
-        .with_config_options(Arc::new(session.config_options().clone()))
-        .with_query_execution_start_time(session.execution_props().query_execution_start_time)
-        .build();
-    let simplifier = ExprSimplifier::new(context);
-    let condition = simplifier.simplify(simplifier.coerce(condition, &schema)?)?;
+    // functions and rewrite temporal casts/comparisons with the session's clock and time zone.
+    let condition =
+        sail_logical_plan::session_timestamp::coerce_and_simplify_with_session_timezone(
+            condition, &schema, session,
+        )?;
 
     // A hash join has a single NULL policy. Keep comparisons with a different
     // policy in the filter alongside all other non-key conjuncts.

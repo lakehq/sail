@@ -33,7 +33,6 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{
     FileScanConfig, output_range_partitioning_from_split_points,
 };
-use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use object_store::ObjectStore;
@@ -204,10 +203,10 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
             )))));
         };
 
-        let config = source
+        let plan = source
             .config()
             .read_format
-            .scan(
+            .scan_exec(
                 session,
                 ListingScanInput {
                     object_store_url,
@@ -224,8 +223,6 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
                 },
             )
             .await?;
-
-        let plan = DataSourceExec::from_data_source(config);
         let names = scan.projected_schema.fields();
         if prepared.is_some()
             && !plan
@@ -623,6 +620,7 @@ async fn list_files_for_scan<'a>(
                     partition_time_zone,
                 )
                 .await?;
+                let config_options = ctx.config().options();
                 let files = if let Some(base_path) = base_path {
                     files
                         .try_filter_map(move |mut file| async move {
@@ -632,7 +630,12 @@ async fn list_files_for_scan<'a>(
                                 return Ok(None);
                             };
                             file.partition_values.clone_from(values);
-                            filter_partitioned_file(file, predicate, partition_schema)
+                            filter_partitioned_file(
+                                file,
+                                predicate,
+                                partition_schema,
+                                config_options,
+                            )
                         })
                         .boxed()
                 } else if listing_fields.is_empty() && !source.config().recursive_file_lookup {

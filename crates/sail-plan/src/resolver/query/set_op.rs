@@ -16,14 +16,20 @@ use datafusion_expr::{
 };
 use datafusion_functions::core::get_field;
 use sail_common::spec;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_function::scalar::array::array_transform::ArrayTransform;
-use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
+use sail_function::scalar::datetime::timestamp_cast::{
+    TimestampUnitDownscale, cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
+};
+use sail_function::scalar::map::map_entries::MapEntries;
+use sail_function::scalar::map::map_from::MapFromEntries;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_optimizer::type_coercion::TypeCoercion;
 
+use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::function::datetime_utils::{cast_to_common_timestamp_type, session_timestamp_targets};
 use crate::resolver::PlanResolver;
@@ -212,9 +218,9 @@ impl PlanResolver<'_> {
             SetOpType::Except | SetOpType::Intersect => {
                 // Set equality and multiplicity apply to coerced values. In
                 // particular, distinct integers may become the same float.
-                let config = self.ctx.state();
-                let left = TypeCoercion::new().analyze(left, config.config_options())?;
-                let right = TypeCoercion::new().analyze(right, config.config_options())?;
+                let config_options = self.effective_config_options()?;
+                let left = TypeCoercion::new().analyze(left, &config_options)?;
+                let right = TypeCoercion::new().analyze(right, &config_options)?;
                 let join_type = if matches!(set_op_type, SetOpType::Intersect) {
                     JoinType::LeftSemi
                 } else {
@@ -230,7 +236,6 @@ impl PlanResolver<'_> {
                 }
                 let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
 
-                let timezone = self.config.session_timezone_label();
                 let types = left
                     .schema()
                     .fields()
@@ -241,7 +246,7 @@ impl PlanResolver<'_> {
                             left.data_type(),
                             right.data_type(),
                             self.config.ansi_mode,
-                            &timezone,
+                            "UTC",
                         )
                         .ok_or_else(|| {
                             PlanError::analysis(format!(
@@ -386,14 +391,31 @@ impl PlanResolver<'_> {
         if source_type == target_type {
             return Ok(None);
         }
+        let source_raw = unwrap_dictionary_and_ree(source_type);
+        if source_raw != source_type {
+            let unpacked = cast(value.clone(), source_raw.clone());
+            return match self.rewrite_set_operation_temporal_cast(
+                &unpacked,
+                source_raw,
+                target_type,
+                list_depth,
+            )? {
+                Some(rewritten) => Ok(Some(rewritten)),
+                None => Ok(None),
+            };
+        }
         let rewritten = match (source_type, target_type) {
             (
                 DataType::List(source)
                 | DataType::LargeList(source)
-                | DataType::FixedSizeList(source, _),
+                | DataType::FixedSizeList(source, _)
+                | DataType::ListView(source)
+                | DataType::LargeListView(source),
                 DataType::List(target)
                 | DataType::LargeList(target)
-                | DataType::FixedSizeList(target, _),
+                | DataType::FixedSizeList(target, _)
+                | DataType::ListView(target)
+                | DataType::LargeListView(target),
             ) => {
                 let parameter = format!("__sail_set_operation_element_{list_depth}");
                 let variable = Expr::LambdaVariable(LambdaVariable::new(
@@ -411,15 +433,42 @@ impl PlanResolver<'_> {
                 };
                 // transform accepts variable-size lists; the final cast restores
                 // the common list representation and element field metadata.
-                let value = if matches!(source_type, DataType::FixedSizeList(_, _)) {
-                    cast(value.clone(), DataType::List(Arc::clone(source)))
-                } else {
-                    value.clone()
+                let value = match source_type {
+                    DataType::FixedSizeList(_, _) | DataType::ListView(_) => {
+                        cast(value.clone(), DataType::List(Arc::clone(source)))
+                    }
+                    DataType::LargeListView(_) => {
+                        cast(value.clone(), DataType::LargeList(Arc::clone(source)))
+                    }
+                    _ => value.clone(),
                 };
                 Expr::HigherOrderFunction(HigherOrderFunction::new(
                     Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
                     vec![value, Expr::Lambda(Lambda::new(vec![parameter], body))],
                 ))
+            }
+            (DataType::Map(source_entries, _), DataType::Map(target_entries, _)) => {
+                let parameter = format!("__sail_set_operation_entry_{list_depth}");
+                let variable = Expr::LambdaVariable(LambdaVariable::new(
+                    parameter.clone(),
+                    Some(Arc::clone(source_entries)),
+                ));
+                let Some(body) = self.rewrite_set_operation_temporal_cast(
+                    &variable,
+                    source_entries.data_type(),
+                    target_entries.data_type(),
+                    list_depth + 1,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let entries = ScalarUDF::from(MapEntries::new()).call(vec![value.clone()]);
+                let transformed = Expr::HigherOrderFunction(HigherOrderFunction::new(
+                    Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
+                    vec![entries, Expr::Lambda(Lambda::new(vec![parameter], body))],
+                ));
+                let last_win = self.config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
+                ScalarUDF::from(MapFromEntries::new(last_win)).call(vec![transformed])
             }
             (DataType::Struct(source), DataType::Struct(target)) => {
                 // Match the final Arrow cast by name without scanning the target
@@ -454,32 +503,97 @@ impl PlanResolver<'_> {
                 when(value.clone().is_null(), lit(ScalarValue::Null)).otherwise(rebuilt)?
             }
             (
-                DataType::Date32 | DataType::Date64,
-                DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
-            ) => cast_timestamp_ntz_to_ltz(
-                cast(
-                    value.clone(),
-                    DataType::Timestamp(TimeUnit::Microsecond, None),
-                ),
-                &self.config.session_timezone,
-                false,
-            ),
-            (
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-                DataType::Timestamp(TimeUnit::Microsecond, timezone),
-            ) => ScalarUDF::from(Timestamp::try_new(
-                timezone
-                    .as_ref()
-                    .map(|_| Arc::clone(&self.config.session_timezone)),
-                self.config.ansi_mode,
-                false,
-            )?)
+                DataType::Date32
+                | DataType::Date64
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View,
+                DataType::Timestamp(to_unit, timezone),
+            ) => ScalarUDF::from(
+                Timestamp::try_new(
+                    Some(Arc::clone(&self.config.session_timezone)),
+                    self.config.ansi_mode,
+                    false,
+                )?
+                .with_is_ltz(timezone.is_some())
+                .with_target_unit(*to_unit),
+            )
             .call(vec![value.clone()]),
+            (DataType::Timestamp(from_unit, None), DataType::Timestamp(to_unit, Some(_))) => {
+                let ltz =
+                    cast_timestamp_ntz_to_ltz(value.clone(), &self.config.session_timezone, false);
+                if from_unit == to_unit {
+                    ltz
+                } else if matches!(
+                    (from_unit, to_unit),
+                    (TimeUnit::Nanosecond, _)
+                        | (
+                            TimeUnit::Microsecond,
+                            TimeUnit::Millisecond | TimeUnit::Second
+                        )
+                        | (TimeUnit::Millisecond, TimeUnit::Second)
+                ) {
+                    ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, true)).call(vec![ltz])
+                } else {
+                    cast(ltz, DataType::Timestamp(*to_unit, Some(Arc::from("UTC"))))
+                }
+            }
+            (DataType::Timestamp(from_unit, Some(_)), DataType::Timestamp(to_unit, None)) => {
+                let ntz =
+                    cast_timestamp_ltz_to_ntz(value.clone(), &self.config.session_timezone, false);
+                if from_unit == to_unit {
+                    ntz
+                } else if matches!(
+                    (from_unit, to_unit),
+                    (TimeUnit::Nanosecond, _)
+                        | (
+                            TimeUnit::Microsecond,
+                            TimeUnit::Millisecond | TimeUnit::Second
+                        )
+                        | (TimeUnit::Millisecond, TimeUnit::Second)
+                ) {
+                    ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, false)).call(vec![ntz])
+                } else {
+                    cast(ntz, DataType::Timestamp(*to_unit, None))
+                }
+            }
             (
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _),
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+                DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Duration(_)
+                | DataType::Interval(_)
+                | DataType::Timestamp(_, _),
+                DataType::Utf8,
             ) => ScalarUDF::from(
                 ToUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
+            )
+            .call(vec![value.clone()]),
+            (
+                DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Duration(_)
+                | DataType::Interval(_)
+                | DataType::Timestamp(_, _),
+                DataType::LargeUtf8,
+            ) => ScalarUDF::from(
+                ToLargeUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
+            )
+            .call(vec![value.clone()]),
+            (
+                DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Duration(_)
+                | DataType::Interval(_)
+                | DataType::Timestamp(_, _),
+                DataType::Utf8View,
+            ) => ScalarUDF::from(
+                ToUtf8View::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
             )
             .call(vec![value.clone()]),
             _ => return Ok(None),
@@ -496,9 +610,8 @@ impl PlanResolver<'_> {
         let left_schema = Arc::clone(left.schema());
         let right_schema = Arc::clone(right.schema());
         let timezone = &self.config.session_timezone;
-        let is_mix = |left: &DataType, right: &DataType| {
-            session_timestamp_targets(left, right, timezone).is_some()
-        };
+        let is_mix =
+            |left: &DataType, right: &DataType| session_timestamp_targets(left, right).is_some();
         if left_schema.fields().len() != right_schema.fields().len()
             || !left_schema
                 .fields()
@@ -514,8 +627,7 @@ impl PlanResolver<'_> {
                 .zip(other.fields())
                 .map(|((qualifier, field), other)| {
                     let column = Expr::Column(Column::from((qualifier, field.as_ref())));
-                    match session_timestamp_targets(field.data_type(), other.data_type(), timezone)
-                    {
+                    match session_timestamp_targets(field.data_type(), other.data_type()) {
                         Some((target, _)) => cast_to_common_timestamp_type(
                             column,
                             field.data_type(),

@@ -11,10 +11,10 @@ use datafusion_expr::{
 };
 use datafusion_spark::function::math::expr_fn as math_fn;
 use half::f16;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::error::generic_exec_err;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
-use sail_function::scalar::datetime::interval::DayTimeIntervalToCalendarInterval;
 use sail_function::scalar::datetime::negate_duration::NegateDuration;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
@@ -43,8 +43,8 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
-    is_interval, session_timestamp_interval_arithmetic, session_timestamp_subtraction,
-    with_timestamp_ntz_coercion,
+    add_interval_in_session_timezone, is_interval, session_timestamp_interval_arithmetic,
+    session_timestamp_subtraction, with_timestamp_ntz_coercion,
 };
 
 fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanResult<Expr> {
@@ -52,23 +52,48 @@ fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanRe
     let context = input.function_context;
     let left_type = left.get_type(context.schema)?;
     let right_type = right.get_type(context.schema)?;
-    let (timestamp, label, interval) = match (&left_type, &right_type) {
-        (DataType::Timestamp(TimeUnit::Microsecond, label), ty) if is_interval(ty) => {
-            (left, label, right)
-        }
-        (ty, DataType::Timestamp(TimeUnit::Microsecond, label)) if !subtract && is_interval(ty) => {
-            (right, label, left)
-        }
-        _ => {
-            let udf = if subtract {
-                ScalarUDF::from(TrySubtract::new())
-            } else {
-                ScalarUDF::from(TryAdd::new())
-            };
-            return Ok(udf.call(vec![left, right]));
-        }
+    let left_raw = unwrap_dictionary_and_ree(&left_type);
+    let right_raw = unwrap_dictionary_and_ree(&right_type);
+    let (timestamp, unit, label, ts_outer, interval, int_raw, int_outer) =
+        match (left_raw, right_raw) {
+            (DataType::Timestamp(unit, label), ty) if is_interval(ty) => {
+                (left, *unit, label, &left_type, right, ty, &right_type)
+            }
+            (ty, DataType::Timestamp(unit, label)) if !subtract && is_interval(ty) => {
+                (right, *unit, label, &right_type, left, ty, &left_type)
+            }
+            _ => {
+                let udf = if subtract {
+                    ScalarUDF::from(TrySubtract::new())
+                } else {
+                    ScalarUDF::from(TryAdd::new())
+                };
+                return Ok(udf.call(vec![left, right]));
+            }
+        };
+    let is_ltz = label.is_some();
+    let ts_raw = unwrap_dictionary_and_ree(ts_outer);
+    let ts_unwrapped = if ts_outer == ts_raw {
+        timestamp
+    } else {
+        cast(timestamp, ts_raw.clone())
     };
-    let zone = if label.is_some() {
+    let target_unit = match unit {
+        TimeUnit::Nanosecond => TimeUnit::Nanosecond,
+        TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond => TimeUnit::Microsecond,
+    };
+    let target_ts_type = DataType::Timestamp(target_unit, is_ltz.then(|| Arc::from("UTC")));
+    let timestamp = if ts_raw == &target_ts_type {
+        ts_unwrapped
+    } else {
+        cast(ts_unwrapped, target_ts_type)
+    };
+    let interval = if int_outer == int_raw {
+        interval
+    } else {
+        cast(interval, int_raw.clone())
+    };
+    let zone = if is_ltz {
         context.plan_config.session_timezone.as_ref()
     } else {
         "UTC"
@@ -91,18 +116,25 @@ fn add_day_time_interval_to_string(
     ansi_mode: bool,
 ) -> PlanResult<Expr> {
     let timestamp = ScalarUDF::from(Timestamp::try_new(
-        Some(session_timezone),
+        Some(Arc::clone(&session_timezone)),
         ansi_mode,
         false,
     )?)
     .call(vec![string]);
-    let calendar_interval =
-        ScalarUDF::from(DayTimeIntervalToCalendarInterval::new()).call(vec![interval]);
-    let shifted = timestamp + calendar_interval;
-    match string_type {
-        DataType::Utf8 => Ok(ScalarUDF::from(ToUtf8::new()).call(vec![shifted])),
-        DataType::LargeUtf8 => Ok(ScalarUDF::from(ToLargeUtf8::new()).call(vec![shifted])),
-        DataType::Utf8View => Ok(ScalarUDF::from(ToUtf8View::new()).call(vec![shifted])),
+    let shifted = add_interval_in_session_timezone(timestamp, interval, false, &session_timezone);
+    match unwrap_dictionary_and_ree(&string_type) {
+        DataType::Utf8 => Ok(
+            ScalarUDF::from(ToUtf8::new().with_timezone(Some(session_timezone)))
+                .call(vec![shifted]),
+        ),
+        DataType::LargeUtf8 => Ok(ScalarUDF::from(
+            ToLargeUtf8::new().with_timezone(Some(session_timezone)),
+        )
+        .call(vec![shifted])),
+        DataType::Utf8View => Ok(ScalarUDF::from(
+            ToUtf8View::new().with_timezone(Some(session_timezone)),
+        )
+        .call(vec![shifted])),
         data_type => Err(PlanError::internal(format!(
             "expected string type for interval arithmetic, got {data_type}"
         ))),
@@ -143,7 +175,8 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
                 Operator::Plus,
                 &right,
                 right_type,
-                &function_context.plan_config.session_timezone_label(),
+                &function_context.plan_config.session_timezone,
+                &function_context.plan_config.spark_timezone,
             )
         {
             return Ok(expr);
@@ -232,7 +265,8 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
                 Operator::Minus,
                 &right,
                 right_type,
-                &function_context.plan_config.session_timezone_label(),
+                &function_context.plan_config.session_timezone,
+                &function_context.plan_config.spark_timezone,
             )
         {
             return Ok(expr);
@@ -243,7 +277,8 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
                 left_type,
                 &right,
                 right_type,
-                &function_context.plan_config.session_timezone_label(),
+                &function_context.plan_config.session_timezone,
+                &function_context.plan_config.spark_timezone,
             )
         {
             return Ok(expr);

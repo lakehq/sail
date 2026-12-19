@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::any::Any;
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use datafusion_common::config::{
@@ -97,8 +96,8 @@ pub fn insert_spark_session_time_zone(
     Ok(())
 }
 
-/// Sets both the Spark session time zone and Spark ANSI mode on `options`, updating
-/// `execution.time_zone` to the Arrow-compatible label in `M1`.
+/// Sets both the Spark session time zone and Spark ANSI mode on `options`, keeping DataFusion's
+/// internal `execution.time_zone` pinned to canonical `"UTC"`.
 pub fn set_spark_session_time_zone_and_ansi_mode(
     options: &mut ConfigOptions,
     time_zone: &str,
@@ -106,10 +105,7 @@ pub fn set_spark_session_time_zone_and_ansi_mode(
 ) -> Result<()> {
     let tz = SparkTimeZone::parse(time_zone)
         .map_err(|e| DataFusionError::Configuration(e.to_string()))?;
-    let arrow_label = tz
-        .pyarrow_tz_label(time_zone)
-        .unwrap_or(Cow::Borrowed("UTC"));
-    options.execution.time_zone = Some(arrow_label.as_ref().parse()?);
+    options.execution.time_zone = Some("UTC".parse()?);
     options.extensions.insert(SparkSessionTimeZone {
         id: Arc::from(time_zone),
         tz,

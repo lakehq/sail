@@ -162,9 +162,11 @@ impl ScalarUDFImpl for ToJson {
             && matches!(field.data_type(), DataType::Struct(_))
             && crate::scalar::variant::utils::helper::try_field_as_variant_array(field).is_ok()
         {
+            let tz = sail_common::datetime::timezone::SparkTimeZone::parse(&self.session_timezone)
+                .map_err(|e| datafusion_common::exec_datafusion_err!("{e}"))?;
             let result = crate::scalar::variant::variant_to_json::variant_to_json_columnar(
                 &args.args[0],
-                &sail_common_datafusion::utils::datetime::SparkZone::parse(&self.session_timezone)?,
+                &tz,
             )?;
             // variant_to_json_columnar returns Utf8View, but to_json promises Utf8
             return match result {

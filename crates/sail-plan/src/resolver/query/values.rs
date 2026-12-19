@@ -9,7 +9,9 @@ use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::logical_plan::Values;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast};
 use sail_common::spec;
+use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_logical_optimizer::type_coercion::cast_nested_value;
+use sail_logical_plan::session_timestamp::contains_temporal_or_interval_type;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -38,6 +40,7 @@ impl PlanResolver<'_> {
                 .collect::<Vec<Vec<Expr>>>();
             let _nan_column_indices = Self::resolve_values_nan_types(&mut results, &schema)?;
             let _map_column_indices = Self::resolve_values_map_types(&mut results, &schema)?;
+            self.resolve_values_temporal_types(&mut results, &schema)?;
             Ok::<_, PlanError>(results)
         }
         .await?;
@@ -239,6 +242,57 @@ impl PlanResolver<'_> {
         }
 
         Ok(map_positions)
+    }
+
+    fn resolve_values_temporal_types(
+        &self,
+        values: &mut [Vec<Expr>],
+        schema: &DFSchemaRef,
+    ) -> PlanResult<()> {
+        let Some(first_row) = values.first() else {
+            return Ok(());
+        };
+        if values.len() < 2 {
+            return Ok(());
+        }
+        let num_cols = first_row.len();
+        for col_idx in 0..num_cols {
+            let mut col_types = Vec::with_capacity(values.len());
+            let mut has_temporal = false;
+            let mut all_same = true;
+            for row in values.iter() {
+                let Some(expr) = row.get(col_idx) else {
+                    continue;
+                };
+                let dt = expr.get_type(schema)?;
+                if let Some(first_dt) = col_types.first()
+                    && first_dt != &dt
+                {
+                    all_same = false;
+                }
+                has_temporal |= contains_temporal_or_interval_type(&dt);
+                col_types.push(dt);
+            }
+            if all_same || !has_temporal {
+                continue;
+            }
+            let Some(first_dt) = col_types.first().cloned() else {
+                continue;
+            };
+            let common = col_types.iter().skip(1).try_fold(first_dt, |acc, next| {
+                set_operation_coercion(&acc, next, self.config.ansi_mode, "UTC")
+            });
+            if let Some(target_type) = common {
+                for (row, src_dt) in values.iter_mut().zip(col_types.iter()) {
+                    if src_dt != &target_type
+                        && let Some(cell) = row.get_mut(col_idx)
+                    {
+                        *cell = cast_nested_value(cell.clone(), &target_type);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 

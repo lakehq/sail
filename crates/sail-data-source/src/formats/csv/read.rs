@@ -6,6 +6,7 @@ use bytes::Bytes;
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::file_format::csv::CsvFormat;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_datasource::file_compression_type::FileCompressionType;
@@ -18,7 +19,9 @@ use sail_common_datafusion::type_coercion::binary_type_coercion::type_union_coer
 
 use super::decoder::{CsvInputDecoder, decode_csv_input_stream};
 use super::source::CsvSource;
-use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
+use crate::listing::source::{
+    ListingFileSample, ListingScanInput, ReadFormat, scan_exec_with_text_timezone,
+};
 use crate::listing::utils::{
     NanosecondTimestamps, SchemaSampling, infer_listing_compression, try_merge_normalized,
 };
@@ -193,6 +196,14 @@ impl ReadFormat for CsvReadFormat {
         Ok(config)
     }
     // SPDX-SnippetEnd
+
+    async fn scan_exec(
+        &self,
+        ctx: &dyn Session,
+        input: ListingScanInput,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        scan_exec_with_text_timezone(self, ctx, input, self.options.time_zone.as_deref()).await
+    }
 
     fn path_glob_filter(&self) -> Option<&str> {
         self.options.path_glob_filter.as_deref()

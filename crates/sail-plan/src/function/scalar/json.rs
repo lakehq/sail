@@ -6,7 +6,6 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::{Expr, ScalarUDF, cast, expr, lit, when};
 use datafusion_functions::unicode::expr_fn as unicode_fn;
 use datafusion_spark::expr_fn::json_tuple as df_json_tuple;
-use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
 use sail_function::scalar::explode::{Explode, ExplodeKind};
 use sail_function::scalar::json::{
@@ -136,11 +135,11 @@ fn from_json(
     // Try to constant-fold the schema argument (index 1) if it's not already a literal.
     // This handles cases like `from_json(col, schema_of_json(lit(...)))` where the schema
     // is a constant expression that can be evaluated at planning time.
-    if arguments.len() >= 2 && !matches!(&arguments[1], expr::Expr::Literal(_, _)) {
-        let evaluator = LiteralEvaluator::new();
-        if let Ok(scalar) = evaluator.evaluate(&arguments[1]) {
-            arguments[1] = expr::Expr::Literal(scalar, None);
-        }
+    if let Some(schema_arg) = arguments.get_mut(1)
+        && !matches!(schema_arg, expr::Expr::Literal(_, _))
+        && let Ok(scalar) = function_context.evaluate_constant(schema_arg.clone())
+    {
+        *schema_arg = expr::Expr::Literal(scalar, None);
     }
     let udf = ScalarUDF::from(FromJson::new(tz));
     Ok(udf.call(arguments))

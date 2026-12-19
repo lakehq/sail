@@ -6,12 +6,16 @@ use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::{
+    TimestampUnitDownscale, cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
+};
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
@@ -170,37 +174,68 @@ fn coerce_date_timestamp_values(
     if data_types.iter().any(is_string_type) || !data_types.iter().any(is_date_type) {
         return Ok(values);
     }
-    let local = if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
-    {
+    let local = if data_types.iter().any(|data_type| {
+        matches!(
+            unwrap_dictionary_and_ree(data_type),
+            DataType::Timestamp(_, Some(_))
+        )
+    }) {
         true
-    } else if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, None)))
-    {
+    } else if data_types.iter().any(|data_type| {
+        matches!(
+            unwrap_dictionary_and_ree(data_type),
+            DataType::Timestamp(_, None)
+        )
+    }) {
         false
     } else {
         return Ok(values);
     };
+    let max_unit =
+        data_types.iter().fold(
+            TimeUnit::Microsecond,
+            |acc, dt| match unwrap_dictionary_and_ree(dt) {
+                DataType::Timestamp(u, _) => acc.max(*u),
+                _ => acc,
+            },
+        );
     let timezone = &function_context.plan_config.session_timezone;
-    Ok(values
+    let ansi_mode = function_context.plan_config.ansi_mode;
+    values
         .into_iter()
         .zip(data_types)
         .map(|(value, data_type)| {
-            let (value, data_type) = if is_date_type(&data_type) {
-                let data_type = DataType::Timestamp(TimeUnit::Microsecond, None);
-                (cast(value, data_type.clone()), data_type)
+            if is_date_type(&data_type) {
+                Ok(ScalarUDF::from(
+                    Timestamp::try_new(Some(Arc::clone(timezone)), ansi_mode, false)?
+                        .with_is_ltz(local)
+                        .with_target_unit(max_unit),
+                )
+                .call(vec![value]))
+            } else if local {
+                let ltz = cast_to_session_timestamp(value, &data_type, timezone);
+                let cur_unit = match unwrap_dictionary_and_ree(&data_type) {
+                    DataType::Timestamp(u, _) => (*u).max(TimeUnit::Microsecond),
+                    _ => TimeUnit::Microsecond,
+                };
+                if cur_unit == max_unit {
+                    Ok(ltz)
+                } else {
+                    Ok(cast(
+                        ltz,
+                        DataType::Timestamp(max_unit, Some(Arc::from("UTC"))),
+                    ))
+                }
             } else {
-                (value, data_type)
-            };
-            if local {
-                cast_to_session_timestamp(value, &data_type, timezone)
-            } else {
-                value
+                let target_ntz = DataType::Timestamp(max_unit, None);
+                if data_type == target_ntz {
+                    Ok(value)
+                } else {
+                    Ok(cast(value, target_ntz))
+                }
             }
         })
-        .collect())
+        .collect()
 }
 
 fn coerce_string_temporal_values(
@@ -212,15 +247,21 @@ fn coerce_string_temporal_values(
         .map(|arg| arg.get_type(function_context.schema))
         .collect::<Result<Vec<_>, _>>()?;
     let has_string = data_types.iter().any(is_string_type);
-    let temporal_type =
-        common_temporal_type(&data_types, &function_context.plan_config.session_timezone);
+    let temporal_type = common_temporal_type(&data_types);
     let arguments = if has_string {
         if let Some(temporal_type) = temporal_type {
             if function_context.plan_config.ansi_mode {
                 arguments
                     .into_iter()
                     .zip(data_types.iter())
-                    .map(|(arg, data_type)| coerce_to_temporal(arg, data_type, &temporal_type))
+                    .map(|(arg, data_type)| {
+                        coerce_to_temporal(
+                            arg,
+                            data_type,
+                            &temporal_type,
+                            &function_context.plan_config.session_timezone,
+                        )
+                    })
                     .collect::<PlanResult<Vec<_>>>()?
             } else {
                 arguments
@@ -255,43 +296,88 @@ fn coerce_to_temporal(
     arg: expr::Expr,
     data_type: &DataType,
     target_type: &DataType,
+    session_timezone: &Arc<str>,
 ) -> PlanResult<expr::Expr> {
     if data_type == target_type {
         return Ok(arg);
     }
-    if is_string_type(data_type) {
+    let raw = unwrap_dictionary_and_ree(data_type);
+    if is_string_type(raw) || is_date_type(raw) {
         match target_type {
-            DataType::Date32 => Ok(ScalarUDF::from(Date::new(false)).call(vec![arg])),
-            // This is only reached when ANSI mode requires a temporal common type.
-            DataType::Timestamp(_, timezone) => {
-                Ok(
-                    ScalarUDF::from(Timestamp::try_new(timezone.clone(), true, false)?)
-                        .call(vec![arg]),
-                )
-            }
+            DataType::Date32 => Ok(ScalarUDF::from(
+                Date::with_timezone(false, Some(Arc::clone(session_timezone))).with_ansi_mode(true),
+            )
+            .call(vec![arg])),
+            DataType::Timestamp(to_unit, timezone) => Ok(ScalarUDF::from(
+                Timestamp::try_new(Some(Arc::clone(session_timezone)), true, false)?
+                    .with_is_ltz(timezone.is_some())
+                    .with_target_unit(*to_unit),
+            )
+            .call(vec![arg])),
             _ => Ok(cast(arg, target_type.clone())),
         }
-    } else if is_temporal_type(data_type) {
-        Ok(cast(arg, target_type.clone()))
+    } else if let DataType::Timestamp(from_unit, from_tz) = raw {
+        let unwrapped = if data_type == raw {
+            arg
+        } else {
+            cast(arg, raw.clone())
+        };
+        match target_type {
+            DataType::Timestamp(to_unit, to_tz) => {
+                let converted = match (from_tz.is_some(), to_tz.is_some()) {
+                    (false, true) => cast_timestamp_ntz_to_ltz(unwrapped, session_timezone, false),
+                    (true, false) => cast_timestamp_ltz_to_ntz(unwrapped, session_timezone, false),
+                    _ => unwrapped,
+                };
+                if from_unit == to_unit {
+                    Ok(converted)
+                } else if matches!(
+                    (from_unit, to_unit),
+                    (TimeUnit::Nanosecond, _)
+                        | (
+                            TimeUnit::Microsecond,
+                            TimeUnit::Millisecond | TimeUnit::Second
+                        )
+                        | (TimeUnit::Millisecond, TimeUnit::Second)
+                ) {
+                    Ok(
+                        ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, to_tz.is_some()))
+                            .call(vec![converted]),
+                    )
+                } else {
+                    Ok(cast(converted, target_type.clone()))
+                }
+            }
+            _ => Ok(cast(unwrapped, target_type.clone())),
+        }
     } else {
         Ok(arg)
     }
 }
 
-fn common_temporal_type(data_types: &[DataType], session_timezone: &Arc<str>) -> Option<DataType> {
-    if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
-    {
-        Some(DataType::Timestamp(
+fn common_temporal_type(data_types: &[DataType]) -> Option<DataType> {
+    let max_unit =
+        data_types.iter().fold(
             TimeUnit::Microsecond,
-            Some(Arc::clone(session_timezone)),
-        ))
-    } else if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, None)))
-    {
-        Some(DataType::Timestamp(TimeUnit::Microsecond, None))
+            |acc, dt| match unwrap_dictionary_and_ree(dt) {
+                DataType::Timestamp(u, _) => acc.max(*u),
+                _ => acc,
+            },
+        );
+    if data_types.iter().any(|data_type| {
+        matches!(
+            unwrap_dictionary_and_ree(data_type),
+            DataType::Timestamp(_, Some(_))
+        )
+    }) {
+        Some(DataType::Timestamp(max_unit, Some(Arc::from("UTC"))))
+    } else if data_types.iter().any(|data_type| {
+        matches!(
+            unwrap_dictionary_and_ree(data_type),
+            DataType::Timestamp(_, None)
+        )
+    }) {
+        Some(DataType::Timestamp(max_unit, None))
     } else {
         data_types
             .iter()
@@ -301,18 +387,19 @@ fn common_temporal_type(data_types: &[DataType], session_timezone: &Arc<str>) ->
 }
 
 fn is_string_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    )
+    unwrap_dictionary_and_ree(data_type).is_string()
 }
 
 fn is_temporal_type(data_type: &DataType) -> bool {
-    is_date_type(data_type) || matches!(data_type, DataType::Timestamp(_, _))
+    let raw = unwrap_dictionary_and_ree(data_type);
+    is_date_type(raw) || matches!(raw, DataType::Timestamp(_, _))
 }
 
 fn is_date_type(data_type: &DataType) -> bool {
-    matches!(data_type, DataType::Date32 | DataType::Date64)
+    matches!(
+        unwrap_dictionary_and_ree(data_type),
+        DataType::Date32 | DataType::Date64
+    )
 }
 
 pub(super) fn list_built_in_conditional_functions() -> Vec<(&'static str, ScalarFunction)> {

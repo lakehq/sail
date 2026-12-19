@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use arrow::array::{Array, ArrayRef, StructArray};
 use arrow::datatypes::DataType;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -14,7 +15,6 @@ use datafusion_expr::{
 use datafusion_functions_nested::expr_fn as nested_fn;
 use sail_common::spec;
 use sail_common_datafusion::display::{ArrayFormatter, FormatOptions};
-use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_function::scalar::explode;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
@@ -93,9 +93,8 @@ impl PlanResolver<'_> {
         } else {
             // Each pivot value is a foldable expression (literal, typed literal such as
             // `DATE'...'`, or cast). Resolve it against an empty schema and fold it to a scalar
-            // with `LiteralEvaluator`, mirroring how SHOW PARTITIONS resolves partition values.
+            // under the session timezone and UDF registry.
             let empty_schema = Arc::new(DFSchema::empty());
-            let evaluator = LiteralEvaluator::new();
             let mut resolved = Vec::with_capacity(values.len());
             for value in values {
                 let spec::PivotValue {
@@ -117,8 +116,8 @@ impl PlanResolver<'_> {
                 } else {
                     make_pivot_struct(exprs)
                 };
-                let scalar = evaluator
-                    .evaluate(&expr)
+                let scalar = self
+                    .evaluate_constant_expr(expr, &empty_schema)
                     .map_err(|e| PlanError::invalid(e.to_string()))?;
                 resolved.push((scalar, alias.map(String::from)));
             }
@@ -148,14 +147,12 @@ impl PlanResolver<'_> {
             let value_name = match alias {
                 Some(alias) => alias,
                 None if is_null => "null".to_string(),
-                None => pivot_value_name(&scalar)?,
+                None => pivot_value_name(&scalar, &self.config.session_timezone)?,
             };
             let predicate = if is_null {
                 pivot_column.clone().is_null()
             } else {
-                let scalar = scalar
-                    .cast_to(&column_type)
-                    .map_err(|e| PlanError::invalid(e.to_string()))?;
+                let scalar = self.coerce_pivot_scalar(scalar, &column_type)?;
                 // Spark's PivotFirst fast path creates a NaN column but does not match NaN rows into it.
                 if spark_uses_pivot_first && scalar_is_nan(&scalar) {
                     lit(false)
@@ -446,15 +443,50 @@ impl PlanResolver<'_> {
         state.register_missing_input_boundary(&plan);
         Ok(plan)
     }
+
+    fn coerce_pivot_scalar(
+        &self,
+        scalar: ScalarValue,
+        target_type: &DataType,
+    ) -> PlanResult<ScalarValue> {
+        if scalar.data_type() == *target_type {
+            return Ok(scalar);
+        }
+        if let (ScalarValue::Struct(arr), DataType::Struct(target_fields)) = (&scalar, target_type)
+            && arr.num_columns() == target_fields.len()
+        {
+            if arr.null_count() > 0 {
+                return Ok(ScalarValue::try_new_null(target_type)?);
+            }
+            let mut cols: Vec<ArrayRef> = Vec::with_capacity(target_fields.len());
+            for (col_arr, field) in arr.columns().iter().zip(target_fields.iter()) {
+                let child_scalar = ScalarValue::try_from_array(col_arr, 0)?;
+                let coerced = self.coerce_pivot_scalar(child_scalar, field.data_type())?;
+                cols.push(coerced.to_array_of_size(1)?);
+            }
+            return Ok(ScalarValue::Struct(Arc::new(StructArray::try_new(
+                target_fields.clone(),
+                cols,
+                None,
+            )?)));
+        }
+        let empty_schema = DFSchema::empty();
+        let cast_expr =
+            expr::Expr::Cast(expr::Cast::new(Box::new(lit(scalar)), target_type.clone()));
+        self.evaluate_constant_expr(cast_expr, &empty_schema)
+            .map_err(|e| PlanError::invalid(e.to_string()))
+    }
 }
 
 /// Formats a pivot value into its output column name via Sail's `CAST(... AS STRING)` arrow
-/// formatter (keeps `.0` on whole doubles, formats decimals) rather than `ScalarValue::Display`.
-fn pivot_value_name(scalar: &ScalarValue) -> PlanResult<String> {
+/// formatter (keeps `.0` on whole doubles, formats decimals and session-timezone timestamps)
+/// rather than `ScalarValue::Display`.
+fn pivot_value_name(scalar: &ScalarValue, session_timezone: &str) -> PlanResult<String> {
     let array = scalar
         .to_array()
         .map_err(|e| PlanError::invalid(e.to_string()))?;
-    let formatter = ArrayFormatter::try_new(array.as_ref(), &FormatOptions::default())
+    let options = FormatOptions::default().with_timezone(Some(session_timezone));
+    let formatter = ArrayFormatter::try_new(array.as_ref(), &options)
         .map_err(|e| PlanError::invalid(e.to_string()))?;
     formatter
         .value(0)

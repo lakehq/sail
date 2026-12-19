@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion_expr::{ExprSchemable, ScalarUDF, expr};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::time::Time;
 
-use super::datetime::to_timestamp;
+use super::datetime::parse_format::to_timestamp;
 use crate::error::PlanResult;
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 
@@ -20,12 +21,16 @@ pub(crate) fn cast_to_date(input: ScalarFunctionInput) -> PlanResult<expr::Expr>
         .1
         .data_type()
         .clone();
-    if matches!(
-        data_type,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    ) {
+    let config = input.function_context.plan_config;
+    if unwrap_dictionary_and_ree(&data_type).is_string() {
         Ok(expr::Expr::ScalarFunction(expr::ScalarFunction {
-            func: Arc::new(ScalarUDF::from(Date::new(false))),
+            func: Arc::new(ScalarUDF::from(
+                Date::with_timezone(
+                    !config.ansi_mode,
+                    Some(Arc::clone(&config.session_timezone)),
+                )
+                .with_ansi_mode(config.ansi_mode),
+            )),
             args: vec![arg],
         }))
     } else {
@@ -43,12 +48,15 @@ fn cast_to_time(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .1
         .data_type()
         .clone();
-    if matches!(
-        data_type,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    ) {
+    let config = input.function_context.plan_config;
+    if unwrap_dictionary_and_ree(&data_type).is_string() {
         Ok(expr::Expr::ScalarFunction(expr::ScalarFunction {
-            func: Arc::new(ScalarUDF::from(Time::new(false))),
+            func: Arc::new(ScalarUDF::from(Time::new_cast(
+                config.ansi_mode,
+                Some(Arc::clone(&config.session_timezone)),
+                6,
+                false,
+            ))),
             args: vec![arg],
         }))
     } else {
@@ -72,11 +80,13 @@ fn cast_to_string(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let value = input.arguments.one()?;
     let data_type = value.get_type(input.function_context.schema)?;
     if matches!(
-        data_type,
+        unwrap_dictionary_and_ree(&data_type),
         DataType::Timestamp(_, _)
             | DataType::List(_)
             | DataType::LargeList(_)
-            | DataType::FixedSizeList(_, _)
+            | DataType::FixedSizeList(..)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_)
             | DataType::Struct(_)
             | DataType::Map(_, _)
     ) {

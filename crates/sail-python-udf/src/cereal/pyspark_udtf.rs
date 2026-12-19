@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use arrow_pyarrow::FromPyArrow;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion_common::ScalarValue;
@@ -8,6 +11,7 @@ use pyo3::prelude::PyAnyMethods;
 use pyo3::types::PyModule;
 use pyo3::{Bound, IntoPyObject, PyAny, PyResult, Python, intern};
 use sail_common::spec;
+use sail_common_datafusion::array::record_batch::normalize_schema_timestamps_to_utc;
 
 use crate::cereal::{
     PySparkVersion, build_input_types_json, check_python_udf_version, get_pyspark_version,
@@ -16,12 +20,43 @@ use crate::cereal::{
 use crate::config::PySparkUdfConfig;
 use crate::conversion::TryToPy;
 use crate::error::{PyUdfError, PyUdfResult};
+use crate::python::spark::PySpark;
 use crate::python::with_blocking_python;
+
+pub trait IntoPySparkUdfAnalyzeConfig<'a> {
+    fn into_analyze_config(self) -> Cow<'a, PySparkUdfConfig>;
+}
+
+impl<'a> IntoPySparkUdfAnalyzeConfig<'a> for &'a PySparkUdfConfig {
+    fn into_analyze_config(self) -> Cow<'a, PySparkUdfConfig> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl<'a> IntoPySparkUdfAnalyzeConfig<'a> for &'a Arc<PySparkUdfConfig> {
+    fn into_analyze_config(self) -> Cow<'a, PySparkUdfConfig> {
+        Cow::Borrowed(self.as_ref())
+    }
+}
+
+impl IntoPySparkUdfAnalyzeConfig<'static> for bool {
+    fn into_analyze_config(self) -> Cow<'static, PySparkUdfConfig> {
+        Cow::Owned(PySparkUdfConfig {
+            arrow_use_large_var_types: self,
+            ..PySparkUdfConfig::default()
+        })
+    }
+}
 
 pub struct PySparkUdtfPayload;
 
 impl PySparkUdtfPayload {
-    pub fn load<'py>(py: Python<'py>, v: &[u8]) -> PyUdfResult<Bound<'py, PyAny>> {
+    pub fn load<'py>(
+        py: Python<'py>,
+        v: &[u8],
+        config: &PySparkUdfConfig,
+        return_type: &DataType,
+    ) -> PyUdfResult<Bound<'py, PyAny>> {
         let (eval_type, v) = v
             .split_at_checked(size_of::<i32>())
             .ok_or_else(|| PyUdfError::invalid("missing eval_type"))?;
@@ -32,9 +67,7 @@ impl PySparkUdtfPayload {
         let infile = PyModule::import(py, intern!(py, "io"))?
             .getattr(intern!(py, "BytesIO"))?
             .call1((v,))?;
-        let serializer = PyModule::import(py, intern!(py, "pyspark.serializers"))?
-            .getattr(intern!(py, "CPickleSerializer"))?
-            .call0()?;
+        let serializer = PySpark::pickle_serializer(py, eval_type, config, Some(return_type))?;
         let worker = PyModule::import(py, intern!(py, "pyspark.worker"))?;
         let read_udtf = worker.getattr(intern!(py, "read_udtf"))?;
         let pyspark_version = get_pyspark_version()?;
@@ -75,7 +108,7 @@ impl PySparkUdtfPayload {
     /// * `kwargs` - The keyword argument names for each argument (None for positional).
     /// * `argument_is_tables` - Whether each argument originated from Spark's `TABLE (...)`
     ///   UDTF syntax.
-    pub fn analyze(
+    pub fn analyze<'a>(
         python_version: &str,
         command: &[u8],
         eval_type: spec::PySparkUdfType,
@@ -83,10 +116,12 @@ impl PySparkUdtfPayload {
         argument_literals: &[Option<ScalarValue>],
         kwargs: &[Option<String>],
         argument_is_tables: &[bool],
-        large_var_types: bool,
+        config: impl IntoPySparkUdfAnalyzeConfig<'a>,
     ) -> PyUdfResult<DataType> {
         check_python_udf_version(python_version)?;
         let _ = eval_type; // eval_type is not needed for the analyze call itself
+        let config = config.into_analyze_config();
+        let wire_opts = config.wire_options();
 
         with_blocking_python(|py| -> PyUdfResult<DataType> {
             // Load the UDTF handler by directly unpickling the command bytes.
@@ -103,7 +138,7 @@ impl PySparkUdtfPayload {
             let mut arguments: Vec<Bound<'_, PyAny>> = Vec::with_capacity(argument_types.len());
             for (i, dt) in argument_types.iter().enumerate() {
                 let arrow_type = dt
-                    .try_to_py(py, large_var_types)
+                    .try_to_py(py, &wire_opts)
                     .map_err(PyUdfError::PythonError)?;
                 let (is_constant, value_array) = match argument_literals.get(i) {
                     Some(Some(sv)) => {
@@ -115,7 +150,7 @@ impl PySparkUdtfPayload {
                             .map_err(|e| PyValueError::new_err(e.to_string()))
                             .map_err(PyUdfError::PythonError)?;
                         let pyarrow_array = array
-                            .try_to_py(py, large_var_types)
+                            .try_to_py(py, &wire_opts)
                             .map_err(PyUdfError::PythonError)?;
                         (true, Some(pyarrow_array))
                     }
@@ -137,13 +172,13 @@ impl PySparkUdtfPayload {
             // Import and call the analyze_udtf helper from spark.py.
             // Any Python exception raised by the UDTF's analyze() method is converted to an
             // AnalysisError so that it surfaces as an AnalysisException on the client side.
-            use crate::python::spark::PySpark;
-            let schema_pyarrow = PySpark::analyze_udtf(py, handler, py_arguments)
+            let schema_pyarrow = PySpark::analyze_udtf(py, handler, py_arguments, config.as_ref())
                 .map_err(|e| PyUdfError::AnalysisError(e.to_string()))?;
 
-            // Convert PyArrow schema back to Arrow schema
+            // Convert PyArrow schema back to canonical Arrow schema (`Some("UTC")` for LTZ).
             let schema =
                 Schema::from_pyarrow_bound(&schema_pyarrow).map_err(PyUdfError::PythonError)?;
+            let schema = normalize_schema_timestamps_to_utc(&schema);
             Ok(DataType::Struct(schema.fields().clone()))
         })
     }
@@ -162,6 +197,7 @@ impl PySparkUdtfPayload {
     ) -> PyUdfResult<Vec<u8>> {
         check_python_udf_version(python_version)?;
         let pyspark_version = get_pyspark_version()?;
+        let wire_opts = config.wire_options();
         let mut data: Vec<u8> = Vec::new();
 
         data.extend(i32::from(eval_type).to_be_bytes()); // Add eval_type for extraction in visit_bytes
@@ -181,7 +217,7 @@ impl PySparkUdtfPayload {
                         })?;
                     eval_conf.push((
                         "input_type".to_string(),
-                        build_input_types_json(argument_types, config.arrow_use_large_var_types)?,
+                        build_input_types_json(argument_types, config)?,
                     ))
                 }
                 write_conf(&mut data, eval_conf);
@@ -204,8 +240,7 @@ impl PySparkUdtfPayload {
                                 input_types.len()
                             ))
                         })?;
-                    let schema_json =
-                        build_input_types_json(argument_types, config.arrow_use_large_var_types)?;
+                    let schema_json = build_input_types_json(argument_types, config)?;
                     data.extend((schema_json.len() as i32).to_be_bytes());
                     data.extend(schema_json.as_bytes());
                 }
@@ -251,7 +286,7 @@ impl PySparkUdtfPayload {
         data.extend_from_slice(command);
 
         let type_string = Python::attach(|py| -> PyResult<String> {
-            let return_type = return_type.try_to_py(py, config.arrow_use_large_var_types)?;
+            let return_type = return_type.try_to_py(py, &wire_opts)?;
             PyModule::import(py, intern!(py, "pyspark.sql.pandas.types"))?
                 .getattr(intern!(py, "from_arrow_type"))?
                 .call1((return_type,))?

@@ -22,6 +22,17 @@ use datafusion_expr::{
 use projection::project_with_keys;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
+use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzMode};
+use sail_function::scalar::datetime::date::Date;
+use sail_function::scalar::datetime::interval::{
+    CalendarInterval, DayTimeInterval, YearMonthInterval,
+};
+use sail_function::scalar::datetime::time::Time;
+use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::{
+    ContainerTemporalCast, TimestampUnitDownscale,
+};
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
 use crate::float_decimal_keys::restore_cast_keys;
@@ -144,7 +155,54 @@ fn normalize_subqueries(
     })
 }
 
-fn native_equality(expression: &Expr) -> Option<(&Expr, &Expr)> {
+/// Returns `Some(null_on_error)` when `function` is a 1-argument Sail cast UDF.
+pub(crate) fn sail_cast_udf_null_on_error(function: &ScalarFunction) -> Option<bool> {
+    if function.args.len() != 1 {
+        return None;
+    }
+    let inner = function.func.inner();
+    if let Some(f) = inner.downcast_ref::<FloatToDecimal>() {
+        Some(f.null_on_overflow())
+    } else if let Some(f) = inner.downcast_ref::<Timestamp>() {
+        Some(f.is_try() || f.null_on_overflow() || !f.ansi_mode())
+    } else if inner.is::<TimestampUnitDownscale>()
+        || inner.is::<ToUtf8>()
+        || inner.is::<ToLargeUtf8>()
+        || inner.is::<ToUtf8View>()
+    {
+        Some(false)
+    } else if let Some(f) = inner.downcast_ref::<Date>() {
+        Some(f.null_on_error() || f.null_on_overflow())
+    } else if let Some(f) = inner.downcast_ref::<ConvertTz>() {
+        match f.mode() {
+            ConvertTzMode::Cast => Some(false),
+            ConvertTzMode::TryCast => Some(true),
+            ConvertTzMode::Function => None,
+        }
+    } else if let Some(f) = inner.downcast_ref::<Time>() {
+        f.is_cast().then(|| f.null_on_error())
+    } else if let Some(f) = inner.downcast_ref::<ContainerTemporalCast>() {
+        Some(f.null_on_error() || f.null_on_overflow())
+    } else if let Some(f) = inner.downcast_ref::<YearMonthInterval>() {
+        Some(f.safe())
+    } else if let Some(f) = inner.downcast_ref::<DayTimeInterval>() {
+        Some(f.safe())
+    } else {
+        inner
+            .downcast_ref::<CalendarInterval>()
+            .map(CalendarInterval::safe)
+    }
+}
+
+pub(crate) fn is_strict_sail_cast_udf(function: &ScalarFunction) -> bool {
+    sail_cast_udf_null_on_error(function) == Some(false)
+}
+
+pub(crate) fn is_sail_cast_udf(function: &ScalarFunction) -> bool {
+    sail_cast_udf_null_on_error(function).is_some()
+}
+
+fn native_equality<'a>(expression: &'a Expr, schema: &DFSchema) -> Option<(&'a Expr, &'a Expr)> {
     let Expr::BinaryExpr(binary) = expression else {
         return None;
     };
@@ -156,12 +214,12 @@ fn native_equality(expression: &Expr) -> Option<(&Expr, &Expr)> {
             || matches!(expression, Expr::Cast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
             || matches!(expression, Expr::TryCast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
             || matches!(expression, Expr::ScalarFunction(function)
-                if function.func.inner().is::<FloatToDecimal>()
+                if is_sail_cast_udf(function)
                     && matches!(function.args.as_slice(), [Expr::Column(_)]))
     };
     let (left, right) = (
-        strip_identity_cast(&binary.left),
-        strip_identity_cast(&binary.right),
+        strip_identity_cast(&binary.left, schema),
+        strip_identity_cast(&binary.right, schema),
     );
     if inner_key(left) && !binary.right.any_column_refs() && binary.right.contains_outer() {
         Some((left, &binary.right))
@@ -173,12 +231,19 @@ fn native_equality(expression: &Expr) -> Option<(&Expr, &Expr)> {
 }
 
 /// See through the same-type cast that compares a lifted key, which filter
-/// pushdown inlines as `CAST(CAST(column AS t) AS t)` in a later optimizer pass.
-fn strip_identity_cast(expression: &Expr) -> &Expr {
+/// pushdown inlines as `CAST(CAST(column AS t) AS t)` or `CAST(<udf>(column) AS t)`
+/// in a later optimizer pass.
+fn strip_identity_cast<'a>(expression: &'a Expr, schema: &DFSchema) -> &'a Expr {
     match expression {
         Expr::Cast(cast) => match cast.expr.as_ref() {
             input @ Expr::Cast(inner) if inner.field.data_type() == cast.field.data_type() => input,
             input @ Expr::TryCast(inner) if inner.field.data_type() == cast.field.data_type() => {
+                input
+            }
+            input @ Expr::ScalarFunction(func)
+                if is_sail_cast_udf(func)
+                    && input.get_type(schema).ok().as_ref() == Some(cast.field.data_type()) =>
+            {
                 input
             }
             _ => expression,
@@ -358,7 +423,9 @@ fn lift_keys(
         has_grouping_sets |= matches!(node, LogicalPlan::Aggregate(aggregate) if has_grouping_set(&aggregate.group_expr));
         if let LogicalPlan::Filter(filter) = node {
             for expression in split_conjunction(&filter.predicate) {
-                match native_equality(expression).filter(|_| expression.contains_outer()) {
+                match native_equality(expression, filter.input.schema())
+                    .filter(|_| expression.contains_outer())
+                {
                     Some((Expr::Column(_), _)) => has_column = true,
                     Some(_) => has_cast = true,
                     None => {}
@@ -367,7 +434,11 @@ fn lift_keys(
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    if !has_aggregate || !(has_cast || has_window || (has_grouping_sets && has_column)) {
+    let window_only =
+        !has_aggregate && matches!(kind, SubqueryKind::Predicate) && has_window && has_cast;
+    if !(has_aggregate && (has_cast || has_window || (has_grouping_sets && has_column)))
+        && !window_only
+    {
         return Ok(Transformed::no(plan.clone()));
     }
     let mut eligible = true;
@@ -448,7 +519,7 @@ fn lift_keys(
                 .into_iter()
                 .filter(|expression| expression.contains_outer())
             {
-                match native_equality(expression) {
+                match native_equality(expression, filter.input.schema()) {
                     Some((Expr::Column(column), _)) => {
                         compared.insert(column.clone());
                         // Floating equality merges values whose casts differ, including
@@ -502,7 +573,8 @@ fn lift_keys(
     let mut domains = BTreeSet::new();
     // Discover the complete set before validating retained predicates: a deeper
     // window may require lifting the same column from an earlier filter too.
-    let windowed_correlation = collect_window_domains(plan, false, false, &mut domains);
+    let windowed_correlation =
+        collect_window_domains(plan, false, false, window_only, &mut domains);
     domains.extend(regrouped.iter().cloned());
     if !lifted_scope(
         plan,
@@ -511,6 +583,7 @@ fn lift_keys(
         &mut correlations,
         &mut keyed,
         &domains,
+        window_only,
     ) {
         return Ok(Transformed::no(plan.clone()));
     }
@@ -542,6 +615,7 @@ fn lift_keys(
         open_mask: None,
         masked: false,
         grouping_set_ancestors: 0,
+        window_only,
     };
     // Even without a lifted key, carrying the correlated columns partitions windows
     // and refreshes cached schemas for native pull-up.
@@ -572,14 +646,17 @@ fn lift_keys(
 enum KeyCast {
     Cast(FieldRef),
     TryCast(FieldRef),
-    /// A FLOAT or DOUBLE to DECIMAL cast that Sail plans as a function rounding like Spark.
-    FloatToDecimal(FieldRef, Arc<ScalarUDF>),
+    /// A 1-argument Sail cast UDF (e.g. `FloatToDecimal` or temporal/interval/string cast UDFs).
+    Udf {
+        field: FieldRef,
+        func: Arc<ScalarUDF>,
+    },
 }
 
 impl KeyCast {
     fn field(&self) -> &FieldRef {
         match self {
-            Self::Cast(field) | Self::TryCast(field) | Self::FloatToDecimal(field, _) => field,
+            Self::Cast(field) | Self::TryCast(field) | Self::Udf { field, .. } => field,
         }
     }
 
@@ -589,8 +666,8 @@ impl KeyCast {
             Self::TryCast(field) => {
                 Expr::TryCast(TryCast::new_from_field(Box::new(expression), field))
             }
-            Self::FloatToDecimal(_, function) => {
-                Expr::ScalarFunction(ScalarFunction::new_udf(function, vec![expression]))
+            Self::Udf { func, .. } => {
+                Expr::ScalarFunction(ScalarFunction::new_udf(func, vec![expression]))
             }
         }
     }
@@ -599,13 +676,14 @@ impl KeyCast {
 /// The optional cast, inner column and outer comparison value.
 type KeyEquality<'a> = (Option<KeyCast>, &'a Column, &'a Expr);
 
-/// Return the cast equality that a filter below an aggregate hands to that aggregate.
+/// Return the cast equality that a filter below an aggregate or window hands to that operator.
 fn lifted_key<'a>(
     expression: &'a Expr,
+    schema: &DFSchema,
     pinned: &HashSet<String>,
     domains: &BTreeSet<Column>,
 ) -> Option<KeyEquality<'a>> {
-    let (inner, outer) = native_equality(expression)?;
+    let (inner, outer) = native_equality(expression, schema)?;
     match inner {
         Expr::Column(column) if domains.contains(column) => Some((None, column, outer)),
         Expr::Cast(cast) => {
@@ -625,40 +703,39 @@ fn lifted_key<'a>(
                 outer,
             ))
         }
-        Expr::ScalarFunction(function) => {
-            let decimal = function.func.inner().downcast_ref::<FloatToDecimal>()?;
+        Expr::ScalarFunction(function) if is_sail_cast_udf(function) => {
             let [Expr::Column(column)] = function.args.as_slice() else {
                 return None;
             };
-            let field = Arc::new(Field::new(
-                "",
-                DataType::Decimal128(decimal.precision(), decimal.scale()),
-                true,
-            ));
-            // The null-on-overflow form is a key like TRY_CAST, the strict form like CAST.
-            (decimal.null_on_overflow() || !pinned.contains(&column.name)).then(|| {
-                (
-                    Some(KeyCast::FloatToDecimal(field, Arc::clone(&function.func))),
-                    column,
-                    outer,
-                )
-            })
+            let (_, field) = inner.to_field(schema).ok()?;
+            // Always lift `KeyCast::Udf` even when `column` is pinned: unlike `Expr::Cast`,
+            // native DataFusion pull-up cannot pull a `ScalarFunction` above an aggregate or
+            // window, and temporal cast UDFs must never degrade back to raw UTC `Expr::Cast`.
+            Some((
+                Some(KeyCast::Udf {
+                    field,
+                    func: Arc::clone(&function.func),
+                }),
+                column,
+                outer,
+            ))
         }
         _ => None,
     }
 }
 
-/// Split a filter's conjuncts into the cast equalities lifted to an aggregate above
+/// Split a filter's conjuncts into the cast equalities lifted to an aggregate or window above
 /// it and the conjuncts it keeps, along with the outer correlations it keeps.
 fn split_lifted<'a>(
     predicate: &'a Expr,
+    schema: &DFSchema,
     aggregated: bool,
     pinned: &HashSet<String>,
     domains: &BTreeSet<Column>,
 ) -> (Vec<KeyEquality<'a>>, Vec<&'a Expr>, Vec<Expr>) {
     let (mut lifted, mut retained) = (Vec::new(), Vec::new());
     for expression in split_conjunction(predicate) {
-        match lifted_key(expression, pinned, domains).filter(|_| aggregated) {
+        match lifted_key(expression, schema, pinned, domains).filter(|_| aggregated) {
             Some(equality) => lifted.push(equality),
             None => retained.push(expression),
         }
@@ -687,18 +764,20 @@ fn collect_window_domains(
     plan: &LogicalPlan,
     aggregated: bool,
     windowed: bool,
+    window_only: bool,
     domains: &mut BTreeSet<Column>,
 ) -> bool {
     let (aggregated, windowed) = match plan {
         LogicalPlan::Aggregate(_) => (true, false),
-        LogicalPlan::Window(_) => (aggregated, aggregated || windowed),
+        LogicalPlan::Window(_) => (aggregated, aggregated || windowed || window_only),
         _ => (aggregated, windowed),
     };
     let mut found = false;
     if windowed && let LogicalPlan::Filter(filter) = plan {
         found = filter.predicate.contains_outer();
         for expression in split_conjunction(&filter.predicate) {
-            if let Some((Expr::Column(column), _)) = native_equality(expression)
+            if let Some((Expr::Column(column), _)) =
+                native_equality(expression, filter.input.schema())
                 && filter
                     .input
                     .schema()
@@ -710,7 +789,7 @@ fn collect_window_domains(
         }
     }
     for input in plan.inputs() {
-        found |= collect_window_domains(input, aggregated, windowed, domains);
+        found |= collect_window_domains(input, aggregated, windowed, window_only, domains);
     }
     found
 }
@@ -784,46 +863,80 @@ fn lifted_scope<'a>(
     correlations: &mut Vec<Expr>,
     keyed: &mut Vec<&'a Aggregate>,
     domains: &BTreeSet<Column>,
+    window_only: bool,
 ) -> bool {
     let mut supported = true;
     if let LogicalPlan::Filter(filter) = plan {
-        let nearest = ancestors
-            .iter()
-            .rposition(|node| matches!(node, LogicalPlan::Aggregate(_)));
-        let (lifted, _, retained) =
-            split_lifted(&filter.predicate, nearest.is_some(), pinned, domains);
+        let nearest = ancestors.iter().rposition(|node| {
+            if window_only {
+                matches!(node, LogicalPlan::Window(_))
+            } else {
+                matches!(node, LogicalPlan::Aggregate(_))
+            }
+        });
+        let (lifted, _, retained) = split_lifted(
+            &filter.predicate,
+            filter.input.schema(),
+            nearest.is_some(),
+            pinned,
+            domains,
+        );
         correlations.extend(retained);
         if let Some(nearest) = nearest.filter(|_| !lifted.is_empty()) {
-            // Native pull-up adds the key to the nearest aggregate, but above
-            // it rebuilds only projections, filters and aggregates; any other
-            // node would keep a cached schema without the key.
-            // A grouping set there is given the carried key first, as below, so native
-            // pull-up need not append it and shift its grouping-ID bits. An ungrouped
-            // aggregate between them leaves the key for native pull-up to append.
-            let mut plain = matches!(
-                ancestors[nearest],
-                LogicalPlan::Aggregate(aggregate) if aggregate.group_expr.is_empty()
-            );
-            supported &= ancestors[..nearest].iter().rev().all(|node| match node {
-                LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => true,
-                LogicalPlan::Unnest(_) => !plain,
-                LogicalPlan::Aggregate(aggregate) => {
-                    let grouping = has_grouping_set(&aggregate.group_expr);
-                    let carried = !(grouping && plain);
-                    plain |= aggregate.group_expr.is_empty();
-                    carried
-                }
-                _ => false,
-            });
-            keyed.extend(ancestors.iter().find_map(|node| match *node {
-                LogicalPlan::Aggregate(aggregate) => Some(aggregate),
-                _ => None,
-            }));
+            if window_only {
+                supported &= ancestors.get(..=nearest).is_some_and(|slice| {
+                    slice.iter().all(|node| {
+                        matches!(
+                            node,
+                            LogicalPlan::Projection(_)
+                                | LogicalPlan::Filter(_)
+                                | LogicalPlan::Window(_)
+                                | LogicalPlan::SubqueryAlias(_)
+                        )
+                    })
+                });
+            } else {
+                // Native pull-up adds the key to the nearest aggregate, but above
+                // it rebuilds only projections, filters and aggregates; any other
+                // node would keep a cached schema without the key.
+                // A grouping set there is given the carried key first, as below, so native
+                // pull-up need not append it and shift its grouping-ID bits. An ungrouped
+                // aggregate between them leaves the key for native pull-up to append.
+                let mut plain = matches!(
+                    ancestors.get(nearest),
+                    Some(LogicalPlan::Aggregate(aggregate)) if aggregate.group_expr.is_empty()
+                );
+                supported &= ancestors.get(..nearest).is_some_and(|slice| {
+                    slice.iter().rev().all(|node| match node {
+                        LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => true,
+                        LogicalPlan::Unnest(_) => !plain,
+                        LogicalPlan::Aggregate(aggregate) => {
+                            let grouping = has_grouping_set(&aggregate.group_expr);
+                            let carried = !(grouping && plain);
+                            plain |= aggregate.group_expr.is_empty();
+                            carried
+                        }
+                        _ => false,
+                    })
+                });
+                keyed.extend(ancestors.iter().find_map(|node| match *node {
+                    LogicalPlan::Aggregate(aggregate) => Some(aggregate),
+                    _ => None,
+                }));
+            }
         }
     }
     ancestors.push(plan);
     for input in plan.inputs() {
-        supported &= lifted_scope(input, ancestors, pinned, correlations, keyed, domains);
+        supported &= lifted_scope(
+            input,
+            ancestors,
+            pinned,
+            correlations,
+            keyed,
+            domains,
+            window_only,
+        );
     }
     ancestors.pop();
     supported
@@ -861,6 +974,8 @@ struct Lift<'a> {
     masked: bool,
     /// How many grouping-set aggregates are above the current node.
     grouping_set_ancestors: usize,
+    /// Predicate subquery with `Window` and cast/UDF equalities but no `Aggregate`.
+    window_only: bool,
 }
 
 impl Lift<'_> {
@@ -874,7 +989,9 @@ impl Lift<'_> {
         // Rebuilding a schema looks up every expression's field, so only rebuild
         // the nodes whose inputs or expressions change.
         let mut changed = false;
-        let below = aggregated || matches!(plan, LogicalPlan::Aggregate(_));
+        let below = aggregated
+            || matches!(plan, LogicalPlan::Aggregate(_))
+            || (self.window_only && matches!(plan, LogicalPlan::Window(_)));
         let grouping = matches!(&plan, LogicalPlan::Aggregate(aggregate) if has_grouping_set(&aggregate.group_expr));
         self.grouping_set_ancestors += usize::from(grouping);
         let mut masks = Vec::new();
@@ -908,10 +1025,15 @@ impl Lift<'_> {
         let names = NamePreserver::new(&plan);
         let plan = match plan {
             LogicalPlan::Filter(filter) => {
-                // Only an aggregate above can consume a lifted equality; filters
-                // above every aggregate keep their predicates for native pull-up.
-                let (lifted, retained, correlations) =
-                    split_lifted(&filter.predicate, aggregated, self.pinned, self.domains);
+                // Only an aggregate or window above can consume a lifted equality; filters
+                // above every aggregate/window keep their predicates for native pull-up.
+                let (lifted, retained, correlations) = split_lifted(
+                    &filter.predicate,
+                    filter.input.schema(),
+                    aggregated,
+                    self.pinned,
+                    self.domains,
+                );
                 keys.extend(collect_subquery_cols(&correlations, filter.input.schema())?);
                 if lifted.is_empty() {
                     LogicalPlan::Filter(filter)
@@ -1162,7 +1284,7 @@ impl Lift<'_> {
                 ScalarUDF::from(NormalizeFloatKeys::new())
                     .call(vec![nanvl(Expr::Column(column), lit(nan))])
             } else if !canonical
-                && !matches!(cast, Some(KeyCast::TryCast(_)))
+                && !matches!(cast, Some(KeyCast::TryCast(_) | KeyCast::Udf { .. }))
                 && input
                     .schema()
                     .qualified_field_from_column(&column)
@@ -1433,6 +1555,7 @@ mod tests {
                         open_mask: None,
                         masked: false,
                         grouping_set_ancestors: 0,
+                        window_only: false,
                     };
                     let mut keys = BTreeSet::new();
                     let plan =

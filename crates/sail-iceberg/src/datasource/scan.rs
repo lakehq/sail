@@ -13,7 +13,6 @@ use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::simplify::SimplifyContextBuilder;
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{Expr, ExprSchemable, TableProviderFilterPushDown};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
@@ -559,14 +558,13 @@ impl IcebergScan {
         condition: &Expr,
     ) -> Result<(Vec<String>, crate::operations::conflict::OverwriteFilter)> {
         let df_schema = Arc::new(self.arrow_schema.as_ref().clone().to_dfschema()?);
-        let context = SimplifyContextBuilder::default()
-            .with_schema(Arc::clone(&df_schema))
-            .with_config_options(Arc::new(session.config_options().clone()))
-            .with_query_execution_start_time(session.execution_props().query_execution_start_time)
-            .build();
-        let simplifier = ExprSimplifier::new(context).with_max_cycles(10);
-        let coerced = simplifier.coerce(condition.clone(), &df_schema)?;
-        let simplified = simplify_overwrite_expr(&simplifier, coerced)?;
+        let (simplifier, rewritten) =
+            sail_logical_plan::session_timestamp::coerce_and_rewrite_with_session_timezone(
+                condition.clone(),
+                &df_schema,
+                session,
+            )?;
+        let simplified = simplify_overwrite_expr(&simplifier, rewritten)?;
         let data_type = simplified.get_type(&df_schema)?;
         if !matches!(data_type, DataType::Boolean | DataType::Null) {
             return plan_err!(

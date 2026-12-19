@@ -158,11 +158,18 @@ async fn build_overwrite_if_plan(
         .input_schema()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let partition_columns = snapshot_state.metadata().partition_columns().clone();
-    let table_df_schema = table_schema
-        .clone()
-        .to_dfschema()
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let condition_expr = condition.expr.clone();
+    let table_df_schema = Arc::new(
+        table_schema
+            .clone()
+            .to_dfschema()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+    );
+    let condition_expr =
+        sail_logical_plan::session_timestamp::coerce_and_simplify_with_session_timezone(
+            condition.expr,
+            &table_df_schema,
+            ctx.session(),
+        )?;
     let partition_only = !predicate_requires_stats(&condition_expr, &partition_columns);
     if !ctx.options().data_change && !partition_only {
         return datafusion::common::plan_err!(
@@ -216,14 +223,9 @@ async fn build_overwrite_if_plan(
         single_stream_cdf,
     )?;
     let target_schema = write_context.final_schema_ref()?;
-    let session_timezone = ctx
-        .session()
-        .config()
-        .options()
-        .execution
-        .time_zone
-        .as_ref()
-        .map(|tz| tz.as_str());
+    let session_timezone = sail_common_datafusion::session::time_zone::session_time_zone(
+        ctx.session().config_options(),
+    );
 
     writer_options.materialized_row_tracking_columns = tracking.clone();
     let (aligned_new, aligned_old) = align_schemas_for_union(

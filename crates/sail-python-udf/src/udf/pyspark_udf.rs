@@ -4,13 +4,15 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayData, ArrayRef, make_array};
-use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{Result, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use pyo3::{Py, PyAny, Python};
+use sail_common_datafusion::array::record_batch::{
+    cast_array_positionally_recursively, normalize_array_timestamps_to_utc,
+};
 
 use crate::cereal::pyspark_udf::PySparkUdfPayload;
 use crate::config::PySparkUdfConfig;
@@ -109,7 +111,7 @@ impl PySparkUDF {
 
     fn udf(&self, py: Python) -> Result<Py<PyAny>> {
         let udf = self.udf.get_or_try_init(py, || {
-            let udf = PySparkUdfPayload::load(py, &self.payload)?;
+            let udf = PySparkUdfPayload::load(py, &self.payload, &self.config)?;
             let udf = match self.kind {
                 PySparkUdfKind::Batch => {
                     PySpark::batch_udf(py, udf, &self.input_types, &self.output_type, &self.config)?
@@ -162,17 +164,13 @@ impl ScalarUDFImpl for PySparkUDF {
         } = args;
         let args: Vec<ArrayRef> = ColumnarValue::values_to_arrays(&args)?;
         let udf = with_blocking_python(|py| self.udf(py))?;
+        let wire_opts = self.config.wire_options();
         let data = with_blocking_python(|py| -> PyUdfResult<_> {
-            let output = udf.call1(
-                py,
-                (
-                    args.try_to_py(py, self.config.arrow_use_large_var_types)?,
-                    number_rows,
-                ),
-            )?;
+            let output = udf.call1(py, (args.try_to_py(py, &wire_opts)?, number_rows))?;
             Ok(ArrayData::try_from_py(py, &output)?)
         })?;
-        let array = cast(&make_array(data), &self.output_type)?;
+        let array = normalize_array_timestamps_to_utc(&make_array(data))?;
+        let array = cast_array_positionally_recursively(&array, &self.output_type)?;
         Ok(ColumnarValue::Array(array))
     }
 }

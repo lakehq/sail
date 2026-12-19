@@ -204,22 +204,12 @@ impl PlanResolver<'_> {
                 | DataType::Struct(_)
                 | DataType::Map(_, _)
         );
-        // Spark renders TIMESTAMP in the session time zone, whatever zone labels the values.
-        let session_timezone = self.config.session_timezone_label();
         let expr = match (expr_type, cast_to_type.clone(), is_try) {
             (
                 DataType::Timestamp(_, None),
-                DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)),
+                DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
                 is_try,
-            ) => cast_timestamp_ntz_to_ltz(
-                expr,
-                if timezone == session_timezone {
-                    &self.config.session_timezone
-                } else {
-                    &timezone
-                },
-                is_try,
-            ),
+            ) => cast_timestamp_ntz_to_ltz(expr, &self.config.session_timezone, is_try),
             (DataType::Timestamp(_, Some(_)), DataType::Timestamp(unit, None), is_try) => {
                 let local = cast_timestamp_ltz_to_ntz(expr, &self.config.session_timezone, is_try);
                 if unit == TimeUnit::Microsecond {
@@ -228,24 +218,23 @@ impl PlanResolver<'_> {
                     cast(local, cast_to_type)
                 }
             }
-            // Spark takes the date in the session time zone, whatever zone labels the values. The
-            // analyzer converts a cast, and unwraps it in a comparison with a DATE constant, but
-            // not a `try_cast`.
-            (DataType::Timestamp(unit, Some(_)), DataType::Date32, true) => try_cast(
-                cast(
-                    expr,
-                    DataType::Timestamp(unit, Some(Arc::clone(&session_timezone))),
-                ),
-                DataType::Date32,
-            ),
+            // Spark takes the date in the session time zone. The analyzer converts regular
+            // `CAST(ts AS DATE)` (and unwraps bijective-monotone comparisons), while `TRY_CAST`
+            // routes directly to `Date` with `null_on_overflow = true`.
+            (DataType::Timestamp(_, Some(_)), DataType::Date32, true) => ScalarUDF::new_from_impl(
+                Date::with_timezone(true, Some(Arc::clone(&self.config.session_timezone)))
+                    .with_ansi_mode(self.config.ansi_mode)
+                    .with_null_on_overflow(true),
+            )
+            .call(vec![expr]),
             (_, to, is_try) if expr_is_variant => {
                 let service = self.ctx.extension::<PlanService>()?;
                 let data_type_string = service.plan_formatter().data_type_to_simple_string(&to)?;
-                ScalarUDF::new_from_impl(VariantGet::new(is_try, session_timezone)).call(vec![
-                    expr,
-                    lit("$"),
-                    lit(data_type_string),
-                ])
+                ScalarUDF::new_from_impl(VariantGet::new(
+                    is_try,
+                    Arc::clone(&self.config.session_timezone),
+                ))
+                .call(vec![expr, lit("$"), lit(data_type_string)])
             }
             (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, DataType::Int32, false)
                 if !self.config.ansi_mode =>
@@ -316,17 +305,27 @@ impl PlanResolver<'_> {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
                 DataType::Date32,
                 is_try,
-            ) => ScalarUDF::new_from_impl(Date::new(is_try || !self.config.ansi_mode))
-                .call(vec![expr]),
+            ) => ScalarUDF::new_from_impl(
+                Date::with_timezone(
+                    is_try || !self.config.ansi_mode,
+                    Some(Arc::clone(&self.config.session_timezone)),
+                )
+                .with_ansi_mode(self.config.ansi_mode && !is_try),
+            )
+            .call(vec![expr]),
             (
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-                DataType::Timestamp(TimeUnit::Microsecond, tz),
+                DataType::Timestamp(to_unit, tz),
                 is_try,
-            ) => Arc::new(ScalarUDF::new_from_impl(Timestamp::try_new(
-                tz.map(|_| Arc::clone(&self.config.session_timezone)),
-                self.config.ansi_mode,
-                is_try,
-            )?))
+            ) => Arc::new(ScalarUDF::new_from_impl(
+                Timestamp::try_new(
+                    Some(Arc::clone(&self.config.session_timezone)),
+                    self.config.ansi_mode,
+                    is_try,
+                )?
+                .with_is_ltz(tz.is_some())
+                .with_target_unit(to_unit),
+            ))
             .call(vec![expr]),
             (_, DataType::Utf8, _) if override_string_cast => ScalarUDF::new_from_impl(
                 ToUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),

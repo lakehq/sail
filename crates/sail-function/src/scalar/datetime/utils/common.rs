@@ -1,27 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use datafusion::arrow::array::types::{Decimal128Type, Int32Type, Time64MicrosecondType};
-use datafusion::arrow::array::{Array, AsArray, Int32Array, PrimitiveArray};
-use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
+use datafusion::arrow::array::{AsArray, Int32Array, PrimitiveArray};
 use datafusion_common::{Result, ScalarValue, exec_err};
 use datafusion_expr::ColumnarValue;
-
-pub(crate) fn string_array_iter(
-    array: &dyn Array,
-) -> Result<Box<dyn Iterator<Item = Option<&str>> + '_>> {
-    match array.data_type() {
-        datafusion::arrow::datatypes::DataType::Utf8 => {
-            Ok(Box::new(as_string_array(array)?.iter()))
-        }
-        datafusion::arrow::datatypes::DataType::LargeUtf8 => {
-            Ok(Box::new(as_large_string_array(array)?.iter()))
-        }
-        datafusion::arrow::datatypes::DataType::Utf8View => {
-            Ok(Box::new(as_string_view_array(array)?.iter()))
-        }
-        data_type => exec_err!("expected string array, got {data_type}"),
-    }
-}
 
 // Shared array conversion helpers for make_timestamp functions
 
@@ -32,7 +14,15 @@ pub(crate) fn to_time64_array(
     number_rows: usize,
 ) -> Result<PrimitiveArray<Time64MicrosecondType>> {
     match col {
-        ColumnarValue::Array(array) => Ok(array.as_primitive::<Time64MicrosecondType>().to_owned()),
+        ColumnarValue::Array(array) => array
+            .as_primitive_opt::<Time64MicrosecondType>()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                datafusion_common::exec_datafusion_err!(
+                    "Unsupported {arg_name} array type {} for Spark function `{fn_name}`",
+                    array.data_type()
+                )
+            }),
         ColumnarValue::Scalar(ScalarValue::Time64Microsecond(Some(value))) => {
             Ok(PrimitiveArray::<Time64MicrosecondType>::from_value(
                 *value,
@@ -53,7 +43,15 @@ pub(crate) fn to_decimal128_array(
     number_rows: usize,
 ) -> Result<PrimitiveArray<Decimal128Type>> {
     match col {
-        ColumnarValue::Array(array) => Ok(array.as_primitive::<Decimal128Type>().to_owned()),
+        ColumnarValue::Array(array) => array
+            .as_primitive_opt::<Decimal128Type>()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                datafusion_common::exec_datafusion_err!(
+                    "Unsupported {arg_name} array type {} for Spark function `{fn_name}`",
+                    array.data_type()
+                )
+            }),
         ColumnarValue::Scalar(ScalarValue::Decimal128(Some(value), _, _)) => {
             Ok(PrimitiveArray::<Decimal128Type>::from_value(
                 *value,
@@ -84,7 +82,15 @@ pub(crate) fn to_int32_array(
     number_rows: usize,
 ) -> Result<Int32Array> {
     match col {
-        ColumnarValue::Array(array) => Ok(array.as_primitive::<Int32Type>().to_owned()),
+        ColumnarValue::Array(array) => array
+            .as_primitive_opt::<Int32Type>()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                datafusion_common::exec_datafusion_err!(
+                    "Unsupported {arg_name} array type {} for Spark function `{fn_name}`",
+                    array.data_type()
+                )
+            }),
         ColumnarValue::Scalar(ScalarValue::Int32(Some(value))) => {
             Ok(Int32Array::from_value(*value, number_rows))
         }

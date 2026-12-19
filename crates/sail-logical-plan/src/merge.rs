@@ -28,7 +28,6 @@ use educe::Educe;
 use log::trace;
 use sail_common_datafusion::column_features::ColumnFeaturesBuilder;
 use sail_common_datafusion::logical_expr::ExprWithSource;
-use sail_common_datafusion::utils::datetime::arrow_timezone_label;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
@@ -330,7 +329,7 @@ pub fn expand_merge(
                 target.data_type(),
                 options.case_sensitive,
                 StructFieldAlignment::FillMissingWithNull,
-                &arrow_timezone_label(&options.session_timezone),
+                &options.session_timezone,
             )?
         } else {
             if is_reserved_merge_column(
@@ -1613,7 +1612,7 @@ fn align_merge_value_with_alignment(
         target_field.data_type(),
         options.case_sensitive,
         alignment,
-        &arrow_timezone_label(&options.session_timezone),
+        &options.session_timezone,
     )
 }
 

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::any::Any;
-use std::borrow::Cow;
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDateTime, Offset, TimeDelta, TimeZone, Utc};
 use chrono_tz::GapInfo;
@@ -137,34 +136,5 @@ impl SparkZone {
             Self::Named(zone) => zone.local_to_utc_micros_i128(local_micros),
         };
         utc.ok_or_else(|| exec_datafusion_err!("timestamp is outside the microsecond range"))
-    }
-}
-
-/// The zone that a Spark session time zone id resolves to, as `ZoneId.of(id, SHORT_IDS)` resolves
-/// it: `IST` becomes `Asia/Kolkata` and `GMT+8` becomes `+08:00`.
-pub fn resolve_spark_timezone(value: &str) -> Cow<'_, str> {
-    if value != "ROC" && value.parse::<Tz>().is_ok() {
-        return Cow::Borrowed(value);
-    }
-    match SparkTimeZone::parse(value) {
-        Ok(SparkTimeZone::FixedOffset(secs)) if secs % 60 == 0 => {
-            if let Some(offset) = FixedOffset::east_opt(secs) {
-                Cow::Owned(offset.to_string())
-            } else {
-                Cow::Borrowed(value)
-            }
-        }
-        Ok(SparkTimeZone::Iana(tz)) => Cow::Borrowed(tz.name()),
-        Ok(SparkTimeZone::FixedOffset(_) | SparkTimeZone::SystemV(_)) | Err(_) => {
-            Cow::Borrowed(value)
-        }
-    }
-}
-
-/// The Arrow time zone label of a Spark session time zone (retained in `M1`, deleted in `M2`).
-pub fn arrow_timezone_label(value: &str) -> Cow<'_, str> {
-    match SparkTimeZone::parse(value) {
-        Ok(tz) => tz.pyarrow_tz_label(value).unwrap_or(Cow::Borrowed("UTC")),
-        Err(_) => Cow::Borrowed(value),
     }
 }

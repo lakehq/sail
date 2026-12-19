@@ -4,13 +4,16 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayData, ArrayRef, make_array};
-use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{Result, ScalarValue, internal_err};
 use datafusion::logical_expr::{Accumulator, Signature, Volatility};
 use datafusion_expr::AggregateUDFImpl;
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use pyo3::{Py, PyAny, Python};
+use sail_common_datafusion::array::record_batch::{
+    cast_array_positionally_recursively, normalize_array_timestamps_to_utc,
+};
+use sail_common_datafusion::schema::PySparkWireOptions;
 
 use crate::accumulator::{BatchAggregateAccumulator, BatchAggregator};
 use crate::cereal::pyspark_udf::PySparkUdfPayload;
@@ -137,7 +140,7 @@ impl PySparkGroupAggregateUDF {
 
     fn udf(&self, py: Python) -> Result<Py<PyAny>> {
         let udf = self.udf.get_or_try_init(py, || {
-            let loaded = PySparkUdfPayload::load(py, &self.payload)?;
+            let loaded = PySparkUdfPayload::load(py, &self.payload, &self.config)?;
             let wrapped = match self.kind {
                 // Pandas path: wraps Arrow → named Pandas Series → user func → Arrow
                 PySparkGroupAggKind::Pandas => {
@@ -158,7 +161,7 @@ impl PySparkGroupAggregateUDF {
         let aggregator = Box::new(PySparkGroupAggregator {
             udf,
             output_type: self.output_type.clone(),
-            large_var_types: self.config.arrow_use_large_var_types,
+            wire_options: self.config.wire_options(),
         });
         Ok(BatchAggregateAccumulator::new(
             self.input_types.clone(),
@@ -210,7 +213,7 @@ impl AggregateUDFImpl for PySparkGroupAggregateUDF {
 struct PySparkGroupAggregator {
     udf: Py<PyAny>,
     output_type: DataType,
-    large_var_types: bool,
+    wire_options: PySparkWireOptions,
 }
 
 impl BatchAggregator for PySparkGroupAggregator {
@@ -218,10 +221,11 @@ impl BatchAggregator for PySparkGroupAggregator {
         let data = with_blocking_python(|py| -> PyUdfResult<_> {
             let output = self
                 .udf
-                .call1(py, (args.try_to_py(py, self.large_var_types)?,))?;
+                .call1(py, (args.try_to_py(py, &self.wire_options)?,))?;
             Ok(ArrayData::try_from_py(py, &output)?)
         })?;
-        let array = cast(&make_array(data), &self.output_type)?;
+        let array = normalize_array_timestamps_to_utc(&make_array(data))?;
+        let array = cast_array_positionally_recursively(&array, &self.output_type)?;
         Ok(array)
     }
 }

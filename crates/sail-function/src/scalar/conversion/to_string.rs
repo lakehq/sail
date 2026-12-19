@@ -3,21 +3,57 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, DurationMicrosecondArray, GenericStringBuilder, IntervalYearMonthArray,
-    OffsetSizeTrait, StringViewBuilder,
+    Array, ArrayRef, AsArray, DurationMicrosecondArray, DurationMillisecondArray,
+    DurationNanosecondArray, DurationSecondArray, GenericStringBuilder, IntervalDayTimeArray,
+    IntervalYearMonthArray, OffsetSizeTrait, StringViewBuilder,
 };
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::common::{DataFusionError, Result, exec_err, internal_err};
+use datafusion::arrow::datatypes::{
+    DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
+    DurationSecondType, Field, FieldRef, IntervalDayTimeType, IntervalUnit, IntervalYearMonthType,
+    TimeUnit,
+};
+use datafusion::common::{DataFusionError, Result, exec_datafusion_err, exec_err, internal_err};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
 use datafusion_expr::ScalarFunctionArgs;
 use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::display::{ArrayFormatter, FormatOptions};
 use sail_common_datafusion::formatter::{
     SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter,
 };
+use sail_common_datafusion::metadata::field_spark_interval_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
+
+pub(crate) fn logical_values_nullable(data_type: &DataType) -> bool {
+    if unpacked_values_nullable(data_type) {
+        return true;
+    }
+    match data_type {
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| f.is_nullable() || logical_values_nullable(f.data_type())),
+        _ => false,
+    }
+}
+
+pub(crate) fn format_array_to_string_type(
+    array: &ArrayRef,
+    field: &Field,
+    target_type: &DataType,
+    timezone: Option<&str>,
+) -> Result<ArrayRef> {
+    let options = FormatOptions::default()
+        .with_null("null")
+        .with_timezone(timezone);
+    match target_type {
+        DataType::Utf8 => value_to_string::<i32>(array.as_ref(), &options, field),
+        DataType::LargeUtf8 => value_to_string::<i64>(array.as_ref(), &options, field),
+        DataType::Utf8View => value_to_string_view(array.as_ref(), &options, field),
+        other => exec_err!("expected string target type, got {other}"),
+    }
+}
 
 macro_rules! define_to_string_udf {
     ($udf:ident, $name:expr_2021, $return_type:expr_2021, $func:expr_2021 $(,)?) => {
@@ -80,7 +116,7 @@ macro_rules! define_to_string_udf {
                         args.arg_fields.len()
                     );
                 };
-                let nullable = arg.is_nullable();
+                let nullable = arg.is_nullable() || logical_values_nullable(arg.data_type());
                 Ok(Arc::new(Field::new(self.name(), $return_type, nullable)))
             }
 
@@ -110,11 +146,18 @@ macro_rules! define_to_string_udf {
                         .insert(SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), metadata);
                     arg_field = Arc::new(field);
                 }
+                let is_scalar = matches!(args.first(), Some(ColumnarValue::Scalar(_)));
                 let args = ColumnarValue::values_to_arrays(&args)?;
                 let arg = args.one()?;
                 let options = self.options.clone().with_timezone(self.timezone.as_deref());
                 let array = $func(&arg, &options, &arg_field)?;
-                Ok(ColumnarValue::Array(array))
+                if is_scalar {
+                    Ok(ColumnarValue::Scalar(
+                        datafusion::common::ScalarValue::try_from_array(&array, 0)?,
+                    ))
+                } else {
+                    Ok(ColumnarValue::Array(array))
+                }
             }
         }
     };
@@ -150,14 +193,14 @@ fn value_to_string<O: OffsetSizeTrait>(
     options: &FormatOptions<'_>,
     field: &Field,
 ) -> Result<ArrayRef> {
-    if let Some(interval) = spark_interval_metadata(field)? {
+    if let Some(interval) = field_spark_interval_metadata(field)? {
         return interval_value_to_string::<O>(array, interval);
     }
     let mut builder = GenericStringBuilder::<O>::new();
     let formatter = ArrayFormatter::try_new(array, options)?;
-    let nulls = array.nulls();
+    let nulls = array.logical_nulls();
     for i in 0..array.len() {
-        match nulls.map(|x| x.is_null(i)).unwrap_or_default() {
+        match nulls.as_ref().is_some_and(|x| x.is_null(i)) {
             true => builder.append_null(),
             false => {
                 formatter.value(i).write(&mut builder)?;
@@ -174,17 +217,17 @@ fn value_to_string_view(
     options: &FormatOptions<'_>,
     field: &Field,
 ) -> Result<ArrayRef> {
-    if let Some(interval) = spark_interval_metadata(field)? {
+    if let Some(interval) = field_spark_interval_metadata(field)? {
         return interval_value_to_string_view(array, interval);
     }
     let mut builder = StringViewBuilder::with_capacity(array.len());
     let formatter = ArrayFormatter::try_new(array, options)?;
-    let nulls = array.nulls();
+    let nulls = array.logical_nulls();
     // buffer to avoid reallocating on each value
     // TODO: replace with write to builder after https://github.com/apache/arrow-rs/issues/6373
     let mut buffer = String::new();
     for i in 0..array.len() {
-        match nulls.map(|x| x.is_null(i)).unwrap_or_default() {
+        match nulls.as_ref().is_some_and(|x| x.is_null(i)) {
             true => builder.append_null(),
             false => {
                 // write to buffer first and then copy into target array
@@ -198,28 +241,20 @@ fn value_to_string_view(
 }
 // SPDX-SnippetEnd
 
-fn spark_interval_metadata(field: &Field) -> Result<Option<SparkIntervalMetadata>> {
-    field
-        .metadata()
-        .get(SAIL_SPARK_INTERVAL_METADATA_KEY)
-        .map(|value| {
-            SparkIntervalMetadata::from_json(value)
-                .map_err(|error| DataFusionError::Execution(error.to_string()))
-        })
-        .transpose()
-}
-
 enum SparkIntervalArray<'a> {
     YearMonth(&'a IntervalYearMonthArray),
-    DayTime(&'a DurationMicrosecondArray),
+    DayTimeSecond(&'a DurationSecondArray),
+    DayTimeMillisecond(&'a DurationMillisecondArray),
+    DayTimeMicrosecond(&'a DurationMicrosecondArray),
+    DayTimeNanosecond(&'a DurationNanosecondArray),
+    DayTimeArrow(&'a IntervalDayTimeArray),
 }
 
 impl<'a> SparkIntervalArray<'a> {
     fn try_new(array: &'a dyn Array, metadata: SparkIntervalMetadata) -> Result<Self> {
         match metadata {
             SparkIntervalMetadata::YearMonth { .. } => array
-                .as_any()
-                .downcast_ref::<IntervalYearMonthArray>()
+                .as_primitive_opt::<IntervalYearMonthType>()
                 .map(Self::YearMonth)
                 .ok_or_else(|| {
                     DataFusionError::Execution(format!(
@@ -227,31 +262,96 @@ impl<'a> SparkIntervalArray<'a> {
                         array.data_type()
                     ))
                 }),
-            SparkIntervalMetadata::DayTime { .. } => array
-                .as_any()
-                .downcast_ref::<DurationMicrosecondArray>()
-                .map(Self::DayTime)
-                .ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "Spark day-time interval metadata requires Duration(Microsecond), got {}",
-                        array.data_type()
-                    ))
-                }),
+            SparkIntervalMetadata::DayTime { .. } => match array.data_type() {
+                DataType::Duration(TimeUnit::Second) => array
+                    .as_primitive_opt::<DurationSecondType>()
+                    .map(Self::DayTimeSecond)
+                    .ok_or_else(|| exec_datafusion_err!("expected Duration(Second) array")),
+                DataType::Duration(TimeUnit::Millisecond) => array
+                    .as_primitive_opt::<DurationMillisecondType>()
+                    .map(Self::DayTimeMillisecond)
+                    .ok_or_else(|| exec_datafusion_err!("expected Duration(Millisecond) array")),
+                DataType::Duration(TimeUnit::Microsecond) => array
+                    .as_primitive_opt::<DurationMicrosecondType>()
+                    .map(Self::DayTimeMicrosecond)
+                    .ok_or_else(|| exec_datafusion_err!("expected Duration(Microsecond) array")),
+                DataType::Duration(TimeUnit::Nanosecond) => array
+                    .as_primitive_opt::<DurationNanosecondType>()
+                    .map(Self::DayTimeNanosecond)
+                    .ok_or_else(|| exec_datafusion_err!("expected Duration(Nanosecond) array")),
+                DataType::Interval(IntervalUnit::DayTime) => array
+                    .as_primitive_opt::<IntervalDayTimeType>()
+                    .map(Self::DayTimeArrow)
+                    .ok_or_else(|| exec_datafusion_err!("expected Interval(DayTime) array")),
+                other => Err(DataFusionError::Execution(format!(
+                    "Spark day-time interval metadata requires Duration or Interval(DayTime), got {other}"
+                ))),
+            },
         }
     }
 
     fn is_null(&self, index: usize) -> bool {
         match self {
             Self::YearMonth(array) => array.is_null(index),
-            Self::DayTime(array) => array.is_null(index),
+            Self::DayTimeSecond(array) => array.is_null(index),
+            Self::DayTimeMillisecond(array) => array.is_null(index),
+            Self::DayTimeMicrosecond(array) => array.is_null(index),
+            Self::DayTimeNanosecond(array) => array.is_null(index),
+            Self::DayTimeArrow(array) => array.is_null(index),
         }
     }
 
     fn format(&self, index: usize, metadata: SparkIntervalMetadata) -> Result<String> {
         match self {
             Self::YearMonth(array) => format_year_month_interval(array.value(index), metadata),
-            Self::DayTime(array) => format_day_time_interval(array.value(index), metadata),
+            Self::DayTimeSecond(array) => {
+                let micros = array.value(index).checked_mul(1_000_000).ok_or_else(|| {
+                    exec_datafusion_err!(
+                        "[INTERVAL_ARITHMETIC_OVERFLOW] Duration(Second) overflows microseconds"
+                    )
+                })?;
+                format_day_time_interval(micros, metadata)
+            }
+            Self::DayTimeMillisecond(array) => {
+                let micros = array.value(index).checked_mul(1_000).ok_or_else(|| {
+                    exec_datafusion_err!(
+                        "[INTERVAL_ARITHMETIC_OVERFLOW] Duration(Millisecond) overflows microseconds"
+                    )
+                })?;
+                format_day_time_interval(micros, metadata)
+            }
+            Self::DayTimeMicrosecond(array) => {
+                format_day_time_interval(array.value(index), metadata)
+            }
+            Self::DayTimeNanosecond(array) => {
+                format_day_time_interval(array.value(index) / 1_000, metadata)
+            }
+            Self::DayTimeArrow(array) => {
+                let v = array.value(index);
+                let micros = i64::from(v.days)
+                    .checked_mul(86_400_000_000)
+                    .and_then(|d| {
+                        i64::from(v.milliseconds)
+                            .checked_mul(1_000)
+                            .and_then(|ms| d.checked_add(ms))
+                    })
+                    .ok_or_else(|| {
+                        exec_datafusion_err!(
+                            "[INTERVAL_ARITHMETIC_OVERFLOW] Interval(DayTime) overflows microseconds"
+                        )
+                    })?;
+                format_day_time_interval(micros, metadata)
+            }
         }
+    }
+}
+
+fn unpack_interval_array_if_encoded(array: &dyn Array) -> Result<Option<ArrayRef>> {
+    let leaf = unwrap_dictionary_and_ree(array.data_type()).clone();
+    if &leaf != array.data_type() {
+        Ok(Some(arrow::compute::cast(array, &leaf)?))
+    } else {
+        Ok(None)
     }
 }
 
@@ -259,9 +359,11 @@ fn interval_value_to_string<O: OffsetSizeTrait>(
     array: &dyn Array,
     metadata: SparkIntervalMetadata,
 ) -> Result<ArrayRef> {
-    let interval = SparkIntervalArray::try_new(array, metadata)?;
+    let unpacked = unpack_interval_array_if_encoded(array)?;
+    let target = unpacked.as_deref().unwrap_or(array);
+    let interval = SparkIntervalArray::try_new(target, metadata)?;
     let mut builder = GenericStringBuilder::<O>::new();
-    for index in 0..array.len() {
+    for index in 0..target.len() {
         if interval.is_null(index) {
             builder.append_null();
         } else {
@@ -275,9 +377,11 @@ fn interval_value_to_string_view(
     array: &dyn Array,
     metadata: SparkIntervalMetadata,
 ) -> Result<ArrayRef> {
-    let interval = SparkIntervalArray::try_new(array, metadata)?;
-    let mut builder = StringViewBuilder::with_capacity(array.len());
-    for index in 0..array.len() {
+    let unpacked = unpack_interval_array_if_encoded(array)?;
+    let target = unpacked.as_deref().unwrap_or(array);
+    let interval = SparkIntervalArray::try_new(target, metadata)?;
+    let mut builder = StringViewBuilder::with_capacity(target.len());
+    for index in 0..target.len() {
         if interval.is_null(index) {
             builder.append_null();
         } else {

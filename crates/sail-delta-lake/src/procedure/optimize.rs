@@ -226,7 +226,10 @@ pub(crate) async fn plan(
         "spark.databricks.delta.optimize.maxFileSize",
         1 << 30,
     )?;
-    let candidates = select_files(&snapshot, filter.as_ref())?;
+    let session_tz = sail_common_datafusion::session::time_zone::session_spark_time_zone(
+        session.config_options(),
+    );
+    let candidates = select_files_with_timezone(&snapshot, filter.as_ref(), &session_tz)?;
     let considered = candidates.len();
     let candidates = if let Some(drop) = &drop {
         let candidates = drop
@@ -362,9 +365,10 @@ pub(crate) async fn plan(
                 };
                 if value.as_deref() == Some("") {
                     let field = snapshot.schema().field_with_name(&column.logical_name)?;
-                    if crate::conversion::parse_optional_partition_value(
+                    if crate::conversion::parse_optional_partition_value_with_timezone(
                         value.as_deref(),
                         field.data_type(),
+                        &session_tz,
                     )?
                     .is_null()
                     {
@@ -931,9 +935,10 @@ fn positive_size(options: &BTreeMap<String, String>, key: &str, default: i64) ->
     Ok(size)
 }
 
-fn select_files(
+fn select_files_with_timezone(
     snapshot: &DeltaSnapshot,
     filter: Option<&DeltaMaintenancePredicate>,
+    session_tz: &sail_common::datetime::timezone::SparkTimeZone,
 ) -> Result<Vec<Add>> {
     let Some(filter) = filter else {
         return Ok(snapshot.adds().to_vec());
@@ -953,7 +958,7 @@ fn select_files(
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    let batch = partition_values_batch(snapshot, &filter.schema)?;
+    let batch = partition_values_batch_with_timezone(snapshot, &filter.schema, session_tz)?;
     let expr = reassign_expr_columns(filter.expr.clone(), &batch.schema())?;
     let values = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
     let mask = values
@@ -969,7 +974,11 @@ fn select_files(
         .collect())
 }
 
-fn partition_values_batch(snapshot: &DeltaSnapshot, schema: &Schema) -> Result<RecordBatch> {
+fn partition_values_batch_with_timezone(
+    snapshot: &DeltaSnapshot,
+    schema: &Schema,
+    session_tz: &sail_common::datetime::timezone::SparkTimeZone,
+) -> Result<RecordBatch> {
     let schema = Arc::new(Schema::new(
         schema
             .fields()
@@ -993,11 +1002,12 @@ fn partition_values_batch(snapshot: &DeltaSnapshot, schema: &Schema) -> Result<R
             .adds()
             .iter()
             .map(|add| {
-                crate::conversion::parse_optional_partition_value(
+                crate::conversion::parse_optional_partition_value_with_timezone(
                     add.partition_values
                         .get(physical)
                         .and_then(Option::as_deref),
                     field.data_type(),
+                    session_tz,
                 )
             })
             .collect::<crate::spec::DeltaResult<Vec<_>>>()?;
@@ -1113,6 +1123,25 @@ mod tests {
             None,
         )
         .await?)
+    }
+
+    fn select_files(
+        snapshot: &DeltaSnapshot,
+        filter: Option<&DeltaMaintenancePredicate>,
+    ) -> Result<Vec<Add>> {
+        select_files_with_timezone(
+            snapshot,
+            filter,
+            &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
+        )
+    }
+
+    fn partition_values_batch(snapshot: &DeltaSnapshot, schema: &Schema) -> Result<RecordBatch> {
+        partition_values_batch_with_timezone(
+            snapshot,
+            schema,
+            &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
+        )
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@ use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, LakehouseTableBinding,
     TableKind,
 };
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::{
@@ -28,7 +29,6 @@ use sail_common_datafusion::lakeprocedure::{
     LakeProcedureValue,
 };
 use sail_common_datafusion::lakerelation::LakeRelationWrite;
-use sail_common_datafusion::literal::LiteralEvaluator;
 use uuid::Uuid;
 
 use crate::error::{PlanError, PlanResult};
@@ -218,7 +218,7 @@ impl PlanResolver<'_> {
                 .map(|(name, value)| (name.as_ref().to_string(), value))
                 .collect(),
         )?;
-        let session = self.ctx.state();
+        let session = self.effective_session_state()?;
         let schema = Arc::new(DFSchema::empty());
         let context = SimplifyContext::builder()
             .with_schema(Arc::clone(&schema))
@@ -239,7 +239,7 @@ impl PlanResolver<'_> {
                             .await?;
                         let source = expression.get_type(&schema)?;
                         if !matches!(
-                            source,
+                            unwrap_dictionary_and_ree(&source),
                             DataType::Utf8
                                 | DataType::LargeUtf8
                                 | DataType::Utf8View
@@ -777,9 +777,14 @@ impl PlanResolver<'_> {
                 state,
             )
             .await?;
-        let value = simplifier
-            .simplify(expression)
-            .and_then(|expr| LiteralEvaluator::new().evaluate(&expr))
+        let expression = self.analyze_standalone_expr(expression, schema)?;
+        let simplified = simplifier.simplify(expression).map_err(|error| {
+            PlanError::invalid(format!(
+                "Procedure arguments must be foldable constants: {error}"
+            ))
+        })?;
+        let value = self
+            .evaluate_constant_expr(simplified, schema)
             .map_err(|error| {
                 PlanError::invalid(format!(
                     "Procedure arguments must be foldable constants: {error}"

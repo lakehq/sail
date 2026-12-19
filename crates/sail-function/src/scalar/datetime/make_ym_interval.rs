@@ -18,6 +18,7 @@ const MONTHS_PER_YEAR: i32 = 12;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct MakeYmInterval {
+    ansi_mode: bool,
     signature: Signature,
 }
 
@@ -30,8 +31,18 @@ impl Default for MakeYmInterval {
 impl MakeYmInterval {
     pub fn new() -> Self {
         Self {
+            ansi_mode: true,
             signature: Signature::user_defined(Volatility::Immutable),
         }
+    }
+
+    pub fn with_ansi_mode(mut self, ansi_mode: bool) -> Self {
+        self.ansi_mode = ansi_mode;
+        self
+    }
+
+    pub fn ansi_mode(&self) -> bool {
+        self.ansi_mode
     }
 }
 

@@ -105,6 +105,7 @@ fn is_orderable(data_type: &adt::DataType) -> bool {
         | adt::DataType::LargeListView(field) => is_orderable_field(field),
         adt::DataType::Struct(fields) => fields.iter().all(|field| is_orderable_field(field)),
         adt::DataType::Dictionary(_, value) => is_orderable(value),
+        adt::DataType::RunEndEncoded(_, values) => is_orderable_field(values),
         _ => true,
     }
 }

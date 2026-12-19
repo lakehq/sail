@@ -40,12 +40,13 @@ pub fn py_record_batch_to_rust(
 ) -> Result<RecordBatch> {
     use arrow_pyarrow::FromPyArrow;
 
-    RecordBatch::from_pyarrow_bound(py_batch).map_err(|e| {
+    let batch = RecordBatch::from_pyarrow_bound(py_batch).map_err(|e| {
         DataFusionError::External(Box::new(std::io::Error::other(format!(
             "Failed to convert PyArrow RecordBatch: {}",
             e
         ))))
-    })
+    })?;
+    sail_common_datafusion::array::record_batch::normalize_record_batch_timestamps_to_utc(&batch)
 }
 
 /// Convert a Rust Arrow Schema to a Python PyArrow Schema.
@@ -73,7 +74,9 @@ pub fn py_schema_to_rust(_py: Python<'_>, py_schema: &Bound<'_, PyAny>) -> Resul
         ))))
     })?;
 
-    Ok(Arc::new(schema))
+    Ok(Arc::new(
+        sail_common_datafusion::array::record_batch::normalize_schema_timestamps_to_utc(&schema),
+    ))
 }
 
 /// Convert a Rust Arrow RecordBatch to a Python PyArrow RecordBatch.

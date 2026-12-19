@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -9,17 +10,27 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef}
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::FileSinkConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, TableSource};
-use datafusion::physical_expr::{LexRequirement, Partitioning};
+use datafusion::logical_expr::{
+    Extension, LogicalPlan, LogicalPlanBuilder, ScalarUDF, TableSource,
+};
+use datafusion::physical_expr::expressions::{CastExpr, Column};
+use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_expr::{
+    LexRequirement, OrderingRequirements, Partitioning, PhysicalExpr, ScalarFunctionExpr,
+};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::{Distribution, ExecutionPlan};
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::{Result, Statistics, not_impl_err, plan_err};
+use datafusion_common::{Result, Statistics, not_impl_err, plan_datafusion_err, plan_err};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
 use futures::TryStreamExt;
 use object_store::{ObjectMeta, ObjectStore};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::hive_partition::escape_path_name;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::{
@@ -29,6 +40,10 @@ use sail_common_datafusion::datasource::{
 use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
+use sail_common_datafusion::session::time_zone::session_time_zone;
+use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::ContainerTemporalCast;
 use url::Url;
 use uuid::Uuid;
 
@@ -125,6 +140,16 @@ pub trait ReadFormat: Debug + Send + Sync + 'static {
 
     /// Build a scan configuration for listing reads.
     async fn scan(&self, ctx: &dyn Session, input: ListingScanInput) -> Result<FileScanConfig>;
+
+    /// Build a physical execution plan for listing reads.
+    async fn scan_exec(
+        &self,
+        ctx: &dyn Session,
+        input: ListingScanInput,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let config = self.scan(ctx, input).await?;
+        Ok(DataSourceExec::from_data_source(config))
+    }
 
     /// File-name glob restricting which listed files compose the dataset.
     fn path_glob_filter(&self) -> Option<&str> {
@@ -632,7 +657,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         if !partition_by.is_empty()
             && let Some(zone) = &partition_time_zone
         {
-            sail_common_datafusion::utils::datetime::SparkZone::parse(zone)?;
+            SparkTimeZone::parse(zone).map_err(|e| plan_datafusion_err!("{e}"))?;
         }
         let write_format = T::write(ctx, options)?;
         let overwrite = match mode {
@@ -769,6 +794,323 @@ pub(super) fn nullable_listing_table_schema(
     TableSchema::builder(file_schema)
         .with_table_partition_cols(partition_fields)
         .build()
+}
+
+pub(crate) fn validate_text_format_timezone_option(time_zone: Option<&str>) -> Result<()> {
+    if let Some(tz) = time_zone {
+        SparkTimeZone::parse(tz).map_err(|e| plan_datafusion_err!("{e}"))?;
+    }
+    Ok(())
+}
+
+fn rewrite_text_timezone_field(field: &FieldRef, arrow_tz: Option<&Arc<str>>) -> FieldRef {
+    let new_dt = rewrite_text_timezone_data_type(field.data_type(), arrow_tz);
+    if &new_dt == field.data_type() {
+        Arc::clone(field)
+    } else {
+        Arc::new(field.as_ref().clone().with_data_type(new_dt))
+    }
+}
+
+fn rewrite_text_timezone_data_type(data_type: &DataType, arrow_tz: Option<&Arc<str>>) -> DataType {
+    match data_type {
+        DataType::Timestamp(unit, Some(_)) => match arrow_tz {
+            Some(tz) => DataType::Timestamp(*unit, Some(Arc::clone(tz))),
+            None => DataType::Utf8,
+        },
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| rewrite_text_timezone_field(f, arrow_tz))
+                .collect(),
+        ),
+        DataType::List(f) => DataType::List(rewrite_text_timezone_field(f, arrow_tz)),
+        DataType::LargeList(f) => DataType::LargeList(rewrite_text_timezone_field(f, arrow_tz)),
+        DataType::FixedSizeList(f, size) => {
+            DataType::FixedSizeList(rewrite_text_timezone_field(f, arrow_tz), *size)
+        }
+        DataType::ListView(f) => DataType::ListView(rewrite_text_timezone_field(f, arrow_tz)),
+        DataType::LargeListView(f) => {
+            DataType::LargeListView(rewrite_text_timezone_field(f, arrow_tz))
+        }
+        DataType::Map(entries, sorted) => {
+            DataType::Map(rewrite_text_timezone_field(entries, arrow_tz), *sorted)
+        }
+        DataType::Dictionary(k, v) => DataType::Dictionary(
+            k.clone(),
+            Box::new(rewrite_text_timezone_data_type(v, arrow_tz)),
+        ),
+        DataType::RunEndEncoded(run_ends, values) => DataType::RunEndEncoded(
+            Arc::clone(run_ends),
+            rewrite_text_timezone_field(values, arrow_tz),
+        ),
+        DataType::Union(fields, mode) => DataType::Union(
+            fields
+                .iter()
+                .map(|(id, f)| (id, rewrite_text_timezone_field(f, arrow_tz)))
+                .collect(),
+            *mode,
+        ),
+        other => other.clone(),
+    }
+}
+
+pub(crate) async fn scan_exec_with_text_timezone<R: ReadFormat>(
+    read_format: &R,
+    ctx: &dyn Session,
+    mut input: ListingScanInput,
+    explicit_time_zone: Option<&str>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let effective_tz_id: Arc<str> = Arc::from(
+        explicit_time_zone
+            .or_else(|| session_time_zone(ctx.config_options()))
+            .unwrap_or("UTC"),
+    );
+    let spark_tz =
+        SparkTimeZone::parse(&effective_tz_id).map_err(|e| plan_datafusion_err!("{e}"))?;
+    let arrow_tz = spark_tz
+        .pyarrow_tz_label(&effective_tz_id)
+        .map(|tz| Arc::<str>::from(tz.as_ref()));
+
+    let logical_file_schema = Arc::clone(input.schema.file_schema());
+    let num_file_cols = logical_file_schema.fields().len();
+    let mut physical_file_fields = Vec::with_capacity(num_file_cols);
+    let mut utf8_file_cols = HashSet::new();
+    let mut any_file_col_changed = false;
+
+    for (idx, field) in logical_file_schema.fields().iter().enumerate() {
+        let rewritten = rewrite_text_timezone_field(field, arrow_tz.as_ref());
+        if rewritten.data_type() != field.data_type() {
+            any_file_col_changed = true;
+            if arrow_tz.is_none() {
+                utf8_file_cols.insert(idx);
+            }
+        }
+        physical_file_fields.push(rewritten);
+    }
+
+    if !any_file_col_changed {
+        let config = read_format.scan(ctx, input).await?;
+        return Ok(DataSourceExec::from_data_source(config));
+    }
+
+    if !utf8_file_cols.is_empty() && !input.output_ordering.is_empty() {
+        let uses_utf8_sort_key = input.output_ordering.iter().any(|lex| {
+            lex.iter().any(|sort_expr| {
+                collect_columns(&sort_expr.expr)
+                    .iter()
+                    .any(|col| utf8_file_cols.contains(&col.index()))
+            })
+        });
+        if uses_utf8_sort_key {
+            input.output_ordering.clear();
+        }
+    }
+
+    let logical_table_schema = Arc::clone(input.schema.table_schema());
+    let projected_logical_fields: Vec<(usize, FieldRef)> = match &input.projection {
+        Some(indices) => indices
+            .iter()
+            .map(|&idx| {
+                let field = logical_table_schema
+                    .fields()
+                    .get(idx)
+                    .cloned()
+                    .ok_or_else(|| {
+                        datafusion_common::internal_datafusion_err!(
+                            "projection index {idx} out of bounds for table schema"
+                        )
+                    })?;
+                Ok((idx, field))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => logical_table_schema
+            .fields()
+            .iter()
+            .cloned()
+            .enumerate()
+            .collect(),
+    };
+
+    let partition_cols = input.schema.table_partition_cols().to_vec();
+    let physical_file_schema = Arc::new(Schema::new_with_metadata(
+        physical_file_fields,
+        logical_file_schema.metadata().clone(),
+    ));
+    input.schema = TableSchema::builder(physical_file_schema)
+        .with_table_partition_cols(partition_cols)
+        .build();
+
+    let exec = DataSourceExec::from_data_source(read_format.scan(ctx, input).await?);
+    let exec_schema = exec.schema();
+    if exec_schema.fields().len() != projected_logical_fields.len() {
+        return datafusion_common::internal_err!(
+            "projected scan schema length {} did not match expected {}",
+            exec_schema.fields().len(),
+            projected_logical_fields.len()
+        );
+    }
+
+    let mut proj_exprs = Vec::with_capacity(projected_logical_fields.len());
+    let mut any_projected_changed = false;
+    for (out_idx, (actual_field, (orig_table_idx, target_field))) in exec_schema
+        .fields()
+        .iter()
+        .zip(projected_logical_fields.iter())
+        .enumerate()
+    {
+        let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(actual_field.name(), out_idx));
+        if *orig_table_idx >= num_file_cols || actual_field.data_type() == target_field.data_type()
+        {
+            proj_exprs.push((col_expr, target_field.name().clone()));
+            continue;
+        }
+        any_projected_changed = true;
+        let expr: Arc<dyn PhysicalExpr> = match target_field.data_type() {
+            DataType::Timestamp(target_unit, Some(_)) => {
+                if matches!(actual_field.data_type(), DataType::Timestamp(_, Some(_))) {
+                    Arc::new(CastExpr::new(
+                        col_expr,
+                        target_field.data_type().clone(),
+                        None,
+                    ))
+                } else {
+                    let udf = Timestamp::try_new(Some(Arc::clone(&effective_tz_id)), false, true)?
+                        .with_is_ltz(true)
+                        .with_target_unit(*target_unit);
+                    Arc::new(ScalarFunctionExpr::try_new(
+                        Arc::new(ScalarUDF::from(udf)),
+                        vec![col_expr],
+                        &exec_schema,
+                        Arc::clone(ctx.config().options()),
+                    )?)
+                }
+            }
+            target_dt => {
+                if arrow_tz.is_some()
+                    && datafusion::arrow::compute::can_cast_types(
+                        actual_field.data_type(),
+                        target_dt,
+                    )
+                {
+                    Arc::new(CastExpr::new(col_expr, target_dt.clone(), None))
+                } else {
+                    let udf = ContainerTemporalCast::new(
+                        Arc::clone(target_field),
+                        Some(Arc::clone(&effective_tz_id)),
+                        false,
+                        true,
+                        false,
+                    );
+                    Arc::new(ScalarFunctionExpr::try_new(
+                        Arc::new(ScalarUDF::from(udf)),
+                        vec![col_expr],
+                        &exec_schema,
+                        Arc::clone(ctx.config().options()),
+                    )?)
+                }
+            }
+        };
+        proj_exprs.push((expr, target_field.name().clone()));
+    }
+
+    if !any_projected_changed {
+        return Ok(exec);
+    }
+    Ok(Arc::new(ProjectionExec::try_new(proj_exprs, exec)?))
+}
+
+pub(crate) fn project_sink_with_text_timezone(
+    ctx: &dyn Session,
+    input: &mut ListingSinkInput,
+    explicit_time_zone: Option<&str>,
+) -> Result<()> {
+    let effective_tz_id: Arc<str> = Arc::from(
+        explicit_time_zone
+            .or_else(|| session_time_zone(ctx.config_options()))
+            .unwrap_or("UTC"),
+    );
+    let spark_tz =
+        SparkTimeZone::parse(&effective_tz_id).map_err(|e| plan_datafusion_err!("{e}"))?;
+    let arrow_tz = spark_tz
+        .pyarrow_tz_label(&effective_tz_id)
+        .map(|tz| Arc::<str>::from(tz.as_ref()));
+
+    let input_schema = input.input.schema();
+    let mut proj_exprs = Vec::with_capacity(input_schema.fields().len());
+    let mut any_changed = false;
+
+    for (index, field) in input_schema.fields().iter().enumerate() {
+        let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
+        let is_partition_col = input
+            .sink
+            .table_partition_cols
+            .iter()
+            .any(|(name, _)| name == field.name());
+        if is_partition_col {
+            proj_exprs.push((col_expr, field.name().clone()));
+            continue;
+        }
+        let rewritten_field = rewrite_text_timezone_field(field, arrow_tz.as_ref());
+        if rewritten_field.data_type() == field.data_type() {
+            proj_exprs.push((col_expr, field.name().clone()));
+            continue;
+        }
+        any_changed = true;
+        let expr: Arc<dyn PhysicalExpr> = if arrow_tz.is_some()
+            && datafusion::arrow::compute::can_cast_types(
+                field.data_type(),
+                rewritten_field.data_type(),
+            ) {
+            Arc::new(CastExpr::new(
+                col_expr,
+                rewritten_field.data_type().clone(),
+                None,
+            ))
+        } else if matches!(field.data_type(), DataType::Timestamp(_, Some(_))) {
+            let udf = ToUtf8::new().with_timezone(Some(Arc::clone(&effective_tz_id)));
+            Arc::new(ScalarFunctionExpr::try_new(
+                Arc::new(ScalarUDF::from(udf)),
+                vec![col_expr],
+                &input_schema,
+                Arc::clone(ctx.config().options()),
+            )?)
+        } else {
+            let utf8_target = rewrite_text_timezone_field(field, None);
+            let udf = ContainerTemporalCast::new(
+                utf8_target,
+                Some(Arc::clone(&effective_tz_id)),
+                input.partition_ansi_mode,
+                false,
+                false,
+            );
+            Arc::new(ScalarFunctionExpr::try_new(
+                Arc::new(ScalarUDF::from(udf)),
+                vec![col_expr],
+                &input_schema,
+                Arc::clone(ctx.config().options()),
+            )?)
+        };
+        proj_exprs.push((expr, field.name().clone()));
+    }
+
+    if any_changed {
+        let pre_proj_input = if let Some(sort_order) = input.sort_order.take() {
+            Arc::new(OutputRequirementExec::new(
+                Arc::clone(&input.input),
+                Some(OrderingRequirements::from(sort_order)),
+                Distribution::SinglePartition,
+                None,
+            )) as Arc<dyn ExecutionPlan>
+        } else {
+            Arc::clone(&input.input)
+        };
+        let projected_input: Arc<dyn ExecutionPlan> =
+            Arc::new(ProjectionExec::try_new(proj_exprs, pre_proj_input)?);
+        input.sink.output_schema = projected_input.schema();
+        input.input = projected_input;
+    }
+    Ok(())
 }
 
 // Reconciles a user-specified schema's field names with the physical file schema

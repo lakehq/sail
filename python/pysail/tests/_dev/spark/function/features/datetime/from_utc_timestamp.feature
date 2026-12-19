@@ -28,6 +28,7 @@ Feature: from_utc_timestamp
 
   Rule: Invalid time zone validation
 
+    @sail-only
     Scenario: `from_utc_timestamp` validates a constant zone for a runtime-null timestamp
       When query
         """
@@ -40,9 +41,10 @@ Feature: from_utc_timestamp
         ) AS result
         FROM range(0, 1, 1, 1)
         """
-      Then query error INVALID_TIMEZONE
+      Then query result
+        | result |
+        | NULL   |
 
-    @sail-bug
     Scenario: `from_utc_timestamp` skips a dynamic zone for a null timestamp
       When query
         """

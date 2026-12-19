@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::common::config::ConfigOptions;
 use datafusion::execution::SessionState;
 use datafusion::optimizer::eliminate_join::EliminateJoin;
 use datafusion::optimizer::{OptimizerContext, OptimizerRule};
@@ -323,6 +324,79 @@ pub fn analyze_shared_ctes(
         }
     }
     analyze(plan)
+}
+
+/// Analyzes a stored temporary view plan and any volatile [`CteReference`] definitions
+/// bottom-up in definition order so view schemas and column types are frozen at `CREATE VIEW`
+/// time without losing volatile CTE sharing.
+pub fn analyze_view_plan_with_ctes(
+    plan: LogicalPlan,
+    config: &ConfigOptions,
+) -> Result<LogicalPlan> {
+    fn collect(
+        plan: &LogicalPlan,
+        definitions: &mut BTreeMap<usize, Arc<CteDefinition>>,
+    ) -> Result<()> {
+        plan.apply_with_subqueries(|plan| {
+            if let LogicalPlan::TableScan(scan) = plan
+                && let Some(reference) = CteReference::try_from_scan(scan)
+                && !definitions.contains_key(&reference.definition.index)
+            {
+                definitions.insert(
+                    reference.definition.index,
+                    Arc::clone(&reference.definition),
+                );
+                collect(&reference.definition.resolved, definitions)?;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(())
+    }
+
+    fn rebind(
+        plan: LogicalPlan,
+        renewed: &HashMap<usize, Arc<CteDefinition>>,
+    ) -> Result<LogicalPlan> {
+        if renewed.is_empty() {
+            return Ok(plan);
+        }
+        plan.transform_up_with_subqueries(|plan| match plan {
+            LogicalPlan::TableScan(mut scan) => {
+                if let Some(definition) = CteReference::try_from_scan(&scan)
+                    .and_then(|reference| renewed.get(&reference.definition.index))
+                {
+                    let projected_schema =
+                        definition.projected_schema(scan.projection.as_deref())?;
+                    scan.source = Arc::new(CteReference {
+                        definition: Arc::clone(definition),
+                        body: None,
+                    });
+                    scan.projected_schema = projected_schema;
+                    return Ok(Transformed::yes(LogicalPlan::TableScan(scan)));
+                }
+                Ok(Transformed::no(LogicalPlan::TableScan(scan)))
+            }
+            other => Ok(Transformed::yes(other.recompute_schema()?)),
+        })
+        .data()
+    }
+
+    let mut definitions = BTreeMap::new();
+    collect(&plan, &mut definitions)?;
+    let mut renewed = HashMap::new();
+    for (index, definition) in definitions {
+        let rebound = rebind(definition.resolved.as_ref().clone(), &renewed)?;
+        let analyzed = sail_logical_optimizer::analyze_view_plan(rebound, config)?;
+        let analyzed_def = Arc::new(CteDefinition::new(
+            index,
+            definition.name.clone(),
+            Arc::new(analyzed),
+            definition.volatile,
+        ));
+        renewed.insert(index, analyzed_def);
+    }
+    let rebound = rebind(plan, &renewed)?;
+    sail_logical_optimizer::analyze_view_plan(rebound, config)
 }
 
 /// Returns the plan of a stored view in which the references refer to copies of their

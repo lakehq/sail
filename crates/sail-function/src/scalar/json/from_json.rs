@@ -14,9 +14,7 @@ use datafusion_expr::{
 use datafusion_expr_common::signature::Volatility;
 use datafusion_functions::utils::make_scalar_function;
 use sail_common::spec::{self, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
-use sail_common_datafusion::utils::datetime::{
-    SparkZone, arrow_timezone_label, localize_with_fallback,
-};
+use sail_common_datafusion::utils::datetime::{SparkZone, localize_with_fallback};
 use serde_json::Value;
 
 use crate::scalar::datetime::date::Date;
@@ -1001,7 +999,6 @@ fn parse_timestamp(s: &str, ntz: bool, options: &FromJsonOptions) -> Option<Pars
 /// like "a INT, b DOUBLE" (interpreted as a STRUCT), or a full type string like
 /// "ARRAY<INT>" or "MAP<STRING, INT>".
 fn parse_json_schema(schema: &str, session_timezone: &str) -> Result<DataType> {
-    let session_timezone = &arrow_timezone_label(session_timezone);
     let schema = schema.trim();
 
     // Try parsing as Spark JSON schema format (e.g., {"type":"struct","fields":[...]}).
@@ -1402,13 +1399,13 @@ mod tests {
         let dt = parse_json_schema(r#""timestamp""#, "America/New_York")?;
         assert_eq!(
             dt,
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("America/New_York")))
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
         );
 
         let dt = parse_json_schema(r#""timestamp_ltz""#, "Europe/London")?;
         assert_eq!(
             dt,
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("Europe/London")))
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
         );
         Ok(())
     }

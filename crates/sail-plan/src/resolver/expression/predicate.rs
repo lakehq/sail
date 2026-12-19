@@ -5,17 +5,19 @@ use std::sync::{Arc, LazyLock};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue};
-use datafusion_expr::binary::try_type_union_resolution;
 use datafusion_expr::expr::{BinaryExpr, HigherOrderFunction, InList, Lambda, LambdaVariable};
 use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit};
 use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use sail_common::spec;
-use sail_common_datafusion::metadata::coerce_nested_type;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::metadata::{coerce_nested_type, field_spark_interval_metadata_raw};
+use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_logical_optimizer::type_coercion::{
@@ -34,7 +36,10 @@ static SPARK_IN_ARRAY_TRANSFORM_UDF: LazyLock<Arc<HigherOrderUDF>> =
 
 enum TimestampStringInCoercion {
     ToString,
-    ToTimestamp(Option<Arc<str>>),
+    ToTimestamp {
+        is_ltz: bool,
+        unit: TimeUnit,
+    },
     List {
         null_input_type: DataType,
         element: Box<TimestampStringInCoercion>,
@@ -48,12 +53,12 @@ enum TimestampStringInCoercion {
 
 fn find_timestamp_string_in_coercion(
     data_types: &[DataType],
-    session_timezone: &Arc<str>,
     ansi_mode: bool,
     case_sensitive: bool,
 ) -> Option<TimestampStringInCoercion> {
     let non_null_types = data_types
         .iter()
+        .map(unwrap_dictionary_and_ree)
         .filter(|data_type| !data_type.is_null())
         .cloned()
         .collect::<Vec<_>>();
@@ -72,12 +77,8 @@ fn find_timestamp_string_in_coercion(
                 .iter()
                 .map(|field| field.data_type().clone())
                 .collect::<Vec<_>>();
-            let element = find_timestamp_string_in_coercion(
-                &element_types,
-                session_timezone,
-                ansi_mode,
-                case_sensitive,
-            )?;
+            let element =
+                find_timestamp_string_in_coercion(&element_types, ansi_mode, case_sensitive)?;
             return Some(TimestampStringInCoercion::List {
                 null_input_type: first.clone(),
                 element: Box::new(element),
@@ -111,12 +112,7 @@ fn find_timestamp_string_in_coercion(
                         .iter()
                         .map(|fields| fields[index].data_type().clone())
                         .collect::<Vec<_>>();
-                    find_timestamp_string_in_coercion(
-                        &field_types,
-                        session_timezone,
-                        ansi_mode,
-                        case_sensitive,
-                    )
+                    find_timestamp_string_in_coercion(&field_types, ansi_mode, case_sensitive)
                 })
                 .collect::<Vec<_>>();
             if fields.iter().all(Option::is_none) {
@@ -150,21 +146,28 @@ fn find_timestamp_string_in_coercion(
     }
 
     if !data_types.iter().all(|data_type| {
-        data_type.is_null()
-            || data_type.is_string()
+        let raw = unwrap_dictionary_and_ree(data_type);
+        raw.is_null()
+            || raw.is_string()
             || matches!(
-                data_type,
+                raw,
                 DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
             )
     }) {
         return None;
     }
 
-    let timezone = non_null_types
+    let is_ltz = non_null_types
         .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
-        .then(|| Arc::clone(session_timezone));
-    Some(TimestampStringInCoercion::ToTimestamp(timezone))
+        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))));
+    let unit =
+        non_null_types
+            .iter()
+            .fold(TimeUnit::Microsecond, |acc, data_type| match data_type {
+                DataType::Timestamp(u, _) => acc.max(*u),
+                _ => acc,
+            });
+    Some(TimestampStringInCoercion::ToTimestamp { is_ltz, unit })
 }
 
 fn apply_timestamp_string_in_coercion(
@@ -182,30 +185,39 @@ fn apply_timestamp_string_in_coercion(
 
     match coercion {
         TimestampStringInCoercion::ToString => {
-            if data_type.is_null() {
+            if unwrap_dictionary_and_ree(data_type).is_null() {
                 Ok(cast(expression, DataType::Utf8))
             } else {
                 stringify_non_ansi_expression(expression, data_type, schema, session_timezone)
             }
         }
-        TimestampStringInCoercion::ToTimestamp(timezone) => {
-            let target_type = DataType::Timestamp(TimeUnit::Microsecond, timezone.clone());
-            Ok(match data_type {
-                data_type if data_type.is_string() => {
-                    ScalarUDF::from(Timestamp::try_new(timezone.clone(), ansi_mode, false)?)
-                        .call(vec![expression])
+        TimestampStringInCoercion::ToTimestamp { is_ltz, unit } => {
+            let canonical_tz: Option<Arc<str>> = is_ltz.then(|| Arc::from("UTC"));
+            let target_type = DataType::Timestamp(*unit, canonical_tz);
+            let raw = unwrap_dictionary_and_ree(data_type);
+            Ok(match raw {
+                raw if raw.is_string() || matches!(raw, DataType::Date32 | DataType::Date64) => {
+                    ScalarUDF::from(
+                        Timestamp::try_new(Some(Arc::clone(session_timezone)), ansi_mode, false)?
+                            .with_is_ltz(*is_ltz)
+                            .with_target_unit(*unit),
+                    )
+                    .call(vec![expression])
                 }
-                DataType::Null => cast(expression, target_type),
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None)
-                    if timezone.is_some() =>
-                {
-                    let string = ScalarUDF::from(ToUtf8::new()).call(vec![expression]);
-                    ScalarUDF::from(Timestamp::try_new(timezone.clone(), ansi_mode, false)?)
-                        .call(vec![string])
+                DataType::Timestamp(src_unit, None) if *is_ltz => {
+                    let unwrapped = if data_type == raw {
+                        expression
+                    } else {
+                        cast(expression, raw.clone())
+                    };
+                    let ltz = cast_timestamp_ntz_to_ltz(unwrapped, session_timezone, false);
+                    if src_unit == unit {
+                        ltz
+                    } else {
+                        cast(ltz, target_type)
+                    }
                 }
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
-                    cast(expression, target_type)
-                }
+                DataType::Null | DataType::Timestamp(_, _) => cast(expression, target_type),
                 _ => expression,
             })
         }
@@ -320,8 +332,9 @@ fn timestamp_string_coercion_requires_rewrite(
 ) -> bool {
     match coercion {
         TimestampStringInCoercion::ToString => !is_string_type(data_type),
-        TimestampStringInCoercion::ToTimestamp(timezone) => {
-            data_type != &DataType::Timestamp(TimeUnit::Microsecond, timezone.clone())
+        TimestampStringInCoercion::ToTimestamp { is_ltz, unit } => {
+            let canonical_tz: Option<Arc<str>> = is_ltz.then(|| Arc::from("UTC"));
+            data_type != &DataType::Timestamp(*unit, canonical_tz)
         }
         TimestampStringInCoercion::List { element, .. } => {
             data_type.is_null()
@@ -413,7 +426,6 @@ pub(super) fn coerce_comparison_predicate(
 
             let Some(coercion) = find_timestamp_string_in_coercion(
                 &data_types,
-                &config.session_timezone,
                 config.ansi_mode,
                 config.case_sensitive,
             ) else {
@@ -906,16 +918,40 @@ fn coerce_comparison_pair(
         }
     }
 
-    if let Some(timezone) = timestamp_parse_timezone_for_type(&left_type, &config.session_timezone)
+    if let Some((is_ltz, target_unit)) = timestamp_parse_target_for_type(&left_type)
         && is_string_type(&right_type)
     {
-        let right = coerce_string_to_timestamp(right, timezone, config.ansi_mode)?;
+        let expected_left = DataType::Timestamp(target_unit, is_ltz.then(|| Arc::from("UTC")));
+        let left = if left_type == expected_left {
+            left
+        } else {
+            cast(left, expected_left)
+        };
+        let right = coerce_string_to_timestamp(
+            right,
+            &config.session_timezone,
+            is_ltz,
+            target_unit,
+            config.ansi_mode,
+        )?;
         return Ok((left, right));
     }
-    if let Some(timezone) = timestamp_parse_timezone_for_type(&right_type, &config.session_timezone)
+    if let Some((is_ltz, target_unit)) = timestamp_parse_target_for_type(&right_type)
         && is_string_type(&left_type)
     {
-        let left = coerce_string_to_timestamp(left, timezone, config.ansi_mode)?;
+        let left = coerce_string_to_timestamp(
+            left,
+            &config.session_timezone,
+            is_ltz,
+            target_unit,
+            config.ansi_mode,
+        )?;
+        let expected_right = DataType::Timestamp(target_unit, is_ltz.then(|| Arc::from("UTC")));
+        let right = if right_type == expected_right {
+            right
+        } else {
+            cast(right, expected_right)
+        };
         return Ok((left, right));
     }
     Ok((left, right))
@@ -923,10 +959,16 @@ fn coerce_comparison_pair(
 
 fn coerce_string_to_timestamp(
     expression: expr::Expr,
-    timezone: Option<Arc<str>>,
+    session_timezone: &Arc<str>,
+    is_ltz: bool,
+    target_unit: TimeUnit,
     ansi_mode: bool,
 ) -> DataFusionResult<expr::Expr> {
-    let function = ScalarUDF::from(Timestamp::try_new(timezone, ansi_mode, false)?);
+    let function = ScalarUDF::from(
+        Timestamp::try_new(Some(Arc::clone(session_timezone)), ansi_mode, false)?
+            .with_is_ltz(is_ltz)
+            .with_target_unit(target_unit),
+    );
     Ok(function.call(vec![expression]))
 }
 
@@ -936,17 +978,23 @@ fn stringify_non_ansi_expression(
     schema: &DFSchemaRef,
     session_timezone: &Arc<str>,
 ) -> DataFusionResult<expr::Expr> {
-    if is_string_type(data_type) || data_type == &DataType::Null {
+    let raw = unwrap_dictionary_and_ree(data_type);
+    if raw.is_string() || raw == &DataType::Null {
         return Ok(expression);
     }
     if let Some(interval) = spark_interval_metadata_for_expression(&expression, schema)? {
         let metadata = interval
             .to_json()
             .map_err(|error| datafusion_common::DataFusionError::Plan(error.to_string()))?;
-        return Ok(ScalarUDF::from(ToUtf8::new()).call(vec![expression, lit(metadata)]));
+        return Ok(ScalarUDF::from(
+            ToUtf8::new().with_timezone(Some(Arc::clone(session_timezone))),
+        )
+        .call(vec![expression, lit(metadata)]));
     }
-    let expression = localize_timestamp_for_string(expression, data_type, session_timezone);
-    Ok(ScalarUDF::from(ToUtf8::new()).call(vec![expression]))
+    Ok(
+        ScalarUDF::from(ToUtf8::new().with_timezone(Some(Arc::clone(session_timezone))))
+            .call(vec![expression]),
+    )
 }
 
 pub(in crate::resolver) fn spark_interval_metadata_for_expression(
@@ -954,21 +1002,21 @@ pub(in crate::resolver) fn spark_interval_metadata_for_expression(
     schema: &DFSchemaRef,
 ) -> DataFusionResult<Option<spec::SparkIntervalMetadata>> {
     let field = expression.to_field(schema.as_ref())?.1;
+    let raw_type = unwrap_dictionary_and_ree(field.data_type()).clone();
     if !matches!(
-        field.data_type(),
-        DataType::Duration(TimeUnit::Microsecond) | DataType::Interval(IntervalUnit::YearMonth)
+        raw_type,
+        DataType::Duration(_) | DataType::Interval(IntervalUnit::YearMonth)
     ) {
         return Ok(None);
     }
 
-    let interval_type = field.data_type().clone();
     let mut combined = None::<spec::SparkIntervalMetadata>;
     expression.apply(|candidate| {
         let field = candidate.to_field(schema.as_ref())?.1;
-        if field.data_type() != &interval_type {
+        if unwrap_dictionary_and_ree(field.data_type()) != &raw_type {
             return Ok(TreeNodeRecursion::Jump);
         }
-        let Some(value) = field.metadata().get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY) else {
+        let Some(value) = field_spark_interval_metadata_raw(&field) else {
             return Ok(TreeNodeRecursion::Continue);
         };
         let candidate = spec::SparkIntervalMetadata::from_json(value)
@@ -986,30 +1034,16 @@ pub(in crate::resolver) fn spark_interval_metadata_for_expression(
     Ok(combined)
 }
 
-fn localize_timestamp_for_string(
-    expression: expr::Expr,
-    data_type: &DataType,
-    session_timezone: &Arc<str>,
-) -> expr::Expr {
-    match data_type {
-        DataType::Timestamp(unit, Some(_)) => cast(
-            expression,
-            DataType::Timestamp(*unit, Some(Arc::clone(session_timezone))),
-        ),
-        _ => expression,
-    }
-}
-
 fn non_ansi_in_string_promotable(data_type: &DataType) -> bool {
-    data_type.is_null()
-        || data_type.is_numeric()
-        || data_type.is_string()
-        || (data_type.is_temporal()
-            && !matches!(data_type, DataType::Interval(IntervalUnit::MonthDayNano)))
+    let raw = unwrap_dictionary_and_ree(data_type);
+    raw.is_null()
+        || raw.is_numeric()
+        || raw.is_string()
+        || (raw.is_temporal() && !matches!(raw, DataType::Interval(IntervalUnit::MonthDayNano)))
 }
 
 fn is_string_type(data_type: &DataType) -> bool {
-    data_type.is_string()
+    unwrap_dictionary_and_ree(data_type).is_string()
 }
 
 /// Coerces an IN-subquery pair whose right-hand expression belongs to a separate logical plan.
@@ -1058,7 +1092,6 @@ pub(super) fn coerce_in_subquery_pair(
         };
     let Some(coercion) = find_timestamp_string_in_coercion(
         &[left_type.clone(), right_type.clone()],
-        &config.session_timezone,
         config.ansi_mode,
         config.case_sensitive,
     ) else {
@@ -1097,20 +1130,16 @@ pub(super) fn coerce_in_subquery_pair(
     Ok((left, right, left_changed, right_changed))
 }
 
-fn timestamp_parse_timezone_for_type(
-    data_type: &DataType,
-    session_timezone: &Arc<str>,
-) -> Option<Option<Arc<str>>> {
-    match data_type {
-        DataType::Timestamp(_, Some(_)) => Some(Some(Arc::clone(session_timezone))),
-        DataType::Timestamp(_, None) => Some(None),
+fn timestamp_parse_target_for_type(data_type: &DataType) -> Option<(bool, TimeUnit)> {
+    match unwrap_dictionary_and_ree(data_type) {
+        DataType::Timestamp(unit, tz) => Some((tz.is_some(), (*unit).max(TimeUnit::Microsecond))),
         _ => None,
     }
 }
 
 fn is_date_or_timestamp_ltz(data_type: &DataType) -> bool {
     matches!(
-        data_type,
+        unwrap_dictionary_and_ree(data_type),
         DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, Some(_))
     )
 }

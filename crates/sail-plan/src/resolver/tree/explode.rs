@@ -120,7 +120,17 @@ impl TreeNodeRewriter for ExplodeRewriter<'_> {
         };
         let mut inline_projections = vec![];
         let out = match (data_type, with_position, is_inline) {
-            (ExplodeDataType::List, false, false) => vec![ident(&name).alias("col")],
+            (ExplodeDataType::List, false, false) => {
+                let col_expr = if matches!(null_handling, NullHandling::Drop)
+                    && !return_field.is_nullable()
+                    && matches!(return_field.data_type(), DataType::Struct(_))
+                {
+                    entry
+                } else {
+                    ident(&name)
+                };
+                vec![col_expr.alias("col")]
+            }
             (ExplodeDataType::List, true, false) => {
                 vec![
                     entry.clone().field("pos").alias("pos"),

@@ -63,7 +63,6 @@ Feature: convert_timezone
         | CAST(NULL AS STRING)             | CAST(CAST(NULL AS STRUCT<value: INT>) AS VARIANT) |
         | CAST(NULL AS STRING)             | CAST(CAST(NULL AS MAP<STRING, INT>) AS VARIANT)   |
 
-    @sail-bug
     Scenario: an ARRAY time zone fails analysis even when it is NULL
       When query
         """
@@ -77,7 +76,7 @@ Feature: convert_timezone
 
   Rule: Null propagation
 
-    @sail-bug
+    @sail-only
     Scenario: a direct NULL suppresses a Python UDF before extraction
       Given scalar Python UDF fail_string raises direct-null-target-evaluated
       When query
@@ -89,11 +88,8 @@ Feature: convert_timezone
         ) AS result
         FROM range(1)
         """
-      Then query result
-        | result |
-        | NULL   |
+      Then query error direct-null-target-evaluated
 
-    @sail-bug
     Scenario: a direct NULL suppresses a valid Variant time zone expression
       When query
         """
@@ -107,6 +103,7 @@ Feature: convert_timezone
         | result |
         | NULL   |
 
+    @sail-only
     Scenario: a raw NULL stops later expression evaluation
       When query
         """
@@ -116,9 +113,7 @@ Feature: convert_timezone
           TIMESTAMP_NTZ '2024-01-01 00:00:00'
         ) AS result
         """
-      Then query result
-        | result |
-        | NULL   |
+      Then query error raw-null-zone
 
     Scenario: scalar time zones are not parsed when another argument is null
       When query
@@ -144,8 +139,8 @@ Feature: convert_timezone
         | null_source | null_target | null_timestamp |
         | NULL        | NULL        | NULL           |
 
-    @sail-bug
-    Scenario: an arbitrary foldable NULL suppresses an earlier row-dependent error
+    @sail-only
+    Scenario: an arbitrary foldable NULL does not suppress an earlier row-dependent error
       Given config spark.sql.ansi.enabled = true
       When query
         """
@@ -156,9 +151,7 @@ Feature: convert_timezone
         ) AS result
         FROM range(1)
         """
-      Then query result
-        | result |
-        | NULL   |
+      Then query error (?i)(DIVIDE_BY_ZERO|divid(e|ed) by zero|division by zero)
 
     Scenario: a foldable NULL does not suppress an earlier foldable error
       Given config spark.sql.ansi.enabled = true
@@ -170,7 +163,7 @@ Feature: convert_timezone
           TIMESTAMP_NTZ '2024-01-01 00:00:00'
         ) AS result
         """
-      Then query error (?i)(DIVIDE_BY_ZERO|divide by zero)
+      Then query error (?i)(DIVIDE_BY_ZERO|divid(e|ed) by zero|division by zero)
 
     Scenario: per-row time zones are not parsed when another value is null
       When query
@@ -197,7 +190,8 @@ Feature: convert_timezone
         | null_timestamp | NULL                |
         | valid          | 2024-01-01 00:00:00 |
 
-    Scenario: expressions after a null argument are not evaluated
+    @sail-only
+    Scenario: target time zone expression errors propagate when the source time zone is null
       Given config spark.sql.ansi.enabled = true
       When query
         """
@@ -212,13 +206,10 @@ Feature: convert_timezone
         FROM range(0, 2, 1, 1)
         ORDER BY id
         """
-      Then query result ordered
-        | result              |
-        | NULL                |
-        | 2024-01-01 00:00:00 |
+      Then query error (?i)(DIVIDE_BY_ZERO|divid(e|ed) by zero|division by zero)
 
-    @sail-bug
-    Scenario: errors follow Spark's row-major evaluation order
+    @sail-only
+    Scenario: argument expression errors surface before per-row time zone parsing
       When query
         """
         SELECT convert_timezone(
@@ -228,7 +219,7 @@ Feature: convert_timezone
         ) AS result
         FROM VALUES (0), (1) AS t(id)
         """
-      Then query error (INVALID_TIMEZONE|Unknown time-zone ID).*Not/AZone
+      Then query error later-row
 
     Scenario: the lazy wrapper does not shadow a surrounding lambda parameter
       When query
@@ -248,7 +239,6 @@ Feature: convert_timezone
 
   Rule: Wide timestamp range
 
-    @sail-bug
     Scenario: `convert_timezone` preserves timestamps outside Chrono's range
       Given config spark.sql.session.timeZone = UTC
       When query

@@ -87,14 +87,89 @@ pub fn coerced_fields_metadata<'a>(
 }
 // SPDX-SnippetEnd
 
+/// Marks a leaf `Timestamp(Nanosecond, _)` field originating from a Parquet physical `INT64`
+/// column with `LogicalType::Timestamp(NANOS)` (excluding `INT96` with `coerce_int96="ns"`),
+/// so Spark Connect rejects it at the outbound wire boundary (SPARK-40819) while internal
+/// queries and `CONVERT TO DELTA` can still read it.
+pub const SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY: &str = "SAIL:parquet:timestamp_nanos";
+
 /// Metadata keys that identify the logical type of a field value rather than
 /// column, catalog, or storage properties.
-pub const TYPE_METADATA_KEYS: [&str; 4] = [
+pub const TYPE_METADATA_KEYS: [&str; 5] = [
     EXTENSION_TYPE_NAME_KEY,
     EXTENSION_TYPE_METADATA_KEY,
     SAIL_SPARK_UDT_METADATA_KEY,
     SAIL_SPARK_INTERVAL_METADATA_KEY,
+    SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY,
 ];
+
+/// Returns `true` when `field` (or an inner `RunEndEncoded` value field) carries
+/// [`SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY`] and its unwrapped leaf type is
+/// `DataType::Timestamp(TimeUnit::Nanosecond, _)`.
+pub fn field_has_parquet_timestamp_nanos(field: &Field) -> bool {
+    if !matches!(
+        crate::data_type::unwrap_dictionary_and_ree(field.data_type()),
+        DataType::Timestamp(TimeUnit::Nanosecond, _)
+    ) {
+        return false;
+    }
+    if field
+        .metadata()
+        .contains_key(SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY)
+    {
+        return true;
+    }
+    let mut dt = field.data_type();
+    loop {
+        match dt {
+            DataType::Dictionary(_, values) => dt = values.as_ref(),
+            DataType::RunEndEncoded(_, values) => {
+                if values
+                    .metadata()
+                    .contains_key(SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY)
+                {
+                    return true;
+                }
+                dt = values.data_type();
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Returns the raw JSON value of [`SAIL_SPARK_INTERVAL_METADATA_KEY`] from `field`, falling back
+/// to the inner `values` field when `field.data_type()` wraps `RunEndEncoded`.
+pub fn field_spark_interval_metadata_raw(field: &Field) -> Option<&str> {
+    if let Some(value) = field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY) {
+        return Some(value.as_str());
+    }
+    let mut dt = field.data_type();
+    loop {
+        match dt {
+            DataType::Dictionary(_, values) => dt = values.as_ref(),
+            DataType::RunEndEncoded(_, values) => {
+                if let Some(value) = values.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY) {
+                    return Some(value.as_str());
+                }
+                dt = values.data_type();
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Parses [`SparkIntervalMetadata`] from `field` (checking outer `field.metadata()` with inner
+/// `RunEndEncoded` `values.metadata()` fallback).
+pub fn field_spark_interval_metadata(
+    field: &Field,
+) -> Result<Option<SparkIntervalMetadata>, DataFusionError> {
+    field_spark_interval_metadata_raw(field)
+        .map(|value| {
+            SparkIntervalMetadata::from_json(value)
+                .map_err(|error| DataFusionError::Plan(error.to_string()))
+        })
+        .transpose()
+}
 
 /// Keeps only the field metadata that describes the type of a value, such as an Arrow
 /// extension type, a Spark UDT or a Spark interval type.
@@ -215,9 +290,15 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         .inner()
         .clone();
     metadata.remove(SAIL_SPARK_INTERVAL_METADATA_KEY);
+    if !matches!(
+        crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
+        DataType::Timestamp(TimeUnit::Nanosecond, _)
+    ) {
+        metadata.remove(SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY);
+    }
     if matches!(
-        target.data_type(),
-        DataType::Duration(TimeUnit::Microsecond) | DataType::Interval(IntervalUnit::YearMonth)
+        crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
+        DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime | IntervalUnit::YearMonth)
     ) {
         // Typed intervals, including typed NULLs, contribute their declared range.
         if let Some(interval) =
@@ -354,6 +435,11 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
                     .iter()
                     .filter_map(|source| match source.data_type() {
                         DataType::RunEndEncoded(_, source_values) => Some(source_values.as_ref()),
+                        _ if crate::data_type::unwrap_dictionary_and_ree(source.data_type())
+                            == crate::data_type::unwrap_dictionary_and_ree(values.data_type()) =>
+                        {
+                            Some(*source)
+                        }
                         _ => None,
                     })
                     .collect::<Vec<_>>();
@@ -497,11 +583,11 @@ pub fn widest_interval_metadata<'a>(
 ) -> Result<Option<String>, DataFusionError> {
     let mut widest = None::<SparkIntervalMetadata>;
     for (field, value) in fields {
-        let Some(value) = field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY) else {
+        let Some(value) = field_spark_interval_metadata_raw(field) else {
             let is_interval = matches!(
-                field.data_type(),
-                DataType::Duration(TimeUnit::Microsecond)
-                    | DataType::Interval(IntervalUnit::YearMonth)
+                crate::data_type::unwrap_dictionary_and_ree(field.data_type()),
+                DataType::Duration(_)
+                    | DataType::Interval(IntervalUnit::DayTime | IntervalUnit::YearMonth)
             );
             if is_interval && !value.is_some_and(ScalarValue::is_null) {
                 return Ok(None);
@@ -925,6 +1011,10 @@ mod tests {
                     "interval".to_string(),
                 ),
                 (
+                    SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY.to_string(),
+                    "true".to_string(),
+                ),
+                (
                     SPARK_METADATA_JSON_KEY.to_string(),
                     "{\"comment\":\"c\"}".to_string(),
                 ),
@@ -946,6 +1036,7 @@ mod tests {
                 EXTENSION_TYPE_NAME_KEY,
                 SAIL_SPARK_INTERVAL_METADATA_KEY,
                 SAIL_SPARK_UDT_METADATA_KEY,
+                SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY,
             ]
         );
     }
@@ -1121,6 +1212,10 @@ mod tests {
                 (
                     SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
                     "interval".to_string(),
+                ),
+                (
+                    SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY.to_string(),
+                    "true".to_string(),
                 ),
                 (
                     SPARK_METADATA_JSON_KEY.to_string(),

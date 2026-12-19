@@ -249,6 +249,8 @@ message HigherOrderUdfExprNode {
 }
 
 message HigherOrderUdf {
+  reserved 8;
+  reserved "convert_tz_lazy";
   oneof HigherOrderUdfKind {
     SparkArrayFilterUdf filter = 1;
     SparkArrayTransformUdf transform = 2;
@@ -257,7 +259,6 @@ message HigherOrderUdf {
     SparkArrayAggregateUdf aggregate = 5;
     SparkArraySortUdf sort = 6;
     SparkSequenceUdf spark_sequence_lazy = 7;
-    ConvertTzUdf convert_tz_lazy = 8;
     SparkMapFilterUdf map_filter = 9;
     SparkRegexpInstrUdf regexp_instr = 10;
     SparkTransformValuesUdf transform_values = 11;
@@ -380,6 +381,30 @@ message ExtendedScalarUdf {
     SparkToJsonUdf spark_to_json = 44;
     SparkToJsonUdf variant_to_json = 45;
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
+    SparkDatePartUdf spark_date_part = 47;
+    SparkDateTruncUdf spark_date_trunc = 48;
+    SparkTimestampRangeOrderUdf spark_timestamp_range_order = 49;
+    SparkTimestampUnitDownscaleUdf spark_timestamp_unit_downscale = 50;
+    SparkContainerTemporalCastUdf spark_container_temporal_cast = 53;
+    SparkTimestampToNumericUdf spark_timestamp_to_numeric = 110;
+    SparkTimeToNumericUdf spark_time_to_numeric = 111;
+    SparkTimeToTimestampUdf spark_time_to_timestamp = 112;
+    SparkDateAddCalendarIntervalUdf spark_date_add_calendar_interval = 113;
+    SparkIntervalMathUdf spark_interval_math = 114;
+    SparkCurrentDateUdf spark_current_date = 120;
+    SparkCurrentTimeUdf spark_current_time = 121;
+    SparkLocalTimestampUdf spark_local_timestamp = 122;
+    SparkFromUnixTimeUdf spark_from_unix_time = 123;
+    SparkEpochTimeUdf spark_epoch_time = 124;
+    SparkTruncDateUdf spark_trunc_date = 130;
+    SparkMakeDateUdf spark_make_date = 131;
+    SparkMakeTimestampUdf spark_make_timestamp = 132;
+    SparkMakeIntervalUdf spark_make_interval = 133;
+    SparkMakeDtIntervalUdf spark_make_dt_interval = 134;
+    SparkMakeYmIntervalUdf spark_make_ym_interval = 135;
+    SparkTimestampDiffUdf spark_timestamp_diff = 136;
+    SparkDateArithmeticUdf spark_date_arithmetic = 137;
+    SparkMonthsBetweenUdf spark_months_between = 138;
   }
 }
 
@@ -491,6 +516,7 @@ message SparkFromXmlUdf {
 message SparkUnixTimestampUdf {
   string session_timezone = 1;
   bool ansi_mode = 2;
+  bool force_nullable = 3;
 }
 
 message SparkSequenceUdf {
@@ -542,14 +568,30 @@ message TimestampNowUdf {
   string time_unit = 2;
 }
 
+enum NumericTimestampMode {
+  NUMERIC_TIMESTAMP_MODE_ANSI = 0;
+  NUMERIC_TIMESTAMP_MODE_LEGACY = 1;
+  NUMERIC_TIMESTAMP_MODE_TRY_CAST = 2;
+}
+
 message SparkTimestampUdf {
   optional string timezone = 1;
   bool is_try = 2;
   bool ansi_mode = 3;
+  optional int32 current_date_days = 4;
+  bool force_nullable = 5;
+  NumericTimestampMode numeric_mode = 6;
+  bool null_on_overflow = 7;
+  bool is_ltz = 8;
+  uint32 target_unit = 9;
 }
 
 message SparkDateUdf {
   bool is_try = 1;
+  optional string timezone = 2;
+  bool ansi_mode = 3;
+  bool force_nullable = 4;
+  bool null_on_overflow = 5;
 }
 
 message SparkVariantGetUdf {
@@ -622,6 +664,10 @@ message SparkToCsvUdf {
 
 message SparkTimeUdf {
   bool is_try = 1;
+  optional string timezone = 2;
+  bool ansi_mode = 3;
+  uint32 precision = 4;
+  bool is_cast = 5;
 }
 
 message SparkFromJsonUdf {
@@ -647,10 +693,135 @@ enum ConvertTzMode {
 }
 
 message ConvertTzUdf {
-  bool classic = 1;
-  bool null_short_circuit = 2;
+  reserved 1, 2, 4;
+  reserved "classic", "null_short_circuit", "output_timezone";
   ConvertTzMode mode = 3;
-  optional string output_timezone = 4;
+  bool output_ltz = 5;
+  optional string fixed_source_tz = 6;
+  optional string fixed_target_tz = 7;
+}
+
+message SparkDatePartUdf {
+  optional string timezone = 1;
+  optional string interval_qualifier = 2;
+  bool integer_seconds = 3;
+}
+
+message SparkDateTruncUdf {
+  optional string timezone = 1;
+}
+
+message SparkTimestampRangeOrderUdf {
+  optional string timezone = 1;
+}
+
+message SparkTimestampUnitDownscaleUdf {
+  uint32 target_unit = 1;
+  bool is_ltz = 2;
+}
+
+message SparkContainerTemporalCastUdf {
+  bytes target = 1;
+  optional string timezone = 2;
+  bool ansi_mode = 3;
+  bool is_try = 4;
+  bool null_on_overflow = 5;
+  optional int32 current_date_days = 6;
+}
+
+message SparkTimestampToNumericUdf {
+  bytes target_type = 1;
+  bool ansi_mode = 2;
+  bool is_try = 3;
+}
+
+message SparkTimeToNumericUdf {
+  bytes target_type = 1;
+  bool ansi_mode = 2;
+  bool is_try = 3;
+}
+
+message SparkTimeToTimestampUdf {
+  optional string timezone = 1;
+  bool is_ltz = 2;
+  uint32 precision = 3;
+  optional int32 current_date_days = 4;
+}
+
+message SparkDateAddCalendarIntervalUdf {
+  string session_timezone = 1;
+  bool ansi_mode = 2;
+  bool is_try = 3;
+  bool negated = 4;
+}
+
+message SparkIntervalMathUdf {
+  uint32 op = 1;
+  bool ansi_mode = 2;
+  bool is_try = 3;
+  optional string qualifier = 4;
+}
+
+message SparkCurrentDateUdf {
+  string session_timezone = 1;
+}
+
+message SparkCurrentTimeUdf {
+  string session_timezone = 1;
+  uint32 precision = 2;
+}
+
+message SparkLocalTimestampUdf {
+  string session_timezone = 1;
+  uint32 precision = 2;
+}
+
+message SparkFromUnixTimeUdf {
+  string session_timezone = 1;
+}
+
+message SparkEpochTimeUdf {
+  uint32 op = 1;
+  bool ansi_mode = 2;
+}
+
+message SparkTruncDateUdf {}
+
+message SparkMakeDateUdf {
+  bool ansi_mode = 1;
+}
+
+message SparkMakeTimestampUdf {
+  optional string timezone = 1;
+  bool is_ltz = 2;
+  bool ansi_mode = 3;
+  bool is_try = 4;
+}
+
+message SparkMakeIntervalUdf {
+  bool ansi_mode = 1;
+  bool is_try = 2;
+}
+
+message SparkMakeDtIntervalUdf {
+  bool ansi_mode = 1;
+}
+
+message SparkMakeYmIntervalUdf {
+  bool ansi_mode = 1;
+}
+
+message SparkTimestampDiffUdf {
+  string session_timezone = 1;
+}
+
+message SparkDateArithmeticUdf {
+  uint32 op = 1;
+  bool ansi_mode = 2;
+}
+
+message SparkMonthsBetweenUdf {
+  string session_timezone = 1;
 }
 
 message StandardUdaf {}
@@ -767,6 +938,7 @@ message PySparkUdfConfig {
   bool binary_as_bytes = 9;
   bool python_udf_pandas_prefer_int_extension_dtype = 10;
   bool arrow_use_large_var_types = 11;
+  optional string pandas_fallback_timezone = 12;
 }
 
 message EquivalenceProperties {

@@ -17,8 +17,7 @@ Feature: trunc with an argument coming from a column
         | result     |
         | 2009-02-01 |
 
-    # Sail rejects the column: Sail errors: Granularity of `date_trunc` must be non-null scalar Utf8
-    @function(columnargs) @sail-bug
+    @function(columnargs)
     Scenario Outline: Trunc: <case>
       When query
         """
@@ -37,7 +36,6 @@ Feature: trunc with an argument coming from a column
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null date literal yields a date
       When query
         """
@@ -49,7 +47,6 @@ Feature: trunc with an argument coming from a column
          |-- result: date (nullable = true)
         """
 
-    @sail-bug
     Scenario: a non-null date column yields a date
       When query
         """

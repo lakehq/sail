@@ -789,11 +789,8 @@ mod tests {
             Self {
                 signature: Signature::nullary(Volatility::Stable),
                 batch_size: options.execution.batch_size.into(),
-                time_zone: options
-                    .execution
-                    .time_zone
-                    .as_ref()
-                    .map(ToString::to_string),
+                time_zone: sail_common_datafusion::session::time_zone::session_time_zone(options)
+                    .map(str::to_owned),
                 binary_as_string: options.execution.parquet.binary_as_string,
             }
         }
@@ -874,12 +871,15 @@ mod tests {
     }
 
     /// Setting the session time zone rebuilds the scalar functions that depend on the session
-    /// options, as DataFusion's SET does, so that they see the new DataFusion time zone.
+    /// options, as DataFusion's SET does, so that they see the new Spark session time zone.
     #[test]
     fn test_set_of_the_session_time_zone_updates_config_dependent_functions() -> SparkResult<()> {
         let ctx = test_context(false)?;
         register_config_func(&ctx);
-        let before = native_value(&ctx, DATAFUSION_TIME_ZONE_KEY);
+        let before = sail_common_datafusion::session::time_zone::session_time_zone(
+            ctx.state_ref().read().config_options(),
+        )
+        .map(str::to_owned);
         assert_eq!(
             config_func(&ctx).map(|function| function.time_zone),
             Some(before.clone())
@@ -891,7 +891,10 @@ mod tests {
                 value: Some("+05:00".to_string()),
             }],
         )?;
-        let after = native_value(&ctx, DATAFUSION_TIME_ZONE_KEY);
+        let after = sail_common_datafusion::session::time_zone::session_time_zone(
+            ctx.state_ref().read().config_options(),
+        )
+        .map(str::to_owned);
         assert_ne!(after, before);
         assert_eq!(
             config_func(&ctx).map(|function| function.time_zone),

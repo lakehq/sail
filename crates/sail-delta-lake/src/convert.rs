@@ -716,12 +716,9 @@ pub(crate) async fn prepare(
     }
 
     // Read Parquet footers concurrently to extract Arrow schemas and file statistics.
-    let session_tz: Arc<str> =
-        Arc::from(session_time_zone(ctx.session_config().options()).unwrap_or("UTC"));
     let loaded: Vec<LoadedParquetFile> = futures::stream::iter(discovered)
         .map(|file| {
             let store = Arc::clone(&store);
-            let session_tz = Arc::clone(&session_tz);
             async move {
                 let mut reader = ObjectStoreParquetReader::new(
                     store,
@@ -738,7 +735,7 @@ pub(crate) async fn prepare(
                                 file.relative_path
                             ))
                         })?;
-                let arrow_schema = infer_parquet_file_schema(&arrow_metadata, &session_tz)?;
+                let arrow_schema = infer_parquet_file_schema(&arrow_metadata)?;
                 reject_unsupported_schema(&arrow_schema)?;
                 let arrow_schema = normalize_timestamp_schema(&arrow_schema);
                 Ok::<_, DataFusionError>(LoadedParquetFile {

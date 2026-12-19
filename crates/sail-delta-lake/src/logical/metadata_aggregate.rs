@@ -289,18 +289,26 @@ fn rewrite_metadata_grouping(
         let Some(indices) = metadata_file_indices(scan, source, session)? else {
             return Ok(None);
         };
+        let session_tz = sail_common_datafusion::session::time_zone::session_spark_time_zone(
+            session.config_options(),
+        );
         let metadata = if indices.len() == source.snapshot().adds().len() {
-            source
-                .snapshot()
-                .grouped_count_metadata(&group_columns, MAX_METADATA_GROUPS)
+            source.snapshot().grouped_count_metadata_with_timezone(
+                &group_columns,
+                MAX_METADATA_GROUPS,
+                &session_tz,
+            )
         } else {
             let adds = indices
                 .iter()
                 .map(|&index| source.snapshot().adds()[index].clone())
                 .collect::<Vec<_>>();
-            source
-                .snapshot()
-                .summarize_metadata_files(&adds, &group_columns, MAX_METADATA_GROUPS)
+            source.snapshot().summarize_metadata_files_with_timezone(
+                &adds,
+                &group_columns,
+                MAX_METADATA_GROUPS,
+                &session_tz,
+            )
         };
         let Some(metadata) = metadata else {
             return Ok(None);

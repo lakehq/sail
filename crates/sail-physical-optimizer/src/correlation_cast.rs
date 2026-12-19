@@ -14,6 +14,7 @@ use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::{ExecutionPlan, Partitioning, PlanProperties};
 use sail_common::utils::datetime::is_fixed_zero_offset_timezone;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 use sail_function::scalar::correlation_cast::CorrelationCast;
 
 /// Specialize correlation casts after native statistics have guided join selection.
@@ -56,6 +57,7 @@ fn rewrite_projection(
         return Ok(Transformed::no(plan));
     }
     let schema = projection.input().schema();
+    let session_is_utc = session_spark_time_zone(config).is_fixed_zero_offset();
     let mut changed = false;
     let expressions = projection
         .expr()
@@ -82,7 +84,8 @@ fn rewrite_projection(
             let from = cast.expr().data_type(&schema)?;
             let utc_unit = match cast.cast_type() {
                 DataType::Timestamp(unit, Some(zone))
-                    if is_fixed_zero_offset_timezone(zone)
+                    if session_is_utc
+                        && is_fixed_zero_offset_timezone(zone)
                         && matches!(from, DataType::Date32 | DataType::Timestamp(_, None)) =>
                 {
                     Some(*unit)
@@ -109,7 +112,9 @@ fn rewrite_projection(
                         format_options: datafusion::common::format::DEFAULT_FORMAT_OPTIONS,
                     }),
                 ))
-            } else if CorrelationCast::supports(&from, cast.cast_type()) {
+            } else if (!matches!(from, DataType::Timestamp(_, Some(_))) || session_is_utc)
+                && CorrelationCast::supports(&from, cast.cast_type())
+            {
                 let field = cast.return_field(&schema)?;
                 // Scalar-function serialization must preserve both native field contracts.
                 let wire_field =

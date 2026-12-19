@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use datafusion_expr::{Expr, ScalarUDF, expr};
-use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::xml::from_xml::FromXml;
 use sail_function::scalar::xml::schema_of_xml::SchemaOfXml;
@@ -45,18 +44,18 @@ fn from_xml(
     }: ScalarFunctionInput,
 ) -> PlanResult<Expr> {
     let tz = function_context.plan_config.session_timezone.clone();
-    if arguments.len() >= 2 && !matches!(&arguments[1], expr::Expr::Literal(_, _)) {
-        let evaluator = LiteralEvaluator::new();
-        if let Ok(scalar) = evaluator.evaluate(&arguments[1]) {
-            let scalar = match scalar {
-                datafusion_common::ScalarValue::Utf8View(v)
-                | datafusion_common::ScalarValue::LargeUtf8(v) => {
-                    datafusion_common::ScalarValue::Utf8(v)
-                }
-                other => other,
-            };
-            arguments[1] = expr::Expr::Literal(scalar, None);
-        }
+    if let Some(schema_arg) = arguments.get_mut(1)
+        && !matches!(schema_arg, expr::Expr::Literal(_, _))
+        && let Ok(scalar) = function_context.evaluate_constant(schema_arg.clone())
+    {
+        let scalar = match scalar {
+            datafusion_common::ScalarValue::Utf8View(v)
+            | datafusion_common::ScalarValue::LargeUtf8(v) => {
+                datafusion_common::ScalarValue::Utf8(v)
+            }
+            other => other,
+        };
+        *schema_arg = expr::Expr::Literal(scalar, None);
     }
     let udf = ScalarUDF::from(FromXml::new(tz));
     Ok(udf.call(arguments))

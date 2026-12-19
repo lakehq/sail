@@ -7779,6 +7779,7 @@ dependencies = [
  "rand 0.10.5",
  "sail-cache",
  "sail-catalog",
+ "sail-common",
  "sail-common-datafusion",
  "sail-function",
  "sail-logical-plan",

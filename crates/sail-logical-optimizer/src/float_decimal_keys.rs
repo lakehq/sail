@@ -78,7 +78,8 @@ fn restore_below(plan: LogicalPlan, below_aggregate: bool) -> Result<Transformed
     // An aggregate without aggregate functions acts as a distinct, and native
     // decorrelation pulls any correlated filter above it.
     let below = below_aggregate
-        || matches!(&plan, LogicalPlan::Aggregate(aggregate) if !aggregate.aggr_expr.is_empty());
+        || matches!(&plan, LogicalPlan::Aggregate(aggregate) if !aggregate.aggr_expr.is_empty())
+        || matches!(&plan, LogicalPlan::Window(_));
     plan.map_children(|child| restore_below(child, below))?
         .transform_data(|plan| match plan {
             LogicalPlan::Filter(mut filter) if below_aggregate => {
