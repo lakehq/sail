@@ -15,9 +15,9 @@ use datafusion::arrow::array::{
     UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::datatypes::{
-    DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType, Field,
-    FieldRef, Float16Type, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType,
+    DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, Field, FieldRef,
+    Float16Type, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, i256,
 };
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
@@ -26,7 +26,8 @@ use datafusion_expr::{
 };
 use datafusion_functions::utils::make_scalar_function;
 use sail_common::datetime::timezone::SparkTimeZone;
-use serde_json::{Map, Value};
+use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde_json::value::RawValue;
 
 use crate::scalar::datetime::convert_tz::unpack_if_encoded;
 use crate::scalar::datetime::utils::format::DateTimeFormat;
@@ -310,9 +311,73 @@ fn array_to_json_strings(array: &ArrayRef, options: &ToJsonOptions) -> Result<Ar
     Ok(Arc::new(builder.finish()))
 }
 
-fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<Value> {
+/// Internal JSON representation used by `to_json` so exact numeric tokens such as
+/// `DECIMAL` can be serialized verbatim via [`RawValue`] without lossy `f64` conversion.
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    RawNumber(Box<RawValue>),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(JsonObject),
+}
+
+#[derive(Default)]
+struct JsonObject {
+    entries: Vec<(String, JsonValue)>,
+    indices: HashMap<String, usize>,
+}
+
+impl JsonObject {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert(&mut self, key: String, value: JsonValue) {
+        if let Some(&idx) = self.indices.get(&key) {
+            if let Some(entry) = self.entries.get_mut(idx) {
+                entry.1 = value;
+            }
+        } else {
+            let idx = self.entries.len();
+            self.indices.insert(key.clone(), idx);
+            self.entries.push((key, value));
+        }
+    }
+}
+
+impl Serialize for JsonObject {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.entries.len()))?;
+        for (k, v) in &self.entries {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for JsonValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            JsonValue::Null => serializer.serialize_unit(),
+            JsonValue::Bool(v) => serializer.serialize_bool(*v),
+            JsonValue::Number(n) => n.serialize(serializer),
+            JsonValue::RawNumber(raw) => raw.serialize(serializer),
+            JsonValue::String(s) => serializer.serialize_str(s),
+            JsonValue::Array(arr) => arr.serialize(serializer),
+            JsonValue::Object(obj) => obj.serialize(serializer),
+        }
+    }
+}
+
+fn array_value_to_json(
+    array: &ArrayRef,
+    index: usize,
+    options: &ToJsonOptions,
+) -> Result<JsonValue> {
     if is_logical_null(array.as_ref(), index) {
-        return Ok(Value::Null);
+        return Ok(JsonValue::Null);
     }
 
     match array.data_type() {
@@ -320,36 +385,50 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
             let sliced = array.slice(index, 1);
             let unpacked = unpack_if_encoded(&sliced)?;
             if is_logical_null(unpacked.as_ref(), 0) {
-                Ok(Value::Null)
+                Ok(JsonValue::Null)
             } else {
                 array_value_to_json(&unpacked, 0, options)
             }
         }
-        DataType::Null => Ok(Value::Null),
-        DataType::Boolean => downcast_and_convert!(array, index, BooleanArray, Value::Bool),
+        DataType::Null => Ok(JsonValue::Null),
+        DataType::Boolean => downcast_and_convert!(array, index, BooleanArray, JsonValue::Bool),
         DataType::Int8 => {
-            downcast_and_convert!(array, index, Int8Array, |v: i8| Value::Number(v.into()))
+            downcast_and_convert!(array, index, Int8Array, |v: i8| JsonValue::Number(v.into()))
         }
         DataType::Int16 => {
-            downcast_and_convert!(array, index, Int16Array, |v: i16| Value::Number(v.into()))
+            downcast_and_convert!(array, index, Int16Array, |v: i16| JsonValue::Number(
+                v.into()
+            ))
         }
         DataType::Int32 => {
-            downcast_and_convert!(array, index, Int32Array, |v: i32| Value::Number(v.into()))
+            downcast_and_convert!(array, index, Int32Array, |v: i32| JsonValue::Number(
+                v.into()
+            ))
         }
         DataType::Int64 => {
-            downcast_and_convert!(array, index, Int64Array, |v: i64| Value::Number(v.into()))
+            downcast_and_convert!(array, index, Int64Array, |v: i64| JsonValue::Number(
+                v.into()
+            ))
         }
         DataType::UInt8 => {
-            downcast_and_convert!(array, index, UInt8Array, |v: u8| Value::Number(v.into()))
+            downcast_and_convert!(array, index, UInt8Array, |v: u8| JsonValue::Number(
+                v.into()
+            ))
         }
         DataType::UInt16 => {
-            downcast_and_convert!(array, index, UInt16Array, |v: u16| Value::Number(v.into()))
+            downcast_and_convert!(array, index, UInt16Array, |v: u16| JsonValue::Number(
+                v.into()
+            ))
         }
         DataType::UInt32 => {
-            downcast_and_convert!(array, index, UInt32Array, |v: u32| Value::Number(v.into()))
+            downcast_and_convert!(array, index, UInt32Array, |v: u32| JsonValue::Number(
+                v.into()
+            ))
         }
         DataType::UInt64 => {
-            downcast_and_convert!(array, index, UInt64Array, |v: u64| Value::Number(v.into()))
+            downcast_and_convert!(array, index, UInt64Array, |v: u64| JsonValue::Number(
+                v.into()
+            ))
         }
         DataType::Float16 => {
             let arr = array
@@ -366,17 +445,17 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
             downcast_and_convert!(array, index, Float64Array, |v: f64| number_from_f64(v))
         }
         DataType::Utf8 => {
-            downcast_and_convert!(array, index, StringArray, |v: &str| Value::String(
+            downcast_and_convert!(array, index, StringArray, |v: &str| JsonValue::String(
                 v.to_string()
             ))
         }
         DataType::LargeUtf8 => {
-            downcast_and_convert!(array, index, LargeStringArray, |v: &str| Value::String(
-                v.to_string()
-            ))
+            downcast_and_convert!(array, index, LargeStringArray, |v: &str| {
+                JsonValue::String(v.to_string())
+            })
         }
         DataType::Utf8View => {
-            downcast_and_convert!(array, index, StringViewArray, |v: &str| Value::String(
+            downcast_and_convert!(array, index, StringViewArray, |v: &str| JsonValue::String(
                 v.to_string()
             ))
         }
@@ -389,7 +468,7 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
                         "Failed to downcast to Date32Array".to_string(),
                     )
                 })?;
-            Ok(Value::String(format_structured_date32(
+            Ok(JsonValue::String(format_structured_date32(
                 arr.value(index),
                 &options.date_format,
             )?))
@@ -403,7 +482,7 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
                         "Failed to downcast to Date64Array".to_string(),
                     )
                 })?;
-            Ok(Value::String(format_structured_date64(
+            Ok(JsonValue::String(format_structured_date64(
                 arr.value(index),
                 &options.date_format,
             )?))
@@ -413,7 +492,7 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
                 .as_any()
                 .downcast_ref::<Time32SecondArray>()
                 .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Time32SecondArray"))?;
-            Ok(Value::String(format_structured_time32(
+            Ok(JsonValue::String(format_structured_time32(
                 arr.value(index),
                 TimeUnit::Second,
                 options.time_format.as_ref(),
@@ -426,7 +505,7 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
                 .ok_or_else(|| {
                     exec_datafusion_err!("Failed to downcast to Time32MillisecondArray")
                 })?;
-            Ok(Value::String(format_structured_time32(
+            Ok(JsonValue::String(format_structured_time32(
                 arr.value(index),
                 TimeUnit::Millisecond,
                 options.time_format.as_ref(),
@@ -439,7 +518,7 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
                 .ok_or_else(|| {
                     exec_datafusion_err!("Failed to downcast to Time64MicrosecondArray")
                 })?;
-            Ok(Value::String(format_structured_time64(
+            Ok(JsonValue::String(format_structured_time64(
                 arr.value(index),
                 TimeUnit::Microsecond,
                 options.time_format.as_ref(),
@@ -452,51 +531,35 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
                 .ok_or_else(|| {
                     exec_datafusion_err!("Failed to downcast to Time64NanosecondArray")
                 })?;
-            Ok(Value::String(format_structured_time64(
+            Ok(JsonValue::String(format_structured_time64(
                 arr.value(index),
                 TimeUnit::Nanosecond,
                 options.time_format.as_ref(),
             )?))
         }
-        DataType::Decimal32(p, scale) => {
+        DataType::Decimal32(_, scale) => {
             let arr = array
                 .as_primitive_opt::<Decimal32Type>()
                 .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Decimal32Array"))?;
-            Ok(decimal_str_to_json_number(Decimal32Type::format_decimal(
-                arr.value(index),
-                *p,
-                *scale,
-            )))
+            decimal_to_json_number(i128::from(arr.value(index)), *scale)
         }
-        DataType::Decimal64(p, scale) => {
+        DataType::Decimal64(_, scale) => {
             let arr = array
                 .as_primitive_opt::<Decimal64Type>()
                 .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Decimal64Array"))?;
-            Ok(decimal_str_to_json_number(Decimal64Type::format_decimal(
-                arr.value(index),
-                *p,
-                *scale,
-            )))
+            decimal_to_json_number(i128::from(arr.value(index)), *scale)
         }
-        DataType::Decimal128(p, scale) => {
+        DataType::Decimal128(_, scale) => {
             let arr = array
                 .as_primitive_opt::<Decimal128Type>()
                 .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Decimal128Array"))?;
-            Ok(decimal_str_to_json_number(Decimal128Type::format_decimal(
-                arr.value(index),
-                *p,
-                *scale,
-            )))
+            decimal_to_json_number(arr.value(index), *scale)
         }
-        DataType::Decimal256(p, scale) => {
+        DataType::Decimal256(_, scale) => {
             let arr = array
                 .as_primitive_opt::<Decimal256Type>()
                 .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Decimal256Array"))?;
-            Ok(decimal_str_to_json_number(Decimal256Type::format_decimal(
-                arr.value(index),
-                *p,
-                *scale,
-            )))
+            decimal256_to_json_number(arr.value(index), *scale)
         }
         DataType::Timestamp(unit, tz) => {
             let value = match unit {
@@ -530,11 +593,11 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
                 options.timezone,
                 options.timezone_id.as_ref(),
             )?;
-            Ok(Value::String(formatted))
+            Ok(JsonValue::String(formatted))
         }
         DataType::Duration(_) | DataType::Interval(_) => {
             let scalar = ScalarValue::try_from_array(array, index)?;
-            Ok(Value::String(scalar.to_string()))
+            Ok(JsonValue::String(scalar.to_string()))
         }
         DataType::Struct(_) => {
             let struct_array = array
@@ -548,27 +611,24 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
             struct_to_json(struct_array, index, options)
         }
         DataType::Binary => {
-            downcast_and_convert!(array, index, BinaryArray, |v: &[u8]| Value::String(
+            downcast_and_convert!(array, index, BinaryArray, |v: &[u8]| JsonValue::String(
                 BASE64_STANDARD.encode(v)
             ))
         }
         DataType::LargeBinary => {
-            downcast_and_convert!(array, index, LargeBinaryArray, |v: &[u8]| Value::String(
-                BASE64_STANDARD.encode(v)
-            ))
+            downcast_and_convert!(array, index, LargeBinaryArray, |v: &[u8]| {
+                JsonValue::String(BASE64_STANDARD.encode(v))
+            })
         }
         DataType::BinaryView => {
-            downcast_and_convert!(array, index, BinaryViewArray, |v: &[u8]| Value::String(
+            downcast_and_convert!(array, index, BinaryViewArray, |v: &[u8]| JsonValue::String(
                 BASE64_STANDARD.encode(v)
             ))
         }
         DataType::FixedSizeBinary(_) => {
-            downcast_and_convert!(
-                array,
-                index,
-                FixedSizeBinaryArray,
-                |v: &[u8]| Value::String(BASE64_STANDARD.encode(v))
-            )
+            downcast_and_convert!(array, index, FixedSizeBinaryArray, |v: &[u8]| {
+                JsonValue::String(BASE64_STANDARD.encode(v))
+            })
         }
         DataType::List(_) => {
             let list_array = array.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
@@ -636,7 +696,7 @@ fn struct_to_json(
     struct_array: &StructArray,
     row_index: usize,
     options: &ToJsonOptions,
-) -> Result<Value> {
+) -> Result<JsonValue> {
     let fields = struct_array.fields();
     let columns = struct_array.columns();
     let sorted_indices = if options.sort_keys {
@@ -651,7 +711,7 @@ fn struct_to_json(
         None
     };
 
-    let mut map = Map::new();
+    let mut map = JsonObject::new();
     for position in 0..fields.len() {
         let field_index = sorted_indices
             .as_ref()
@@ -667,22 +727,26 @@ fn struct_to_json(
         }
     }
 
-    Ok(Value::Object(map))
+    Ok(JsonValue::Object(map))
 }
 
-fn array_elements_to_json(values: &ArrayRef, options: &ToJsonOptions) -> Result<Value> {
+fn array_elements_to_json(values: &ArrayRef, options: &ToJsonOptions) -> Result<JsonValue> {
     let mut json_values = Vec::with_capacity(values.len());
     for i in 0..values.len() {
         json_values.push(array_value_to_json(values, i, options)?);
     }
-    Ok(Value::Array(json_values))
+    Ok(JsonValue::Array(json_values))
 }
 
-fn list_to_json(list_array: &ListArray, index: usize, options: &ToJsonOptions) -> Result<Value> {
+fn list_to_json(
+    list_array: &ListArray,
+    index: usize,
+    options: &ToJsonOptions,
+) -> Result<JsonValue> {
     array_elements_to_json(&list_array.value(index), options)
 }
 
-fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> Result<Value> {
+fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> Result<JsonValue> {
     let entries = map_array.value(index);
     let struct_array = entries
         .as_any()
@@ -696,7 +760,7 @@ fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> R
     let keys = struct_array.column(0);
     let values = struct_array.column(1);
 
-    let mut map = Map::new();
+    let mut map = JsonObject::new();
     if options.sort_keys {
         let mut entries = (0..keys.len())
             .map(|index| Ok((map_key_to_string(keys, index, options)?, index)))
@@ -712,21 +776,21 @@ fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> R
         }
     }
 
-    Ok(Value::Object(map))
+    Ok(JsonValue::Object(map))
 }
 
 fn map_key_to_string(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<String> {
     // For map keys, Spark serializes structs as arrays of values (without field names)
     // e.g., named_struct('a', 1) becomes [1] instead of {"a":1}
     match map_key_to_json(array, index, options)? {
-        Value::String(value) => Ok(value),
+        JsonValue::String(value) => Ok(value),
         value => serde_json::to_string(&value)
             .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error))),
     }
 }
 
 fn insert_json_map_value(
-    map: &mut Map<String, Value>,
+    map: &mut JsonObject,
     key: String,
     values: &ArrayRef,
     index: usize,
@@ -744,9 +808,9 @@ fn compare_spark_json_keys(left: &str, right: &str) -> Ordering {
 
 /// Converts a map key to JSON. For struct keys, Spark serializes them as arrays
 /// of values (without field names) rather than as objects.
-fn map_key_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<Value> {
+fn map_key_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<JsonValue> {
     if is_logical_null(array.as_ref(), index) {
-        return Ok(Value::Null);
+        return Ok(JsonValue::Null);
     }
 
     if matches!(
@@ -780,7 +844,7 @@ fn struct_to_values_array(
     struct_array: &StructArray,
     index: usize,
     options: &ToJsonOptions,
-) -> Result<Value> {
+) -> Result<JsonValue> {
     let columns = struct_array.columns();
     let mut json_values = Vec::with_capacity(columns.len());
 
@@ -789,27 +853,78 @@ fn struct_to_values_array(
         json_values.push(value);
     }
 
-    Ok(Value::Array(json_values))
+    Ok(JsonValue::Array(json_values))
 }
 
-fn decimal_str_to_json_number(decimal_str: String) -> Value {
-    serde_json::from_str(&decimal_str).unwrap_or(Value::String(decimal_str))
+/// Formats a DECIMAL value using Java `BigDecimal.toString()` rules (matching Spark's
+/// `JacksonGenerator`): plain fixed-point notation when `scale >= 0` and the adjusted
+/// exponent `(digits.len() - 1) - scale >= -6`; scientific notation (`E`) otherwise
+/// (including negative scales, which always use `E+`).
+fn format_decimal_digits(sign: &str, digits: &str, scale: i8) -> String {
+    let adjusted = (digits.len() as i64 - 1) - i64::from(scale);
+
+    if scale >= 0 && adjusted >= -6 {
+        if scale == 0 {
+            return format!("{sign}{digits}");
+        }
+        let scale = scale as usize;
+        if let Some(zeros) = scale.checked_sub(digits.len()) {
+            format!("{sign}0.{}{digits}", "0".repeat(zeros))
+        } else {
+            let split = digits.len().saturating_sub(scale);
+            let (int_part, frac_part) = digits.split_at_checked(split).unwrap_or((digits, ""));
+            format!("{sign}{int_part}.{frac_part}")
+        }
+    } else {
+        let exp_sign = if adjusted >= 0 { "+" } else { "" };
+        if digits.len() <= 1 {
+            format!("{sign}{digits}E{exp_sign}{adjusted}")
+        } else {
+            let (first, rest) = digits.split_at_checked(1).unwrap_or((digits, ""));
+            format!("{sign}{first}.{rest}E{exp_sign}{adjusted}")
+        }
+    }
 }
 
-fn number_from_f64(value: f64) -> Value {
+fn format_decimal(value: i128, scale: i8) -> String {
+    let sign = if value < 0 { "-" } else { "" };
+    let digits = value.unsigned_abs().to_string();
+    format_decimal_digits(sign, &digits, scale)
+}
+
+fn decimal_to_json_number(value: i128, scale: i8) -> Result<JsonValue> {
+    let decimal_str = format_decimal(value, scale);
+    let raw = RawValue::from_string(decimal_str)
+        .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+    Ok(JsonValue::RawNumber(raw))
+}
+
+fn decimal256_to_json_number(value: i256, scale: i8) -> Result<JsonValue> {
+    let raw_str = value.to_string();
+    let (sign, digits) = match raw_str.strip_prefix('-') {
+        Some(d) => ("-", d),
+        None => ("", raw_str.as_str()),
+    };
+    let decimal_str = format_decimal_digits(sign, digits, scale);
+    let raw = RawValue::from_string(decimal_str)
+        .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+    Ok(JsonValue::RawNumber(raw))
+}
+
+fn number_from_f64(value: f64) -> JsonValue {
     if value.is_nan() {
-        return Value::String("NaN".to_string());
+        return JsonValue::String("NaN".to_string());
     }
     if value.is_infinite() {
         return if value.is_sign_positive() {
-            Value::String("Infinity".to_string())
+            JsonValue::String("Infinity".to_string())
         } else {
-            Value::String("-Infinity".to_string())
+            JsonValue::String("-Infinity".to_string())
         };
     }
     serde_json::Number::from_f64(value)
-        .map(Value::Number)
-        .unwrap_or_else(|| Value::String(value.to_string()))
+        .map(JsonValue::Number)
+        .unwrap_or_else(|| JsonValue::String(value.to_string()))
 }
 
 fn parse_boolean_option(value: &str) -> Result<bool> {
@@ -857,7 +972,7 @@ mod tests {
         )?)
     }
 
-    fn json_string(value: &Value) -> Result<String> {
+    fn json_string(value: &JsonValue) -> Result<String> {
         serde_json::to_string(value)
             .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error)))
     }
@@ -965,5 +1080,133 @@ mod tests {
             compare_spark_json_keys("\u{10000}", "\u{e000}"),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn format_decimal_preserves_sign_scale_and_precision() {
+        assert_eq!(format_decimal(-50, 2), "-0.50");
+        assert_eq!(format_decimal(-5, 2), "-0.05");
+        assert_eq!(format_decimal(-150, 2), "-1.50");
+        assert_eq!(format_decimal(5, 2), "0.05");
+        assert_eq!(format_decimal(0, 2), "0.00");
+        assert_eq!(format_decimal(100, 2), "1.00");
+        assert_eq!(format_decimal(12_500_000_000, 9), "12.500000000");
+        assert_eq!(
+            format_decimal(12_345_678_901_234_567_890_123_456_789_i128, 9),
+            "12345678901234567890.123456789"
+        );
+        assert_eq!(format_decimal(-42, 0), "-42");
+        assert_eq!(format_decimal(0, 0), "0");
+        // Boundary around adjusted exponent = -6 (Java BigDecimal.toString() rule)
+        assert_eq!(format_decimal(0, 6), "0.000000");
+        assert_eq!(format_decimal(0, 7), "0E-7");
+        assert_eq!(format_decimal(0, 9), "0E-9");
+        assert_eq!(format_decimal(1, 6), "0.000001");
+        assert_eq!(format_decimal(1, 7), "1E-7");
+        assert_eq!(format_decimal(1, 9), "1E-9");
+        assert_eq!(format_decimal(-1, 9), "-1E-9");
+        assert_eq!(format_decimal(123, 8), "0.00000123");
+        assert_eq!(format_decimal(10, 8), "1.0E-7");
+        assert_eq!(format_decimal(123, 9), "1.23E-7");
+        assert_eq!(format_decimal(-123, 9), "-1.23E-7");
+        assert_eq!(format_decimal(1, 38), "1E-38");
+        // Negative scale uses scientific notation with E+
+        assert_eq!(format_decimal(5, -2), "5E+2");
+        assert_eq!(format_decimal(-5, -2), "-5E+2");
+        assert_eq!(format_decimal(123, -2), "1.23E+4");
+        assert_eq!(format_decimal(0, -2), "0E+2");
+        assert_eq!(
+            format_decimal(i128::MAX, 38),
+            "1.70141183460469231731687303715884105727"
+        );
+        assert_eq!(
+            format_decimal(i128::MIN, 38),
+            "-1.70141183460469231731687303715884105728"
+        );
+    }
+
+    #[test]
+    fn to_json_preserves_exact_decimal_in_structs_arrays_and_maps() -> Result<()> {
+        use datafusion::arrow::array::Decimal128Array;
+
+        let d_col = Arc::new(
+            Decimal128Array::from(vec![Some(-50), Some(-150), Some(5), Some(0)])
+                .with_precision_and_scale(10, 2)?,
+        );
+        let struct_arr = StructArray::try_new(
+            Fields::from(vec![Field::new("d", d_col.data_type().clone(), true)]),
+            vec![d_col as ArrayRef],
+            None,
+        )?;
+        let expected = [
+            r#"{"d":-0.50}"#,
+            r#"{"d":-1.50}"#,
+            r#"{"d":0.05}"#,
+            r#"{"d":0.00}"#,
+        ];
+        for (i, exp) in expected.iter().enumerate() {
+            let val = struct_to_json(&struct_arr, i, &ToJsonOptions::default())?;
+            assert_eq!(json_string(&val)?, *exp);
+        }
+
+        // High-precision DECIMAL(38, 9) and trailing zeros in DECIMAL(10, 2)
+        let big_col = Arc::new(
+            Decimal128Array::from(vec![
+                Some(12_500_000_000_i128),
+                Some(12_345_678_901_234_567_890_123_456_789_i128),
+            ])
+            .with_precision_and_scale(38, 9)?,
+        );
+        let small_col = Arc::new(
+            Decimal128Array::from(vec![Some(100_i128), Some(-50_i128)])
+                .with_precision_and_scale(10, 2)?,
+        );
+        let wide_struct = StructArray::try_new(
+            Fields::from(vec![
+                Field::new("d", big_col.data_type().clone(), true),
+                Field::new("e", small_col.data_type().clone(), true),
+            ]),
+            vec![big_col as ArrayRef, small_col as ArrayRef],
+            None,
+        )?;
+        assert_eq!(
+            json_string(&struct_to_json(&wide_struct, 0, &ToJsonOptions::default())?)?,
+            r#"{"d":12.500000000,"e":1.00}"#
+        );
+        assert_eq!(
+            json_string(&struct_to_json(&wide_struct, 1, &ToJsonOptions::default())?)?,
+            r#"{"d":12345678901234567890.123456789,"e":-0.50}"#
+        );
+
+        // Decimal map key and value
+        let map_arr = make_map_array(
+            Arc::new(Decimal128Array::from(vec![Some(-50_i128)]).with_precision_and_scale(10, 2)?),
+            Arc::new(
+                Decimal128Array::from(vec![Some(12_500_000_000_i128)])
+                    .with_precision_and_scale(38, 9)?,
+            ),
+            vec![0, 1],
+        )?;
+        assert_eq!(
+            json_string(&map_to_json(&map_arr, 0, &ToJsonOptions::default())?)?,
+            r#"{"-0.50":12.500000000}"#
+        );
+
+        // Small decimals requiring Java BigDecimal scientific notation
+        let sci_col = Arc::new(
+            Decimal128Array::from(vec![Some(0_i128), Some(1_i128), Some(-123_i128)])
+                .with_precision_and_scale(10, 9)?,
+        );
+        let sci_struct = StructArray::try_new(
+            Fields::from(vec![Field::new("d", sci_col.data_type().clone(), true)]),
+            vec![sci_col as ArrayRef],
+            None,
+        )?;
+        let sci_expected = [r#"{"d":0E-9}"#, r#"{"d":1E-9}"#, r#"{"d":-1.23E-7}"#];
+        for (i, exp) in sci_expected.iter().enumerate() {
+            let val = struct_to_json(&sci_struct, i, &ToJsonOptions::default())?;
+            assert_eq!(json_string(&val)?, *exp);
+        }
+        Ok(())
     }
 }
