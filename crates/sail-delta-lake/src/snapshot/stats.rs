@@ -23,8 +23,8 @@ use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 
 use super::DeltaSnapshot;
 use crate::datasource::pruning::{
-    arrow_type_contains_timestamp, canonicalize_float_nan_array, canonicalize_float_stat_array,
-    widen_timestamp_max_scalar, widen_timestamp_max_stat,
+    arrow_type_contains_timestamp, canonicalize_float_nan_array, canonicalize_float_scalar,
+    canonicalize_float_stat_array, widen_timestamp_max_scalar, widen_timestamp_max_stat,
 };
 use crate::schema::arrow_field_physical_name;
 use crate::spec::fields::{
@@ -45,6 +45,51 @@ struct FileRowCounts {
     physical: usize,
     logical: usize,
     wide_bounds: bool,
+}
+
+impl FileRowCounts {
+    // Round up so even a small live fraction contributes to the byte estimate.
+    fn live_share(self, value: usize) -> usize {
+        if self.logical == 0 {
+            return 0;
+        }
+        if self.logical == self.physical {
+            return value;
+        }
+        ((value as u128 * self.logical as u128).div_ceil(self.physical as u128)) as usize
+    }
+}
+
+fn partition_ndv(values: &dyn Array, rows: &[FileRowCounts]) -> Option<usize> {
+    if values.len() != rows.len() {
+        return None;
+    }
+    let live = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, counts)| (counts.logical > 0 && values.is_valid(i)).then_some(i));
+    // Each key represents at least one live non-null row. Bound planner memory for
+    // high-cardinality partitions and avoid copying strings out of the snapshot.
+    fn count<T: Eq + std::hash::Hash>(keys: impl Iterator<Item = Option<T>>) -> Option<usize> {
+        const MAX_DISTINCT_PARTITIONS: usize = 65_536;
+        let mut distinct = HashSet::new();
+        for key in keys {
+            distinct.insert(key?);
+            if distinct.len() > MAX_DISTINCT_PARTITIONS {
+                return None;
+            }
+        }
+        Some(distinct.len())
+    }
+    if let Some(strings) = values.as_any().downcast_ref::<StringArray>() {
+        count(live.map(|i| Some(strings.value(i))))
+    } else {
+        count(live.map(|i| {
+            ScalarValue::try_from_array(values, i)
+                .ok()
+                .map(canonicalize_float_scalar)
+        }))
+    }
 }
 
 // TODO validate this works with "wide and narrow" builds / stats
@@ -247,6 +292,7 @@ impl<'a> SnapshotPruningStats<'a> {
             } else if physical_nulls == counts.physical {
                 counts.logical
             } else {
+                // Delta gives mixed wide counts no meaning, even as physical counts.
                 return Precision::Absent;
             };
             let Some(next) = total.checked_add(logical_nulls) else {
@@ -385,16 +431,23 @@ impl<'a> SnapshotPruningStats<'a> {
     }
 
     fn total_size_files(&self) -> Precision<usize> {
+        let rows = self.file_row_counts();
         self.sizes
             .iter()
-            .try_fold(0usize, |total, size| {
-                total.checked_add(usize::try_from(size?).ok()?)
+            .enumerate()
+            .try_fold(0usize, |total, (row, size)| {
+                let bytes = usize::try_from(size?).ok()?;
+                total.checked_add(rows.map_or(bytes, |rows| rows[row].live_share(bytes)))
             })
             .map(Precision::Inexact)
             .unwrap_or(Precision::Absent)
     }
 
-    fn build_column_path_stats(&self, logical_path: &[String]) -> Option<ColumnStatistics> {
+    fn build_column_path_stats(
+        &self,
+        logical_path: &[String],
+        for_planning: bool,
+    ) -> Option<ColumnStatistics> {
         let (physical_path, data_type, is_partition) = self.resolve_logical_path(logical_path)?;
         let null_count = if is_partition {
             self.partition_null_count(physical_path.first()?)
@@ -479,18 +532,29 @@ impl<'a> SnapshotPruningStats<'a> {
             max_value = max_value.map(widen_timestamp_max_scalar).to_inexact();
         }
 
+        // Only planning needs distinct counts. Exact metadata aggregates skip the hash set.
+        let distinct_count = if is_partition && for_planning {
+            self.file_row_counts()
+                .and_then(|rows| {
+                    let partitions =
+                        batch_column::<StructArray>(self.data, FIELD_NAME_PARTITION_VALUES_PARSED)
+                            .ok()?;
+                    let values = partitions.column_by_name(physical_path.first()?)?;
+                    partition_ndv(values.as_ref(), rows)
+                })
+                .map(Precision::Inexact)
+                .unwrap_or(Precision::Absent)
+        } else {
+            Precision::Absent
+        };
         Some(ColumnStatistics {
             null_count,
             max_value,
             min_value,
             sum_value: Precision::Absent,
-            distinct_count: Precision::Absent,
+            distinct_count,
             byte_size: Precision::Absent,
         })
-    }
-
-    pub(crate) fn column_stats(&self, name: impl AsRef<str>) -> Option<ColumnStatistics> {
-        self.build_column_path_stats(&[name.as_ref().to_string()])
     }
 
     pub(crate) fn statistics(&self) -> Option<Statistics> {
@@ -501,7 +565,7 @@ impl<'a> SnapshotPruningStats<'a> {
             .schema()
             .fields()
             .iter()
-            .map(|field| self.column_stats(field.name()))
+            .map(|field| self.build_column_path_stats(std::slice::from_ref(field.name()), true))
             .collect::<Option<Vec<_>>>()?;
         Some(Statistics {
             num_rows,
@@ -740,6 +804,45 @@ impl sail_common_datafusion::metadata_aggregate::ExactAggregateStatistics
     }
 
     fn column_statistics(&self, logical_path: &[String]) -> Option<ColumnStatistics> {
-        self.build_column_path_stats(logical_path)
+        self.build_column_path_stats(logical_path, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{Float32Array, Float64Array};
+
+    use super::*;
+
+    #[test]
+    fn partition_ndv_normalizes_floats_and_ignores_nulls_and_deleted_files() {
+        let mut rows = [FileRowCounts {
+            physical: 2,
+            logical: 1,
+            wide_bounds: true,
+        }; 6];
+        rows[5].logical = 0;
+        let doubles = Float64Array::from(vec![
+            Some(-0.0),
+            Some(0.0),
+            Some(f64::NAN),
+            Some(f64::from_bits(0xfff8_0000_0000_0001)),
+            None,
+            Some(42.0),
+        ]);
+        let floats = Float32Array::from(vec![
+            Some(-0.0),
+            Some(0.0),
+            Some(f32::NAN),
+            Some(f32::from_bits(0xffc0_0001)),
+            None,
+            Some(42.0),
+        ]);
+        assert_eq!(partition_ndv(&floats, &rows), Some(2));
+        assert_eq!(partition_ndv(&doubles, &rows), Some(2));
+        assert_eq!(
+            partition_ndv(&StringArray::from(vec![None::<&str>; 6]), &rows),
+            Some(0)
+        );
     }
 }

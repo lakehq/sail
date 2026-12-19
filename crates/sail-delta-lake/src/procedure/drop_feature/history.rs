@@ -479,7 +479,7 @@ mod tests {
         let downgrade = Downgrade {
             snapshot,
             log,
-            user_metadata: None,
+            properties: Default::default(),
         };
         assert!(
             !downgrade
@@ -529,7 +529,7 @@ mod tests {
         let downgrade = Downgrade {
             snapshot,
             log,
-            user_metadata: None,
+            properties: Default::default(),
         };
         assert!(
             downgrade
@@ -587,7 +587,7 @@ mod tests {
         let downgrade = Downgrade {
             snapshot,
             log,
-            user_metadata: None,
+            properties: Default::default(),
         };
         assert!(
             downgrade
