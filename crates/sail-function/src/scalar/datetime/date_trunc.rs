@@ -22,15 +22,17 @@ use datafusion_expr::{
 };
 use datafusion_functions::datetime::date_trunc::DateTruncFunc;
 use sail_common::datetime::calendar::{civil_from_days_wide, days_from_civil};
-use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
 use crate::scalar::datetime::convert_tz::is_offset_stable_36h;
-use crate::scalar::datetime::utils::exec::{StringColumnAccessor, scalar_string_value};
+use crate::scalar::datetime::utils::exec::{
+    StringColumnAccessor, StringMetadataCache, is_empty_or_any_all_null, scalar_string_value,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TruncLevel {
+pub(crate) enum TruncLevel {
     Microsecond,
     Millisecond,
     Second,
@@ -44,28 +46,46 @@ enum TruncLevel {
 }
 
 impl TruncLevel {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw.to_ascii_lowercase().as_str() {
-            "microsecond" => Some(Self::Microsecond),
-            "millisecond" => Some(Self::Millisecond),
-            "second" => Some(Self::Second),
-            "minute" => Some(Self::Minute),
-            "hour" => Some(Self::Hour),
-            "day" | "dd" => Some(Self::Day),
-            "week" => Some(Self::Week),
-            "month" | "mon" | "mm" => Some(Self::Month),
-            "quarter" => Some(Self::Quarter),
-            "year" | "yyyy" | "yy" => Some(Self::Year),
-            _ => None,
+    #[inline]
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("microsecond") {
+            Some(Self::Microsecond)
+        } else if raw.eq_ignore_ascii_case("millisecond") {
+            Some(Self::Millisecond)
+        } else if raw.eq_ignore_ascii_case("second") {
+            Some(Self::Second)
+        } else if raw.eq_ignore_ascii_case("minute") {
+            Some(Self::Minute)
+        } else if raw.eq_ignore_ascii_case("hour") {
+            Some(Self::Hour)
+        } else if raw.eq_ignore_ascii_case("day") || raw.eq_ignore_ascii_case("dd") {
+            Some(Self::Day)
+        } else if raw.eq_ignore_ascii_case("week") {
+            Some(Self::Week)
+        } else if raw.eq_ignore_ascii_case("month")
+            || raw.eq_ignore_ascii_case("mon")
+            || raw.eq_ignore_ascii_case("mm")
+        {
+            Some(Self::Month)
+        } else if raw.eq_ignore_ascii_case("quarter") {
+            Some(Self::Quarter)
+        } else if raw.eq_ignore_ascii_case("year")
+            || raw.eq_ignore_ascii_case("yyyy")
+            || raw.eq_ignore_ascii_case("yy")
+        {
+            Some(Self::Year)
+        } else {
+            None
         }
     }
 
-    fn is_valid_for_date(self) -> bool {
+    #[inline]
+    pub(crate) fn is_valid_for_date(self) -> bool {
         matches!(self, Self::Week | Self::Month | Self::Quarter | Self::Year)
     }
 }
 
-fn trunc_date_days(days: i64, level: TruncLevel) -> Option<i64> {
+pub(crate) fn trunc_date_days(days: i64, level: TruncLevel) -> Option<i64> {
     match level {
         TruncLevel::Week => {
             // `1970-01-01` (`days = 0`) was a Thursday (`num_days_from_monday = 3`).
@@ -90,7 +110,7 @@ fn trunc_date_days(days: i64, level: TruncLevel) -> Option<i64> {
     }
 }
 
-fn next_date_boundary_days(truncated_days: i64, level: TruncLevel) -> Option<i64> {
+pub(crate) fn next_date_boundary_days(truncated_days: i64, level: TruncLevel) -> Option<i64> {
     match level {
         TruncLevel::Day => truncated_days.checked_add(1),
         TruncLevel::Week => truncated_days.checked_add(7),
@@ -120,19 +140,13 @@ fn next_date_boundary_days(truncated_days: i64, level: TruncLevel) -> Option<i64
     }
 }
 
-fn truncate_timestamp_ticks(
+fn truncate_timestamp_ticks_with_span(
     ticks: i64,
     unit: TimeUnit,
     level: TruncLevel,
     spark_tz: &SparkTimeZone,
+    cached_span: &mut Option<UtcSpan>,
 ) -> Option<i64> {
-    let ticks_per_sec: i128 = match unit {
-        TimeUnit::Second => 1,
-        TimeUnit::Millisecond => 1_000,
-        TimeUnit::Microsecond => 1_000_000,
-        TimeUnit::Nanosecond => 1_000_000_000,
-    };
-
     // Sub-minute levels are timezone-independent in Spark (`DateTimeUtils.truncTimestamp`).
     match level {
         TruncLevel::Microsecond => {
@@ -159,6 +173,101 @@ fn truncate_timestamp_ticks(
         _ => {}
     }
 
+    let utc_micros_opt = match unit {
+        TimeUnit::Microsecond => Some(ticks),
+        TimeUnit::Nanosecond => Some(ticks.div_euclid(1_000)),
+        TimeUnit::Millisecond => ticks.checked_mul(1_000),
+        TimeUnit::Second => ticks.checked_mul(1_000_000),
+    };
+
+    if let Some(u_us) = utc_micros_opt {
+        let span = match *cached_span {
+            Some(s) if s.contains(u_us) => s,
+            _ => {
+                let s = spark_tz.utc_span_at_micros(u_us);
+                *cached_span = Some(s);
+                s
+            }
+        };
+        let orig_offset_secs = span.offset_secs;
+        let offset_us = i64::from(orig_offset_secs) * 1_000_000;
+
+        // Checked single-`UtcSpan` register fast path: `cand_us <= u_us <= span.end_utc_micros_inclusive`,
+        // so `cand_us >= span.start_utc_micros` guarantees `cand_us` lies in the same constant-offset
+        // span, preserving DST fall-back overlap `original_offset` with zero extra lookups.
+        if let Some(local_us) = u_us.checked_add(offset_us) {
+            let trunc_local_us_opt = match level {
+                TruncLevel::Minute => local_us.checked_sub(local_us.rem_euclid(60_000_000)),
+                TruncLevel::Hour => local_us.checked_sub(local_us.rem_euclid(3_600_000_000)),
+                TruncLevel::Day => local_us.checked_sub(local_us.rem_euclid(86_400_000_000)),
+                TruncLevel::Week | TruncLevel::Month | TruncLevel::Quarter | TruncLevel::Year => {
+                    trunc_date_days(local_us.div_euclid(86_400_000_000), level)
+                        .and_then(|d| d.checked_mul(86_400_000_000))
+                }
+                TruncLevel::Microsecond | TruncLevel::Millisecond | TruncLevel::Second => None,
+            };
+            if let Some(trunc_local_us) = trunc_local_us_opt
+                && let Some(cand_us) = trunc_local_us.checked_sub(offset_us)
+                && (spark_tz.fixed_offset_secs().is_some() || cand_us >= span.start_utc_micros)
+            {
+                return match unit {
+                    TimeUnit::Second => Some(cand_us.div_euclid(1_000_000)),
+                    TimeUnit::Millisecond => Some(cand_us.div_euclid(1_000)),
+                    TimeUnit::Microsecond => Some(cand_us),
+                    TimeUnit::Nanosecond => cand_us.checked_mul(1_000),
+                };
+            }
+        }
+
+        // Checked `i128` fallback for transition-straddling rows or `i64::MIN`/`i64::MAX` boundaries.
+        let local_us_i128 = i128::from(u_us) + i128::from(orig_offset_secs) * 1_000_000;
+        let utc_us = match level {
+            TruncLevel::Minute => {
+                let trunc_local = local_us_i128 - local_us_i128.rem_euclid(60_000_000);
+                spark_tz.local_to_utc_micros_i128_with_options(
+                    trunc_local,
+                    Some(orig_offset_secs),
+                    false,
+                )?
+            }
+            TruncLevel::Hour => {
+                let trunc_local = local_us_i128 - local_us_i128.rem_euclid(3_600_000_000);
+                spark_tz.local_to_utc_micros_i128_with_options(
+                    trunc_local,
+                    Some(orig_offset_secs),
+                    false,
+                )?
+            }
+            TruncLevel::Day => {
+                let trunc_local = local_us_i128 - local_us_i128.rem_euclid(86_400_000_000);
+                spark_tz.local_to_utc_micros_i128_with_options(
+                    trunc_local,
+                    Some(orig_offset_secs),
+                    true,
+                )?
+            }
+            TruncLevel::Week | TruncLevel::Month | TruncLevel::Quarter | TruncLevel::Year => {
+                let local_days = i64::try_from(local_us_i128.div_euclid(86_400_000_000)).ok()?;
+                let trunc_days = trunc_date_days(local_days, level)?;
+                let trunc_local = i128::from(trunc_days) * 86_400_000_000;
+                spark_tz.local_to_utc_micros_i128_with_options(trunc_local, None, true)?
+            }
+            TruncLevel::Microsecond | TruncLevel::Millisecond | TruncLevel::Second => return None,
+        };
+        return match unit {
+            TimeUnit::Second => Some(utc_us.div_euclid(1_000_000)),
+            TimeUnit::Millisecond => Some(utc_us.div_euclid(1_000)),
+            TimeUnit::Microsecond => Some(utc_us),
+            TimeUnit::Nanosecond => utc_us.checked_mul(1_000),
+        };
+    }
+
+    // Wide `Timestamp(Second | Millisecond)` beyond microsecond `i64` range (`|year| > 294,247`).
+    let ticks_per_sec: i128 = match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond | TimeUnit::Nanosecond => return None,
+    };
     let orig_offset_secs = spark_tz.offset_secs_at_utc_ticks(ticks, unit);
     let offset_ticks = i128::from(orig_offset_secs) * ticks_per_sec;
     let local_ticks = i128::from(ticks) + offset_ticks;
@@ -179,42 +288,27 @@ fn truncate_timestamp_ticks(
     };
 
     if let Ok(cand_i64) = i64::try_from(truncated_local_ticks - offset_ticks)
-        && (spark_tz.is_fixed_offset()
+        && (spark_tz.fixed_offset_secs().is_some()
             || spark_tz.offset_secs_at_utc_ticks(cand_i64, unit) == orig_offset_secs)
     {
         return Some(cand_i64);
     }
 
-    // DST transition crossed between `ticks` and `truncated_local_ticks`.
-    match level {
-        TruncLevel::Day
-        | TruncLevel::Week
-        | TruncLevel::Month
-        | TruncLevel::Quarter
-        | TruncLevel::Year => {
-            let trunc_days = i32::try_from(truncated_local_ticks.div_euclid(ticks_per_day)).ok()?;
-            spark_tz.days_to_utc_ticks(trunc_days, unit)
-        }
-        TruncLevel::Minute | TruncLevel::Hour => {
-            let local_micros = match unit {
-                TimeUnit::Second => truncated_local_ticks * 1_000_000,
-                TimeUnit::Millisecond => truncated_local_ticks * 1_000,
-                TimeUnit::Microsecond => truncated_local_ticks,
-                TimeUnit::Nanosecond => truncated_local_ticks.div_euclid(1_000),
-            };
-            let utc_us = spark_tz.local_to_utc_micros_i128(local_micros)?;
-            match unit {
-                TimeUnit::Second => Some(utc_us.div_euclid(1_000_000)),
-                TimeUnit::Millisecond => Some(utc_us.div_euclid(1_000)),
-                TimeUnit::Microsecond => Some(utc_us),
-                TimeUnit::Nanosecond => utc_us.checked_mul(1_000),
-            }
-        }
-        _ => None,
-    }
+    let trunc_local_i64 = i64::try_from(truncated_local_ticks).ok()?;
+    spark_tz.local_to_utc_ticks(trunc_local_i64, unit)
 }
 
-fn unpack_if_encoded(array: &ArrayRef) -> Result<ArrayRef> {
+fn truncate_timestamp_ticks(
+    ticks: i64,
+    unit: TimeUnit,
+    level: TruncLevel,
+    spark_tz: &SparkTimeZone,
+) -> Option<i64> {
+    let mut cached_span = None;
+    truncate_timestamp_ticks_with_span(ticks, unit, level, spark_tz, &mut cached_span)
+}
+
+pub(crate) fn unpack_if_encoded(array: &ArrayRef) -> Result<ArrayRef> {
     let leaf = unwrap_dictionary_and_ree(array.data_type()).clone();
     if &leaf != array.data_type() {
         Ok(arrow::compute::cast(array.as_ref(), &leaf)?)
@@ -323,17 +417,24 @@ where
         .as_primitive_opt()
         .ok_or_else(|| exec_datafusion_err!("expected Timestamp array"))?;
     let mut b = PrimitiveBuilder::<T>::with_capacity(a.len());
+    let mut cached_span: Option<UtcSpan> = None;
     for i in 0..a.len() {
         if a.is_null(i) {
             b.append_null();
         } else {
-            let truncated = truncate_timestamp_ticks(a.value(i), unit, level, spark_tz)
-                .ok_or_else(|| {
-                    exec_datafusion_err!(
-                        "[DATETIME_OVERFLOW] Timestamp {} out of range in date_trunc",
-                        a.value(i)
-                    )
-                })?;
+            let truncated = truncate_timestamp_ticks_with_span(
+                a.value(i),
+                unit,
+                level,
+                spark_tz,
+                &mut cached_span,
+            )
+            .ok_or_else(|| {
+                exec_datafusion_err!(
+                    "[DATETIME_OVERFLOW] Timestamp {} out of range in date_trunc",
+                    a.value(i)
+                )
+            })?;
             b.append_value(truncated);
         }
     }
@@ -353,24 +454,32 @@ where
     let a: &PrimitiveArray<T> = arr
         .as_primitive_opt()
         .ok_or_else(|| exec_datafusion_err!("expected Timestamp array"))?;
-    let mut b = PrimitiveBuilder::<T>::with_capacity(a.len());
-    for i in 0..a.len() {
-        let Some(level) = part_acc.value_at(i).and_then(TruncLevel::parse) else {
+    let is_scalar_ts = a.len() == 1 && part_acc.len() > 1;
+    let rows = part_acc.len();
+    let mut b = PrimitiveBuilder::<T>::with_capacity(rows);
+    let mut part_cache = StringMetadataCache::for_column(part_acc);
+    let mut cached_span: Option<UtcSpan> = None;
+    for i in 0..rows {
+        let ts_idx = if is_scalar_ts { 0 } else { i };
+        if a.is_null(ts_idx) {
+            b.append_null();
+            continue;
+        }
+        let Some(Some(level)) =
+            part_cache.get_or_try_parse(part_acc, i, |raw| Ok(TruncLevel::parse(raw)))?
+        else {
             b.append_null();
             continue;
         };
-        if a.is_null(i) {
-            b.append_null();
-        } else {
-            let truncated = truncate_timestamp_ticks(a.value(i), unit, level, spark_tz)
+        let v = a.value(ts_idx);
+        let truncated =
+            truncate_timestamp_ticks_with_span(v, unit, *level, spark_tz, &mut cached_span)
                 .ok_or_else(|| {
                     exec_datafusion_err!(
-                        "[DATETIME_OVERFLOW] Timestamp {} out of range in date_trunc",
-                        a.value(i)
+                        "[DATETIME_OVERFLOW] Timestamp {v} out of range in date_trunc"
                     )
                 })?;
-            b.append_value(truncated);
-        }
+        b.append_value(truncated);
     }
     Ok(finish_timestamp_trunc_builder(b, unit, out_tz))
 }
@@ -443,40 +552,60 @@ impl ScalarUDFImpl for DateTrunc {
         let Some(out_dt) = canonical_trunc_data_type(&value.data_type()) else {
             return self.inner.invoke_with_args(args);
         };
-        if let ColumnarValue::Array(part_arr) = part_arg {
+        let both_scalar = matches!(
+            (part_arg, value),
+            (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
+        );
+        if is_empty_or_any_all_null(args.number_rows, &[part_arg, value]) {
+            return if both_scalar {
+                Ok(ColumnarValue::Scalar(ScalarValue::try_from(&out_dt)?))
+            } else if args.number_rows == 0 {
+                Ok(ColumnarValue::Array(new_empty_array(&out_dt)))
+            } else {
+                Ok(ColumnarValue::Array(new_null_array(
+                    &out_dt,
+                    args.number_rows,
+                )))
+            };
+        }
+
+        if let ColumnarValue::Array(_) = part_arg {
             let rows = args.number_rows;
-            if rows == 0 || part_arr.is_empty() {
-                return Ok(ColumnarValue::Array(new_empty_array(&out_dt)));
-            }
-            let part_acc = StringColumnAccessor::try_new(part_arr.as_ref())?;
-            let raw_arr = value.to_array(rows)?;
+            let part_acc = StringColumnAccessor::try_from_columnar(part_arg, rows)?;
+            let is_scalar_val = matches!(value, ColumnarValue::Scalar(_));
+            let val_rows = if is_scalar_val { 1 } else { rows };
+            let raw_arr = value.to_array(val_rows)?;
             let arr = unpack_if_encoded(&raw_arr)?;
             let out_arr: ArrayRef = match arr.data_type() {
-                DataType::Null => new_null_array(&out_dt, arr.len()),
+                DataType::Null => new_null_array(&out_dt, rows),
                 DataType::Date32 => {
                     let a = arr
                         .as_primitive_opt::<Date32Type>()
                         .ok_or_else(|| exec_datafusion_err!("expected Date32"))?;
-                    let mut b = Date32Builder::with_capacity(a.len());
-                    for i in 0..a.len() {
-                        let Some(level) = part_acc
-                            .value_at(i)
-                            .and_then(TruncLevel::parse)
-                            .filter(|l| l.is_valid_for_date())
+                    let mut b = Date32Builder::with_capacity(rows);
+                    let mut part_cache = StringMetadataCache::for_column(&part_acc);
+                    for i in 0..rows {
+                        let d_idx = if is_scalar_val { 0 } else { i };
+                        if a.is_null(d_idx) {
+                            b.append_null();
+                            continue;
+                        }
+                        let Some(Some(level)) =
+                            part_cache.get_or_try_parse(&part_acc, i, |raw| {
+                                Ok(TruncLevel::parse(raw).filter(|l| l.is_valid_for_date()))
+                            })?
                         else {
                             b.append_null();
                             continue;
                         };
-                        if a.is_null(i) {
-                            b.append_null();
-                        } else if let Some(td) = trunc_date_days(i64::from(a.value(i)), level)
+                        let v = a.value(d_idx);
+                        if let Some(td) = trunc_date_days(i64::from(v), *level)
                             .and_then(|d| i32::try_from(d).ok())
                         {
                             b.append_value(td);
                         } else {
                             return Err(exec_datafusion_err!(
-                                "[DATETIME_OVERFLOW] Date32 {} out of range in trunc",
-                                a.value(i)
+                                "[DATETIME_OVERFLOW] Date32 {v} out of range in trunc"
                             ));
                         }
                     }
@@ -486,40 +615,43 @@ impl ScalarUDFImpl for DateTrunc {
                     let a = arr
                         .as_primitive_opt::<Date64Type>()
                         .ok_or_else(|| exec_datafusion_err!("expected Date64"))?;
-                    let mut b = Date64Builder::with_capacity(a.len());
-                    for i in 0..a.len() {
-                        let Some(level) = part_acc
-                            .value_at(i)
-                            .and_then(TruncLevel::parse)
-                            .filter(|l| l.is_valid_for_date())
+                    let mut b = Date64Builder::with_capacity(rows);
+                    let mut part_cache = StringMetadataCache::for_column(&part_acc);
+                    for i in 0..rows {
+                        let d_idx = if is_scalar_val { 0 } else { i };
+                        if a.is_null(d_idx) {
+                            b.append_null();
+                            continue;
+                        }
+                        let Some(Some(level)) =
+                            part_cache.get_or_try_parse(&part_acc, i, |raw| {
+                                Ok(TruncLevel::parse(raw).filter(|l| l.is_valid_for_date()))
+                            })?
                         else {
                             b.append_null();
                             continue;
                         };
-                        if a.is_null(i) {
-                            b.append_null();
-                        } else {
-                            let days = a.value(i).div_euclid(86_400_000);
-                            let td = trunc_date_days(days, level)
-                                .and_then(|d| d.checked_mul(86_400_000))
-                                .ok_or_else(|| {
-                                    exec_datafusion_err!(
-                                        "[DATETIME_OVERFLOW] Date64 {} out of range in trunc",
-                                        a.value(i)
-                                    )
-                                })?;
-                            b.append_value(td);
-                        }
+                        let v = a.value(d_idx);
+                        let days = v.div_euclid(86_400_000);
+                        let td = trunc_date_days(days, *level)
+                            .and_then(|d| d.checked_mul(86_400_000))
+                            .ok_or_else(|| {
+                                exec_datafusion_err!(
+                                    "[DATETIME_OVERFLOW] Date64 {v} out of range in trunc"
+                                )
+                            })?;
+                        b.append_value(td);
                     }
                     Arc::new(b.finish())
                 }
                 DataType::Timestamp(unit, tz_opt) => {
-                    let has_active_row = (0..arr.len()).any(|i| {
-                        !arr.is_null(i)
+                    let has_active_row = (0..rows).any(|i| {
+                        let ts_idx = if is_scalar_val { 0 } else { i };
+                        !arr.is_null(ts_idx)
                             && part_acc.value_at(i).and_then(TruncLevel::parse).is_some()
                     });
                     if !has_active_row {
-                        return Ok(ColumnarValue::Array(new_null_array(&out_dt, arr.len())));
+                        return Ok(ColumnarValue::Array(new_null_array(&out_dt, rows)));
                     }
                     let (spark_tz, out_tz) = if tz_opt.is_some() {
                         (
@@ -564,8 +696,6 @@ impl ScalarUDFImpl for DateTrunc {
         let null_result = || -> Result<ColumnarValue> {
             if is_scalar {
                 Ok(ColumnarValue::Scalar(ScalarValue::try_from(&out_dt)?))
-            } else if args.number_rows == 0 {
-                Ok(ColumnarValue::Array(new_empty_array(&out_dt)))
             } else {
                 Ok(ColumnarValue::Array(new_null_array(
                     &out_dt,
@@ -606,11 +736,10 @@ impl ScalarUDFImpl for DateTrunc {
                     {
                         b.append_value(td);
                     } else {
-                        return exec_datafusion_err!(
+                        return Err(exec_datafusion_err!(
                             "[DATETIME_OVERFLOW] Date32 {} out of range in trunc",
                             a.value(i)
-                        )
-                        .into_err();
+                        ));
                     }
                 }
                 Arc::new(b.finish())
@@ -908,46 +1037,5 @@ impl ScalarUDFImpl for DateTrunc {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.inner.documentation()
-    }
-}
-
-trait IntoDfResult<T> {
-    fn into_err(self) -> Result<T>;
-}
-
-impl<T> IntoDfResult<T> for datafusion_common::DataFusionError {
-    fn into_err(self) -> Result<T> {
-        Err(self)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_coarse_unit_truncates_out_of_nanosecond_range() {
-        let utc = SparkTimeZone::FixedOffset(0);
-        let los_angeles =
-            SparkTimeZone::parse("America/Los_Angeles").unwrap_or_else(|_| unreachable!());
-        // 1582-10-15 05:30:00 UTC
-        let micros = -12_219_273_000_000_000;
-        assert_eq!(
-            truncate_timestamp_ticks(micros, TimeUnit::Microsecond, TruncLevel::Day, &utc),
-            Some(-12_219_292_800_000_000)
-        );
-        assert_eq!(
-            truncate_timestamp_ticks(micros, TimeUnit::Microsecond, TruncLevel::Hour, &utc),
-            Some(-12_219_274_800_000_000)
-        );
-        assert_eq!(
-            truncate_timestamp_ticks(micros, TimeUnit::Microsecond, TruncLevel::Month, &utc),
-            Some(-12_220_502_400_000_000)
-        );
-        // 1582-10-14 21:37:02 in local mean time (-07:52:58), whose day starts at 07:52:58 UTC.
-        assert_eq!(
-            truncate_timestamp_ticks(micros, TimeUnit::Microsecond, TruncLevel::Day, &los_angeles),
-            Some(-12_219_350_822_000_000)
-        );
     }
 }

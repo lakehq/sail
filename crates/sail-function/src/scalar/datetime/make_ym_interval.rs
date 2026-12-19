@@ -1,21 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, AsArray, IntervalYearMonthArray};
-use datafusion::arrow::compute::try_binary;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int32Type, IntervalUnit};
-use datafusion::arrow::error::ArrowError;
-use datafusion_common::types::NativeType;
-use datafusion_common::{Result, ScalarValue, internal_err, plan_err};
+use datafusion::arrow::array::{Array, PrimitiveBuilder};
+use datafusion::arrow::datatypes::{
+    DataType, Field, FieldRef, IntervalUnit, IntervalYearMonthType,
+};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use sail_common::spec::{
+    SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata, YearMonthIntervalField,
+};
 
 use crate::error::invalid_arg_count_exec_err;
+use crate::scalar::datetime::make_date::{
+    extract_int32_arg, finish_columnar, int32_arg_forces_nullable,
+};
 
 const MONTHS_PER_YEAR: i32 = 12;
 
+/// Sail-owned `make_ym_interval([years[, months]])` (`tag 135`).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct MakeYmInterval {
     ansi_mode: bool,
@@ -32,7 +39,7 @@ impl MakeYmInterval {
     pub fn new() -> Self {
         Self {
             ansi_mode: true,
-            signature: Signature::user_defined(Volatility::Immutable),
+            signature: Signature::variadic_any(Volatility::Immutable),
         }
     }
 
@@ -72,12 +79,23 @@ impl ScalarUDFImpl for MakeYmInterval {
         let nullable = args
             .arg_fields
             .iter()
-            .any(|f| f.is_nullable() || f.data_type().is_null());
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::Interval(IntervalUnit::YearMonth),
-            nullable,
-        )))
+            .any(|f| int32_arg_forces_nullable(f.as_ref()));
+        let metadata_json = SparkIntervalMetadata::YearMonth {
+            start_field: YearMonthIntervalField::Year,
+            end_field: YearMonthIntervalField::Month,
+        }
+        .to_json()
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+        let mut metadata = HashMap::with_capacity(1);
+        metadata.insert(SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), metadata_json);
+        Ok(Arc::new(
+            Field::new(
+                self.name(),
+                DataType::Interval(IntervalUnit::YearMonth),
+                nullable,
+            )
+            .with_metadata(metadata),
+        ))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -92,61 +110,50 @@ impl ScalarUDFImpl for MakeYmInterval {
             ));
         }
 
-        // Omitted arguments default to zero (Spark fills `Literal(0)` for absent years/months).
-        let zero = ColumnarValue::Scalar(ScalarValue::Int32(Some(0)));
-        let mut args = args.into_iter();
-        let year = args.next().unwrap_or_else(|| zero.clone());
-        let month = args.next().unwrap_or(zero);
-
-        // Spark's `MakeYMInterval` is null-intolerant: a NULL in a supplied argument yields NULL.
-        let scalar_null = |value: &ColumnarValue| matches!(value, ColumnarValue::Scalar(scalar) if scalar.is_null());
-        if scalar_null(&year) || scalar_null(&month) {
-            return Ok(ColumnarValue::Scalar(ScalarValue::IntervalYearMonth(None)));
+        if number_rows == 0 {
+            let empty = PrimitiveBuilder::<IntervalYearMonthType>::with_capacity(0).finish();
+            return Ok(ColumnarValue::Array(Arc::new(empty)));
         }
 
-        let years = year.to_array(number_rows)?;
-        let months = month.to_array(number_rows)?;
-        let years = years.as_primitive::<Int32Type>();
-        let months = months.as_primitive::<Int32Type>();
-
-        // `try_binary` propagates array nulls and lets us surface Spark's overflow error, which is
-        // raised regardless of `spark.sql.ansi.enabled` (year-month interval math uses exact ops).
-        let result: IntervalYearMonthArray = try_binary(years, months, checked_ym_interval)?
-            .with_data_type(DataType::Interval(IntervalUnit::YearMonth));
-        Ok(ColumnarValue::Array(Arc::new(result) as ArrayRef))
-    }
-
-    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        if arg_types.len() > 2 {
-            return Err(invalid_arg_count_exec_err(
-                "make_ym_interval",
-                (0, 2),
-                arg_types.len(),
-            ));
+        if args.is_empty() {
+            return Ok(ColumnarValue::Scalar(ScalarValue::IntervalYearMonth(Some(
+                0,
+            ))));
         }
-        for arg_type in arg_types {
-            let native: NativeType = arg_type.into();
-            if !(native.is_integer() || matches!(native, NativeType::String | NativeType::Null)) {
-                return plan_err!(
-                    "The arguments of Spark `make_ym_interval` must be integer or string or null"
-                );
+
+        let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let eval_rows = if all_scalars { 1 } else { number_rows };
+
+        let years = args
+            .first()
+            .map(|c| extract_int32_arg(c, self.ansi_mode, eval_rows))
+            .transpose()?;
+        let months = args
+            .get(1)
+            .map(|c| extract_int32_arg(c, self.ansi_mode, eval_rows))
+            .transpose()?;
+
+        let mut builder = PrimitiveBuilder::<IntervalYearMonthType>::with_capacity(eval_rows);
+        for i in 0..eval_rows {
+            if years.as_ref().is_some_and(|a| a.is_null(i))
+                || months.as_ref().is_some_and(|a| a.is_null(i))
+            {
+                builder.append_null();
+                continue;
             }
+            let y = years.as_ref().map_or(0, |a| a.value(i));
+            let m = months.as_ref().map_or(0, |a| a.value(i));
+            let Some(total_months) = y
+                .checked_mul(MONTHS_PER_YEAR)
+                .and_then(|total| total.checked_add(m))
+            else {
+                return exec_err!(
+                    "[INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION] Integer overflow while operating with intervals."
+                );
+            };
+            builder.append_value(total_months);
         }
-        Ok(vec![DataType::Int32; arg_types.len()])
-    }
-}
 
-/// Computes `years * 12 + months`, raising Spark's interval overflow error on wrap.
-///
-/// Matches Spark `MakeYMInterval`, which uses `Math.multiplyExact`/`Math.addExact` and therefore
-/// errors on Int32 overflow independently of `spark.sql.ansi.enabled`.
-fn checked_ym_interval(years: i32, months: i32) -> std::result::Result<i32, ArrowError> {
-    years
-        .checked_mul(MONTHS_PER_YEAR)
-        .and_then(|total| total.checked_add(months))
-        .ok_or_else(|| {
-            ArrowError::ComputeError(
-                "[INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION] Integer overflow while operating with intervals.".to_string(),
-            )
-        })
+        finish_columnar(Arc::new(builder.finish()), all_scalars)
+    }
 }

@@ -6,10 +6,13 @@ use datafusion::arrow::array::{Array, ListArray, StructArray, TimestampMicroseco
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
 use datafusion_common::cast::as_timestamp_microsecond_array;
-use datafusion_common::{Result, exec_err, internal_err, plan_err};
+use datafusion_common::{Result, exec_datafusion_err, exec_err, internal_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+
+use crate::scalar::datetime::make_date::unwrap_encoded_array;
 
 /// Computes Spark `window` candidates at execute time, so the plan stays bounded
 /// regardless of the `windowDuration / slideDuration` ratio. For each input
@@ -63,7 +66,8 @@ impl ScalarUDFImpl for WindowBuckets {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let tz = if let [field] = args.arg_fields
-            && let DataType::Timestamp(TimeUnit::Microsecond, tz) = field.data_type()
+            && let DataType::Timestamp(TimeUnit::Microsecond, tz) =
+                unwrap_dictionary_and_ree(field.data_type())
         {
             tz.clone()
         } else {
@@ -83,7 +87,7 @@ impl ScalarUDFImpl for WindowBuckets {
         ]));
         Ok(Arc::new(Field::new(
             self.name(),
-            DataType::List(Arc::new(Field::new("item", item, true))),
+            DataType::List(Arc::new(Field::new("item", item, false))),
             false,
         )))
     }
@@ -99,7 +103,7 @@ impl ScalarUDFImpl for WindowBuckets {
             [t] => t,
             _ => return exec_err!("window_buckets requires 1 argument"),
         };
-        let array = time.to_array(number_rows)?;
+        let array = unwrap_encoded_array(time.to_array(number_rows)?)?;
         let times = as_timestamp_microsecond_array(&array)?;
 
         let DataType::List(item_field) = return_field.data_type() else {
@@ -115,7 +119,16 @@ impl ScalarUDFImpl for WindowBuckets {
             _ => return exec_err!("window_buckets bucket field type must be Timestamp(us, *)"),
         };
 
-        let n = (self.window_duration + self.slide_duration - 1) / self.slide_duration;
+        let w = i128::from(self.window_duration);
+        let s = i128::from(self.slide_duration);
+        if w <= 0 || s <= 0 {
+            return exec_err!(
+                "window_buckets requires positive window ({w}) and slide ({s}) durations"
+            );
+        }
+        let start_time = i128::from(self.start_time);
+        let n = (w - 1) / s + 1;
+
         let mut starts: Vec<i64> = Vec::new();
         let mut ends: Vec<i64> = Vec::new();
         let mut offsets: Vec<i32> = Vec::with_capacity(times.len() + 1);
@@ -123,19 +136,35 @@ impl ScalarUDFImpl for WindowBuckets {
 
         for i in 0..times.len() {
             if !times.is_null(i) {
-                let ts = times.value(i);
-                let offset_us = (ts - self.start_time).rem_euclid(self.slide_duration);
+                let ts = i128::from(times.value(i));
+                let offset_us = (ts - start_time).rem_euclid(s);
                 let last_start = ts - offset_us;
                 for j in 0..n {
-                    let ws = last_start - j * self.slide_duration;
-                    let we = ws + self.window_duration;
-                    if ws <= ts && ts < we {
+                    let ws128 = last_start - j * s;
+                    let we128 = ws128 + w;
+                    if ws128 <= ts && ts < we128 {
+                        let ws = i64::try_from(ws128).map_err(|_| {
+                            exec_datafusion_err!(
+                                "[DATETIME_OVERFLOW] Datetime operation overflow: window bucket start; long overflow."
+                            )
+                        })?;
+                        let we = i64::try_from(we128).map_err(|_| {
+                            exec_datafusion_err!(
+                                "[DATETIME_OVERFLOW] Datetime operation overflow: window bucket end; long overflow."
+                            )
+                        })?;
                         starts.push(ws);
                         ends.push(we);
                     }
                 }
             }
-            offsets.push(starts.len() as i32);
+            let next_offset = i32::try_from(starts.len()).map_err(|_| {
+                exec_datafusion_err!(
+                    "window_buckets output exceeds i32 ListArray offset capacity: {}",
+                    starts.len()
+                )
+            })?;
+            offsets.push(next_offset);
         }
 
         let start_arr = TimestampMicrosecondArray::from(starts).with_timezone_opt(tz.clone());

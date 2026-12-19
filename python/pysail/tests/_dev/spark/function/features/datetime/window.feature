@@ -178,8 +178,6 @@ Feature: window() time-based windowing function
   Background:
       Given config spark.sql.session.timeZone = America/Los_Angeles
 
-    # The grouping struct is non-nullable in Spark; Sail widens it.
-    @sail-bug
     @function(nullability)
     Scenario: a date is cast to a session time zone timestamp, not timestamp_ntz
       When query
@@ -210,8 +208,8 @@ Feature: window() time-based windowing function
   Rule: Interval literal durations
 
     # Spark only accepts an integer, long or string literal as the window duration; an INTERVAL
-    # literal is rejected during analysis. Sail accepts it.
-    @sail-bug
+    # literal is rejected during analysis. Sail accepts it as an intentional superset (D11).
+    @sail-only
     Scenario: a day-time interval literal is used as the window duration
       When query
         """
@@ -220,9 +218,11 @@ Feature: window() time-based windowing function
         GROUP BY window(b, INTERVAL '5' MINUTE)
         ORDER BY start
         """
-      Then query error The duration and time inputs to window must be an integer, long or string literal
+      Then query result ordered
+        | start               | end                 | cnt |
+        | 2021-01-01 00:00:00 | 2021-01-01 00:05:00 | 1   |
 
-    @sail-bug
+    @sail-only
     Scenario: a calendar interval literal is used as the window duration
       When query
         """
@@ -231,12 +231,12 @@ Feature: window() time-based windowing function
         GROUP BY window(b, INTERVAL '5 minutes')
         ORDER BY start
         """
-      Then query error The duration and time inputs to window must be an integer, long or string literal
+      Then query result ordered
+        | start               | end                 | cnt |
+        | 2021-01-01 00:00:00 | 2021-01-01 00:05:00 | 1   |
 
   Rule: Argument validation
 
-    # Sail and Spark report different error messages for these cases.
-    @sail-bug
     Scenario Outline: Argument validation: <case>
       When query
         """
