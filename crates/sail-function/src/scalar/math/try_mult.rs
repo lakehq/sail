@@ -2,25 +2,18 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray};
-use datafusion::arrow::compute::{CastOptions, cast_with_options};
-use datafusion::arrow::datatypes::IntervalUnit::{MonthDayNano, YearMonth};
-use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, Int32Type, Int64Type, IntervalMonthDayNanoType,
-    IntervalYearMonthType,
-};
+use datafusion::arrow::array::{ArrayRef, AsArray};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int32Type, Int64Type};
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{Result, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_functions::utils::make_scalar_function;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use crate::error::unsupported_data_types_exec_err;
-use crate::scalar::math::utils::try_op::{
-    try_binary_op_primitive, try_op_interval_monthdaynano_i32, try_op_interval_monthdaynano_i64,
-    try_op_interval_yearmonth_i32,
-};
+use crate::scalar::math::utils::try_op::try_binary_op_primitive;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct TryMult {
@@ -57,40 +50,20 @@ impl ScalarUDFImpl for TryMult {
     }
 
     /// Spark: `TryMultiply` is `RuntimeReplaceable`; both replacement branches declare `true`.
-    /// numeric  <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/arithmetic.scala#L236>
-    /// fallback <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/TryEval.scala#L50>
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let arg_types = args
-            .arg_fields
-            .iter()
-            .map(|f| f.data_type().clone())
-            .collect::<Vec<_>>();
-        let data_type = match arg_types.as_slice() {
-            [DataType::Int32, DataType::Int32] => DataType::Int32,
-            [DataType::Int64, DataType::Int64]
-            | [DataType::Int32, DataType::Int64]
-            | [DataType::Int64, DataType::Int32] => DataType::Int64,
-            [
-                DataType::Interval(YearMonth),
-                DataType::Int32 | DataType::Int64,
-            ]
-            | [
-                DataType::Int32 | DataType::Int64,
-                DataType::Interval(YearMonth),
-            ] => DataType::Interval(YearMonth),
-            [
-                DataType::Interval(MonthDayNano),
-                DataType::Int32 | DataType::Int64,
-            ]
-            | [
-                DataType::Int32 | DataType::Int64,
-                DataType::Interval(MonthDayNano),
-            ] => DataType::Interval(MonthDayNano),
+        let [left_f, right_f] = take_function_args(self.name(), args.arg_fields)?;
+        let l = unwrap_dictionary_and_ree(left_f.data_type());
+        let r = unwrap_dictionary_and_ree(right_f.data_type());
+        let data_type = match (l, r) {
+            (DataType::Int32, DataType::Int32) => DataType::Int32,
+            (DataType::Int64, DataType::Int64)
+            | (DataType::Int32, DataType::Int64)
+            | (DataType::Int64, DataType::Int32) => DataType::Int64,
             _ => {
                 return Err(unsupported_data_types_exec_err(
                     "try_multiply",
-                    "Int32, Int64, Interval(YearMonth), Interval(MonthDayNano)",
-                    &arg_types,
+                    "Int32 or Int64",
+                    &[left_f.data_type().clone(), right_f.data_type().clone()],
                 ));
             }
         };
@@ -98,27 +71,22 @@ impl ScalarUDFImpl for TryMult {
     }
 
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        let [left, right] = take_function_args("try_multiply", types)?;
+        let [left_in, right_in] = take_function_args("try_multiply", types)?;
+        let left = unwrap_dictionary_and_ree(left_in);
+        let right = unwrap_dictionary_and_ree(right_in);
 
         match (left, right) {
             (DataType::Null, _) => Ok(vec![right.clone(), right.clone()]),
             (_, DataType::Null) => Ok(vec![left.clone(), left.clone()]),
-            (DataType::Int32, DataType::Int32)
-            | (DataType::Int64, DataType::Int64)
-            | (
-                DataType::Interval(YearMonth) | DataType::Interval(MonthDayNano),
-                DataType::Int32 | DataType::Int64,
-            )
-            | (
-                DataType::Int32 | DataType::Int64,
-                DataType::Interval(YearMonth) | DataType::Interval(MonthDayNano),
-            ) => Ok(vec![left.clone(), right.clone()]),
+            (DataType::Int32, DataType::Int32) | (DataType::Int64, DataType::Int64) => {
+                Ok(vec![left.clone(), right.clone()])
+            }
             (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32) => {
                 Ok(vec![DataType::Int64, DataType::Int64])
             }
             _ => Err(unsupported_data_types_exec_err(
                 "try_multiply",
-                "Int32, Int64, Interval(YearMonth), Interval(MonthDayNano)",
+                "Int32 or Int64",
                 types,
             )),
         }
@@ -132,15 +100,6 @@ impl ScalarUDFImpl for TryMult {
 fn try_multiply_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
     let [left_arr, right_arr] = take_function_args("try_multiply", args)?;
 
-    let (left_arr, right_arr) = if matches!(
-        right_arr.data_type(),
-        DataType::Interval(YearMonth) | DataType::Interval(MonthDayNano)
-    ) {
-        (right_arr, left_arr)
-    } else {
-        (left_arr, right_arr)
-    };
-
     match (left_arr.data_type(), right_arr.data_type()) {
         (DataType::Int32, DataType::Int32) => {
             let l = left_arr.as_primitive::<Int32Type>();
@@ -152,36 +111,9 @@ fn try_multiply_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
             let r = right_arr.as_primitive::<Int64Type>();
             Ok(Arc::new(try_binary_op_primitive(l, r, i64::checked_mul)))
         }
-        (DataType::Interval(YearMonth), DataType::Int32 | DataType::Int64) => {
-            let right_arr = if matches!(right_arr.data_type(), DataType::Int32) {
-                Ok(right_arr.clone())
-            } else {
-                cast_with_options(&right_arr, &DataType::Int32, &CastOptions::default())
-            }?;
-            let l = left_arr.as_primitive::<IntervalYearMonthType>();
-            let r = right_arr.as_primitive::<Int32Type>();
-            Ok(Arc::new(try_op_interval_yearmonth_i32(
-                l,
-                r,
-                i32::checked_mul,
-            )))
-        }
-        (DataType::Interval(MonthDayNano), DataType::Int32 | DataType::Int64) => {
-            let l = left_arr.as_primitive::<IntervalMonthDayNanoType>();
-
-            Ok(Arc::new(
-                if matches!(right_arr.data_type(), DataType::Int32) {
-                    let r = right_arr.as_primitive::<Int32Type>();
-                    try_op_interval_monthdaynano_i32(l, r, |a, b| a.checked_mul(b as i64))
-                } else {
-                    let r = right_arr.as_primitive::<Int64Type>();
-                    try_op_interval_monthdaynano_i64(l, r, i64::checked_mul)
-                },
-            ))
-        }
         (l, r) => Err(unsupported_data_types_exec_err(
             "try_multiply",
-            "Int32, Int64, Interval(YearMonth), Interval(MonthDayNano)",
+            "Int32 or Int64",
             &[l.clone(), r.clone()],
         )),
     }

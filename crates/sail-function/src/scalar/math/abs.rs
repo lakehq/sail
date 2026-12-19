@@ -20,7 +20,11 @@ use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common_datafusion::metadata::field_with_type_metadata;
+use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::metadata::{
+    field_spark_interval_metadata_raw, field_with_type_metadata,
+};
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
@@ -77,18 +81,32 @@ impl ScalarUDFImpl for Abs {
                 args.arg_fields.len(),
             ));
         };
-        if arg.data_type().is_numeric()
-            || arg.data_type().is_null()
-            || matches!(
-                arg.data_type(),
-                DataType::Interval(_) | DataType::Duration(_)
-            )
+        let raw_dt = unwrap_dictionary_and_ree(arg.data_type());
+        if raw_dt.is_numeric()
+            || raw_dt.is_null()
+            || matches!(raw_dt, DataType::Interval(_) | DataType::Duration(_))
         {
-            Ok(Arc::new(field_with_type_metadata(
-                self.name(),
-                arg,
-                arg.is_nullable() || arg.data_type().is_null(),
-            )))
+            let nullable =
+                arg.is_nullable() || unpacked_values_nullable(arg.data_type()) || raw_dt.is_null();
+            let mut field = field_with_type_metadata(self.name(), arg, nullable);
+            if matches!(
+                raw_dt,
+                DataType::Interval(IntervalUnit::YearMonth | IntervalUnit::DayTime)
+                    | DataType::Duration(_)
+            ) && !field
+                .metadata()
+                .contains_key(SAIL_SPARK_INTERVAL_METADATA_KEY)
+                && let Some(meta) = field_spark_interval_metadata_raw(arg)
+            {
+                field.metadata_mut().insert(
+                    SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                    meta.to_string(),
+                );
+            }
+            if field.data_type() != raw_dt {
+                field = field.with_data_type(raw_dt.clone());
+            }
+            Ok(Arc::new(field))
         } else {
             Err(unsupported_data_type_exec_err(
                 "abs",
@@ -99,13 +117,13 @@ impl ScalarUDFImpl for Abs {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        if arg_types.len() != 1 {
+        let [arg_type] = arg_types else {
             return Err(invalid_arg_count_exec_err("abs", (1, 1), arg_types.len()));
-        }
-        match &arg_types[0] {
+        };
+        match unwrap_dictionary_and_ree(arg_type) {
             t if t.is_numeric() => Ok(vec![t.clone()]),
             DataType::Null => Ok(vec![DataType::Null]),
-            DataType::Interval(_) | DataType::Duration(_) => Ok(vec![arg_types[0].clone()]),
+            dt @ (DataType::Interval(_) | DataType::Duration(_)) => Ok(vec![dt.clone()]),
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                 Ok(vec![DataType::Float64])
             }
@@ -118,13 +136,19 @@ impl ScalarUDFImpl for Abs {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [first_arg] = args.args.as_slice() else {
+            return Err(invalid_arg_count_exec_err("abs", (1, 1), args.args.len()));
+        };
         // Float/Decimal/UInt/Null have no ANSI overflow concerns; delegate to
         // DataFusion's built-in abs so the kernel stays correct even on
         // bypass paths where `simplify` has not rewritten the call.
         if matches!(
-            args.args[0].data_type(),
-            DataType::Float32
+            first_arg.data_type(),
+            DataType::Float16
+                | DataType::Float32
                 | DataType::Float64
+                | DataType::Decimal32(_, _)
+                | DataType::Decimal64(_, _)
                 | DataType::Decimal128(_, _)
                 | DataType::Decimal256(_, _)
                 | DataType::UInt8
@@ -463,17 +487,19 @@ impl ScalarUDFImpl for Abs {
     }
 
     fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
+        let [first] = args.as_slice() else {
+            return Err(invalid_arg_count_exec_err("abs", (1, 1), args.len()));
+        };
         // Idempotence: abs(abs(x)) = abs(x).
-        if args.len() == 1
-            && let Expr::ScalarFunction(inner) = &args[0]
+        if let Expr::ScalarFunction(inner) = first
             && let Some(inner_abs) = inner.func.inner().downcast_ref::<Self>()
             && inner_abs.ansi_mode == self.ansi_mode
         {
-            return Ok(ExprSimplifyResult::Simplified(args[0].clone()));
+            return Ok(ExprSimplifyResult::Simplified(first.clone()));
         }
 
-        let dt = info.get_data_type(&args[0])?;
-        match dt {
+        let dt = info.get_data_type(first)?;
+        match unwrap_dictionary_and_ree(&dt) {
             // Keep in invoke_with_args: interval/duration, and signed integers
             // (where invoke branches on self.ansi_mode between wrapping_abs and
             // checked_abs to honour Spark's ANSI semantics).
@@ -489,7 +515,9 @@ impl ScalarUDFImpl for Abs {
     }
 
     fn output_ordering(&self, input: &[ExprProperties]) -> Result<SortProperties> {
-        let arg = &input[0];
+        let [arg] = input else {
+            return Err(invalid_arg_count_exec_err("abs", (1, 1), input.len()));
+        };
         let range = &arg.range;
         if range.lower().data_type() != range.upper().data_type() {
             return internal_err!("Endpoints of an Interval should have the same type");
