@@ -86,7 +86,9 @@ def test_sql_reset_of_the_session_time_zone_resets_the_datafusion_time_zone(spar
 def test_conf_unset_of_the_session_time_zone_resets_the_datafusion_time_zone(spark):
     spark.conf.set(KEY, "Pacific/Kiritimati")
     spark.conf.unset(KEY)
-    assert current_time_zone(spark) != "Pacific/Kiritimati"
+    zone = current_time_zone(spark)
+    assert zone != "Pacific/Kiritimati"
+    assert spark.conf.get(KEY) == zone
     assert_time_zones_agree(spark)
 
 

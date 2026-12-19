@@ -22,7 +22,7 @@ use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::session::config::builtin_config_entries;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_common_datafusion::session::time_zone::{
-    insert_spark_session_time_zone, spark_session_time_zone,
+    insert_spark_session_time_zone, spark_session_ansi_mode, spark_session_time_zone,
 };
 use sail_object_store::{
     DynamicObjectStoreRegistry, FailedNotIssuedRoute, SessionStorageCredentialFetch, StorageRoutes,
@@ -120,15 +120,13 @@ impl JobSession {
             parquet,
             spark_time_zone: spark_session_time_zone(options).map(ToString::to_string),
             unset_options,
+            spark_ansi_mode: spark_session_ansi_mode(options),
         })
     }
 
     /// Returns the options of the driver session.
     pub(crate) fn config_options(&self) -> Result<ConfigOptions> {
         let mut options = ConfigOptions::default();
-        if let Some(time_zone) = &self.spark_time_zone {
-            insert_spark_session_time_zone(&mut options, time_zone);
-        }
         for (key, value) in &self.options {
             let Some(field) = key.strip_prefix(DATAFUSION_PREFIX) else {
                 return internal_err!("invalid session option from the driver: {key}");
@@ -137,6 +135,12 @@ impl JobSession {
             // some keys to several fields.
             ConfigField::set(&mut options, field, value)
                 .map_err(|e| e.context(format!("cannot apply session option {key}")))?;
+        }
+        if let Some(time_zone) = &self.spark_time_zone {
+            let ansi_mode = self
+                .spark_ansi_mode
+                .unwrap_or(options.execution.enable_ansi_mode);
+            insert_spark_session_time_zone(&mut options, time_zone, ansi_mode)?;
         }
         for key in &self.unset_options {
             ClearableFormatOption::parse(key)?.clear(&mut options);
@@ -959,7 +963,7 @@ mod tests {
         );
 
         let mut ext_only = ConfigOptions::default();
-        insert_spark_session_time_zone(&mut ext_only, "+05:30:15");
+        insert_spark_session_time_zone(&mut ext_only, "+05:30:15", false)?;
         assert_eq!(ext_only.execution.time_zone, None);
         let (_, ext_only_options) = round_trip(&ext_only)?;
         assert_eq!(

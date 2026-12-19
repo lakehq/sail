@@ -2,6 +2,5 @@
 
 pub(crate) mod common;
 pub mod format;
-pub(crate) mod parser;
-
 pub use parser::parse_time_nanoseconds;
+pub(crate) use sail_common::datetime::parse as parser;

@@ -4,18 +4,19 @@ use std::fmt::{Debug, Display, Formatter};
 use std::hash::Hash;
 
 use datafusion::arrow::array::Array;
-use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
-use datafusion_common::{Result, ScalarValue, not_impl_err, plan_err};
+use datafusion_common::{DataFusionError, Result, ScalarValue, plan_err};
 use half::f16;
+use sail_common::datetime::format_iso::{
+    format_iso_date32, format_iso_date64, format_iso_time32_millis, format_iso_time32_seconds,
+    format_iso_time64_micros, format_iso_time64_nanos, format_iso_timestamp,
+};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::formatter::{
-    Date32Formatter, Date64Formatter, DurationMicrosecondFormatter, DurationMillisecondFormatter,
-    DurationNanosecondFormatter, DurationSecondFormatter, IntervalDayTimeFormatter,
-    IntervalMonthDayNanoFormatter, IntervalYearMonthFormatter, Time32MillisecondFormatter,
-    Time32SecondFormatter, Time64MicrosecondFormatter, Time64NanosecondFormatter,
-    TimestampMicrosecondFormatter, TimestampMillisecondFormatter, TimestampNanosecondFormatter,
-    TimestampSecondFormatter,
+    DurationMicrosecondFormatter, DurationMillisecondFormatter, DurationNanosecondFormatter,
+    DurationSecondFormatter, IntervalDayTimeFormatter, IntervalMonthDayNanoFormatter,
+    IntervalYearMonthFormatter,
 };
 use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -64,9 +65,10 @@ impl PlanFormatter for SparkPlanFormatter {
             DataType::Float16 => Ok("half float".to_string()),
             DataType::Float32 => Ok("float".to_string()),
             DataType::Float64 => Ok("double".to_string()),
-            DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale) => {
-                Ok(format!("decimal({precision},{scale})"))
-            }
+            DataType::Decimal32(precision, scale)
+            | DataType::Decimal64(precision, scale)
+            | DataType::Decimal128(precision, scale)
+            | DataType::Decimal256(precision, scale) => Ok(format!("decimal({precision},{scale})")),
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok("string".to_string()),
             DataType::Date32 => Ok("date".to_string()),
             DataType::Date64 => Ok("date64".to_string()),
@@ -134,11 +136,7 @@ impl PlanFormatter for SparkPlanFormatter {
                 self.data_type_to_simple_string(key_type)?,
                 self.data_type_to_simple_string(value_type)?
             )),
-            DataType::RunEndEncoded(_, _)
-            | DataType::Decimal32(_, _)
-            | DataType::Decimal64(_, _) => {
-                not_impl_err!("data type: {data_type:?}")
-            }
+            DataType::RunEndEncoded(_, values) => self.field_to_simple_string(values),
         }
     }
 
@@ -208,86 +206,89 @@ impl PlanFormatter for SparkPlanFormatter {
                 Some(value) => Ok(spark_f64_to_string(*value)),
                 None => Ok("NULL".to_string()),
             },
-            // For timestamp values with no time zone, we use UTC as the time zone for formatting.
+            // For timestamp values with no time zone, we format on the UTC wall-clock grid.
             ScalarValue::TimestampSecond(seconds, timezone) => match seconds {
-                Some(seconds) => {
-                    let (prefix, tz) = if timezone.is_some() {
-                        ("TIMESTAMP", Some(display_timezone.parse::<Tz>()?))
-                    } else {
-                        ("TIMESTAMP_NTZ", None)
-                    };
-                    let timestamp = TimestampSecondFormatter(*seconds, tz.as_ref());
-                    Ok(format!("{prefix} '{timestamp}'"))
-                }
+                Some(seconds) => format_timestamp_literal(
+                    *seconds,
+                    TimeUnit::Second,
+                    timezone.is_some(),
+                    display_timezone,
+                ),
                 None => Ok("NULL".to_string()),
             },
             ScalarValue::TimestampMillisecond(milliseconds, timezone) => match milliseconds {
-                Some(milliseconds) => {
-                    let (prefix, tz) = if timezone.is_some() {
-                        ("TIMESTAMP", Some(display_timezone.parse::<Tz>()?))
-                    } else {
-                        ("TIMESTAMP_NTZ", None)
-                    };
-                    let timestamp = TimestampMillisecondFormatter(*milliseconds, tz.as_ref());
-                    Ok(format!("{prefix} '{timestamp}'"))
-                }
+                Some(milliseconds) => format_timestamp_literal(
+                    *milliseconds,
+                    TimeUnit::Millisecond,
+                    timezone.is_some(),
+                    display_timezone,
+                ),
                 None => Ok("NULL".to_string()),
             },
             ScalarValue::TimestampMicrosecond(microseconds, timezone) => match microseconds {
-                Some(microseconds) => {
-                    let (prefix, tz) = if timezone.is_some() {
-                        ("TIMESTAMP", Some(display_timezone.parse::<Tz>()?))
-                    } else {
-                        ("TIMESTAMP_NTZ", None)
-                    };
-                    let timestamp = TimestampMicrosecondFormatter(*microseconds, tz.as_ref());
-                    Ok(format!("{prefix} '{timestamp}'"))
-                }
+                Some(microseconds) => format_timestamp_literal(
+                    *microseconds,
+                    TimeUnit::Microsecond,
+                    timezone.is_some(),
+                    display_timezone,
+                ),
                 None => Ok("NULL".to_string()),
             },
             ScalarValue::TimestampNanosecond(nanoseconds, timezone) => match nanoseconds {
-                Some(nanoseconds) => {
-                    let (prefix, tz) = if timezone.is_some() {
-                        ("TIMESTAMP", Some(display_timezone.parse::<Tz>()?))
-                    } else {
-                        ("TIMESTAMP_NTZ", None)
-                    };
-                    let timestamp = TimestampNanosecondFormatter(*nanoseconds, tz.as_ref());
-                    Ok(format!("{prefix} '{timestamp}'"))
-                }
+                Some(nanoseconds) => format_timestamp_literal(
+                    *nanoseconds,
+                    TimeUnit::Nanosecond,
+                    timezone.is_some(),
+                    display_timezone,
+                ),
                 None => Ok("NULL".to_string()),
             },
             ScalarValue::Date32(days) => match days {
-                Some(days) => Ok(format!("DATE '{}'", Date32Formatter(*days))),
+                Some(days) => {
+                    let s = format_iso_date32(*days)
+                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                    Ok(format!("DATE '{s}'"))
+                }
                 None => Ok("NULL".to_string()),
             },
             ScalarValue::Date64(milliseconds) => match milliseconds {
-                Some(milliseconds) => Ok(format!("DATE '{}'", Date64Formatter(*milliseconds))),
+                Some(milliseconds) => {
+                    let s = format_iso_date64(*milliseconds)
+                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                    Ok(format!("DATE '{s}'"))
+                }
                 None => Ok("NULL".to_string()),
             },
             ScalarValue::Time32Second(seconds) => match seconds {
-                Some(seconds) => Ok(format!("TIME '{}'", Time32SecondFormatter(*seconds))),
+                Some(seconds) => {
+                    let s = format_iso_time32_seconds(*seconds)
+                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                    Ok(format!("TIME '{s}'"))
+                }
                 None => Ok("NULL".to_string()),
             },
             ScalarValue::Time32Millisecond(milliseconds) => match milliseconds {
-                Some(milliseconds) => Ok(format!(
-                    "TIME '{}'",
-                    Time32MillisecondFormatter(*milliseconds)
-                )),
+                Some(milliseconds) => {
+                    let s = format_iso_time32_millis(*milliseconds)
+                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                    Ok(format!("TIME '{s}'"))
+                }
                 None => Ok("NULL".to_string()),
             },
             ScalarValue::Time64Microsecond(microseconds) => match microseconds {
-                Some(microseconds) => Ok(format!(
-                    "TIME '{}'",
-                    Time64MicrosecondFormatter(*microseconds)
-                )),
+                Some(microseconds) => {
+                    let s = format_iso_time64_micros(*microseconds)
+                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                    Ok(format!("TIME '{s}'"))
+                }
                 None => Ok("NULL".to_string()),
             },
             ScalarValue::Time64Nanosecond(nanoseconds) => match nanoseconds {
-                Some(nanoseconds) => Ok(format!(
-                    "TIME '{}'",
-                    Time64NanosecondFormatter(*nanoseconds)
-                )),
+                Some(nanoseconds) => {
+                    let s = format_iso_time64_nanos(*nanoseconds)
+                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                    Ok(format!("TIME '{s}'"))
+                }
                 None => Ok("NULL".to_string()),
             },
             ScalarValue::DurationSecond(seconds) => match seconds {
@@ -424,8 +425,8 @@ impl PlanFormatter for SparkPlanFormatter {
                 }
                 None => Ok("NULL".to_string()),
             },
-            ScalarValue::RunEndEncoded(_, _, _) => {
-                not_impl_err!("RunEndEncoded scalar value is not supported in SQL")
+            ScalarValue::RunEndEncoded(_, _, value) => {
+                self.literal_to_string(value.as_ref(), display_timezone)
             }
         }
     }
@@ -719,6 +720,24 @@ impl PlanFormatter for SparkPlanFormatter {
 }
 
 struct BinaryDisplay<'a>(pub &'a Vec<u8>);
+
+fn format_timestamp_literal(
+    ticks: i64,
+    unit: TimeUnit,
+    has_timezone: bool,
+    display_timezone: &str,
+) -> Result<String> {
+    let (prefix, tz) = if has_timezone {
+        let parsed = SparkTimeZone::parse(display_timezone)
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+        ("TIMESTAMP", Some(parsed))
+    } else {
+        ("TIMESTAMP_NTZ", None)
+    };
+    let formatted = format_iso_timestamp(ticks, unit, tz.as_ref())
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    Ok(format!("{prefix} '{formatted}'"))
+}
 
 impl Display for BinaryDisplay<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {

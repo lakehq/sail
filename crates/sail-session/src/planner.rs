@@ -107,9 +107,7 @@ use sail_plan::catalog::CatalogCommandNode;
 use sail_plan::procedure::LakeProcedureNode;
 use sail_plan::shared_cte::SharedCteBody;
 
-use crate::scalar_subquery::{
-    ensure_scalar_subquery_nullability, share_equivalent_scalar_subqueries,
-};
+use crate::scalar_subquery::share_equivalent_scalar_subqueries;
 use crate::shared_cte::{SharedCtePlanner, shared_cte_bodies};
 
 #[derive(Debug)]
@@ -315,8 +313,7 @@ impl ExtensionQueryPlanner {
             Arc::new(shared_ctes.clone()),
         ];
         let planner = DefaultPhysicalPlanner::with_extension_planners(extension_planners);
-        let plan = planner.create_physical_plan(&logical_plan, session).await?;
-        ensure_scalar_subquery_nullability(plan)
+        planner.create_physical_plan(&logical_plan, session).await
     }
 }
 
@@ -980,8 +977,7 @@ fn plan_range_sample(
     )?);
     // Step 2: the physical optimizer runs on the main query after this node is planned,
     // and the sample is not part of it, so the sample is optimized here. This pushes
-    // the projection into the scan. The main query path also runs
-    // `ensure_scalar_subquery_nullability` after optimizing, so the sample does too.
+    // the projection into the scan.
     let Some(state) = session.as_any().downcast_ref::<SessionState>() else {
         return internal_err!("range repartitioning requires a session state");
     };
@@ -991,7 +987,6 @@ fn plan_range_sample(
         .try_fold(sample, |plan, rule| {
             rule.optimize(plan, state.config_options())
         })?;
-    let sample = ensure_scalar_subquery_nullability(sample)?;
     // Step 3: the sample sizes, as in Spark. `sample_size` is the total number of rows
     // wanted. Each input partition keeps `partition_sample_size` rows. For example,
     // 200 partitions and 8 input partitions give 20,000 in total and 7,500 per partition.
@@ -1086,7 +1081,6 @@ mod tests {
     use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion::physical_plan::empty::EmptyExec;
-    use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::{collect, collect_partitioned, displayable};
     use datafusion::prelude::{SessionConfig, SessionContext};
@@ -1095,7 +1089,6 @@ mod tests {
         AggregateUDF, ColumnarValue, Expr, LogicalPlanBuilder, ScalarUDF, TableSource, Volatility,
         cast, col, create_udf, lit, rollup, scalar_subquery, when,
     };
-    use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
     use object_store::memory::InMemory;
     use sail_common::spec;
     use sail_common_datafusion::min_max::min_max_agg::Max;
@@ -1106,37 +1099,6 @@ mod tests {
 
     fn schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
-    }
-
-    #[test]
-    fn scalar_subquery_projection_allows_zero_row_null() -> datafusion_common::Result<()> {
-        use datafusion::logical_expr::physical_planning_context::{
-            ScalarSubqueryResults, SubqueryIndex,
-        };
-        use datafusion::physical_expr::expressions::BinaryExpr;
-
-        let input_schema = schema();
-        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&input_schema)));
-        let scalar = Arc::new(ScalarSubqueryExpr::new(
-            DataType::Int64,
-            false,
-            SubqueryIndex::new(0),
-            ScalarSubqueryResults::new(1),
-        ));
-        let shifted = Arc::new(BinaryExpr::new(
-            Arc::new(Column::new("id", 0)),
-            datafusion_expr::Operator::Plus,
-            scalar,
-        ));
-        let projection: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
-            [ProjectionExpr::new(shifted, "shifted")],
-            input,
-        )?);
-
-        assert!(!projection.schema().field(0).is_nullable());
-        let projection = ensure_scalar_subquery_nullability(projection)?;
-        assert!(projection.schema().field(0).is_nullable());
-        Ok(())
     }
 
     fn memory_source(values: Vec<i64>) -> datafusion_common::Result<Arc<dyn TableSource>> {
