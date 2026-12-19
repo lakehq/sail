@@ -68,7 +68,8 @@ def test_table_stats_snapshot_schema_and_sketches(spark, tmp_path):
         assert after["snapshots"] == before["snapshots"]
         files = {f["snapshot-id"]: f for f in after["statistics"]}
         assert files[old]["statistics-path"] == result.statistics_file
-        assert {k: v[0] for k, v in _blobs(files[old]).items()} == {4: 2, 1: 4}
+        # The sketch of `p` was not recomputed, so it is kept.
+        assert {k: v[0] for k, v in _blobs(files[old]).items()} == {4: 2, 1: 4, 2: 2}
         assert _blobs(files[latest])[1][0] == 5
         for args, error in [
             ("snapshot_id => -42", "Snapshot not found"),
@@ -81,6 +82,53 @@ def test_table_stats_snapshot_schema_and_sketches(spark, tmp_path):
         assert _find_latest_metadata(path) == after
         with pytest.raises(Exception, match="Table must be partitioned"):
             spark.sql(f"CALL system.compute_partition_stats('{name}')").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_table_stats_keeps_blobs_of_other_writers(spark, tmp_path):
+    name = "ndv_stats_foreign_blobs"
+    path = tmp_path / name
+    spark.sql(f"""CREATE TABLE {name} (id INT, p STRING)
+        USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'""")
+    call = f"CALL system.compute_table_stats(table => '{name}', columns => array('{{}}'))"
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b')")
+        spark.sql(call.format("id")).collect()
+        file = _find_latest_metadata(path)["statistics"][0]
+        stats = _local_file_path(file["statistics-path"])
+        content = stats.read_bytes()
+        start = len(content) - file["file-footer-size-in-bytes"]
+        body, footer = content[:start], json.loads(content[start + 4 : -12])
+        # Two blobs that are in the file but not in the table metadata.
+        for payload in (b"first", b"second"):
+            footer["blobs"].append(
+                {
+                    "type": "custom-v1",
+                    "snapshot-id": file["snapshot-id"],
+                    "sequence-number": 1,
+                    "fields": [],
+                    "offset": len(body),
+                    "length": len(payload),
+                    "properties": {"key": "value"},
+                }
+            )
+            body += payload
+        encoded = json.dumps(footer).encode()
+        stats.write_bytes(body + b"PFA1" + encoded + struct.pack("<ii", len(encoded), 0) + b"PFA1")
+
+        for column in ("p", "id"):
+            spark.sql(call.format(column)).collect()
+        file = _find_latest_metadata(path)["statistics"][0]
+        content = _local_file_path(file["statistics-path"]).read_bytes()
+        assert len(content) == file["file-size-in-bytes"]
+        blobs = json.loads(content[-file["file-footer-size-in-bytes"] + 4 : -12])["blobs"]
+        custom = [b for b in blobs if b["type"] == "custom-v1"]
+        assert [content[b["offset"] : b["offset"] + b["length"]] for b in custom] == [b"first", b"second"]
+        assert all(b["properties"] == {"key": "value"} for b in custom)
+        assert sorted(b["fields"] for b in blobs if b not in custom) == [[1], [2]]
+        # They are still left out of the table metadata, where some readers would reject them.
+        assert sorted(b["fields"] for b in file["blob-metadata"]) == [[1], [2]]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 

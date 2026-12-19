@@ -158,6 +158,7 @@ impl ComputeStats {
                 let path = metadata_path(&filename)?;
                 let (file, bytes) = table::compute(
                     ctx,
+                    store,
                     table_url,
                     metadata,
                     snapshot,
