@@ -96,6 +96,7 @@ jobs:
       matrix: ${{ steps.versions.outputs.matrix }}
       versions: ${{ steps.versions.outputs.versions }}
       choices: ${{ steps.choices.outputs.choices }}
+      template: ${{ steps.template.outputs.content }}
       partial: ${{ github.event_name != 'schedule' }}
     steps:
       - uses: actions/checkout@v7
@@ -153,6 +154,46 @@ jobs:
           report_name: python-test-selection
           report_path: /tmp/python-test-selection-report/report.md
           retention_days: 7
+
+      - name: Generate Python test selection template
+        if: github.event_name == 'schedule'
+        id: template
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { readInventory, renderSuiteTemplate } = require('./.github/scripts/python-test-suites.cjs');
+            const suites = readInventory('/tmp/python-test-suites.json');
+            core.setOutput('content', renderSuiteTemplate(suites));
+
+  update-python-test-template:
+    name: Update Python Test Template
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    needs: python-test-setup
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Apply generated template
+        env:
+          TEMPLATE: ${{ needs.python-test-setup.outputs.template }}
+        run: |
+          test -n "$TEMPLATE"
+          printf '%s' "$TEMPLATE" > .github/pull_request_template.md
+
+      - uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          branch: automation/python-test-template
+          add-paths: .github/pull_request_template.md
+          delete-branch: true
+          commit-message: "ci: refresh Python test suites in the PR template"
+          title: "ci: refresh Python test suites in the PR template"
+          body: |
+            ## Summary
+
+            Update the PR checklist to match the Python suites and defaults discovered by the scheduled Build workflow.
 
   rust-tests:
     name: Rust Tests

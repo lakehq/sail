@@ -2,6 +2,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const CHECKLIST_MARKER = "<!-- python-test-selection -->";
+const TEMPLATE_PATH = path.join(__dirname, "../pull_request_template.md");
+const DESCRIPTION_START_RE = /^[ \t]*<!--\s*python-test-selection\s*-->[ \t]*$/;
+const DESCRIPTION_END_RE =
+  /^[ \t]*<!--\s*\/\s*python-test-selection\s*-->[ \t]*$/;
+const MAINTAINER_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const OPT_IN_SUITES = new Set(["slow", "tpch", "tpcds"]);
 
 function resolveSuiteChoices(suites, event, overrides) {
@@ -26,6 +31,76 @@ function parseSuiteChoices(body) {
   const checkboxes = /^- \[([ xX])\] `([a-z0-9][a-z0-9-]*)`(?:\s|$)/gm;
   for (const [, checked, name] of body.matchAll(checkboxes)) {
     choices[name] = checked.toLowerCase() === "x";
+  }
+  return choices;
+}
+
+function extractDescriptionSelectionText(body) {
+  if (!body) return "";
+  const lines = body.split(/\r?\n/);
+  const selected = [];
+  let inBlock = false;
+  let closingFence = null;
+
+  for (const line of lines) {
+    if (closingFence) {
+      if (closingFence.test(line)) closingFence = null;
+      continue;
+    }
+
+    // A fenced example can start on the same line as a list marker.
+    const fence = line.match(
+      /^( {0,3}(?:(?:[-+*]|\d{1,9}[.)]) +)?)(`{3,}|~{3,})(.*)$/,
+    );
+    if (fence && (fence[2][0] === "~" || !fence[3].includes("`"))) {
+      const [, indent, marker] = fence;
+      const width = indent.trim() ? indent.length + 3 : 3;
+      closingFence = new RegExp(
+        `^ {0,${width}}${marker[0]}{${marker.length},}[ \\t]*$`,
+      );
+      continue;
+    }
+
+    if (DESCRIPTION_START_RE.test(line)) {
+      inBlock = true;
+      continue;
+    }
+    if (inBlock && DESCRIPTION_END_RE.test(line)) {
+      inBlock = false;
+      continue;
+    }
+    if (inBlock) {
+      selected.push(line);
+    }
+  }
+
+  return selected.join("\n");
+}
+
+function parseDescriptionSuiteChoices(body, suites) {
+  const section = extractDescriptionSelectionText(body);
+  if (!section) return {};
+  // A PR can add or remove suites before the scheduled template refresh.
+  const template = extractDescriptionSelectionText(
+    fs.readFileSync(TEMPLATE_PATH, "utf8"),
+  );
+  if (section.trim() === template.trim()) return {};
+  const defaults = parseSuiteChoices(template);
+  const choices = {};
+  const checkboxes = /^- \[([ xX])\] `([^`\r\n]+)`(?:\s|$)/gm;
+  for (const [, checked, pattern] of section.matchAll(checkboxes)) {
+    const enabled = checked.toLowerCase() === "x";
+    const wildcard = pattern.endsWith("*");
+    const prefix = wildcard ? pattern.slice(0, -1) : pattern;
+    const matches = suites.filter(({ name }) =>
+      wildcard ? name.startsWith(prefix) : name === pattern,
+    );
+    if (enabled && !matches.length && !Object.hasOwn(defaults, pattern)) {
+      throw new Error(`No Python test suites match "${pattern}"`);
+    }
+    for (const { name } of matches) {
+      choices[name] = enabled;
+    }
   }
   return choices;
 }
@@ -55,7 +130,7 @@ function validateInventory(inventory) {
   return [...inventory].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-async function readSuiteChoices({ github, context }) {
+async function readSuiteChoices({ github, context, suites }) {
   const pr = context.payload.pull_request;
   if (!pr) return {};
   const comments = await github.paginate(github.rest.issues.listComments, {
@@ -68,7 +143,17 @@ async function readSuiteChoices({ github, context }) {
       user?.login === "github-actions[bot]" &&
       body?.split(/\r?\n/, 3).includes(CHECKLIST_MARKER),
   );
-  return comment ? parseSuiteChoices(comment.body) : {};
+  if (comment) {
+    return parseSuiteChoices(comment.body);
+  }
+  const { data: pullRequest } = await github.rest.pulls.get({
+    ...context.repo,
+    pull_number: pr.number,
+  });
+  if (!MAINTAINER_ASSOCIATIONS.has(pullRequest.author_association)) {
+    return {};
+  }
+  return parseDescriptionSuiteChoices(pullRequest.body ?? "", suites);
 }
 
 function writeSuiteReport({ context, suites, choices, reportPath }) {
@@ -86,6 +171,25 @@ function writeSuiteReport({ context, suites, choices, reportPath }) {
   fs.writeFileSync(reportPath, report);
 }
 
+function renderSuiteCheckbox(name, enabled) {
+  return `- [${enabled.has(name) ? "x" : " "}] \`${name}\``;
+}
+
+function renderSuiteTemplate(suites) {
+  const template = fs.readFileSync(TEMPLATE_PATH, "utf8");
+  const start = template.indexOf(CHECKLIST_MARKER);
+  const end = template.indexOf("<!-- /python-test-selection -->");
+  if (start < 0 || end <= start) throw new Error("Invalid PR template markers");
+
+  const enabled = new Set(resolveSuiteChoices(suites, "pull_request", {}));
+  const lines = suites.map(({ name }) => renderSuiteCheckbox(name, enabled));
+  return [
+    template.slice(0, start + CHECKLIST_MARKER.length),
+    ...lines,
+    template.slice(end),
+  ].join("\n");
+}
+
 function renderSuiteChecklist(suites, run, selectedSuites) {
   const enabled = new Set(selectedSuites);
   const activeSuites = selectedSuites
@@ -93,7 +197,7 @@ function renderSuiteChecklist(suites, run, selectedSuites) {
     .join(" ");
   const lines = suites.map(
     ({ name, test_count }) =>
-      `- [${enabled.has(name) ? "x" : " "}] \`${name}\` (${test_count} ${test_count === 1 ? "test" : "tests"})`,
+      `${renderSuiteCheckbox(name, enabled)} (${test_count} ${test_count === 1 ? "test" : "tests"})`,
   );
   return [
     CHECKLIST_MARKER,
@@ -130,16 +234,18 @@ function renderSuiteChecklist(suites, run, selectedSuites) {
   ].join("\n");
 }
 
+function readInventory(inventoryPath) {
+  return validateInventory(JSON.parse(fs.readFileSync(inventoryPath, "utf8")));
+}
+
 async function preparePythonTestSuites({
   github,
   context,
   inventoryPath,
   reportPath,
 }) {
-  const suites = validateInventory(
-    JSON.parse(fs.readFileSync(inventoryPath, "utf8")),
-  );
-  const overrides = await readSuiteChoices({ github, context });
+  const suites = readInventory(inventoryPath);
+  const overrides = await readSuiteChoices({ github, context, suites });
   const choices = resolveSuiteChoices(suites, context.eventName, overrides);
   writeSuiteReport({ context, suites, choices, reportPath });
   return choices;
@@ -148,7 +254,10 @@ async function preparePythonTestSuites({
 module.exports = {
   resolveSuiteChoices,
   validateInventory,
+  readInventory,
+  renderSuiteTemplate,
   parseSuiteChoices,
+  parseDescriptionSuiteChoices,
   renderSuiteChecklist,
   readSuiteChoices,
   writeSuiteReport,
