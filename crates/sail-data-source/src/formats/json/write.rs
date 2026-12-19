@@ -9,7 +9,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_datasource::file_format::FileFormat;
 
-use crate::listing::source::{ListingSinkInput, WriteFormat};
+use crate::listing::source::{ListingSinkInput, WriteFormat, project_sink_with_text_timezone};
 use crate::options::r#gen::JsonWriteOptions;
 
 #[derive(Debug, Clone)]
@@ -35,6 +35,7 @@ impl WriteFormat for JsonWriteFormat {
         } else {
             format.get_ext()
         };
+        project_sink_with_text_timezone(ctx, &mut input, self.options.time_zone.as_deref())?;
         format
             .create_writer_physical_plan(input.input, ctx, input.sink, input.sort_order)
             .await

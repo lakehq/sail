@@ -9,17 +9,23 @@ use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::DateTime;
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
     Int64Array, LargeStringArray, RecordBatch, StringArray, StructArray, UInt8Array, UInt16Array,
     UInt32Array, UInt64Array,
 };
 use datafusion::arrow::compute::{CastOptions, cast, cast_with_options};
-use datafusion::arrow::datatypes::DataType as ArrowDataType;
+use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
 use datafusion::common::scalar::ScalarValue;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use sail_common::datetime::calendar::{
+    WideCivilDateTime, civil_to_micros_i128, split_ticks_i128_to_civil,
+};
+use sail_common::datetime::format_iso::write_iso_date;
+use sail_common::datetime::parse::parse_timestamp_string_nanos;
+use sail_common::datetime::timezone::SparkTimeZone;
 use serde_json::Value;
 
 use crate::spec::{
@@ -409,6 +415,18 @@ impl ScalarConverter {
         value: &str,
         field_dt: &ArrowDataType,
     ) -> DataFusionResult<ScalarValue> {
+        Self::string_to_arrow_scalar_value_with_timezone(
+            value,
+            field_dt,
+            &SparkTimeZone::FixedOffset(0),
+        )
+    }
+
+    pub fn string_to_arrow_scalar_value_with_timezone(
+        value: &str,
+        field_dt: &ArrowDataType,
+        default_tz: &SparkTimeZone,
+    ) -> DataFusionResult<ScalarValue> {
         match field_dt {
             ArrowDataType::Float32 => parse_delta_float_str_f32(value)
                 .map(|v| ScalarValue::Float32(Some(v)))
@@ -424,7 +442,9 @@ impl ScalarConverter {
                         "Cannot cast string '{value}' to value of Float64 type"
                     ))
                 }),
-            ArrowDataType::Timestamp(_, _) => Self::parse_timestamp_str(value, field_dt),
+            ArrowDataType::Timestamp(_, _) => {
+                Self::parse_timestamp_str_with_timezone(value, field_dt, default_tz)
+            }
             ArrowDataType::Date32 => Self::parse_date_str(value, field_dt),
             _ => ScalarValue::try_from_string(value.to_string(), field_dt),
         }
@@ -458,11 +478,106 @@ impl ScalarConverter {
         ScalarValue::try_from_array(&cast_arr, 0)
     }
 
-    fn parse_timestamp_str(
+    fn parse_timestamp_str_with_timezone(
         timestamp_str: &str,
         field_dt: &ArrowDataType,
+        default_tz: &SparkTimeZone,
     ) -> DataFusionResult<ScalarValue> {
-        ScalarValue::try_from_string(timestamp_str.to_string(), field_dt)
+        let ArrowDataType::Timestamp(unit, target_tz) = field_dt else {
+            return ScalarValue::try_from_string(timestamp_str.to_string(), field_dt);
+        };
+        let invalid = || {
+            DataFusionError::Execution(format!(
+                "Cannot cast string '{timestamp_str}' to value of {field_dt:?} type"
+            ))
+        };
+        let (parsed, sub_micro_nanos) =
+            parse_timestamp_string_nanos(timestamp_str).ok_or_else(invalid)?;
+        if parsed.just_time {
+            return Err(invalid());
+        }
+        let [
+            year,
+            raw_month,
+            raw_day,
+            raw_hour,
+            raw_minute,
+            raw_second,
+            raw_micros,
+            _,
+            _,
+        ] = parsed.segments;
+        let month = u8::try_from(raw_month).map_err(|_| invalid())?;
+        let day = u8::try_from(raw_day).map_err(|_| invalid())?;
+        let hour = u8::try_from(raw_hour).map_err(|_| invalid())?;
+        let minute = u8::try_from(raw_minute).map_err(|_| invalid())?;
+        let second = u8::try_from(raw_second).map_err(|_| invalid())?;
+        let micros = u32::try_from(raw_micros).map_err(|_| invalid())?;
+        let wall_micros = civil_to_micros_i128(year, month, day, hour, minute, second, micros)
+            .ok_or_else(invalid)?;
+
+        let ticks = if target_tz.is_some() {
+            let tz = match parsed.timezone.as_deref() {
+                Some(embedded) => SparkTimeZone::parse_embedded(embedded).map_err(|_| invalid())?,
+                None => *default_tz,
+            };
+            match unit {
+                TimeUnit::Microsecond => {
+                    let lm = i64::try_from(wall_micros).map_err(|_| invalid())?;
+                    tz.local_to_utc_micros(lm).ok_or_else(invalid)?
+                }
+                TimeUnit::Nanosecond => {
+                    let lm = i64::try_from(wall_micros).map_err(|_| invalid())?;
+                    let utc_us = tz.local_to_utc_micros(lm).ok_or_else(invalid)?;
+                    utc_us
+                        .checked_mul(1_000)
+                        .and_then(|v| v.checked_add(i64::from(sub_micro_nanos)))
+                        .ok_or_else(invalid)?
+                }
+                TimeUnit::Millisecond => {
+                    let lm_ms =
+                        i64::try_from(wall_micros.div_euclid(1_000)).map_err(|_| invalid())?;
+                    tz.local_to_utc_ticks(lm_ms, TimeUnit::Millisecond)
+                        .ok_or_else(invalid)?
+                }
+                TimeUnit::Second => {
+                    let lm_s =
+                        i64::try_from(wall_micros.div_euclid(1_000_000)).map_err(|_| invalid())?;
+                    tz.local_to_utc_ticks(lm_s, TimeUnit::Second)
+                        .ok_or_else(invalid)?
+                }
+            }
+        } else {
+            if let Some(embedded) = parsed.timezone.as_deref() {
+                SparkTimeZone::parse_embedded(embedded).map_err(|_| invalid())?;
+            }
+            match unit {
+                TimeUnit::Microsecond => i64::try_from(wall_micros).map_err(|_| invalid())?,
+                TimeUnit::Nanosecond => {
+                    i64::try_from(wall_micros * 1_000 + i128::from(sub_micro_nanos))
+                        .map_err(|_| invalid())?
+                }
+                TimeUnit::Millisecond => {
+                    i64::try_from(wall_micros.div_euclid(1_000)).map_err(|_| invalid())?
+                }
+                TimeUnit::Second => {
+                    i64::try_from(wall_micros.div_euclid(1_000_000)).map_err(|_| invalid())?
+                }
+            }
+        };
+
+        Ok(match unit {
+            TimeUnit::Second => ScalarValue::TimestampSecond(Some(ticks), target_tz.clone()),
+            TimeUnit::Millisecond => {
+                ScalarValue::TimestampMillisecond(Some(ticks), target_tz.clone())
+            }
+            TimeUnit::Microsecond => {
+                ScalarValue::TimestampMicrosecond(Some(ticks), target_tz.clone())
+            }
+            TimeUnit::Nanosecond => {
+                ScalarValue::TimestampNanosecond(Some(ticks), target_tz.clone())
+            }
+        })
     }
 }
 
@@ -474,8 +589,10 @@ fn encode_partition_value(value: &str) -> String {
 pub trait ScalarExt: Sized {
     /// Serialize to a partition value string (Delta log format).
     fn serialize(&self) -> Cow<'_, str>;
-    /// Serialize with percent-encoding for use in Hive partition paths.
+    /// Serialize with percent-encoding for use in Hive partition paths (UTC default).
     fn serialize_encoded(&self) -> String;
+    /// Serialize with percent-encoding for use in Hive partition paths localized in `session_tz`.
+    fn serialize_encoded_with_timezone(&self, session_tz: &SparkTimeZone) -> String;
     /// Extract a scalar from an Arrow array at the given index.
     fn from_array(arr: &dyn Array, index: usize) -> Option<Self>;
     /// Convert to a `serde_json::Value`.
@@ -511,7 +628,12 @@ impl ScalarExt for ScalarValue {
                 }
             }
             ScalarValue::Boolean(Some(v)) => Cow::Owned(v.to_string()),
-            ScalarValue::TimestampMicrosecond(Some(ts), _) => Cow::Owned(format_timestamp(*ts)),
+            ScalarValue::TimestampMicrosecond(Some(ts), Some(_)) => {
+                Cow::Owned(format_timestamp_ltz_utc(*ts))
+            }
+            ScalarValue::TimestampMicrosecond(Some(ts), None) => {
+                Cow::Owned(format_timestamp_ntz(*ts))
+            }
             ScalarValue::Date32(Some(days)) => Cow::Owned(format_date(*days)),
             ScalarValue::Decimal128(Some(bits), _, scale) => {
                 Cow::Owned(serialize_decimal(*bits, *scale))
@@ -530,8 +652,20 @@ impl ScalarExt for ScalarValue {
     }
 
     fn serialize_encoded(&self) -> String {
+        self.serialize_encoded_with_timezone(&SparkTimeZone::FixedOffset(0))
+    }
+
+    fn serialize_encoded_with_timezone(&self, session_tz: &SparkTimeZone) -> String {
         if self.is_null() {
             return NULL_PARTITION_VALUE_DATA_PATH.to_string();
+        }
+        if let ScalarValue::TimestampMicrosecond(Some(ts), Some(_)) = self {
+            let local_str = session_tz
+                .utc_to_local_civil_and_offset(*ts, TimeUnit::Microsecond)
+                .ok()
+                .and_then(|(dt, _)| format_wide_civil_micros(&dt, ' ', ""))
+                .unwrap_or_else(|| ts.to_string());
+            return encode_partition_value(&local_str);
         }
         let serialized = self.serialize();
         if serialized.is_empty() {
@@ -563,7 +697,12 @@ impl ScalarExt for ScalarValue {
             ScalarValue::Float32(Some(v)) => number_from_f64(f64::from(*v)),
             ScalarValue::Float64(Some(v)) => number_from_f64(*v),
             ScalarValue::Boolean(Some(v)) => Value::Bool(*v),
-            ScalarValue::TimestampMicrosecond(Some(ts), _) => Value::String(format_timestamp(*ts)),
+            ScalarValue::TimestampMicrosecond(Some(ts), Some(_)) => {
+                Value::String(format_timestamp_ltz_utc(*ts))
+            }
+            ScalarValue::TimestampMicrosecond(Some(ts), None) => {
+                Value::String(format_timestamp_ntz(*ts))
+            }
             ScalarValue::Date32(Some(days)) => Value::String(format_date(*days)),
             ScalarValue::Decimal128(Some(bits), _, scale) => {
                 Value::String(serialize_decimal(*bits, *scale))
@@ -606,10 +745,28 @@ impl ScalarExt for ScalarValue {
     }
 }
 
-fn format_timestamp(value: i64) -> String {
-    Utc.timestamp_micros(value)
-        .single()
-        .map(|ts| ts.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
+fn format_wide_civil_micros(dt: &WideCivilDateTime, sep: char, suffix: &str) -> Option<String> {
+    let mut out = String::with_capacity(28);
+    write_iso_date(&mut out, dt.year, dt.month, dt.day).ok()?;
+    let micros = dt.nanosecond / 1_000;
+    write!(
+        out,
+        "{sep}{:02}:{:02}:{:02}.{micros:06}{suffix}",
+        dt.hour, dt.minute, dt.second
+    )
+    .ok()?;
+    Some(out)
+}
+
+fn format_timestamp_ltz_utc(value: i64) -> String {
+    split_ticks_i128_to_civil(i128::from(value), TimeUnit::Microsecond)
+        .and_then(|dt| format_wide_civil_micros(&dt, 'T', "Z"))
+        .unwrap_or_else(|| value.to_string())
+}
+
+fn format_timestamp_ntz(value: i64) -> String {
+    split_ticks_i128_to_civil(i128::from(value), TimeUnit::Microsecond)
+        .and_then(|dt| format_wide_civil_micros(&dt, ' ', ""))
         .unwrap_or_else(|| value.to_string())
 }
 
@@ -670,12 +827,20 @@ fn number_from_f64(value: f64) -> Value {
 ///
 /// This implements Delta-specific parsing rules for partition values stored in the log.
 pub fn parse_partition_value(raw: &str, field_dt: &ArrowDataType) -> DeltaResultLocal<ScalarValue> {
+    parse_partition_value_with_timezone(raw, field_dt, &SparkTimeZone::FixedOffset(0))
+}
+
+pub fn parse_partition_value_with_timezone(
+    raw: &str,
+    field_dt: &ArrowDataType,
+    session_tz: &SparkTimeZone,
+) -> DeltaResultLocal<ScalarValue> {
     // The log uses empty strings for NULL; directory markers remain literal values.
     if raw.is_empty() {
         return ScalarValue::try_new_null(field_dt)
             .map_err(|e| DeltaTableError::generic(format!("Failed to create null scalar: {e}")));
     }
-    ScalarConverter::string_to_arrow_scalar_value(raw, field_dt)
+    ScalarConverter::string_to_arrow_scalar_value_with_timezone(raw, field_dt, session_tz)
         .map_err(|e| DeltaTableError::generic(format!("Failed to parse partition value: {e}")))
 }
 
@@ -683,8 +848,16 @@ pub fn parse_optional_partition_value(
     raw: Option<&str>,
     field_dt: &ArrowDataType,
 ) -> DeltaResultLocal<ScalarValue> {
+    parse_optional_partition_value_with_timezone(raw, field_dt, &SparkTimeZone::FixedOffset(0))
+}
+
+pub fn parse_optional_partition_value_with_timezone(
+    raw: Option<&str>,
+    field_dt: &ArrowDataType,
+    session_tz: &SparkTimeZone,
+) -> DeltaResultLocal<ScalarValue> {
     match raw {
-        Some(raw) => parse_partition_value(raw, field_dt),
+        Some(raw) => parse_partition_value_with_timezone(raw, field_dt, session_tz),
         None => ScalarValue::try_new_null(field_dt)
             .map_err(|e| DeltaTableError::generic(format!("Failed to create null scalar: {e}"))),
     }

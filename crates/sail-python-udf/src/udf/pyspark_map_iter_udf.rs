@@ -85,7 +85,7 @@ impl StreamUDF for PySparkMapIterUDF {
         _context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let function = with_blocking_python(|py| -> PyUdfResult<_> {
-            let udf = PySparkUdfPayload::load(py, &self.payload)?;
+            let udf = PySparkUdfPayload::load(py, &self.payload, &self.config)?;
             let udf = match self.kind {
                 PySparkMapIterKind::Pandas => PySpark::map_pandas_iter_udf(py, udf, &self.config)?,
                 PySparkMapIterKind::Arrow => PySpark::map_arrow_iter_udf(py, udf, &self.config)?,
@@ -96,7 +96,7 @@ impl StreamUDF for PySparkMapIterUDF {
             rename_record_batch_stream(input, &self.input_names)?,
             function,
             self.output_schema.clone(),
-            self.config.arrow_use_large_var_types,
+            self.config.wire_options(),
         )))
     }
 }

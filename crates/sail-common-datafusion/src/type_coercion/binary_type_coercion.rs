@@ -302,25 +302,28 @@ impl<'a> BinaryTypeCoercer<'a> {
                 return Ok(Signature { lhs, rhs, ret });
             }
             Plus | Minus | Multiply | Divide | Modulo => {
-                // Spark subtracts the wall-clock times of TIMESTAMP_NTZ mixed with TIMESTAMP,
-                // reading the TIMESTAMP operand in the session time zone. Type coercion casts it
-                // with `session_wall_clock`, since Arrow's cast would read it in UTC. Coerce
-                // before the Arrow probe so equal units follow the same rule as different units.
-                if self.op == &Minus
-                    && let (Timestamp(lhs_unit, Some(_)), Timestamp(rhs_unit, None))
-                    | (Timestamp(lhs_unit, None), Timestamp(rhs_unit, Some(_))) = (lhs, rhs)
-                {
-                    let coerced = Timestamp(timeunit_coercion(lhs_unit, rhs_unit), None);
-                    let ret = self.get_result(&coerced, &coerced).map_err(|e| {
-                        plan_datafusion_err!(
-                        "Cannot get result type for temporal operation {coerced} {} {coerced}: {e}", self.op
-                    )
-                    })?;
-                    return Ok(Signature {
-                        lhs: coerced.clone(),
-                        rhs: coerced,
-                        ret,
-                    });
+                // Spark subtracts timestamps (including Timestamp - Date and Timestamp - String)
+                // on the microsecond grid after localizing TIMESTAMP_LTZ operands in the session
+                // time zone (`SubtractTimestamps`).
+                if self.op == &Minus {
+                    let lhs_leaf = crate::data_type::unwrap_dictionary_and_ree(lhs);
+                    let rhs_leaf = crate::data_type::unwrap_dictionary_and_ree(rhs);
+                    let is_subtract_timestamps = matches!(
+                        (lhs_leaf, rhs_leaf),
+                        (Timestamp(_, _), Timestamp(_, _))
+                            | (Timestamp(_, _), Date32 | Date64)
+                            | (Date32 | Date64, Timestamp(_, _))
+                    ) || (matches!(lhs_leaf, Timestamp(_, _))
+                        && rhs_leaf.is_string())
+                        || (lhs_leaf.is_string() && matches!(rhs_leaf, Timestamp(_, _)));
+                    if is_subtract_timestamps {
+                        let coerced = Timestamp(Microsecond, None);
+                        return Ok(Signature {
+                            lhs: coerced.clone(),
+                            rhs: coerced,
+                            ret: Duration(Microsecond),
+                        });
+                    }
                 }
                 if let Ok(ret) = self.get_result(lhs, rhs) {
                     // Temporal arithmetic, e.g. Date32 + Interval
@@ -419,7 +422,7 @@ fn timestamp_types_with_session_timezone(
 ) -> Option<(DataType, DataType)> {
     use DataType::Timestamp;
 
-    let session_time_zone = session_time_zone?;
+    let _ = session_time_zone?;
     let ((Timestamp(lhs_unit, Some(_)), Timestamp(rhs_unit, None))
     | (Timestamp(lhs_unit, None), Timestamp(rhs_unit, Some(_)))) = (lhs, rhs)
     else {
@@ -427,7 +430,7 @@ fn timestamp_types_with_session_timezone(
     };
     let data_type = Timestamp(
         timeunit_coercion(lhs_unit, rhs_unit),
-        Some(Arc::from(session_time_zone)),
+        Some(Arc::from("UTC")),
     );
 
     Some((data_type.clone(), data_type))
@@ -627,7 +630,11 @@ impl From<&DataType> for TypeCategory {
 
                 if matches!(
                     data_type,
-                    DataType::List(_) | DataType::FixedSizeList(_, _) | DataType::LargeList(_)
+                    DataType::List(_)
+                        | DataType::FixedSizeList(_, _)
+                        | DataType::LargeList(_)
+                        | DataType::ListView(_)
+                        | DataType::LargeListView(_)
                 ) {
                     return TypeCategory::Array;
                 }
@@ -780,16 +787,34 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
         (DataType::RunEndEncoded(lhs_run, lhs_val), DataType::RunEndEncoded(rhs_run, rhs_val)) => {
             let new_run = type_union_resolution_coercion(lhs_run.data_type(), rhs_run.data_type())?;
             let new_val = type_union_resolution_coercion(lhs_val.data_type(), rhs_val.data_type())?;
+            let nullable = lhs_val.is_nullable()
+                || rhs_val.is_nullable()
+                || cast_forces_nullable(lhs_val.data_type(), &new_val)
+                || cast_forces_nullable(rhs_val.data_type(), &new_val);
             Some(DataType::RunEndEncoded(
                 Arc::new(lhs_run.as_ref().clone().with_data_type(new_run)),
-                Arc::new(lhs_val.as_ref().clone().with_data_type(new_val)),
+                Arc::new(
+                    lhs_val
+                        .as_ref()
+                        .clone()
+                        .with_data_type(new_val)
+                        .with_nullable(nullable),
+                ),
             ))
         }
         (DataType::RunEndEncoded(run, val), other) | (other, DataType::RunEndEncoded(run, val)) => {
             let new_val = type_union_resolution_coercion(val.data_type(), other)?;
+            let nullable = val.is_nullable()
+                || cast_forces_nullable(val.data_type(), &new_val)
+                || cast_forces_nullable(other, &new_val);
             Some(DataType::RunEndEncoded(
                 Arc::clone(run),
-                Arc::new(val.as_ref().clone().with_data_type(new_val)),
+                Arc::new(
+                    val.as_ref()
+                        .clone()
+                        .with_data_type(new_val)
+                        .with_nullable(nullable),
+                ),
             ))
         }
         (DataType::Struct(lhs), DataType::Struct(rhs)) => {
@@ -913,12 +938,17 @@ pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<
         let mut new_fields = Vec::with_capacity(struct_types.len());
         if let DataType::Struct(fields) = s {
             for (i, f) in fields.iter().enumerate() {
-                let field =
-                    Arc::unwrap_or_clone(Arc::clone(f)).with_data_type(struct_types[i].to_owned());
-                new_fields.push(Arc::new(field));
+                if let Some(target_dt) = struct_types.get(i) {
+                    let nullable =
+                        f.is_nullable() || cast_forces_nullable(f.data_type(), target_dt);
+                    let field = Arc::unwrap_or_clone(Arc::clone(f))
+                        .with_data_type(target_dt.to_owned())
+                        .with_nullable(nullable);
+                    new_fields.push(Arc::new(field));
+                }
             }
         }
-        final_struct_types.push(DataType::Struct(new_fields.into()))
+        final_struct_types.push(DataType::Struct(new_fields.into()));
     }
 
     Ok(final_struct_types)
@@ -947,14 +977,18 @@ pub fn set_operation_coercion(
     lhs_type: &DataType,
     rhs_type: &DataType,
     ansi_mode: bool,
-    session_timezone: &str,
+    _session_timezone: &str,
 ) -> Option<DataType> {
     use DataType::*;
 
-    let string_other = match (lhs_type, rhs_type) {
-        (string @ (Utf8 | LargeUtf8 | Utf8View), other)
-        | (other, string @ (Utf8 | LargeUtf8 | Utf8View)) => Some((string, other)),
-        _ => None,
+    let lhs_unwrapped = crate::data_type::unwrap_dictionary_and_ree(lhs_type);
+    let rhs_unwrapped = crate::data_type::unwrap_dictionary_and_ree(rhs_type);
+    let string_other = if lhs_unwrapped.is_string() && !rhs_unwrapped.is_string() {
+        Some((lhs_unwrapped, rhs_unwrapped))
+    } else if rhs_unwrapped.is_string() && !lhs_unwrapped.is_string() {
+        Some((rhs_unwrapped, lhs_unwrapped))
+    } else {
+        None
     };
     if let Some((string, other)) = string_other {
         match other {
@@ -963,24 +997,23 @@ pub fn set_operation_coercion(
             Boolean if ansi_mode => return Some(Boolean),
             Date32 | Date64 | Timestamp(_, _) if !ansi_mode => return Some(string.clone()),
             Date32 | Date64 => return Some(Date32),
-            Timestamp(_, timezone) => {
+            Timestamp(unit, timezone) => {
                 return Some(Timestamp(
-                    Microsecond,
-                    timezone.as_ref().map(|_| session_timezone.into()),
+                    timeunit_coercion(&Microsecond, unit),
+                    timezone.as_ref().map(|_| Arc::from("UTC")),
                 ));
             }
             _ => {}
         }
     }
-    match (lhs_type, rhs_type) {
-        (Date32 | Date64, Timestamp(_, timezone)) | (Timestamp(_, timezone), Date32 | Date64) => {
-            Some(Timestamp(
-                Microsecond,
-                timezone.as_ref().map(|_| session_timezone.into()),
-            ))
-        }
+    match (lhs_unwrapped, rhs_unwrapped) {
+        (Date32 | Date64, Timestamp(unit, timezone))
+        | (Timestamp(unit, timezone), Date32 | Date64) => Some(Timestamp(
+            timeunit_coercion(&Microsecond, unit),
+            timezone.as_ref().map(|_| Arc::from("UTC")),
+        )),
         _ => type_union_coercion_inner(lhs_type, rhs_type, |left, right| {
-            set_operation_coercion(left, right, ansi_mode, session_timezone)
+            set_operation_coercion(left, right, ansi_mode, "UTC")
         }),
     }
 }
@@ -1155,20 +1188,23 @@ fn string_temporal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<
     use arrow::datatypes::DataType::*;
 
     fn match_rule(l: &DataType, r: &DataType) -> Option<DataType> {
-        match (l, r) {
-            // Coerce Utf8View/Utf8/LargeUtf8 to Date32/Date64/Time32/Time64/Timestamp
-            (Utf8, temporal) | (LargeUtf8, temporal) | (Utf8View, temporal) => match temporal {
-                Date32 | Date64 => Some(temporal.clone()),
-                Time32(_) | Time64(_) => {
-                    if is_time_with_valid_unit(temporal) {
-                        Some(temporal.to_owned())
-                    } else {
-                        None
-                    }
+        if !crate::data_type::unwrap_dictionary_and_ree(l).is_string() {
+            return None;
+        }
+        match crate::data_type::unwrap_dictionary_and_ree(r) {
+            Date32 => Some(Date32),
+            Date64 => Some(Date64),
+            temporal @ (Time32(_) | Time64(_)) => {
+                if is_time_with_valid_unit(temporal) {
+                    Some(temporal.to_owned())
+                } else {
+                    None
                 }
-                Timestamp(_, tz) => Some(Timestamp(Nanosecond, tz.clone())),
-                _ => None,
-            },
+            }
+            Timestamp(unit, tz) => Some(Timestamp(
+                timeunit_coercion(&Microsecond, unit),
+                tz.as_ref().map(|_| Arc::from("UTC")),
+            )),
             _ => None,
         }
     }
@@ -1504,9 +1540,43 @@ fn fields_have_same_names(lhs_fields: &Fields, rhs_fields: &Fields) -> bool {
         .all(|lf| rhs_names.contains(lf.name().as_str()))
 }
 
+/// Returns `true` when casting `from` to `to` under Spark's 1-arg cast rules forces `nullable = true`
+/// on the output even when `from` is non-nullable (e.g., `String -> Temporal/Interval` and
+/// `Date32 | Date64 <-> Timestamp(_, None)`).
+pub fn cast_forces_nullable(from: &DataType, to: &DataType) -> bool {
+    let from_leaf = crate::data_type::unwrap_dictionary_and_ree(from);
+    let to_leaf = crate::data_type::unwrap_dictionary_and_ree(to);
+    if from_leaf == to_leaf {
+        return false;
+    }
+    if from_leaf.is_string()
+        && matches!(
+            to_leaf,
+            DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _)
+                | DataType::Duration(_)
+                | DataType::Interval(_)
+        )
+    {
+        return true;
+    }
+    matches!(
+        (from_leaf, to_leaf),
+        (
+            DataType::Date32 | DataType::Date64,
+            DataType::Timestamp(_, None)
+        ) | (
+            DataType::Timestamp(_, None),
+            DataType::Date32 | DataType::Date64
+        )
+    )
+}
+
 /// Coerce two structs by matching fields by name using `coerce_fn`.
 /// Assumes the name-sets match.
-#[expect(clippy::unwrap_used)]
 fn coerce_struct_by_name<F>(
     lhs_fields: &Fields,
     rhs_fields: &Fields,
@@ -1523,9 +1593,12 @@ where
     let mut coerced: Vec<FieldRef> = Vec::with_capacity(lhs_fields.len());
 
     for lhs in lhs_fields.iter() {
-        let rhs = rhs_by_name.get(lhs.name().as_str()).unwrap(); // safe: caller ensured names match
+        let rhs = rhs_by_name.get(lhs.name().as_str())?;
         let coerced_type = coerce_fn(lhs.data_type(), rhs.data_type())?;
-        let is_nullable = lhs.is_nullable() || rhs.is_nullable();
+        let is_nullable = lhs.is_nullable()
+            || rhs.is_nullable()
+            || cast_forces_nullable(lhs.data_type(), &coerced_type)
+            || cast_forces_nullable(rhs.data_type(), &coerced_type);
         coerced.push(Arc::new(Field::new(
             lhs.name().clone(),
             coerced_type,
@@ -1568,7 +1641,10 @@ where
 
 /// returns the result of coercing two fields to a common type
 fn coerce_fields(common_type: DataType, lhs: &FieldRef, rhs: &FieldRef) -> FieldRef {
-    let is_nullable = lhs.is_nullable() || rhs.is_nullable();
+    let is_nullable = lhs.is_nullable()
+        || rhs.is_nullable()
+        || cast_forces_nullable(lhs.data_type(), &common_type)
+        || cast_forces_nullable(rhs.data_type(), &common_type);
     let name = lhs.name(); // pick the name from the left field
     Arc::new(Field::new(name, common_type, is_nullable))
 }
@@ -1584,8 +1660,29 @@ where
         (Map(lhs_field, lhs_ordered), Map(rhs_field, rhs_ordered)) => {
             struct_coercion(lhs_field.data_type(), rhs_field.data_type(), coerce_fn).map(
                 |key_value_type| {
+                    let key_value_type = match key_value_type {
+                        Struct(fields) => Struct(
+                            fields
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, f)| {
+                                    if idx == 0 && f.is_nullable() {
+                                        Arc::new(f.as_ref().clone().with_nullable(false))
+                                    } else {
+                                        Arc::clone(f)
+                                    }
+                                })
+                                .collect(),
+                        ),
+                        other => other,
+                    };
                     Map(
-                        Arc::new((**lhs_field).clone().with_data_type(key_value_type)),
+                        Arc::new(
+                            (**lhs_field)
+                                .clone()
+                                .with_data_type(key_value_type)
+                                .with_nullable(false),
+                        ),
                         *lhs_ordered && *rhs_ordered,
                     )
                 },
@@ -1885,11 +1982,16 @@ fn coerce_list_children<F>(
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
+    let coerced_type = coerce_fn(lhs_field.data_type(), rhs_field.data_type())?;
+    let is_nullable = lhs_field.is_nullable()
+        || rhs_field.is_nullable()
+        || cast_forces_nullable(lhs_field.data_type(), &coerced_type)
+        || cast_forces_nullable(rhs_field.data_type(), &coerced_type);
     Some(Arc::new(
         (**lhs_field)
             .clone()
-            .with_data_type(coerce_fn(lhs_field.data_type(), rhs_field.data_type())?)
-            .with_nullable(lhs_field.is_nullable() || rhs_field.is_nullable()),
+            .with_data_type(coerced_type)
+            .with_nullable(is_nullable),
     ))
 }
 
@@ -2075,10 +2177,7 @@ fn temporal_coercion_nonstrict_timezone(
     match (lhs_type, rhs_type) {
         (Timestamp(lhs_unit, lhs_tz), Timestamp(rhs_unit, rhs_tz)) => {
             let tz = match (lhs_tz, rhs_tz) {
-                // If both have a timezone, use the left timezone.
-                (Some(lhs_tz), Some(_rhs_tz)) => Some(Arc::clone(lhs_tz)),
-                (Some(lhs_tz), None) => Some(Arc::clone(lhs_tz)),
-                (None, Some(rhs_tz)) => Some(Arc::clone(rhs_tz)),
+                (Some(_), _) | (_, Some(_)) => Some(Arc::from("UTC")),
                 (None, None) => None,
             };
 
@@ -2113,16 +2212,15 @@ fn temporal_coercion_strict_timezone(lhs_type: &DataType, rhs_type: &DataType) -
                     match (lhs_tz.as_ref(), rhs_tz.as_ref()) {
                         // UTC and "+00:00" are the same by definition. Most other timezones
                         // do not have a 1-1 mapping between timezone and an offset from UTC
-                        ("UTC", "+00:00") | ("+00:00", "UTC") => Some(Arc::clone(lhs_tz)),
-                        (lhs, rhs) if lhs == rhs => Some(Arc::clone(lhs_tz)),
+                        ("UTC", "+00:00") | ("+00:00", "UTC") => Some(Arc::from("UTC")),
+                        (lhs, rhs) if lhs == rhs => Some(Arc::from("UTC")),
                         // can't cast across timezones
                         _ => {
                             return None;
                         }
                     }
                 }
-                (Some(lhs_tz), None) => Some(Arc::clone(lhs_tz)),
-                (None, Some(rhs_tz)) => Some(Arc::clone(rhs_tz)),
+                (Some(_), None) | (None, Some(_)) => Some(Arc::from("UTC")),
                 (None, None) => None,
             };
 
@@ -2217,17 +2315,11 @@ fn temporal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataTyp
         (Date32, Time64(_)) | (Time64(_), Date32) => Some(Timestamp(Nanosecond, None)),
         (Date64, Time32(_)) | (Time32(_), Date64) => Some(Timestamp(Nanosecond, None)),
         (Date64, Time64(_)) | (Time64(_), Date64) => Some(Timestamp(Nanosecond, None)),
-        (Timestamp(_, None), Date64) | (Date64, Timestamp(_, None)) => {
-            Some(Timestamp(Nanosecond, None))
-        }
-        (Timestamp(_, _tz), Date64) | (Date64, Timestamp(_, _tz)) => {
-            Some(Timestamp(Nanosecond, None))
-        }
-        (Timestamp(_, None), Date32) | (Date32, Timestamp(_, None)) => {
-            Some(Timestamp(Nanosecond, None))
-        }
-        (Timestamp(_, _tz), Date32) | (Date32, Timestamp(_, _tz)) => {
-            Some(Timestamp(Nanosecond, None))
+        (Timestamp(unit, tz), Date64 | Date32) | (Date64 | Date32, Timestamp(unit, tz)) => {
+            Some(Timestamp(
+                timeunit_coercion(&Microsecond, unit),
+                tz.as_ref().map(|_| Arc::from("UTC")),
+            ))
         }
         _ => None,
     }

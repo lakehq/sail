@@ -5,7 +5,9 @@ use datafusion::catalog::Session;
 use datafusion_common::{DataFusionError, Result};
 use sail_common_datafusion::datasource::OptionLayer;
 
-use crate::listing::source::{FormatFactory, ListingDataSource, WriteFormat};
+use crate::listing::source::{
+    FormatFactory, ListingDataSource, WriteFormat, validate_text_format_timezone_option,
+};
 use crate::options::ResolveOptions;
 use crate::options::r#gen::{CsvReadOptions, CsvWriteOptions};
 
@@ -96,11 +98,13 @@ impl FormatFactory for CsvFormatFactory {
 
     fn read(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Read> {
         let options = CsvReadOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
+        validate_text_format_timezone_option(options.time_zone.as_deref())?;
         Ok(CsvReadFormat { options })
     }
 
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write> {
         let options = CsvWriteOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
+        validate_text_format_timezone_option(options.time_zone.as_deref())?;
         Ok(CsvWriteFormat { options })
     }
 

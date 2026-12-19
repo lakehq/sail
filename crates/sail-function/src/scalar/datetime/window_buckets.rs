@@ -76,7 +76,7 @@ impl ScalarUDFImpl for WindowBuckets {
                 "window_buckets expects a single Timestamp(Microsecond, *) argument, got {types:?}"
             );
         };
-        let field_type = DataType::Timestamp(TimeUnit::Microsecond, tz);
+        let field_type = DataType::Timestamp(TimeUnit::Microsecond, tz.map(|_| Arc::from("UTC")));
         let item = DataType::Struct(Fields::from(vec![
             Field::new("start", field_type.clone(), true),
             Field::new("end", field_type, true),
@@ -109,7 +109,9 @@ impl ScalarUDFImpl for WindowBuckets {
             return exec_err!("window_buckets return type must be List<Struct>");
         };
         let tz = match struct_fields.first().map(|f| f.data_type()) {
-            Some(DataType::Timestamp(TimeUnit::Microsecond, tz)) => tz.clone(),
+            Some(DataType::Timestamp(TimeUnit::Microsecond, tz)) => {
+                tz.as_ref().map(|_| Arc::from("UTC"))
+            }
             _ => return exec_err!("window_buckets bucket field type must be Timestamp(us, *)"),
         };
 

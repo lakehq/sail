@@ -278,7 +278,7 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
          |-- abs_nl: long (nullable = true)
          |-- neg_nn: long (nullable = false)
          |-- neg_nl: long (nullable = true)
-         |-- try_ts_num: timestamp (nullable = true)
+         |-- try_ts_num: timestamp (nullable = false)
          |-- sec_dur_nn: decimal(8,6) (nullable = false)
          |-- sec_dur_nl: decimal(8,6) (nullable = true)
         """

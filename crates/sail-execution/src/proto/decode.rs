@@ -27,7 +27,6 @@ use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::array::array_zip_with::ArrayZipWith;
 use sail_function::scalar::array::sequence::{Sequence, SequenceLazy};
 use sail_function::scalar::conditional::coalesce_lazy::CoalesceLazy;
-use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzLazy};
 use sail_function::scalar::map::map_filter::MapFilter;
 use sail_function::scalar::map::map_zip_with::MapZipWith;
 use sail_function::scalar::map::transform_keys::TransformKeys;
@@ -264,21 +263,6 @@ pub(super) fn try_decode_higher_order_udf(
                 CoalesceLazy::with_metadata(return_metadata.into_iter().collect())
             };
             Arc::new(HigherOrderUDF::new_from_impl(udf))
-        }
-        HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzUdf {
-            classic,
-            null_short_circuit,
-            ..
-        }) => {
-            let convert_tz = ConvertTz::new(classic);
-            let convert_tz = if null_short_circuit {
-                convert_tz.with_null_short_circuit()
-            } else {
-                convert_tz
-            };
-            Arc::new(HigherOrderUDF::new_from_impl(ConvertTzLazy::new(
-                convert_tz,
-            )))
         }
         HigherOrderUdfKind::ZipWith(r#gen::SparkArrayZipWithUdf {}) => {
             Arc::new(HigherOrderUDF::new_from_impl(ArrayZipWith::new()))

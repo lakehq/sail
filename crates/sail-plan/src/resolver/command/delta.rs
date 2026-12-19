@@ -23,6 +23,7 @@ use sail_common::utils::datetime::MICROS_PER_SECOND;
 use sail_common::utils::string::{spark_case_insensitive_name_eq, spark_case_insensitive_name_key};
 use sail_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
 use sail_common_datafusion::column_features::ColumnFeatures;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, SinkInfo, SourceInfo, find_path_in_options,
 };
@@ -39,7 +40,7 @@ use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::{
-    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
+    TimestampUnitDownscale, cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
 };
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from::MapFromEntries;
@@ -1346,14 +1347,18 @@ impl PlanResolver<'_> {
         from_field: &Field,
         to_field: &Field,
     ) -> PlanResult<Option<Expr>> {
-        let (from, to) = (from_field.data_type(), to_field.data_type());
+        let (from_outer, to_outer) = (from_field.data_type(), to_field.data_type());
+        let (from, to) = (
+            unwrap_dictionary_and_ree(from_outer),
+            unwrap_dictionary_and_ree(to_outer),
+        );
         let from_variant = is_variant_storage_field(from_field);
         let to_variant = is_variant_storage_field(to_field);
         if from_variant && to_variant {
             // Variant storage fields (`value`, `metadata`) must not be cast positionally.
             return Ok(None);
         }
-        if from.is_null() || (!from_variant && !to_variant && from == to) {
+        if from.is_null() || (!from_variant && !to_variant && from_outer == to_outer) {
             return Ok(None);
         }
         let policy = self.config.store_assignment_policy;
@@ -1388,9 +1393,8 @@ impl PlanResolver<'_> {
             }
             let service = self.ctx.extension::<PlanService>()?;
             let data_type_string = service.plan_formatter().data_type_to_simple_string(to)?;
-            let session_timezone = self.config.session_timezone_label();
             return Ok(Some(
-                ScalarUDF::new_from_impl(VariantGet::new(legacy, session_timezone)).call(vec![
+                ScalarUDF::new_from_impl(VariantGet::new(legacy, Arc::clone(zone))).call(vec![
                     value,
                     lit("$"),
                     lit(data_type_string),
@@ -1536,8 +1540,19 @@ impl PlanResolver<'_> {
             (DataType::Timestamp(_, Some(_)), DataType::Boolean) if legacy => {
                 cast(value, DataType::Int64).not_eq(lit(0_i64))
             }
-            (DataType::Boolean, DataType::Timestamp(_, Some(_))) if legacy => {
-                cast(cast(value, DataType::Int64), to.clone())
+            (DataType::Boolean, DataType::Timestamp(to_unit, Some(_))) if legacy => {
+                let micros = cast(
+                    cast(value, DataType::Int64),
+                    DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+                );
+                if *to_unit == TimeUnit::Microsecond {
+                    micros
+                } else {
+                    cast(
+                        micros,
+                        DataType::Timestamp(*to_unit, Some(Arc::from("UTC"))),
+                    )
+                }
             }
             _ if from.is_signed_integer() && to.is_binary() => {
                 if !legacy {
@@ -1549,28 +1564,75 @@ impl PlanResolver<'_> {
                 ScalarUDF::from(UnHex::new()).call(vec![lpad(vec![hex, width, lit("0")])])
             }
             _ if from.is_numeric() && to.is_binary() => return Err(invalid("WITHOUT_SUGGESTION")),
-            (_, DataType::Date32) if from.is_string() => {
-                ScalarUDF::from(Date::new(legacy)).call(vec![value])
-            }
-            (_, DataType::Timestamp(TimeUnit::Microsecond, tz))
-                if from.is_numeric() || from.is_string() =>
+            (_, DataType::Date32) if from.is_string() => ScalarUDF::from(
+                Date::with_timezone(false, Some(Arc::clone(zone)))
+                    .with_ansi_mode(!legacy)
+                    .with_null_on_overflow(false),
+            )
+            .call(vec![value]),
+            (_, DataType::Timestamp(to_unit, tz))
+                if from.is_numeric()
+                    || from.is_string()
+                    || matches!(from, DataType::Date32 | DataType::Date64) =>
             {
-                ScalarUDF::from(Timestamp::try_new(
-                    tz.as_ref().map(|_| Arc::clone(zone)),
-                    !legacy,
-                    false,
-                )?)
+                ScalarUDF::from(
+                    Timestamp::try_new(Some(Arc::clone(zone)), !legacy, false)?
+                        .with_is_ltz(tz.is_some())
+                        .with_target_unit(*to_unit)
+                        .with_null_on_overflow(false),
+                )
                 .call(vec![value])
             }
-            (DataType::Date32 | DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_))) => {
-                cast_timestamp_ntz_to_ltz(value, zone, legacy)
+            (DataType::Timestamp(from_unit, None), DataType::Timestamp(to_unit, Some(_))) => {
+                let ltz = cast_timestamp_ntz_to_ltz(value, zone, false);
+                if from_unit == to_unit {
+                    ltz
+                } else if matches!(
+                    (from_unit, to_unit),
+                    (TimeUnit::Nanosecond, _)
+                        | (
+                            TimeUnit::Microsecond,
+                            TimeUnit::Millisecond | TimeUnit::Second
+                        )
+                        | (TimeUnit::Millisecond, TimeUnit::Second)
+                ) {
+                    ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, true)).call(vec![ltz])
+                } else {
+                    cast(ltz, DataType::Timestamp(*to_unit, Some(Arc::from("UTC"))))
+                }
             }
-            (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
-                cast_timestamp_ltz_to_ntz(value, zone, legacy)
+            (DataType::Timestamp(from_unit, Some(_)), DataType::Timestamp(to_unit, None)) => {
+                let ntz = cast_timestamp_ltz_to_ntz(value, zone, false);
+                if from_unit == to_unit {
+                    ntz
+                } else if matches!(
+                    (from_unit, to_unit),
+                    (TimeUnit::Nanosecond, _)
+                        | (
+                            TimeUnit::Microsecond,
+                            TimeUnit::Millisecond | TimeUnit::Second
+                        )
+                        | (TimeUnit::Millisecond, TimeUnit::Second)
+                ) {
+                    ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, false)).call(vec![ntz])
+                } else {
+                    cast(ntz, DataType::Timestamp(*to_unit, None))
+                }
             }
-            (DataType::Timestamp(TimeUnit::Microsecond, Some(_)), _) if to.is_numeric() => {
+            (DataType::Timestamp(from_unit, Some(_)), _) if to.is_numeric() => {
                 // Spark casts the instant to epoch seconds, rounding down for integer targets.
-                let micros = cast(value, DataType::Int64);
+                let micros_ts = match from_unit {
+                    TimeUnit::Microsecond => value,
+                    TimeUnit::Second | TimeUnit::Millisecond => cast(
+                        value,
+                        DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+                    ),
+                    TimeUnit::Nanosecond => {
+                        ScalarUDF::from(TimestampUnitDownscale::new(TimeUnit::Microsecond, true))
+                            .call(vec![value])
+                    }
+                };
+                let micros = cast(micros_ts, DataType::Int64);
                 let seconds = if to.is_integer() {
                     let negative_remainder =
                         (micros.clone() % lit(MICROS_PER_SECOND)).lt(lit(0_i64));
@@ -1637,6 +1699,11 @@ impl PlanResolver<'_> {
                 legacy_integer_assignment(value, from, to)?
             }
             _ => return Ok(None),
+        };
+        let result = if to_outer != to {
+            cast(result, to_outer.clone())
+        } else {
+            result
         };
         Ok(Some(result))
     }

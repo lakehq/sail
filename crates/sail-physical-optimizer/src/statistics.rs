@@ -25,6 +25,7 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec, WindowUDFExpr};
 use datafusion::physical_plan::{ExecutionPlan, WindowExpr};
+use sail_physical_plan::window_range::SparkTimestampRangeWindowExec;
 
 /// Conservative selectivity factor applied when a `HashJoinExec` has a residual
 /// non-equi filter predicate, which DataFusion's built-in join statistics ignore.
@@ -60,6 +61,9 @@ impl StatisticsProvider for WindowStatisticsProvider {
     fn matches(&self, plan: &dyn ExecutionPlan) -> bool {
         plan.downcast_ref::<BoundedWindowAggExec>().is_some()
             || plan.downcast_ref::<WindowAggExec>().is_some()
+            || plan
+                .downcast_ref::<SparkTimestampRangeWindowExec>()
+                .is_some()
     }
 
     fn compute_statistics(
@@ -562,8 +566,10 @@ fn find_row_number_window_expr(
         let (input_fields, window_exprs) =
             if let Some(w) = current.downcast_ref::<BoundedWindowAggExec>() {
                 (w.input().schema().fields().len(), w.window_expr())
+            } else if let Some(w) = current.downcast_ref::<WindowAggExec>() {
+                (w.input().schema().fields().len(), w.window_expr())
             } else {
-                let w = current.downcast_ref::<WindowAggExec>()?;
+                let w = current.downcast_ref::<SparkTimestampRangeWindowExec>()?;
                 (w.input().schema().fields().len(), w.window_expr())
             };
 

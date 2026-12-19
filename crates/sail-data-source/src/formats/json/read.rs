@@ -8,6 +8,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::json::reader::{ValueIter, infer_json_schema_from_iterator};
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::JsonSource;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_datasource::file_compression_type::FileCompressionType;
@@ -15,7 +16,9 @@ use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuil
 use datafusion_datasource_json::utils::JsonArrayToNdjsonReader;
 use object_store::{GetResultPayload, ObjectStoreExt};
 
-use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
+use crate::listing::source::{
+    ListingFileSample, ListingScanInput, ReadFormat, scan_exec_with_text_timezone,
+};
 use crate::listing::utils::{
     NanosecondTimestamps, infer_listing_compression, try_merge_normalized,
 };
@@ -135,6 +138,14 @@ impl ReadFormat for JsonReadFormat {
             .build();
 
         Ok(config)
+    }
+
+    async fn scan_exec(
+        &self,
+        ctx: &dyn Session,
+        input: ListingScanInput,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        scan_exec_with_text_timezone(self, ctx, input, self.options.time_zone.as_deref()).await
     }
 
     fn path_glob_filter(&self) -> Option<&str> {

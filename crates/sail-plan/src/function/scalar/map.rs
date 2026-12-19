@@ -4,7 +4,8 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::functions_nested::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
-use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion_with_session_timezone;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
 use sail_function::scalar::map::map_entries::MapEntries;
@@ -66,7 +67,10 @@ fn coerce_ansi_map_strings(
         .iter()
         .map(|argument| argument.get_type(schema.as_ref()))
         .collect::<Result<Vec<_>, _>>()?;
-    if !types.iter().any(DataType::is_string) {
+    if !types
+        .iter()
+        .any(|dt| unwrap_dictionary_and_ree(dt).is_string())
+    {
         return Ok(arguments);
     }
     let target = types
@@ -83,7 +87,7 @@ fn coerce_ansi_map_strings(
                 return Ok(argument);
             }
             let converted = cast(argument, target.clone());
-            if source.is_string() && !target.is_binary() {
+            if unwrap_dictionary_and_ree(&source).is_string() && !target.is_binary() {
                 // Spark retains nullable metadata for string-to-atomic casts in ANSI mode.
                 Ok(when(lit(true), converted).end()?)
             } else {
@@ -94,6 +98,8 @@ fn coerce_ansi_map_strings(
 }
 
 fn ansi_map_common_type(left: &DataType, right: &DataType) -> Option<DataType> {
+    let left = unwrap_dictionary_and_ree(left);
+    let right = unwrap_dictionary_and_ree(right);
     if left == right || right.is_null() {
         return Some(left.clone());
     }
@@ -117,7 +123,7 @@ fn ansi_map_common_type(left: &DataType, right: &DataType) -> Option<DataType> {
     if left.is_numeric() && right.is_numeric() && (left.is_floating() || right.is_floating()) {
         return Some(DataType::Float64);
     }
-    comparison_coercion(left, right)
+    comparison_coercion_with_session_timezone(left, right, Some("UTC"))
 }
 
 fn map_from_arrays(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {

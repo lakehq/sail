@@ -13,6 +13,7 @@ use datafusion_expr::{
 use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
 use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_compact::ArrayCompact;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
@@ -23,9 +24,11 @@ use sail_function::scalar::array::arrays_zip::ArraysZip;
 use sail_function::scalar::array::sequence::{Sequence, SequenceLazy};
 use sail_function::scalar::array::shuffle::Shuffle;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
-use sail_function::scalar::datetime::convert_tz::ConvertTz;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::{
+    TimestampUnitDownscale, cast_timestamp_ntz_to_ltz,
+};
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::string::btrim::BTrimFunc;
 use sail_python_udf::udf::expr_contains_python_udf;
@@ -36,7 +39,6 @@ use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
     coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_arrays, with_timestamp_ntz_coercion,
 };
-use crate::function::is_spark_compatible_arrow_fixed_offset;
 
 fn array_repeat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
@@ -340,20 +342,6 @@ fn flatten(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     }))
 }
 
-fn sequence_timestamp_ltz_cast(argument: expr::Expr, timezone: &Arc<str>) -> expr::Expr {
-    let timestamp_ntz = cast(argument, DataType::Timestamp(TimeUnit::Microsecond, None));
-    let timestamp_ltz = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(timezone)));
-    if is_spark_compatible_arrow_fixed_offset(timezone.as_ref()) {
-        return cast(timestamp_ntz, timestamp_ltz);
-    }
-    let instant = ScalarUDF::from(ConvertTz::new(false)).call(vec![
-        lit(timezone.to_string()),
-        lit("UTC"),
-        timestamp_ntz,
-    ]);
-    cast(cast(instant, DataType::Int64), timestamp_ltz)
-}
-
 fn sequence_trim_string(argument: expr::Expr) -> expr::Expr {
     ScalarUDF::from(BTrimFunc::new()).call(vec![
         argument,
@@ -365,13 +353,15 @@ fn sequence_cast(
     argument: expr::Expr,
     source_type: &DataType,
     target_type: &DataType,
+    session_timezone: &Arc<str>,
     ansi_mode: bool,
 ) -> PlanResult<expr::Expr> {
     if source_type == target_type {
         return Ok(argument);
     }
 
-    Ok(match (source_type, target_type) {
+    let source_raw = unwrap_dictionary_and_ree(source_type);
+    Ok(match (source_raw, target_type) {
         (
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
             DataType::Int8
@@ -384,17 +374,48 @@ fn sequence_cast(
             | DataType::UInt64,
         ) => cast(sequence_trim_string(argument), DataType::Int64),
         (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, DataType::Date32) => {
-            ScalarUDF::from(Date::new(false)).call(vec![sequence_trim_string(argument)])
+            ScalarUDF::from(
+                Date::with_timezone(false, Some(Arc::clone(session_timezone)))
+                    .with_ansi_mode(ansi_mode),
+            )
+            .call(vec![sequence_trim_string(argument)])
         }
         (
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            DataType::Timestamp(TimeUnit::Microsecond, timezone),
-        ) => ScalarUDF::from(Timestamp::try_new(timezone.clone(), ansi_mode, false)?)
-            .call(vec![argument]),
-        (
-            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None),
-            DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)),
-        ) => sequence_timestamp_ltz_cast(argument, timezone),
+            DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Date32
+            | DataType::Date64,
+            DataType::Timestamp(to_unit, timezone),
+        ) => ScalarUDF::from(
+            Timestamp::try_new(Some(Arc::clone(session_timezone)), ansi_mode, false)?
+                .with_is_ltz(timezone.is_some())
+                .with_target_unit(*to_unit),
+        )
+        .call(vec![argument]),
+        (DataType::Timestamp(from_unit, None), DataType::Timestamp(to_unit, Some(_))) => {
+            let unpacked = if source_type == source_raw {
+                argument
+            } else {
+                cast(argument, source_raw.clone())
+            };
+            let ltz = cast_timestamp_ntz_to_ltz(unpacked, session_timezone, false);
+            if from_unit == to_unit {
+                ltz
+            } else if matches!(
+                (from_unit, to_unit),
+                (TimeUnit::Nanosecond, _)
+                    | (
+                        TimeUnit::Microsecond,
+                        TimeUnit::Millisecond | TimeUnit::Second
+                    )
+                    | (TimeUnit::Millisecond, TimeUnit::Second)
+            ) {
+                ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, true)).call(vec![ltz])
+            } else {
+                cast(ltz, target_type.clone())
+            }
+        }
         _ => cast(argument, target_type.clone()),
     })
 }
@@ -426,7 +447,13 @@ fn sequence(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .zip(argument_types)
         .zip(target_types)
         .map(|((argument, source_type), target_type)| {
-            sequence_cast(argument, &source_type, &target_type, config.ansi_mode)
+            sequence_cast(
+                argument,
+                &source_type,
+                &target_type,
+                &config.session_timezone,
+                config.ansi_mode,
+            )
         })
         .collect::<PlanResult<Vec<_>>>()?;
 

@@ -340,6 +340,9 @@ data:
     physical_plan after WindowTopN:
     SAME TEXT AS ABOVE
 
+    physical_plan after RewriteTimestampRangeWindows:
+    SAME TEXT AS ABOVE
+
     physical_plan after WrapInputFileMetadataSource:
     SAME TEXT AS ABOVE
 
@@ -800,6 +803,9 @@ data:
     physical_plan after WindowTopN:
     SAME TEXT AS ABOVE
 
+    physical_plan after RewriteTimestampRangeWindows:
+    SAME TEXT AS ABOVE
+
     physical_plan after WrapInputFileMetadataSource:
     SAME TEXT AS ABOVE
 
@@ -938,7 +944,7 @@ data:
       Projection: id, __sail_file_path, __sail_operation_type
         Filter: max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW != Int32(0)
           WindowAggr: windowExpr=[[max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-            Projection: id, __sail_file_path, CASE WHEN id < Int32(10) THEN Int32(1) ELSE Int32(0) END AS __sail_operation_type
+            Projection: id, __sail_file_path, CASE WHEN id < CAST(Int32(10) AS Int64) THEN Int32(1) ELSE Int32(0) END AS __sail_operation_type
               Projection: distributed_iceberg_commit.#0 AS id, __sail_file_path
                 Projection: distributed_iceberg_commit.id AS #0, distributed_iceberg_commit.__sail_file_path AS __sail_file_path, distributed_iceberg_commit.__sail_iceberg_partition_spec_id AS __sail_iceberg_partition_spec_id, distributed_iceberg_commit.__sail_iceberg_file_metadata AS __sail_iceberg_file_metadata
                   TableScan: distributed_iceberg_commit projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata]
@@ -953,14 +959,7 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after type_coercion:
-    RowLevelWrite: command=Delete, mode=CopyOnWrite, target=distributed_iceberg_commit, format=iceberg, condition=id < 10
-      Projection: id, __sail_file_path, __sail_operation_type
-        Filter: max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW != Int32(0)
-          WindowAggr: windowExpr=[[max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-            Projection: id, __sail_file_path, CASE WHEN id < CAST(Int32(10) AS Int64) THEN Int32(1) ELSE Int32(0) END AS __sail_operation_type
-              Projection: distributed_iceberg_commit.#0 AS id, __sail_file_path
-                Projection: distributed_iceberg_commit.id AS #0, distributed_iceberg_commit.__sail_file_path AS __sail_file_path, distributed_iceberg_commit.__sail_iceberg_partition_spec_id AS __sail_iceberg_partition_spec_id, distributed_iceberg_commit.__sail_iceberg_file_metadata AS __sail_iceberg_file_metadata
-                  TableScan: distributed_iceberg_commit projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata]
+    SAME TEXT AS ABOVE
 
     logical_plan after extract_scalar_iterator_udf:
     SAME TEXT AS ABOVE
@@ -1295,6 +1294,9 @@ data:
     physical_plan after WindowTopN:
     SAME TEXT AS ABOVE
 
+    physical_plan after RewriteTimestampRangeWindows:
+    SAME TEXT AS ABOVE
+
     physical_plan after WrapInputFileMetadataSource:
     SAME TEXT AS ABOVE
 
@@ -1498,7 +1500,7 @@ data:
             Projection: CASE WHEN __sail_merge_target_row_present IS NOT NULL AND __sail_merge_source_row_present IS NOT NULL AND Boolean(true) IS TRUE THEN CAST(id + Int32(1000) AS Int64) ELSE id END AS id, __sail_file_path AS __sail_file_path, __sail_file_row_index AS __sail_file_row_index, __sail_iceberg_partition_spec_id AS __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata AS __sail_iceberg_file_metadata, CASE WHEN __sail_merge_target_row_present IS NOT NULL AND __sail_merge_source_row_present IS NOT NULL AND Boolean(true) IS TRUE THEN Int32(6) WHEN __sail_merge_target_row_present IS NULL THEN Int32(4) ELSE Int32(0) END AS __sail_operation_type, Int64(NULL) AS __sail_merge_source_metric
               Filter: __sail_merge_target_row_present IS NOT NULL OR Boolean(false)
                 MergeCardinalityCheck: target_row_id_col=__sail_merge_target_row_id, target_present_col=__sail_merge_target_row_present, source_present_col=__sail_merge_source_row_present
-                  Left Join: id = __sail_src_id Filter: id < Int32(10)
+                  Left Join: id = __sail_src_id Filter: id < CAST(Int32(10) AS Int64)
                     Projection: id, __sail_file_path, __sail_file_row_index, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_merge_target_row_id, Boolean(true) AS __sail_merge_target_row_present
                       MonotonicId
                         Projection: t.#0 AS id, t.__sail_file_path AS __sail_file_path, t.__sail_file_row_index AS __sail_file_row_index, t.__sail_iceberg_partition_spec_id AS __sail_iceberg_partition_spec_id, t.__sail_iceberg_file_metadata AS __sail_iceberg_file_metadata
@@ -2037,6 +2039,9 @@ data:
     physical_plan after WindowTopN:
     SAME TEXT AS ABOVE
 
+    physical_plan after RewriteTimestampRangeWindows:
+    SAME TEXT AS ABOVE
+
     physical_plan after WrapInputFileMetadataSource:
     SAME TEXT AS ABOVE
 
@@ -2302,7 +2307,7 @@ data:
       Projection: id, __sail_file_path, __sail_operation_type
         Filter: max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW != Int32(0)
           WindowAggr: windowExpr=[[max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-            Projection: CASE WHEN id < Int32(10) THEN CAST(id + Int32(1000) AS Int64) ELSE id END AS id, __sail_file_path AS __sail_file_path, CASE WHEN id < Int32(10) THEN Int32(2) ELSE Int32(0) END AS __sail_operation_type
+            Projection: CASE WHEN id < CAST(Int32(10) AS Int64) THEN CAST(id + Int32(1000) AS Int64) ELSE id END AS id, __sail_file_path AS __sail_file_path, CASE WHEN id < CAST(Int32(10) AS Int64) THEN Int32(2) ELSE Int32(0) END AS __sail_operation_type
               Projection: distributed_iceberg_commit.#0 AS id, __sail_file_path AS __sail_file_path
                 Projection: distributed_iceberg_commit.id AS #0, distributed_iceberg_commit.__sail_file_path AS __sail_file_path, distributed_iceberg_commit.__sail_iceberg_partition_spec_id AS __sail_iceberg_partition_spec_id, distributed_iceberg_commit.__sail_iceberg_file_metadata AS __sail_iceberg_file_metadata
                   TableScan: distributed_iceberg_commit projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata]
@@ -2673,6 +2678,9 @@ data:
     physical_plan after WindowTopN:
     SAME TEXT AS ABOVE
 
+    physical_plan after RewriteTimestampRangeWindows:
+    SAME TEXT AS ABOVE
+
     physical_plan after WrapInputFileMetadataSource:
     SAME TEXT AS ABOVE
 
@@ -2879,7 +2887,7 @@ data:
       Projection: id, __sail_file_path, __sail_operation_type
         Filter: max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW != Int32(0)
           WindowAggr: windowExpr=[[max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-            Projection: id, __sail_file_path, CASE WHEN id >= Int32(0) THEN Int32(1) ELSE Int32(0) END AS __sail_operation_type
+            Projection: id, __sail_file_path, CASE WHEN id >= CAST(Int32(0) AS Int64) THEN Int32(1) ELSE Int32(0) END AS __sail_operation_type
               Projection: distributed_iceberg_commit.#0 AS id, __sail_file_path
                 Projection: distributed_iceberg_commit.id AS #0, distributed_iceberg_commit.__sail_file_path AS __sail_file_path, distributed_iceberg_commit.__sail_iceberg_partition_spec_id AS __sail_iceberg_partition_spec_id, distributed_iceberg_commit.__sail_iceberg_file_metadata AS __sail_iceberg_file_metadata
                   TableScan: distributed_iceberg_commit projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata]
@@ -2894,14 +2902,7 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after type_coercion:
-    RowLevelWrite: command=Delete, mode=CopyOnWrite, target=distributed_iceberg_commit, format=iceberg, condition=id >= 0
-      Projection: id, __sail_file_path, __sail_operation_type
-        Filter: max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW != Int32(0)
-          WindowAggr: windowExpr=[[max(__sail_operation_type) PARTITION BY [__sail_file_path] ORDER BY [__sail_operation_type DESC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-            Projection: id, __sail_file_path, CASE WHEN id >= CAST(Int32(0) AS Int64) THEN Int32(1) ELSE Int32(0) END AS __sail_operation_type
-              Projection: distributed_iceberg_commit.#0 AS id, __sail_file_path
-                Projection: distributed_iceberg_commit.id AS #0, distributed_iceberg_commit.__sail_file_path AS __sail_file_path, distributed_iceberg_commit.__sail_iceberg_partition_spec_id AS __sail_iceberg_partition_spec_id, distributed_iceberg_commit.__sail_iceberg_file_metadata AS __sail_iceberg_file_metadata
-                  TableScan: distributed_iceberg_commit projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata]
+    SAME TEXT AS ABOVE
 
     logical_plan after extract_scalar_iterator_udf:
     SAME TEXT AS ABOVE
@@ -3206,6 +3207,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after WindowTopN:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RewriteTimestampRangeWindows:
     SAME TEXT AS ABOVE
 
     physical_plan after WrapInputFileMetadataSource:

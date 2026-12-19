@@ -13,7 +13,7 @@ use sail_common::spec;
 use sail_common::utils::datetime::get_system_timezone;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::config::{InitialConfigOptions, builtin_config_entries};
-use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
+use sail_common_datafusion::session::time_zone::set_spark_session_time_zone_and_ansi_mode;
 use sail_plan::resolver::PlanResolver;
 use sail_sql_analyzer::parser::parse_native_config_value;
 
@@ -99,10 +99,12 @@ pub(crate) async fn handle_sql_config(
                     .collect(),
             };
             handle_config_unset(ctx, keys)?;
-            // The session starts with the system time zone rather than a static config default.
-            if variable
-                .as_deref()
-                .is_none_or(|key| key == SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE)
+            // Bare RESET on a session where the time zone key was not yet stored still seeds the
+            // system time zone and syncs `(session_timezone, ansi_mode)`.
+            if variable.is_none()
+                && spark
+                    .get_config_if_set(SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE)?
+                    .is_none()
             {
                 handle_config_set(
                     ctx,
@@ -111,6 +113,8 @@ pub(crate) async fn handle_sql_config(
                         value: Some(get_system_timezone()?),
                     }],
                 )?;
+            } else if variable.is_none() {
+                sync_session_timezone(ctx, &spark)?;
             }
             if variable.is_none() {
                 // Only reset native settings changed by SQL, preserving Sail's other defaults.
@@ -341,10 +345,11 @@ pub(crate) fn handle_config_set(
     // caller needs, so it takes precedence over a mirroring error.
     let parquet_binary_as_string_key = SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING;
     let mut sets_parquet_binary_as_string = false;
-    let mut sets_session_timezone = false;
+    let mut sets_session_timezone_or_ansi = false;
     let result = kv.into_iter().try_for_each(|pair| {
         let is_parquet_binary_as_string = pair.key == parquet_binary_as_string_key;
         let is_session_timezone = pair.key == SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE;
+        let is_ansi_enabled = pair.key == SparkConfigKey::SPARK_SQL_ANSI_ENABLED;
         if is_session_timezone
             && let Some(value) = &pair.value
             && !is_valid_time_zone(value)
@@ -356,7 +361,7 @@ pub(crate) fn handle_config_set(
         }
         spark.set_config(vec![pair])?;
         sets_parquet_binary_as_string |= is_parquet_binary_as_string;
-        sets_session_timezone |= is_session_timezone;
+        sets_session_timezone_or_ansi |= is_session_timezone || is_ansi_enabled;
         Ok(())
     });
     let mirrored = if sets_parquet_binary_as_string {
@@ -364,7 +369,7 @@ pub(crate) fn handle_config_set(
     } else {
         Ok(())
     };
-    let timezone_mirrored = if sets_session_timezone {
+    let timezone_mirrored = if sets_session_timezone_or_ansi {
         sync_session_timezone(ctx, &spark)
     } else {
         Ok(())
@@ -433,15 +438,22 @@ pub(crate) fn handle_config_unset(
 ) -> SparkResult<ConfigResponse> {
     let spark = ctx.extension::<SparkSession>()?;
     let warnings = spark.get_config_warnings_by_keys(&keys)?;
-    let unsets_session_timezone = {
-        let key = SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE.to_string();
-        keys.iter().any(|k| k == &key)
-    };
-    let unsets_parquet_binary_as_string = {
-        let key = SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING.to_string();
-        keys.iter().any(|k| k == &key)
-    };
+    let unsets_session_timezone = keys
+        .iter()
+        .any(|k| k == SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE);
+    let unsets_ansi_enabled = keys
+        .iter()
+        .any(|k| k == SparkConfigKey::SPARK_SQL_ANSI_ENABLED);
+    let unsets_parquet_binary_as_string = keys
+        .iter()
+        .any(|k| k == SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING);
     spark.unset_config(keys)?;
+    if unsets_session_timezone {
+        spark.set_config(vec![ConfigKeyValue {
+            key: SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE.to_string(),
+            value: Some(get_system_timezone()?),
+        }])?;
+    }
     // Mirror before anything else can return an error, for the same reason as in
     // `handle_config_set`. Unsetting either removes every key or none of them, so there is no
     // partially applied request to mirror here.
@@ -450,7 +462,7 @@ pub(crate) fn handle_config_unset(
     } else {
         Ok(())
     };
-    if unsets_session_timezone {
+    if unsets_session_timezone || unsets_ansi_enabled {
         sync_session_timezone(ctx, &spark)?;
     }
     mirrored?;
@@ -466,7 +478,11 @@ fn sync_session_timezone(ctx: &SessionContext, spark: &SparkSession) -> SparkRes
     let state = ctx.state_ref();
     let mut state = state.write();
     let config = spark.plan_config()?;
-    set_spark_session_time_zone(state.config_mut().options_mut(), &config.session_timezone)?;
+    set_spark_session_time_zone_and_ansi_mode(
+        state.config_mut().options_mut(),
+        &config.session_timezone,
+        config.ansi_mode,
+    )?;
     update_config_dependent_functions(&mut state)
 }
 
@@ -773,11 +789,8 @@ mod tests {
             Self {
                 signature: Signature::nullary(Volatility::Stable),
                 batch_size: options.execution.batch_size.into(),
-                time_zone: options
-                    .execution
-                    .time_zone
-                    .as_ref()
-                    .map(ToString::to_string),
+                time_zone: sail_common_datafusion::session::time_zone::session_time_zone(options)
+                    .map(str::to_owned),
                 binary_as_string: options.execution.parquet.binary_as_string,
             }
         }
@@ -858,12 +871,15 @@ mod tests {
     }
 
     /// Setting the session time zone rebuilds the scalar functions that depend on the session
-    /// options, as DataFusion's SET does, so that they see the new DataFusion time zone.
+    /// options, as DataFusion's SET does, so that they see the new Spark session time zone.
     #[test]
     fn test_set_of_the_session_time_zone_updates_config_dependent_functions() -> SparkResult<()> {
         let ctx = test_context(false)?;
         register_config_func(&ctx);
-        let before = native_value(&ctx, DATAFUSION_TIME_ZONE_KEY);
+        let before = sail_common_datafusion::session::time_zone::session_time_zone(
+            ctx.state_ref().read().config_options(),
+        )
+        .map(str::to_owned);
         assert_eq!(
             config_func(&ctx).map(|function| function.time_zone),
             Some(before.clone())
@@ -875,7 +891,10 @@ mod tests {
                 value: Some("+05:00".to_string()),
             }],
         )?;
-        let after = native_value(&ctx, DATAFUSION_TIME_ZONE_KEY);
+        let after = sail_common_datafusion::session::time_zone::session_time_zone(
+            ctx.state_ref().read().config_options(),
+        )
+        .map(str::to_owned);
         assert_ne!(after, before);
         assert_eq!(
             config_func(&ctx).map(|function| function.time_zone),

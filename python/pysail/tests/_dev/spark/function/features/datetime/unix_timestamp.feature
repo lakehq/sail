@@ -320,7 +320,6 @@ Feature: unix_timestamp with an argument coming from a column
         | the twin behaves identically            | to_unix_timestamp | TIMESTAMP '1969-12-31 23:59:59.5'         | 0           |
         | twin, deep pre-epoch fraction           | to_unix_timestamp | TIMESTAMP '1900-01-01 00:00:00.000001'    | -2208988799 |
 
-    @sail-bug
     Scenario Outline: unix_seconds and unix_millis floor instead: <case>
       When query
         """

@@ -207,8 +207,6 @@ Feature: to_timestamp (strict variant)
         | int_max             | int_min              | double_max          | double_min           |
         | 9223372036854775807 | -9223372036854775808 | 9223372036854775807 | -9223372036854775808 |
 
-    # show() cannot format timestamps outside Chrono's date range.
-    @sail-bug
     Scenario Outline: Saturating BIGINT bound: <case>
       When query
         """
@@ -236,8 +234,6 @@ Feature: to_timestamp (strict variant)
         | 1e18 seconds      | 1e18  |
         | minus 1e18        | -1e18 |
 
-    # show() cannot format timestamps outside Chrono's date range.
-    @sail-bug
     Scenario Outline: DOUBLE overflowing BIGINT saturates without ANSI: <case>
       Given config spark.sql.ansi.enabled = false
       When query
@@ -307,7 +303,6 @@ Feature: to_timestamp (strict variant)
         """
       Then query error Unrecognized datetime pattern
 
-    @sail-bug
     Scenario: a NULL value with an unrecognized pattern is NULL, not an error
       When query
         """
@@ -470,7 +465,7 @@ Feature: to_timestamp (strict variant)
         """
         SELECT to_timestamp('<input>') AS result
         """
-      Then query error (?i)(invalid (timestamp|time zone)|CAST_INVALID_INPUT)
+      Then query error (?i)(CANNOT_PARSE_TIMESTAMP|invalid (timestamp|time zone)|CAST_INVALID_INPUT)
 
       Examples:
         | case           | input                         |

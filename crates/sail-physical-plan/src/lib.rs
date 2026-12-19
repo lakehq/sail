@@ -24,4 +24,5 @@ pub mod show_string;
 pub mod spark_partition_id;
 pub mod streaming;
 pub mod tail;
+pub mod window_range;
 pub mod writer_input;

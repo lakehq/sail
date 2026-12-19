@@ -4,7 +4,7 @@
 use std::fmt::{Display, Formatter, Write};
 use std::ops::Range;
 
-use chrono::{Duration, NaiveDate, SecondsFormat};
+use chrono::{Duration, NaiveDate, TimeZone};
 use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, DataType, Date32Type, Date64Type, Decimal32Type,
@@ -12,9 +12,9 @@ use datafusion::arrow::datatypes::{
     DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float16Type, Float32Type,
     Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTimeType,
     IntervalMonthDayNanoType, IntervalYearMonthType, RunEndIndexType, Time32MillisecondType,
-    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type, UnionMode,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type, UnionMode,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::temporal_conversions::{
@@ -24,16 +24,17 @@ use datafusion::arrow::temporal_conversions::{
 };
 use parquet_variant_compute::VariantArray;
 use parquet_variant_json::VariantToJson;
+use sail_common::datetime::format_iso::{
+    write_iso_date32, write_iso_date64, write_iso_time32_millis, write_iso_time32_seconds,
+    write_iso_time64_micros, write_iso_time64_nanos, write_iso_timestamp, write_rfc3339_timestamp,
+};
+use sail_common::datetime::timezone::SparkTimeZone;
 
 use crate::formatter::{
-    BinaryFormatter, Date32Formatter, Date64Formatter, DurationMicrosecondFormatter,
-    DurationMillisecondFormatter, DurationNanosecondFormatter, DurationSecondFormatter,
-    IntervalDayTimeFormatter, IntervalMonthDayNanoFormatter, IntervalYearMonthFormatter,
-    Time32MillisecondFormatter, Time32SecondFormatter, Time64MicrosecondFormatter,
-    Time64NanosecondFormatter, TimestampMicrosecondFormatter, TimestampMillisecondFormatter,
-    TimestampNanosecondFormatter, TimestampSecondFormatter,
+    BinaryFormatter, DurationMicrosecondFormatter, DurationMillisecondFormatter,
+    DurationNanosecondFormatter, DurationSecondFormatter, IntervalDayTimeFormatter,
+    IntervalMonthDayNanoFormatter, IntervalYearMonthFormatter,
 };
-use crate::utils::datetime::SparkZone;
 use crate::variant::is_marked_variant_storage_type;
 
 /// Format for displaying datetime values
@@ -314,10 +315,15 @@ fn make_formatter<'a>(
         }
         DataType::Dictionary(_, _) => downcast_dictionary_array! {
             array => array_format(array, options),
-            _ => unreachable!()
+            _ => Err(ArrowError::CastError(format!(
+                "unsupported dictionary key type: {}",
+                array.data_type()
+            )))
         }
         DataType::List(_) => array_format(as_generic_list_array::<i32>(array), options),
         DataType::LargeList(_) => array_format(as_generic_list_array::<i64>(array), options),
+        DataType::ListView(_) => array_format(array.as_list_view::<i32>(), options),
+        DataType::LargeListView(_) => array_format(array.as_list_view::<i64>(), options),
         DataType::FixedSizeList(_, _) => {
             let a = array.as_any().downcast_ref::<FixedSizeListArray>().ok_or_else(|| {
                 ArrowError::CastError(
@@ -346,7 +352,10 @@ fn make_formatter<'a>(
         DataType::Union(_, _) => array_format(as_union_array(array), options),
         DataType::RunEndEncoded(_, _) => downcast_run_array! {
             array => array_format(array, options),
-            _ => unreachable!()
+            _ => Err(ArrowError::CastError(format!(
+                "unsupported run-end encoded type: {}",
+                array.data_type()
+            )))
         },
         d => Err(ArrowError::NotYetImplemented(format!("formatting {d} is not yet supported"))),
     }
@@ -564,21 +573,23 @@ macro_rules! try_convert {
 }
 
 macro_rules! timestamp_display {
-    ($t:ty, $formatter:expr_2021 $(,)?) => {
+    ($t:ty, $unit:expr_2021 $(,)?) => {
         impl<'a> DisplayIndexState<'a> for &'a PrimitiveArray<$t> {
-            type State = (Option<SparkZone>, TimeFormat<'a>);
+            type State = (Option<SparkTimeZone>, TimeFormat<'a>);
 
             fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
                 match self.data_type() {
                     DataType::Timestamp(_, Some(tz)) => Ok((
                         Some(
-                            SparkZone::parse(options.timezone.unwrap_or(tz))
+                            SparkTimeZone::parse(options.timezone.unwrap_or(tz))
                                 .map_err(|e| ArrowError::CastError(e.to_string()))?,
                         ),
                         options.timestamp_tz_format,
                     )),
                     DataType::Timestamp(_, None) => Ok((None, options.timestamp_format)),
-                    _ => unreachable!(),
+                    dt => Err(ArrowError::CastError(format!(
+                        "expected timestamp data type, got {dt}"
+                    ))),
                 }
             }
 
@@ -586,35 +597,25 @@ macro_rules! timestamp_display {
                 let value = self.value(idx);
 
                 match s {
-                    (Some(tz), TimeFormat::Rfc3339) => {
-                        let naive = try_convert!(value, as_datetime::<$t>, "timestamp")?;
-                        let date = tz.at_utc(&naive.and_utc());
-                        write!(f, "{}", date.to_rfc3339_opts(SecondsFormat::AutoSi, true))?
-                    }
-                    (None, TimeFormat::Rfc3339) => {
-                        let naive = try_convert!(value, as_datetime::<$t>, "timestamp")?;
-                        write!(f, "{naive:?}")?
+                    (tz, TimeFormat::Rfc3339) => {
+                        write_rfc3339_timestamp(f, value, $unit, tz.as_ref()).map_err(|e| {
+                            FormatError::Arrow(ArrowError::CastError(e.to_string()))
+                        })?;
                     }
                     (Some(tz), TimeFormat::Custom(s)) => {
                         let naive = try_convert!(value, as_datetime::<$t>, "timestamp")?;
-                        let date = tz.at_utc(&naive.and_utc());
+                        let date = tz.from_utc_datetime(&naive);
                         write!(f, "{}", date.format(s))?
                     }
                     (None, TimeFormat::Custom(s)) => {
                         let naive = try_convert!(value, as_datetime::<$t>, "timestamp")?;
                         write!(f, "{}", naive.format(s))?
                     }
-                    (Some(tz), TimeFormat::Spark) => {
-                        if let Some(local) = as_datetime::<$t>(value)
-                            .and_then(|naive| tz.local_datetime(&naive.and_utc()))
-                        {
-                            let local = local.and_utc();
-                            write!(f, "{}", crate::formatter::TimestampFormatter(&local, None))?;
-                        } else {
-                            write!(f, "ERROR")?;
-                        }
+                    (tz, TimeFormat::Spark) => {
+                        write_iso_timestamp(f, value, $unit, tz.as_ref()).map_err(|e| {
+                            FormatError::Arrow(ArrowError::CastError(e.to_string()))
+                        })?;
                     }
-                    (None, TimeFormat::Spark) => write!(f, "{}", $formatter(value, None))?,
                 }
                 Ok(())
             }
@@ -622,13 +623,13 @@ macro_rules! timestamp_display {
     };
 }
 
-timestamp_display!(TimestampSecondType, TimestampSecondFormatter);
-timestamp_display!(TimestampMillisecondType, TimestampMillisecondFormatter);
-timestamp_display!(TimestampMicrosecondType, TimestampMicrosecondFormatter);
-timestamp_display!(TimestampNanosecondType, TimestampNanosecondFormatter);
+timestamp_display!(TimestampSecondType, TimeUnit::Second);
+timestamp_display!(TimestampMillisecondType, TimeUnit::Millisecond);
+timestamp_display!(TimestampMicrosecondType, TimeUnit::Microsecond);
+timestamp_display!(TimestampNanosecondType, TimeUnit::Nanosecond);
 
 macro_rules! temporal_display {
-    ($t:ty, $format:ident, $converter:ident, $formatter:ident $(,)?) => {
+    ($t:ty, $format:ident, $converter:ident, $iso_writer:ident $(,)?) => {
         impl<'a> DisplayIndexState<'a> for &'a PrimitiveArray<$t> {
             type State = TimeFormat<'a>;
 
@@ -647,7 +648,11 @@ macro_rules! temporal_display {
                         let naive = try_convert!(value, $converter, "temporal")?;
                         write!(f, "{}", naive.format(s))?
                     }
-                    TimeFormat::Spark => write!(f, "{}", $formatter(value))?,
+                    TimeFormat::Spark => {
+                        $iso_writer(f, value).map_err(|e| {
+                            FormatError::Arrow(ArrowError::CastError(e.to_string()))
+                        })?;
+                    }
                 }
                 Ok(())
             }
@@ -660,36 +665,36 @@ fn date32_to_date(value: i32) -> Option<NaiveDate> {
     Some(date32_to_datetime(value)?.date())
 }
 
-temporal_display!(Date32Type, date_format, date32_to_date, Date32Formatter);
+temporal_display!(Date32Type, date_format, date32_to_date, write_iso_date32);
 temporal_display!(
     Date64Type,
     datetime_format,
     date64_to_datetime,
-    Date64Formatter,
+    write_iso_date64,
 );
 temporal_display!(
     Time32SecondType,
     time_format,
     time32s_to_time,
-    Time32SecondFormatter,
+    write_iso_time32_seconds,
 );
 temporal_display!(
     Time32MillisecondType,
     time_format,
     time32ms_to_time,
-    Time32MillisecondFormatter,
+    write_iso_time32_millis,
 );
 temporal_display!(
     Time64MicrosecondType,
     time_format,
     time64us_to_time,
-    Time64MicrosecondFormatter,
+    write_iso_time64_micros,
 );
 temporal_display!(
     Time64NanosecondType,
     time_format,
     time64ns_to_time,
-    Time64NanosecondFormatter,
+    write_iso_time64_nanos,
 );
 
 macro_rules! duration_display {
@@ -879,6 +884,20 @@ impl<'a, O: OffsetSizeTrait> DisplayIndexState<'a> for &'a GenericListArray<O> {
     }
 }
 
+impl<'a, O: OffsetSizeTrait> DisplayIndexState<'a> for &'a GenericListViewArray<O> {
+    type State = Box<dyn DisplayIndex + 'a>;
+
+    fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
+        make_formatter(self.values().as_ref(), options)
+    }
+
+    fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
+        let start = self.value_offset(idx).as_usize();
+        let len = self.value_size(idx).as_usize();
+        write_list(f, start..start.saturating_add(len), s.as_ref())
+    }
+}
+
 impl<'a> DisplayIndexState<'a> for &'a FixedSizeListArray {
     type State = (usize, Box<dyn DisplayIndex + 'a>);
 
@@ -904,7 +923,11 @@ impl<'a> DisplayIndexState<'a> for &'a StructArray {
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
         let fields = match (*self).data_type() {
             DataType::Struct(f) => f,
-            _ => unreachable!(),
+            dt => {
+                return Err(ArrowError::CastError(format!(
+                    "expected struct data type, got {dt}"
+                )));
+            }
         };
 
         self.columns()
@@ -974,14 +997,27 @@ impl<'a> DisplayIndexState<'a> for &'a UnionArray {
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
         let (fields, mode) = match (*self).data_type() {
             DataType::Union(fields, mode) => (fields, mode),
-            _ => unreachable!(),
+            dt => {
+                return Err(ArrowError::CastError(format!(
+                    "expected union data type, got {dt}"
+                )));
+            }
         };
 
-        let max_id = fields.iter().map(|(id, _)| id).max().unwrap_or_default() as usize;
-        let mut out: Vec<Option<FieldDisplay>> = (0..max_id + 1).map(|_| None).collect();
+        let max_id = fields
+            .iter()
+            .filter_map(|(id, _)| usize::try_from(id).ok())
+            .max()
+            .unwrap_or(0);
+        let mut out: Vec<Option<FieldDisplay>> = (0..=max_id).map(|_| None).collect();
         for (i, field) in fields.iter() {
+            let slot_idx = usize::try_from(i).map_err(|_| {
+                ArrowError::CastError(format!("Union type id {i} cannot be negative"))
+            })?;
             let formatter = make_formatter(self.child(i).as_ref(), options)?;
-            out[i as usize] = Some((field.name().as_str(), formatter))
+            if let Some(slot) = out.get_mut(slot_idx) {
+                *slot = Some((field.name().as_str(), formatter));
+            }
         }
         Ok((out, *mode))
     }
@@ -992,12 +1028,16 @@ impl<'a> DisplayIndexState<'a> for &'a UnionArray {
             UnionMode::Dense => self.value_offset(idx),
             UnionMode::Sparse => idx,
         };
-        let (name, field) = s.0[id as usize].as_ref().ok_or_else(|| {
-            ArrowError::CastError(format!(
-                "Union type id {id} not found in array with {} fields",
-                s.0.len()
-            ))
-        })?;
+        let (name, field) = usize::try_from(id)
+            .ok()
+            .and_then(|i| s.0.get(i))
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                ArrowError::CastError(format!(
+                    "Union type id {id} not found in array with {} fields",
+                    s.0.len()
+                ))
+            })?;
 
         write!(f, "{{{name}=")?;
         field.write(idx, f)?;

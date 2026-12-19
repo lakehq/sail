@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::*;
 use datafusion::error::{DataFusionError, Result};
@@ -13,9 +12,9 @@ use datafusion_expr::{
 };
 use datafusion_expr_common::signature::Volatility;
 use datafusion_functions::utils::make_scalar_function;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec;
 use sail_common_datafusion::data_type::DataTypeResolver;
-use sail_common_datafusion::utils::datetime::localize_with_fallback;
 
 use crate::scalar::csv::options::{
     CsvFunction, find_option, find_option_with_alias, reject_null_entries, validate_options,
@@ -315,8 +314,13 @@ fn spark_from_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Arr
             validity.push(false);
         } else {
             let line: &str = array.value(i);
-            let values: Vec<ScalarValue> =
-                parse_csv_line_to_scalar_values(line, &options, &fields, &interval_qualifiers)?;
+            let values: Vec<ScalarValue> = parse_csv_line_to_scalar_values(
+                line,
+                &options,
+                &fields,
+                &interval_qualifiers,
+                session_timezone,
+            )?;
             for (j, value) in values.into_iter().enumerate() {
                 children_scalars[j].push(value);
             }
@@ -360,6 +364,7 @@ fn parse_csv_line_to_scalar_values(
     options: &FromCSVOptions,
     fields: &Fields,
     interval_qualifiers: &[Option<spec::SparkIntervalMetadata>],
+    session_timezone: &str,
 ) -> Result<Vec<ScalarValue>> {
     let values: Vec<&str> = line.split(&options.sep).map(|s| s.trim()).collect();
 
@@ -384,7 +389,9 @@ fn parse_csv_line_to_scalar_values(
                     | DataType::Interval(IntervalUnit::YearMonth) => {
                         parse_csv_interval(value, field.data_type(), *qualifier, options.fail_fast)
                     }
-                    DataType::Timestamp(_, _) => parse_timestamp(field.data_type(), value, options),
+                    DataType::Timestamp(_, _) => {
+                        parse_timestamp(field.data_type(), value, options, session_timezone)
+                    }
                     DataType::Date32 | DataType::Date64 => {
                         parse_date(field.data_type(), value, options)
                     }
@@ -440,6 +447,7 @@ fn parse_timestamp(
     data_type: &DataType,
     value: &str,
     options: &FromCSVOptions,
+    session_timezone: &str,
 ) -> Result<ScalarValue> {
     let (time_unit, timezone) = match data_type {
         DataType::Timestamp(time_unit, timezone) => (*time_unit, timezone.clone()),
@@ -460,58 +468,60 @@ fn parse_timestamp(
     // Preserve option validation even when NTZ ignores the timezone's value.
     let option_timezone = match (parsed.offset, options.timezone.as_deref()) {
         (None, Some(tz)) => Some(
-            tz.parse::<Tz>()
+            SparkTimeZone::parse(tz)
                 .map_err(|e| DataFusionError::Execution(format!("Invalid timezone '{tz}': {e}")))?,
         ),
         _ => None,
     };
 
-    let utc_datetime = if timezone.is_none() {
-        // TIMESTAMP_NTZ ignores both the session timezone and the timeZone option.
-        naive_datetime.and_utc()
+    let naive_micros = naive_datetime.and_utc().timestamp_micros();
+    let sub_micro_nanos = i64::from(naive_datetime.and_utc().timestamp_subsec_nanos() % 1_000);
+    let out_tz = timezone.as_ref().map(|_| Arc::from("UTC"));
+
+    let utc_micros = if timezone.is_none() {
+        naive_micros
     } else if let Some(offset) = parsed.offset {
-        // Use explicit offset from the parsed value
-        parsed
-            .datetime
-            .and_local_timezone(offset)
-            .single()
-            .map(|x| x.to_utc())
+        let offset_micros = i64::from(offset.local_minus_utc()) * 1_000_000;
+        naive_micros
+            .checked_sub(offset_micros)
             .ok_or_else(|| DataFusionError::Execution("cannot apply parsed offset".to_string()))?
+    } else if let Some(ref parsed_tz) = parsed.timezone {
+        let tz = SparkTimeZone::parse(parsed_tz).map_err(|e| {
+            DataFusionError::Execution(format!("Invalid timezone '{parsed_tz}': {e}"))
+        })?;
+        tz.local_to_utc_micros(naive_micros)
+            .ok_or_else(|| DataFusionError::Execution("timestamp out of range".to_string()))?
     } else if let Some(tz) = option_timezone {
-        // Use user-provided timezone from options
-        localize_with_fallback(&tz, &naive_datetime)?
-    } else if let Some(tz) = timezone.as_ref() {
-        // Use timezone from the schema (session timezone)
-        let tz: Tz = tz
-            .as_ref()
-            .parse()
-            .map_err(|e| DataFusionError::Execution(format!("Invalid timezone '{tz}': {e}")))?;
-        localize_with_fallback(&tz, &naive_datetime)?
+        tz.local_to_utc_micros(naive_micros)
+            .ok_or_else(|| DataFusionError::Execution("timestamp out of range".to_string()))?
     } else {
-        // No timezone, treat as UTC
-        naive_datetime.and_utc()
+        let tz = SparkTimeZone::parse(session_timezone).map_err(|e| {
+            DataFusionError::Execution(format!("Invalid timezone '{session_timezone}': {e}"))
+        })?;
+        tz.local_to_utc_micros(naive_micros)
+            .ok_or_else(|| DataFusionError::Execution("timestamp out of range".to_string()))?
     };
 
     match time_unit {
         TimeUnit::Second => Ok(ScalarValue::TimestampSecond(
-            Some(utc_datetime.timestamp()),
-            timezone,
+            Some(utc_micros.div_euclid(1_000_000)),
+            out_tz,
         )),
         TimeUnit::Millisecond => Ok(ScalarValue::TimestampMillisecond(
-            Some(utc_datetime.timestamp_millis()),
-            timezone,
+            Some(utc_micros.div_euclid(1_000)),
+            out_tz,
         )),
-        TimeUnit::Microsecond => Ok(ScalarValue::TimestampMicrosecond(
-            Some(utc_datetime.timestamp_micros()),
-            timezone,
-        )),
+        TimeUnit::Microsecond => Ok(ScalarValue::TimestampMicrosecond(Some(utc_micros), out_tz)),
         TimeUnit::Nanosecond => {
-            let nanos = utc_datetime.timestamp_nanos_opt().ok_or_else(|| {
-                DataFusionError::Execution(format!(
-                    "Failed to parse timestamp '{value}': value out of range for nanoseconds"
-                ))
-            })?;
-            Ok(ScalarValue::TimestampNanosecond(Some(nanos), timezone))
+            let nanos = utc_micros
+                .checked_mul(1_000)
+                .and_then(|v| v.checked_add(sub_micro_nanos))
+                .ok_or_else(|| {
+                    DataFusionError::Execution(format!(
+                        "Failed to parse timestamp '{value}': value out of range for nanoseconds"
+                    ))
+                })?;
+            Ok(ScalarValue::TimestampNanosecond(Some(nanos), out_tz))
         }
     }
 }
@@ -836,7 +846,7 @@ mod tests {
             TimestampMicrosecondArray,
             "Expected `created` field not found"
         );
-        assert_eq!(ts_array.timezone(), Some("Asia/Shanghai"));
+        assert_eq!(ts_array.timezone(), Some("UTC"));
         assert_eq!(ts_array.value(0), -28_800_000_000);
 
         Ok(())
@@ -896,7 +906,7 @@ mod tests {
         let dt = parse_data_type_with_session_timezone("TIMESTAMP(3)", "Asia/Shanghai")?;
         assert_eq!(
             dt,
-            DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("Asia/Shanghai")))
+            DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC")))
         );
 
         let dt = parse_data_type_with_session_timezone("TIMESTAMP_NTZ(9)", "Asia/Shanghai")?;

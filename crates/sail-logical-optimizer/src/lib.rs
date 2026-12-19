@@ -2,11 +2,15 @@
 
 use std::sync::Arc;
 
+use datafusion::optimizer::analyzer::resolve_grouping_function::ResolveGroupingFunction;
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
+use datafusion_common::Result;
+use datafusion_common::config::ConfigOptions;
+use datafusion_expr::LogicalPlan;
 
 mod correlated_limit;
 mod deduplicate;
@@ -65,6 +69,22 @@ pub fn default_analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     // Iterator UDFs need partition streams and must be extracted before scalar folding.
     rules.push(Arc::new(ExtractScalarIteratorUDF));
     rules
+}
+
+/// Runs view/out-of-band analysis rules (`ResolveLambdaVariables`, `NormalizeSubqueryAliases`,
+/// `ResolveGroupingFunction`, and Sail's session-aware `TypeCoercion`), omitting
+/// `ExtractScalarIteratorUDF` so full query analysis extracts iterator UDFs once.
+pub fn analyze_view_plan(mut plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+    let rules: [Arc<dyn AnalyzerRule + Send + Sync>; 4] = [
+        Arc::new(ResolveLambdaVariables),
+        Arc::new(subquery_aliases::NormalizeSubqueryAliases),
+        Arc::new(ResolveGroupingFunction::new()),
+        Arc::new(TypeCoercion::new()),
+    ];
+    for rule in rules {
+        plan = rule.analyze(plan, config)?;
+    }
+    Ok(plan)
 }
 
 pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {

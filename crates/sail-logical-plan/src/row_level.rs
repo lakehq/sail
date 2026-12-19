@@ -237,11 +237,11 @@ fn align_row_level_value_inner(
     else {
         // Spark takes the wall-clock time of a TIMESTAMP value in the session time zone for a
         // TIMESTAMP_NTZ target, and Arrow in UTC.
-        if let (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) =
+        if let (DataType::Timestamp(from_unit, Some(_)), DataType::Timestamp(_, None)) =
             (source_type, target_type)
         {
             return Ok((
-                session_wall_clock(value, target_type, session_timezone_label),
+                session_wall_clock(value, *from_unit, target_type, session_timezone_label),
                 false,
             ));
         }

@@ -10,8 +10,6 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion_common::arrow::array::{AsArray, PrimitiveArray};
 use datafusion_common::arrow::datatypes::IntervalMonthDayNanoType;
-use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
-use datafusion_common::types::logical_string;
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_err,
@@ -19,11 +17,14 @@ use datafusion_common::{
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use datafusion_expr_common::signature::{Coercion, TypeSignatureClass};
 use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_sql_analyzer::literal::interval::{IntervalValue, parse_interval_with_qualifier};
 use sail_sql_analyzer::parser::parse_interval;
+
+use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
+use crate::scalar::datetime::utils::exec::{StringColumnAccessor, scalar_string_value};
 
 macro_rules! define_interval_udf {
     ($udf:ident, $name:expr_2021, $return_type:expr_2021, $primitive_type:ty, $func:expr_2021, $scalar:expr_2021 $(,)?) => {
@@ -43,12 +44,7 @@ macro_rules! define_interval_udf {
         impl $udf {
             pub fn new(qualifier: Option<SparkIntervalMetadata>, safe: bool) -> Self {
                 Self {
-                    signature: Signature::coercible(
-                        vec![Coercion::new_exact(TypeSignatureClass::Native(
-                            logical_string(),
-                        ))],
-                        Volatility::Immutable,
-                    ),
+                    signature: Signature::user_defined(Volatility::Immutable),
                     qualifier,
                     safe,
                 }
@@ -76,6 +72,23 @@ macro_rules! define_interval_udf {
                 internal_err!(
                     "`return_type` should not be called; `return_field_from_args` is used instead"
                 )
+            }
+
+            fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+                let [arg] = arg_types else {
+                    return Err(invalid_arg_count_exec_err(
+                        self.name(),
+                        (1, 1),
+                        arg_types.len(),
+                    ));
+                };
+                match unwrap_dictionary_and_ree(arg) {
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                        Ok(arg_types.to_vec())
+                    }
+                    DataType::Null => Ok(vec![DataType::Utf8]),
+                    other => Err(unsupported_data_type_exec_err(self.name(), "STRING", other)),
+                }
             }
 
             fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
@@ -110,28 +123,14 @@ macro_rules! define_interval_udf {
                 };
                 match arg {
                     ColumnarValue::Array(array) => {
-                        let array: PrimitiveArray<$primitive_type> = match array.data_type() {
-                            DataType::Utf8 => as_string_array(&array)?
-                                .iter()
-                                .map(&parse)
-                                .collect::<Result<_>>()?,
-                            DataType::LargeUtf8 => as_large_string_array(&array)?
-                                .iter()
-                                .map(&parse)
-                                .collect::<Result<_>>()?,
-                            DataType::Utf8View => as_string_view_array(&array)?
-                                .iter()
-                                .map(&parse)
-                                .collect::<Result<_>>()?,
-                            _ => return exec_err!("expected string array for intervals"),
-                        };
+                        let accessor = StringColumnAccessor::try_new(array.as_ref())?;
+                        let array: PrimitiveArray<$primitive_type> = (0..accessor.len())
+                            .map(|i| parse(accessor.value_at(i)))
+                            .collect::<Result<_>>()?;
                         Ok(ColumnarValue::Array(Arc::new(array)))
                     }
                     ColumnarValue::Scalar(scalar) => {
-                        let value = match scalar.try_as_str() {
-                            Some(x) => parse(x)?,
-                            _ => return exec_err!("expected string scalar for intervals"),
-                        };
+                        let value = parse(scalar_string_value(&scalar)?)?;
                         Ok(ColumnarValue::Scalar($scalar(value)))
                     }
                 }

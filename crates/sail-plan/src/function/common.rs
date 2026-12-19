@@ -7,7 +7,6 @@ use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::prelude::SessionContext;
-use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams, WindowFunctionParams};
 use datafusion_expr::{
@@ -18,11 +17,11 @@ use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
-use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::sketch::{DEFAULT_HLL_LG_CONFIG_K, DEFAULT_THETA_LG_NOM_ENTRIES};
 
 use crate::config::PlanConfig;
 use crate::error::{IntoPlanResult, PlanError, PlanResult};
+use crate::resolver::PlanResolver;
 
 pub struct FunctionContextInput<'a> {
     /// The names of function arguments.
@@ -35,6 +34,13 @@ pub struct FunctionContextInput<'a> {
     pub plan_config: &'a Arc<PlanConfig>,
     pub session_context: &'a SessionContext,
     pub schema: &'a DFSchemaRef,
+}
+
+impl FunctionContextInput<'_> {
+    pub(crate) fn evaluate_constant(&self, expr: expr::Expr) -> PlanResult<ScalarValue> {
+        PlanResolver::new(self.session_context, Arc::clone(self.plan_config))
+            .evaluate_constant_expr(expr, self.schema)
+    }
 }
 
 pub struct ScalarFunctionInput<'a> {
@@ -535,16 +541,4 @@ pub(crate) fn theta_args_with_default_lg(
             "{function_name} requires 1 or 2 arguments, got {count}"
         ))),
     }
-}
-
-// TODO: Match Catalyst constant folding and NullPropagation before extracting opaque
-//  Python or Variant scalar calls, so a foldable NULL can eliminate them.
-pub fn expr_contains_spark_cast_to_variant(body: &expr::Expr) -> PlanResult<bool> {
-    Ok(body.exists(|expression| {
-        Ok(matches!(
-            expression,
-            expr::Expr::ScalarFunction(function)
-                if function.func.inner().is::<CastToVariant>()
-        ))
-    })?)
 }

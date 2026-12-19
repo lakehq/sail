@@ -18,7 +18,8 @@ pub struct NamedPlan {
 impl PlanResolver<'_> {
     /// Resolves a plan into a named plan.
     pub async fn resolve_named_plan(&self, plan: spec::Plan) -> PlanResult<NamedPlan> {
-        let mut state = PlanResolverState::new();
+        let mut state =
+            PlanResolverState::new().with_session_state(self.effective_session_state()?);
         match plan {
             spec::Plan::Query(query) => {
                 let plan = self.resolve_query_plan(query, &mut state).await?;

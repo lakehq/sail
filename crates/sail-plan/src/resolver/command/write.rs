@@ -2249,30 +2249,9 @@ impl PlanResolver<'_> {
                     .resolve_expression(condition.expr, &schema, state)
                     .await?;
                 self.validate_row_level_condition("OVERWRITE", &expr)?;
-                // Delta uses the predicate for both incoming checks and existing rows.
-                // Apply the session's coercions once before those branches are built.
-                let expr = if format.eq_ignore_ascii_case("delta") {
-                    let plan = LogicalPlanBuilder::from(LogicalPlan::EmptyRelation(
-                        datafusion_expr::EmptyRelation {
-                            produce_one_row: false,
-                            schema,
-                        },
-                    ))
-                    .filter(expr)?
-                    .build()?;
-                    let session = self.ctx.state();
-                    let analyzed = session.analyzer().execute_and_check(
-                        plan,
-                        session.config_options().as_ref(),
-                        |_, _| {},
-                    )?;
-                    let LogicalPlan::Filter(filter) = analyzed else {
-                        return Err(PlanError::internal("expected Delta overwrite filter"));
-                    };
-                    filter.predicate
-                } else {
-                    expr
-                };
+                // Apply the session's coercions and timestamp rewrites once before
+                // format writers build incoming checks and existing-row predicates.
+                let expr = self.analyze_command_predicate(expr, &schema)?;
                 let expr = unnormalize_col(expr);
                 let expr = self.rewrite_expression_for_external_schema(expr, state)?;
                 Ok(SinkMode::OverwriteIf {
@@ -2761,8 +2740,8 @@ impl PlanResolver<'_> {
             expr
         };
         Ok(match (expr.get_type(schema)?, data_type) {
-            (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
-                session_wall_clock(expr, data_type, &self.config.session_timezone_label())
+            (DataType::Timestamp(from_unit, Some(_)), DataType::Timestamp(_, None)) => {
+                session_wall_clock(expr, from_unit, data_type, &self.config.session_timezone)
             }
             _ => expr.cast_to(data_type, schema)?,
         })

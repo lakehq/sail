@@ -39,6 +39,7 @@ impl PlanResolver<'_> {
                     .resolve_expression(condition.expr, &input_schema, state)
                     .await?;
                 self.validate_row_level_condition("DELETE", &expression)?;
+                let expression = self.analyze_command_predicate(expression, &input_schema)?;
                 Some(ExprWithSource::new(expression, condition.source))
             }
             None => None,

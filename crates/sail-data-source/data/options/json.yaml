@@ -110,9 +110,9 @@
     Defaults to the Sail configuration option `session.time_zone` (to be implemented).
   default:
     value: ""
-    parser: crate::options::parsers::parse_string
-  supported: false
-  rust_type: String
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - read
     - write
@@ -121,12 +121,12 @@
       keys:
         - time_zone
         - timeZone
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_some_string
     - type: table_property
       keys:
         - option.time_zone
         - option.timeZone
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_some_string
 
 - key: primitives_as_string
   description: |

@@ -15,9 +15,7 @@ use fastrace::Span;
 use fastrace::future::FutureExt;
 use futures::stream::{self, BoxStream, StreamExt};
 use sail_common::runtime::{HandleExt, RuntimeHandle};
-use sail_common_datafusion::schema::{
-    normalize_record_batch, record_batch_has_views, spark_arrow_schema,
-};
+use sail_common_datafusion::schema::{PySparkWireOptions, pyspark_wire_record_batch};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
@@ -202,14 +200,17 @@ impl Executor {
         stream: SendableRecordBatchStream,
         heartbeat_interval: Duration,
         mode: ExecutorMode,
+        outbound_tz: Arc<str>,
         runtime: RuntimeHandle,
     ) -> Self {
         let reattachable = metadata.reattachable;
+        // Capture `initial_schema` before wire batch normalization so `Time32`/`Time64` precisions
+        // (`TIME(0|3|6|9)`) and Parquet nanosecond timestamp markers are preserved.
         let initial_schema = matches!(mode, ExecutorMode::Query)
             .then(|| to_spark_schema(stream.schema()).map(Box::new));
         // Keep the batch stream and command completion on the compute runtime across reattachments.
         let output_stream = runtime.compute().spawn_stream(
-            Self::output_stream(stream, mode, reattachable),
+            Self::output_stream(stream, mode, reattachable, outbound_tz),
             SparkError::from,
         );
         let buffer = if metadata.reattachable {
@@ -249,6 +250,7 @@ impl Executor {
         mut stream: SendableRecordBatchStream,
         mode: ExecutorMode,
         reattachable: bool,
+        outbound_tz: Arc<str>,
     ) -> BoxStream<'static, SparkResult<Option<ExecutorOutput>>> {
         async_stream::try_stream! {
             let schema = stream.schema();
@@ -256,12 +258,12 @@ impl Executor {
                 ExecutorMode::Query => {
                     let mut empty = true;
                     while let Some(batch) = stream.next().await {
-                        let batch = to_arrow_batch(&batch?)?;
+                        let batch = to_arrow_batch(&batch?, &outbound_tz)?;
                         yield Some(ExecutorOutput::new(ExecutorBatch::ArrowBatch(batch)));
                         empty = false;
                     }
                     if empty {
-                        let batch = to_arrow_batch(&RecordBatch::new_empty(schema))?;
+                        let batch = to_arrow_batch(&RecordBatch::new_empty(schema), &outbound_tz)?;
                         yield Some(ExecutorOutput::new(ExecutorBatch::ArrowBatch(batch)));
                     }
                 }
@@ -447,22 +449,19 @@ impl Executor {
     }
 }
 
-pub(crate) fn to_arrow_batch(batch: &RecordBatch) -> SparkResult<ArrowBatch> {
+pub(crate) fn to_arrow_batch(
+    batch: &RecordBatch,
+    outbound_tz: &Arc<str>,
+) -> SparkResult<ArrowBatch> {
     let mut output = ArrowBatch::default();
     {
-        // Fallback incase view types weren't handled in planning/execution.
-        let batch = if record_batch_has_views(batch) {
-            // TODO: Look into passing the session's `spark.sql.execution.arrow.useLargeVarTypes` value.
-            // TODO: Look into making `large_to_utf8_and_binary` configurable for Spark Connect clients that may not support `LargeUtf8` or `LargeBinary`.
-            &normalize_record_batch(batch, false, false)?
-        } else {
-            batch
-        };
+        let wire_options = PySparkWireOptions::connect(Arc::clone(outbound_tz));
+        let wire_batch = pyspark_wire_record_batch(batch, &wire_options)?;
         let cursor = Cursor::new(&mut output.data);
-        let schema = spark_arrow_schema(batch.schema().as_ref());
-        let mut writer = StreamWriter::try_new(cursor, &schema)?;
-        writer.write(batch)?;
-        output.row_count += batch.num_rows() as i64;
+        let schema = wire_batch.schema();
+        let mut writer = StreamWriter::try_new(cursor, schema.as_ref())?;
+        writer.write(wire_batch.as_ref())?;
+        output.row_count += wire_batch.num_rows() as i64;
         writer.finish()?;
     }
     Ok(output)
@@ -500,6 +499,7 @@ mod tests {
             Box::pin(input),
             Duration::from_millis(50),
             ExecutorMode::Query,
+            Arc::from("UTC"),
             RuntimeHandle::new(primary.handle().clone(), compute.handle().clone()),
         );
         let mut responses = executor.start()?;
@@ -544,6 +544,7 @@ mod tests {
                 Box::pin(input),
                 Duration::from_secs(5),
                 ExecutorMode::Query,
+                Arc::from("UTC"),
                 runtime.clone(),
             );
             let mut responses = executor.start()?;

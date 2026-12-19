@@ -16,6 +16,7 @@ use datafusion::physical_expr::{HigherOrderFunctionExpr, PhysicalExpr, ScalarFun
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::sorts::partitioned_topk::PartitionedTopKExec;
+use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion_proto::physical_plan::to_proto::serialize_physical_expr_with_converter;
 use datafusion_proto::physical_plan::{
     PhysicalExtensionCodec, PhysicalPlanDecodeContext, PhysicalPlanNodeExt,
@@ -28,6 +29,9 @@ use datafusion_proto::protobuf::{
 use prost::Message;
 use sail_data_source::formats::arrow::ArrowSink;
 use sail_data_source::formats::avro::AvroSink;
+use sail_physical_plan::window_range::{
+    SparkTimestampRangeWindowExec, window_exprs_need_timestamp_range_exec,
+};
 
 use crate::plan::r#gen::extended_physical_expr_node::ExprKind;
 use crate::plan::r#gen::extended_physical_plan_node::NodeKind;
@@ -59,15 +63,37 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
         proto: &PhysicalPlanNode,
         ctx: &PhysicalPlanDecodeContext<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if let Some(results) = ctx.scalar_subquery_results() {
+        let plan = if let Some(results) = ctx.scalar_subquery_results() {
             let converter = ScopedPhysicalProtoConverter {
                 inner: self,
                 results,
             };
-            converter.default_proto_to_execution_plan(proto, ctx)
+            converter.default_proto_to_execution_plan(proto, ctx)?
         } else {
-            self.default_proto_to_execution_plan(proto, ctx)
+            self.default_proto_to_execution_plan(proto, ctx)?
+        };
+        if let Some(window_agg) = plan.downcast_ref::<WindowAggExec>()
+            && window_exprs_need_timestamp_range_exec(window_agg.window_expr(), window_agg.input())
+        {
+            return Ok(Arc::new(SparkTimestampRangeWindowExec::try_new(
+                window_agg.window_expr().to_vec(),
+                Arc::clone(window_agg.input()),
+                !window_agg.partition_keys().is_empty(),
+            )?));
         }
+        if let Some(bounded_window) = plan.downcast_ref::<BoundedWindowAggExec>()
+            && window_exprs_need_timestamp_range_exec(
+                bounded_window.window_expr(),
+                bounded_window.input(),
+            )
+        {
+            return Ok(Arc::new(SparkTimestampRangeWindowExec::try_new(
+                bounded_window.window_expr().to_vec(),
+                Arc::clone(bounded_window.input()),
+                !bounded_window.partition_keys().is_empty(),
+            )?));
+        }
+        Ok(plan)
     }
 
     fn execution_plan_to_proto(
@@ -75,6 +101,10 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
         plan: &Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
     ) -> Result<PhysicalPlanNode> {
+        if let Some(exec) = plan.downcast_ref::<SparkTimestampRangeWindowExec>() {
+            let inner = exec.inner_for_proto()? as Arc<dyn ExecutionPlan>;
+            return PhysicalPlanNode::try_from_physical_plan_with_converter(inner, codec, self);
+        }
         let custom_file_sink = plan
             .downcast_ref::<DataSinkExec>()
             .is_some_and(|exec| exec.sink().is::<ArrowSink>() || exec.sink().is::<AvroSink>());

@@ -11,7 +11,7 @@ use datafusion::logical_expr::{
 };
 use datafusion::scalar::ScalarValue;
 use parquet_variant_compute::VariantArray;
-use sail_common_datafusion::utils::datetime::SparkZone;
+use sail_common::datetime::timezone::SparkTimeZone;
 
 use super::variant_get::write_variant_json;
 use crate::error::invalid_arg_count_exec_err;
@@ -21,7 +21,7 @@ use crate::scalar::variant::utils::helper::try_field_as_variant_array;
 /// This is the shared logic used by both `variant_to_json` and `to_json` (for variant inputs).
 pub fn variant_to_json_columnar(
     arg: &ColumnarValue,
-    timezone: &SparkZone,
+    timezone: &SparkTimeZone,
 ) -> Result<ColumnarValue> {
     match arg {
         ColumnarValue::Scalar(scalar) => match scalar {
@@ -146,7 +146,12 @@ impl ScalarUDFImpl for VariantToJsonUdf {
 
         try_field_as_variant_array(field.as_ref())?;
 
-        variant_to_json_columnar(&args.args[0], &SparkZone::parse(&self.timezone)?)
+        let tz = SparkTimeZone::parse(&self.timezone).map_err(|e| exec_datafusion_err!("{e}"))?;
+        let first = args
+            .args
+            .first()
+            .ok_or_else(|| exec_datafusion_err!("variant_to_json requires at least 1 argument"))?;
+        variant_to_json_columnar(first, &tz)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {

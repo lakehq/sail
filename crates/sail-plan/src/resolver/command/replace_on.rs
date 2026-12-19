@@ -160,7 +160,7 @@ impl PlanResolver<'_> {
         // Spark resolves the predicate in EXISTS (SELECT 1 FROM source WHERE ...).
         // In particular, lambda captures look in the source before the outer target.
         let expr = {
-            let mut scope = state.enter_query_scope(target_schema);
+            let mut scope = state.enter_query_scope(Arc::clone(&target_schema));
             self.resolve_expression(condition.expr.clone(), &source_schema, scope.state())
                 .await?
         };
@@ -230,6 +230,20 @@ impl PlanResolver<'_> {
                 _ => Ok(Transformed::no(expr)),
             })?
             .data;
+        let mut seen_bound = std::collections::HashSet::new();
+        let mut joined_fields = Vec::new();
+        for (_, field) in target_schema.iter().chain(source_schema.iter()) {
+            if let Some(bound) = bindings.get(field.name())
+                && seen_bound.insert((bound.relation.clone(), bound.name.clone()))
+            {
+                joined_fields.push((
+                    bound.relation.clone(),
+                    Arc::new(field.as_ref().clone().with_name(bound.name.clone())),
+                ));
+            }
+        }
+        let joined_schema = Arc::new(DFSchema::new_with_metadata(joined_fields, HashMap::new())?);
+        let expr = self.analyze_command_predicate(expr, &joined_schema)?;
         let refs = expr.column_refs();
         originals.retain(|(_, name)| {
             refs.contains(&Column::new(Some(TableReference::bare("source")), name))

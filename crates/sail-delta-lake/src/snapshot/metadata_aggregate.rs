@@ -3,9 +3,10 @@
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::ScalarValue;
 use indexmap::IndexMap;
+use sail_common::datetime::timezone::SparkTimeZone;
 
 use super::DeltaSnapshot;
-use crate::conversion::{ScalarConverter, parse_optional_partition_value};
+use crate::conversion::{ScalarConverter, parse_optional_partition_value_with_timezone};
 use crate::schema::arrow_field_physical_name;
 use crate::spec::{Add, Stats};
 
@@ -47,23 +48,30 @@ impl DeltaSnapshot {
     /// Summarize files whose grouping columns are provably constant and return all other files as
     /// a residual scan. `None` means the optimization cannot be applied safely or within the
     /// requested metadata-group budget.
-    pub(crate) fn grouped_count_metadata(
+    pub(crate) fn grouped_count_metadata_with_timezone(
         &self,
         group_columns: &[String],
         max_metadata_groups: usize,
+        session_tz: &SparkTimeZone,
     ) -> Option<GroupedCountMetadata> {
         if !self.load_config().require_files {
             return None;
         }
 
-        self.summarize_metadata_files(self.adds(), group_columns, max_metadata_groups)
+        self.summarize_metadata_files_with_timezone(
+            self.adds(),
+            group_columns,
+            max_metadata_groups,
+            session_tz,
+        )
     }
 
-    pub(crate) fn summarize_metadata_files(
+    pub(crate) fn summarize_metadata_files_with_timezone(
         &self,
         adds: &[Add],
         group_columns: &[String],
         max_metadata_groups: usize,
+        session_tz: &SparkTimeZone,
     ) -> Option<GroupedCountMetadata> {
         if max_metadata_groups == 0 {
             return None;
@@ -97,7 +105,7 @@ impl DeltaSnapshot {
 
         for (index, add) in adds.iter().enumerate() {
             let file_size = u64::try_from(add.size).ok()?;
-            match classify_file(add, &columns) {
+            match classify_file(add, &columns, session_tz) {
                 FileContribution::Metadata {
                     group_values,
                     logical_rows,
@@ -141,7 +149,11 @@ impl DeltaSnapshot {
     }
 }
 
-fn classify_file(add: &Add, columns: &[GroupColumn<'_>]) -> FileContribution {
+fn classify_file(
+    add: &Add,
+    columns: &[GroupColumn<'_>],
+    session_tz: &SparkTimeZone,
+) -> FileContribution {
     let Some(stats) = add
         .stats
         .as_deref()
@@ -171,7 +183,9 @@ fn classify_file(add: &Add, columns: &[GroupColumn<'_>]) -> FileContribution {
 
     let Some(group_values) = columns
         .iter()
-        .map(|column| constant_group_value(add, &stats, column, physical_rows, logical_rows))
+        .map(|column| {
+            constant_group_value(add, &stats, column, physical_rows, logical_rows, session_tz)
+        })
         .collect::<Option<Vec<_>>>()
     else {
         return FileContribution::Residual;
@@ -189,6 +203,7 @@ fn constant_group_value(
     column: &GroupColumn<'_>,
     physical_rows: u64,
     logical_rows: i64,
+    session_tz: &SparkTimeZone,
 ) -> Option<ScalarValue> {
     if column.partition {
         let raw = add
@@ -196,7 +211,12 @@ fn constant_group_value(
             .get(column.physical_name)
             .or_else(|| add.partition_values.get(column.logical_name))
             .and_then(Option::as_deref);
-        return parse_optional_partition_value(raw, column.field.data_type()).ok();
+        return parse_optional_partition_value_with_timezone(
+            raw,
+            column.field.data_type(),
+            session_tz,
+        )
+        .ok();
     }
 
     let physical_nulls = u64::try_from(stats.null_count_value(column.physical_name)?).ok()?;

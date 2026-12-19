@@ -19,6 +19,7 @@ use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, LakehouseTableBinding,
     TableKind,
 };
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::{
@@ -28,7 +29,6 @@ use sail_common_datafusion::lakeprocedure::{
     LakeProcedureValue,
 };
 use sail_common_datafusion::lakerelation::LakeRelationWrite;
-use sail_common_datafusion::literal::LiteralEvaluator;
 use uuid::Uuid;
 
 use crate::error::{PlanError, PlanResult};
@@ -218,7 +218,7 @@ impl PlanResolver<'_> {
                 .map(|(name, value)| (name.as_ref().to_string(), value))
                 .collect(),
         )?;
-        let session = self.ctx.state();
+        let session = self.effective_session_state()?;
         let schema = Arc::new(DFSchema::empty());
         let context = SimplifyContext::builder()
             .with_schema(Arc::clone(&schema))
@@ -239,7 +239,7 @@ impl PlanResolver<'_> {
                             .await?;
                         let source = expression.get_type(&schema)?;
                         if !matches!(
-                            source,
+                            unwrap_dictionary_and_ree(&source),
                             DataType::Utf8
                                 | DataType::LargeUtf8
                                 | DataType::Utf8View
@@ -696,6 +696,7 @@ impl PlanResolver<'_> {
         if matches!(
             data_type,
             LakeProcedureDataType::Boolean
+                | LakeProcedureDataType::TimestampMicros
                 | LakeProcedureDataType::Utf8
                 | LakeProcedureDataType::SqlPredicate
                 | LakeProcedureDataType::RelationName
@@ -704,9 +705,12 @@ impl PlanResolver<'_> {
                 .resolve_expression(argument.clone(), schema, state)
                 .await?;
             let source = expression.get_type(schema)?;
+            let source_leaf = unwrap_dictionary_and_ree(&source);
             if data_type == LakeProcedureDataType::Boolean {
-                validate_procedure_boolean_argument_type(&source)?;
-            } else if source.is_nested() {
+                validate_procedure_boolean_argument_type(source_leaf)?;
+            } else if data_type == LakeProcedureDataType::TimestampMicros {
+                validate_procedure_timestamp_argument_type(&source)?;
+            } else if source_leaf.is_nested() {
                 return Err(PlanError::invalid(format!(
                     "Procedure argument cannot be implicitly cast from {source} to String"
                 )));
@@ -777,9 +781,14 @@ impl PlanResolver<'_> {
                 state,
             )
             .await?;
-        let value = simplifier
-            .simplify(expression)
-            .and_then(|expr| LiteralEvaluator::new().evaluate(&expr))
+        let expression = self.analyze_standalone_expr(expression, schema)?;
+        let simplified = simplifier.simplify(expression).map_err(|error| {
+            PlanError::invalid(format!(
+                "Procedure arguments must be foldable constants: {error}"
+            ))
+        })?;
+        let value = self
+            .evaluate_constant_expr(simplified, schema)
             .map_err(|error| {
                 PlanError::invalid(format!(
                     "Procedure arguments must be foldable constants: {error}"
@@ -796,6 +805,24 @@ fn validate_procedure_boolean_argument_type(source: &DataType) -> PlanResult<()>
     if source.is_numeric() {
         return Err(PlanError::invalid(format!(
             "Procedure argument cannot be implicitly cast from {source} to Boolean"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_procedure_timestamp_argument_type(source: &DataType) -> PlanResult<()> {
+    if !matches!(
+        unwrap_dictionary_and_ree(source),
+        DataType::Null
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Timestamp(..)
+            | DataType::Date32
+            | DataType::Date64
+    ) {
+        return Err(PlanError::invalid(format!(
+            "Procedure argument cannot be implicitly cast from {source} to Timestamp"
         )));
     }
     Ok(())

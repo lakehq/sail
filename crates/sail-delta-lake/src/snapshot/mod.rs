@@ -1576,6 +1576,20 @@ mod tests {
         assert_eq!(statistics.total_byte_size, Precision::Inexact(10));
     }
 
+    impl DeltaSnapshot {
+        fn grouped_count_metadata(
+            &self,
+            group_columns: &[String],
+            max_metadata_groups: usize,
+        ) -> Option<super::metadata_aggregate::GroupedCountMetadata> {
+            self.grouped_count_metadata_with_timezone(
+                group_columns,
+                max_metadata_groups,
+                &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
+            )
+        }
+    }
+
     #[test]
     #[expect(clippy::unwrap_used)]
     fn grouped_count_metadata_splits_constant_and_residual_files() {

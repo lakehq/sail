@@ -191,6 +191,7 @@ impl PlanResolver<'_> {
             ));
         }
         validate_merge_condition(&on_condition)?;
+        let on_condition = self.analyze_command_predicate(on_condition, &merge_schema)?;
         let (join_key_pairs, residual_predicates, target_only_predicates) =
             analyze_merge_join(&on_condition, &merge_schema, target_schema.clone());
 
@@ -210,13 +211,23 @@ impl PlanResolver<'_> {
         for condition in matched_clauses
             .iter_mut()
             .filter_map(|clause| clause.condition.as_mut())
-            .chain(
-                not_matched_by_source
-                    .iter_mut()
-                    .filter_map(|clause| clause.condition.as_mut()),
-            )
         {
-            condition.expr = bind_merge_expression(condition.expr.clone(), &bindings)?;
+            let bound = bind_merge_expression(condition.expr.clone(), &bindings)?;
+            condition.expr = self.analyze_command_predicate(bound, &merge_schema)?;
+        }
+        for condition in not_matched_by_source
+            .iter_mut()
+            .filter_map(|clause| clause.condition.as_mut())
+        {
+            let bound = bind_merge_expression(condition.expr.clone(), &bindings)?;
+            condition.expr = self.analyze_command_predicate(bound, target_schema)?;
+        }
+        for condition in not_matched_by_target
+            .iter_mut()
+            .filter_map(|clause| clause.condition.as_mut())
+        {
+            condition.expr =
+                self.analyze_command_predicate(condition.expr.clone(), source_schema)?;
         }
         let identity_columns = self.validate_merge_identity_columns(
             target_schema,
@@ -1354,7 +1365,7 @@ impl PlanResolver<'_> {
                     field.data_type(),
                     self.config.case_sensitive,
                     StructFieldAlignment::FillMissingWithNull,
-                    &self.config.session_timezone_label(),
+                    &self.config.session_timezone,
                 )?
             } else {
                 lit(ScalarValue::try_new_null(field.data_type())?)
@@ -1893,7 +1904,7 @@ impl PlanResolver<'_> {
                 } else {
                     StructFieldAlignment::Exact
                 },
-                &self.config.session_timezone_label(),
+                &self.config.session_timezone,
             )?;
             Ok(())
         };

@@ -213,7 +213,7 @@ impl PlanResolver<'_> {
                 target_field.data_type(),
                 self.config.case_sensitive,
                 StructFieldAlignment::Exact,
-                &self.config.session_timezone_label(),
+                &self.config.session_timezone,
             )?;
             resolved_assignments.push(UpdateAssignment { column, value });
         }
@@ -229,6 +229,7 @@ impl PlanResolver<'_> {
                     ));
                 }
                 self.validate_row_level_condition("UPDATE", &expression)?;
+                let expression = self.analyze_command_predicate(expression, &input_schema)?;
                 Some(ExprWithSource::new(expression, condition.source))
             }
             None => None,

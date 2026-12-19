@@ -102,6 +102,30 @@ fn field_run_end_limit(data_type: &adt::DataType, multi_element: bool) -> Option
     }
 }
 
+/// Peels outer `Dictionary` and `RunEndEncoded` wrappers to reach the underlying leaf value type.
+pub fn unwrap_dictionary_and_ree(mut data_type: &adt::DataType) -> &adt::DataType {
+    loop {
+        match data_type {
+            adt::DataType::Dictionary(_, values) => data_type = values.as_ref(),
+            adt::DataType::RunEndEncoded(_, values) => data_type = values.data_type(),
+            _ => return data_type,
+        }
+    }
+}
+
+/// Returns `true` when unpacking `Dictionary` or `RunEndEncoded` can expose inner `NULL` values
+/// even if the outer `Field` is declared non-nullable (`DictionaryArray::nulls()` inspects only
+/// `keys`, allowing `NULL` entries in `values()`).
+pub fn unpacked_values_nullable(data_type: &adt::DataType) -> bool {
+    match data_type {
+        adt::DataType::Dictionary(_, _) => true,
+        adt::DataType::RunEndEncoded(_, values) => {
+            values.is_nullable() || unpacked_values_nullable(values.data_type())
+        }
+        _ => false,
+    }
+}
+
 /// Returns the data type with the type of the values in place of each
 /// dictionary, at any depth. The fields of a union are returned as they are.
 pub fn without_dictionaries(data_type: &adt::DataType) -> adt::DataType {
@@ -532,10 +556,10 @@ impl DataTypeResolver {
     ) -> CommonResult<Option<Arc<str>>> {
         match timestamp_type {
             spec::TimestampType::Configured => match self.default_timestamp_ltz {
-                true => Ok(Some(Arc::clone(&self.session_timezone))),
+                true => Ok(Some(Arc::from("UTC"))),
                 false => Ok(None),
             },
-            spec::TimestampType::WithLocalTimeZone => Ok(Some(Arc::clone(&self.session_timezone))),
+            spec::TimestampType::WithLocalTimeZone => Ok(Some(Arc::from("UTC"))),
             spec::TimestampType::WithoutTimeZone => Ok(None),
         }
     }

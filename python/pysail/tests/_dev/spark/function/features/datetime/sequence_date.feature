@@ -306,7 +306,6 @@ Feature: sequence() over DATE returns expected arrays
         | dates                                | timestamps                                                     |
         | [1970-01-01, 1970-01-02, 1970-01-03] | [1970-01-01 00:00:00, 1970-01-02 00:00:00, 1970-01-03 00:00:00] |
 
-    @sail-bug
     Scenario: ANSI temporal sequence coercion recognizes literal special datetime values
       Given config spark.sql.session.timeZone = UTC
       Given config spark.sql.ansi.enabled = true
@@ -324,7 +323,6 @@ Feature: sequence() over DATE returns expected arrays
         | dates        | timestamps            |
         | [1970-01-01] | [1970-01-01 00:00:00] |
 
-    @sail-bug
     Scenario: ANSI temporal sequence coercion recognizes foldable special datetime expressions
       Given config spark.sql.session.timeZone = UTC
       Given config spark.sql.ansi.enabled = true
@@ -435,7 +433,6 @@ Feature: sequence() over DATE returns expected arrays
         | GMT+8:30 | [2022-03-09, 2022-03-13] |
         | +8       | [2022-03-09, 2022-03-13] |
 
-    @sail-bug
     Scenario Outline: date sequence applies mixed day-hour intervals with offset with seconds <zone>
       Given config spark.sql.session.timeZone = <zone>
       When query

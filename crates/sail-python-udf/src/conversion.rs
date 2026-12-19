@@ -7,11 +7,15 @@ use datafusion_common::arrow::array::ArrayData;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::{Bound, BoundObject, IntoPyObject, Py, PyAny, PyErr, PyResult, Python};
 use sail_common_datafusion::schema::{
-    normalize_array, normalize_data_type, normalize_record_batch, normalize_schema,
-    spark_arrow_array, spark_arrow_data_type, spark_arrow_record_batch, spark_arrow_schema,
+    PySparkWireOptions, pyspark_wire_array, pyspark_wire_data_type, pyspark_wire_record_batch,
+    pyspark_wire_schema, spark_arrow_data_type, spark_arrow_schema,
 };
 
 /// A trait that defines the custom behavior of converting Rust data to a Python object.
+///
+/// `TIMESTAMP_LTZ` values retain their canonical unshifted UTC epoch `i64` buffer and are
+/// zero-copy re-labelled to `options.tz`, while non-PySpark physical Arrow types are normalized
+/// recursively via `sail_common_datafusion::schema::pyspark_wire_*`.
 pub trait TryToPy<'py> {
     type Target;
     type Output: BoundObject<'py, Self::Target>;
@@ -20,7 +24,7 @@ pub trait TryToPy<'py> {
     fn try_to_py(
         &self,
         py: Python<'py>,
-        large_var_types: bool,
+        options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error>;
 }
 
@@ -32,15 +36,11 @@ impl<'py> TryToPy<'py> for &DataType {
     fn try_to_py(
         &self,
         py: Python<'py>,
-        large_var_types: bool,
+        options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
-        spark_arrow_data_type(&normalize_data_type(
-            self,
-            large_var_types,
-            !large_var_types,
-        ))
-        .to_pyarrow(py)
-        .map(|obj| obj.into_bound())
+        spark_arrow_data_type(&pyspark_wire_data_type(self, options))
+            .to_pyarrow(py)
+            .map(|obj| obj.into_bound())
     }
 }
 
@@ -52,10 +52,10 @@ impl<'py> TryToPy<'py> for &[DataType] {
     fn try_to_py(
         &self,
         py: Python<'py>,
-        large_var_types: bool,
+        options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
         self.iter()
-            .map(|x| x.try_to_py(py, large_var_types))
+            .map(|x| x.try_to_py(py, options))
             .collect::<PyResult<Vec<_>>>()
             .map(|x| x.into_pyobject(py))?
     }
@@ -69,10 +69,9 @@ impl<'py> TryToPy<'py> for ArrayRef {
     fn try_to_py(
         &self,
         py: Python<'py>,
-        large_var_types: bool,
+        options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
-        normalize_array(self, large_var_types, !large_var_types)
-            .and_then(|array| spark_arrow_array(&array))
+        pyspark_wire_array(self, options)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
             .into_data()
             .to_pyarrow(py)
@@ -88,10 +87,10 @@ impl<'py> TryToPy<'py> for &[ArrayRef] {
     fn try_to_py(
         &self,
         py: Python<'py>,
-        large_var_types: bool,
+        options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
         self.iter()
-            .map(|x| x.try_to_py(py, large_var_types))
+            .map(|x| x.try_to_py(py, options))
             .collect::<PyResult<Vec<_>>>()
             .map(|x| x.into_pyobject(py))?
     }
@@ -105,9 +104,9 @@ impl<'py> TryToPy<'py> for Vec<ArrayRef> {
     fn try_to_py(
         &self,
         py: Python<'py>,
-        large_var_types: bool,
+        options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
-        self.as_slice().try_to_py(py, large_var_types)
+        self.as_slice().try_to_py(py, options)
     }
 }
 
@@ -119,9 +118,9 @@ impl<'py> TryToPy<'py> for &Schema {
     fn try_to_py(
         &self,
         py: Python<'py>,
-        large_var_types: bool,
+        options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
-        spark_arrow_schema(&normalize_schema(self, large_var_types, !large_var_types))
+        spark_arrow_schema(&pyspark_wire_schema(self, options))
             .to_pyarrow(py)
             .map(|obj| obj.into_bound())
     }
@@ -135,9 +134,9 @@ impl<'py> TryToPy<'py> for SchemaRef {
     fn try_to_py(
         &self,
         py: Python<'py>,
-        large_var_types: bool,
+        options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
-        self.as_ref().try_to_py(py, large_var_types)
+        self.as_ref().try_to_py(py, options)
     }
 }
 
@@ -149,11 +148,11 @@ impl<'py> TryToPy<'py> for RecordBatch {
     fn try_to_py(
         &self,
         py: Python<'py>,
-        large_var_types: bool,
+        options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
-        normalize_record_batch(self, large_var_types, !large_var_types)
-            .and_then(|batch| spark_arrow_record_batch(&batch))
+        pyspark_wire_record_batch(self, options)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+            .as_ref()
             .to_pyarrow(py)
             .map(|obj| obj.into_bound())
     }

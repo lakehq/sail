@@ -65,17 +65,21 @@ use datafusion_expr::type_coercion::{is_datetime, is_interval, is_signed_numeric
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     AsOfJoin, AsOfMatch, Cast, Expr, ExprSchemable, Join, Limit, LogicalPlan, MaterializedCte,
-    MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, Operator, Projection, Union,
-    ValueOrLambda, WindowFrame, WindowFrameBound, WindowFrameUnits, WriteOp, is_false,
+    MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, Operator, Projection, ScalarUDF,
+    Union, ValueOrLambda, WindowFrame, WindowFrameBound, WindowFrameUnits, WriteOp, is_false,
     is_not_false, is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
 };
 use itertools::{Itertools as _, izip};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::coerce_nested_type;
+use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
     BinaryTypeCoercer, comparison_coercion_with_session_timezone, like_coercion, regex_coercion,
     type_union_coercion,
 };
-use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
+use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::{TimestampUnitDownscale, session_wall_clock};
+use sail_logical_plan::session_timestamp::contains_temporal_or_interval_type;
 
 use crate::session_timestamp::convert_session_timestamp_casts;
 
@@ -145,11 +149,7 @@ impl AnalyzerRule for TypeCoercion {
 /// Coerce each node of `plan` and of its subqueries, from the leaves up.
 fn coerce_plan_and_subqueries(plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
     static EMPTY_SCHEMA: LazyLock<DFSchema> = LazyLock::new(DFSchema::empty);
-    let session_time_zone = config
-        .execution
-        .time_zone
-        .as_ref()
-        .map(|zone| zone.as_str());
+    let (session_time_zone, _, ansi_mode) = SparkSessionTimeZone::resolve(config)?;
 
     plan.transform_down_up_with_subqueries(
         |plan| match plan {
@@ -176,7 +176,7 @@ fn coerce_plan_and_subqueries(plan: LogicalPlan, config: &ConfigOptions) -> Resu
             }
             _ => Ok(Transformed::no(plan)),
         },
-        |plan| analyze_internal(&EMPTY_SCHEMA, plan, session_time_zone),
+        |plan| analyze_internal(&EMPTY_SCHEMA, plan, Some(session_time_zone), ansi_mode),
     )
     .map(|t| t.data)
 }
@@ -185,7 +185,7 @@ fn coerce_plan_and_subqueries(plan: LogicalPlan, config: &ConfigOptions) -> Resu
 // Give the fields of `body_schema` to each scan of the materialized CTE `id`
 // in `continuation`, also in subquery expressions. A scan keeps its
 // qualifiers.
-fn with_materialized_cte_scan_schema(
+pub(crate) fn with_materialized_cte_scan_schema(
     continuation: LogicalPlan,
     id: MaterializedCteId,
     body_schema: &DFSchemaRef,
@@ -219,19 +219,17 @@ fn with_materialized_cte_scan_schema(
         .map(|t| t.data)
 }
 
-/// use the external schema to handle the correlated subqueries case
-///
-/// Assumes that children have already been optimized
-fn analyze_internal(
+/// Build the full expression-resolution [`DFSchema`] for `plan` (inputs, `TableScan` source
+/// fields, `MERGE INTO` target/source schema, and correlated `external_schema`).
+pub(crate) fn plan_expression_schema(
+    plan: &LogicalPlan,
     external_schema: &DFSchema,
-    plan: LogicalPlan,
-    session_time_zone: Option<&str>,
-) -> Result<Transformed<LogicalPlan>> {
+) -> Result<DFSchema> {
     // get schema representing all available input fields. This is used for data type
     // resolution only, so order does not matter here
     let mut schema = merge_schema(&plan.inputs());
 
-    if let LogicalPlan::TableScan(ts) = &plan {
+    if let LogicalPlan::TableScan(ts) = plan {
         let source_schema =
             DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?;
         schema.merge(&source_schema);
@@ -240,7 +238,7 @@ fn analyze_internal(
     // MERGE expressions (ON / WHEN clauses) reference the target table, which
     // is not one of `plan.inputs()`. Use the operation's visible qualifier
     // when adding its target schema.
-    if let Some(merge_schema) = merge_into_schema(&plan)? {
+    if let Some(merge_schema) = merge_into_schema(plan)? {
         schema = merge_schema;
     }
 
@@ -248,6 +246,19 @@ fn analyze_internal(
     // like case:
     // select t2.c2 from t1 where t1.c1 in (select t2.c1 from t2 where t2.c2=t1.c3)
     schema.merge(external_schema);
+    Ok(schema)
+}
+
+/// use the external schema to handle the correlated subqueries case
+///
+/// Assumes that children have already been optimized
+fn analyze_internal(
+    external_schema: &DFSchema,
+    plan: LogicalPlan,
+    session_time_zone: Option<&str>,
+    ansi_mode: bool,
+) -> Result<Transformed<LogicalPlan>> {
+    let schema = plan_expression_schema(&plan, external_schema)?;
 
     // Coerce filter predicates to boolean (handles `WHERE NULL`)
     let plan = if let LogicalPlan::Filter(mut filter) = plan {
@@ -257,8 +268,9 @@ fn analyze_internal(
         plan
     };
 
-    let mut expr_rewrite =
-        TypeCoercionRewriter::new(&schema).with_session_time_zone(session_time_zone);
+    let mut expr_rewrite = TypeCoercionRewriter::new(&schema)
+        .with_session_time_zone(session_time_zone)
+        .with_ansi_mode(ansi_mode);
 
     let name_preserver = NamePreserver::new(&plan);
     let mut coerce_expr = |expr: Expr| {
@@ -297,6 +309,7 @@ fn analyze_internal(
 pub struct TypeCoercionRewriter<'a> {
     pub(crate) schema: &'a DFSchema,
     session_time_zone: Option<&'a str>,
+    ansi_mode: bool,
 }
 
 impl<'a> TypeCoercionRewriter<'a> {
@@ -306,11 +319,17 @@ impl<'a> TypeCoercionRewriter<'a> {
         Self {
             schema,
             session_time_zone: None,
+            ansi_mode: false,
         }
     }
 
     pub(crate) fn with_session_time_zone(mut self, session_time_zone: Option<&'a str>) -> Self {
         self.session_time_zone = session_time_zone;
+        self
+    }
+
+    pub(crate) fn with_ansi_mode(mut self, ansi_mode: bool) -> Self {
+        self.ansi_mode = ansi_mode;
         self
     }
 
@@ -512,8 +531,10 @@ impl<'a> TypeCoercionRewriter<'a> {
             BinaryTypeCoercer::new(&left_data_type, &op, &right_data_type)
                 .with_session_time_zone(self.session_time_zone)
                 .get_input_types()?;
-        let left_cast_ok = can_cast_types(&left_data_type, &left_type);
-        let right_cast_ok = can_cast_types(&right_data_type, &right_type);
+        let left_cast_ok = can_cast_types(&left_data_type, &left_type)
+            || can_cast_types(unwrap_dictionary_and_ree(&left_data_type), &left_type);
+        let right_cast_ok = can_cast_types(&right_data_type, &right_type)
+            || can_cast_types(unwrap_dictionary_and_ree(&right_data_type), &right_type);
 
         // handle special cases for
         // * Date +/- int => Date
@@ -521,38 +542,119 @@ impl<'a> TypeCoercionRewriter<'a> {
         let left_expr = if !left_cast_ok {
             Self::coerce_date_time_math_op(left, &op, &left_data_type, &left_type, &right_type)?
         } else {
-            self.cast_operand(left, &op, &left_data_type, &left_type, left_schema)?
+            self.cast_operand(
+                left,
+                &op,
+                &left_data_type,
+                &right_data_type,
+                &left_type,
+                left_schema,
+            )?
         };
 
         let right_expr = if !right_cast_ok {
             Self::coerce_date_time_math_op(right, &op, &right_data_type, &right_type, &left_type)?
         } else {
-            self.cast_operand(right, &op, &right_data_type, &right_type, right_schema)?
+            self.cast_operand(
+                right,
+                &op,
+                &right_data_type,
+                &left_data_type,
+                &right_type,
+                right_schema,
+            )?
         };
 
         Ok((left_expr, right_expr))
     }
 
-    /// Casts an operand of `op` to `target_type`. Spark subtracts TIMESTAMP_NTZ mixed with
-    /// TIMESTAMP as wall-clock times, so the TIMESTAMP operand takes its wall-clock time in the
-    /// session time zone.
+    /// Casts an operand of `op` to `target_type`. Spark subtracts timestamps (including
+    /// `Timestamp - Date` and `Timestamp - String`) on the microsecond wall-clock grid in the
+    /// session time zone (`SubtractTimestamps`).
     fn cast_operand(
         &self,
         expr: Expr,
         op: &Operator,
         data_type: &DataType,
+        other_data_type: &DataType,
         target_type: &DataType,
         schema: &DFSchema,
     ) -> Result<Expr> {
-        match (op, data_type, target_type, self.session_time_zone) {
-            (
-                Operator::Minus,
-                DataType::Timestamp(_, Some(_)),
-                DataType::Timestamp(_, None),
-                Some(timezone),
-            ) => Ok(session_wall_clock(expr, target_type, timezone)),
-            _ => expr.cast_to(target_type, schema),
+        if *op == Operator::Minus
+            && *target_type == DataType::Timestamp(TimeUnit::Microsecond, None)
+        {
+            let tz = self.session_time_zone.unwrap_or("UTC");
+            let leaf_type = unwrap_dictionary_and_ree(data_type);
+            let other_leaf = unwrap_dictionary_and_ree(other_data_type);
+            match leaf_type {
+                DataType::Timestamp(from_unit, Some(_)) => {
+                    return Ok(session_wall_clock(expr, *from_unit, target_type, tz));
+                }
+                DataType::Timestamp(from_unit, None) => {
+                    return if *from_unit == TimeUnit::Nanosecond {
+                        Ok(ScalarUDF::from(TimestampUnitDownscale::new(
+                            TimeUnit::Microsecond,
+                            false,
+                        ))
+                        .call(vec![expr]))
+                    } else if data_type == target_type {
+                        Ok(expr)
+                    } else {
+                        Ok(Expr::Cast(Cast::new(Box::new(expr), target_type.clone())))
+                    };
+                }
+                DataType::Date32 | DataType::Date64 => {
+                    if let DataType::Timestamp(_, other_tz) = other_leaf {
+                        if other_tz.is_some() {
+                            let to_ltz = ScalarUDF::from(
+                                Timestamp::try_new(Some(Arc::from(tz)), self.ansi_mode, false)?
+                                    .with_is_ltz(true)
+                                    .with_target_unit(TimeUnit::Microsecond),
+                            )
+                            .call(vec![expr]);
+                            return Ok(session_wall_clock(
+                                to_ltz,
+                                TimeUnit::Microsecond,
+                                target_type,
+                                tz,
+                            ));
+                        }
+                        if *data_type == DataType::Date32 {
+                            return expr.cast_to(target_type, schema);
+                        }
+                        return Ok(ScalarUDF::from(
+                            Timestamp::try_new(Some(Arc::from(tz)), self.ansi_mode, false)?
+                                .with_is_ltz(false)
+                                .with_target_unit(TimeUnit::Microsecond),
+                        )
+                        .call(vec![expr]));
+                    }
+                }
+                s if s.is_string() => {
+                    if let DataType::Timestamp(_, other_tz) = other_leaf {
+                        let is_ltz = other_tz.is_some();
+                        let parsed = ScalarUDF::from(
+                            Timestamp::try_new(Some(Arc::from(tz)), self.ansi_mode, false)?
+                                .with_is_ltz(is_ltz)
+                                .with_target_unit(TimeUnit::Microsecond),
+                        )
+                        .call(vec![expr]);
+                        return if is_ltz {
+                            Ok(session_wall_clock(
+                                parsed,
+                                TimeUnit::Microsecond,
+                                target_type,
+                                tz,
+                            ))
+                        } else {
+                            Ok(parsed)
+                        };
+                    }
+                }
+                _ => {}
+            }
         }
+        expr.cast_to(target_type, schema)
     }
 
     fn coerce_date_time_math_op(
@@ -708,6 +810,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.schema,
                     Arc::unwrap_or_clone(subquery),
                     self.session_time_zone,
+                    self.ansi_mode,
                 )?
                 .data;
                 Ok(Transformed::yes(Expr::ScalarSubquery(Subquery {
@@ -721,6 +824,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.schema,
                     Arc::unwrap_or_clone(subquery.subquery),
                     self.session_time_zone,
+                    self.ansi_mode,
                 )?
                 .data;
                 Ok(Transformed::yes(Expr::Exists(Exists {
@@ -741,6 +845,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.schema,
                     Arc::unwrap_or_clone(subquery.subquery),
                     self.session_time_zone,
+                    self.ansi_mode,
                 )?
                 .data;
                 let new_subquery = Subquery {
@@ -795,6 +900,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.schema,
                     Arc::unwrap_or_clone(subquery.subquery),
                     self.session_time_zone,
+                    self.ansi_mode,
                 )?
                 .data;
                 let expr_type = expr.get_type(self.schema)?;
@@ -1398,6 +1504,8 @@ fn coerce_scalar_function_argument(
     };
 
     if value.data_type() != *data_type
+        && !contains_temporal_or_interval_type(&value.data_type())
+        && !contains_temporal_or_interval_type(data_type)
         && let Ok(value) = value.cast_to(data_type)
     {
         return Ok(Expr::Literal(value, metadata));
@@ -1937,6 +2045,7 @@ mod test {
         placeholder,
     };
     use insta::assert_snapshot;
+    use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
 
     use crate::type_coercion::{
         TypeCoercion, TypeCoercionRewriter, coerce_case_expression,
@@ -2737,7 +2846,7 @@ mod test {
         assert_analyzed_plan_eq!(
             plan,
             @r#"
-        Projection: CAST(Utf8("1998-03-18") AS Date32) + IntervalDayTime("IntervalDayTime { days: 123, milliseconds: 456 }")
+        Projection: spark_date(Utf8("1998-03-18")) + IntervalDayTime("IntervalDayTime { days: 123, milliseconds: 456 }") AS Utf8("1998-03-18") + IntervalDayTime("IntervalDayTime { days: 123, milliseconds: 456 }")
           EmptyRelation: rows=0
         "#
         )
@@ -2787,7 +2896,7 @@ mod test {
         assert_analyzed_plan_eq!(
             plan,
             @r#"
-        Filter: CAST(a AS Date32) BETWEEN CAST(Utf8("2002-05-08") AS Date32) AND CAST(Utf8("2002-05-08") AS Date32) + IntervalYearMonth("1")
+        Filter: spark_date(a) BETWEEN spark_date(Utf8("2002-05-08")) AND spark_date(Utf8("2002-05-08")) + IntervalYearMonth("1")
           EmptyRelation: rows=0
         "#
         )
@@ -2807,7 +2916,7 @@ mod test {
         assert_analyzed_plan_eq!(
             plan,
             @r#"
-        Filter: CAST(a AS Date32) BETWEEN CAST(Utf8("2002-05-08") AS Date32) + IntervalYearMonth("1") AND CAST(Utf8("2002-12-08") AS Date32)
+        Filter: spark_date(a) BETWEEN spark_date(Utf8("2002-05-08")) + IntervalYearMonth("1") AND spark_date(Utf8("2002-12-08"))
           EmptyRelation: rows=0
         "#
         )
@@ -3175,7 +3284,7 @@ mod test {
         assert_analyzed_plan_eq!(
             plan,
             @r#"
-        Projection: CAST(Utf8("1998-03-18") AS Timestamp(ns)) = CAST(CAST(Utf8("1998-03-18") AS Date32) AS Timestamp(ns))
+        Projection: to_timestamp_ntz(Utf8("1998-03-18")) = to_timestamp_ntz(spark_date(Utf8("1998-03-18"))) AS Utf8("1998-03-18") = Utf8("1998-03-18")
           EmptyRelation: rows=0
         "#
         )
@@ -3316,6 +3425,46 @@ mod test {
                 false,
             ),
         ];
+        let max_unit = |a: TimeUnit, b: TimeUnit| match (a, b) {
+            (TimeUnit::Nanosecond, _) | (_, TimeUnit::Nanosecond) => TimeUnit::Nanosecond,
+            (TimeUnit::Microsecond, _) | (_, TimeUnit::Microsecond) => TimeUnit::Microsecond,
+            (TimeUnit::Millisecond, _) | (_, TimeUnit::Millisecond) => TimeUnit::Millisecond,
+            _ => TimeUnit::Second,
+        };
+        let expected_case_type =
+            |then_types: &[DataType], else_type: Option<&DataType>, a: &DataType, b: &DataType| {
+                if a == b {
+                    return Some(a.clone());
+                }
+                let ua = sail_common_datafusion::data_type::unwrap_dictionary_and_ree(a);
+                let ub = sail_common_datafusion::data_type::unwrap_dictionary_and_ree(b);
+                match (ua, ub) {
+                    (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
+                        let tz = if tz1.is_some() || tz2.is_some() {
+                            Some(Arc::from("UTC"))
+                        } else {
+                            None
+                        };
+                        Some(DataType::Timestamp(max_unit(*u1, *u2), tz))
+                    }
+                    (DataType::Date32 | DataType::Date64, DataType::Timestamp(u, tz))
+                    | (DataType::Timestamp(u, tz), DataType::Date32 | DataType::Date64) => {
+                        Some(DataType::Timestamp(
+                            max_unit(*u, TimeUnit::Microsecond),
+                            tz.as_ref().map(|_| Arc::from("UTC")),
+                        ))
+                    }
+                    (s, DataType::Timestamp(u, tz)) | (DataType::Timestamp(u, tz), s)
+                        if s.is_string() =>
+                    {
+                        Some(DataType::Timestamp(
+                            max_unit(*u, TimeUnit::Microsecond),
+                            tz.as_ref().map(|_| Arc::from("UTC")),
+                        ))
+                    }
+                    _ => get_coerce_type_for_case_expression(then_types, else_type),
+                }
+            };
         for first in &types {
             for second in &types {
                 for else_type in [None, Some(second)] {
@@ -3325,7 +3474,7 @@ mod test {
                     };
                     assert_eq!(
                         case_result_type(&then_types, else_type),
-                        get_coerce_type_for_case_expression(&then_types, else_type),
+                        expected_case_type(&then_types, else_type, first, second),
                         "{first} and {second}"
                     );
                 }
@@ -3860,7 +4009,7 @@ mod test {
         assert_analyzed_plan_eq!(
             plan,
             @r#"
-        Projection: IntervalYearMonth("12") + CAST(Utf8("2000-01-01T00:00:00") AS Timestamp(ns))
+        Projection: IntervalYearMonth("12") + to_timestamp_ntz(Utf8("2000-01-01T00:00:00")) AS IntervalYearMonth("12") + Utf8("2000-01-01T00:00:00")
           EmptyRelation: rows=0
         "#
         )
@@ -3885,7 +4034,7 @@ mod test {
         assert_analyzed_plan_eq!(
             plan,
             @r#"
-        Projection: CAST(Utf8("1998-03-18") AS Timestamp(ns)) - CAST(Utf8("1998-03-18") AS Timestamp(ns))
+        Projection: spark_timestamp_unit_downscale(to_timestamp_ntz(Utf8("1998-03-18"))) - spark_timestamp_unit_downscale(to_timestamp_ntz(Utf8("1998-03-18"))) AS Utf8("1998-03-18") - Utf8("1998-03-18")
           EmptyRelation: rows=0
         "#
         )
@@ -3922,14 +4071,14 @@ mod test {
         )?);
 
         let mut options = ConfigOptions::default();
-        options.execution.time_zone = Some("+08:00".parse()?);
+        set_spark_session_time_zone(&mut options, "+08:00")?;
         let rule = Arc::new(TypeCoercion::new());
         assert_analyzed_plan_with_config_eq_snapshot!(
             options,
             rule,
             plan,
             @r#"
-        Projection: CAST(convert_tz(Utf8("UTC"), Utf8("+08:00"), CAST(tstz AS Timestamp(µs))) AS Timestamp(ns)) - ts AS tstz - ts, ts - CAST(convert_tz(Utf8("UTC"), Utf8("+08:00"), CAST(tstz AS Timestamp(µs))) AS Timestamp(ns)) AS ts - tstz
+        Projection: CAST(convert_tz(tstz) AS Timestamp(µs)) - spark_timestamp_unit_downscale(ts) AS tstz - ts, spark_timestamp_unit_downscale(ts) - CAST(convert_tz(tstz) AS Timestamp(µs)) AS ts - tstz
           EmptyRelation: rows=0
         "#,
         )
@@ -4052,14 +4201,14 @@ mod test {
         )?);
 
         let mut options = ConfigOptions::default();
-        options.execution.time_zone = Some("America/Los_Angeles".parse()?);
+        set_spark_session_time_zone(&mut options, "America/Los_Angeles")?;
         let rule = Arc::new(TypeCoercion::new());
         assert_analyzed_plan_with_config_eq_snapshot!(
             options,
             rule,
             plan,
             @r#"
-        Projection: convert_tz(Utf8("UTC"), Utf8("America/Los_Angeles"), CAST(tstz AS Timestamp(µs))) - ts AS tstz - ts, ts - convert_tz(Utf8("UTC"), Utf8("America/Los_Angeles"), CAST(tstz AS Timestamp(µs))) AS ts - tstz
+        Projection: convert_tz(tstz) - ts AS tstz - ts, ts - convert_tz(tstz) AS ts - tstz
           EmptyRelation: rows=0
         "#,
         )
@@ -4076,7 +4225,7 @@ mod test {
         let plan = LogicalPlan::Filter(Filter::try_new(col("a").eq(constant), input)?);
 
         let mut options = ConfigOptions::default();
-        options.execution.time_zone = Some("America/Los_Angeles".parse()?);
+        set_spark_session_time_zone(&mut options, "America/Los_Angeles")?;
         let rule = Arc::new(TypeCoercion::new());
         assert_analyzed_plan_with_config_eq_snapshot!(
             options,
@@ -4092,22 +4241,22 @@ mod test {
     #[test]
     fn timestamp_comparison_with_constant_out_of_wall_clock_range_keeps_cast() -> Result<()> {
         let input = empty_with_type(DataType::Timestamp(TimeUnit::Microsecond, None));
-        // The wall-clock time of the constant in the session time zone is out of range.
+        // The wall-clock time of the constant in the session time zone overflows `i64`.
         let constant = lit(ScalarValue::TimestampMicrosecond(
-            Some(8_210_266_876_799_999_999),
+            Some(i64::MAX),
             Some("+05:30".into()),
         ));
         let plan = LogicalPlan::Filter(Filter::try_new(col("a").lt_eq(constant), input)?);
 
         let mut options = ConfigOptions::default();
-        options.execution.time_zone = Some("+05:30".parse()?);
+        set_spark_session_time_zone(&mut options, "+05:30")?;
         let rule = Arc::new(TypeCoercion::new());
         assert_analyzed_plan_with_config_eq_snapshot!(
             options,
             rule,
             plan,
             @r#"
-        Filter: convert_tz(Utf8("+05:30"), Utf8("UTC"), CAST(a AS Timestamp(µs))) <= TimestampMicrosecond(8210266876799999999, Some("+05:30"))
+        Filter: convert_tz(a) <= CAST(TimestampMicrosecond(9223372036854775807, Some("+05:30")) AS Timestamp(µs, "UTC"))
           EmptyRelation: rows=0
         "#,
         )
@@ -4142,14 +4291,14 @@ mod test {
         let plan = LogicalPlan::Filter(Filter::try_new(col("ntz").eq(col("ltz")), input)?);
 
         let mut options = ConfigOptions::default();
-        options.execution.time_zone = Some("America/Los_Angeles".parse()?);
+        set_spark_session_time_zone(&mut options, "America/Los_Angeles")?;
         let rule = Arc::new(TypeCoercion::new());
         assert_analyzed_plan_with_config_eq_snapshot!(
             options,
             rule,
             plan,
             @r#"
-        Filter: convert_tz(Utf8("America/Los_Angeles"), Utf8("UTC"), CAST(ntz AS List(Timestamp(µs)))) = CAST(ltz AS List(Timestamp(µs, "America/Los_Angeles")))
+        Filter: spark_container_temporal_cast(ntz) = ltz
           EmptyRelation: rows=0
         "#,
         )
@@ -4169,7 +4318,7 @@ mod test {
         )?);
 
         let mut options = ConfigOptions::default();
-        options.execution.time_zone = Some("America/Los_Angeles".parse()?);
+        set_spark_session_time_zone(&mut options, "America/Los_Angeles")?;
         let rule = Arc::new(TypeCoercion::new());
         assert_analyzed_plan_with_config_eq_snapshot!(
             options,
@@ -4202,16 +4351,16 @@ mod test {
         let plan = LogicalPlan::Filter(Filter::try_new(set_comparison, outer)?);
 
         let mut options = ConfigOptions::default();
-        options.execution.time_zone = Some("+08:00".parse()?);
+        set_spark_session_time_zone(&mut options, "+08:00")?;
         let rule = Arc::new(TypeCoercion::new());
         assert_analyzed_plan_with_config_eq_snapshot!(
             options,
             rule,
             plan,
             @r#"
-        Filter: CAST(a AS Timestamp(ns, "+08:00")) = ANY (<subquery>)
+        Filter: CAST(a AS Timestamp(ns, "UTC")) = ANY (<subquery>)
           Subquery:
-            Projection: CAST(convert_tz(Utf8("+08:00"), Utf8("UTC"), CAST(a AS Timestamp(µs))) AS Timestamp(ns, "+08:00")) AS a
+            Projection: convert_tz(a) AS a
               EmptyRelation: rows=0
           EmptyRelation: rows=0
         "#,

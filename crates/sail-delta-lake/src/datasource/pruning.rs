@@ -23,11 +23,13 @@ use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::scalar::ScalarValue;
 use datafusion_common::{Column, DataFusionError};
+use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
 use crate::conversion::scalar::{
     canonicalize_f32, canonicalize_f64, canonicalize_nan_f32, canonicalize_nan_f64,
 };
-use crate::conversion::{ScalarConverter, parse_optional_partition_value};
+use crate::conversion::{ScalarConverter, parse_optional_partition_value_with_timezone};
 use crate::schema::arrow_field_physical_name;
 use crate::spec::statistics::Stats;
 use crate::spec::{Add, ColumnMappingMode};
@@ -355,6 +357,7 @@ pub(crate) fn partition_filter_mask(
     adds: &[Add],
     predicate: Expr,
 ) -> Result<BooleanArray> {
+    let session_tz = session_spark_time_zone(session.config_options());
     let mut fields = Vec::new();
     let mut columns = Vec::new();
     let referenced_columns = predicate.column_refs();
@@ -374,7 +377,7 @@ pub(crate) fn partition_filter_mask(
                     .partition_values
                     .get(physical_name)
                     .and_then(Option::as_deref);
-                parse_optional_partition_value(raw, field.data_type())
+                parse_optional_partition_value_with_timezone(raw, field.data_type(), &session_tz)
             })
             .collect::<crate::DeltaResult<Vec<_>>>()?;
         let column = if values.is_empty() {
@@ -395,7 +398,7 @@ pub(crate) fn partition_filter_mask(
         crate::physical_plan::planner::metadata_predicate::canonicalize_float_comparisons(
             predicate, &df_schema,
         )?;
-    let predicate = session.create_physical_expr(predicate, &df_schema)?;
+    let predicate = crate::datasource::simplify_expr(session, &df_schema, predicate)?;
     let predicate = canonicalize_physical_predicate_floats(predicate)?;
     let values = predicate.evaluate(&batch)?.into_array(batch.num_rows())?;
     values
@@ -410,11 +413,12 @@ pub(crate) fn partition_filter_mask(
 /// Prune a set of `Add` actions using a DataFusion physical predicate and per-file stats.
 ///
 /// Returns a boolean mask aligned with `adds` where `true` means "keep".
-pub(crate) fn prune_adds_by_physical_predicate(
+pub(crate) fn prune_adds_by_physical_predicate_with_timezone(
     adds: &[Add],
     table_schema: SchemaRef,
     predicate: Arc<dyn datafusion_physical_expr::PhysicalExpr>,
     column_mapping_mode: ColumnMappingMode,
+    session_tz: &SparkTimeZone,
 ) -> Result<Vec<bool>> {
     if adds.is_empty() {
         return Ok(vec![]);
@@ -422,11 +426,12 @@ pub(crate) fn prune_adds_by_physical_predicate(
 
     let predicate = canonicalize_physical_predicate_floats(predicate)?;
     let referenced_columns = crate::datasource::collect_physical_columns(&predicate);
-    let stats = AddStatsPruningStatistics::try_new(
+    let stats = AddStatsPruningStatistics::try_new_with_timezone(
         table_schema.clone(),
         adds,
         referenced_columns,
         column_mapping_mode,
+        *session_tz,
     )?;
 
     let pruning_predicate = PruningPredicateBuilder::new()
@@ -450,14 +455,16 @@ struct AddStatsPruningStatistics<'adds> {
     referenced_columns: std::collections::HashSet<String>,
     materialized_columns: std::collections::HashMap<String, MaterializedColumnStats>,
     column_mapping_mode: ColumnMappingMode,
+    session_tz: SparkTimeZone,
 }
 
 impl<'adds> AddStatsPruningStatistics<'adds> {
-    fn try_new(
+    fn try_new_with_timezone(
         table_schema: SchemaRef,
         adds: &'adds [Add],
         referenced_columns: std::collections::HashSet<String>,
         column_mapping_mode: ColumnMappingMode,
+        session_tz: SparkTimeZone,
     ) -> Result<Self> {
         let mut stats = Vec::with_capacity(adds.len());
         for a in adds {
@@ -473,6 +480,7 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             referenced_columns,
             materialized_columns: Default::default(),
             column_mapping_mode,
+            session_tz,
         };
         out.materialize_referenced_columns();
         Ok(out)
@@ -626,6 +634,26 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             .collect();
         let values = values?;
 
+        if matches!(
+            field.data_type(),
+            datafusion::arrow::datatypes::DataType::Timestamp(_, _)
+        ) {
+            if values.is_empty() {
+                return Some(new_empty_array(field.data_type()));
+            }
+            let scalars = values
+                .into_iter()
+                .map(|raw| {
+                    parse_optional_partition_value_with_timezone(
+                        raw,
+                        field.data_type(),
+                        &self.session_tz,
+                    )
+                })
+                .collect::<crate::DeltaResult<Vec<_>>>()
+                .ok()?;
+            return ScalarValue::iter_to_array(scalars).ok();
+        }
         ScalarConverter::string_values_to_array(&values, field.data_type()).ok()
     }
 
@@ -652,13 +680,15 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
     }
 
     fn scalar_from_partition_value(
+        &self,
         dt: &datafusion::arrow::datatypes::DataType,
         v: &Option<String>,
     ) -> ScalarValue {
-        parse_optional_partition_value(v.as_deref(), dt).unwrap_or_else(|_| {
-            // If we can't parse the partition value into the target type, treat it as unknown.
-            Self::null_scalar(dt)
-        })
+        parse_optional_partition_value_with_timezone(v.as_deref(), dt, &self.session_tz)
+            .unwrap_or_else(|_| {
+                // If we can't parse the partition value into the target type, treat it as unknown.
+                Self::null_scalar(dt)
+            })
     }
 
     fn build_array(
@@ -727,7 +757,7 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
         let storage_name = self.storage_name_for(column)?;
         self.build_array(column, false, |a, s, dt| {
             if let Some(pv) = a.partition_values.get(&storage_name) {
-                return Self::scalar_from_partition_value(dt, pv);
+                return self.scalar_from_partition_value(dt, pv);
             }
             if let Some(s) = s
                 && let Some(v) = s.min_values.get(&storage_name)
@@ -757,7 +787,7 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
         let storage_name = self.storage_name_for(column)?;
         self.build_array(column, false, |a, s, dt| {
             if let Some(pv) = a.partition_values.get(&storage_name) {
-                return Self::scalar_from_partition_value(dt, pv);
+                return self.scalar_from_partition_value(dt, pv);
             }
             if let Some(s) = s
                 && let Some(v) = s.max_values.get(&storage_name)
@@ -856,9 +886,42 @@ mod tests {
     use datafusion_common::{Column, DataFusionError, Result, ScalarValue};
 
     use super::{
-        AddStatsPruningStatistics, prune_adds_by_physical_predicate, select_files_for_limit,
+        AddStatsPruningStatistics, prune_adds_by_physical_predicate_with_timezone,
+        select_files_for_limit,
     };
     use crate::spec::{Add, ColumnMappingMode, DeletionVectorDescriptor};
+
+    fn prune_adds_by_physical_predicate(
+        adds: &[Add],
+        table_schema: super::SchemaRef,
+        predicate: Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+        column_mapping_mode: ColumnMappingMode,
+    ) -> Result<Vec<bool>> {
+        prune_adds_by_physical_predicate_with_timezone(
+            adds,
+            table_schema,
+            predicate,
+            column_mapping_mode,
+            &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
+        )
+    }
+
+    impl<'adds> AddStatsPruningStatistics<'adds> {
+        fn try_new(
+            table_schema: super::SchemaRef,
+            adds: &'adds [Add],
+            referenced_columns: std::collections::HashSet<String>,
+            column_mapping_mode: ColumnMappingMode,
+        ) -> Result<Self> {
+            Self::try_new_with_timezone(
+                table_schema,
+                adds,
+                referenced_columns,
+                column_mapping_mode,
+                sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
+            )
+        }
+    }
 
     fn add_with_stats(stats_json: &str) -> Add {
         Add {

@@ -10,10 +10,9 @@ use datafusion_common::{Column, Result};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator};
-use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
-use crate::scalar_subquery_keys::normalize_user_window_keys;
+use crate::scalar_subquery_keys::{is_strict_sail_cast_udf, normalize_user_window_keys};
 
 /// Evaluate non-equality scalar aggregates over the distinct outer values.
 /// Native decorrelation can then pull up equality on those values without
@@ -598,19 +597,13 @@ pub(crate) fn correlated_equality_key(expr: &Expr, cast: bool) -> Option<&Column
     }
 }
 
-/// The column that a key casts. Sail plans a strict FLOAT or DOUBLE to DECIMAL cast
-/// as a function that rounds like Spark, so key it like the cast it replaces; its
-/// null-on-overflow form, like TRY_CAST, is not a key.
+/// The column that a key casts. Sail plans strict `FLOAT`/`DOUBLE -> DECIMAL` and
+/// temporal/interval/string casts as 1-argument functions, so key them like the cast
+/// they replace; `TRY_CAST` equivalents are not keys here.
 pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
     let input = match expression {
         Expr::Cast(cast) => cast.expr.as_ref(),
-        Expr::ScalarFunction(function)
-            if function
-                .func
-                .inner()
-                .downcast_ref::<FloatToDecimal>()
-                .is_some_and(|function| !function.null_on_overflow()) =>
-        {
+        Expr::ScalarFunction(function) if is_strict_sail_cast_udf(function) => {
             function.args.first()?
         }
         _ => return None,
@@ -657,6 +650,7 @@ mod tests {
     use datafusion::functions_aggregate::expr_fn::sum;
     use datafusion::optimizer::OptimizerContext;
     use datafusion_expr::{JoinType, ScalarUDF, binary_expr, col, out_ref_col, scalar_subquery};
+    use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 
     use super::*;
 

@@ -1,277 +1,355 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, MappedLocalTime, NaiveDateTime, Offset, TimeZone, Utc};
-use chrono_tz::{GapInfo, Tz};
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, FixedSizeListArray, Int64Array, LargeListArray, ListArray, MapArray,
-    StructArray, UInt64Array, new_null_array,
+    Array, ArrayRef, AsArray, NullBufferBuilder, PrimitiveArray, downcast_dictionary_array,
+    new_empty_array, new_null_array,
 };
-use datafusion::arrow::compute::kernels::{cast, numeric, take};
+use datafusion::arrow::buffer::ScalarBuffer;
+use datafusion::arrow::compute::take;
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    ArrowTimestampType, DataType, Date32Type, Date64Type, Field, FieldRef, Int16Type, Int32Type,
+    Int64Type, RunEndIndexType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
     TimestampNanosecondType, TimestampSecondType,
 };
-use datafusion_common::error::DataFusionError;
-use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
+use datafusion_common::{
+    Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
+};
 use datafusion_expr::expr::Cast;
-use datafusion_expr::function::Hint;
 use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::preimage::PreimageResult;
 use datafusion_expr::simplify::SimplifyContext;
+use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
-    ColumnarValue, Expr, ExprSchemable, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs,
-    HigherOrderSignature, HigherOrderUDFImpl, LambdaParametersProgress, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDFImpl, ValueOrLambda, Volatility,
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
+    Volatility,
 };
 use datafusion_expr_common::signature::Signature;
-use datafusion_functions::utils::make_scalar_function;
-use sail_common::utils::datetime::{MICROS_PER_SECOND, is_fixed_zero_offset_timezone};
-use sail_common_datafusion::utils::datetime::SparkZone;
+use sail_common::datetime::calendar::{
+    MICROS_PER_SECOND, MILLIS_PER_DAY, MILLIS_PER_SECOND, NANOS_PER_MICRO, NANOS_PER_SECOND,
+};
+use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 
-use crate::scalar::utils::lambda::{evaluate_lambdas_until_null, scatter_active_rows};
+use crate::scalar::datetime::utils::exec::{
+    StringColumnAccessor, StringMetadataCache, is_empty_or_any_all_null,
+};
 
-/// How [`ConvertTz`] converts values, which differs for Spark's casts between TIMESTAMP_NTZ and
-/// TIMESTAMP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum ConvertTzMode {
-    /// The `convert_timezone`, `from_utc_timestamp` and `to_utc_timestamp` functions.
-    #[default]
-    Function,
-    /// A cast, which fails for a value out of range, like Spark.
-    Cast,
-    /// A `try_cast`, which is NULL for a value out of range.
-    TryCast,
+const CUT_NEIGHBORHOOD_MICROS: i64 = 36 * 3_600 * 1_000_000;
+
+/// Returns `true` when `dt` is `Timestamp(_, None)` or recursively contains `Timestamp(_, None)`
+/// across any of Arrow's 10 container/encoding types.
+pub fn has_timestamp_ntz(dt: &DataType) -> bool {
+    match dt {
+        DataType::Timestamp(_, None) => true,
+        DataType::Struct(fields) => fields.iter().any(|f| has_timestamp_ntz(f.data_type())),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => has_timestamp_ntz(f.data_type()),
+        DataType::Dictionary(_, v) => has_timestamp_ntz(v),
+        DataType::RunEndEncoded(_, f) => has_timestamp_ntz(f.data_type()),
+        DataType::Union(fields, _) => fields.iter().any(|(_, f)| has_timestamp_ntz(f.data_type())),
+        _ => false,
+    }
 }
 
-/// A helper scalar UDF for converting time zones for timestamps.
-/// The timestamp must be NTZ timestamp, which should have [`None`] time zone
-/// in the Arrow data type.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct ConvertTz {
-    /// Whether to use the "classic" algorithm to convert time zone.
-    /// The "classic" algorithm is used by the `convert_timezone` function in Spark,
-    /// while the "non-classic" algorithm is used by the `from_utc_timestamp` and
-    /// `to_utc_timestamp` functions in Spark.
-    classic: bool,
-    /// Whether NULL rows short-circuit before parsing their time zones.
-    null_short_circuit: bool,
-    mode: ConvertTzMode,
-    /// The time zone that labels the converted values, which makes them TIMESTAMP values.
-    output_timezone: Option<Arc<str>>,
-    signature: Signature,
+/// Returns `true` when `tz`'s UTC offset is constant across checked `[u_ticks - 36h, u_ticks + 36h]`.
+pub fn is_offset_stable_36h(tz: &SparkTimeZone, u_ticks: i64, unit: TimeUnit) -> bool {
+    if tz.is_fixed_offset() {
+        return true;
+    }
+    let maybe_us = match unit {
+        TimeUnit::Microsecond => Some(u_ticks),
+        TimeUnit::Nanosecond => Some(u_ticks.div_euclid(NANOS_PER_MICRO)),
+        TimeUnit::Millisecond => u_ticks.checked_mul(1_000),
+        TimeUnit::Second => u_ticks.checked_mul(MICROS_PER_SECOND),
+    };
+    let Some(u_us) = maybe_us else {
+        // Beyond ±292,000 years: pre-1800 LMT and non-recurring post-2099 zones are constant;
+        // post-2099 recurring-DST zones cannot be proven constant without folding.
+        if u_ticks < 0 {
+            return true;
+        }
+        return false;
+    };
+    let (Some(u_lo), Some(u_hi)) = (
+        u_us.checked_sub(CUT_NEIGHBORHOOD_MICROS),
+        u_us.checked_add(CUT_NEIGHBORHOOD_MICROS),
+    ) else {
+        return false;
+    };
+    let span = tz.utc_span_at_micros(u_us);
+    span.contains(u_lo) && span.contains(u_hi)
 }
 
-impl ConvertTz {
-    pub fn new(classic: bool) -> Self {
-        Self {
-            signature: Signature::any(3, Volatility::Immutable),
-            classic,
-            null_short_circuit: false,
-            mode: ConvertTzMode::Function,
-            output_timezone: None,
+/// Checks the §1.4.2 Bijective-Monotone Cut invariant for unwrapping
+/// `CAST(ntz AS TIMESTAMP_LTZ) <op> u_const` to `ntz <op> w_const`.
+///
+/// Returns `Some(w_const)` iff:
+/// 1. `w_const = g_tz(u_const)` fits in `i64` (with `< i64::MAX` headroom for `Range` preimages)
+///    and `f_tz(w_const) == u_const`;
+/// 2. `u_const` lies strictly outside every fall-back overlap window `[u_1 - F, u_1 + F)` and
+///    every post-spring-forward 2-to-1 window `[u_0, u_0 + G)`, with at most one monotone
+///    transition within checked `±36h`.
+pub fn bijective_monotone_local_ticks(
+    tz: &SparkTimeZone,
+    u_ticks: i64,
+    unit: TimeUnit,
+) -> Option<i64> {
+    if !tz.is_fixed_offset() {
+        let u_us = match unit {
+            TimeUnit::Microsecond => u_ticks,
+            TimeUnit::Nanosecond => u_ticks.div_euclid(NANOS_PER_MICRO),
+            TimeUnit::Millisecond => u_ticks.checked_mul(1_000)?,
+            TimeUnit::Second => u_ticks.checked_mul(MICROS_PER_SECOND)?,
+        };
+        let u_lo = u_us.checked_sub(CUT_NEIGHBORHOOD_MICROS)?;
+        let u_hi = u_us.checked_add(CUT_NEIGHBORHOOD_MICROS)?;
+        let span = tz.utc_span_at_micros(u_us);
+        if !(span.contains(u_lo) && span.contains(u_hi)) {
+            let has_prev = span.start_utc_micros > u_lo;
+            let has_next = span.end_utc_micros_inclusive < u_hi;
+            if has_prev && has_next {
+                return None;
+            }
+            if has_prev {
+                let prev_probe = span.start_utc_micros.checked_sub(1)?;
+                let prev_span = tz.utc_span_at_micros(prev_probe);
+                if !prev_span.contains(u_lo) {
+                    return None;
+                }
+                let delta_secs = i64::from(span.offset_secs) - i64::from(prev_span.offset_secs);
+                let window_us = delta_secs.unsigned_abs() as i64 * MICROS_PER_SECOND;
+                // Excludes both spring-forward post-gap `[u_0, u_0 + G)` and fall-back `[u_1, u_1 + F)`.
+                if u_us < span.start_utc_micros.saturating_add(window_us) {
+                    return None;
+                }
+            }
+            if has_next {
+                let next_probe = span.end_utc_micros_inclusive.checked_add(1)?;
+                let next_span = tz.utc_span_at_micros(next_probe);
+                if !next_span.contains(u_hi) {
+                    return None;
+                }
+                let delta_secs = i64::from(next_span.offset_secs) - i64::from(span.offset_secs);
+                if delta_secs < 0 {
+                    let fallback_us = (-delta_secs) * MICROS_PER_SECOND;
+                    // Excludes fall-back first-occurrence `[u_1 - F, u_1)`.
+                    if u_us >= next_probe.saturating_sub(fallback_us) {
+                        return None;
+                    }
+                }
+            }
         }
     }
 
-    /// A cast between TIMESTAMP_NTZ and TIMESTAMP, which reads the wall-clock times of the values
-    /// in the `to` time zone as wall-clock times in the `from` time zone, like Spark's
-    /// `convertTz`. It takes fixed offsets and the full range of microseconds, and a comparison
-    /// of it with a constant can be unwrapped.
+    let w_ticks = tz.utc_to_local_ticks(u_ticks, unit)?;
+    if tz.local_to_utc_ticks(w_ticks, unit) != Some(u_ticks) {
+        return None;
+    }
+    let _ = w_ticks.checked_add(1)?;
+    Some(w_ticks)
+}
+
+/// Computes checked UTC tick bounds `[S(days), S(days + 1))` in `unit` for local calendar `days`
+/// in `tz`, requiring `S(days) < S(days + 1)` (rejecting skipped calendar days like
+/// `Pacific/Apia 2011-12-30`) and `±36h` offset-stability at both endpoints.
+pub fn date_utc_bounds_ticks(tz: &SparkTimeZone, days: i32, unit: TimeUnit) -> Option<(i64, i64)> {
+    let next_days = days.checked_add(1)?;
+    let lower = tz.days_to_utc_ticks(days, unit)?;
+    let upper = tz.days_to_utc_ticks(next_days, unit)?;
+    if lower >= upper {
+        return None;
+    }
+    if !is_offset_stable_36h(tz, lower, unit) || !is_offset_stable_36h(tz, upper, unit) {
+        return None;
+    }
+    Some((lower, upper))
+}
+
+/// How [`ConvertTz`] converts values between time zones or between `TIMESTAMP_NTZ` and `TIMESTAMP_LTZ`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ConvertTzMode {
+    /// 3-argument `convert_timezone(src_tz, tgt_tz, ts)`, `from_utc_timestamp`, or `to_utc_timestamp`.
+    #[default]
+    Function,
+    /// 1-argument (or 3-argument) strict `CAST`, raising `[DATETIME_OVERFLOW]` on `i64` overflow.
+    Cast,
+    /// 1-argument (or 3-argument) `TRY_CAST`, returning `NULL` on `i64` overflow.
+    TryCast,
+}
+
+/// Vectorized timezone converter backed directly by [`SparkTimeZone`].
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct ConvertTz {
+    mode: ConvertTzMode,
+    output_ltz: bool,
+    fixed_source_tz: Option<Arc<str>>,
+    fixed_target_tz: Option<Arc<str>>,
+    signature: Signature,
+}
+
+impl Default for ConvertTz {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConvertTz {
+    pub fn new() -> Self {
+        Self::from_parts(ConvertTzMode::Function, false, None, None)
+    }
+
+    pub fn new_with_ltz_output() -> Self {
+        Self::from_parts(ConvertTzMode::Function, true, None, None)
+    }
+
     pub fn cast(is_try: bool) -> Self {
-        Self {
-            mode: if is_try {
+        Self::from_parts(
+            if is_try {
                 ConvertTzMode::TryCast
             } else {
                 ConvertTzMode::Cast
             },
-            ..Self::new(false)
+            false,
+            None,
+            None,
+        )
+    }
+
+    pub fn fixed_cast(
+        is_try: bool,
+        output_ltz: bool,
+        fixed_source_tz: Option<Arc<str>>,
+        fixed_target_tz: Option<Arc<str>>,
+    ) -> Self {
+        Self::from_parts(
+            if is_try {
+                ConvertTzMode::TryCast
+            } else {
+                ConvertTzMode::Cast
+            },
+            output_ltz,
+            fixed_source_tz,
+            fixed_target_tz,
+        )
+    }
+
+    pub fn from_parts(
+        mode: ConvertTzMode,
+        output_ltz: bool,
+        fixed_source_tz: Option<Arc<str>>,
+        fixed_target_tz: Option<Arc<str>>,
+    ) -> Self {
+        Self {
+            mode,
+            output_ltz,
+            fixed_source_tz,
+            fixed_target_tz,
+            signature: Signature::variadic_any(Volatility::Immutable),
         }
     }
 
-    pub fn with_output_timezone(mut self, timezone: Option<Arc<str>>) -> Self {
-        self.output_timezone = timezone;
+    /// 1-argument `TIMESTAMP_NTZ -> TIMESTAMP_LTZ` cast reading wall-clock in `timezone`.
+    pub fn cast_ntz_to_ltz(timezone: Arc<str>, is_try: bool) -> Self {
+        Self::from_parts(
+            if is_try {
+                ConvertTzMode::TryCast
+            } else {
+                ConvertTzMode::Cast
+            },
+            true,
+            Some(timezone),
+            Some(Arc::from("UTC")),
+        )
+    }
+
+    /// 1-argument `TIMESTAMP_LTZ -> TIMESTAMP_NTZ` cast localizing UTC instant in `timezone`.
+    pub fn cast_ltz_to_ntz(timezone: Arc<str>, is_try: bool) -> Self {
+        Self::from_parts(
+            if is_try {
+                ConvertTzMode::TryCast
+            } else {
+                ConvertTzMode::Cast
+            },
+            false,
+            Some(Arc::from("UTC")),
+            Some(timezone),
+        )
+    }
+
+    pub fn with_output_ltz(mut self, output_ltz: bool) -> Self {
+        self.output_ltz = output_ltz;
         self
+    }
+
+    pub fn with_fixed_timezones(
+        mut self,
+        source: Option<Arc<str>>,
+        target: Option<Arc<str>>,
+    ) -> Self {
+        self.fixed_source_tz = source;
+        self.fixed_target_tz = target;
+        self
+    }
+
+    pub fn with_fixed_zones(self, source: Option<Arc<str>>, target: Option<Arc<str>>) -> Self {
+        self.with_fixed_timezones(source, target)
     }
 
     pub fn mode(&self) -> ConvertTzMode {
         self.mode
     }
 
-    pub fn output_timezone(&self) -> Option<&Arc<str>> {
-        self.output_timezone.as_ref()
+    pub fn output_ltz(&self) -> bool {
+        self.output_ltz
     }
 
-    pub fn with_null_short_circuit(mut self) -> Self {
-        self.null_short_circuit = true;
-        self
+    pub fn fixed_source_tz(&self) -> Option<&str> {
+        self.fixed_source_tz.as_deref()
     }
 
-    pub fn classic(&self) -> bool {
-        self.classic
+    pub fn fixed_target_tz(&self) -> Option<&str> {
+        self.fixed_target_tz.as_deref()
     }
 
-    pub fn null_short_circuit(&self) -> bool {
-        self.null_short_circuit
+    pub fn fixed_source_tz_arc(&self) -> Option<&Arc<str>> {
+        self.fixed_source_tz.as_ref()
+    }
+
+    pub fn fixed_target_tz_arc(&self) -> Option<&Arc<str>> {
+        self.fixed_target_tz.as_ref()
+    }
+
+    fn out_tz(&self) -> Option<Arc<str>> {
+        self.output_ltz.then(|| Arc::from("UTC"))
     }
 
     fn output_data_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let [_, _, ts] = arg_types else {
-            return plan_err!("`convert_tz` takes 3 arguments: from, to, timestamp");
+        let ts = match arg_types {
+            [ts] if self.mode != ConvertTzMode::Function => ts,
+            [_, _, ts] => ts,
+            _ => {
+                return plan_err!(
+                    "`convert_tz` expects 1 argument (cast mode) or 3 arguments (from, to, timestamp), got {}",
+                    arg_types.len()
+                );
+            }
         };
-        match ts {
-            DataType::Timestamp(unit, None) => {
-                Ok(DataType::Timestamp(*unit, self.output_timezone.clone()))
+        let out_tz = self.out_tz();
+        match unwrap_dictionary_and_ree(ts) {
+            DataType::Timestamp(unit, _) => Ok(DataType::Timestamp(*unit, out_tz)),
+            DataType::Date32 | DataType::Date64 => {
+                Ok(DataType::Timestamp(TimeUnit::Microsecond, out_tz))
             }
-            // The TIMESTAMP_NTZ values in a nested value are converted.
-            _ if has_timestamp_ntz(ts) => {
-                Ok(label_timestamp_ntz(ts, self.output_timezone.as_ref()))
-            }
-            _ => plan_err!("`convert_tz` expects NTZ timestamp but got {ts:?}"),
+            DataType::Null => Ok(DataType::Timestamp(TimeUnit::Microsecond, out_tz)),
+            other => plan_err!("`convert_tz` expects TIMESTAMP or DATE input, got {other:?}"),
         }
     }
-}
-
-/// Evaluates `convert_timezone` arguments from left to right and stops at the first NULL.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct ConvertTzLazy {
-    signature: HigherOrderSignature,
-    convert_tz: ConvertTz,
-}
-
-impl ConvertTzLazy {
-    pub fn new(convert_tz: ConvertTz) -> Self {
-        Self {
-            signature: HigherOrderSignature::variadic_any(Volatility::Immutable),
-            convert_tz,
-        }
-    }
-
-    pub fn classic(&self) -> bool {
-        self.convert_tz.classic()
-    }
-
-    pub fn null_short_circuit(&self) -> bool {
-        self.convert_tz.null_short_circuit()
-    }
-}
-
-impl HigherOrderUDFImpl for ConvertTzLazy {
-    fn name(&self) -> &str {
-        "convert_tz_lazy"
-    }
-
-    fn signature(&self) -> &HigherOrderSignature {
-        &self.signature
-    }
-
-    fn lambda_parameters(
-        &self,
-        _step: usize,
-        fields: &[ValueOrLambda<FieldRef, Option<FieldRef>>],
-    ) -> Result<LambdaParametersProgress> {
-        check_lazy_convert_tz_args(fields)?;
-        let dummy = Arc::new(Field::new("", DataType::Null, true));
-        Ok(LambdaParametersProgress::Complete(
-            fields.iter().map(|_| vec![Arc::clone(&dummy)]).collect(),
-        ))
-    }
-
-    fn return_field_from_args(&self, args: HigherOrderReturnFieldArgs) -> Result<FieldRef> {
-        check_lazy_convert_tz_args(args.arg_fields)?;
-        let fields = args
-            .arg_fields
-            .iter()
-            .map(|arg| match arg {
-                ValueOrLambda::Lambda(field) => Ok(Arc::clone(field)),
-                ValueOrLambda::Value(_) => {
-                    exec_err!("convert_timezone expected lambda arguments")
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        ScalarUDFImpl::return_field_from_args(
-            &self.convert_tz,
-            ReturnFieldArgs {
-                arg_fields: &fields,
-                scalar_arguments: args.scalar_arguments,
-            },
-        )
-    }
-
-    fn short_circuits(&self) -> bool {
-        true
-    }
-
-    fn invoke_with_args(&self, args: HigherOrderFunctionArgs) -> Result<ColumnarValue> {
-        check_lazy_convert_tz_args(&args.args)?;
-        let lambdas = args
-            .args
-            .iter()
-            .map(|arg| match arg {
-                ValueOrLambda::Lambda(lambda) => Ok(lambda),
-                ValueOrLambda::Value(_) => {
-                    exec_err!("convert_timezone expected lambda arguments")
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let arg_fields = args
-            .arg_fields
-            .iter()
-            .map(|arg| match arg {
-                ValueOrLambda::Lambda(field) => Ok(Arc::clone(field)),
-                ValueOrLambda::Value(_) => {
-                    exec_err!("convert_timezone expected lambda arguments")
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        // TODO: Add single-pass row-level lambda evaluation so errors follow Spark's row-major
-        // order. Replaying batches is not equivalent because it re-evaluates volatile/stateful
-        // bodies, which Spark requires to run at most once per row.
-        let (values, active_rows) = evaluate_lambdas_until_null(&lambdas, args.number_rows)?;
-        if active_rows.is_empty() {
-            return Ok(ColumnarValue::Array(new_null_array(
-                args.return_type(),
-                args.number_rows,
-            )));
-        }
-
-        let value = ScalarUDFImpl::invoke_with_args(
-            &self.convert_tz,
-            ScalarFunctionArgs {
-                args: values.into_iter().map(ColumnarValue::Array).collect(),
-                arg_fields,
-                number_rows: active_rows.len(),
-                return_field: Arc::clone(&args.return_field),
-                config_options: Arc::clone(&args.config_options),
-            },
-        )?
-        .into_array(active_rows.len())?;
-
-        Ok(ColumnarValue::Array(scatter_active_rows(
-            value,
-            &active_rows,
-            args.number_rows,
-        )?))
-    }
-}
-
-fn check_lazy_convert_tz_args<V, L>(args: &[ValueOrLambda<V, L>]) -> Result<()> {
-    if args.len() != 3 {
-        return exec_err!(
-            "convert_timezone takes 3 internal arguments, got {}",
-            args.len()
-        );
-    }
-    if args
-        .iter()
-        .any(|arg| matches!(arg, ValueOrLambda::Value(_)))
-    {
-        return exec_err!("convert_timezone expected lambda arguments");
-    }
-    Ok(())
 }
 
 impl ScalarUDFImpl for ConvertTz {
@@ -296,32 +374,25 @@ impl ScalarUDFImpl for ConvertTz {
             .map(|field| field.data_type().clone())
             .collect::<Vec<_>>();
         let data_type = self.output_data_type(&arg_types)?;
-        // TRY_CAST returns NULL for a value out of range, so its result is nullable even when its
-        // input is not. This is an intentional divergence from Spark: Sail has the right answer and
-        // Spark has the wrong answer. Spark declares this TRY_CAST nullable only when its input is
-        // (`Cast.nullable`, since TIMESTAMP and TIMESTAMP_NTZ cast to each other with `canUpCast`),
-        // so it folds `IS NULL` of the NULL result to false.
         let nullable = self.mode == ConvertTzMode::TryCast
-            || args.arg_fields.iter().any(|field| field.is_nullable());
+            || args
+                .arg_fields
+                .iter()
+                .any(|field| field.is_nullable() || unpacked_values_nullable(field.data_type()));
         Ok(Arc::new(Field::new(self.name(), data_type, nullable)))
     }
 
-    // Like the Arrow cast it replaces, a cast returns NULL for a NULL value, which lets the
-    // optimizer eliminate an outer join under a comparison of the result.
     fn is_strict(&self) -> bool {
         self.mode != ConvertTzMode::Function
     }
 
-    // DataFusion's default bounds have the NULL type, which its ordering analysis fails to compare
-    // with other TIMESTAMP bounds, so a sort by a comparison of the result fails the plan's sanity
-    // check. DataFusion main fixes the default in afe4a63d0.
     fn evaluate_bounds(&self, input: &[&Interval]) -> Result<Interval> {
         let data_type = match input {
-            // The value has the default bounds of a function without bounds of its own.
-            // Arrow's cast, which this conversion replaces, has bounds of its type,
-            // and the result of a cast is in microseconds.
+            [value] if value.data_type().is_null() => {
+                DataType::Timestamp(TimeUnit::Microsecond, self.out_tz())
+            }
             [_, _, value] if value.data_type().is_null() => {
-                DataType::Timestamp(TimeUnit::Microsecond, self.output_timezone.clone())
+                DataType::Timestamp(TimeUnit::Microsecond, self.out_tz())
             }
             _ => {
                 let arg_types = input
@@ -334,20 +405,30 @@ impl ScalarUDFImpl for ConvertTz {
         Interval::make_unbounded(&data_type)
     }
 
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        if self.mode != ConvertTzMode::Function {
-            return self.invoke_cast(&args.args);
+    fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> {
+        if let ([input], Some(src_raw), Some(tgt_raw)) =
+            (inputs, self.fixed_source_tz(), self.fixed_target_tz())
+            && let (Ok(src_tz), Ok(tgt_tz)) =
+                (SparkTimeZone::parse(src_raw), SparkTimeZone::parse(tgt_raw))
+            && src_tz.is_fixed_offset()
+            && tgt_tz.is_fixed_offset()
+            && (self.mode == ConvertTzMode::Cast || src_tz == tgt_tz)
+        {
+            return Ok(input.sort_properties);
         }
-        make_scalar_function(
-            |args| convert_tz_inner(args, self.classic, self.null_short_circuit),
-            [Hint::AcceptsSingular].repeat(args.args.len()),
-        )(args.args.as_slice())
+        Ok(SortProperties::Unordered)
     }
 
-    /// Spark unwraps a cast in a comparison with a constant when the constant casts back to
-    /// itself (`UnwrapCastInBinaryComparison`), which keeps the comparison prunable. A wall-clock
-    /// constant repeated in a DST overlap is compared per row instead, since it is more than one
-    /// instant.
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        match args.args.as_slice() {
+            [value] => self.invoke_cast_1arg(value, args.number_rows),
+            [from_col, to_col, ts_col] => {
+                self.invoke_3arg(from_col, to_col, ts_col, args.number_rows)
+            }
+            other => exec_err!("`convert_tz` expects 1 or 3 arguments, got {}", other.len()),
+        }
+    }
+
     fn preimage(
         &self,
         args: &[Expr],
@@ -357,133 +438,574 @@ impl ScalarUDFImpl for ConvertTz {
         if self.mode == ConvertTzMode::Function {
             return Ok(PreimageResult::None);
         }
-        let [from, to, value] = args else {
-            return Ok(PreimageResult::None);
+        let (src_tz, tgt_tz, value_expr) = match args {
+            [value] => {
+                let (Some(src), Some(tgt)) = (self.fixed_source_tz(), self.fixed_target_tz())
+                else {
+                    return Ok(PreimageResult::None);
+                };
+                let (Ok(src), Ok(tgt)) = (SparkTimeZone::parse(src), SparkTimeZone::parse(tgt))
+                else {
+                    return Ok(PreimageResult::None);
+                };
+                (src, tgt, value)
+            }
+            [from, to, value] => {
+                let (Some(Ok(src)), Some(Ok(tgt))) = (
+                    literal_string(from).map(SparkTimeZone::parse),
+                    literal_string(to).map(SparkTimeZone::parse),
+                ) else {
+                    return Ok(PreimageResult::None);
+                };
+                (src, tgt, value)
+            }
+            _ => return Ok(PreimageResult::None),
         };
-        let (Some(Ok(from)), Some(Ok(to))) = (
-            literal_string(from).map(parse_cast_zone),
-            literal_string(to).map(parse_cast_zone),
-        ) else {
-            return Ok(PreimageResult::None);
-        };
-        if !matches!(
-            value.get_type(info.schema())?,
-            DataType::Timestamp(TimeUnit::Microsecond, None)
-        ) {
+
+        // Guard #3: Never unwrap `TryCast` when non-zero or DST offset could map extreme non-null
+        // `i64` inputs to `NULL`.
+        if self.mode == ConvertTzMode::TryCast && !(src_tz == tgt_tz && src_tz.is_fixed_offset()) {
             return Ok(PreimageResult::None);
         }
-        let Some(converted) = literal_timestamp_micros(lit_expr) else {
+
+        let value_dt = value_expr.get_type(info.schema())?;
+        let DataType::Timestamp(unit, val_tz) = value_dt else {
             return Ok(PreimageResult::None);
         };
-        let Some(start) = convert_cast_micros(converted, &to, &from) else {
+        let Some(lit_ticks) = literal_timestamp_ticks(lit_expr, unit) else {
             return Ok(PreimageResult::None);
         };
-        // Spark unwraps a constant whose wall-clock time is repeated in a DST overlap too, which
-        // drops the later instants (UnwrapCastInBinaryComparison is not exact there).
-        if convert_cast_micros(start, &from, &to) != Some(converted)
-            || !is_single_local_time(converted, &to)
-        {
-            return Ok(PreimageResult::None);
-        }
-        let Some(end) = start.checked_add(1) else {
+
+        let start_ticks = if src_tz == tgt_tz && src_tz.is_fixed_offset() {
+            lit_ticks
+        } else if tgt_tz.is_fixed_zero_offset() {
+            // NTZ (in `src_tz`) -> LTZ (`UTC`): `lit_ticks` is `u_const`.
+            let Some(w) = bijective_monotone_local_ticks(&src_tz, lit_ticks, unit) else {
+                return Ok(PreimageResult::None);
+            };
+            w
+        } else if src_tz.is_fixed_zero_offset() {
+            // LTZ (`UTC`) -> NTZ (in `tgt_tz`): `lit_ticks` is `w_const`.
+            // Only bijective when `tgt_tz` has a single inverse and is offset-stable within ±36h.
+            let Some(u) = tgt_tz.local_to_utc_ticks(lit_ticks, unit) else {
+                return Ok(PreimageResult::None);
+            };
+            if tgt_tz.utc_to_local_ticks(u, unit) != Some(lit_ticks)
+                || !is_offset_stable_36h(&tgt_tz, u, unit)
+            {
+                return Ok(PreimageResult::None);
+            }
+            u
+        } else {
             return Ok(PreimageResult::None);
         };
+
+        let Some(end_ticks) = start_ticks.checked_add(1) else {
+            return Ok(PreimageResult::None);
+        };
+        let lower = make_timestamp_scalar(start_ticks, unit, val_tz.clone());
+        let upper = make_timestamp_scalar(end_ticks, unit, val_tz);
         Ok(PreimageResult::Range {
-            expr: value.clone(),
-            interval: Box::new(Interval::try_new(
-                ScalarValue::TimestampMicrosecond(Some(start), None),
-                ScalarValue::TimestampMicrosecond(Some(end), None),
-            )?),
+            expr: value_expr.clone(),
+            interval: Box::new(Interval::try_new(lower, upper)?),
         })
     }
 }
 
 impl ConvertTz {
-    fn invoke_cast(&self, args: &[ColumnarValue]) -> Result<ColumnarValue> {
-        let [from, to, value] = args else {
-            return exec_err!("`convert_tz` takes 3 arguments: from, to, timestamp");
+    fn invoke_cast_1arg(&self, value: &ColumnarValue, number_rows: usize) -> Result<ColumnarValue> {
+        let src_raw = self
+            .fixed_source_tz()
+            .ok_or_else(|| exec_datafusion_err!("convert_tz 1-arg cast missing fixed_source_tz"))?;
+        let tgt_raw = self
+            .fixed_target_tz()
+            .ok_or_else(|| exec_datafusion_err!("convert_tz 1-arg cast missing fixed_target_tz"))?;
+        let src_tz = SparkTimeZone::parse(src_raw).map_err(|e| exec_datafusion_err!("{e}"))?;
+        let tgt_tz = SparkTimeZone::parse(tgt_raw).map_err(|e| exec_datafusion_err!("{e}"))?;
+        let null_on_overflow = self.mode == ConvertTzMode::TryCast;
+        let out_tz = self.out_tz();
+
+        let is_scalar = matches!(value, ColumnarValue::Scalar(_));
+        let rows = if is_scalar { 1 } else { number_rows };
+        let array = unpack_if_encoded(&value.to_array(rows)?)?;
+
+        let out_array: ArrayRef = match array.data_type() {
+            DataType::Timestamp(TimeUnit::Second, _) => {
+                convert_1arg_timestamp_array::<TimestampSecondType>(
+                    &array,
+                    &src_tz,
+                    &tgt_tz,
+                    null_on_overflow,
+                    out_tz,
+                )?
+            }
+            DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                convert_1arg_timestamp_array::<TimestampMillisecondType>(
+                    &array,
+                    &src_tz,
+                    &tgt_tz,
+                    null_on_overflow,
+                    out_tz,
+                )?
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                convert_1arg_timestamp_array::<TimestampMicrosecondType>(
+                    &array,
+                    &src_tz,
+                    &tgt_tz,
+                    null_on_overflow,
+                    out_tz,
+                )?
+            }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                convert_1arg_timestamp_array::<TimestampNanosecondType>(
+                    &array,
+                    &src_tz,
+                    &tgt_tz,
+                    null_on_overflow,
+                    out_tz,
+                )?
+            }
+            DataType::Date32 => {
+                convert_1arg_date32_array(&array, &src_tz, &tgt_tz, null_on_overflow, out_tz)?
+            }
+            DataType::Date64 => {
+                convert_1arg_date64_array(&array, &src_tz, &tgt_tz, null_on_overflow, out_tz)?
+            }
+            DataType::Null => new_null_array(
+                &DataType::Timestamp(TimeUnit::Microsecond, out_tz),
+                array.len(),
+            ),
+            other => {
+                return exec_err!("`convert_tz` unsupported 1-arg input type: {other:?}");
+            }
         };
-        let (from, to) = (cast_zone_argument(from)?, cast_zone_argument(to)?);
-        let convert = |array: &ArrayRef| -> Result<ArrayRef> {
-            let DataType::Timestamp(unit, None) = array.data_type() else {
-                return exec_err!(
-                    "invalid timestamp type for `convert_tz`: {:?}",
-                    array.data_type()
-                );
+
+        if is_scalar {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                out_array.as_ref(),
+                0,
+            )?))
+        } else {
+            Ok(ColumnarValue::Array(out_array))
+        }
+    }
+
+    fn invoke_3arg(
+        &self,
+        from_col: &ColumnarValue,
+        to_col: &ColumnarValue,
+        ts_col: &ColumnarValue,
+        number_rows: usize,
+    ) -> Result<ColumnarValue> {
+        let out_tz = self.out_tz();
+        let out_dt =
+            self.output_data_type(&[from_col.data_type(), to_col.data_type(), ts_col.data_type()])?;
+        let all_scalar = matches!(
+            (from_col, to_col, ts_col),
+            (
+                ColumnarValue::Scalar(_),
+                ColumnarValue::Scalar(_),
+                ColumnarValue::Scalar(_)
+            )
+        );
+        let rows = if all_scalar { 1 } else { number_rows };
+        if rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(&out_dt)));
+        }
+        if is_empty_or_any_all_null(rows, &[from_col, to_col, ts_col]) {
+            if all_scalar {
+                return Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(&out_dt)?));
+            }
+            return Ok(ColumnarValue::Array(new_null_array(&out_dt, rows)));
+        }
+
+        let from_acc = StringColumnAccessor::try_from_columnar(from_col, rows)?;
+        let to_acc = StringColumnAccessor::try_from_columnar(to_col, rows)?;
+        let ts_arr = unpack_if_encoded(&ts_col.to_array(rows)?)?;
+        let null_on_overflow = self.mode == ConvertTzMode::TryCast;
+
+        // Fast path when both `from` and `to` are non-null scalar timezones AND `ts_arr` has at
+        // least 1 non-null row (guaranteed above by `!is_empty_or_any_all_null`!).
+        if let (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_)) = (from_col, to_col)
+            && let (Some(src_raw), Some(tgt_raw)) = (from_acc.value_at(0), to_acc.value_at(0))
+        {
+            // Validate left-to-right: `src_raw` before `tgt_raw`!
+            let src_tz = SparkTimeZone::parse(src_raw).map_err(|e| exec_datafusion_err!("{e}"))?;
+            let tgt_tz = SparkTimeZone::parse(tgt_raw).map_err(|e| exec_datafusion_err!("{e}"))?;
+            let out_array: ArrayRef = match ts_arr.data_type() {
+                DataType::Timestamp(TimeUnit::Second, _) => {
+                    convert_1arg_timestamp_array::<TimestampSecondType>(
+                        &ts_arr,
+                        &src_tz,
+                        &tgt_tz,
+                        null_on_overflow,
+                        out_tz,
+                    )?
+                }
+                DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                    convert_1arg_timestamp_array::<TimestampMillisecondType>(
+                        &ts_arr,
+                        &src_tz,
+                        &tgt_tz,
+                        null_on_overflow,
+                        out_tz,
+                    )?
+                }
+                DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                    convert_1arg_timestamp_array::<TimestampMicrosecondType>(
+                        &ts_arr,
+                        &src_tz,
+                        &tgt_tz,
+                        null_on_overflow,
+                        out_tz,
+                    )?
+                }
+                DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                    convert_1arg_timestamp_array::<TimestampNanosecondType>(
+                        &ts_arr,
+                        &src_tz,
+                        &tgt_tz,
+                        null_on_overflow,
+                        out_tz,
+                    )?
+                }
+                DataType::Date32 => {
+                    convert_1arg_date32_array(&ts_arr, &src_tz, &tgt_tz, null_on_overflow, out_tz)?
+                }
+                DataType::Date64 => {
+                    convert_1arg_date64_array(&ts_arr, &src_tz, &tgt_tz, null_on_overflow, out_tz)?
+                }
+                other => return exec_err!("`convert_tz` unsupported timestamp type: {other:?}"),
             };
-            let converted = timestamp_to_microseconds(array)?
-                .iter()
-                .map(|micros| {
-                    let Some(micros) = micros else {
-                        return Ok(None);
-                    };
-                    match convert_cast_micros(micros, &from, &to) {
-                        Some(converted) => Ok(Some(converted)),
-                        None if self.mode == ConvertTzMode::TryCast => Ok(None),
-                        None => exec_err!(
-                            "[DATETIME_OVERFLOW] long overflow: the timestamp {micros} is out of range in the time zone"
-                        ),
-                    }
-                })
-                .collect::<Result<Int64Array>>()?;
-            Ok(label_timestamp_array(
-                microseconds_to_timestamp(converted, *unit)?,
-                self.output_timezone.as_ref(),
-            ))
-        };
-        match value {
-            ColumnarValue::Array(array) => {
-                Ok(ColumnarValue::Array(map_timestamp_ntz(array, &convert)?))
-            }
-            ColumnarValue::Scalar(scalar) => {
-                let array = map_timestamp_ntz(&scalar.to_array()?, &convert)?;
+            return if all_scalar {
                 Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-                    &array, 0,
+                    out_array.as_ref(),
+                    0,
                 )?))
+            } else {
+                Ok(ColumnarValue::Array(out_array))
+            };
+        }
+
+        let out_array: ArrayRef = match ts_arr.data_type() {
+            DataType::Timestamp(TimeUnit::Second, _) => {
+                convert_dynamic_3arg_array::<TimestampSecondType>(
+                    &from_acc,
+                    &to_acc,
+                    &ts_arr,
+                    null_on_overflow,
+                    out_tz,
+                )?
             }
+            DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                convert_dynamic_3arg_array::<TimestampMillisecondType>(
+                    &from_acc,
+                    &to_acc,
+                    &ts_arr,
+                    null_on_overflow,
+                    out_tz,
+                )?
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                convert_dynamic_3arg_array::<TimestampMicrosecondType>(
+                    &from_acc,
+                    &to_acc,
+                    &ts_arr,
+                    null_on_overflow,
+                    out_tz,
+                )?
+            }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                convert_dynamic_3arg_array::<TimestampNanosecondType>(
+                    &from_acc,
+                    &to_acc,
+                    &ts_arr,
+                    null_on_overflow,
+                    out_tz,
+                )?
+            }
+            other => return exec_err!("`convert_tz` unsupported timestamp type: {other:?}"),
+        };
+
+        if all_scalar {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                out_array.as_ref(),
+                0,
+            )?))
+        } else {
+            Ok(ColumnarValue::Array(out_array))
         }
     }
 }
 
-/// A time zone of a cast, which can be a fixed offset.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum CastZone {
-    Named(Tz),
-    /// The UTC offset in microseconds.
-    Fixed(i64),
-}
-
-pub(crate) fn parse_cast_zone(timezone: &str) -> Result<CastZone> {
-    match timezone.parse::<Tz>() {
-        // A zone that is always UTC converts without looking up its offsets.
-        Ok(tz) if is_fixed_zero_offset_timezone(tz.name()) => Ok(CastZone::Fixed(0)),
-        // A zone name, such as `MST`, converts like the time zone label with the same name.
-        Ok(tz) => Ok(CastZone::Named(tz)),
-        // Spark's offsets can have seconds, and spellings such as `Z` or `GMT+8`.
-        Err(_) => match SparkZone::parse(timezone) {
-            Ok(SparkZone::Fixed(offset)) => Ok(CastZone::Fixed(
-                i64::from(offset.local_minus_utc()) * MICROS_PER_SECOND,
-            )),
-            _ => match LEGACY_TIMEZONES
-                .iter()
-                .find(|(legacy, _)| *legacy == timezone)
-                .and_then(|(_, tz)| tz.parse::<Tz>().ok())
-            {
-                Some(tz) => Ok(CastZone::Named(tz)),
-                None => exec_err!("[INVALID_TIMEZONE] The timezone: {timezone:?} is invalid."),
-            },
+pub(crate) fn unpack_if_encoded(array: &ArrayRef) -> Result<ArrayRef> {
+    match array.data_type() {
+        DataType::Dictionary(_, _) => downcast_dictionary_array!(
+            array => {
+                let unpacked = take(array.values().as_ref(), array.keys(), None)?;
+                unpack_if_encoded(&unpacked)
+            }
+            other => exec_err!("unsupported dictionary array: {other}")
+        ),
+        DataType::RunEndEncoded(run_ends, _) => match run_ends.data_type() {
+            DataType::Int16 => unpack_run_array::<Int16Type>(array),
+            DataType::Int32 => unpack_run_array::<Int32Type>(array),
+            DataType::Int64 => unpack_run_array::<Int64Type>(array),
+            other => exec_err!("unsupported RunEndEncoded index type: {other}"),
         },
+        _ => Ok(Arc::clone(array)),
     }
 }
 
-fn cast_zone_argument(value: &ColumnarValue) -> Result<CastZone> {
-    match value {
-        ColumnarValue::Scalar(scalar) => match scalar.try_as_str().flatten() {
-            Some(timezone) => parse_cast_zone(timezone),
-            None => exec_err!("`convert_tz` expects a time zone but got {scalar:?}"),
-        },
-        ColumnarValue::Array(_) => exec_err!("`convert_tz` casts expect constant time zones"),
+fn unpack_run_array<R: RunEndIndexType>(array: &ArrayRef) -> Result<ArrayRef>
+where
+    R::Native: Into<i64>,
+{
+    let run_array = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::RunArray<R>>()
+        .ok_or_else(|| exec_datafusion_err!("failed to downcast RunArray"))?;
+    let logical_len = run_array.len();
+    if logical_len == 0 {
+        return unpack_if_encoded(&new_empty_array(run_array.values().data_type()));
     }
+    let active_values = unpack_if_encoded(&run_array.values_slice())?;
+    let start_phys = run_array.get_start_physical_index();
+    let end_phys = run_array.get_end_physical_index();
+    let offset = run_array.offset();
+    let run_ends = run_array.run_ends().values();
+    let mut indices = Vec::with_capacity(logical_len);
+    let mut prev = 0usize;
+    for (rel_idx, phys_idx) in (start_phys..=end_phys).enumerate() {
+        let Some(&raw_end) = run_ends.get(phys_idx) else {
+            return internal_err!("RunArray physical index out of bounds");
+        };
+        let end = usize::try_from(raw_end.into())
+            .unwrap_or(0)
+            .saturating_sub(offset)
+            .min(logical_len);
+        let span = end.saturating_sub(prev);
+        let rel_i32 = i32::try_from(rel_idx)
+            .map_err(|_| exec_datafusion_err!("RunArray active runs exceed i32"))?;
+        indices.extend(std::iter::repeat_n(rel_i32, span));
+        prev = end;
+    }
+    let idx_arr = datafusion::arrow::array::Int32Array::from(indices);
+    Ok(take(active_values.as_ref(), &idx_arr, None)?)
+}
+
+fn convert_1arg_timestamp_array<T: ArrowTimestampType>(
+    array: &ArrayRef,
+    src_tz: &SparkTimeZone,
+    tgt_tz: &SparkTimeZone,
+    null_on_overflow: bool,
+    out_tz: Option<Arc<str>>,
+) -> Result<ArrayRef> {
+    let prim = array.as_primitive_opt::<T>().ok_or_else(|| {
+        exec_datafusion_err!(
+            "expected timestamp primitive array, got {}",
+            array.data_type()
+        )
+    })?;
+    if src_tz == tgt_tz && src_tz.is_fixed_offset() {
+        return Ok(Arc::new(prim.clone().with_timezone_opt(out_tz)));
+    }
+    if src_tz.is_fixed_zero_offset() {
+        let local = tgt_tz
+            .utc_to_local_ticks_array::<T>(prim, null_on_overflow)
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
+        return Ok(Arc::new(local.with_timezone_opt(out_tz)));
+    }
+    if tgt_tz.is_fixed_zero_offset() {
+        let utc = src_tz
+            .local_to_utc_ticks_array::<T>(prim, null_on_overflow)
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
+        return Ok(Arc::new(utc.with_timezone_opt(out_tz)));
+    }
+    if let (Some(src_fixed), Some(tgt_fixed)) =
+        (src_tz.fixed_offset_secs(), tgt_tz.fixed_offset_secs())
+    {
+        let delta_secs = i64::from(tgt_fixed) - i64::from(src_fixed);
+        let delta_ticks = match T::UNIT {
+            TimeUnit::Second => delta_secs,
+            TimeUnit::Millisecond => delta_secs * MILLIS_PER_SECOND,
+            TimeUnit::Microsecond => delta_secs * MICROS_PER_SECOND,
+            TimeUnit::Nanosecond => delta_secs * NANOS_PER_SECOND,
+        };
+        let mut values = Vec::with_capacity(prim.len());
+        let mut nulls = NullBufferBuilder::new(prim.len());
+        for (i, &v) in prim.values().iter().enumerate() {
+            if prim.is_null(i) {
+                values.push(0);
+                nulls.append_null();
+            } else if let Some(shifted) = v.checked_add(delta_ticks) {
+                values.push(shifted);
+                nulls.append_non_null();
+            } else if null_on_overflow {
+                values.push(0);
+                nulls.append_null();
+            } else {
+                return exec_err!("[DATETIME_OVERFLOW] long overflow in timezone conversion");
+            }
+        }
+        return Ok(Arc::new(
+            PrimitiveArray::<T>::new(ScalarBuffer::from(values), nulls.finish())
+                .with_timezone_opt(out_tz),
+        ));
+    }
+    let utc = src_tz
+        .local_to_utc_ticks_array::<T>(prim, null_on_overflow)
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    let local = tgt_tz
+        .utc_to_local_ticks_array::<T>(&utc, null_on_overflow)
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    Ok(Arc::new(local.with_timezone_opt(out_tz)))
+}
+
+fn convert_1arg_date32_array(
+    array: &ArrayRef,
+    src_tz: &SparkTimeZone,
+    tgt_tz: &SparkTimeZone,
+    null_on_overflow: bool,
+    out_tz: Option<Arc<str>>,
+) -> Result<ArrayRef> {
+    let prim = array
+        .as_primitive_opt::<Date32Type>()
+        .ok_or_else(|| exec_datafusion_err!("expected Date32Array"))?;
+    let mut values = Vec::with_capacity(prim.len());
+    let mut nulls = NullBufferBuilder::new(prim.len());
+    for (i, &days) in prim.values().iter().enumerate() {
+        if prim.is_null(i) {
+            values.push(0);
+            nulls.append_null();
+            continue;
+        }
+        let converted = src_tz
+            .days_to_utc_micros(days)
+            .and_then(|utc| tgt_tz.utc_to_local_micros(utc));
+        if let Some(us) = converted {
+            values.push(us);
+            nulls.append_non_null();
+        } else if null_on_overflow {
+            values.push(0);
+            nulls.append_null();
+        } else {
+            return exec_err!("[DATETIME_OVERFLOW] long overflow converting DATE to TIMESTAMP");
+        }
+    }
+    Ok(Arc::new(
+        PrimitiveArray::<TimestampMicrosecondType>::new(ScalarBuffer::from(values), nulls.finish())
+            .with_timezone_opt(out_tz),
+    ))
+}
+
+fn convert_1arg_date64_array(
+    array: &ArrayRef,
+    src_tz: &SparkTimeZone,
+    tgt_tz: &SparkTimeZone,
+    null_on_overflow: bool,
+    out_tz: Option<Arc<str>>,
+) -> Result<ArrayRef> {
+    let prim = array
+        .as_primitive_opt::<Date64Type>()
+        .ok_or_else(|| exec_datafusion_err!("expected Date64Array"))?;
+    let mut values = Vec::with_capacity(prim.len());
+    let mut nulls = NullBufferBuilder::new(prim.len());
+    for (i, &ms) in prim.values().iter().enumerate() {
+        if prim.is_null(i) {
+            values.push(0);
+            nulls.append_null();
+            continue;
+        }
+        let converted = i32::try_from(ms.div_euclid(MILLIS_PER_DAY))
+            .ok()
+            .and_then(|days| src_tz.days_to_utc_micros(days))
+            .and_then(|utc| tgt_tz.utc_to_local_micros(utc));
+        if let Some(us) = converted {
+            values.push(us);
+            nulls.append_non_null();
+        } else if null_on_overflow {
+            values.push(0);
+            nulls.append_null();
+        } else {
+            return exec_err!("[DATETIME_OVERFLOW] long overflow converting Date64 to TIMESTAMP");
+        }
+    }
+    Ok(Arc::new(
+        PrimitiveArray::<TimestampMicrosecondType>::new(ScalarBuffer::from(values), nulls.finish())
+            .with_timezone_opt(out_tz),
+    ))
+}
+
+fn convert_dynamic_3arg_array<T: ArrowTimestampType>(
+    from_acc: &StringColumnAccessor<'_>,
+    to_acc: &StringColumnAccessor<'_>,
+    ts_arr: &ArrayRef,
+    null_on_overflow: bool,
+    out_tz: Option<Arc<str>>,
+) -> Result<ArrayRef> {
+    let prim = ts_arr.as_primitive_opt::<T>().ok_or_else(|| {
+        exec_datafusion_err!(
+            "expected timestamp primitive array, got {}",
+            ts_arr.data_type()
+        )
+    })?;
+    let rows = prim.len();
+    let mut from_cache = StringMetadataCache::<SparkTimeZone>::new(from_acc);
+    let mut to_cache = StringMetadataCache::<SparkTimeZone>::new(to_acc);
+    let mut values = Vec::with_capacity(rows);
+    let mut nulls = NullBufferBuilder::new(rows);
+
+    for i in 0..rows {
+        if prim.is_null(i) || from_acc.value_at(i).is_none() || to_acc.value_at(i).is_none() {
+            values.push(0);
+            nulls.append_null();
+            continue;
+        }
+        // Strict left-to-right timezone validation when all 3 arguments on row `i` are non-NULL!
+        let Some(&src_tz) = from_cache.get_or_try_parse(from_acc, i, |s| {
+            SparkTimeZone::parse(s).map_err(|e| exec_datafusion_err!("{e}"))
+        })?
+        else {
+            values.push(0);
+            nulls.append_null();
+            continue;
+        };
+        let Some(&tgt_tz) = to_cache.get_or_try_parse(to_acc, i, |s| {
+            SparkTimeZone::parse(s).map_err(|e| exec_datafusion_err!("{e}"))
+        })?
+        else {
+            values.push(0);
+            nulls.append_null();
+            continue;
+        };
+
+        let ticks = prim.value(i);
+        let converted = if src_tz == tgt_tz && src_tz.is_fixed_offset() {
+            Some(ticks)
+        } else {
+            src_tz
+                .local_to_utc_ticks(ticks, T::UNIT)
+                .and_then(|utc| tgt_tz.utc_to_local_ticks(utc, T::UNIT))
+        };
+        if let Some(v) = converted {
+            values.push(v);
+            nulls.append_non_null();
+        } else if null_on_overflow {
+            values.push(0);
+            nulls.append_null();
+        } else {
+            return exec_err!(
+                "[DATETIME_OVERFLOW] long overflow: timestamp {ticks} is out of range"
+            );
+        }
+    }
+
+    Ok(Arc::new(
+        PrimitiveArray::<T>::new(ScalarBuffer::from(values), nulls.finish())
+            .with_timezone_opt(out_tz),
+    ))
 }
 
 fn literal_string(expr: &Expr) -> Option<&str> {
@@ -493,7 +1015,7 @@ fn literal_string(expr: &Expr) -> Option<&str> {
     }
 }
 
-fn literal_timestamp_micros(expr: &Expr) -> Option<i64> {
+fn literal_timestamp_ticks(expr: &Expr, expected_unit: TimeUnit) -> Option<i64> {
     let value = match expr {
         Expr::Literal(value, _) => value.clone(),
         Expr::Cast(Cast { expr, field }) => match expr.as_ref() {
@@ -502,652 +1024,24 @@ fn literal_timestamp_micros(expr: &Expr) -> Option<i64> {
         },
         _ => return None,
     };
-    match value {
-        ScalarValue::TimestampMicrosecond(Some(micros), _) => Some(micros),
+    match (value, expected_unit) {
+        (ScalarValue::TimestampSecond(Some(v), _), TimeUnit::Second)
+        | (ScalarValue::TimestampMillisecond(Some(v), _), TimeUnit::Millisecond)
+        | (ScalarValue::TimestampMicrosecond(Some(v), _), TimeUnit::Microsecond)
+        | (ScalarValue::TimestampNanosecond(Some(v), _), TimeUnit::Nanosecond) => Some(v),
         _ => None,
     }
 }
 
-/// The UTC offset of the time zone at an instant in microseconds. Chrono's time zones keep their
-/// last offset beyond the dates that chrono represents, so the instant is clamped to them.
-fn cast_zone_offset(zone: &CastZone, utc_micros: i64) -> i64 {
-    match zone {
-        CastZone::Fixed(offset) => *offset,
-        CastZone::Named(tz) => {
-            let micros = utc_micros.clamp(
-                DateTime::<Utc>::MIN_UTC.timestamp_micros(),
-                DateTime::<Utc>::MAX_UTC.timestamp_micros(),
-            );
-            DateTime::<Utc>::from_timestamp_micros(micros).map_or(0, |datetime| {
-                i64::from(
-                    tz.offset_from_utc_datetime(&datetime.naive_utc())
-                        .fix()
-                        .local_minus_utc(),
-                ) * MICROS_PER_SECOND
-            })
-        }
-    }
-}
-
-/// Spark's `convertTz` for casts, which takes the wall-clock time of the instant `micros` in `to`
-/// and returns the instant of that wall-clock time in `from`. Returns `None` out of range.
-fn convert_cast_micros(micros: i64, from: &CastZone, to: &CastZone) -> Option<i64> {
-    let local = micros.checked_add(cast_zone_offset(to, micros))?;
-    match from {
-        CastZone::Fixed(offset) => local.checked_sub(*offset),
-        CastZone::Named(tz) => {
-            if let Some(datetime) = DateTime::<Utc>::from_timestamp_micros(local)
-                && let Some(instant) = disambiguate_local_datetime(datetime.naive_utc(), tz)
-            {
-                return Some(instant.timestamp_micros());
-            }
-            local.checked_sub(cast_zone_offset(from, local))
-        }
-    }
-}
-
-/// Whether the wall-clock time `micros` in the time zone is a single instant.
-fn is_single_local_time(micros: i64, zone: &CastZone) -> bool {
-    match zone {
-        CastZone::Fixed(_) => true,
-        CastZone::Named(tz) => {
-            DateTime::<Utc>::from_timestamp_micros(micros).is_some_and(|datetime| {
-                matches!(
-                    datetime.naive_utc().and_local_timezone(*tz),
-                    MappedLocalTime::Single(_)
-                )
-            })
-        }
-    }
-}
-
-/// Labels the timestamps of an array with `timezone`, which keeps their instants.
-fn label_timestamp_array(array: ArrayRef, timezone: Option<&Arc<str>>) -> ArrayRef {
-    let Some(timezone) = timezone else {
-        return array;
-    };
-    let timezone = Arc::clone(timezone);
-    match array.data_type() {
-        DataType::Timestamp(TimeUnit::Second, _) => Arc::new(
-            array
-                .as_primitive::<TimestampSecondType>()
-                .clone()
-                .with_timezone(timezone),
-        ),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => Arc::new(
-            array
-                .as_primitive::<TimestampMillisecondType>()
-                .clone()
-                .with_timezone(timezone),
-        ),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => Arc::new(
-            array
-                .as_primitive::<TimestampMicrosecondType>()
-                .clone()
-                .with_timezone(timezone),
-        ),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => Arc::new(
-            array
-                .as_primitive::<TimestampNanosecondType>()
-                .clone()
-                .with_timezone(timezone),
-        ),
-        _ => array,
-    }
-}
-
-/// The type with its TIMESTAMP_NTZ values labelled with `timezone`.
-fn label_timestamp_ntz(data_type: &DataType, timezone: Option<&Arc<str>>) -> DataType {
-    let field = |field: &FieldRef| {
-        Arc::new(
-            field
-                .as_ref()
-                .clone()
-                .with_data_type(label_timestamp_ntz(field.data_type(), timezone)),
-        )
-    };
-    match data_type {
-        DataType::Timestamp(unit, None) => DataType::Timestamp(*unit, timezone.cloned()),
-        DataType::List(value) => DataType::List(field(value)),
-        DataType::LargeList(value) => DataType::LargeList(field(value)),
-        DataType::FixedSizeList(value, size) => DataType::FixedSizeList(field(value), *size),
-        DataType::Struct(fields) => DataType::Struct(fields.iter().map(field).collect()),
-        DataType::Map(entries, sorted) => DataType::Map(field(entries), *sorted),
-        _ => data_type.clone(),
-    }
-}
-
-/// Whether the type is or has TIMESTAMP_NTZ values.
-pub fn has_timestamp_ntz(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Timestamp(_, None) => true,
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::Map(field, _) => has_timestamp_ntz(field.data_type()),
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|field| has_timestamp_ntz(field.data_type())),
-        _ => false,
-    }
-}
-
-fn with_field_type(field: &FieldRef, array: &ArrayRef) -> FieldRef {
-    Arc::new(
-        field
-            .as_ref()
-            .clone()
-            .with_data_type(array.data_type().clone()),
-    )
-}
-
-/// Applies `f` to the TIMESTAMP_NTZ values in a nested array.
-fn map_timestamp_ntz(
-    array: &ArrayRef,
-    f: &dyn Fn(&ArrayRef) -> Result<ArrayRef>,
-) -> Result<ArrayRef> {
-    Ok(match array.data_type() {
-        DataType::Timestamp(_, None) => f(array)?,
-        DataType::List(field) => {
-            let list = array.as_list::<i32>();
-            let values = map_timestamp_ntz(list.values(), f)?;
-            Arc::new(ListArray::try_new(
-                with_field_type(field, &values),
-                list.offsets().clone(),
-                values,
-                list.nulls().cloned(),
-            )?)
-        }
-        DataType::LargeList(field) => {
-            let list = array.as_list::<i64>();
-            let values = map_timestamp_ntz(list.values(), f)?;
-            Arc::new(LargeListArray::try_new(
-                with_field_type(field, &values),
-                list.offsets().clone(),
-                values,
-                list.nulls().cloned(),
-            )?)
-        }
-        DataType::FixedSizeList(field, size) => {
-            let list = array.as_fixed_size_list();
-            let values = map_timestamp_ntz(list.values(), f)?;
-            Arc::new(FixedSizeListArray::try_new(
-                with_field_type(field, &values),
-                *size,
-                values,
-                list.nulls().cloned(),
-            )?)
-        }
-        DataType::Struct(fields) => {
-            let values = array.as_struct();
-            let columns = values
-                .columns()
-                .iter()
-                .map(|column| map_timestamp_ntz(column, f))
-                .collect::<Result<Vec<_>>>()?;
-            Arc::new(StructArray::try_new(
-                fields
-                    .iter()
-                    .zip(&columns)
-                    .map(|(field, column)| with_field_type(field, column))
-                    .collect(),
-                columns,
-                values.nulls().cloned(),
-            )?)
-        }
-        DataType::Map(field, sorted) => {
-            let map = array.as_map();
-            let entries: ArrayRef = Arc::new(map.entries().clone());
-            let entries = map_timestamp_ntz(&entries, f)?;
-            Arc::new(MapArray::try_new(
-                with_field_type(field, &entries),
-                map.offsets().clone(),
-                entries.as_struct().clone(),
-                map.nulls().cloned(),
-                *sorted,
-            )?)
-        }
-        _ => Arc::clone(array),
-    })
-}
-
-/// Spark's legacy time zone IDs (`java.time.ZoneId.SHORT_IDS`).
-const LEGACY_TIMEZONES: &[(&str, &str)] = &[
-    ("ACT", "Australia/Darwin"),
-    ("AET", "Australia/Sydney"),
-    ("AGT", "America/Argentina/Buenos_Aires"),
-    ("ART", "Africa/Cairo"),
-    ("AST", "America/Anchorage"),
-    ("BET", "America/Sao_Paulo"),
-    ("BST", "Asia/Dhaka"),
-    ("CAT", "Africa/Harare"),
-    ("CNT", "America/St_Johns"),
-    ("CST", "America/Chicago"),
-    ("CTT", "Asia/Shanghai"),
-    ("EAT", "Africa/Addis_Ababa"),
-    ("ECT", "Europe/Paris"),
-    ("EST", "America/New_York"),
-    ("HST", "Pacific/Honolulu"),
-    ("IET", "America/Indianapolis"),
-    ("IST", "Asia/Calcutta"),
-    ("JST", "Asia/Tokyo"),
-    ("MIT", "Pacific/Apia"),
-    ("MST", "America/Denver"),
-    ("NET", "Asia/Yerevan"),
-    ("NST", "Pacific/Auckland"),
-    ("PLT", "Asia/Karachi"),
-    ("PNT", "America/Phoenix"),
-    ("PRT", "America/Puerto_Rico"),
-    ("PST", "America/Los_Angeles"),
-    ("SST", "Pacific/Guadalcanal"),
-    ("VST", "Asia/Saigon"),
-];
-
-fn convert_tz_inner(
-    args: &[ArrayRef],
-    classic: bool,
-    null_short_circuit: bool,
-) -> Result<ArrayRef> {
-    let legacy_timezones: HashMap<&str, &str> = LEGACY_TIMEZONES.iter().copied().collect();
-
-    let parse_tz = |input: Option<&str>| {
-        input
-            .map(|tz_str_opt| {
-                let tz_err = |tz_str| {
-                    exec_err!(
-                        "[INVALID_TIMEZONE] The timezone: {tz_str:?} is invalid. \
-        The timezone must be either a region-based zone ID or a zone offset. \
-        Region IDs must have the form 'area/city', such as 'America/Los_Angeles'. \
-        Zone offsets must be in the format '(+|-)HH', '(+|-)HH:mm’ or '(+|-)HH:mm:ss', \
-        e.g '-08' , '+01:00' or '-13:33:33', and must be in the range from -18:00 to +18:00. \
-        'Z' and 'UTC' are accepted as synonyms for '+00:00'."
-                    )
-                };
-
-                match tz_str_opt.parse::<Tz>() {
-                    Ok(tz) => Ok(Some(tz)),
-                    Err(_) => match legacy_timezones.get(tz_str_opt).cloned() {
-                        Some(tz_str) => match tz_str.parse::<Tz>() {
-                            Ok(tz) => Ok(Some(tz)),
-                            Err(_) => tz_err(tz_str),
-                        },
-                        None => tz_err(tz_str_opt),
-                    },
-                }
-            })
-            .transpose()
-            .map(|opt| opt.flatten())
-    };
-
-    let convert = if classic {
-        convert_tz_classic
-    } else {
-        convert_tz_non_classic
-    };
-
-    let from_to_utc_timestamp_func =
-        |inputs: (Option<i64>, Option<&str>, Option<&str>)| match inputs {
-            (Some(ts_micros), Some(from_tz), Some(to_tz)) => {
-                match (parse_tz(Some(from_tz))?, parse_tz(Some(to_tz))?) {
-                    (Some(from_tz), Some(to_tz)) => Ok(convert(ts_micros, &from_tz, &to_tz)),
-                    _ => Ok(None),
-                }
-            }
-            _ => Ok(None),
-        };
-
-    let eager_from_to_utc_timestamp_func =
-        |inputs: (Option<i64>, Result<Option<Tz>>, Result<Option<Tz>>)| match inputs {
-            (Some(ts_micros), Ok(Some(from_tz)), Ok(Some(to_tz))) => {
-                Ok(convert(ts_micros, &from_tz, &to_tz))
-            }
-            (_, Err(e), _) | (_, _, Err(e)) => Err(e),
-            _ => Ok(None),
-        };
-
-    let from_tz_strs_arr = cast::cast(&args[0], &DataType::Utf8)?;
-    let to_tz_strs_arr = cast::cast(&args[1], &DataType::Utf8)?;
-    let ts_arr = &args[2];
-
-    let results: Int64Array = {
-        let (from_tz_strs, to_tz_strs) = match (
-            from_tz_strs_arr.as_string_opt::<i32>(),
-            to_tz_strs_arr.as_string_opt::<i32>(),
-        ) {
-            (Some(f), Some(t)) => (f, t),
-            _ => {
-                return exec_err!(
-                    "`convert_timezone` first and second arguments must be string literal or array, received {:?}, {:?}",
-                    args[0],
-                    args[1]
-                );
-            }
-        };
-
-        let arr_lens = args.iter().map(|a| a.len()).collect::<Vec<_>>();
-        let max_len = *arr_lens.iter().max().map_or_else(
-            || exec_err!("`convert_timezone`: could not get array lengths max"),
-            Ok,
-        )?;
-
-        let ts_arr = if ts_arr.len() != max_len && ts_arr.len() == 1 {
-            let indices = (0..max_len).map(|_| 0u64).collect::<UInt64Array>();
-            take::take(&ts_arr, &indices, None)?
-        } else {
-            ts_arr.clone()
-        };
-
-        let micros_arr = timestamp_to_microseconds(&ts_arr)?;
-
-        if null_short_circuit {
-            // Time zones are parsed only after all three row values pass null checks.
-            let mut from_tzs = from_tz_strs.iter();
-            let mut to_tzs = to_tz_strs.iter();
-
-            match (arr_lens[0] == 1, arr_lens[1] == 1) {
-                (true, true) => {
-                    let from_tz = from_tzs.next().flatten();
-                    let to_tz = to_tzs.next().flatten();
-
-                    micros_arr
-                        .iter()
-                        .map(|ts| from_to_utc_timestamp_func((ts, from_tz, to_tz)))
-                        .collect::<Result<Int64Array>>()
-                }
-                (true, false) => {
-                    let from_tz = from_tzs.next().flatten();
-                    micros_arr
-                        .iter()
-                        .zip(to_tzs)
-                        .map(|(ts, to_tz)| from_to_utc_timestamp_func((ts, from_tz, to_tz)))
-                        .collect::<Result<Int64Array>>()
-                }
-                (false, true) => {
-                    let to_tz = to_tzs.next().flatten();
-
-                    micros_arr
-                        .iter()
-                        .zip(from_tzs)
-                        .map(|(ts, from_tz)| from_to_utc_timestamp_func((ts, from_tz, to_tz)))
-                        .collect::<Result<Int64Array>>()
-                }
-                (false, false) => micros_arr
-                    .iter()
-                    .zip(from_tzs.zip(to_tzs))
-                    .map(|(a, (b, c))| (a, b, c))
-                    .map(|(ts, from_tz, to_tz)| from_to_utc_timestamp_func((ts, from_tz, to_tz)))
-                    .collect::<Result<Int64Array>>(),
-            }
-        } else {
-            let first = |iter: &mut dyn Iterator<Item = Result<Option<Tz>>>| {
-                iter.next().transpose().map(|opt| opt.flatten())
-            };
-            let mut from_tzs = from_tz_strs.iter().map(parse_tz);
-            let mut to_tzs = to_tz_strs.iter().map(parse_tz);
-
-            match (arr_lens[0] == 1, arr_lens[1] == 1) {
-                (true, true) => {
-                    let from_tz = first(&mut from_tzs)?;
-                    let to_tz = first(&mut to_tzs)?;
-
-                    micros_arr
-                        .iter()
-                        .map(|ts| eager_from_to_utc_timestamp_func((ts, Ok(from_tz), Ok(to_tz))))
-                        .collect::<Result<Int64Array>>()
-                }
-                (true, false) => {
-                    let from_tz = first(&mut from_tzs)?;
-                    micros_arr
-                        .iter()
-                        .zip(to_tzs)
-                        .map(|(ts, to_tz)| {
-                            eager_from_to_utc_timestamp_func((ts, Ok(from_tz), to_tz))
-                        })
-                        .collect::<Result<Int64Array>>()
-                }
-                (false, true) => {
-                    let to_tz = first(&mut to_tzs)?;
-
-                    micros_arr
-                        .iter()
-                        .zip(from_tzs)
-                        .map(|(ts, from_tz)| {
-                            eager_from_to_utc_timestamp_func((ts, from_tz, Ok(to_tz)))
-                        })
-                        .collect::<Result<Int64Array>>()
-                }
-                (false, false) => micros_arr
-                    .iter()
-                    .zip(from_tzs.zip(to_tzs))
-                    .map(|(a, (b, c))| (a, b, c))
-                    .map(|(ts, from_tz, to_tz)| {
-                        eager_from_to_utc_timestamp_func((ts, from_tz, to_tz))
-                    })
-                    .collect::<Result<Int64Array>>(),
-            }
-        }
-    }?;
-
-    let time_unit = match args[2].data_type() {
-        DataType::Timestamp(unit, None) => *unit,
-        x => return exec_err!("invalid timestamp type for `convert_tz`: {x:?}"),
-    };
-
-    microseconds_to_timestamp(results, time_unit)
-}
-
-// TODO: Support Spark's full i64 microsecond range for conversions between
-// different zones. Chrono cannot represent every Spark timestamp, so this needs
-// wide-range zone-offset and DST arithmetic outside Chrono.
-fn disambiguate_local_datetime(local: NaiveDateTime, tz: &Tz) -> Option<DateTime<Tz>> {
-    // Handle ambiguous or non-existent local date time
-    // in the same way as `java.time.ZonedDateTime#atZone`.
-    match local.and_local_timezone(*tz) {
-        MappedLocalTime::Single(x) => Some(x),
-        MappedLocalTime::Ambiguous(earliest, _latest) => Some(earliest),
-        MappedLocalTime::None => GapInfo::new(&local, tz).and_then(|gap| {
-            if let (Some((start, _)), Some(end)) = (gap.begin, gap.end) {
-                end.checked_add_signed(local - start)
-            } else {
-                None
-            }
-        }),
-    }
-}
-
-/// Reference:
-///   `org.apache.spark.sql.catalyst.util.DateTimeUtils#convertTimestampNtzToAnotherTz`
-fn convert_tz_classic(ts_micros: i64, from_zone: &Tz, to_zone: &Tz) -> Option<i64> {
-    let local = match DateTime::<Utc>::from_timestamp_micros(ts_micros) {
-        Some(datetime) => datetime.naive_utc(),
-        None if from_zone == to_zone => return Some(ts_micros),
-        None => return None,
-    };
-    let dt = disambiguate_local_datetime(local, from_zone)?;
-    Some(
-        dt.with_timezone(to_zone)
-            .naive_local()
-            .and_utc()
-            .timestamp_micros(),
-    )
-}
-
-/// Reference:
-///   `org.apache.spark.sql.catalyst.util.SparkDateTimeUtils#convertTz`
-fn convert_tz_non_classic(ts_micros: i64, from_zone: &Tz, to_zone: &Tz) -> Option<i64> {
-    let local = match to_zone.timestamp_micros(ts_micros).single() {
-        Some(datetime) => datetime.naive_local(),
-        None if from_zone == to_zone => return Some(ts_micros),
-        None => return None,
-    };
-    let dt = disambiguate_local_datetime(local, from_zone)?;
-    Some(dt.timestamp_micros())
-}
-
-fn timestamp_to_microseconds(array: &dyn Array) -> Result<Int64Array> {
-    let values = cast::cast(array, &DataType::Int64)?;
-    let values = values
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .ok_or_else(|| DataFusionError::Execution("expected Int64 timestamp values".to_string()))?;
-    let scaled = match array.data_type() {
-        DataType::Timestamp(TimeUnit::Second, None) => {
-            numeric::mul(values, &Int64Array::new_scalar(1_000_000))?
-        }
-        DataType::Timestamp(TimeUnit::Millisecond, None) => {
-            numeric::mul(values, &Int64Array::new_scalar(1_000))?
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, None) => return Ok(values.clone()),
-        DataType::Timestamp(TimeUnit::Nanosecond, None) => {
-            numeric::div(values, &Int64Array::new_scalar(1_000))?
-        }
-        _ => {
-            return exec_err!(
-                "`convert_timezone`: third argument type must coerce to NTZ timestamp, received {:?}",
-                array.data_type()
-            );
-        }
-    };
-    scaled
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .cloned()
-        .ok_or_else(|| DataFusionError::Execution("expected Int64 timestamp values".to_string()))
-}
-
-fn microseconds_to_timestamp(array: Int64Array, time_unit: TimeUnit) -> Result<ArrayRef> {
-    if time_unit == TimeUnit::Microsecond {
-        return Ok(cast::cast(&array, &DataType::Timestamp(time_unit, None))?);
-    }
-    let values = match time_unit {
-        TimeUnit::Second => numeric::div(&array, &Int64Array::new_scalar(1_000_000))?,
-        TimeUnit::Millisecond => numeric::div(&array, &Int64Array::new_scalar(1_000))?,
-        TimeUnit::Microsecond => unreachable!(),
-        TimeUnit::Nanosecond => numeric::mul(&array, &Int64Array::new_scalar(1_000))?,
-    };
-    Ok(cast::cast(&values, &DataType::Timestamp(time_unit, None))?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_cast_zone_offset_with_seconds() -> Result<()> {
-        for zone in ["+05:30:45", "+053045"] {
-            assert!(matches!(
-                parse_cast_zone(zone)?,
-                CastZone::Fixed(19_845_000_000)
-            ));
-        }
-        assert!(matches!(
-            parse_cast_zone("+08")?,
-            CastZone::Fixed(28_800_000_000)
-        ));
-        assert!(matches!(
-            parse_cast_zone("-0800")?,
-            CastZone::Fixed(-28_800_000_000)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn test_parse_cast_zone_spark_spellings() -> Result<()> {
-        for (zone, micros) in [
-            ("Z", 0),
-            ("UT", 0),
-            ("GMT+8", 28_800_000_000),
-            ("UTC+08:00", 28_800_000_000),
-            ("UT-3:30", -12_600_000_000),
-            ("GMT+05:30:45", 19_845_000_000),
-        ] {
-            assert!(
-                matches!(parse_cast_zone(zone)?, CastZone::Fixed(value) if value == micros),
-                "{zone}"
-            );
-        }
-        assert!(matches!(
-            parse_cast_zone("PST")?,
-            CastZone::Named(chrono_tz::America::Los_Angeles)
-        ));
-        assert!(matches!(
-            parse_cast_zone("MST")?,
-            CastZone::Named(chrono_tz::MST)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn test_try_cast_result_is_nullable() -> Result<()> {
-        let fields = [
-            Arc::new(Field::new("from", DataType::Utf8, false)),
-            Arc::new(Field::new("to", DataType::Utf8, false)),
-            Arc::new(Field::new(
-                "value",
-                DataType::Timestamp(TimeUnit::Microsecond, None),
-                false,
-            )),
-        ];
-        let nullable = |convert_tz: ConvertTz| -> Result<bool> {
-            Ok(convert_tz
-                .return_field_from_args(ReturnFieldArgs {
-                    arg_fields: &fields,
-                    scalar_arguments: &[None, None, None],
-                })?
-                .is_nullable())
-        };
-        assert!(nullable(ConvertTz::cast(true))?);
-        assert!(!nullable(ConvertTz::cast(false))?);
-        Ok(())
-    }
-
-    #[test]
-    fn test_parse_cast_zone_utc_is_fixed() -> Result<()> {
-        for name in ["UTC", "Etc/UTC", "GMT", "Zulu"] {
-            assert!(matches!(parse_cast_zone(name)?, CastZone::Fixed(0)));
-        }
-        assert!(matches!(
-            parse_cast_zone("America/Los_Angeles")?,
-            CastZone::Named(_)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn test_convert_cast_micros() -> Result<()> {
-        let los_angeles = parse_cast_zone("America/Los_Angeles")?;
-        let utc = parse_cast_zone("UTC")?;
-        let fixed = parse_cast_zone("+05:30")?;
-        // 2020-03-08 02:30:00 is in a DST gap and moves forward to 10:30:00 UTC.
-        assert_eq!(
-            convert_cast_micros(1_583_634_600_000_000, &los_angeles, &utc),
-            Some(1_583_663_400_000_000)
-        );
-        assert_eq!(convert_cast_micros(0, &fixed, &utc), Some(-19_800_000_000));
-        // Chrono does not represent these instants, but the zone offsets still apply.
-        assert!(convert_cast_micros(i64::MAX - 1, &utc, &los_angeles).is_some());
-        assert_eq!(convert_cast_micros(i64::MAX, &utc, &fixed), None);
-        // The offset past Chrono's dates is the last one in the time zone data.
-        let year_2200 = 7_258_118_400_000_000;
-        assert_eq!(
-            cast_zone_offset(&los_angeles, i64::MAX),
-            cast_zone_offset(&los_angeles, year_2200)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_cast_mode_out_of_range() -> Result<()> {
-        let args = [
-            ColumnarValue::Scalar(ScalarValue::from("UTC")),
-            ColumnarValue::Scalar(ScalarValue::from("+05:30")),
-            ColumnarValue::Scalar(ScalarValue::TimestampMicrosecond(Some(i64::MAX), None)),
-        ];
-        assert!(ConvertTz::cast(false).invoke_cast(&args).is_err());
-        let ColumnarValue::Scalar(value) = ConvertTz::cast(true).invoke_cast(&args)? else {
-            return exec_err!("expected a scalar");
-        };
-        assert!(value.is_null());
-        Ok(())
+pub(crate) fn make_timestamp_scalar(
+    ticks: i64,
+    unit: TimeUnit,
+    tz: Option<Arc<str>>,
+) -> ScalarValue {
+    match unit {
+        TimeUnit::Second => ScalarValue::TimestampSecond(Some(ticks), tz),
+        TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(Some(ticks), tz),
+        TimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(Some(ticks), tz),
+        TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(Some(ticks), tz),
     }
 }

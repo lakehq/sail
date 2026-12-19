@@ -205,7 +205,12 @@ pub fn prepare_iceberg_write_context(
             table_url,
         )?;
         let variant_shredding = options.variant_shredding_config(&table_metadata.properties)?;
-        let schema_outcome = SchemaEvolver::evolve(table_metadata, input_schema, schema_mode)?;
+        let schema_outcome = SchemaEvolver::evolve_with_session_utc(
+            table_metadata,
+            input_schema,
+            schema_mode,
+            options.session_is_utc,
+        )?;
         let mut partition_spec = table_metadata.default_partition_spec().cloned();
         if matches!(schema_mode, Some(SchemaMode::Overwrite)) {
             if !partition_columns.is_empty() {

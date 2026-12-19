@@ -316,7 +316,7 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             .get_option(SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE)
             .map(|x| x.to_string())
         {
-            output = output.with_session_timezone(&value);
+            output = output.with_session_timezone(&value)?;
         }
 
         if let Some(value) = config
@@ -499,7 +499,9 @@ impl TryFrom<&SparkRuntimeConfig> for PySparkUdfConfig {
             .get_option(SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE)
             .map(|x| x.to_string())
         {
-            output.session_timezone = value;
+            output = output
+                .with_spark_session_timezone(&value)
+                .map_err(|e| SparkError::invalid(e.to_string()))?;
         }
 
         if let Some(value) = config

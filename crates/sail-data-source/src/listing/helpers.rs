@@ -14,6 +14,7 @@ use arrow::record_batch::RecordBatch;
 use datafusion::catalog::Session;
 use datafusion::execution::cache::TableScopedPath;
 use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::{
     DFSchema, Result, ScalarValue, TableReference, assert_or_internal_err, internal_datafusion_err,
 };
@@ -35,10 +36,18 @@ use crate::listing::partition::{
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog-listing/src/helpers.rs#L215-L499
+fn execution_props_with_config(config_options: &Arc<ConfigOptions>) -> ExecutionProps {
+    ExecutionProps {
+        config_options: Some(Arc::clone(config_options)),
+        ..ExecutionProps::new()
+    }
+}
+
 pub fn filter_partitioned_file(
     pf: PartitionedFile,
     filters: &[Expr],
     df_schema: &DFSchema,
+    config_options: &Arc<ConfigOptions>,
 ) -> Result<Option<PartitionedFile>> {
     let Some(filter) = utils::conjunction(filters.iter().cloned()) else {
         return Ok(Some(pf));
@@ -49,7 +58,7 @@ pub fn filter_partitioned_file(
     let expr = create_physical_expr(
         &filter,
         df_schema,
-        &ExecutionProps::new(),
+        &execution_props_with_config(config_options),
         &PhysicalPlanningContext::default(),
     )?;
     Ok(partition_values_match(&pf.partition_values, df_schema, expr.as_ref())?.then_some(pf))
@@ -91,7 +100,11 @@ impl PartitionEquality {
     }
 }
 
-fn leading_equalities(fields: &[FieldRef], filters: &[Expr]) -> Result<Vec<PartitionEquality>> {
+fn leading_equalities(
+    fields: &[FieldRef],
+    filters: &[Expr],
+    config_options: &Arc<ConfigOptions>,
+) -> Result<Vec<PartitionEquality>> {
     let mut predicates = HashMap::new();
     for expr in filters.iter().flat_map(utils::split_conjunction) {
         let (column, non_null_literal) = match expr {
@@ -112,6 +125,7 @@ fn leading_equalities(fields: &[FieldRef], filters: &[Expr]) -> Result<Vec<Parti
             predicates.insert(column.name.as_str(), (expr, non_null_literal));
         }
     }
+    let execution_props = execution_props_with_config(config_options);
     let mut equalities = Vec::new();
     for field in fields {
         let Some(&(predicate, non_null_literal)) = predicates.get(field.name().as_str()) else {
@@ -122,7 +136,7 @@ fn leading_equalities(fields: &[FieldRef], filters: &[Expr]) -> Result<Vec<Parti
         let expr = create_physical_expr(
             predicate,
             &schema,
-            &ExecutionProps::new(),
+            &execution_props,
             &PhysicalPlanningContext::default(),
         )?;
         equalities.push(PartitionEquality {
@@ -420,13 +434,14 @@ impl GlobPartitionMatcher {
             .execution
             .listing_table_hive_default_partition_name
             .clone();
-        let equalities = leading_equalities(&fields, filters)?;
+        let config_options = ctx.config().options();
+        let equalities = leading_equalities(&fields, filters, config_options)?;
         let predicate = utils::conjunction(filters.iter().cloned())
             .map(|expr| {
                 create_physical_expr(
                     &expr,
                     &schema,
-                    &ExecutionProps::new(),
+                    &execution_props_with_config(config_options),
                     &PhysicalPlanningContext::default(),
                 )
             })
@@ -588,7 +603,8 @@ async fn pruned_partition_list_inner<'a>(
         .execution
         .listing_table_hive_default_partition_name
         .as_str();
-    let equalities = leading_equalities(&partition_fields, filters)?;
+    let config_options = ctx.config().options();
+    let equalities = leading_equalities(&partition_fields, filters, config_options)?;
     let cached = if table_path.is_collection() && !equalities.is_empty() {
         ctx.runtime_env()
             .cache_manager
@@ -618,7 +634,7 @@ async fn pruned_partition_list_inner<'a>(
             create_physical_expr(
                 &expr,
                 &schema,
-                &ExecutionProps::new(),
+                &execution_props_with_config(config_options),
                 &PhysicalPlanningContext::default(),
             )
         })

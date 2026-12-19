@@ -4,7 +4,9 @@ use datafusion::catalog::Session;
 use datafusion_common::{DataFusionError, Result};
 use sail_common_datafusion::datasource::OptionLayer;
 
-use crate::listing::source::{FormatFactory, ListingDataSource};
+use crate::listing::source::{
+    FormatFactory, ListingDataSource, validate_text_format_timezone_option,
+};
 use crate::options::ResolveOptions;
 use crate::options::r#gen::{JsonReadOptions, JsonWriteOptions};
 
@@ -32,11 +34,13 @@ impl FormatFactory for JsonFormatFactory {
 
     fn read(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Read> {
         let options = JsonReadOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
+        validate_text_format_timezone_option(options.time_zone.as_deref())?;
         Ok(JsonReadFormat { options })
     }
 
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write> {
         let options = JsonWriteOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
+        validate_text_format_timezone_option(options.time_zone.as_deref())?;
         Ok(JsonWriteFormat { options })
     }
 }

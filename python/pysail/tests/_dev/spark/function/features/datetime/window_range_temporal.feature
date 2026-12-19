@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: Apache-2.0
+
+Feature: Temporal RANGE window frames across timezones, DST transitions, month-end clamping, and NULL orderings
+  Validates SparkTimestampRangeWindowExec parity for sliding, half-unbounded, and free
+  RANGE window frames over TIMESTAMP_LTZ, TIMESTAMP_NTZ, DATE, and TIME across all
+  (ASC | DESC) x (NULLS FIRST | NULLS LAST) combinations and non-retractable aggregates.
+
+  Rule: Sliding and half-unbounded RANGE frames handle NULLS FIRST and NULLS LAST accurately
+
+    Scenario Outline: RANGE frames under <order_dir> <null_pos> in <tz> across DST spring-forward
+      Given config spark.sql.session.timeZone = <tz>
+      When query
+        """
+        SELECT
+          id,
+          count(*) OVER (ORDER BY ts <order_dir> <null_pos> RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND INTERVAL 1 DAY FOLLOWING) AS cnt_slide,
+          count(*) OVER (ORDER BY ts <order_dir> <null_pos> RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL 1 DAY FOLLOWING) AS cnt_unb_pre,
+          count(*) OVER (ORDER BY ts <order_dir> <null_pos> RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND UNBOUNDED FOLLOWING) AS cnt_unb_fol,
+          sum(v) OVER (ORDER BY ts <order_dir> <null_pos> RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS sum_to_cur
+        FROM VALUES
+          (1, CAST(NULL AS TIMESTAMP), 10),
+          (2, TIMESTAMP '2024-03-09 12:00:00', 20),
+          (3, TIMESTAMP '2024-03-10 12:00:00', 30),
+          (4, TIMESTAMP '2024-03-11 12:00:00', 40),
+          (5, CAST(NULL AS TIMESTAMP), 50)
+        AS t(id, ts, v)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | cnt_slide | cnt_unb_pre | cnt_unb_fol | sum_to_cur |
+        | 1  | <c1>      | <up1>       | <uf1>       | <s1>       |
+        | 2  | <c2>      | <up2>       | <uf2>       | <s2>       |
+        | 3  | <c3>      | <up3>       | <uf3>       | <s3>       |
+        | 4  | <c4>      | <up4>       | <uf4>       | <s4>       |
+        | 5  | <c5>      | <up5>       | <uf5>       | <s5>       |
+
+      Examples:
+        | tz                  | order_dir | null_pos    | c1 | up1 | uf1 | s1 | c2 | up2 | uf2 | s2 | c3 | up3 | uf3 | s3 | c4 | up4 | uf4 | s4 | c5 | up5 | uf5 | s5 |
+        | America/Los_Angeles | ASC       | NULLS FIRST | 2  | 2   | 5   | 60 | 2  | 4   | 3   | 20 | 3  | 5   | 3   | 50 | 2  | 5   | 2   | 70 | 2  | 2   | 5   | 60 |
+        | America/Los_Angeles | ASC       | NULLS LAST  | 2  | 5   | 2   | 60 | 2  | 2   | 5   | 20 | 3  | 3   | 5   | 50 | 2  | 3   | 4   | 70 | 2  | 5   | 2   | 60 |
+        | America/Los_Angeles | DESC      | NULLS FIRST | 2  | 2   | 5   | 60 | 2  | 5   | 2   | 50 | 3  | 5   | 3   | 70 | 2  | 4   | 3   | 40 | 2  | 2   | 5   | 60 |
+        | America/Los_Angeles | DESC      | NULLS LAST  | 2  | 5   | 2   | 60 | 2  | 3   | 4   | 50 | 3  | 3   | 5   | 70 | 2  | 2   | 5   | 40 | 2  | 5   | 2   | 60 |
+        | +05:30:45           | ASC       | NULLS FIRST | 2  | 2   | 5   | 60 | 2  | 4   | 3   | 20 | 3  | 5   | 3   | 50 | 2  | 5   | 2   | 70 | 2  | 2   | 5   | 60 |
+        | SystemV/PST8PDT     | ASC       | NULLS LAST  | 2  | 5   | 2   | 60 | 2  | 2   | 5   | 20 | 3  | 3   | 5   | 50 | 2  | 3   | 4   | 70 | 2  | 5   | 2   | 60 |
+
+  Rule: Calendar-day vs elapsed-hour RANGE frames across DST transitions and month-end clamping
+
+    Scenario: INTERVAL 1 DAY vs INTERVAL 23:30 HOUR TO MINUTE RANGE bounds differ across 23-hour DST spring-forward day
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      When query
+        """
+        SELECT
+          id,
+          count(*) OVER (ORDER BY ts ASC RANGE BETWEEN CURRENT ROW AND INTERVAL '1' DAY FOLLOWING) AS cnt_cal_day,
+          count(*) OVER (ORDER BY ts ASC RANGE BETWEEN CURRENT ROW AND INTERVAL '23:30' HOUR TO MINUTE FOLLOWING) AS cnt_23h30m
+        FROM VALUES
+          (1, TIMESTAMP '2024-03-09 12:00:00'),
+          (2, TIMESTAMP '2024-03-10 12:30:00')
+        AS t(id, ts)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | cnt_cal_day | cnt_23h30m |
+        | 1  | 1           | 2          |
+        | 2  | 1           | 1          |
+
+    Scenario: Calendar month-end clamping with non-retractable aggregates (collect_list, collect_set, approx_percentile)
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      When query
+        """
+        SELECT
+          id,
+          CAST(collect_list(id) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND INTERVAL 1 MONTH FOLLOWING) AS STRING) AS ids_in_frame,
+          approx_percentile(v, 0.5) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND CURRENT ROW) AS p50_pre,
+          size(collect_set(tag) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND INTERVAL 1 MONTH FOLLOWING)) AS dist_tags
+        FROM VALUES
+          (1, TIMESTAMP '2024-01-31 12:00:00', 10.0D, 'x'),
+          (2, TIMESTAMP '2024-02-29 12:00:00', 20.0D, 'y'),
+          (3, TIMESTAMP '2024-03-30 12:00:00', 40.0D, 'x'),
+          (4, TIMESTAMP '2024-03-31 12:00:00', 80.0D, 'z')
+        AS t(id, ts, v, tag)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | ids_in_frame | p50_pre | dist_tags |
+        | 1  | [1, 2]       | 10.0    | 2         |
+        | 2  | [1, 2]       | 10.0    | 2         |
+        | 3  | [2, 3, 4]    | 20.0    | 3         |
+        | 4  | [2, 3, 4]    | 40.0    | 3         |
+
+  Rule: DATE, TIMESTAMP_NTZ, and TIME RANGE frame boundary rules
+
+    Scenario: DATE and TIMESTAMP_NTZ RANGE frames accept integer day and calendar interval offsets
+      When query
+        """
+        SELECT
+          id,
+          count(*) OVER (ORDER BY d ASC RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) AS c_int_days,
+          count(*) OVER (ORDER BY d ASC RANGE BETWEEN INTERVAL '1' MONTH PRECEDING AND CURRENT ROW) AS c_ym,
+          count(*) OVER (ORDER BY ntz ASC RANGE BETWEEN INTERVAL '2' HOUR PRECEDING AND INTERVAL '2' HOUR FOLLOWING) AS c_ntz
+        FROM VALUES
+          (1, DATE '2024-01-31', TIMESTAMP_NTZ '2024-03-10 01:00:00'),
+          (2, DATE '2024-02-01', TIMESTAMP_NTZ '2024-03-10 02:30:00'),
+          (3, DATE '2024-02-29', TIMESTAMP_NTZ '2024-03-10 04:00:00')
+        AS t(id, d, ntz)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | c_int_days | c_ym | c_ntz |
+        | 1  | 2          | 1    | 2     |
+        | 2  | 2          | 2    | 3     |
+        | 3  | 1          | 3    | 2     |
+
+    @spark-4.1
+    Scenario: TIME supports free RANGE frames (UNBOUNDED / CURRENT ROW)
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          id,
+          count(*) OVER (ORDER BY tm ASC RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS c_peer
+        FROM VALUES
+          (1, TIME '09:00:00'),
+          (2, TIME '09:00:00'),
+          (3, TIME '10:30:00')
+        AS t(id, tm)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | c_peer |
+        | 1  | 2      |
+        | 2  | 2      |
+        | 3  | 3      |
+
+    @spark-4.1
+    Scenario: TIME rejects finite RANGE interval offsets with RANGE_FRAME_INVALID_TYPE
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT count(*) OVER (ORDER BY tm ASC RANGE BETWEEN INTERVAL '1' HOUR PRECEDING AND CURRENT ROW)
+        FROM VALUES (TIME '09:00:00') AS t(tm)
+        """
+      Then query error (?i)(RANGE_FRAME_INVALID_TYPE|DATATYPE_MISMATCH)
+
+    Scenario: Sub-day interval offset on DATE RANGE frame is rejected
+      When query
+        """
+        SELECT count(*) OVER (ORDER BY d ASC RANGE BETWEEN INTERVAL '2' HOUR PRECEDING AND CURRENT ROW)
+        FROM VALUES (DATE '2024-01-15') AS t(d)
+        """
+      Then query error (?i)(RANGE_FRAME_INVALID_TYPE|DATATYPE_MISMATCH)

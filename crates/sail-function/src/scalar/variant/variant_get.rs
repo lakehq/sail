@@ -3,48 +3,68 @@
 
 use std::io::Write;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use arrow::array::{ArrayRef, StringBuilder};
+use arrow::array::{
+    ArrayRef, Date32Builder, StringBuilder, Time32MillisecondBuilder, Time32SecondBuilder,
+    Time64MicrosecondBuilder, Time64NanosecondBuilder, TimestampMicrosecondBuilder,
+};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef};
-use chrono::Timelike;
+use chrono::{Datelike, Timelike};
 use chumsky::prelude::*;
 use datafusion::arrow::datatypes::TimeUnit;
-use datafusion_common::{Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err};
+use datafusion_common::{Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err, exec_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use parquet_variant::{Variant, VariantPath, VariantPathElement};
 use parquet_variant_compute::{GetOptions, VariantArray, VariantType, variant_get};
 use parquet_variant_json::VariantToJson;
+use sail_common::datetime::format_iso::{
+    format_iso_date32, format_iso_time64_nanos, format_iso_timestamp, write_iso_civil_datetime,
+};
+use sail_common::datetime::parse::{parse_date_string, parse_time_nanoseconds};
+use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
-use sail_common_datafusion::formatter::{Time64MicrosecondFormatter, TimestampFormatter};
-use sail_common_datafusion::utils::datetime::SparkZone;
 use sail_common_datafusion::variant::{VARIANT_VALUE_FIELD_NAME, variant_metadata_field};
 
 use crate::error::{generic_exec_err, invalid_arg_count_exec_err, unsupported_data_type_exec_err};
+use crate::scalar::datetime::time::{time_data_type_for_precision, time_precision_for_data_type};
+use crate::scalar::datetime::timestamp::TimestampParser;
+use crate::scalar::datetime::utils::exec::{
+    evaluate_special_date, local_date_for_utc_micros, scalar_string_value,
+};
 use crate::scalar::variant::utils::helper::{try_field_as_variant_array, try_parse_string_scalar};
 
-/// Converts a scalar type-hint value to an Arrow [`FieldRef`].
-///
-/// First tries Spark-compatible type names (e.g. `"int"`, `"string"`, `"decimal(10,2)"`),
-/// then falls back to Arrow's `DataType::parse()` for full type coverage.
-fn type_hint_from_scalar(field_name: &str, scalar: &ScalarValue) -> Result<FieldRef> {
-    let type_name = match scalar {
-        ScalarValue::Utf8(Some(value))
-        | ScalarValue::Utf8View(Some(value))
-        | ScalarValue::LargeUtf8(Some(value)) => value.as_str(),
-        other => {
-            return Err(generic_exec_err(
-                field_name,
-                &format!(
-                    "type must be a non-null string literal, got {}",
-                    other.data_type()
-                ),
-            ));
-        }
-    };
+const CE_1970_DAYS: i32 = 719_163;
+const UPPER_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0_f64;
 
-    let dt = spark_type_to_arrow(type_name)?;
+fn system_now_utc_micros() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
+        Err(e) => {
+            let neg = i128::try_from(e.duration().as_micros()).unwrap_or(0);
+            i64::try_from(-neg).unwrap_or(i64::MIN)
+        }
+    }
+}
+
+fn type_hint_from_scalar(
+    field_name: &str,
+    scalar: &ScalarValue,
+    timestamp_ntz: bool,
+) -> Result<FieldRef> {
+    let Some(type_name) = scalar_string_value(scalar)? else {
+        return Err(generic_exec_err(
+            field_name,
+            &format!(
+                "type must be a non-null string literal, got {}",
+                scalar.data_type()
+            ),
+        ));
+    };
+    let dt = spark_type_to_arrow(type_name, timestamp_ntz)?;
     Ok(Arc::new(Field::new(field_name, dt, true)))
 }
 
@@ -55,32 +75,7 @@ fn build_get_options<'a>(path: VariantPath<'a>, as_type: &Option<FieldRef>) -> G
     }
 }
 
-/// Shared return-field logic for variant_get / try_variant_get.
-///
-/// - 3-arg form: resolves the type hint to a concrete Arrow DataType.
-/// - 2-arg form: returns a Variant struct (Binary for PySpark compat).
-fn return_field_for_variant_get(name: &str, args: &ReturnFieldArgs) -> Result<FieldRef> {
-    // Validate path (arg 1) is a constant non-null string
-    if let Some(path_opt) = args.scalar_arguments.get(1)
-        && let Some(sv) = path_opt.as_ref()
-        && sv.try_as_str().flatten().is_none()
-    {
-        return Err(generic_exec_err(name, "path must be a non-null string"));
-    }
-
-    // 3-arg form: variant_get(variant, path, type) → typed result
-    if args.scalar_arguments.len() >= 3 {
-        if let Some(type_sv) = args.scalar_arguments.get(2).and_then(|opt| opt.as_ref()) {
-            return type_hint_from_scalar(name, type_sv);
-        }
-        return Err(generic_exec_err(
-            name,
-            "type must be a non-null constant string",
-        ));
-    }
-
-    // 2-arg form: return Variant struct with extension metadata.
-    // Use Binary (not BinaryView) for PySpark compatibility.
+fn variant_output_field(name: &str) -> FieldRef {
     let variant_struct = DataType::Struct(
         vec![
             Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, true),
@@ -88,14 +83,67 @@ fn return_field_for_variant_get(name: &str, args: &ReturnFieldArgs) -> Result<Fi
         ]
         .into(),
     );
-    let field = Field::new(name, variant_struct, true).with_extension_type(VariantType);
-    Ok(Arc::new(field))
+    Arc::new(Field::new(name, variant_struct, true).with_extension_type(VariantType))
+}
+
+fn return_field_for_variant_get(
+    name: &str,
+    args: &ReturnFieldArgs,
+    timestamp_ntz: bool,
+) -> Result<FieldRef> {
+    if let Some(path_opt) = args.scalar_arguments.get(1)
+        && let Some(sv) = path_opt.as_ref()
+        && scalar_string_value(sv)?.is_none()
+    {
+        return Err(generic_exec_err(name, "path must be a non-null string"));
+    }
+
+    if args.scalar_arguments.len() >= 3 {
+        if let Some(type_sv) = args.scalar_arguments.get(2).and_then(|opt| opt.as_ref()) {
+            return type_hint_from_scalar(name, type_sv, timestamp_ntz);
+        }
+        return Err(generic_exec_err(
+            name,
+            "type must be a non-null constant string",
+        ));
+    }
+
+    Ok(variant_output_field(name))
+}
+
+fn format_variant_offset(offset_secs: i32) -> String {
+    let sign = if offset_secs < 0 { '-' } else { '+' };
+    let mag = offset_secs.unsigned_abs();
+    let hh = mag / 3_600;
+    let mm = (mag % 3_600) / 60;
+    let ss = mag % 60;
+    if ss == 0 {
+        format!("{sign}{hh:02}:{mm:02}")
+    } else {
+        format!("{sign}{hh:02}:{mm:02}:{ss:02}")
+    }
+}
+
+fn write_variant_timestamp_json(
+    ticks: i64,
+    unit: TimeUnit,
+    timezone: &SparkTimeZone,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let (civil, offset_secs) = timezone
+        .utc_to_local_civil_and_offset(ticks, unit)
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    let mut formatted = String::with_capacity(35);
+    write_iso_civil_datetime(&mut formatted, &civil, ' ')
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    formatted.push_str(&format_variant_offset(offset_secs));
+    write!(out, r#""{formatted}""#).map_err(|e| exec_datafusion_err!("{e}"))
 }
 
 // [CREDIT]: https://github.com/apache/spark/blob/32f7299601108917fb01920a54e084595b7b3bf8/common/variant/src/main/java/org/apache/spark/types/variant/Variant.java#L266-L346
 pub(super) fn write_variant_json(
     value: Variant,
-    timezone: &SparkZone,
+    timezone: &SparkTimeZone,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     match value {
@@ -122,26 +170,45 @@ pub(super) fn write_variant_json(
             }
             out.push(b']');
         }
-        Variant::TimestampMicros(ts) | Variant::TimestampNanos(ts) => {
-            let offset = timezone.at_utc(&ts).offset().local_minus_utc();
-            let sign = if offset < 0 { '-' } else { '+' };
-            let minutes = offset.unsigned_abs() / 60;
-            write!(
+        Variant::Date(d) => {
+            let days = d.num_days_from_ce() - CE_1970_DAYS;
+            let s = format_iso_date32(days).map_err(|e| exec_datafusion_err!("{e}"))?;
+            write!(out, r#""{s}""#)?;
+        }
+        Variant::TimestampMicros(ts) => {
+            write_variant_timestamp_json(
+                ts.timestamp_micros(),
+                TimeUnit::Microsecond,
+                timezone,
                 out,
-                r#""{}{sign}{:02}:{:02}""#,
-                TimestampFormatter(
-                    &timezone
-                        .local_datetime(&ts)
-                        .ok_or_else(|| exec_datafusion_err!("timestamp out of range"))?
-                        .and_utc(),
-                    None
-                ),
-                minutes / 60,
-                minutes % 60
             )?;
         }
-        Variant::TimestampNtzMicros(ts) | Variant::TimestampNtzNanos(ts) => {
-            write!(out, r#""{}""#, TimestampFormatter(&ts.and_utc(), None))?;
+        Variant::TimestampNanos(ts) => {
+            if let Some(ns) = ts.timestamp_nanos_opt() {
+                write_variant_timestamp_json(ns, TimeUnit::Nanosecond, timezone, out)?;
+            } else {
+                write_variant_timestamp_json(
+                    ts.timestamp_micros(),
+                    TimeUnit::Microsecond,
+                    timezone,
+                    out,
+                )?;
+            }
+        }
+        Variant::TimestampNtzMicros(ts) => {
+            let s =
+                format_iso_timestamp(ts.and_utc().timestamp_micros(), TimeUnit::Microsecond, None)
+                    .map_err(|e| exec_datafusion_err!("{e}"))?;
+            write!(out, r#""{s}""#)?;
+        }
+        Variant::TimestampNtzNanos(ts) => {
+            let s = if let Some(ns) = ts.and_utc().timestamp_nanos_opt() {
+                format_iso_timestamp(ns, TimeUnit::Nanosecond, None)
+            } else {
+                format_iso_timestamp(ts.and_utc().timestamp_micros(), TimeUnit::Microsecond, None)
+            }
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
+            write!(out, r#""{s}""#)?;
         }
         Variant::Double(v) => write_json_float(out, spark_f64_to_string(v), v.is_finite())?,
         Variant::Float(v) => write_json_float(out, spark_f32_to_string(v), v.is_finite())?,
@@ -159,7 +226,11 @@ fn write_json_float(out: &mut Vec<u8>, value: String, finite: bool) -> Result<()
     Ok(())
 }
 
-fn variant_strings(values: &VariantArray, timezone: &SparkZone, safe: bool) -> Result<ArrayRef> {
+fn variant_strings(
+    values: &VariantArray,
+    timezone: &SparkTimeZone,
+    safe: bool,
+) -> Result<ArrayRef> {
     let mut strings = StringBuilder::new();
     let mut json = Vec::new();
     for value in values.iter() {
@@ -184,26 +255,64 @@ fn variant_strings(values: &VariantArray, timezone: &SparkZone, safe: bool) -> R
             Variant::Float(v) => strings.append_value(spark_f32_to_string(v)),
             Variant::Double(v) => strings.append_value(spark_f64_to_string(v)),
             Variant::Uuid(v) => strings.append_value(v.to_string()),
-            Variant::Date(v) => strings.append_value(v.to_string()),
-            Variant::Time(v) => {
-                let micros = i64::from(v.num_seconds_from_midnight()) * 1_000_000
-                    + i64::from(v.nanosecond() / 1_000);
-                strings.append_value(Time64MicrosecondFormatter(micros).to_string());
-            }
-            Variant::TimestampMicros(v) | Variant::TimestampNanos(v) => {
+            Variant::Date(v) => {
+                let days = v.num_days_from_ce() - CE_1970_DAYS;
                 strings.append_value(
-                    TimestampFormatter(
-                        &timezone
-                            .local_datetime(&v)
-                            .ok_or_else(|| exec_datafusion_err!("timestamp out of range"))?
-                            .and_utc(),
-                        None,
-                    )
-                    .to_string(),
+                    format_iso_date32(days).map_err(|e| exec_datafusion_err!("{e}"))?,
                 );
             }
-            Variant::TimestampNtzMicros(v) | Variant::TimestampNtzNanos(v) => {
-                strings.append_value(TimestampFormatter(&v.and_utc(), None).to_string());
+            Variant::Time(v) => {
+                let nanos = i64::from(v.num_seconds_from_midnight()) * 1_000_000_000
+                    + i64::from(v.nanosecond());
+                strings.append_value(
+                    format_iso_time64_nanos(nanos).map_err(|e| exec_datafusion_err!("{e}"))?,
+                );
+            }
+            Variant::TimestampMicros(v) => {
+                strings.append_value(
+                    format_iso_timestamp(
+                        v.timestamp_micros(),
+                        TimeUnit::Microsecond,
+                        Some(timezone),
+                    )
+                    .map_err(|e| exec_datafusion_err!("{e}"))?,
+                );
+            }
+            Variant::TimestampNanos(v) => {
+                let s = if let Some(ns) = v.timestamp_nanos_opt() {
+                    format_iso_timestamp(ns, TimeUnit::Nanosecond, Some(timezone))
+                } else {
+                    format_iso_timestamp(
+                        v.timestamp_micros(),
+                        TimeUnit::Microsecond,
+                        Some(timezone),
+                    )
+                }
+                .map_err(|e| exec_datafusion_err!("{e}"))?;
+                strings.append_value(s);
+            }
+            Variant::TimestampNtzMicros(v) => {
+                strings.append_value(
+                    format_iso_timestamp(
+                        v.and_utc().timestamp_micros(),
+                        TimeUnit::Microsecond,
+                        None,
+                    )
+                    .map_err(|e| exec_datafusion_err!("{e}"))?,
+                );
+            }
+            Variant::TimestampNtzNanos(v) => {
+                let s = if let Some(ns) = v.and_utc().timestamp_nanos_opt() {
+                    format_iso_timestamp(ns, TimeUnit::Nanosecond, None)
+                } else {
+                    format_iso_timestamp(
+                        v.and_utc().timestamp_micros(),
+                        TimeUnit::Microsecond,
+                        None,
+                    )
+                }
+                .map_err(|e| exec_datafusion_err!("{e}"))?;
+                strings.append_value(s);
             }
             v @ (Variant::Object(_) | Variant::List(_)) => {
                 json.clear();
@@ -215,15 +324,263 @@ fn variant_strings(values: &VariantArray, timezone: &SparkZone, safe: bool) -> R
     Ok(Arc::new(strings.finish()))
 }
 
-/// Shared invoke logic for `variant_get` / `try_variant_get`.
-///
-/// Handles both scalar and array variant inputs (path is always scalar in Spark).
-/// Based on datafusion-variant's `invoke_variant_get` pattern.
+fn invalid_variant_cast_err(target: &str) -> datafusion_common::DataFusionError {
+    exec_datafusion_err!("[INVALID_VARIANT_CAST] The variant value cannot be cast to \"{target}\".")
+}
+
+fn decimal_to_timestamp_micros_checked(unscaled: i128, scale: u8) -> Option<i64> {
+    let shift = 6_i32 - i32::from(scale);
+    if shift >= 0 {
+        let factor = 10_i128.checked_pow(shift as u32)?;
+        let prod = unscaled.checked_mul(factor)?;
+        i64::try_from(prod).ok()
+    } else {
+        let Some(divisor) = 10_i128.checked_pow(shift.unsigned_abs()) else {
+            return Some(0);
+        };
+        i64::try_from(unscaled / divisor).ok()
+    }
+}
+
+fn float_to_timestamp_micros_checked(seconds: f64) -> Option<i64> {
+    if !seconds.is_finite() {
+        return None;
+    }
+    let micros = seconds * 1_000_000.0;
+    if micros >= (i64::MIN as f64) && micros < UPPER_EXCLUSIVE_F64 {
+        Some(micros as i64)
+    } else {
+        None
+    }
+}
+
+fn variant_dates(values: &VariantArray, spark_tz: &SparkTimeZone, safe: bool) -> Result<ArrayRef> {
+    let mut b = Date32Builder::with_capacity(values.len());
+    let now_us = system_now_utc_micros();
+    for value in values.iter() {
+        let v = value.unwrap_or(Variant::Null);
+        if matches!(v, Variant::Null) {
+            b.append_null();
+            continue;
+        }
+        let parsed: Option<i32> = match v {
+            Variant::Date(d) => Some(d.num_days_from_ce() - CE_1970_DAYS),
+            Variant::TimestampMicros(dt) | Variant::TimestampNanos(dt) => {
+                spark_tz.utc_ticks_to_days(dt.timestamp_micros(), TimeUnit::Microsecond)
+            }
+            Variant::TimestampNtzMicros(dt) | Variant::TimestampNtzNanos(dt) => {
+                i32::try_from(dt.and_utc().timestamp_micros().div_euclid(86_400_000_000)).ok()
+            }
+            Variant::String(s) => {
+                evaluate_special_date(s, spark_tz, now_us).or_else(|| parse_date_string(s))
+            }
+            Variant::ShortString(s) => evaluate_special_date(s.as_str(), spark_tz, now_us)
+                .or_else(|| parse_date_string(s.as_str())),
+            _ => None,
+        };
+        match parsed {
+            Some(d) => b.append_value(d),
+            None if safe => b.append_null(),
+            None => return Err(invalid_variant_cast_err("DATE")),
+        }
+    }
+    Ok(Arc::new(b.finish()))
+}
+
+fn variant_timestamps(
+    values: &VariantArray,
+    timezone_id: &str,
+    spark_tz: &SparkTimeZone,
+    is_ltz: bool,
+    safe: bool,
+) -> Result<ArrayRef> {
+    let mut b = TimestampMicrosecondBuilder::with_capacity(values.len());
+    let parser = if is_ltz {
+        TimestampParser::Ltz {
+            default_timezone: timezone_id.to_string(),
+        }
+    } else {
+        TimestampParser::Ntz
+    };
+    let cur_days = local_date_for_utc_micros(system_now_utc_micros(), spark_tz);
+    let target_label = if is_ltz { "TIMESTAMP" } else { "TIMESTAMP_NTZ" };
+
+    for value in values.iter() {
+        let v = value.unwrap_or(Variant::Null);
+        if matches!(v, Variant::Null) {
+            b.append_null();
+            continue;
+        }
+        let parsed: Option<i64> = match v {
+            Variant::TimestampMicros(dt) | Variant::TimestampNanos(dt) => {
+                if is_ltz {
+                    Some(dt.timestamp_micros())
+                } else {
+                    spark_tz.utc_to_local_ticks(dt.timestamp_micros(), TimeUnit::Microsecond)
+                }
+            }
+            Variant::TimestampNtzMicros(dt) | Variant::TimestampNtzNanos(dt) => {
+                let ntz_us = dt.and_utc().timestamp_micros();
+                if is_ltz {
+                    spark_tz.local_to_utc_micros(ntz_us)
+                } else {
+                    Some(ntz_us)
+                }
+            }
+            Variant::Date(d) => {
+                let days = d.num_days_from_ce() - CE_1970_DAYS;
+                if is_ltz {
+                    spark_tz.days_to_utc_micros(days)
+                } else {
+                    i64::from(days).checked_mul(86_400_000_000)
+                }
+            }
+            Variant::Time(t) => {
+                let tod_us = i64::from(t.num_seconds_from_midnight()) * 1_000_000
+                    + i64::from(t.nanosecond() / 1_000);
+                let local_i128 = i128::from(cur_days) * 86_400_000_000 + i128::from(tod_us);
+                if is_ltz {
+                    spark_tz.local_to_utc_micros_i128(local_i128)
+                } else {
+                    i64::try_from(local_i128).ok()
+                }
+            }
+            Variant::String(s) => parser.parse_unformatted(s).ok(),
+            Variant::ShortString(s) => parser.parse_unformatted(s.as_str()).ok(),
+            Variant::Int8(n) if is_ltz => i64::from(n).checked_mul(1_000_000),
+            Variant::Int16(n) if is_ltz => i64::from(n).checked_mul(1_000_000),
+            Variant::Int32(n) if is_ltz => i64::from(n).checked_mul(1_000_000),
+            Variant::Int64(n) if is_ltz => n.checked_mul(1_000_000),
+            Variant::Decimal4(d) if is_ltz => {
+                decimal_to_timestamp_micros_checked(i128::from(d.integer()), d.scale())
+            }
+            Variant::Decimal8(d) if is_ltz => {
+                decimal_to_timestamp_micros_checked(i128::from(d.integer()), d.scale())
+            }
+            Variant::Decimal16(d) if is_ltz => {
+                decimal_to_timestamp_micros_checked(d.integer(), d.scale())
+            }
+            Variant::Float(f) if is_ltz => float_to_timestamp_micros_checked(f64::from(f)),
+            Variant::Double(f) if is_ltz => float_to_timestamp_micros_checked(f),
+            _ => None,
+        };
+        match parsed {
+            Some(us) => b.append_value(us),
+            None if safe => b.append_null(),
+            None => return Err(invalid_variant_cast_err(target_label)),
+        }
+    }
+    let tz: Option<Arc<str>> = is_ltz.then(|| Arc::from("UTC"));
+    Ok(Arc::new(b.finish().with_timezone_opt(tz)))
+}
+
+fn truncate_nanos_to_precision(nanos: i64, precision: u8) -> i64 {
+    let p = precision.min(9);
+    if p == 9 {
+        nanos
+    } else {
+        let factor = 10_i64.pow(9 - u32::from(p));
+        nanos.div_euclid(factor) * factor
+    }
+}
+
+fn variant_times(
+    values: &VariantArray,
+    spark_tz: &SparkTimeZone,
+    precision: u8,
+    safe: bool,
+) -> Result<ArrayRef> {
+    let mut nanos_vec = Vec::with_capacity(values.len());
+    for value in values.iter() {
+        let v = value.unwrap_or(Variant::Null);
+        if matches!(v, Variant::Null) {
+            nanos_vec.push(None);
+            continue;
+        }
+        let parsed: Option<i64> = match v {
+            Variant::Time(t) => Some(
+                i64::from(t.num_seconds_from_midnight()) * 1_000_000_000
+                    + i64::from(t.nanosecond()),
+            ),
+            Variant::TimestampMicros(dt) => {
+                let us = dt.timestamp_micros();
+                let off = spark_tz.offset_secs_at_utc_ticks(us, TimeUnit::Microsecond);
+                let local_us = i128::from(us) + i128::from(off) * 1_000_000;
+                Some(((local_us.rem_euclid(86_400_000_000)) * 1_000) as i64)
+            }
+            Variant::TimestampNanos(dt) => {
+                if let Some(ns) = dt.timestamp_nanos_opt() {
+                    let off = spark_tz.offset_secs_at_utc_ticks(ns, TimeUnit::Nanosecond);
+                    let local_ns = i128::from(ns) + i128::from(off) * 1_000_000_000;
+                    Some((local_ns.rem_euclid(86_400_000_000_000)) as i64)
+                } else {
+                    let us = dt.timestamp_micros();
+                    let off = spark_tz.offset_secs_at_utc_ticks(us, TimeUnit::Microsecond);
+                    let local_us = i128::from(us) + i128::from(off) * 1_000_000;
+                    Some(((local_us.rem_euclid(86_400_000_000)) * 1_000) as i64)
+                }
+            }
+            Variant::TimestampNtzMicros(dt) => {
+                let us = dt.and_utc().timestamp_micros();
+                Some(us.rem_euclid(86_400_000_000) * 1_000)
+            }
+            Variant::TimestampNtzNanos(dt) => {
+                if let Some(ns) = dt.and_utc().timestamp_nanos_opt() {
+                    Some(ns.rem_euclid(86_400_000_000_000))
+                } else {
+                    let us = dt.and_utc().timestamp_micros();
+                    Some(us.rem_euclid(86_400_000_000) * 1_000)
+                }
+            }
+            Variant::String(s) => parse_time_nanoseconds(s),
+            Variant::ShortString(s) => parse_time_nanoseconds(s.as_str()),
+            _ => None,
+        };
+        match parsed {
+            Some(ns) => nanos_vec.push(Some(truncate_nanos_to_precision(ns, precision))),
+            None if safe => nanos_vec.push(None),
+            None => return Err(invalid_variant_cast_err(&format!("TIME({precision})"))),
+        }
+    }
+
+    Ok(match precision {
+        0 => {
+            let mut b = Time32SecondBuilder::with_capacity(nanos_vec.len());
+            for v in nanos_vec {
+                b.append_option(v.map(|ns| (ns.div_euclid(1_000_000_000)) as i32));
+            }
+            Arc::new(b.finish())
+        }
+        1..=3 => {
+            let mut b = Time32MillisecondBuilder::with_capacity(nanos_vec.len());
+            for v in nanos_vec {
+                b.append_option(v.map(|ns| (ns.div_euclid(1_000_000)) as i32));
+            }
+            Arc::new(b.finish())
+        }
+        4..=6 => {
+            let mut b = Time64MicrosecondBuilder::with_capacity(nanos_vec.len());
+            for v in nanos_vec {
+                b.append_option(v.map(|ns| ns.div_euclid(1_000)));
+            }
+            Arc::new(b.finish())
+        }
+        _ => {
+            let mut b = Time64NanosecondBuilder::with_capacity(nanos_vec.len());
+            for v in nanos_vec {
+                b.append_option(v);
+            }
+            Arc::new(b.finish())
+        }
+    })
+}
+
 fn invoke_variant_get(
     args: ScalarFunctionArgs,
     name: &str,
     safe: bool,
     timezone: &str,
+    timestamp_ntz: bool,
 ) -> Result<ColumnarValue> {
     let variant_field = args
         .arg_fields
@@ -232,7 +589,6 @@ fn invoke_variant_get(
 
     try_field_as_variant_array(variant_field.as_ref())?;
 
-    // Extract path string (must be scalar/constant)
     let path_str = match args.args.get(1) {
         Some(ColumnarValue::Scalar(scalar)) => match try_parse_string_scalar(scalar)? {
             Some(s) => s.clone(),
@@ -241,10 +597,9 @@ fn invoke_variant_get(
         _ => return Err(generic_exec_err(name, "path must be a constant string")),
     };
 
-    // Extract type hint (optional — 2-arg form returns variant)
     let type_str = if args.args.len() >= 3 {
-        match &args.args[2] {
-            ColumnarValue::Scalar(scalar) => {
+        match args.args.get(2) {
+            Some(ColumnarValue::Scalar(scalar)) => {
                 try_parse_string_scalar(scalar)?.map(|s| s.to_string())
             }
             _ => return Err(generic_exec_err(name, "type must be a constant string")),
@@ -253,86 +608,115 @@ fn invoke_variant_get(
         None
     };
 
-    // Parse and validate the Spark path expression into a parquet-variant path.
     let variant_path = spark_path_to_variant_path(&path_str, name)?;
+    let final_type = type_str
+        .as_deref()
+        .map(|s| spark_type_to_arrow(s, timestamp_ntz))
+        .transpose()?;
 
-    // Resolve the target type.
-
-    // For Decimal/Timestamp, parquet-variant doesn't support direct extraction,
-    // so we extract as an intermediate type and then cast.
-    // Decimal: extract as Float64 then cast (loses precision beyond ~15 digits;
-    //   a more precise approach would be String→Decimal parsing).
-    // Timestamp: extract as Utf8 then cast (preserves full precision).
-    let final_type = type_str.as_deref().map(spark_type_to_arrow).transpose()?;
-    let (extract_field, needs_post_cast) = match &final_type {
-        Some(DataType::Decimal128(_, _)) => (
-            Some(Arc::new(Field::new(name, DataType::Float64, true))),
-            true,
-        ),
-        Some(DataType::Timestamp(_, _)) => {
-            (Some(Arc::new(Field::new(name, DataType::Utf8, true))), true)
-        }
-        Some(dt) => (Some(Arc::new(Field::new(name, dt.clone(), true))), false),
-        None => (None, false),
+    let Some(first_arg) = args.args.first() else {
+        return exec_err!("{name}: missing variant argument");
     };
-
-    // Build options
-    let mut options = build_get_options(variant_path.clone(), &extract_field);
-    if safe {
-        options = options.with_cast_options(datafusion::arrow::compute::CastOptions {
-            safe: true,
-            ..Default::default()
-        });
-    }
-
-    // Get the variant array (expand scalar to single-element array)
-    let variant_arr = match &args.args[0] {
+    let variant_arr = match first_arg {
         ColumnarValue::Array(arr) => arr.clone(),
-        ColumnarValue::Scalar(s) => s.to_array()?,
+        ColumnarValue::Scalar(s) => s.to_array_of_size(1)?,
     };
 
-    // Execute
-    let result = if final_type == Some(DataType::Utf8) {
-        // Spark string casts unquote strings and map Variant null to SQL NULL.
-        // Objects and arrays retain their JSON representation.
-        // Explicit Variant output also unshreds typed values and preserves missing paths.
-        let variant_output = Field::new(
-            name,
-            DataType::Struct(
-                vec![
-                    Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, true),
-                    variant_metadata_field(DataType::Binary, false),
-                ]
-                .into(),
-            ),
-            true,
-        )
-        .with_extension_type(VariantType);
+    let extract_subvariant = || -> Result<VariantArray> {
+        let out_field = variant_output_field(name);
         let values = variant_get(
             &variant_arr,
-            build_get_options(variant_path.clone(), &Some(Arc::new(variant_output))),
+            build_get_options(variant_path.clone(), &Some(out_field)),
         )?;
-        let values = VariantArray::try_new(values.as_ref())?;
-        variant_strings(&values, &SparkZone::parse(timezone)?, safe)?
-    } else {
-        variant_get(&variant_arr, options)
-            .map_err(|e| datafusion_common::DataFusionError::Execution(format!("{name}: {e}")))?
+        Ok(VariantArray::try_new(values.as_ref())?)
     };
 
-    // Fallback: if extracting as numeric type returned all NULLs,
-    // try extracting as Boolean and cast (Spark casts true→1, false→0)
-    let result = if !needs_post_cast && result.null_count() == result.len() && !result.is_empty() {
-        if let Some(ref dt) = final_type {
-            if dt.is_integer() {
-                let bool_field = Some(Arc::new(Field::new(name, DataType::Boolean, true)));
-                let bool_options = build_get_options(variant_path.clone(), &bool_field);
-                let bool_result = variant_get(&variant_arr, bool_options).map_err(|e| {
-                    datafusion_common::DataFusionError::Execution(format!("{name}: {e}"))
-                })?;
-                if bool_result.null_count() < bool_result.len() {
+    let result = match &final_type {
+        Some(DataType::Utf8) => {
+            let spark_tz =
+                SparkTimeZone::parse(timezone).map_err(|e| exec_datafusion_err!("{e}"))?;
+            let values = extract_subvariant()?;
+            variant_strings(&values, &spark_tz, safe)?
+        }
+        Some(DataType::Date32) => {
+            let spark_tz =
+                SparkTimeZone::parse(timezone).map_err(|e| exec_datafusion_err!("{e}"))?;
+            let values = extract_subvariant()?;
+            variant_dates(&values, &spark_tz, safe)?
+        }
+        Some(DataType::Timestamp(_, tz_opt)) => {
+            let spark_tz =
+                SparkTimeZone::parse(timezone).map_err(|e| exec_datafusion_err!("{e}"))?;
+            let values = extract_subvariant()?;
+            variant_timestamps(&values, timezone, &spark_tz, tz_opt.is_some(), safe)?
+        }
+        Some(dt @ (DataType::Time32(_) | DataType::Time64(_))) => {
+            let spark_tz =
+                SparkTimeZone::parse(timezone).map_err(|e| exec_datafusion_err!("{e}"))?;
+            let precision = parse_requested_time_precision(type_str.as_deref(), dt);
+            let values = extract_subvariant()?;
+            variant_times(&values, &spark_tz, precision, safe)?
+        }
+        _ => {
+            let (extract_field, needs_post_cast) = match &final_type {
+                Some(DataType::Decimal128(_, _)) => (
+                    Some(Arc::new(Field::new(name, DataType::Float64, true))),
+                    true,
+                ),
+                Some(dt) => (Some(Arc::new(Field::new(name, dt.clone(), true))), false),
+                None => (None, false),
+            };
+            let mut options = build_get_options(variant_path.clone(), &extract_field);
+            if safe {
+                options = options.with_cast_options(datafusion::arrow::compute::CastOptions {
+                    safe: true,
+                    ..Default::default()
+                });
+            }
+            let extracted = variant_get(&variant_arr, options).map_err(|e| {
+                datafusion_common::DataFusionError::Execution(format!("{name}: {e}"))
+            })?;
+
+            let extracted = if !needs_post_cast
+                && extracted.null_count() == extracted.len()
+                && !extracted.is_empty()
+            {
+                if let Some(ref dt) = final_type
+                    && dt.is_integer()
+                {
+                    let bool_field = Some(Arc::new(Field::new(name, DataType::Boolean, true)));
+                    let bool_options = build_get_options(variant_path.clone(), &bool_field);
+                    let bool_result = variant_get(&variant_arr, bool_options).map_err(|e| {
+                        datafusion_common::DataFusionError::Execution(format!("{name}: {e}"))
+                    })?;
+                    if bool_result.null_count() < bool_result.len() {
+                        if safe {
+                            datafusion::arrow::compute::cast_with_options(
+                                &bool_result,
+                                dt,
+                                &datafusion::arrow::compute::CastOptions {
+                                    safe: true,
+                                    ..Default::default()
+                                },
+                            )?
+                        } else {
+                            datafusion::arrow::compute::cast(&bool_result, dt)?
+                        }
+                    } else {
+                        extracted
+                    }
+                } else {
+                    extracted
+                }
+            } else {
+                extracted
+            };
+
+            if needs_post_cast {
+                if let Some(ref dt) = final_type {
                     if safe {
                         datafusion::arrow::compute::cast_with_options(
-                            &bool_result,
+                            &extracted,
                             dt,
                             &datafusion::arrow::compute::CastOptions {
                                 safe: true,
@@ -340,58 +724,29 @@ fn invoke_variant_get(
                             },
                         )?
                     } else {
-                        datafusion::arrow::compute::cast(&bool_result, dt)?
+                        datafusion::arrow::compute::cast(&extracted, dt)?
                     }
                 } else {
-                    result
+                    extracted
                 }
-            } else {
-                result
-            }
-        } else {
-            result
-        }
-    } else {
-        result
-    };
-
-    // Post-cast for types parquet-variant can't extract directly
-    // Use safe cast for try_variant_get to return NULL instead of error
-    let result = if needs_post_cast {
-        if let Some(ref dt) = final_type {
-            if safe {
-                datafusion::arrow::compute::cast_with_options(
-                    &result,
-                    dt,
-                    &datafusion::arrow::compute::CastOptions {
-                        safe: true,
-                        ..Default::default()
-                    },
+            } else if type_str.is_none() {
+                datafusion::arrow::compute::cast(
+                    &extracted,
+                    &DataType::Struct(
+                        vec![
+                            Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, true),
+                            variant_metadata_field(DataType::Binary, false),
+                        ]
+                        .into(),
+                    ),
                 )?
             } else {
-                datafusion::arrow::compute::cast(&result, dt)?
+                extracted
             }
-        } else {
-            result
         }
-    } else if type_str.is_none() {
-        // 2-arg form: convert BinaryView→Binary for PySpark compatibility
-        datafusion::arrow::compute::cast(
-            &result,
-            &DataType::Struct(
-                vec![
-                    Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, true),
-                    variant_metadata_field(DataType::Binary, false),
-                ]
-                .into(),
-            ),
-        )?
-    } else {
-        result
     };
 
-    // If input was scalar, return scalar
-    if matches!(&args.args[0], ColumnarValue::Scalar(_)) {
+    if matches!(first_arg, ColumnarValue::Scalar(_)) {
         let scalar = ScalarValue::try_from_array(&result, 0)?;
         Ok(ColumnarValue::Scalar(scalar))
     } else {
@@ -399,17 +754,27 @@ fn invoke_variant_get(
     }
 }
 
+fn parse_requested_time_precision(type_str: Option<&str>, dt: &DataType) -> u8 {
+    if let Some(raw) = type_str {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if let Some(p_str) = trimmed
+            .strip_prefix("time(")
+            .and_then(|s| s.strip_suffix(')'))
+            && let Ok(p) = p_str.trim().parse::<u8>()
+        {
+            return p.min(9);
+        }
+    }
+    time_precision_for_data_type(dt).unwrap_or(6)
+}
+
 /// Spark-compatible `variant_get(variant, path, type)` / `try_variant_get` function.
-///
-/// Extracts a value from a Variant column at the given JSON path and casts it
-/// to the specified type. `try_variant_get` returns NULL instead of error on cast failure.
-///
-/// Reference: <https://spark.apache.org/docs/latest/api/sql/index.html#variant_get>
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct VariantGet {
     signature: Signature,
     safe: bool,
     timezone: Arc<str>,
+    timestamp_ntz: bool,
 }
 
 impl VariantGet {
@@ -418,7 +783,13 @@ impl VariantGet {
             signature: Signature::user_defined(Volatility::Immutable),
             safe,
             timezone,
+            timestamp_ntz: false,
         }
+    }
+
+    pub fn with_timestamp_ntz(mut self, timestamp_ntz: bool) -> Self {
+        self.timestamp_ntz = timestamp_ntz;
+        self
     }
 
     pub fn timezone(&self) -> &str {
@@ -427,6 +798,10 @@ impl VariantGet {
 
     pub fn safe(&self) -> bool {
         self.safe
+    }
+
+    pub fn timestamp_ntz(&self) -> bool {
+        self.timestamp_ntz
     }
 }
 
@@ -450,7 +825,7 @@ impl ScalarUDFImpl for VariantGet {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        return_field_for_variant_get(self.name(), &args)
+        return_field_for_variant_get(self.name(), &args, self.timestamp_ntz)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
@@ -461,30 +836,26 @@ impl ScalarUDFImpl for VariantGet {
                 arg_types.len(),
             ));
         }
-        // arg[0]: variant (struct), arg[1]: path (string), arg[2]: type (string, optional)
-        let mut result = vec![arg_types[0].clone()];
-        // Coerce path to Utf8
-        result.push(match &arg_types[1] {
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => arg_types[1].clone(),
+        let Some(arg0) = arg_types.first() else {
+            return Err(invalid_arg_count_exec_err(self.name(), (2, 3), 0));
+        };
+        let Some(arg1) = arg_types.get(1) else {
+            return Err(invalid_arg_count_exec_err(self.name(), (2, 3), 1));
+        };
+        let mut result = vec![arg0.clone()];
+        result.push(match unwrap_dictionary_and_ree(arg1) {
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
             DataType::Null => DataType::Utf8,
             _ => {
-                return Err(unsupported_data_type_exec_err(
-                    self.name(),
-                    "string",
-                    &arg_types[1],
-                ));
+                return Err(unsupported_data_type_exec_err(self.name(), "string", arg1));
             }
         });
-        if arg_types.len() == 3 {
-            result.push(match &arg_types[2] {
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => arg_types[2].clone(),
+        if let Some(arg2) = arg_types.get(2) {
+            result.push(match unwrap_dictionary_and_ree(arg2) {
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
                 DataType::Null => DataType::Utf8,
                 _ => {
-                    return Err(unsupported_data_type_exec_err(
-                        self.name(),
-                        "string",
-                        &arg_types[2],
-                    ));
+                    return Err(unsupported_data_type_exec_err(self.name(), "string", arg2));
                 }
             });
         }
@@ -492,20 +863,24 @@ impl ScalarUDFImpl for VariantGet {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        invoke_variant_get(args, self.name(), self.safe, &self.timezone)
+        invoke_variant_get(
+            args,
+            self.name(),
+            self.safe,
+            &self.timezone,
+            self.timestamp_ntz,
+        )
     }
 }
 
-/// Converts Spark type strings to Arrow DataType.
-///
-/// Supports Spark-compatible names first, then falls back to Arrow's `DataType::parse()`
-/// for full type coverage (e.g. `"Int64"`, `"Decimal128(10,2)"`).
-fn spark_type_to_arrow(raw: &str) -> Result<DataType> {
+fn spark_type_to_arrow(raw: &str, timestamp_ntz: bool) -> Result<DataType> {
     let lower = raw.to_lowercase();
     let trimmed = lower.trim();
 
-    // Handle parameterized types: decimal(p,s)
-    if let Some(params) = trimmed.strip_circumfix("decimal(", ')') {
+    if let Some(params) = trimmed
+        .strip_prefix("decimal(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
         let parts: Vec<&str> = params.split(',').map(|s| s.trim()).collect();
         return match parts.as_slice() {
             [p, s] => {
@@ -530,7 +905,25 @@ fn spark_type_to_arrow(raw: &str) -> Result<DataType> {
         };
     }
 
-    // Spark-compatible type names
+    if let Some(p_str) = trimmed
+        .strip_prefix("time(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let precision = p_str.trim().parse::<u8>().map_err(|_| {
+            generic_exec_err(
+                "spark_type_to_arrow",
+                &format!("invalid time precision: '{p_str}'"),
+            )
+        })?;
+        if precision > 9 {
+            return Err(generic_exec_err(
+                "spark_type_to_arrow",
+                &format!("invalid time precision: '{precision}' (must be 0..=9)"),
+            ));
+        }
+        return Ok(time_data_type_for_precision(precision));
+    }
+
     match trimmed {
         "boolean" => return Ok(DataType::Boolean),
         "byte" | "tinyint" => return Ok(DataType::Int8),
@@ -543,15 +936,27 @@ fn spark_type_to_arrow(raw: &str) -> Result<DataType> {
         "string" => return Ok(DataType::Utf8),
         "binary" => return Ok(DataType::Binary),
         "date" => return Ok(DataType::Date32),
-        "timestamp" | "timestamp_ntz" => {
+        "time" => return Ok(DataType::Time64(TimeUnit::Microsecond)),
+        "timestamp" => {
+            let tz = (!timestamp_ntz).then(|| Arc::from("UTC"));
+            return Ok(DataType::Timestamp(TimeUnit::Microsecond, tz));
+        }
+        "timestamp_ltz" => {
+            return Ok(DataType::Timestamp(
+                TimeUnit::Microsecond,
+                Some(Arc::from("UTC")),
+            ));
+        }
+        "timestamp_ntz" => {
             return Ok(DataType::Timestamp(TimeUnit::Microsecond, None));
         }
         _ => {}
     }
 
-    // Fallback to Arrow's DataType::parse() for full type coverage.
-    // Use original (non-lowercased) string since Arrow type names are case-sensitive.
     match raw.trim().parse::<DataType>() {
+        Ok(DataType::Timestamp(unit, Some(_))) => {
+            Ok(DataType::Timestamp(unit, Some(Arc::from("UTC"))))
+        }
         Ok(data_type) => Ok(data_type),
         Err(ArrowError::ParseError(e)) => Err(exec_datafusion_err!("{e}")),
         Err(e) => Err(arrow_datafusion_err!(e)),

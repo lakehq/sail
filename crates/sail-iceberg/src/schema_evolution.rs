@@ -35,6 +35,15 @@ impl SchemaEvolver {
         input_schema: &ArrowSchema,
         mode: Option<SchemaMode>,
     ) -> Result<SchemaEvolutionOutcome> {
+        Self::evolve_with_session_utc(table_meta, input_schema, mode, true)
+    }
+
+    pub fn evolve_with_session_utc(
+        table_meta: &TableMetadata,
+        input_schema: &ArrowSchema,
+        mode: Option<SchemaMode>,
+        session_is_utc: bool,
+    ) -> Result<SchemaEvolutionOutcome> {
         use crate::datasource::type_converter::iceberg_schema_to_arrow;
 
         let current_schema = table_meta.current_schema().cloned().ok_or_else(|| {
@@ -42,15 +51,23 @@ impl SchemaEvolver {
         })?;
 
         match mode {
-            Some(SchemaMode::Merge) => {
-                Self::merge_schema(table_meta, &current_schema, input_schema)
-            }
+            Some(SchemaMode::Merge) => Self::merge_schema_with_session_utc(
+                table_meta,
+                &current_schema,
+                input_schema,
+                session_is_utc,
+            ),
             Some(SchemaMode::Overwrite) => {
                 Self::overwrite_schema(table_meta, &current_schema, input_schema)
             }
             None => {
                 let arrow_schema = Arc::new(iceberg_schema_to_arrow(&current_schema)?);
-                Self::validate_exact_schema(arrow_schema.as_ref(), &current_schema, input_schema)?;
+                Self::validate_exact_schema_with_session_utc(
+                    arrow_schema.as_ref(),
+                    &current_schema,
+                    input_schema,
+                    session_is_utc,
+                )?;
                 Ok(SchemaEvolutionOutcome {
                     iceberg_schema: current_schema,
                     arrow_schema,
@@ -60,10 +77,24 @@ impl SchemaEvolver {
         }
     }
 
-    fn validate_exact_schema(
+    pub fn validate_exact_schema(
         table_schema: &ArrowSchema,
         iceberg_schema: &IcebergSchema,
         input_schema: &ArrowSchema,
+    ) -> Result<()> {
+        Self::validate_exact_schema_with_session_utc(
+            table_schema,
+            iceberg_schema,
+            input_schema,
+            true,
+        )
+    }
+
+    fn validate_exact_schema_with_session_utc(
+        table_schema: &ArrowSchema,
+        iceberg_schema: &IcebergSchema,
+        input_schema: &ArrowSchema,
+        session_is_utc: bool,
     ) -> Result<()> {
         for field in input_schema.fields() {
             let table_field = table_schema.field_with_name(field.name()).map_err(|_| {
@@ -72,7 +103,12 @@ impl SchemaEvolver {
                     field.name()
                 ))
             })?;
-            if !Self::write_type_compatible(table_field, field, iceberg_schema) {
+            if !Self::write_type_compatible_with_session_utc(
+                table_field,
+                field,
+                iceberg_schema,
+                session_is_utc,
+            ) {
                 return Err(DataFusionError::Plan(format!(
                     "Column '{}' has type {:?} in the table but {:?} in the input data. Set mergeSchema=true to allow schema evolution or overwriteSchema=true to replace the schema.",
                     field.name(),
@@ -103,7 +139,12 @@ impl SchemaEvolver {
         Ok(())
     }
 
-    fn write_type_compatible(table: &Field, input: &Field, iceberg: &IcebergSchema) -> bool {
+    fn write_type_compatible_with_session_utc(
+        table: &Field,
+        input: &Field,
+        iceberg: &IcebergSchema,
+        session_is_utc: bool,
+    ) -> bool {
         match (table.data_type(), input.data_type()) {
             (DataType::Struct(target), DataType::Struct(source)) => {
                 source.iter().all(|field| {
@@ -112,7 +153,12 @@ impl SchemaEvolver {
                         .any(|candidate| candidate.name() == field.name())
                 }) && target.iter().all(|field| {
                     match source.iter().find(|source| source.name() == field.name()) {
-                        Some(source) => Self::write_type_compatible(field, source, iceberg),
+                        Some(source) => Self::write_type_compatible_with_session_utc(
+                            field,
+                            source,
+                            iceberg,
+                            session_is_utc,
+                        ),
                         None => {
                             field.is_nullable()
                                 || crate::datasource::type_converter::iceberg_field_id(field)
@@ -131,25 +177,54 @@ impl SchemaEvolver {
             (
                 DataType::List(target) | DataType::LargeList(target),
                 DataType::List(source) | DataType::LargeList(source),
-            ) => Self::write_type_compatible(target, source, iceberg),
+            ) => Self::write_type_compatible_with_session_utc(
+                target,
+                source,
+                iceberg,
+                session_is_utc,
+            ),
             (DataType::Map(target, _), DataType::Map(source, _)) => {
-                Self::write_type_compatible(target, source, iceberg)
+                Self::write_type_compatible_with_session_utc(
+                    target,
+                    source,
+                    iceberg,
+                    session_is_utc,
+                )
             }
             _ => {
-                Self::field_types_equivalent(table.data_type(), input.data_type())
-                    || Self::is_safe_write_cast(table.data_type(), input.data_type())
+                Self::field_types_equivalent_with_session_utc(
+                    table.data_type(),
+                    input.data_type(),
+                    session_is_utc,
+                ) || Self::is_safe_write_cast(table.data_type(), input.data_type())
             }
         }
     }
 
-    fn field_types_compatible(table_field: &Field, input_field: &Field) -> bool {
+    fn field_types_compatible_with_session_utc(
+        table_field: &Field,
+        input_field: &Field,
+        session_is_utc: bool,
+    ) -> bool {
         variant_storage_types_equivalent(table_field.data_type(), input_field.data_type())
-            || Self::field_types_equivalent(table_field.data_type(), input_field.data_type())
+            || Self::field_types_equivalent_with_session_utc(
+                table_field.data_type(),
+                input_field.data_type(),
+                session_is_utc,
+            )
             || Self::is_allowed_type_promotion(table_field.data_type(), input_field.data_type())
             || Self::is_safe_write_cast(table_field.data_type(), input_field.data_type())
     }
 
-    fn field_types_equivalent(table_type: &DataType, input_type: &DataType) -> bool {
+    pub fn field_types_equivalent(table_type: &DataType, input_type: &DataType) -> bool {
+        Self::field_types_equivalent_with_session_utc(table_type, input_type, true)
+    }
+
+    fn field_types_equivalent_with_session_utc(
+        table_type: &DataType,
+        input_type: &DataType,
+        session_is_utc: bool,
+    ) -> bool {
         if table_type == input_type {
             return true;
         }
@@ -166,8 +241,8 @@ impl SchemaEvolver {
                 DataType::Timestamp(table_unit, table_tz),
                 DataType::Timestamp(input_unit, input_tz)
             ) if table_unit == input_unit
-                && Self::timestamp_timezone_compatible(table_tz, input_tz)
-        ) || Self::nested_types_equivalent(table_type, input_type)
+                && Self::timestamp_timezone_compatible(table_tz, input_tz, session_is_utc)
+        ) || Self::nested_types_equivalent_with_session_utc(table_type, input_type, session_is_utc)
     }
 
     fn field_has_default(field: &NestedField) -> bool {
@@ -244,7 +319,11 @@ impl SchemaEvolver {
         }
     }
 
-    fn nested_types_equivalent(table_type: &DataType, input_type: &DataType) -> bool {
+    fn nested_types_equivalent_with_session_utc(
+        table_type: &DataType,
+        input_type: &DataType,
+        session_is_utc: bool,
+    ) -> bool {
         if table_type == input_type {
             return true;
         }
@@ -256,7 +335,7 @@ impl SchemaEvolver {
             DataType::Timestamp(input_unit, input_tz),
         ) = (table_type, input_type)
             && table_unit == input_unit
-            && Self::timestamp_timezone_compatible(table_tz, input_tz)
+            && Self::timestamp_timezone_compatible(table_tz, input_tz, session_is_utc)
         {
             return true;
         }
@@ -267,7 +346,11 @@ impl SchemaEvolver {
                 }
                 table_fields.iter().zip(input_fields.iter()).all(|(t, i)| {
                     t.name() == i.name()
-                        && Self::nested_types_equivalent(t.data_type(), i.data_type())
+                        && Self::nested_types_equivalent_with_session_utc(
+                            t.data_type(),
+                            i.data_type(),
+                            session_is_utc,
+                        )
                 })
             }
             (
@@ -279,7 +362,11 @@ impl SchemaEvolver {
                 | DataType::ListView(input_child)
                 | DataType::LargeList(input_child)
                 | DataType::LargeListView(input_child),
-            ) => Self::nested_types_equivalent(table_child.data_type(), input_child.data_type()),
+            ) => Self::nested_types_equivalent_with_session_utc(
+                table_child.data_type(),
+                input_child.data_type(),
+                session_is_utc,
+            ),
             (
                 DataType::Map(table_entries, table_sorted),
                 DataType::Map(input_entries, input_sorted),
@@ -295,7 +382,11 @@ impl SchemaEvolver {
                     }
                     table_fields.iter().zip(input_fields.iter()).all(|(t, i)| {
                         t.name() == i.name()
-                            && Self::nested_types_equivalent(t.data_type(), i.data_type())
+                            && Self::nested_types_equivalent_with_session_utc(
+                                t.data_type(),
+                                i.data_type(),
+                                session_is_utc,
+                            )
                     })
                 } else {
                     false
@@ -308,11 +399,12 @@ impl SchemaEvolver {
     fn timestamp_timezone_compatible(
         table_tz: &Option<std::sync::Arc<str>>,
         input_tz: &Option<std::sync::Arc<str>>,
+        session_is_utc: bool,
     ) -> bool {
         match (table_tz.as_deref(), input_tz.as_deref()) {
             (None, None) => true,
             (Some(a), Some(b)) => Self::tz_alias_eq(a, b),
-            (None, Some(tz)) | (Some(tz), None) => Self::is_utc_alias(tz),
+            (None, Some(tz)) | (Some(tz), None) => session_is_utc && Self::is_utc_alias(tz),
         }
     }
 
@@ -326,10 +418,19 @@ impl SchemaEvolver {
             .any(|alias| alias.eq_ignore_ascii_case(tz.trim()))
     }
 
-    fn merge_schema(
+    pub fn merge_schema(
         table_meta: &TableMetadata,
         current_schema: &IcebergSchema,
         input_schema: &ArrowSchema,
+    ) -> Result<SchemaEvolutionOutcome> {
+        Self::merge_schema_with_session_utc(table_meta, current_schema, input_schema, true)
+    }
+
+    fn merge_schema_with_session_utc(
+        table_meta: &TableMetadata,
+        current_schema: &IcebergSchema,
+        input_schema: &ArrowSchema,
+        session_is_utc: bool,
     ) -> Result<SchemaEvolutionOutcome> {
         use crate::datasource::type_converter::iceberg_schema_to_arrow;
 
@@ -343,8 +444,12 @@ impl SchemaEvolver {
             // FIXME: Consider implementing case-insensitive matching like SchemaUpdate in Iceberg.
             match input_schema.field_with_name(&existing.name) {
                 Ok(candidate) => {
-                    let (merged_field, field_changed) =
-                        Self::merge_field(existing.as_ref(), candidate, &mut next_field_id)?;
+                    let (merged_field, field_changed) = Self::merge_field_with_session_utc(
+                        existing.as_ref(),
+                        candidate,
+                        &mut next_field_id,
+                        session_is_utc,
+                    )?;
                     changed |= field_changed;
                     merged_fields.push(Arc::new(merged_field));
                 }
@@ -396,10 +501,11 @@ impl SchemaEvolver {
         })
     }
 
-    fn merge_field(
+    fn merge_field_with_session_utc(
         existing: &NestedField,
         input_field: &Field,
         next_field_id: &mut i32,
+        session_is_utc: bool,
     ) -> Result<(NestedField, bool)> {
         use crate::datasource::type_converter::{arrow_type_to_iceberg, iceberg_field_to_arrow};
 
@@ -413,8 +519,12 @@ impl SchemaEvolver {
 
         match (&*existing.field_type, input_field.data_type()) {
             (Type::Struct(existing_struct), DataType::Struct(input_fields)) => {
-                let (struct_type, changed) =
-                    Self::merge_struct(existing_struct, input_fields, next_field_id)?;
+                let (struct_type, changed) = Self::merge_struct_with_session_utc(
+                    existing_struct,
+                    input_fields,
+                    next_field_id,
+                    session_is_utc,
+                )?;
                 if changed {
                     updated.field_type = Box::new(Type::Struct(struct_type));
                 }
@@ -427,8 +537,12 @@ impl SchemaEvolver {
                 | DataType::LargeList(child)
                 | DataType::LargeListView(child),
             ) => {
-                let (element_field, element_changed) =
-                    Self::merge_field(existing_list.element_field.as_ref(), child, next_field_id)?;
+                let (element_field, element_changed) = Self::merge_field_with_session_utc(
+                    existing_list.element_field.as_ref(),
+                    child,
+                    next_field_id,
+                    session_is_utc,
+                )?;
                 if element_changed {
                     updated.field_type =
                         Box::new(Type::List(ListType::new(Arc::new(element_field))));
@@ -447,10 +561,11 @@ impl SchemaEvolver {
                         entry_fields.len()
                     )));
                 }
-                let (merged_key, key_changed) = Self::merge_field(
+                let (merged_key, key_changed) = Self::merge_field_with_session_utc(
                     existing_map.key_field.as_ref(),
                     &entry_fields[0],
                     next_field_id,
+                    session_is_utc,
                 )?;
                 if key_changed {
                     return Err(DataFusionError::Plan(
@@ -458,10 +573,11 @@ impl SchemaEvolver {
                             .to_string(),
                     ));
                 }
-                let (merged_value, value_changed) = Self::merge_field(
+                let (merged_value, value_changed) = Self::merge_field_with_session_utc(
                     existing_map.value_field.as_ref(),
                     &entry_fields[1],
                     next_field_id,
+                    session_is_utc,
                 )?;
                 if value_changed {
                     updated.field_type = Box::new(Type::Map(MapType::new(
@@ -473,7 +589,11 @@ impl SchemaEvolver {
             }
             _ => {
                 let existing_arrow = iceberg_field_to_arrow(existing)?;
-                if !Self::field_types_compatible(&existing_arrow, input_field) {
+                if !Self::field_types_compatible_with_session_utc(
+                    &existing_arrow,
+                    input_field,
+                    session_is_utc,
+                ) {
                     return Err(DataFusionError::Plan(format!(
                         "Column '{}' has type {:?} in the table but {:?} in the input data. Set mergeSchema=true to allow schema evolution or overwriteSchema=true to replace the schema.",
                         existing.name,
@@ -493,10 +613,11 @@ impl SchemaEvolver {
         }
     }
 
-    fn merge_struct(
+    fn merge_struct_with_session_utc(
         existing_struct: &StructType,
         input_fields: &[FieldRef],
         next_field_id: &mut i32,
+        session_is_utc: bool,
     ) -> Result<(StructType, bool)> {
         // FIXME: This lookup map is case-sensitive.
         let mut existing_pool: HashMap<String, Arc<NestedField>> = HashMap::new();
@@ -513,8 +634,12 @@ impl SchemaEvolver {
             match existing_pool.remove(input_field.name()) {
                 Some(existing_field) => {
                     // Field exists: perform recursive merge_field, preserving original ID
-                    let (merged_field, field_changed) =
-                        Self::merge_field(existing_field.as_ref(), input_field, next_field_id)?;
+                    let (merged_field, field_changed) = Self::merge_field_with_session_utc(
+                        existing_field.as_ref(),
+                        input_field,
+                        next_field_id,
+                        session_is_utc,
+                    )?;
                     changed |= field_changed;
                     merged_children.push(Arc::new(merged_field));
                 }

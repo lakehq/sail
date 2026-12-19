@@ -13,16 +13,17 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::arrow::temporal_conversions::{
     as_datetime, date32_to_datetime, date64_to_datetime,
 };
-use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::utils::datetime::{SparkZone, localize_with_fallback};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_sql_analyzer::parser::parse_timestamp;
 
+use crate::scalar::datetime::utils::exec::{StringColumnAccessor, scalar_string_value};
 use crate::scalar::datetime::utils::format::{
     DateTimeFormat, DateTimeFormatInput, TimePrecision, TimeZoneDisplay, TimestampKind,
 };
@@ -80,14 +81,18 @@ impl ScalarUDFImpl for DateFormat {
         // Sail parses string input internally and returns NULL on unparseable strings.
         // `from_unixtime` uses `DateFormat::new_nullable`, matching Spark's `FromUnixTime`
         // (`override def nullable: Boolean = true`).
+        let ts_leaf = unwrap_dictionary_and_ree(timestamp_field.data_type());
+        let fmt_leaf = unwrap_dictionary_and_ree(format_field.data_type());
         let nullable = self.nullable
             || matches!(
-                timestamp_field.data_type(),
+                ts_leaf,
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
             )
             || timestamp_field.is_nullable()
+            || unpacked_values_nullable(timestamp_field.data_type())
             || format_field.is_nullable()
-            || format_field.data_type().is_null();
+            || unpacked_values_nullable(format_field.data_type())
+            || fmt_leaf.is_null();
         Ok(Arc::new(Field::new(self.name(), DataType::Utf8, nullable)))
     }
 
@@ -99,7 +104,8 @@ impl ScalarUDFImpl for DateFormat {
         let (timestamp_arg, format_arg) = args.two()?;
 
         // Spark formats instants and parsed strings in the session time zone.
-        let timezone = match timestamp_arg.data_type() {
+        let ts_dt = timestamp_arg.data_type();
+        let timezone = match unwrap_dictionary_and_ree(&ts_dt) {
             DataType::Timestamp(_, Some(_))
             | DataType::Utf8
             | DataType::LargeUtf8
@@ -108,15 +114,21 @@ impl ScalarUDFImpl for DateFormat {
         };
 
         match (timestamp_arg, format_arg) {
-            (ColumnarValue::Array(array), ColumnarValue::Scalar(scalar)) => {
-                let format_str = match scalar.try_as_str().flatten() {
+            (ColumnarValue::Array(raw_array), ColumnarValue::Scalar(scalar)) => {
+                let format_str = match scalar_string_value(&scalar)? {
                     Some(s) => s,
-                    None => return Ok(null_string_array(array.len())),
+                    None => return Ok(null_string_array(raw_array.len())),
                 };
 
                 let format = DateTimeFormat::for_formatting(format_str)?;
+                let leaf = unwrap_dictionary_and_ree(raw_array.data_type()).clone();
+                let array = if &leaf != raw_array.data_type() && !leaf.is_string() {
+                    arrow::compute::cast(raw_array.as_ref(), &leaf)?
+                } else {
+                    raw_array
+                };
 
-                let result: StringArray = match array.data_type() {
+                let result: StringArray = match &leaf {
                     DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                         format_string_array_as_timestamp(&array, &self.session_timezone, &format)?
                     }
@@ -134,6 +146,9 @@ impl ScalarUDFImpl for DateFormat {
                     DataType::Timestamp(TimeUnit::Nanosecond, _) => {
                         format_timestamp_array_nanosecond(&array, timezone, &format)?
                     }
+                    DataType::Null => {
+                        return Ok(null_string_array(array.len()));
+                    }
                     _ => {
                         return exec_err!(
                             "spark_date_format: expected date or timestamp array, got {:?}",
@@ -145,17 +160,31 @@ impl ScalarUDFImpl for DateFormat {
                 Ok(ColumnarValue::Array(Arc::new(result)))
             }
             (ColumnarValue::Array(timestamp_array), ColumnarValue::Array(format_array)) => {
-                format_timestamp_array_dynamic(&timestamp_array, &format_array, timezone)
+                let leaf = unwrap_dictionary_and_ree(timestamp_array.data_type()).clone();
+                let unpacked_ts = if &leaf != timestamp_array.data_type() && !leaf.is_string() {
+                    arrow::compute::cast(timestamp_array.as_ref(), &leaf)?
+                } else if &leaf != timestamp_array.data_type() && leaf.is_string() {
+                    arrow::compute::cast(timestamp_array.as_ref(), &DataType::Utf8)?
+                } else {
+                    timestamp_array
+                };
+                format_timestamp_array_dynamic(&unpacked_ts, &format_array, timezone)
             }
             (ColumnarValue::Scalar(scalar), ColumnarValue::Scalar(format_scalar)) => {
-                let format_str = match format_scalar.try_as_str().flatten() {
+                let format_str = match scalar_string_value(&format_scalar)? {
                     Some(s) => s,
                     None => return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None))),
                 };
 
                 let format = DateTimeFormat::for_formatting(format_str)?;
+                let unpacked_scalar = match scalar {
+                    ScalarValue::Dictionary(_, inner) | ScalarValue::RunEndEncoded(_, _, inner) => {
+                        *inner
+                    }
+                    other => other,
+                };
 
-                let result = match scalar {
+                let result = match unpacked_scalar {
                     ScalarValue::Utf8(Some(value))
                     | ScalarValue::LargeUtf8(Some(value))
                     | ScalarValue::Utf8View(Some(value)) => {
@@ -195,10 +224,10 @@ impl ScalarUDFImpl for DateFormat {
                     | ScalarValue::Date64(None) => {
                         return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)));
                     }
-                    _ => {
+                    other => {
                         return exec_err!(
                             "spark_date_format: expected timestamp scalar, got {:?}",
-                            scalar
+                            other
                         );
                     }
                 };
@@ -253,53 +282,17 @@ fn parse_string_array_to_timestamp(
     array: &Arc<dyn datafusion::arrow::array::Array>,
     timezone: &str,
 ) -> Result<TimestampMicrosecondArray> {
-    let mut builder = TimestampMicrosecondArray::builder(array.len());
-
-    match array.data_type() {
-        DataType::Utf8 => {
-            let string_array = as_string_array(array)?;
-            for value in string_array.iter() {
-                match value {
-                    Some(v) => match parse_timestamp_string(v, timezone)? {
-                        Some(micros) => builder.append_value(micros),
-                        None => builder.append_null(),
-                    },
-                    None => builder.append_null(),
-                }
-            }
-        }
-        DataType::LargeUtf8 => {
-            let string_array = as_large_string_array(array)?;
-            for value in string_array.iter() {
-                match value {
-                    Some(v) => match parse_timestamp_string(v, timezone)? {
-                        Some(micros) => builder.append_value(micros),
-                        None => builder.append_null(),
-                    },
-                    None => builder.append_null(),
-                }
-            }
-        }
-        DataType::Utf8View => {
-            let string_array = as_string_view_array(array)?;
-            for value in string_array.iter() {
-                match value {
-                    Some(v) => match parse_timestamp_string(v, timezone)? {
-                        Some(micros) => builder.append_value(micros),
-                        None => builder.append_null(),
-                    },
-                    None => builder.append_null(),
-                }
-            }
-        }
-        _ => {
-            return exec_err!(
-                "parse_string_array_to_timestamp: expected string array, got {:?}",
-                array.data_type()
-            );
+    let accessor = StringColumnAccessor::try_new(array.as_ref())?;
+    let mut builder = TimestampMicrosecondArray::builder(accessor.len());
+    for i in 0..accessor.len() {
+        match accessor.value_at(i) {
+            Some(v) => match parse_timestamp_string(v, timezone)? {
+                Some(micros) => builder.append_value(micros),
+                None => builder.append_null(),
+            },
+            None => builder.append_null(),
         }
     }
-
     Ok(builder.finish())
 }
 
@@ -325,22 +318,14 @@ fn format_timestamp_array_dynamic(
             "spark_date_format: timestamp and format arrays must have the same length"
         );
     }
+    let fmt_accessor = StringColumnAccessor::try_new(format_array.as_ref())?;
     let mut cache = HashMap::<String, DateTimeFormat>::new();
-    let result = match format_array.data_type() {
-        DataType::Utf8 => {
-            let formats = as_string_array(format_array)?;
-            format_timestamp_array_with_formats(timestamp_array, formats.iter(), tz, &mut cache)?
-        }
-        DataType::LargeUtf8 => {
-            let formats = as_large_string_array(format_array)?;
-            format_timestamp_array_with_formats(timestamp_array, formats.iter(), tz, &mut cache)?
-        }
-        DataType::Utf8View => {
-            let formats = as_string_view_array(format_array)?;
-            format_timestamp_array_with_formats(timestamp_array, formats.iter(), tz, &mut cache)?
-        }
-        _ => return exec_err!("spark_date_format: expected string array for format argument"),
-    };
+    let result = format_timestamp_array_with_formats(
+        timestamp_array,
+        (0..fmt_accessor.len()).map(|i| fmt_accessor.value_at(i)),
+        tz,
+        &mut cache,
+    )?;
     Ok(ColumnarValue::Array(Arc::new(result)))
 }
 
