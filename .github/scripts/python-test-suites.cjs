@@ -4,8 +4,10 @@ const path = require("node:path");
 const CHECKLIST_MARKER = "<!-- python-test-selection -->";
 const OPT_IN_SUITES = new Set(["slow", "tpch", "tpcds"]);
 
-function resolveSuiteChoices(suites, event, overrides) {
-  if (!["pull_request", "push", "schedule"].includes(event)) {
+function resolveSuiteChoices(suites, event, overrides, { full = false } = {}) {
+  if (
+    !["pull_request", "push", "schedule", "workflow_dispatch"].includes(event)
+  ) {
     throw new Error(`Unsupported Python test event: ${event}`);
   }
   return suites
@@ -15,6 +17,7 @@ function resolveSuiteChoices(suites, event, overrides) {
       }
       return (
         event === "schedule" ||
+        (event !== "pull_request" && full) ||
         (!OPT_IN_SUITES.has(name) && !name.startsWith("integration-"))
       );
     })
@@ -133,6 +136,7 @@ function renderSuiteChecklist(suites, run, selectedSuites) {
 async function preparePythonTestSuites({
   github,
   context,
+  full = false,
   inventoryPath,
   reportPath,
 }) {
@@ -140,7 +144,9 @@ async function preparePythonTestSuites({
     JSON.parse(fs.readFileSync(inventoryPath, "utf8")),
   );
   const overrides = await readSuiteChoices({ github, context });
-  const choices = resolveSuiteChoices(suites, context.eventName, overrides);
+  const choices = resolveSuiteChoices(suites, context.eventName, overrides, {
+    full,
+  });
   writeSuiteReport({ context, suites, choices, reportPath });
   return choices;
 }

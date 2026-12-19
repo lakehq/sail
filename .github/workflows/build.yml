@@ -3,6 +3,20 @@ name: Build
 on:
   schedule:
     - cron: "30 23 * * *"
+  workflow_dispatch:
+    inputs:
+      full_python_tests:
+        description: "Run all Python test suites (including slow, tpch, tpcds, and integration-*)"
+        type: boolean
+        default: true
+      run_spark_tests:
+        description: "Run Spark tests"
+        type: boolean
+        default: false
+      run_ibis_tests:
+        description: "Run Ibis tests"
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -22,12 +36,28 @@ jobs:
       actions: read
       pull-requests: read
     outputs:
-      build_package: ${{ github.event_name == 'schedule' || github.event_name == 'push' || steps.filter.outputs.package == 'true' || steps.baseline-workflow.outputs.workflow_run_id == '' }}
+      build_package: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'push' || steps.filter.outputs.package == 'true' || steps.baseline-workflow.outputs.workflow_run_id == '' }}
       baseline_run_id: ${{ steps.baseline-workflow.outputs.workflow_run_id }}
-      run_spark_tests: ${{ ((github.event_name == 'pull_request' && (github.event.action == 'opened' || steps.message.outputs.run_spark_tests == 'true' || steps.label.outputs.run_spark_tests == 'true')) || github.event_name == 'push') && 'true' || 'false' }}
-      run_ibis_tests: ${{ ((github.event_name == 'pull_request' && (github.event.action == 'opened' || steps.message.outputs.run_ibis_tests == 'true' || steps.label.outputs.run_ibis_tests == 'true')) || github.event_name == 'push') && 'true' || 'false' }}
+      full_python_tests: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_python_tests) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.periodic.outputs.full_python_tests == 'true')) && 'true' || 'false' }}
+      run_spark_tests: ${{ ((github.event_name == 'pull_request' && (github.event.action == 'opened' || steps.message.outputs.run_spark_tests == 'true' || steps.label.outputs.run_spark_tests == 'true')) || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_spark_tests)) && 'true' || 'false' }}
+      run_ibis_tests: ${{ ((github.event_name == 'pull_request' && (github.event.action == 'opened' || steps.message.outputs.run_ibis_tests == 'true' || steps.label.outputs.run_ibis_tests == 'true')) || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_ibis_tests)) && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '1' }}
+          filter: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'blob:none' || '' }}
+
+      - name: Check periodic full Python tests
+        id: periodic
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: |
+          count="$(git rev-list --count --first-parent HEAD)"
+          echo "Main branch first-parent commit count: ${count}"
+          if (( count % 5 == 0 )); then
+            echo "full_python_tests=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "full_python_tests=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: dorny/paths-filter@v4
         id: filter
@@ -96,7 +126,7 @@ jobs:
       matrix: ${{ steps.versions.outputs.matrix }}
       versions: ${{ steps.versions.outputs.versions }}
       choices: ${{ steps.choices.outputs.choices }}
-      partial: ${{ github.event_name != 'schedule' }}
+      partial: ${{ needs.setup.outputs.full_python_tests != 'true' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -142,6 +172,7 @@ jobs:
             const choices = await preparePythonTestSuites({
               github,
               context,
+              full: ${{ needs.setup.outputs.full_python_tests == 'true' }},
               inventoryPath: '/tmp/python-test-suites.json',
               reportPath: '/tmp/python-test-selection-report/report.md',
             });
