@@ -11,6 +11,7 @@ use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
 };
 use sail_common::spec;
+use sail_common::utils::string::{spark_case_insensitive_name_eq, spark_case_insensitive_name_key};
 use sail_common_datafusion::catalog::delta::is_delta_coordinated_property;
 use sail_common_datafusion::catalog::display::is_user_table_property;
 use sail_common_datafusion::catalog::{
@@ -972,36 +973,81 @@ impl PlanResolver<'_> {
         Ok((location, Some(reservation)))
     }
 
-    fn resolve_declared_table_column(
+    fn find_unique_named<'a, T>(
         &self,
+        items: &'a [T],
+        name_of: impl Fn(&T) -> &str,
+        target: &str,
         clause: &str,
-        name: &str,
-        columns: &[CreateTableColumnOptions],
-    ) -> PlanResult<String> {
-        if columns.is_empty() {
-            return Ok(name.to_string());
-        }
-        let mut exact = columns.iter().filter(|c| c.name == name);
+        full_name: &str,
+    ) -> PlanResult<Option<&'a T>> {
+        let mut exact = items.iter().filter(|item| name_of(item) == target);
         match (exact.next(), exact.next()) {
-            (Some(column), None) => return Ok(column.name.clone()),
+            (Some(item), None) => return Ok(Some(item)),
             (Some(_), Some(_)) => {
                 return Err(PlanError::analysis(format!(
-                    "ambiguous {clause} column: {name}"
+                    "ambiguous {clause} column: {full_name}"
                 )));
             }
             (None, _) => {}
         }
         if !self.config.case_sensitive {
-            let mut matches = columns.iter().filter(|c| c.name.eq_ignore_ascii_case(name));
+            let mut matches = items
+                .iter()
+                .filter(|item| spark_case_insensitive_name_eq(name_of(item), target));
             return match (matches.next(), matches.next()) {
-                (Some(column), None) => Ok(column.name.clone()),
+                (Some(item), None) => Ok(Some(item)),
                 (Some(_), Some(_)) => Err(PlanError::analysis(format!(
-                    "ambiguous {clause} column: {name}"
+                    "ambiguous {clause} column: {full_name}"
                 ))),
-                (None, _) => Err(PlanError::analysis(format!(
-                    "{clause} column not found: {name}"
-                ))),
+                (None, _) => Ok(None),
             };
+        }
+        Ok(None)
+    }
+
+    fn resolve_declared_table_column(
+        &self,
+        clause: &str,
+        name: &str,
+        columns: &[CreateTableColumnOptions],
+        allow_nested: bool,
+    ) -> PlanResult<String> {
+        if columns.is_empty() {
+            return Ok(name.to_string());
+        }
+        if let Some(column) = self.find_unique_named(columns, |c| &c.name, name, clause, name)? {
+            return Ok(column.name.clone());
+        }
+        // Support nested struct field paths (e.g. `PARTITIONED BY (s.part)` in Iceberg),
+        // where `resolve_partition_by_expression` encodes multi-part references as dot-joined.
+        if allow_nested && name.contains('.') {
+            let segments: Vec<&str> = name.split('.').collect();
+            if let Some(root_col) =
+                self.find_unique_named(columns, |c| &c.name, segments[0], clause, name)?
+            {
+                let mut resolved_segments = Vec::with_capacity(segments.len());
+                resolved_segments.push(root_col.name.clone());
+                let mut current_type = &root_col.data_type;
+                let mut matched_all = true;
+                for &seg in &segments[1..] {
+                    let DataType::Struct(fields) = current_type else {
+                        matched_all = false;
+                        break;
+                    };
+                    let Some(field) =
+                        self.find_unique_named(fields, |f| f.name(), seg, clause, name)?
+                    else {
+                        matched_all = false;
+                        break;
+                    };
+                    resolved_segments.push(field.name().clone());
+                    current_type = field.data_type();
+                }
+                if matched_all {
+                    return Ok(resolved_segments.join("."));
+                }
+            }
         }
         Err(PlanError::analysis(format!(
             "{clause} column not found: {name}"
@@ -1012,7 +1058,7 @@ impl PlanResolver<'_> {
         if self.config.case_sensitive {
             name.to_string()
         } else {
-            name.to_ascii_lowercase()
+            spark_case_insensitive_name_key(name)
         }
     }
 
@@ -1032,31 +1078,19 @@ impl PlanResolver<'_> {
                         "PARTITIONED BY",
                         &field.column,
                         columns,
+                        true,
                     )?;
                     field
                 }
                 spec::PartitionColumn::Definition(column) => {
                     let resolved = self.resolve_table_columns(vec![column], state)?.one()?;
-                    let existing =
-                        if let Some(exact) = columns.iter().find(|c| c.name == resolved.name) {
-                            Some(exact)
-                        } else if !self.config.case_sensitive {
-                            let mut matches = columns
-                                .iter()
-                                .filter(|c| c.name.eq_ignore_ascii_case(&resolved.name));
-                            match (matches.next(), matches.next()) {
-                                (Some(col), None) => Some(col),
-                                (Some(_), Some(_)) => {
-                                    return Err(PlanError::analysis(format!(
-                                        "ambiguous PARTITIONED BY column: {}",
-                                        resolved.name
-                                    )));
-                                }
-                                (None, _) => None,
-                            }
-                        } else {
-                            None
-                        };
+                    let existing = self.find_unique_named(
+                        columns,
+                        |c| &c.name,
+                        &resolved.name,
+                        "PARTITIONED BY",
+                        &resolved.name,
+                    )?;
                     let column_name = if let Some(existing) = existing {
                         if existing.data_type != resolved.data_type {
                             return Err(PlanError::invalid(format!(
@@ -1235,14 +1269,16 @@ impl PlanResolver<'_> {
                         let name: Vec<String> = name.into();
                         let raw = name.one()?;
                         let resolved =
-                            self.resolve_declared_table_column("SORTED BY", &raw, columns)?;
+                            self.resolve_declared_table_column("SORTED BY", &raw, columns, false)?;
                         let key = format!("col:{}", self.layout_column_dedup_key(&resolved));
                         (resolved, key)
                     }
                     spec::Expr::UnresolvedFunction(function) => {
                         resolve_catalog_sort_transform_function(
                             function,
-                            |col| self.resolve_declared_table_column("SORTED BY", col, columns),
+                            |col| {
+                                self.resolve_declared_table_column("SORTED BY", col, columns, false)
+                            },
                             |col| self.layout_column_dedup_key(col),
                         )?
                     }
@@ -1294,8 +1330,12 @@ impl PlanResolver<'_> {
                     .into_iter()
                     .map(|col| {
                         let raw: String = col.into();
-                        let resolved =
-                            self.resolve_declared_table_column("CLUSTERED BY", &raw, columns)?;
+                        let resolved = self.resolve_declared_table_column(
+                            "CLUSTERED BY",
+                            &raw,
+                            columns,
+                            false,
+                        )?;
                         if !seen.insert(self.layout_column_dedup_key(&resolved)) {
                             return Err(PlanError::analysis(format!(
                                 "duplicate CLUSTERED BY column: {resolved}"
@@ -1703,15 +1743,79 @@ mod tests {
         // Exact match wins
         assert_eq!(
             resolver
-                .resolve_declared_table_column("PARTITIONED BY", "id", &cols)
+                .resolve_declared_table_column("PARTITIONED BY", "id", &cols, false)
                 .unwrap(),
             "id"
         );
         // Non-exact match against two case-variants is ambiguous
         let err = resolver
-            .resolve_declared_table_column("PARTITIONED BY", "ID", &cols)
+            .resolve_declared_table_column("PARTITIONED BY", "ID", &cols, false)
             .unwrap_err();
         assert!(err.to_string().contains("ambiguous PARTITIONED BY column"));
+    }
+
+    #[test]
+    fn resolve_declared_column_supports_spark_unicode_case_folding_and_nested_struct_paths() {
+        use datafusion::arrow::datatypes::{Field, Fields};
+
+        let ctx = SessionContext::new();
+        let resolver = make_resolver(&ctx, false);
+
+        // Greek final sigma (`ςdate` -> `ΣDate`) and JDK 17 Vithkuqi distinct columns.
+        let unicode_cols = vec![make_col("ΣDate"), make_col("𐕰Date"), make_col("𐖗Date")];
+        assert_eq!(
+            resolver
+                .resolve_declared_table_column("PARTITIONED BY", "ςdate", &unicode_cols, true)
+                .unwrap(),
+            "ΣDate"
+        );
+        assert_eq!(
+            resolver.layout_column_dedup_key("ςdate"),
+            resolver.layout_column_dedup_key("ΣDate")
+        );
+        // Case-insensitive lookup on lowercase Vithkuqi resolves uniquely to `𐖗Date`
+        // (distinct from `𐕰Date` under Spark's JDK 17 Unicode case folding).
+        assert_eq!(
+            resolver
+                .resolve_declared_table_column("PARTITIONED BY", "𐖗date", &unicode_cols, true)
+                .unwrap(),
+            "𐖗Date"
+        );
+
+        // Nested struct partition path (`s.part` and case-insensitive `S.PART`).
+        let mut struct_col = make_col("s");
+        struct_col.data_type = DataType::Struct(Fields::from(vec![Field::new(
+            "part",
+            DataType::Int32,
+            true,
+        )]));
+        let nested_cols = vec![make_col("id"), struct_col];
+        assert_eq!(
+            resolver
+                .resolve_declared_table_column("PARTITIONED BY", "s.part", &nested_cols, true)
+                .unwrap(),
+            "s.part"
+        );
+        assert_eq!(
+            resolver
+                .resolve_declared_table_column("PARTITIONED BY", "S.PART", &nested_cols, true)
+                .unwrap(),
+            "s.part"
+        );
+        // Non-nested clauses (e.g. CLUSTERED BY / SORTED BY) reject nested struct paths.
+        assert!(
+            resolver
+                .resolve_declared_table_column("CLUSTERED BY", "s.part", &nested_cols, false)
+                .is_err()
+        );
+        for invalid in ["s.missing", "id.part", "s.", ".part", "s..part"] {
+            assert!(
+                resolver
+                    .resolve_declared_table_column("PARTITIONED BY", invalid, &nested_cols, true)
+                    .is_err(),
+                "expected error for invalid path {invalid:?}"
+            );
+        }
     }
 
     #[test]
