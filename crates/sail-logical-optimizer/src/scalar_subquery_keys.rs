@@ -21,6 +21,7 @@ use datafusion_expr::{
 };
 use projection::project_with_keys;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
+use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzMode};
@@ -29,9 +30,12 @@ use sail_function::scalar::datetime::interval::{
     CalendarInterval, DayTimeInterval, YearMonthInterval,
 };
 use sail_function::scalar::datetime::time::Time;
-use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp::{NumericTimestampMode, Timestamp};
 use sail_function::scalar::datetime::timestamp_cast::{
     ContainerTemporalCast, TimestampUnitDownscale,
+};
+use sail_function::scalar::datetime::timestamp_numeric::{
+    TimeToNumeric, TimeToTimestamp, TimestampToNumeric,
 };
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
@@ -163,14 +167,26 @@ pub(crate) fn sail_cast_udf_null_on_error(function: &ScalarFunction) -> Option<b
     let inner = function.func.inner();
     if let Some(f) = inner.downcast_ref::<FloatToDecimal>() {
         Some(f.null_on_overflow())
+    } else if inner.is::<CastStringToInt32>() {
+        Some(true)
     } else if let Some(f) = inner.downcast_ref::<Timestamp>() {
-        Some(f.is_try() || f.null_on_overflow() || !f.ansi_mode())
+        Some(
+            f.is_try()
+                || f.null_on_overflow()
+                || !f.ansi_mode()
+                || f.numeric_mode() != NumericTimestampMode::Ansi,
+        )
     } else if inner.is::<TimestampUnitDownscale>()
+        || inner.is::<TimeToTimestamp>()
         || inner.is::<ToUtf8>()
         || inner.is::<ToLargeUtf8>()
         || inner.is::<ToUtf8View>()
     {
         Some(false)
+    } else if let Some(f) = inner.downcast_ref::<TimestampToNumeric>() {
+        Some(f.null_on_error())
+    } else if let Some(f) = inner.downcast_ref::<TimeToNumeric>() {
+        Some(f.null_on_error())
     } else if let Some(f) = inner.downcast_ref::<Date>() {
         Some(f.null_on_error() || f.null_on_overflow())
     } else if let Some(f) = inner.downcast_ref::<ConvertTz>() {

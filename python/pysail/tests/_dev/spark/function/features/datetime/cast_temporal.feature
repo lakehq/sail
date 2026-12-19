@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: Apache-2.0
+
+Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQL castAlias functions
+  Validates Milestone M3 temporal literal resolution, special datetime values,
+  Numeric <-> TIMESTAMP_LTZ / TIMESTAMP_NTZ rules across ANSI / Legacy / TRY_CAST,
+  TIME <-> Numeric / TIMESTAMP / STRING casts, SQL castAlias functions, and
+  STRING -> INTERVAL casts.
+
+  Rule: Special datetime literals and explicit offset / TIMESTAMP_NTZ interactions
+
+    Scenario Outline: Special literals resolve in session timezone <tz> under timestampType <ts_type>
+      Given config spark.sql.session.timeZone = <tz>
+      Given config spark.sql.timestampType = <ts_type>
+      When query
+        """
+        SELECT
+          unix_micros(TIMESTAMP 'epoch') AS ep_us,
+          DATE 'epoch' AS ep_date,
+          datediff(DATE 'tomorrow', DATE 'today') AS tom_minus_tod,
+          datediff(DATE 'today', DATE 'yesterday') AS tod_minus_yes,
+          typeof(TIMESTAMP 'today') AS today_type,
+          typeof(TIMESTAMP '2024-01-15 10:00:00+02:00') AS explicit_offset_type
+        """
+      Then query result
+        | ep_us | ep_date    | tom_minus_tod | tod_minus_yes | today_type   | explicit_offset_type |
+        | 0     | <ep_date>  | 1             | 1             | <today_type> | timestamp            |
+
+      Examples:
+        | tz                  | ts_type       | ep_date    | today_type    |
+        | UTC                 | TIMESTAMP_LTZ | 1970-01-01 | timestamp     |
+        | America/Los_Angeles | TIMESTAMP_LTZ | 1970-01-01 | timestamp     |
+        | Asia/Tokyo          | TIMESTAMP_NTZ | 1970-01-01 | timestamp_ntz |
+        | +05:30:45           | TIMESTAMP_NTZ | 1970-01-01 | timestamp_ntz |
+
+    Scenario: Trailing timezone on 'now' is not treated as a special value and fails timestamp parse
+      When query
+        """
+        SELECT CAST('now UTC' AS TIMESTAMP)
+        """
+      Then query error (?i)(CANNOT_PARSE_TIMESTAMP|CAST_INVALID_INPUT)
+
+    Scenario: TIMESTAMP_NTZ literal validates embedded timezone name before discarding offset
+      When query
+        """
+        SELECT TIMESTAMP_NTZ '2024-01-15 10:20:30 Not/AZone'
+        """
+      Then query error (?i)(INVALID_TYPED_LITERAL|CANNOT_PARSE_TIMESTAMP|INVALID_TIMEZONE)
+
+  Rule: TIME literal precisions and invalid TIME literal rejections
+
+    @spark-4.1
+    Scenario: TIME literals infer time(6) up to 6 fractional digits and time(9) for 9 fractional digits
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          TIME '00:00:00' AS t0,
+          TIME '14:30:45.123456' AS t6,
+          TIME '14:30:45.123456789' AS t9
+        """
+      Then query schema
+        """
+        root
+         |-- t0: time(6) (nullable = false)
+         |-- t6: time(6) (nullable = false)
+         |-- t9: time(9) (nullable = false)
+        """
+
+    @spark-4.1
+    Scenario Outline: Invalid TIME literal <lit> is rejected
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT TIME '<lit>'
+        """
+      Then query error <error>
+
+      Examples:
+        | lit                   | error                                           |
+        | 14:30:45.1234567891   | (?i)(INVALID_TIME_LITERAL_PRECISION\|precision) |
+        | 23:59:60              | (?i)(CANNOT_PARSE_TIME\|SecondOfMinute\|60)     |
+        | 24:00:00              | (?i)(CANNOT_PARSE_TIME\|HourOfDay\|24)          |
+
+  Rule: Numeric <-> TIMESTAMP_LTZ across ANSI, Legacy, and TRY_CAST, and TIMESTAMP_NTZ rejection
+
+    Scenario: Integer and Decimal -> TIMESTAMP_LTZ saturate or truncate consistently
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT
+          unix_micros(CAST(9223372036854775807L AS TIMESTAMP)) AS max_i64_sat,
+          unix_micros(CAST(-9223372036854775808L AS TIMESTAMP)) AS min_i64_sat,
+          unix_micros(TRY_CAST(9223372036854775807L AS TIMESTAMP)) AS try_max_i64_sat,
+          unix_micros(CAST(CAST(0.123456789 AS DECIMAL(10, 9)) AS TIMESTAMP)) AS dec_trunc
+        """
+      Then query result
+        | max_i64_sat         | min_i64_sat          | try_max_i64_sat     | dec_trunc |
+        | 9223372036854775807 | -9223372036854775808 | 9223372036854775807 | 123456    |
+
+    Scenario: Floating-point -> TIMESTAMP_LTZ differs between ANSI, Legacy, and TRY_CAST on overflow and NaN
+      Given config spark.sql.session.timeZone = UTC
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          unix_micros(CAST(1e30D AS TIMESTAMP)) AS legacy_pos_sat,
+          unix_micros(CAST(-1e30D AS TIMESTAMP)) AS legacy_neg_sat,
+          CAST(CAST('NaN' AS DOUBLE) AS TIMESTAMP) AS legacy_nan,
+          TRY_CAST(1e30D AS TIMESTAMP) AS try_pos_ovf,
+          TRY_CAST(CAST('Infinity' AS DOUBLE) AS TIMESTAMP) AS try_inf
+        """
+      Then query result
+        | legacy_pos_sat      | legacy_neg_sat       | legacy_nan | try_pos_ovf | try_inf |
+        | 9223372036854775807 | -9223372036854775808 | NULL       | NULL        | NULL    |
+
+    Scenario Outline: ANSI floating-point -> TIMESTAMP_LTZ fails on <case>
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT CAST(<expr> AS TIMESTAMP)
+        """
+      Then query error <error>
+
+      Examples:
+        | case            | expr                      | error                  |
+        | finite overflow | 1e30D                     | (?i)CAST_OVERFLOW      |
+        | NaN             | CAST('NaN' AS DOUBLE)     | (?i)CAST_INVALID_INPUT |
+
+    Scenario: TIMESTAMP_LTZ -> Numeric uses floorDiv pre-1970 and ROUND_HALF_UP for Decimal
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT
+          CAST(timestamp_micros(-1) AS BIGINT) AS pre_epoch_i64,
+          CAST(timestamp_micros(-1000001) AS INT) AS pre_epoch_i32,
+          TRY_CAST(timestamp_micros(9223372036854775807L) AS INT) AS try_narrow_ovf,
+          CAST(timestamp_micros(-1500000L) AS DECIMAL(10, 0)) AS dec_neg_half_up,
+          CAST(timestamp_micros(123456500L) AS DECIMAL(10, 3)) AS dec_pos_half_up,
+          TRY_CAST(timestamp_micros(123456789L) AS DECIMAL(4, 2)) AS try_dec_ovf
+        """
+      Then query result
+        | pre_epoch_i64 | pre_epoch_i32 | try_narrow_ovf | dec_neg_half_up | dec_pos_half_up | try_dec_ovf |
+        | -1            | -2            | NULL           | -2              | 123.457         | NULL        |
+
+    Scenario Outline: Numeric <-> TIMESTAMP_NTZ is rejected at analysis: <expr>
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT <expr>
+        """
+      Then query error (?i)(DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION|cannot cast)
+
+      Examples:
+        | expr                                                    |
+        | CAST(1 AS TIMESTAMP_NTZ)                                |
+        | TRY_CAST(1L AS TIMESTAMP_NTZ)                           |
+        | CAST(TIMESTAMP_NTZ '2024-01-01 00:00:00' AS BIGINT)     |
+        | TRY_CAST(TIMESTAMP_NTZ '2024-01-01 00:00:00' AS DOUBLE) |
+
+  Rule: TIME <-> Numeric, TIMESTAMP, and SQL castAlias functions
+
+    @spark-4.1
+    Scenario: TIME -> Integer and Decimal casts use whole seconds and ROUND_HALF_UP
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          CAST(TIME '14:30:45.987654' AS INT) AS i32_sec,
+          CAST(TIME '00:02:07' AS TINYINT) AS i8_ok,
+          TRY_CAST(TIME '01:00:00' AS TINYINT) AS i8_try_ovf,
+          CAST(TIME '14:30:45.123456789' AS DECIMAL(14, 6)) AS dec_6,
+          CAST(TIME '14:30:45.5' AS DECIMAL(8, 0)) AS dec_0,
+          TRY_CAST(TIME '14:30:45.5' AS DECIMAL(4, 2)) AS dec_try_ovf
+        """
+      Then query result
+        | i32_sec | i8_ok | i8_try_ovf | dec_6        | dec_0 | dec_try_ovf |
+        | 52245   | 127   | NULL       | 52245.123457 | 52246 | NULL        |
+
+    @spark-4.1
+    Scenario Outline: Unsupported TIME <-> Numeric cast <expr> is rejected at analysis
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT <expr>
+        """
+      Then query error (?i)(DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION|cannot cast)
+
+      Examples:
+        | expr                            |
+        | CAST(TIME '12:00:00' AS DOUBLE) |
+        | CAST(100 AS TIME)               |
+        | TRY_CAST(100L AS TIME)          |
+
+    @spark-4.1
+    Scenario: SQL castAlias functions route through session-timezone temporal cast semantics
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.session.timeZone = Asia/Shanghai
+      When query
+        """
+        SELECT
+          string(timestamp_micros(0)) AS s_ts,
+          date(timestamp_micros(0)) AS d_ts,
+          int(timestamp_micros(-1)) AS i_ts,
+          bigint(timestamp_micros(-1)) AS bi_ts,
+          string(TIME '14:30:00.120000') AS s_tm,
+          time('14:30:00.123') AS tm_fn
+        """
+      Then query result
+        | s_ts                | d_ts       | i_ts | bi_ts | s_tm        | tm_fn        |
+        | 1970-01-01 08:00:00 | 1970-01-01 | -1   | -1    | 14:30:00.12 | 14:30:00.123 |

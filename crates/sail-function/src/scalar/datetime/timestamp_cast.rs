@@ -13,7 +13,7 @@ use arrow::array::{
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
-    DataType, Date32Type, Field, FieldRef, Time32MillisecondType, Time32SecondType,
+    DataType, Date32Type, Field, FieldRef, IntervalUnit, Time32MillisecondType, Time32SecondType,
     Time64MicrosecondType, Time64NanosecondType, TimeUnit, TimestampMicrosecondType,
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UnionMode,
 };
@@ -28,6 +28,7 @@ use datafusion_expr::{
     Volatility, cast,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
 use sail_common_datafusion::array::placeholder::placeholder_array;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::session::time_zone::{session_spark_time_zone, session_time_zone};
@@ -36,8 +37,10 @@ use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::conversion::to_string::format_array_to_string_type;
 use crate::scalar::datetime::convert_tz::ConvertTz;
 use crate::scalar::datetime::date::Date;
+use crate::scalar::datetime::interval::{CalendarInterval, DayTimeInterval, YearMonthInterval};
 use crate::scalar::datetime::time::{Time, time_precision_for_data_type};
 use crate::scalar::datetime::timestamp::{NumericTimestampMode, Timestamp};
+use crate::scalar::datetime::timestamp_numeric::{TimeToNumeric, TimestampToNumeric};
 use crate::scalar::datetime::utils::exec::local_date_for_utc_micros;
 
 fn unit_rank(unit: TimeUnit) -> u8 {
@@ -1233,6 +1236,25 @@ fn convert_time_leaf_to_timestamp(
     })
 }
 
+fn is_decimal_data_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Decimal32(..)
+            | DataType::Decimal64(..)
+            | DataType::Decimal128(..)
+            | DataType::Decimal256(..)
+    )
+}
+
+fn target_field_interval_qualifier(field: &Field) -> Result<Option<SparkIntervalMetadata>> {
+    field
+        .metadata()
+        .get(SAIL_SPARK_INTERVAL_METADATA_KEY)
+        .map(|s| SparkIntervalMetadata::from_json(s))
+        .transpose()
+        .map_err(|e| exec_datafusion_err!("{e}"))
+}
+
 fn convert_leaf(
     array: &ArrayRef,
     source_field: &Field,
@@ -1301,13 +1323,9 @@ fn convert_leaf(
                     (utf8, Field::new(source_field.name(), DataType::Utf8, true))
                 }
                 _ => {
-                    let utf8 = format_array_to_string_type(
-                        array,
-                        source_field,
-                        &DataType::Utf8,
-                        Some(ctx.timezone_arc.as_ref()),
-                    )?;
-                    (utf8, Field::new(source_field.name(), DataType::Utf8, true))
+                    return exec_err!(
+                        "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast {src_dt} to {tgt_dt}"
+                    );
                 }
             };
             invoke_single_arg_udf(udf, &in_arr, &in_field, &ctx.config_options)
@@ -1333,21 +1351,14 @@ fn convert_leaf(
             if matches!(src_dt, DataType::Time32(_) | DataType::Time64(_)) {
                 return convert_time_leaf_to_timestamp(array, *target_unit, is_ltz, ctx);
             }
-            let numeric_mode = if ctx.is_try && ctx.null_on_overflow {
+            let numeric_mode = if ctx.is_try {
                 NumericTimestampMode::TryCast
-            } else if ctx.ansi_mode && !ctx.is_try {
+            } else if ctx.ansi_mode {
                 NumericTimestampMode::Ansi
             } else {
                 NumericTimestampMode::Legacy
             };
-            let is_num = src_dt.is_numeric()
-                || matches!(
-                    src_dt,
-                    DataType::Decimal32(..)
-                        | DataType::Decimal64(..)
-                        | DataType::Decimal128(..)
-                        | DataType::Decimal256(..)
-                );
+            let is_num = src_dt.is_numeric() || is_decimal_data_type(src_dt);
             let (in_arr, in_field) = if matches!(
                 src_dt,
                 DataType::Date32
@@ -1380,16 +1391,10 @@ fn convert_leaf(
                     },
                 )?;
                 (utf8, Field::new(source_field.name(), DataType::Utf8, true))
-            } else if matches!(src_dt, DataType::Boolean) {
-                let utf8 = format_array_to_string_type(
-                    array,
-                    source_field,
-                    &DataType::Utf8,
-                    Some(ctx.timezone_arc.as_ref()),
-                )?;
-                (utf8, Field::new(source_field.name(), DataType::Utf8, true))
             } else {
-                return exec_err!("Cannot cast {src_dt} to {tgt_dt}");
+                return exec_err!(
+                    "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast {src_dt} to {tgt_dt}"
+                );
             };
             let ts_udf = ScalarUDF::from(
                 Timestamp::try_new(
@@ -1406,6 +1411,19 @@ fn convert_leaf(
             invoke_single_arg_udf(ts_udf, &in_arr, &in_field, &ctx.config_options)
         }
         DataType::Time32(_) | DataType::Time64(_) => {
+            if !matches!(
+                src_dt,
+                DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Utf8View
+                    | DataType::Time32(_)
+                    | DataType::Time64(_)
+                    | DataType::Timestamp(_, _)
+            ) {
+                return exec_err!(
+                    "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast {src_dt} to {tgt_dt}"
+                );
+            }
             let precision = time_precision_for_data_type(tgt_dt).unwrap_or(6);
             let time_udf = ScalarUDF::from(Time::new_cast(
                 ctx.ansi_mode,
@@ -1414,6 +1432,24 @@ fn convert_leaf(
                 ctx.is_try,
             ));
             invoke_single_arg_udf(time_udf, array, source_field, &ctx.config_options)
+        }
+        DataType::Interval(IntervalUnit::YearMonth) if src_dt.is_string() => {
+            let qualifier = target_field_interval_qualifier(target_field)?;
+            let udf = ScalarUDF::from(YearMonthInterval::new(qualifier, ctx.is_try));
+            invoke_single_arg_udf(udf, array, source_field, &ctx.config_options)
+        }
+        DataType::Duration(TimeUnit::Microsecond) if src_dt.is_string() => {
+            let qualifier = target_field_interval_qualifier(target_field)?;
+            let udf = ScalarUDF::from(DayTimeInterval::new(qualifier, ctx.is_try));
+            invoke_single_arg_udf(udf, array, source_field, &ctx.config_options)
+        }
+        DataType::Interval(IntervalUnit::MonthDayNano) if src_dt.is_string() => {
+            let qualifier = target_field_interval_qualifier(target_field)?;
+            let udf = ScalarUDF::from(CalendarInterval::new(
+                qualifier,
+                ctx.is_try || !ctx.ansi_mode,
+            ));
+            invoke_single_arg_udf(udf, array, source_field, &ctx.config_options)
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => match src_dt {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
@@ -1446,6 +1482,40 @@ fn convert_leaf(
                 tgt_dt,
                 Some(ctx.timezone_arc.as_ref()),
             ),
+        },
+        _ if tgt_dt.is_numeric() || is_decimal_data_type(tgt_dt) => match src_dt {
+            DataType::Timestamp(_, Some(_)) => {
+                let udf = ScalarUDF::from(TimestampToNumeric::new(
+                    tgt_dt.clone(),
+                    ctx.ansi_mode,
+                    ctx.is_try,
+                ));
+                invoke_single_arg_udf(udf, array, source_field, &ctx.config_options)
+            }
+            DataType::Timestamp(_, None) => exec_err!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast {src_dt} to {tgt_dt}"
+            ),
+            DataType::Time32(_) | DataType::Time64(_)
+                if tgt_dt.is_integer() || is_decimal_data_type(tgt_dt) =>
+            {
+                let udf = ScalarUDF::from(TimeToNumeric::new(
+                    tgt_dt.clone(),
+                    ctx.ansi_mode,
+                    ctx.is_try,
+                ));
+                invoke_single_arg_udf(udf, array, source_field, &ctx.config_options)
+            }
+            DataType::Time32(_) | DataType::Time64(_) => exec_err!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast {src_dt} to {tgt_dt}"
+            ),
+            _ => Ok(cast_with_options(
+                array.as_ref(),
+                tgt_dt,
+                &CastOptions {
+                    safe: ctx.null_on_error(),
+                    ..Default::default()
+                },
+            )?),
         },
         _ => Ok(cast_with_options(
             array.as_ref(),

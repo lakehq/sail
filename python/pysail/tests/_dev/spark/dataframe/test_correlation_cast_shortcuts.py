@@ -257,9 +257,15 @@ def test_nested_float_string_correlation_keeps_colliding_computed_keys(spark):
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Tests Sail's Time64 formatting validation")
-def test_nested_time_string_cast_rejects_invalid_time(spark):
+def test_nested_time_string_cast_rejects_invalid_time(spark, tmp_path):
+    bad_buf = pa.py_buffer((4294967296000000).to_bytes(8, byteorder="little", signed=True))
+    bad_time = pa.Array.from_buffers(pa.time64("us"), 1, [None, bad_buf])
+    table = pa.table({"tm": pa.ListArray.from_arrays(pa.array([0, 1], type=pa.int32()), bad_time)})
+    arrow_path = tmp_path / "bad_nested_time.arrow"
+    with pa.OSFile(str(arrow_path), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table)
     with pytest.raises(Exception, match=r"Failed to convert 4294967296000000 to temporal for Time64"):
-        spark.sql("SELECT CAST(array(CAST(4294967296000000L AS TIME)) AS ARRAY<STRING>)").collect()
+        spark.read.format("arrow").load(str(tmp_path)).selectExpr("CAST(tm AS ARRAY<STRING>)").collect()
 
 
 @pytest.mark.spark(version=">=4", reason="Uses Arrow table input")

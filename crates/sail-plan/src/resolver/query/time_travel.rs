@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use chrono::{SecondsFormat, TimeZone, Utc};
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::{EmptyRelation, Expr, Limit, LogicalPlan, Projection};
@@ -130,17 +129,24 @@ impl PlanResolver<'_> {
         expr: spec::Expr,
         state: &mut PlanResolverState,
     ) -> PlanResult<String> {
+        let timestamp = spec::Expr::Cast {
+            expr: Box::new(expr),
+            cast_to_type: spec::DataType::Timestamp {
+                time_unit: spec::TimeUnit::Microsecond,
+                timestamp_type: spec::TimestampType::WithLocalTimeZone,
+            },
+            naming: spec::CastNaming::Cast,
+            is_try: true,
+        };
         let resolved = self
-            .resolve_time_travel_expression(expr, "timestamp", state)
+            .resolve_time_travel_expression(timestamp, "timestamp", state)
             .await?;
-        let timestamp = Expr::Cast(datafusion_expr::expr::Cast::new(
-            Box::new(resolved),
-            DataType::Timestamp(
-                TimeUnit::Microsecond,
-                self.resolve_timezone(&spec::TimestampType::Configured)?,
-            ),
-        ));
-        let scalar = self.execute_time_travel_scalar(timestamp).await?;
+        let scalar = self.execute_time_travel_scalar(resolved).await?;
+        if scalar.is_null() {
+            return Err(PlanError::invalid(
+                "Invalid time travel spec: timestamp expression cannot be converted to a valid timestamp",
+            ));
+        }
         Self::normalize_time_travel_timestamp_scalar(scalar)
     }
 

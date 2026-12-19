@@ -251,7 +251,6 @@ Feature: abs comprehensive tests
     # trip in `sail-spark-connect`. Also requires analyzer changes in
     # `sail-sql-analyzer`. Affects every expression returning intervals.
 
-    @sail-bug
     Scenario Outline: Interval subrange: <case>
       When query
         """
@@ -358,12 +357,6 @@ Feature: abs comprehensive tests
         | NULL        |
         | -2147483648 |
 
-    @sail-bug
-    # Vectorized abs path is correct — same root cause as the scalar interval
-    # scenarios in `Rule: Interval values`: Sail widens Spark interval subranges
-    # to DAY TO SECOND at the type layer. The vectorized kernel succeeds; the
-    # rendered/expected interval format diverges.
-    # Fix path: preserve subrange in Spark→Arrow Field metadata.
     Scenario: abs INTERVAL DAY column with NULL mix
       When query
         """
