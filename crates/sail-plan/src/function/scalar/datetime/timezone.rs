@@ -15,6 +15,7 @@ use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::{
     cast_timestamp_ntz_to_ltz, session_wall_clock,
 };
+use sail_function::scalar::variant::variant_get::VariantGet;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput};
@@ -29,10 +30,21 @@ fn current_timezone(input: ScalarFunctionInput) -> PlanResult<Expr> {
     Ok(session_tz)
 }
 
-fn coerce_timezone_arg(expr: Expr, fn_name: &str, schema: &DFSchemaRef) -> PlanResult<Expr> {
+fn coerce_timezone_arg(
+    expr: Expr,
+    fn_name: &str,
+    schema: &DFSchemaRef,
+    session_tz: &Arc<str>,
+) -> PlanResult<Expr> {
     let field = expr.to_field(schema)?.1;
     if is_variant_storage_field(field.as_ref()) {
-        return Ok(expr);
+        return Ok(
+            ScalarUDF::from(VariantGet::new(false, Arc::clone(session_tz))).call(vec![
+                expr,
+                lit("$"),
+                lit("string"),
+            ]),
+        );
     }
     let raw = unwrap_dictionary_and_ree(field.data_type());
     if raw.is_nested() || !can_cast_types(raw, &DataType::Utf8) {
@@ -53,15 +65,21 @@ fn ntz_timestamp_argument(
     schema: &DFSchemaRef,
     ansi_mode: bool,
 ) -> PlanResult<Expr> {
-    let dt = ts.get_type(schema)?;
-    let raw = unwrap_dictionary_and_ree(&dt);
+    let field = ts.to_field(schema)?.1;
+    if is_variant_storage_field(field.as_ref()) {
+        return Ok(
+            ScalarUDF::from(VariantGet::new(false, Arc::clone(session_tz))).call(vec![
+                ts,
+                lit("$"),
+                lit("timestamp_ntz"),
+            ]),
+        );
+    }
+    let dt = field.data_type();
+    let raw = unwrap_dictionary_and_ree(dt);
     match raw {
         DataType::Timestamp(unit, Some(_)) => {
-            let unpacked = if &dt == raw {
-                ts
-            } else {
-                cast(ts, raw.clone())
-            };
+            let unpacked = if dt == raw { ts } else { cast(ts, raw.clone()) };
             Ok(session_wall_clock(
                 unpacked,
                 *unit,
@@ -70,15 +88,17 @@ fn ntz_timestamp_argument(
             ))
         }
         DataType::Timestamp(_, None) => Ok(ts),
-        DataType::Null | DataType::Date32 | DataType::Date64 => {
-            Ok(cast(ts, DataType::Timestamp(TimeUnit::Microsecond, None)))
-        }
+        DataType::Date32 | DataType::Date64 => Ok(ScalarUDF::from(
+            Timestamp::try_new(Some(Arc::clone(session_tz)), ansi_mode, false)?.with_is_ltz(false),
+        )
+        .call(vec![ts])),
+        DataType::Null => Ok(cast(ts, DataType::Timestamp(TimeUnit::Microsecond, None))),
         ty if ty.is_string() => Ok(ScalarUDF::from(
             Timestamp::try_new(Some(Arc::clone(session_tz)), ansi_mode, false)?.with_is_ltz(false),
         )
         .call(vec![ts])),
         x => Err(PlanError::invalid(format!(
-            "invalid NTZ timestamp type: {x:?}"
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] invalid NTZ timestamp type: {x:?}"
         ))),
     }
 }
@@ -91,8 +111,8 @@ fn convert_timezone(input: ScalarFunctionInput) -> PlanResult<Expr> {
         3 => {
             let (from_tz, to_tz, ts) = args.three()?;
             (
-                coerce_timezone_arg(from_tz, "convert_timezone", schema)?,
-                coerce_timezone_arg(to_tz, "convert_timezone", schema)?,
+                coerce_timezone_arg(from_tz, "convert_timezone", schema, &session_tz)?,
+                coerce_timezone_arg(to_tz, "convert_timezone", schema, &session_tz)?,
                 ts,
             )
         }
@@ -100,7 +120,7 @@ fn convert_timezone(input: ScalarFunctionInput) -> PlanResult<Expr> {
             let (to_tz, ts) = args.two()?;
             (
                 lit(session_tz.to_string()),
-                coerce_timezone_arg(to_tz, "convert_timezone", schema)?,
+                coerce_timezone_arg(to_tz, "convert_timezone", schema, &session_tz)?,
                 ts,
             )
         }
@@ -125,16 +145,22 @@ fn utc_instant_timestamp_argument(
     session_tz: &Arc<str>,
     ansi_mode: bool,
 ) -> PlanResult<Expr> {
-    let dt = ts.get_type(schema)?;
-    let raw = unwrap_dictionary_and_ree(&dt);
+    let field = ts.to_field(schema)?.1;
+    if is_variant_storage_field(field.as_ref()) {
+        return Ok(
+            ScalarUDF::from(VariantGet::new(false, Arc::clone(session_tz))).call(vec![
+                ts,
+                lit("$"),
+                lit("timestamp"),
+            ]),
+        );
+    }
+    let dt = field.data_type();
+    let raw = unwrap_dictionary_and_ree(dt);
     match raw {
         DataType::Timestamp(_, Some(_)) => Ok(ts),
         DataType::Timestamp(_, None) => {
-            let unpacked = if &dt == raw {
-                ts
-            } else {
-                cast(ts, raw.clone())
-            };
+            let unpacked = if dt == raw { ts } else { cast(ts, raw.clone()) };
             Ok(cast_timestamp_ntz_to_ltz(unpacked, session_tz, false))
         }
         DataType::Date32 | DataType::Date64 => Ok(ScalarUDF::from(
@@ -150,7 +176,7 @@ fn utc_instant_timestamp_argument(
         )
         .call(vec![ts])),
         x => Err(PlanError::invalid(format!(
-            "invalid UTC timestamp type: {x:?}"
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] invalid UTC timestamp type: {x:?}"
         ))),
     }
 }
@@ -159,7 +185,7 @@ fn from_utc_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let session_tz = Arc::clone(&input.function_context.plan_config.session_timezone);
     let schema = input.function_context.schema;
     let (ts, to_tz) = input.arguments.two()?;
-    let to_tz = coerce_timezone_arg(to_tz, "from_utc_timestamp", schema)?;
+    let to_tz = coerce_timezone_arg(to_tz, "from_utc_timestamp", schema, &session_tz)?;
     let ts = utc_instant_timestamp_argument(
         ts,
         schema,
@@ -173,7 +199,7 @@ fn to_utc_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let session_tz = Arc::clone(&input.function_context.plan_config.session_timezone);
     let schema = input.function_context.schema;
     let (ts, from_tz) = input.arguments.two()?;
-    let from_tz = coerce_timezone_arg(from_tz, "to_utc_timestamp", schema)?;
+    let from_tz = coerce_timezone_arg(from_tz, "to_utc_timestamp", schema, &session_tz)?;
     let ts = utc_instant_timestamp_argument(
         ts,
         schema,

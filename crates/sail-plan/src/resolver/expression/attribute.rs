@@ -164,8 +164,11 @@ impl PlanResolver<'_> {
         }
         // Spark resolves literal function names (e.g. `current_date`) that the output does
         // not have to the functions, before missing attributes and outer references.
-        if plan_id.is_none() && Self::is_literal_function_name(&name) {
-            let function_name = name.parts()[0].as_ref().to_ascii_lowercase();
+        if plan_id.is_none()
+            && Self::is_literal_function_name(&name)
+            && let [first_part] = name.parts()
+        {
+            let function_name = first_part.as_ref().to_ascii_lowercase();
             if function_name == "grouping__id" {
                 // TODO: Resolve the Hive grouping ID name to Spark's grouping aggregate.
                 return Err(PlanError::analysis(format!(
@@ -174,6 +177,7 @@ impl PlanResolver<'_> {
             }
             let function_name = match function_name.as_str() {
                 "user" | "session_user" => "current_user",
+                "localtime" => "current_time",
                 name => name,
             };
             if let Some(validate) = state.config().validate_scalar_function {

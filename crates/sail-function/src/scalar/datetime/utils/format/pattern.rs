@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use datafusion_common::Result;
+use datafusion_common::{Result, exec_err};
 
 use super::parser::parse_datetime_pattern;
 
@@ -33,6 +33,53 @@ impl DateTimeFormat {
     pub fn for_formatting(pattern: &str) -> Result<Self> {
         parse_datetime_pattern(pattern, PatternUse::Formatting)
     }
+
+    pub fn for_time_parsing(pattern: &str) -> Result<Self> {
+        let fmt = Self::for_parsing(pattern)?;
+        fmt.validate_time_only(pattern)?;
+        Ok(fmt)
+    }
+
+    pub fn for_time_formatting(pattern: &str) -> Result<Self> {
+        let fmt = Self::for_formatting(pattern)?;
+        fmt.validate_time_only(pattern)?;
+        Ok(fmt)
+    }
+
+    /// Validates that `self` contains only time-of-day fields and literals (rejecting date and
+    /// timezone fields on `TIME` values per Spark's `TimeFormatter` / `DateFormatClass`).
+    pub fn validate_time_only(&self, pattern: &str) -> Result<()> {
+        validate_items_time_only(&self.items, pattern)
+    }
+
+    /// Returns whether `self` contains any timezone or offset token.
+    pub fn has_zone_fields(&self) -> bool {
+        items_have_zone(&self.items)
+    }
+}
+
+fn validate_items_time_only(items: &[DateTimeItem], pattern: &str) -> Result<()> {
+    for item in items {
+        match item {
+            DateTimeItem::Literal(_) | DateTimeItem::Fraction(_) => {}
+            DateTimeItem::Field(spec) if spec.kind.is_time_field() => {}
+            DateTimeItem::Field(_) | DateTimeItem::Zone(_) => {
+                return exec_err!(
+                    "[INVALID_PARAMETER_VALUE.PATTERN] Unrecognized datetime pattern for TIME: '{pattern}'"
+                );
+            }
+            DateTimeItem::Optional(inner) => validate_items_time_only(inner, pattern)?,
+        }
+    }
+    Ok(())
+}
+
+fn items_have_zone(items: &[DateTimeItem]) -> bool {
+    items.iter().any(|item| match item {
+        DateTimeItem::Zone(_) => true,
+        DateTimeItem::Optional(inner) => items_have_zone(inner),
+        _ => false,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,20 +131,39 @@ pub(crate) enum DateTimeField {
     NanoOfDay,
 }
 
+impl DateTimeField {
+    #[inline]
+    pub(crate) const fn is_time_field(self) -> bool {
+        matches!(
+            self,
+            Self::AmPmOfDay
+                | Self::ClockHourOfAmPm
+                | Self::HourOfAmPm
+                | Self::ClockHourOfDay
+                | Self::HourOfDay
+                | Self::MinuteOfHour
+                | Self::SecondOfMinute
+                | Self::MilliOfDay
+                | Self::NanoOfSecond
+                | Self::NanoOfDay
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[expect(dead_code)]
 pub(crate) enum FieldStyle {
     Numeric,
     TextShort,
     TextFull,
     TextNarrow,
+    #[expect(dead_code)]
     StandaloneTextShort,
+    #[expect(dead_code)]
     StandaloneTextFull,
     LocalizedNumeric,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[expect(dead_code)]
 pub(crate) enum SignStyle {
     Normal,
     Never,
@@ -115,10 +181,11 @@ pub(crate) struct FractionSpec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[expect(dead_code)]
 pub(crate) enum FractionField {
     NanoOfSecond,
+    #[expect(dead_code)]
     NanoOfDay,
+    #[expect(dead_code)]
     MilliOfDay,
 }
 

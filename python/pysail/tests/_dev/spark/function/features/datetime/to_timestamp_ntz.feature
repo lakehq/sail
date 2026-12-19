@@ -63,7 +63,6 @@ Feature: to_timestamp_ntz
         | result              |
         | 1970-01-01 00:00:01 |
 
-    @sail-bug
     Scenario Outline: to_timestamp_ntz rejects a non-parseable type under ANSI: <case>
       Given config spark.sql.ansi.enabled = true
       When query
@@ -81,7 +80,6 @@ Feature: to_timestamp_ntz
         | boolean | true                       |
         | binary  | X'48656C6C6F'              |
 
-    @sail-bug
     Scenario Outline: to_timestamp_ntz turns the same input into NULL without ANSI: <case>
       Given config spark.sql.ansi.enabled = false
       When query

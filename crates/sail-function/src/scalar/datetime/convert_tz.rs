@@ -514,6 +514,19 @@ impl ScalarUDFImpl for ConvertTz {
 
 impl ConvertTz {
     fn invoke_cast_1arg(&self, value: &ColumnarValue, number_rows: usize) -> Result<ColumnarValue> {
+        let out_dt = self.output_data_type(&[value.data_type()])?;
+        let is_scalar = matches!(value, ColumnarValue::Scalar(_));
+        let rows = if is_scalar { 1 } else { number_rows };
+        if rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(&out_dt)));
+        }
+        if is_empty_or_any_all_null(rows, &[value]) {
+            if is_scalar {
+                return Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(&out_dt)?));
+            }
+            return Ok(ColumnarValue::Array(new_null_array(&out_dt, rows)));
+        }
+
         let src_raw = self
             .fixed_source_tz()
             .ok_or_else(|| exec_datafusion_err!("convert_tz 1-arg cast missing fixed_source_tz"))?;
@@ -525,8 +538,6 @@ impl ConvertTz {
         let null_on_overflow = self.mode == ConvertTzMode::TryCast;
         let out_tz = self.out_tz();
 
-        let is_scalar = matches!(value, ColumnarValue::Scalar(_));
-        let rows = if is_scalar { 1 } else { number_rows };
         let array = unpack_if_encoded(&value.to_array(rows)?)?;
 
         let out_array: ArrayRef = match array.data_type() {
@@ -725,6 +736,21 @@ impl ConvertTz {
                     out_tz,
                 )?
             }
+            DataType::Date32 => convert_dynamic_3arg_date32_array(
+                &from_acc,
+                &to_acc,
+                &ts_arr,
+                null_on_overflow,
+                out_tz,
+            )?,
+            DataType::Date64 => convert_dynamic_3arg_date64_array(
+                &from_acc,
+                &to_acc,
+                &ts_arr,
+                null_on_overflow,
+                out_tz,
+            )?,
+            DataType::Null => new_null_array(&out_dt, ts_arr.len()),
             other => return exec_err!("`convert_tz` unsupported timestamp type: {other:?}"),
         };
 
@@ -1006,6 +1032,108 @@ fn convert_dynamic_3arg_array<T: ArrowTimestampType>(
         PrimitiveArray::<T>::new(ScalarBuffer::from(values), nulls.finish())
             .with_timezone_opt(out_tz),
     ))
+}
+
+fn convert_dynamic_3arg_date_impl(
+    from_acc: &StringColumnAccessor<'_>,
+    to_acc: &StringColumnAccessor<'_>,
+    rows: usize,
+    null_on_overflow: bool,
+    out_tz: Option<Arc<str>>,
+    mut day_at: impl FnMut(usize) -> Option<Option<i32>>,
+) -> Result<ArrayRef> {
+    let mut from_cache = StringMetadataCache::<SparkTimeZone>::new(from_acc);
+    let mut to_cache = StringMetadataCache::<SparkTimeZone>::new(to_acc);
+    let mut values = Vec::with_capacity(rows);
+    let mut nulls = NullBufferBuilder::new(rows);
+
+    for i in 0..rows {
+        let Some(maybe_days) = day_at(i) else {
+            values.push(0);
+            nulls.append_null();
+            continue;
+        };
+        if from_acc.value_at(i).is_none() || to_acc.value_at(i).is_none() {
+            values.push(0);
+            nulls.append_null();
+            continue;
+        }
+        let Some(&src_tz) = from_cache.get_or_try_parse(from_acc, i, |s| {
+            SparkTimeZone::parse(s).map_err(|e| exec_datafusion_err!("{e}"))
+        })?
+        else {
+            values.push(0);
+            nulls.append_null();
+            continue;
+        };
+        let Some(&tgt_tz) = to_cache.get_or_try_parse(to_acc, i, |s| {
+            SparkTimeZone::parse(s).map_err(|e| exec_datafusion_err!("{e}"))
+        })?
+        else {
+            values.push(0);
+            nulls.append_null();
+            continue;
+        };
+        let converted = maybe_days
+            .and_then(|days| src_tz.days_to_utc_micros(days))
+            .and_then(|utc| tgt_tz.utc_to_local_micros(utc));
+        if let Some(us) = converted {
+            values.push(us);
+            nulls.append_non_null();
+        } else if null_on_overflow {
+            values.push(0);
+            nulls.append_null();
+        } else {
+            return exec_err!("[DATETIME_OVERFLOW] long overflow converting DATE to TIMESTAMP");
+        }
+    }
+
+    Ok(Arc::new(
+        PrimitiveArray::<TimestampMicrosecondType>::new(ScalarBuffer::from(values), nulls.finish())
+            .with_timezone_opt(out_tz),
+    ))
+}
+
+fn convert_dynamic_3arg_date32_array(
+    from_acc: &StringColumnAccessor<'_>,
+    to_acc: &StringColumnAccessor<'_>,
+    ts_arr: &ArrayRef,
+    null_on_overflow: bool,
+    out_tz: Option<Arc<str>>,
+) -> Result<ArrayRef> {
+    let prim = ts_arr
+        .as_primitive_opt::<Date32Type>()
+        .ok_or_else(|| exec_datafusion_err!("expected Date32Array"))?;
+    convert_dynamic_3arg_date_impl(
+        from_acc,
+        to_acc,
+        prim.len(),
+        null_on_overflow,
+        out_tz,
+        |i| (!prim.is_null(i)).then(|| Some(prim.value(i))),
+    )
+}
+
+fn convert_dynamic_3arg_date64_array(
+    from_acc: &StringColumnAccessor<'_>,
+    to_acc: &StringColumnAccessor<'_>,
+    ts_arr: &ArrayRef,
+    null_on_overflow: bool,
+    out_tz: Option<Arc<str>>,
+) -> Result<ArrayRef> {
+    let prim = ts_arr
+        .as_primitive_opt::<Date64Type>()
+        .ok_or_else(|| exec_datafusion_err!("expected Date64Array"))?;
+    convert_dynamic_3arg_date_impl(
+        from_acc,
+        to_acc,
+        prim.len(),
+        null_on_overflow,
+        out_tz,
+        |i| {
+            (!prim.is_null(i)).then(|| i32::try_from(prim.value(i).div_euclid(MILLIS_PER_DAY)).ok())
+        },
+    )
 }
 
 fn literal_string(expr: &Expr) -> Option<&str> {

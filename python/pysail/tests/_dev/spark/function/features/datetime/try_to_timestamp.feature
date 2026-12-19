@@ -151,7 +151,6 @@ Feature: try_to_timestamp
          |-- r: timestamp (nullable = false)
         """
 
-    @sail-bug
     @function(nullability)
     Scenario: try_to_timestamp doctest #5 (schema) — timestampType TIMESTAMP_NTZ
       Given config spark.sql.session.timeZone = Europe/Amsterdam

@@ -16,6 +16,7 @@ use datafusion_spark::function::string::expr_fn as string_fn;
 use datafusion_spark::function::string::format_string::FormatStringFunc;
 use datafusion_spark::function::string::length::SparkLengthFunc;
 use regex_syntax::hir::Look;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::to_string::ToUtf8;
@@ -463,8 +464,17 @@ fn in_str_out_i32(
     move |input: ScalarFunctionInput| Ok(cast(func(validate_utf8(input)?), DataType::Int32))
 }
 
+fn unwrap_scalar_value(scalar: &ScalarValue) -> &ScalarValue {
+    match scalar {
+        ScalarValue::Dictionary(_, inner) | ScalarValue::RunEndEncoded(_, _, inner) => {
+            unwrap_scalar_value(inner.as_ref())
+        }
+        other => other,
+    }
+}
+
 /// Dispatch for `to_char(expr, format)` and its alias `to_varchar`, following Spark's
-/// `ToCharacterBuilder`: datetime input formats like `date_format`, binary input is
+/// `ToCharacterBuilder`: datetime and time input formats like `date_format`, binary input is
 /// converted to a base64, hexadecimal, or UTF-8 string, and any other input is
 /// formatted as a decimal value according to a number format.
 fn to_char(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -475,14 +485,23 @@ fn to_char(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (value, format) = arguments
         .two()
         .map_err(|_| PlanError::invalid("to_char requires 2 arguments"))?;
-    match value.get_type(function_context.schema)? {
-        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
-            date_format(value, format, &function_context)
-        }
+    let val_dt = value.get_type(function_context.schema)?;
+    let val_raw = unwrap_dictionary_and_ree(&val_dt);
+    match val_raw {
+        DataType::Date32
+        | DataType::Date64
+        | DataType::Timestamp(_, _)
+        | DataType::Time32(_)
+        | DataType::Time64(_) => date_format(value, format, &function_context),
         DataType::Binary
         | DataType::LargeBinary
         | DataType::BinaryView
         | DataType::FixedSizeBinary(_) => {
+            let unpacked_val = if &val_dt == val_raw {
+                value
+            } else {
+                cast(value, val_raw.clone())
+            };
             // Spark requires a foldable format for binary input since the format
             // determines the conversion function.
             let expr::Expr::Literal(scalar, _) = &format else {
@@ -490,11 +509,19 @@ fn to_char(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
                     "to_char: the `format` parameter must be a string literal for binary input",
                 ));
             };
-            match scalar.try_as_str() {
+            match unwrap_scalar_value(scalar).try_as_str() {
                 Some(Some(name)) => match name.trim().to_lowercase().as_str() {
-                    "base64" => Ok(ScalarUDF::from(Base64::new()).call(vec![value])),
-                    "hex" => Ok(math_fn::hex(value)),
-                    "utf-8" => Ok(ScalarUDF::from(Decode::new()).call(vec![value, format])),
+                    "base64" => Ok(ScalarUDF::from(Base64::new()).call(vec![unpacked_val])),
+                    "hex" => Ok(math_fn::hex(unpacked_val)),
+                    "utf-8" => {
+                        let fmt_dt = format.get_type(function_context.schema)?;
+                        let unpacked_fmt = if &fmt_dt == unwrap_dictionary_and_ree(&fmt_dt) {
+                            format
+                        } else {
+                            cast(format, DataType::Utf8)
+                        };
+                        Ok(ScalarUDF::from(Decode::new()).call(vec![unpacked_val, unpacked_fmt]))
+                    }
                     invalid => Err(PlanError::invalid(format!(
                         "to_char: the value of the `format` parameter expects one of binary formats 'base64', 'hex', 'utf-8', but got '{invalid}'"
                     ))),
@@ -508,6 +535,20 @@ fn to_char(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             }
         }
         _ => {
+            let value = match val_raw {
+                DataType::Decimal32(p, s) | DataType::Decimal64(p, s) => {
+                    cast(value, DataType::Decimal128(*p, *s))
+                }
+                _ if &val_dt != val_raw => cast(value, val_raw.clone()),
+                _ => value,
+            };
+            let fmt_dt = format.get_type(function_context.schema)?;
+            let fmt_raw = unwrap_dictionary_and_ree(&fmt_dt);
+            let format = if &fmt_dt != fmt_raw {
+                cast(format, fmt_raw.clone())
+            } else {
+                format
+            };
             let ansi_mode = function_context.plan_config.ansi_mode;
             Ok(ScalarUDF::from(ToChar::new(ansi_mode)).call(vec![value, format]))
         }

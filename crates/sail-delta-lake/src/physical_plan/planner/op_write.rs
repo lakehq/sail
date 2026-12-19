@@ -164,8 +164,8 @@ async fn build_overwrite_if_plan(
             .to_dfschema()
             .map_err(|e| DataFusionError::External(Box::new(e)))?,
     );
-    let condition_expr =
-        sail_logical_plan::session_timestamp::coerce_and_simplify_with_session_timezone(
+    let (_, condition_expr) =
+        sail_logical_plan::session_timestamp::coerce_and_rewrite_with_session_timezone(
             condition.expr,
             &table_df_schema,
             ctx.session(),

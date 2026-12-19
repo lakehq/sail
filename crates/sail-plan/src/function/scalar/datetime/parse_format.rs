@@ -2,21 +2,25 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion_common::{DFSchemaRef, ScalarValue};
+use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
+use datafusion_common::DFSchemaRef;
 use datafusion_expr::expr::Expr;
-use datafusion_expr::{ExprSchemable, ScalarUDF, cast, lit, try_cast, when};
+use datafusion_expr::{ExprSchemable, ScalarUDF, cast, lit, try_cast};
+use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_common_datafusion::variant::is_variant_storage_field;
+use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::date_format::DateFormat;
+use sail_function::scalar::datetime::epoch_time::FromUnixTime;
 use sail_function::scalar::datetime::time::Time;
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::{
-    TimestampUnitDownscale, cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
-};
+use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::datetime::timestamp_now::TimestampNow;
 use sail_function::scalar::datetime::unix_timestamp::UnixTimestamp;
+use sail_function::scalar::string::make_valid_utf8::MakeValidUtf8;
+use sail_function::scalar::variant::variant_get::VariantGet;
 
 use super::session_timestamp;
 use crate::config::DefaultTimestampType;
@@ -25,54 +29,75 @@ use crate::function::common::{
     FunctionContextInput, ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput,
 };
 
+fn is_numeric_or_decimal(dt: &DataType) -> bool {
+    dt.is_numeric()
+        || matches!(
+            dt,
+            DataType::Decimal32(..)
+                | DataType::Decimal64(..)
+                | DataType::Decimal128(..)
+                | DataType::Decimal256(..)
+        )
+}
+
+fn coerce_atomic_to_utf8(
+    expr: Expr,
+    field: &Field,
+    session_timezone: &Arc<str>,
+) -> PlanResult<Expr> {
+    let dt = field.data_type();
+    let raw = unwrap_dictionary_and_ree(dt);
+    if raw.is_string() || raw.is_null() {
+        return Ok(expr);
+    }
+    if matches!(
+        raw,
+        DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_)
+    ) {
+        let unpacked = if dt == raw {
+            expr
+        } else {
+            cast(expr, raw.clone())
+        };
+        return Ok(ScalarUDF::from(MakeValidUtf8::preserving_nullability()).call(vec![unpacked]));
+    }
+    let mut args = vec![expr];
+    if let Some(interval) = field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY) {
+        args.push(lit(interval.clone()));
+    }
+    Ok(ScalarUDF::from(ToUtf8::new().with_timezone(Some(Arc::clone(session_timezone)))).call(args))
+}
+
 fn coerce_datetime_format(
     function_name: &str,
     format: Expr,
     schema: &DFSchemaRef,
+    session_timezone: &Arc<str>,
 ) -> PlanResult<Expr> {
-    let data_type = format.get_type(schema)?;
-    let raw = unwrap_dictionary_and_ree(&data_type);
+    let (_, field) = format.to_field(schema)?;
+    if is_variant_storage_field(field.as_ref()) {
+        return Ok(
+            ScalarUDF::from(VariantGet::new(false, Arc::clone(session_timezone))).call(vec![
+                format,
+                lit("$"),
+                lit("string"),
+            ]),
+        );
+    }
+    let data_type = field.data_type();
+    let raw = unwrap_dictionary_and_ree(data_type);
     if raw.is_nested() {
         Err(PlanError::invalid(format!(
-            "{function_name} format argument must be a string, got {data_type}"
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `{function_name}` format argument must be a string, got {data_type}"
         )))
-    } else if raw.is_string() {
+    } else if raw.is_string() || raw.is_null() {
         Ok(format)
     } else {
-        Ok(cast(format, DataType::Utf8))
+        coerce_atomic_to_utf8(format, field.as_ref(), session_timezone)
     }
-}
-
-fn declare_nullable_result(expr: Expr, nullable: bool, schema: &DFSchemaRef) -> PlanResult<Expr> {
-    if nullable && !expr.nullable(schema)? {
-        let null = lit(ScalarValue::try_from(&expr.get_type(schema)?)?);
-        Ok(when(lit(true), expr).otherwise(null)?)
-    } else {
-        Ok(expr)
-    }
-}
-
-fn timestamp_micros(expr: Expr, schema: &DFSchemaRef) -> PlanResult<Expr> {
-    let dt = expr.get_type(schema)?;
-    let raw = unwrap_dictionary_and_ree(&dt);
-    let unpacked = if &dt == raw {
-        expr
-    } else {
-        cast(expr, raw.clone())
-    };
-    let micros_ts = match raw {
-        DataType::Timestamp(TimeUnit::Microsecond, _) => unpacked,
-        DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, tz) => cast(
-            unpacked,
-            DataType::Timestamp(TimeUnit::Microsecond, tz.as_ref().map(|_| Arc::from("UTC"))),
-        ),
-        DataType::Timestamp(TimeUnit::Nanosecond, tz) => ScalarUDF::from(
-            TimestampUnitDownscale::new(TimeUnit::Microsecond, tz.is_some()),
-        )
-        .call(vec![unpacked]),
-        _ => cast(unpacked, DataType::Timestamp(TimeUnit::Microsecond, None)),
-    };
-    Ok(cast(micros_ts, DataType::Int64))
 }
 
 pub(in crate::function::scalar) fn date_format(
@@ -81,122 +106,191 @@ pub(in crate::function::scalar) fn date_format(
     context: &FunctionContextInput,
 ) -> PlanResult<Expr> {
     let timezone = &context.plan_config.session_timezone;
-    let dt = value.get_type(context.schema)?;
-    let value = if matches!(
-        unwrap_dictionary_and_ree(&dt),
-        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None)
-    ) {
-        session_timestamp(value, context)?
+    let schema = context.schema;
+    let format = coerce_datetime_format("date_format", format, schema, timezone)?;
+    let (_, val_field) = value.to_field(schema)?;
+    let value = if is_variant_storage_field(val_field.as_ref()) {
+        ScalarUDF::from(VariantGet::new(false, Arc::clone(timezone))).call(vec![
+            value,
+            lit("$"),
+            lit("timestamp"),
+        ])
     } else {
-        value
+        let dt = val_field.data_type();
+        let raw = unwrap_dictionary_and_ree(dt);
+        match raw {
+            DataType::Timestamp(_, Some(_))
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Null => value,
+            DataType::Timestamp(_, None) => {
+                let unpacked = if dt == raw {
+                    value
+                } else {
+                    cast(value, raw.clone())
+                };
+                cast_timestamp_ntz_to_ltz(unpacked, timezone, false)
+            }
+            DataType::Date32 | DataType::Date64 => session_timestamp(value, context)?,
+            ty if ty.is_string() => session_timestamp(value, context)?,
+            other => {
+                return Err(PlanError::invalid(format!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `date_format` requires TIMESTAMP, DATE, TIME, or STRING input, got {other}"
+                )));
+            }
+        }
     };
     Ok(ScalarUDF::from(DateFormat::new(Arc::clone(timezone))).call(vec![value, format]))
 }
 
 fn to_date(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    date_with_try(input, false)
+}
+
+fn try_to_date(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    date_with_try(input, true)
+}
+
+fn date_with_try(input: ScalarFunctionInput, is_try: bool) -> PlanResult<Expr> {
+    let fn_name = if is_try { "try_to_date" } else { "to_date" };
     let ansi_mode = input.function_context.plan_config.ansi_mode;
-    let null_on_error = !ansi_mode;
     let session_tz = Arc::clone(&input.function_context.plan_config.session_timezone);
-    if input.arguments.len() == 1 {
-        let expr = input.arguments.one()?;
-        let dt = expr.get_type(input.function_context.schema)?;
-        let raw = unwrap_dictionary_and_ree(&dt);
-        if raw.is_string() {
-            Ok(ScalarUDF::from(
-                Date::with_timezone(null_on_error, Some(session_tz)).with_ansi_mode(ansi_mode),
-            )
-            .call(vec![expr]))
-        } else if matches!(raw, DataType::Timestamp(_, Some(_)) | DataType::Date64) {
-            Ok(ScalarUDF::from(
-                Date::with_timezone(false, Some(session_tz)).with_ansi_mode(ansi_mode),
-            )
-            .call(vec![expr]))
-        } else {
-            Ok(cast(expr, DataType::Date32))
+    let schema = input.function_context.schema;
+    let udf = ScalarUDF::from(Date::from_parts(
+        is_try,
+        Some(Arc::clone(&session_tz)),
+        ansi_mode,
+        false,
+        false,
+    ));
+
+    let coerce_arg1 = |arg1: Expr| -> PlanResult<Expr> {
+        let (_, field1) = arg1.to_field(schema)?;
+        if is_variant_storage_field(field1.as_ref()) {
+            return Ok(
+                ScalarUDF::from(VariantGet::new(false, Arc::clone(&session_tz))).call(vec![
+                    arg1,
+                    lit("$"),
+                    lit("string"),
+                ]),
+            );
         }
-    } else if input.arguments.len() == 2 {
-        let (expr, format) = input.arguments.two()?;
-        let schema = input.function_context.schema;
-        let format = coerce_datetime_format("to_date", format, schema)?;
-        let expr_type = expr.get_type(schema);
-        let raw_type = expr_type.as_ref().map(unwrap_dictionary_and_ree);
+        let raw1 = unwrap_dictionary_and_ree(field1.data_type());
+        if raw1.is_nested() {
+            return Err(PlanError::invalid(format!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `{fn_name}` does not support {}",
+                field1.data_type()
+            )));
+        }
         if matches!(
-            raw_type,
-            Ok(DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _))
-        ) {
-            let nullable = !ansi_mode || expr.nullable(schema)? || format.nullable(schema)?;
-            // Spark's GetTimestamp uses stored microseconds as a UTC instant for timestamp
-            // inputs (including NTZ) and extracts the calendar date in the session time zone.
-            let date_expr = match raw_type {
-                Ok(DataType::Timestamp(_, None)) => {
-                    let micros = timestamp_micros(expr, schema)?;
-                    let as_utc = cast(
-                        micros,
-                        DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-                    );
-                    ScalarUDF::from(Date::with_timezone(false, Some(session_tz))).call(vec![as_utc])
-                }
-                Ok(DataType::Timestamp(_, Some(_)) | DataType::Date64) => {
-                    ScalarUDF::from(Date::with_timezone(false, Some(session_tz))).call(vec![expr])
-                }
-                _ => cast(expr, DataType::Date32),
-            };
-            return declare_nullable_result(date_expr, nullable, schema);
+            raw1,
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
+        ) || raw1.is_string()
+        {
+            Ok(arg1)
+        } else {
+            coerce_atomic_to_utf8(arg1, field1.as_ref(), &session_tz)
         }
-        let expr = match raw_type {
-            Ok(data_type) if data_type.is_string() || data_type.is_nested() => expr,
-            _ => cast(expr, DataType::Utf8),
-        };
-        Ok(ScalarUDF::from(
-            Date::with_timezone(null_on_error, Some(session_tz)).with_ansi_mode(ansi_mode),
-        )
-        .call(vec![expr, format]))
+    };
+
+    if input.arguments.len() == 1 {
+        let arg1 = coerce_arg1(input.arguments.one()?)?;
+        Ok(udf.call(vec![arg1]))
+    } else if input.arguments.len() == 2 {
+        let (arg1, format) = input.arguments.two()?;
+        let arg1 = coerce_arg1(arg1)?;
+        let format = coerce_datetime_format(fn_name, format, schema, &session_tz)?;
+        Ok(udf.call(vec![arg1, format]))
     } else {
-        Err(PlanError::invalid("to_date requires 1 or 2 arguments"))
+        Err(PlanError::invalid(format!(
+            "{fn_name} requires 1 or 2 arguments"
+        )))
     }
 }
 
-fn validate_unix_timestamp_format(format: &Expr, schema: &DFSchemaRef) -> PlanResult<()> {
-    let dt = format.get_type(schema)?;
-    let raw = unwrap_dictionary_and_ree(&dt);
-    if raw.is_string() || raw.is_null() {
-        Ok(())
+fn coerce_unix_timestamp_arg1(
+    fn_name: &str,
+    expr: Expr,
+    schema: &DFSchemaRef,
+    session_timezone: &Arc<str>,
+) -> PlanResult<Expr> {
+    let (_, field) = expr.to_field(schema)?;
+    if is_variant_storage_field(field.as_ref()) {
+        return Ok(
+            ScalarUDF::from(VariantGet::new(false, Arc::clone(session_timezone))).call(vec![
+                expr,
+                lit("$"),
+                lit("string"),
+            ]),
+        );
+    }
+    let dt = field.data_type();
+    let raw = unwrap_dictionary_and_ree(dt);
+    if raw.is_string()
+        || matches!(
+            raw,
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
+        )
+    {
+        Ok(expr)
     } else {
         Err(PlanError::invalid(format!(
-            "unix_timestamp format argument must be a string, got {dt}"
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{fn_name}` due to data type mismatch: The first parameter requires the \"STRING\", \"DATE\", \"TIMESTAMP\", or \"TIMESTAMP_NTZ\" type, however got \"{dt}\"."
+        )))
+    }
+}
+
+fn coerce_unix_timestamp_format(
+    fn_name: &str,
+    format: Expr,
+    schema: &DFSchemaRef,
+    session_timezone: &Arc<str>,
+) -> PlanResult<Expr> {
+    let (_, field) = format.to_field(schema)?;
+    if is_variant_storage_field(field.as_ref()) {
+        return Ok(
+            ScalarUDF::from(VariantGet::new(false, Arc::clone(session_timezone))).call(vec![
+                format,
+                lit("$"),
+                lit("string"),
+            ]),
+        );
+    }
+    let dt = field.data_type();
+    let raw = unwrap_dictionary_and_ree(dt);
+    if raw.is_string() || raw.is_null() {
+        Ok(format)
+    } else {
+        Err(PlanError::invalid(format!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `{fn_name}` format argument must be a string, got {dt}"
+        )))
+    }
+}
+
+fn unix_timestamp_with_name(input: ScalarFunctionInput, fn_name: &str) -> PlanResult<Expr> {
+    let timezone = Arc::clone(&input.function_context.plan_config.session_timezone);
+    let ansi_mode = input.function_context.plan_config.ansi_mode;
+    let schema = input.function_context.schema;
+    if input.arguments.is_empty() {
+        let expr = ScalarUDF::from(TimestampNow::new(timezone, TimeUnit::Second)).call(vec![]);
+        Ok(cast(expr, DataType::Int64))
+    } else if input.arguments.len() == 1 {
+        let arg1 = coerce_unix_timestamp_arg1(fn_name, input.arguments.one()?, schema, &timezone)?;
+        Ok(ScalarUDF::from(UnixTimestamp::new(timezone, ansi_mode)).call(vec![arg1]))
+    } else if input.arguments.len() == 2 {
+        let (expr, format) = input.arguments.two()?;
+        let arg1 = coerce_unix_timestamp_arg1(fn_name, expr, schema, &timezone)?;
+        let format = coerce_unix_timestamp_format(fn_name, format, schema, &timezone)?;
+        Ok(ScalarUDF::from(UnixTimestamp::new(timezone, ansi_mode)).call(vec![arg1, format]))
+    } else {
+        Err(PlanError::invalid(format!(
+            "{fn_name} requires 0, 1, or 2 arguments"
         )))
     }
 }
 
 fn unix_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let timezone = Arc::clone(&input.function_context.plan_config.session_timezone);
-    let ansi_mode = input.function_context.plan_config.ansi_mode;
-    if input.arguments.is_empty() {
-        let expr = ScalarUDF::from(TimestampNow::new(timezone, TimeUnit::Second)).call(vec![]);
-        Ok(cast(expr, DataType::Int64))
-    } else if input.arguments.len() == 1 {
-        Ok(ScalarUDF::from(UnixTimestamp::new(timezone, ansi_mode)).call(input.arguments))
-    } else if input.arguments.len() == 2 {
-        let (expr, format) = input.arguments.two()?;
-        let dt = expr.get_type(input.function_context.schema)?;
-        if matches!(
-            unwrap_dictionary_and_ree(&dt),
-            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
-        ) {
-            validate_unix_timestamp_format(&format, input.function_context.schema)?;
-            let nullable = !ansi_mode
-                || expr.nullable(input.function_context.schema)?
-                || format.nullable(input.function_context.schema)?;
-            let result = ScalarUDF::from(UnixTimestamp::new(timezone, ansi_mode)).call(vec![expr]);
-            declare_nullable_result(result, nullable, input.function_context.schema)
-        } else {
-            Ok(ScalarUDF::from(UnixTimestamp::new(timezone, ansi_mode)).call(vec![expr, format]))
-        }
-    } else {
-        Err(PlanError::invalid(
-            "unix_timestamp requires 0, 1, or 2 arguments",
-        ))
-    }
+    unix_timestamp_with_name(input, "unix_timestamp")
 }
 
 fn to_unix_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
@@ -205,22 +299,8 @@ fn to_unix_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
             "to_unix_timestamp requires 1 or 2 arguments",
         ))
     } else {
-        unix_timestamp(input)
+        unix_timestamp_with_name(input, "to_unix_timestamp")
     }
-}
-
-fn timestamp_data_type(timestamp_ntz: bool) -> DataType {
-    let timezone = (!timestamp_ntz).then(|| Arc::from("UTC"));
-    DataType::Timestamp(TimeUnit::Microsecond, timezone)
-}
-
-fn timestamp_null(timestamp_ntz: bool) -> Expr {
-    let timezone = (!timestamp_ntz).then(|| Arc::from("UTC"));
-    lit(ScalarValue::TimestampMicrosecond(None, timezone))
-}
-
-fn is_null_literal(expr: &Expr) -> bool {
-    matches!(expr, Expr::Literal(value, _) if value.is_null())
 }
 
 pub(in crate::function::scalar) fn to_timestamp(
@@ -239,97 +319,61 @@ fn timestamp_with_try(
     timestamp_ntz: bool,
     is_try: bool,
 ) -> PlanResult<Expr> {
-    let data_type = timestamp_data_type(timestamp_ntz);
+    let is_ltz = !timestamp_ntz;
+    let fn_name = match (is_try, timestamp_ntz) {
+        (false, false) => "to_timestamp",
+        (true, false) => "try_to_timestamp",
+        (false, true) => "to_timestamp_ntz",
+        (true, true) => "try_to_timestamp_ntz",
+    };
     let ansi_mode = input.function_context.plan_config.ansi_mode;
     let session_timezone = Arc::clone(&input.function_context.plan_config.session_timezone);
-    if input.arguments.len() == 1 {
-        let expr = input.arguments.one()?;
-        let expr_type = expr.get_type(input.function_context.schema)?;
-        let expr_raw = unwrap_dictionary_and_ree(&expr_type);
-        if expr_raw.is_string()
-            || (!timestamp_ntz && expr_raw.is_numeric())
-            || matches!(expr_raw, DataType::Date32 | DataType::Date64)
-        {
-            let udf = ScalarUDF::from(
-                Timestamp::try_new(Some(session_timezone), ansi_mode, is_try)?
-                    .with_is_ltz(!timestamp_ntz),
-            );
-            Ok(udf.call(vec![expr]))
-        } else {
-            match (expr_raw, &data_type) {
-                (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
-                    let unpacked = if &expr_type == expr_raw {
-                        expr
-                    } else {
-                        cast(expr, expr_raw.clone())
-                    };
-                    return Ok(cast_timestamp_ltz_to_ntz(
-                        unpacked,
-                        &session_timezone,
-                        is_try,
-                    ));
-                }
-                (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_))) => {
-                    let unpacked = if &expr_type == expr_raw {
-                        expr
-                    } else {
-                        cast(expr, expr_raw.clone())
-                    };
-                    return Ok(cast_timestamp_ntz_to_ltz(
-                        unpacked,
-                        &session_timezone,
-                        is_try,
-                    ));
-                }
-                _ => {}
+    let schema = input.function_context.schema;
+    let num_args = input.arguments.len();
+    let udf = ScalarUDF::from(
+        Timestamp::try_new(Some(Arc::clone(&session_timezone)), ansi_mode, is_try)?
+            .with_is_ltz(is_ltz),
+    );
+
+    let coerce_arg1 =
+        |arg1: Expr| -> PlanResult<Expr> {
+            let (_, field1) = arg1.to_field(schema)?;
+            if is_variant_storage_field(field1.as_ref()) {
+                return Ok(
+                    ScalarUDF::from(VariantGet::new(false, Arc::clone(&session_timezone)))
+                        .call(vec![arg1, lit("$"), lit("string")]),
+                );
             }
-            if is_try {
-                Ok(try_cast(expr, data_type))
+            let raw1 = unwrap_dictionary_and_ree(field1.data_type());
+            if raw1.is_nested() {
+                return Err(PlanError::invalid(format!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `{fn_name}` does not support {}",
+                    field1.data_type()
+                )));
+            }
+            if matches!(
+                raw1,
+                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
+            ) || raw1.is_string()
+                || (num_args == 1 && is_ltz && is_numeric_or_decimal(raw1))
+            {
+                Ok(arg1)
             } else {
-                Ok(cast(expr, data_type))
+                coerce_atomic_to_utf8(arg1, field1.as_ref(), &session_timezone)
             }
-        }
-    } else if input.arguments.len() == 2 {
-        let (value, raw_format) = input.arguments.two()?;
-        let schema = input.function_context.schema;
-        let value_type = value.get_type(schema)?;
-        let value_raw = unwrap_dictionary_and_ree(&value_type);
-        if matches!(
-            value_raw,
-            DataType::Timestamp(_, _) | DataType::Date32 | DataType::Date64
-        ) {
-            let format = coerce_datetime_format("to_timestamp", raw_format, schema)?;
-            let nullable =
-                is_try || !ansi_mode || value.nullable(schema)? || format.nullable(schema)?;
-            let value = match value_raw {
-                DataType::Timestamp(_, _) => value,
-                _ => ScalarUDF::from(
-                    Timestamp::try_new(Some(Arc::clone(&session_timezone)), ansi_mode, is_try)?
-                        .with_is_ltz(true),
-                )
-                .call(vec![value]),
-            };
-            let micros = timestamp_micros(value, schema)?;
-            return declare_nullable_result(cast(micros, data_type), nullable, schema);
-        }
-        let null = timestamp_null(timestamp_ntz);
-        if is_null_literal(&value) || is_null_literal(&raw_format) {
-            return Ok(null);
-        }
-        let udf = ScalarUDF::from(
-            Timestamp::try_new(Some(session_timezone), ansi_mode, is_try)?
-                .with_is_ltz(!timestamp_ntz),
-        );
-        Ok(udf.call(vec![value, raw_format]))
-    } else {
-        let name = match (is_try, timestamp_ntz) {
-            (false, false) => "to_timestamp",
-            (true, false) => "try_to_timestamp",
-            (false, true) => "to_timestamp_ntz",
-            (true, true) => "try_to_timestamp_ntz",
         };
+
+    if num_args == 1 {
+        let arg1 = coerce_arg1(input.arguments.one()?)?;
+        Ok(udf.call(vec![arg1]))
+    } else if num_args == 2 {
+        let (arg1, raw_format) = input.arguments.two()?;
+        let arg1 = coerce_arg1(arg1)?;
+        let format = coerce_datetime_format(fn_name, raw_format, schema, &session_timezone)?;
+        Ok(udf.call(vec![arg1, format]))
+    } else {
         Err(PlanError::invalid(format!(
-            "{name} requires 1 or 2 arguments"
+            "{fn_name} requires 1 or 2 arguments"
         )))
     }
 }
@@ -343,22 +387,47 @@ fn try_to_time(input: ScalarFunctionInput) -> PlanResult<Expr> {
 }
 
 fn time_with_try(input: ScalarFunctionInput, is_try: bool) -> PlanResult<Expr> {
+    let name = if is_try { "try_to_time" } else { "to_time" };
     let session_tz = Arc::clone(&input.function_context.plan_config.session_timezone);
     let ansi_mode = input.function_context.plan_config.ansi_mode;
+    let schema = input.function_context.schema;
+    let coerce_string_param = |expr: Expr, ordinal: &str| -> PlanResult<Expr> {
+        let (_, field) = expr.to_field(schema)?;
+        if is_variant_storage_field(field.as_ref()) {
+            return Ok(
+                ScalarUDF::from(VariantGet::new(false, Arc::clone(&session_tz))).call(vec![
+                    expr,
+                    lit("$"),
+                    lit("string"),
+                ]),
+            );
+        }
+        let dt = field.data_type();
+        let raw = unwrap_dictionary_and_ree(dt);
+        if raw.is_string() || raw.is_null() {
+            Ok(expr)
+        } else {
+            Err(PlanError::invalid(format!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{name}` due to data type mismatch: The {ordinal} parameter requires the \"STRING\" type, however got \"{dt}\"."
+            )))
+        }
+    };
     let udf = ScalarUDF::from(Time::from_parts(
         is_try,
-        Some(session_tz),
+        Some(Arc::clone(&session_tz)),
         ansi_mode,
         6,
         false,
     ));
     if input.arguments.len() == 1 {
-        Ok(udf.call(input.arguments))
+        let arg1 = coerce_string_param(input.arguments.one()?, "first")?;
+        Ok(udf.call(vec![arg1]))
     } else if input.arguments.len() == 2 {
         let (expr, format) = input.arguments.two()?;
-        Ok(udf.call(vec![expr, format]))
+        let arg1 = coerce_string_param(expr, "first")?;
+        let fmt = coerce_string_param(format, "second")?;
+        Ok(udf.call(vec![arg1, fmt]))
     } else {
-        let name = if is_try { "try_to_time" } else { "to_time" };
         Err(PlanError::invalid(format!(
             "{name} requires 1 or 2 arguments"
         )))
@@ -366,23 +435,54 @@ fn time_with_try(input: ScalarFunctionInput, is_try: bool) -> PlanResult<Expr> {
 }
 
 fn from_unixtime(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let (expr, format) = if input.arguments.len() == 1 {
-        let expr = input.arguments.one()?;
-        (expr, lit("yyyy-MM-dd HH:mm:ss"))
+    let timezone = Arc::clone(&input.function_context.plan_config.session_timezone);
+    let ansi_mode = input.function_context.plan_config.ansi_mode;
+    let schema = input.function_context.schema;
+    let (sec, format) = if input.arguments.len() == 1 {
+        (input.arguments.one()?, lit("yyyy-MM-dd HH:mm:ss"))
     } else if input.arguments.len() == 2 {
-        input.arguments.two()?
+        let (sec, raw_format) = input.arguments.two()?;
+        let format = coerce_datetime_format("from_unixtime", raw_format, schema, &timezone)?;
+        (sec, format)
     } else {
         return Err(PlanError::invalid(
             "from_unixtime requires 1 or 2 arguments",
         ));
     };
 
-    let timezone = Arc::clone(&input.function_context.plan_config.session_timezone);
-    let expr = cast(
-        expr,
-        DataType::Timestamp(TimeUnit::Second, Some(Arc::from("UTC"))),
-    );
-    Ok(ScalarUDF::from(DateFormat::new_nullable(timezone)).call(vec![expr, format]))
+    let (_, sec_field) = sec.to_field(schema)?;
+    let sec_i64 = if is_variant_storage_field(sec_field.as_ref()) {
+        ScalarUDF::from(VariantGet::new(!ansi_mode, Arc::clone(&timezone))).call(vec![
+            sec,
+            lit("$"),
+            lit("bigint"),
+        ])
+    } else {
+        let dt = sec_field.data_type();
+        let raw = unwrap_dictionary_and_ree(dt);
+        if raw.is_null() {
+            sec
+        } else if is_numeric_or_decimal(raw) || raw.is_string() {
+            let unpacked = if dt == raw {
+                sec
+            } else {
+                cast(sec, raw.clone())
+            };
+            if raw == &DataType::Int64 {
+                unpacked
+            } else if ansi_mode {
+                cast(unpacked, DataType::Int64)
+            } else {
+                try_cast(unpacked, DataType::Int64)
+            }
+        } else {
+            return Err(PlanError::invalid(format!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `from_unixtime` due to data type mismatch: The first parameter requires the \"BIGINT\" type, however got \"{dt}\"."
+            )));
+        }
+    };
+
+    Ok(ScalarUDF::from(FromUnixTime::new(timezone)).call(vec![sec_i64, format]))
 }
 
 pub(super) fn list_functions() -> Vec<(&'static str, ScalarFunction)> {
@@ -416,7 +516,7 @@ pub(super) fn list_functions() -> Vec<(&'static str, ScalarFunction)> {
             F::custom(|input| to_timestamp(input, true)),
         ),
         ("to_unix_timestamp", F::custom(to_unix_timestamp)),
-        ("try_to_date", F::unknown("try_to_date")),
+        ("try_to_date", F::custom(try_to_date)),
         ("try_to_time", F::custom(try_to_time)),
         (
             "try_to_timestamp",

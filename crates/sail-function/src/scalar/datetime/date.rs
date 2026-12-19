@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, Date32Array, NullBufferBuilder, new_empty_array, new_null_array,
 };
 use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::datatypes::{
-    ArrowTimestampType, DataType, Date32Type, Date64Type, Field, FieldRef, TimeUnit,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType,
+    ArrowTimestampType, DataType, Date64Type, Field, FieldRef, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::interval_arithmetic::Interval;
@@ -148,12 +148,14 @@ impl Date {
         safe: bool,
     ) -> Result<Option<i32>> {
         match format
-            .parse_date_value(value)
-            .map(Date32Type::from_naive_date)
+            .parse_wide(value)
+            .and_then(|parsed| parsed.to_date32())
         {
             Ok(v) => Ok(Some(v)),
             Err(_) if safe => Ok(None),
-            Err(e) => Err(e),
+            Err(e) => Err(exec_datafusion_err!(
+                "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed: {e}"
+            )),
         }
     }
 
@@ -302,16 +304,6 @@ impl Date {
             DataType::Timestamp(unit, None) => {
                 Ok(Some(self.convert_ntz_timestamp(arg, *unit, number_rows)?))
             }
-            DataType::Null => {
-                if matches!(arg, ColumnarValue::Scalar(_)) {
-                    Ok(Some(ColumnarValue::Scalar(ScalarValue::Date32(None))))
-                } else {
-                    Ok(Some(ColumnarValue::Array(new_null_array(
-                        &DataType::Date32,
-                        number_rows,
-                    ))))
-                }
-            }
             _ => Ok(None),
         }
     }
@@ -344,16 +336,15 @@ impl ScalarUDFImpl for Date {
         };
         let nullable = match args.arg_fields {
             [arg1] => {
-                let arg1_nullable =
-                    arg1.is_nullable() || unpacked_values_nullable(arg1.data_type());
-                typed_nullable(
-                    unwrap_dictionary_and_ree(arg1.data_type()),
-                    arg1_nullable,
-                    self.force_nullable,
-                )
+                let dt = unwrap_dictionary_and_ree(arg1.data_type());
+                let arg1_nullable = arg1.is_nullable()
+                    || unpacked_values_nullable(arg1.data_type())
+                    || dt.is_null();
+                typed_nullable(dt, arg1_nullable, self.force_nullable)
             }
             [timestamp, offset]
                 if !self.is_try
+                    && !self.null_on_overflow
                     && matches!(
                         unwrap_dictionary_and_ree(timestamp.data_type()),
                         DataType::Timestamp(_, Some(_))
@@ -366,10 +357,14 @@ impl ScalarUDFImpl for Date {
                     || self.force_nullable
             }
             [arg1, fmt] => {
-                let arg1_nullable =
-                    arg1.is_nullable() || unpacked_values_nullable(arg1.data_type());
-                let fmt_nullable = fmt.is_nullable() || unpacked_values_nullable(fmt.data_type());
                 let dt = unwrap_dictionary_and_ree(arg1.data_type());
+                let fmt_dt = unwrap_dictionary_and_ree(fmt.data_type());
+                let arg1_nullable = arg1.is_nullable()
+                    || unpacked_values_nullable(arg1.data_type())
+                    || dt.is_null();
+                let fmt_nullable = fmt.is_nullable()
+                    || unpacked_values_nullable(fmt.data_type())
+                    || fmt_dt.is_null();
                 if matches!(
                     dt,
                     DataType::Date32
@@ -437,7 +432,10 @@ impl ScalarUDFImpl for Date {
             if format_dt != DataType::Int32
                 && matches!(
                     unwrap_dictionary_and_ree(&arg1_dt),
-                    DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+                    DataType::Date32
+                        | DataType::Date64
+                        | DataType::Timestamp(_, _)
+                        | DataType::Null
                 )
             {
                 let force_nullable = self.force_nullable
@@ -555,6 +553,10 @@ impl ScalarUDFImpl for Date {
             _ => return exec_err!("spark_date requires 1 or 2 arguments"),
         };
 
+        if number_rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(&DataType::Date32)));
+        }
+
         let arg_dt = arg.data_type();
         let leaf_dt = unwrap_dictionary_and_ree(&arg_dt);
         if let DataType::Timestamp(unit, Some(_)) = leaf_dt
@@ -579,9 +581,6 @@ impl ScalarUDFImpl for Date {
             None => matches!(&arg, ColumnarValue::Scalar(_)),
         };
         let rows = if all_scalar { 1 } else { number_rows };
-        if rows == 0 {
-            return Ok(ColumnarValue::Array(new_empty_array(&DataType::Date32)));
-        }
 
         match format {
             None => {
@@ -596,14 +595,35 @@ impl ScalarUDFImpl for Date {
                     };
                 }
                 let val_acc = StringColumnAccessor::try_from_columnar(&arg, rows)?;
-                let mut values = Vec::with_capacity(rows);
-                let mut nulls = NullBufferBuilder::new(rows);
-                for i in 0..rows {
+                let row_count = val_acc.len();
+                let mut special_ctx: Option<(SparkTimeZone, i64)> = None;
+                let mut values = Vec::with_capacity(row_count);
+                let mut nulls = NullBufferBuilder::new(row_count);
+                for i in 0..row_count {
                     let Some(s) = val_acc.value_at(i) else {
                         values.push(0);
                         nulls.append_null();
                         continue;
                     };
+                    if all_scalar && parse_special_datetime_kind(s).is_some() {
+                        let (tz, now_us) = match &special_ctx {
+                            Some(ctx) => ctx,
+                            None => {
+                                special_ctx = Some((
+                                    self.resolve_spark_tz(&config_options)?,
+                                    system_now_utc_micros(),
+                                ));
+                                special_ctx.as_ref().ok_or_else(|| {
+                                    exec_datafusion_err!("failed to cache special date context")
+                                })?
+                            }
+                        };
+                        if let Some(d) = evaluate_special_date(s, tz, *now_us) {
+                            values.push(d);
+                            nulls.append_non_null();
+                            continue;
+                        }
+                    }
                     match Self::string_to_date32(s, safe)? {
                         Some(d) => {
                             values.push(d);
@@ -636,10 +656,16 @@ impl ScalarUDFImpl for Date {
                 }
                 let val_acc = StringColumnAccessor::try_from_columnar(&arg, rows)?;
                 let fmt_acc = StringColumnAccessor::try_from_columnar(&fmt_col, rows)?;
+                if val_acc.len() != fmt_acc.len() {
+                    return exec_err!(
+                        "spark_date value and format arrays must have the same length"
+                    );
+                }
+                let row_count = val_acc.len();
                 let mut fmt_cache = StringMetadataCache::<DateTimeFormat>::new(&fmt_acc);
-                let mut values = Vec::with_capacity(rows);
-                let mut nulls = NullBufferBuilder::new(rows);
-                for i in 0..rows {
+                let mut values = Vec::with_capacity(row_count);
+                let mut nulls = NullBufferBuilder::new(row_count);
+                for i in 0..row_count {
                     let Some(s) = val_acc.value_at(i) else {
                         values.push(0);
                         nulls.append_null();
@@ -743,4 +769,14 @@ fn ntz_array_to_date32<T: ArrowTimestampType>(
         }
     }
     Ok(Date32Array::new(ScalarBuffer::from(values), nulls.finish()))
+}
+
+fn system_now_utc_micros() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
+        Err(e) => {
+            let neg = i128::try_from(e.duration().as_micros()).unwrap_or(0);
+            i64::try_from(-neg).unwrap_or(i64::MIN)
+        }
+    }
 }

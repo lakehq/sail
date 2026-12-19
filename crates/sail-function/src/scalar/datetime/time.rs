@@ -14,7 +14,6 @@ use arrow::datatypes::{
     Time64NanosecondType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
     TimestampNanosecondType, TimestampSecondType,
 };
-use chrono::{NaiveTime, Timelike};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
@@ -31,14 +30,7 @@ use crate::scalar::datetime::utils::exec::{
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 
-const DEFAULT_TIME_FORMATS: &[&str] = &[
-    "%H:%M:%S%.f",
-    "%H:%M:%S",
-    "%H:%M",
-    "%H:%M:%S%.f %p",
-    "%H:%M:%S %p",
-    "%H:%M %p",
-];
+const DEFAULT_TIME_PATTERN: &str = "HH:mm:ss.SSSSSS";
 
 const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 
@@ -239,39 +231,31 @@ impl Time {
         }
     }
 
-    fn naive_time_to_us(t: NaiveTime) -> i64 {
-        let seconds = i64::from(t.num_seconds_from_midnight());
-        let nanos = i64::from(t.nanosecond());
-        seconds * 1_000_000 + nanos / 1_000
-    }
-
     fn string_to_time_us_default(value: &str, is_try: bool) -> Result<Option<i64>> {
         if let Some(nanos) = parse_time_nanoseconds(value) {
             return Ok(Some(nanos.div_euclid(1_000)));
         }
-        for fmt in DEFAULT_TIME_FORMATS {
-            if let Ok(t) = NaiveTime::parse_from_str(value, fmt) {
-                return Ok(Some(Self::naive_time_to_us(t)));
-            }
-        }
         if is_try {
             Ok(None)
         } else {
-            Err(exec_datafusion_err!(
-                "cannot parse '{value}' as time with default formats"
-            ))
+            exec_err!(
+                "[CANNOT_PARSE_TIME] The input string '{value}' cannot be parsed to a TIME value because it does not match to the datetime format '{DEFAULT_TIME_PATTERN}'."
+            )
         }
     }
 
     fn string_to_time_us_with_format(
         value: &str,
+        pattern: &str,
         format: &DateTimeFormat,
         is_try: bool,
     ) -> Result<Option<i64>> {
-        match format.parse_datetime_value(value) {
-            Ok(parsed) => Ok(Some(Self::naive_time_to_us(parsed.datetime.time()))),
+        match format.parse_wide(value) {
+            Ok(parsed) => Ok(Some(parsed.to_time_nanos().div_euclid(1_000))),
             Err(_) if is_try => Ok(None),
-            Err(e) => Err(e),
+            Err(_) => exec_err!(
+                "[CANNOT_PARSE_TIME] The input string '{value}' cannot be parsed to a TIME value because it does not match to the datetime format '{pattern}'."
+            ),
         }
     }
 
@@ -283,7 +267,7 @@ impl Time {
         let format = match cache.entry(pattern.to_string()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let format = match DateTimeFormat::for_parsing(pattern) {
+                let format = match DateTimeFormat::for_time_parsing(pattern) {
                     Ok(format) => Some(format),
                     Err(_) if is_try => None,
                     Err(e) => return Err(e),
@@ -493,19 +477,29 @@ impl Time {
 
     fn invoke_parse_function(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ScalarFunctionArgs {
-            args,
-            number_rows,
-            config_options,
-            ..
+            args, number_rows, ..
         } = args;
         let Some(first) = args.first() else {
             return Err(invalid_arg_count_exec_err(self.name(), (1, 2), 0));
         };
+        if args.len() > 2 {
+            return Err(invalid_arg_count_exec_err(self.name(), (1, 2), args.len()));
+        }
         let first_leaf = unwrap_dictionary_and_ree(&first.data_type()).clone();
-        if !first_leaf.is_string() {
-            // Non-string compatibility path used prior to M4 `to_time` strict STRING check.
-            let cast_mode = Time::new_cast(!self.is_try, self.timezone.clone(), 6, self.is_try);
-            return cast_mode.invoke_cast(first, &config_options, number_rows);
+        if !first_leaf.is_string() && !matches!(first_leaf, DataType::Null) {
+            return exec_err!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{}` due to data type mismatch: The first parameter requires the \"STRING\" type, however got \"{first_leaf}\".",
+                self.name()
+            );
+        }
+        if let Some(fmt_arg) = args.get(1) {
+            let fmt_leaf = unwrap_dictionary_and_ree(&fmt_arg.data_type()).clone();
+            if !fmt_leaf.is_string() && !matches!(fmt_leaf, DataType::Null) {
+                return exec_err!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{}` due to data type mismatch: The second parameter requires the \"STRING\" type, however got \"{fmt_leaf}\".",
+                    self.name()
+                );
+            }
         }
 
         let out_dt = DataType::Time64(TimeUnit::Microsecond);
@@ -522,20 +516,10 @@ impl Time {
 
         let is_scalar = all_scalars;
         let rows = if is_scalar { 1 } else { number_rows };
-        let val_arr = first.to_array(rows)?;
-        let val_accessor = StringColumnAccessor::try_new(val_arr.as_ref())?;
+        let val_accessor = StringColumnAccessor::try_from_columnar(first, rows)?;
 
         let out_arr: ArrayRef = if let Some(fmt_arg) = args.get(1) {
-            let fmt_leaf = unwrap_dictionary_and_ree(&fmt_arg.data_type()).clone();
-            if !fmt_leaf.is_string() && !matches!(fmt_leaf, DataType::Null) {
-                return Err(unsupported_data_type_exec_err(
-                    self.name(),
-                    "STRING",
-                    &fmt_leaf,
-                ));
-            }
-            let fmt_arr = fmt_arg.to_array(rows)?;
-            let fmt_accessor = StringColumnAccessor::try_new(fmt_arr.as_ref())?;
+            let fmt_accessor = StringColumnAccessor::try_from_columnar(fmt_arg, rows)?;
             if val_accessor.len() != fmt_accessor.len() {
                 return exec_err!(
                     "{}: value array length ({}) does not match format array length ({})",
@@ -550,9 +534,14 @@ impl Time {
                 match (val_accessor.value_at(i), fmt_accessor.value_at(i)) {
                     (Some(value), Some(pattern)) => {
                         match Self::get_or_parse_format(&mut cache, pattern, self.is_try)? {
-                            Some(format) => builder.append_option(
-                                Self::string_to_time_us_with_format(value, format, self.is_try)?,
-                            ),
+                            Some(format) => {
+                                builder.append_option(Self::string_to_time_us_with_format(
+                                    value,
+                                    pattern,
+                                    format,
+                                    self.is_try,
+                                )?)
+                            }
                             None => builder.append_null(),
                         }
                     }
@@ -651,23 +640,40 @@ impl ScalarUDFImpl for Time {
         let Some(first) = arg_types.first() else {
             return Err(invalid_arg_count_exec_err(self.name(), expected_range, 0));
         };
-        match unwrap_dictionary_and_ree(first) {
-            DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-            | DataType::Time32(_)
-            | DataType::Time64(_)
-            | DataType::Timestamp(_, _)
-            | DataType::Null => {}
-            other => {
-                return Err(unsupported_data_type_exec_err(
-                    self.name(),
-                    "STRING, TIME, TIMESTAMP or NULL",
-                    other,
-                ));
+        let mut coerced = arg_types.to_vec();
+        if self.is_cast {
+            match unwrap_dictionary_and_ree(first) {
+                DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _)
+                | DataType::Null => {}
+                other => {
+                    return Err(unsupported_data_type_exec_err(
+                        self.name(),
+                        "STRING, TIME, TIMESTAMP or NULL",
+                        other,
+                    ));
+                }
+            }
+        } else {
+            match unwrap_dictionary_and_ree(first) {
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {}
+                DataType::Null => {
+                    if let Some(slot) = coerced.get_mut(0) {
+                        *slot = DataType::Utf8;
+                    }
+                }
+                other => {
+                    return exec_err!(
+                        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{}` due to data type mismatch: The first parameter requires the \"STRING\" type, however got \"{other}\".",
+                        self.name()
+                    );
+                }
             }
         }
-        let mut coerced = arg_types.to_vec();
         if let Some(format) = arg_types.get(1) {
             match unwrap_dictionary_and_ree(format) {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {}
@@ -677,7 +683,10 @@ impl ScalarUDFImpl for Time {
                     }
                 }
                 other => {
-                    return Err(unsupported_data_type_exec_err(self.name(), "STRING", other));
+                    return exec_err!(
+                        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{}` due to data type mismatch: The second parameter requires the \"STRING\" type, however got \"{other}\".",
+                        self.name()
+                    );
                 }
             }
         }

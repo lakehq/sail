@@ -373,8 +373,7 @@ Feature: unix_timestamp with an argument coming from a column
         | DATE          | DATE '2020-01-01'                     | 1577836800 |
         | TIMESTAMP_NTZ | TIMESTAMP_NTZ '2020-01-01 00:00:00'   | 1577836800 |
 
-    @sail-bug
-    Scenario Outline: the unix_* trio rejects them: <case>
+    Scenario Outline: the unix_* trio rejects DATE: <case>
       When query
         """
         SELECT <fn>(<input>) AS result
@@ -382,10 +381,23 @@ Feature: unix_timestamp with an argument coming from a column
       Then query error due to data type mismatch
 
       Examples:
-        | case                | fn           | input                               |
-        | unix_seconds, DATE  | unix_seconds | DATE '2020-01-01'                   |
-        | unix_seconds, NTZ   | unix_seconds | TIMESTAMP_NTZ '2020-01-01 00:00:00' |
-        | unix_millis, DATE   | unix_millis  | DATE '2020-01-01'                   |
-        | unix_millis, NTZ    | unix_millis  | TIMESTAMP_NTZ '2020-01-01 00:00:00' |
-        | unix_micros, DATE   | unix_micros  | DATE '2020-01-01'                   |
-        | unix_micros, NTZ    | unix_micros  | TIMESTAMP_NTZ '2020-01-01 00:00:00' |
+        | case               | fn           | input             |
+        | unix_seconds, DATE | unix_seconds | DATE '2020-01-01' |
+        | unix_millis, DATE  | unix_millis  | DATE '2020-01-01' |
+        | unix_micros, DATE  | unix_micros  | DATE '2020-01-01' |
+
+    @spark-4.3
+    Scenario Outline: the unix_* trio accepts TIMESTAMP_NTZ on the UTC grid: <case>
+      When query
+        """
+        SELECT <fn>(TIMESTAMP_NTZ '2020-01-01 00:00:00') AS result
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | case         | fn           | result           |
+        | unix_seconds | unix_seconds | 1577836800       |
+        | unix_millis  | unix_millis  | 1577836800000    |
+        | unix_micros  | unix_micros  | 1577836800000000 |

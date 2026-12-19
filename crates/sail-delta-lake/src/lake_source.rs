@@ -876,8 +876,8 @@ pub(crate) async fn plan_delta_write(
     // A barrier prevents filter pushdown from evaluating the assertion on rows
     // that the source query has filtered out.
     let physical_input = if let Some(predicate) = replace_where_check {
-        let predicate =
-            sail_logical_plan::session_timestamp::coerce_and_simplify_with_session_timezone(
+        let (_, predicate) =
+            sail_logical_plan::session_timestamp::coerce_and_rewrite_with_session_timezone(
                 predicate,
                 logical_input.schema(),
                 ctx,

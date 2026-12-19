@@ -22,27 +22,7 @@ Feature: to_time (strict variant)
         | With microseconds | '10:30:45.123456'      | 10:30:45.123456 |
         | With format       | '10-30-45', 'HH-mm-ss' | 10:30:45        |
 
-  Rule: Two-argument form is type-consistent with the one-argument form
-
-    # Regression: in the 2-arg form a non-string first argument (TIME/TIMESTAMP)
-    # must be coerced exactly as in the 1-arg form — cast straight to TIME with
-    # the format ignored — not stringified and re-parsed through the format
-    # (which would fail). See `time_with_try` in datetime.rs.
-
-    @sail-only
-    Scenario Outline: Two-arg: <case>
-      When query
-        """
-        SELECT to_time(<arg>, <fmt>) AS result
-        """
-      Then query result
-        | result   |
-        | 10:30:45 |
-
-      Examples:
-        | case                                                              | arg                             | fmt        |
-        | TIMESTAMP first argument ignores the format and extracts the time | TIMESTAMP '2024-01-15 10:30:45' | 'HH:mm:ss' |
-        | TIME first argument ignores the format                            | TIME '10:30:45'                 | 'HH-mm-ss' |
+  Rule: Non-string first-argument types are rejected in the two-argument form too
 
     @sail-only
     Scenario: Unsupported first-argument type is rejected with a format too
@@ -70,7 +50,7 @@ Feature: to_time (strict variant)
         """
         SELECT to_time(<arg>)
         """
-      Then query error cannot parse|UNSUPPORTED_OPERATION|Unsupported|data type
+      Then query error CANNOT_PARSE_TIME|cannot (be )?parse|DATATYPE_MISMATCH|UNSUPPORTED_OPERATION|Unsupported|data type
 
       Examples:
         | case                           | arg          |
@@ -142,7 +122,6 @@ Feature: to_time (strict variant)
     # file asserts Sail's behaviour as if it were correct, and because @sail-only is
     # skipped on the JVM it can never catch this.
 
-    @sail-bug
     Scenario Outline: One-arg form rejects a non-STRING first argument: <case>
       Given config spark.sql.timeType.enabled = true
       When query
@@ -161,7 +140,6 @@ Feature: to_time (strict variant)
         | TIMESTAMP_NTZ | TIMESTAMP_NTZ '2024-01-15 12:00:00' |
         | TIME          | TIME '12:30:00'                     |
 
-    @sail-bug
     Scenario Outline: try_to_time rejects a non-STRING first argument too: <case>
       # The try_ variant swallows VALUE errors, not ANALYSIS errors, so the type check
       # still fires. That is what distinguishes an analysis-time guard from a runtime one.
@@ -185,7 +163,6 @@ Feature: to_time (strict variant)
     # distinguishes Spark's message from Sail's own wording ("cannot parse '...' as time
     # with default formats"), which a `.*` assertion would let through.
 
-    @sail-bug
     Scenario Outline: Unparseable input: <case>
       Given config spark.sql.timeType.enabled = true
       When query

@@ -318,7 +318,6 @@ Feature: to_timestamp (strict variant)
     # TIME is cast to TIMESTAMP by adding today's date, so it is not asserted here
     # (the value is not stable); see the TIME rule in to_time.feature.
 
-    @sail-bug
     Scenario Outline: Non-string input without ANSI: <case>
       Given config spark.sql.ansi.enabled = false
       When query

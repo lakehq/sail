@@ -166,7 +166,7 @@ impl ScalarUDFImpl for UnixTimestamp {
             let arg1_dt = info.get_data_type(&arg1)?;
             if matches!(
                 unwrap_dictionary_and_ree(&arg1_dt),
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
             ) {
                 let fmt_nullable = info.nullable(&fmt)?;
                 let pruned = UnixTimestamp::from_parts(
@@ -435,29 +435,12 @@ impl UnixTimestamp {
         session_tz: &SparkTimeZone,
         safe: bool,
     ) -> Result<Option<i64>> {
-        let Some(parsed) = timestamp_parse_result(format.parse_datetime_value(value), safe)? else {
+        let Some(parsed) = timestamp_parse_result(format.parse_wide(value), safe)? else {
             return Ok(None);
         };
-        let naive_micros = parsed.datetime.and_utc().timestamp_micros();
-        let utc_micros = if let Some(offset) = parsed.offset {
-            let offset_micros = i64::from(offset.local_minus_utc()) * 1_000_000;
-            let Some(u) = naive_micros.checked_sub(offset_micros) else {
-                return timestamp_parse_result(Err::<i64, _>("timestamp offset overflow"), safe);
-            };
-            u
-        } else {
-            let eff_tz = if let Some(ref tz_name) = parsed.timezone {
-                let Some(tz) = timestamp_parse_result(SparkTimeZone::parse(tz_name), safe)? else {
-                    return Ok(None);
-                };
-                tz
-            } else {
-                *session_tz
-            };
-            let Some(u) = eff_tz.local_to_utc_micros(naive_micros) else {
-                return timestamp_parse_result(Err::<i64, _>("timestamp out of range"), safe);
-            };
-            u
+        let Some(utc_micros) = timestamp_parse_result(parsed.to_utc_micros(session_tz), safe)?
+        else {
+            return Ok(None);
         };
         // Spark `unix_timestamp` truncates toward zero (`micros / 1_000_000`).
         Ok(Some(utc_micros / 1_000_000))

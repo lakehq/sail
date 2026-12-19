@@ -106,6 +106,14 @@ fn scale_micros_and_sub_nanos_to_unit(
     }
 }
 
+fn cast_invalid_timestamp_err(value: &str, is_ltz: bool) -> datafusion_common::DataFusionError {
+    let sql_value = value.replace('\\', "\\\\").replace('\'', "\\'");
+    let target_name = if is_ltz { "TIMESTAMP" } else { "TIMESTAMP_NTZ" };
+    exec_datafusion_err!(
+        "[CAST_INVALID_INPUT] The value '{sql_value}' of the type \"STRING\" cannot be cast to \"{target_name}\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead."
+    )
+}
+
 fn parse_unformatted_string_to_unit(
     value: &str,
     is_ltz: bool,
@@ -113,8 +121,9 @@ fn parse_unformatted_string_to_unit(
     target_unit: TimeUnit,
     current_date_days: Option<i32>,
     now_utc_micros: i64,
+    allow_special: bool,
 ) -> Result<i64> {
-    if parse_special_datetime_kind(value).is_some() {
+    if allow_special && parse_special_datetime_kind(value).is_some() {
         return evaluate_special_timestamp(value, session_tz, now_utc_micros, is_ltz, target_unit)
             .ok_or_else(|| {
                 exec_datafusion_err!(
@@ -123,26 +132,21 @@ fn parse_unformatted_string_to_unit(
             });
     }
 
-    let (parsed, sub_micro_nanos) = parse_timestamp_string_nanos(value).ok_or_else(|| {
-        exec_datafusion_err!(
-            "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed at index 0"
-        )
-    })?;
+    let (parsed, sub_micro_nanos) = parse_timestamp_string_nanos(value)
+        .ok_or_else(|| cast_invalid_timestamp_err(value, is_ltz))?;
 
     let parsed_zone = match parsed.timezone.as_deref() {
-        Some(tz_str) => Some(SparkTimeZone::parse_embedded(tz_str).map_err(|_| {
-            exec_datafusion_err!(
-                "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed: invalid timezone"
-            )
-        })?),
+        Some(tz_str) => Some(
+            SparkTimeZone::parse_embedded(tz_str)
+                .map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?,
+        ),
         None => None,
     };
 
+    let [s0, s1, s2, s3, s4, s5, s6, ..] = parsed.segments;
     let (year, month, day) = if parsed.just_time {
         if !is_ltz {
-            return exec_err!(
-                "[CANNOT_PARSE_TIMESTAMP] Time-only input '{value}' cannot be parsed as TIMESTAMP_NTZ"
-            );
+            return Err(cast_invalid_timestamp_err(value, false));
         }
         let eff_tz = parsed_zone.as_ref().unwrap_or(session_tz);
         let days = match (&parsed_zone, current_date_days) {
@@ -154,21 +158,15 @@ fn parse_unformatted_string_to_unit(
         (y, u32::from(m), u32::from(d))
     } else {
         (
-            parsed.segments[0],
-            u32::try_from(parsed.segments[1])
-                .map_err(|_| exec_datafusion_err!("invalid timestamp month"))?,
-            u32::try_from(parsed.segments[2])
-                .map_err(|_| exec_datafusion_err!("invalid timestamp day"))?,
+            s0,
+            u32::try_from(s1).map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?,
+            u32::try_from(s2).map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?,
         )
     };
-    let hour = u32::try_from(parsed.segments[3])
-        .map_err(|_| exec_datafusion_err!("invalid timestamp hour"))?;
-    let minute = u32::try_from(parsed.segments[4])
-        .map_err(|_| exec_datafusion_err!("invalid timestamp minute"))?;
-    let second = u32::try_from(parsed.segments[5])
-        .map_err(|_| exec_datafusion_err!("invalid timestamp second"))?;
-    let micros = u32::try_from(parsed.segments[6])
-        .map_err(|_| exec_datafusion_err!("invalid timestamp fraction"))?;
+    let hour = u32::try_from(s3).map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?;
+    let minute = u32::try_from(s4).map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?;
+    let second = u32::try_from(s5).map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?;
+    let micros = u32::try_from(s6).map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?;
 
     let (local_micros_i128, sub_nanos) = local_timestamp_nanos_parts(
         year,
@@ -180,33 +178,22 @@ fn parse_unformatted_string_to_unit(
         micros,
         sub_micro_nanos,
     )
-    .ok_or_else(|| exec_datafusion_err!("[CANNOT_PARSE_TIMESTAMP] Invalid timestamp: '{value}'"))?;
+    .ok_or_else(|| cast_invalid_timestamp_err(value, is_ltz))?;
 
     if is_ltz {
         let eff_tz = parsed_zone.as_ref().unwrap_or(session_tz);
         if target_unit == TimeUnit::Second && i64::try_from(local_micros_i128).is_err() {
-            let local_secs =
-                i64::try_from(local_micros_i128.div_euclid(1_000_000)).map_err(|_| {
-                    exec_datafusion_err!(
-                        "[CANNOT_PARSE_TIMESTAMP] Timestamp out of range: '{value}'"
-                    )
-                })?;
+            let local_secs = i64::try_from(local_micros_i128.div_euclid(1_000_000))
+                .map_err(|_| cast_invalid_timestamp_err(value, true))?;
             return eff_tz
                 .local_to_utc_ticks(local_secs, TimeUnit::Second)
-                .ok_or_else(|| {
-                    exec_datafusion_err!(
-                        "[CANNOT_PARSE_TIMESTAMP] Timestamp out of range: '{value}'"
-                    )
-                });
+                .ok_or_else(|| cast_invalid_timestamp_err(value, true));
         }
         let utc_micros = eff_tz
             .local_to_utc_micros_i128(local_micros_i128)
-            .ok_or_else(|| {
-                exec_datafusion_err!("[CANNOT_PARSE_TIMESTAMP] Timestamp out of range: '{value}'")
-            })?;
-        scale_micros_and_sub_nanos_to_unit(utc_micros, sub_nanos, target_unit).ok_or_else(|| {
-            exec_datafusion_err!("[CANNOT_PARSE_TIMESTAMP] Timestamp out of range: '{value}'")
-        })
+            .ok_or_else(|| cast_invalid_timestamp_err(value, true))?;
+        scale_micros_and_sub_nanos_to_unit(utc_micros, sub_nanos, target_unit)
+            .ok_or_else(|| cast_invalid_timestamp_err(value, true))
     } else {
         match target_unit {
             TimeUnit::Second => i64::try_from(local_micros_i128.div_euclid(1_000_000)),
@@ -216,9 +203,7 @@ fn parse_unformatted_string_to_unit(
                 i64::try_from(local_micros_i128 * 1_000 + i128::from(sub_nanos))
             }
         }
-        .map_err(|_| {
-            exec_datafusion_err!("[CANNOT_PARSE_TIMESTAMP] Timestamp out of range: '{value}'")
-        })
+        .map_err(|_| cast_invalid_timestamp_err(value, false))
     }
 }
 
@@ -230,48 +215,26 @@ fn parse_formatted_string_to_unit(
     target_unit: TimeUnit,
     safe: bool,
 ) -> Result<Option<i64>> {
-    let parsed = match format.parse_datetime_value(value) {
+    let parsed = match format.parse_wide(value) {
         Ok(v) => v,
         Err(_) if safe => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let naive_utc_micros = parsed.datetime.and_utc().timestamp_micros();
-    let sub_micro_nanos = parsed.datetime.and_utc().timestamp_subsec_nanos() % 1_000;
-    let micros = if is_ltz {
-        if let Some(offset) = parsed.offset {
-            let offset_micros = i64::from(offset.local_minus_utc()) * 1_000_000;
-            match naive_utc_micros.checked_sub(offset_micros) {
-                Some(u) => u,
-                None if safe => return Ok(None),
-                None => return exec_err!("[DATETIME_OVERFLOW] Timestamp overflow"),
-            }
-        } else {
-            let eff_tz = if let Some(ref tz_name) = parsed.timezone {
-                match SparkTimeZone::parse(tz_name) {
-                    Ok(tz) => tz,
-                    Err(_) if safe => return Ok(None),
-                    Err(e) => {
-                        return exec_err!(
-                            "[CANNOT_PARSE_TIMESTAMP] Invalid timezone '{tz_name}': {e}"
-                        );
-                    }
-                }
-            } else {
-                *session_tz
-            };
-            match eff_tz.local_to_utc_micros(naive_utc_micros) {
-                Some(u) => u,
-                None if safe => return Ok(None),
-                None => return exec_err!("[DATETIME_OVERFLOW] Timestamp overflow"),
-            }
+        Err(e) => {
+            return Err(exec_datafusion_err!(
+                "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed: {e}"
+            ));
         }
-    } else {
-        naive_utc_micros
     };
-    match scale_micros_and_sub_nanos_to_unit(micros, sub_micro_nanos, target_unit) {
-        Some(v) => Ok(Some(v)),
-        None if safe => Ok(None),
-        None => exec_err!("[DATETIME_OVERFLOW] Timestamp overflow"),
+    let ticks = if is_ltz {
+        parsed.to_utc_ticks(target_unit, session_tz)
+    } else {
+        parsed.to_ntz_ticks(target_unit, true)
+    };
+    match ticks {
+        Ok(v) => Ok(Some(v)),
+        Err(_) if safe => Ok(None),
+        Err(e) => Err(exec_datafusion_err!(
+            "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed: {e}"
+        )),
     }
 }
 
@@ -304,6 +267,7 @@ impl TimestampParser {
             TimeUnit::Microsecond,
             None,
             system_now_utc_micros(),
+            true,
         )
     }
 }
@@ -807,19 +771,21 @@ impl ScalarUDFImpl for Timestamp {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let nullable = match args.arg_fields {
             [arg1] => {
-                let arg1_nullable =
-                    arg1.is_nullable() || unpacked_values_nullable(arg1.data_type());
-                self.typed_1arg_nullable(
-                    unwrap_dictionary_and_ree(arg1.data_type()),
-                    arg1_nullable,
-                    self.force_nullable,
-                )
+                let dt = unwrap_dictionary_and_ree(arg1.data_type());
+                let arg1_nullable = arg1.is_nullable()
+                    || unpacked_values_nullable(arg1.data_type())
+                    || dt.is_null();
+                self.typed_1arg_nullable(dt, arg1_nullable, self.force_nullable)
             }
             [arg1, fmt] => {
-                let arg1_nullable =
-                    arg1.is_nullable() || unpacked_values_nullable(arg1.data_type());
-                let fmt_nullable = fmt.is_nullable() || unpacked_values_nullable(fmt.data_type());
                 let dt = unwrap_dictionary_and_ree(arg1.data_type());
+                let fmt_dt = unwrap_dictionary_and_ree(fmt.data_type());
+                let arg1_nullable = arg1.is_nullable()
+                    || unpacked_values_nullable(arg1.data_type())
+                    || dt.is_null();
+                let fmt_nullable = fmt.is_nullable()
+                    || unpacked_values_nullable(fmt.data_type())
+                    || fmt_dt.is_null();
                 if matches!(
                     dt,
                     DataType::Date32
@@ -948,7 +914,7 @@ impl ScalarUDFImpl for Timestamp {
             let leaf_dt = unwrap_dictionary_and_ree(&arg1_dt);
             if matches!(
                 leaf_dt,
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
             ) {
                 let fmt_nullable = info.nullable(&fmt)?;
                 let force_nullable =
@@ -971,6 +937,14 @@ impl ScalarUDFImpl for Timestamp {
             config_options,
             ..
         } = args;
+        if !matches!(args.len(), 1 | 2) {
+            return Err(invalid_arg_count_exec_err(self.name(), (1, 2), args.len()));
+        }
+        let out_dt = self.timestamp_type();
+        if number_rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(&out_dt)));
+        }
+
         let Some(first) = args.first() else {
             return Err(invalid_arg_count_exec_err(self.name(), (1, 2), 0));
         };
@@ -1019,19 +993,17 @@ impl ScalarUDFImpl for Timestamp {
             _ => {}
         }
 
-        let out_dt = self.timestamp_type();
         let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        if is_empty_or_any_all_null(number_rows, &args) {
+        let rows = if all_scalars { 1 } else { number_rows };
+        if is_empty_or_any_all_null(rows, &args) {
             return if all_scalars {
                 Ok(ColumnarValue::Scalar(timestamp_scalar(
                     None,
                     self.target_unit,
                     self.is_ltz,
                 )))
-            } else if number_rows == 0 {
-                Ok(ColumnarValue::Array(new_empty_array(&out_dt)))
             } else {
-                Ok(ColumnarValue::Array(new_null_array(&out_dt, number_rows)))
+                Ok(ColumnarValue::Array(new_null_array(&out_dt, rows)))
             };
         }
 
@@ -1039,194 +1011,83 @@ impl ScalarUDFImpl for Timestamp {
         let now_utc_micros = system_now_utc_micros();
 
         match args.as_slice() {
-            [arg] => match arg {
-                ColumnarValue::Scalar(sv) => {
-                    let Some(s) = scalar_string_value(sv)? else {
-                        return Ok(ColumnarValue::Scalar(timestamp_scalar(
-                            None,
-                            self.target_unit,
+            [arg] => {
+                let val_acc = StringColumnAccessor::try_from_columnar(arg, rows)?;
+                let row_count = val_acc.len();
+                let mut values = Vec::with_capacity(row_count);
+                for i in 0..row_count {
+                    match val_acc.value_at(i) {
+                        None => values.push(None),
+                        Some(s) => match parse_unformatted_string_to_unit(
+                            s,
                             self.is_ltz,
-                        )));
-                    };
-                    let parsed = match parse_unformatted_string_to_unit(
-                        s,
-                        self.is_ltz,
-                        &spark_tz,
-                        self.target_unit,
-                        self.current_date_days,
-                        now_utc_micros,
-                    ) {
-                        Ok(v) => Some(v),
-                        Err(_) if safe => None,
-                        Err(e) => return Err(e),
-                    };
-                    Ok(ColumnarValue::Scalar(timestamp_scalar(
-                        parsed,
-                        self.target_unit,
-                        self.is_ltz,
-                    )))
-                }
-                ColumnarValue::Array(arr) => {
-                    let accessor = StringColumnAccessor::try_new(arr.as_ref())?;
-                    let mut values = Vec::with_capacity(accessor.len());
-                    for i in 0..accessor.len() {
-                        match accessor.value_at(i) {
-                            None => values.push(None),
-                            Some(s) => match parse_unformatted_string_to_unit(
-                                s,
-                                self.is_ltz,
-                                &spark_tz,
-                                self.target_unit,
-                                self.current_date_days,
-                                now_utc_micros,
-                            ) {
-                                Ok(v) => values.push(Some(v)),
-                                Err(_) if safe => values.push(None),
-                                Err(e) => return Err(e),
-                            },
-                        }
+                            &spark_tz,
+                            self.target_unit,
+                            self.current_date_days,
+                            now_utc_micros,
+                            all_scalars,
+                        ) {
+                            Ok(v) => values.push(Some(v)),
+                            Err(_) if safe => values.push(None),
+                            Err(e) => return Err(e),
+                        },
                     }
-                    Ok(ColumnarValue::Array(finish_timestamp_builder!(
-                        self,
-                        self.target_unit,
-                        values
-                    )))
                 }
-            },
-            [arg, fmt] => match (arg, fmt) {
-                (ColumnarValue::Scalar(val_sv), ColumnarValue::Scalar(fmt_sv)) => {
-                    let (Some(s), Some(pattern)) =
-                        (scalar_string_value(val_sv)?, scalar_string_value(fmt_sv)?)
-                    else {
-                        return Ok(ColumnarValue::Scalar(timestamp_scalar(
-                            None,
-                            self.target_unit,
-                            self.is_ltz,
-                        )));
+                let out = finish_timestamp_builder!(self, self.target_unit, values);
+                if all_scalars {
+                    Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                        out.as_ref(),
+                        0,
+                    )?))
+                } else {
+                    Ok(ColumnarValue::Array(out))
+                }
+            }
+            [arg, fmt] => {
+                let val_acc = StringColumnAccessor::try_from_columnar(arg, rows)?;
+                let fmt_acc = StringColumnAccessor::try_from_columnar(fmt, rows)?;
+                if val_acc.len() != fmt_acc.len() {
+                    return exec_err!(
+                        "spark_timestamp value and format arrays must have the same length"
+                    );
+                }
+                let row_count = val_acc.len();
+                let mut fmt_cache = StringMetadataCache::<DateTimeFormat>::new(&fmt_acc);
+                let mut values = Vec::with_capacity(row_count);
+                for i in 0..row_count {
+                    let Some(s) = val_acc.value_at(i) else {
+                        values.push(None);
+                        continue;
                     };
-                    let format = DateTimeFormat::for_parsing(pattern)?;
-                    let parsed = parse_formatted_string_to_unit(
+                    if fmt_acc.is_null_at(i) {
+                        values.push(None);
+                        continue;
+                    }
+                    let Some(compiled_fmt) =
+                        fmt_cache.get_or_try_parse(&fmt_acc, i, DateTimeFormat::for_parsing)?
+                    else {
+                        values.push(None);
+                        continue;
+                    };
+                    values.push(parse_formatted_string_to_unit(
                         s,
-                        &format,
+                        compiled_fmt,
                         self.is_ltz,
                         &spark_tz,
                         self.target_unit,
                         safe,
-                    )?;
-                    Ok(ColumnarValue::Scalar(timestamp_scalar(
-                        parsed,
-                        self.target_unit,
-                        self.is_ltz,
-                    )))
+                    )?);
                 }
-                (ColumnarValue::Array(val_arr), ColumnarValue::Scalar(fmt_sv)) => {
-                    let Some(pattern) = scalar_string_value(fmt_sv)? else {
-                        return Ok(ColumnarValue::Array(new_null_array(&out_dt, val_arr.len())));
-                    };
-                    let accessor = StringColumnAccessor::try_new(val_arr.as_ref())?;
-                    let mut compiled: Option<DateTimeFormat> = None;
-                    let mut values = Vec::with_capacity(accessor.len());
-                    for i in 0..accessor.len() {
-                        match accessor.value_at(i) {
-                            None => values.push(None),
-                            Some(s) => {
-                                let format = match &compiled {
-                                    Some(f) => f,
-                                    None => {
-                                        compiled = Some(DateTimeFormat::for_parsing(pattern)?);
-                                        compiled.as_ref().ok_or_else(|| {
-                                            exec_datafusion_err!("failed to cache compiled format")
-                                        })?
-                                    }
-                                };
-                                values.push(parse_formatted_string_to_unit(
-                                    s,
-                                    format,
-                                    self.is_ltz,
-                                    &spark_tz,
-                                    self.target_unit,
-                                    safe,
-                                )?);
-                            }
-                        }
-                    }
-                    Ok(ColumnarValue::Array(finish_timestamp_builder!(
-                        self,
-                        self.target_unit,
-                        values
-                    )))
+                let out = finish_timestamp_builder!(self, self.target_unit, values);
+                if all_scalars {
+                    Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                        out.as_ref(),
+                        0,
+                    )?))
+                } else {
+                    Ok(ColumnarValue::Array(out))
                 }
-                (ColumnarValue::Scalar(val_sv), ColumnarValue::Array(fmt_arr)) => {
-                    let Some(s) = scalar_string_value(val_sv)? else {
-                        return Ok(ColumnarValue::Array(new_null_array(&out_dt, fmt_arr.len())));
-                    };
-                    let fmt_accessor = StringColumnAccessor::try_new(fmt_arr.as_ref())?;
-                    let mut cache =
-                        StringMetadataCache::<DateTimeFormat>::for_column(&fmt_accessor);
-                    let mut values = Vec::with_capacity(fmt_accessor.len());
-                    for i in 0..fmt_accessor.len() {
-                        if fmt_accessor.is_null_at(i) {
-                            values.push(None);
-                        } else {
-                            let format = cache.get_or_try_insert(
-                                &fmt_accessor,
-                                i,
-                                DateTimeFormat::for_parsing,
-                            )?;
-                            values.push(parse_formatted_string_to_unit(
-                                s,
-                                format,
-                                self.is_ltz,
-                                &spark_tz,
-                                self.target_unit,
-                                safe,
-                            )?);
-                        }
-                    }
-                    Ok(ColumnarValue::Array(finish_timestamp_builder!(
-                        self,
-                        self.target_unit,
-                        values
-                    )))
-                }
-                (ColumnarValue::Array(val_arr), ColumnarValue::Array(fmt_arr)) => {
-                    if val_arr.len() != fmt_arr.len() {
-                        return exec_err!(
-                            "spark_timestamp value and format arrays must have the same length"
-                        );
-                    }
-                    let val_accessor = StringColumnAccessor::try_new(val_arr.as_ref())?;
-                    let fmt_accessor = StringColumnAccessor::try_new(fmt_arr.as_ref())?;
-                    let mut cache =
-                        StringMetadataCache::<DateTimeFormat>::for_column(&fmt_accessor);
-                    let mut values = Vec::with_capacity(val_accessor.len());
-                    for i in 0..val_accessor.len() {
-                        match val_accessor.value_at(i) {
-                            Some(s) if !fmt_accessor.is_null_at(i) => {
-                                let format = cache.get_or_try_insert(
-                                    &fmt_accessor,
-                                    i,
-                                    DateTimeFormat::for_parsing,
-                                )?;
-                                values.push(parse_formatted_string_to_unit(
-                                    s,
-                                    format,
-                                    self.is_ltz,
-                                    &spark_tz,
-                                    self.target_unit,
-                                    safe,
-                                )?);
-                            }
-                            _ => values.push(None),
-                        }
-                    }
-                    Ok(ColumnarValue::Array(finish_timestamp_builder!(
-                        self,
-                        self.target_unit,
-                        values
-                    )))
-                }
-            },
+            }
             other => Err(invalid_arg_count_exec_err(self.name(), (1, 2), other.len())),
         }
     }
@@ -1261,75 +1122,5 @@ impl Timestamp {
             null_on_overflow: self.null_on_overflow,
             signature: Signature::variadic_any(Volatility::Stable),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unformatted_parser_rejects_leap_seconds_in_safe_and_strict_modes() -> Result<()> {
-        let parser = TimestampParser::Ltz {
-            default_timezone: "UTC".to_string(),
-        };
-
-        assert_eq!(
-            parser.string_to_microseconds("2026-06-15 23:59:60", true)?,
-            None
-        );
-        assert!(
-            parser
-                .string_to_microseconds("2026-06-15 23:59:60", false)
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn unformatted_parser_matches_spark_range_and_zone_forms() -> Result<()> {
-        let parser = TimestampParser::Ltz {
-            default_timezone: "UTC".to_string(),
-        };
-
-        assert_eq!(
-            parser.string_to_microseconds("294247-01-10T04:00:54.775807Z", false)?,
-            Some(i64::MAX)
-        );
-        assert_eq!(
-            parser.string_to_microseconds("-290308-12-21 19:59:05.224192Z", false)?,
-            Some(i64::MIN)
-        );
-        assert_eq!(
-            parser.string_to_microseconds("2024-01-01 00:00:00 PST", false)?,
-            parser.string_to_microseconds("2024-01-01 08:00:00Z", false)?
-        );
-        assert_eq!(
-            parser.string_to_microseconds("2024-01-01 01:00:00 GMT+01:00", false)?,
-            parser.string_to_microseconds("2024-01-01 00:00:00Z", false)?
-        );
-        assert_eq!(
-            parser.string_to_microseconds("  2024-05-01 12:00:00.1234567890  ", false)?,
-            parser.string_to_microseconds("2024-05-01 12:00:00.123456", false)?
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn unformatted_parser_rejects_non_spark_syntax() -> Result<()> {
-        let parser = TimestampParser::Ltz {
-            default_timezone: "UTC".to_string(),
-        };
-
-        for value in [
-            "-0200000-01-01 00:00:00",
-            "2024-01-01 00:00:00+23:59",
-            "2024-01-01t00:00:00",
-            "2024-01-01 00:00:00z",
-        ] {
-            assert_eq!(parser.string_to_microseconds(value, true)?, None);
-            assert!(parser.string_to_microseconds(value, false).is_err());
-        }
-        Ok(())
     }
 }

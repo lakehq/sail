@@ -6,6 +6,9 @@ mod parser;
 mod parsing;
 mod pattern;
 
-pub use formatting::{DateTimeFormatInput, TimePrecision, TimeZoneDisplay, TimestampKind};
-pub use parsing::ParsedDateTime;
+pub use formatting::{
+    DateTimeFormatInput, TimePrecision, TimeZoneDisplay, TimestampKind, WideDateTimeFormatInput,
+    WideTimeZoneDisplay,
+};
+pub use parsing::{ParsedDateTime, WideParsedDateTime};
 pub use pattern::{DateTimeFormat, LocaleSpec, ResolverStyle};
