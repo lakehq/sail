@@ -9,8 +9,8 @@ use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, DataType, Date32Type, Date64Type, Decimal32Type,
     Decimal64Type, Decimal128Type, Decimal256Type, DecimalType, DurationMicrosecondType,
-    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float16Type, Float32Type,
-    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTimeType,
+    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Field, Float16Type,
+    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTimeType,
     IntervalMonthDayNanoType, IntervalYearMonthType, RunEndIndexType, Time32MillisecondType,
     Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
     TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
@@ -29,12 +29,15 @@ use sail_common::datetime::format_iso::{
     write_iso_time64_micros, write_iso_time64_nanos, write_iso_timestamp, write_rfc3339_timestamp,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata, YearMonthIntervalField};
 
 use crate::formatter::{
     BinaryFormatter, DurationMicrosecondFormatter, DurationMillisecondFormatter,
     DurationNanosecondFormatter, DurationSecondFormatter, IntervalDayTimeFormatter,
-    IntervalMonthDayNanoFormatter, IntervalYearMonthFormatter,
+    IntervalMonthDayNanoFormatter, IntervalYearMonthFormatter, SparkDayTimeIntervalFormatter,
+    SparkYearMonthIntervalFormatter,
 };
+use crate::metadata::field_spark_interval_metadata;
 use crate::variant::is_marked_variant_storage_type;
 
 /// Format for displaying datetime values
@@ -84,6 +87,8 @@ pub struct FormatOptions<'a> {
     duration_format: DurationFormat,
     /// Time zone for timestamp with timezone arrays, instead of the array's own time zone
     timezone: Option<&'a str>,
+    /// Optional Arrow field supplying type metadata such as Spark interval subrange qualifiers
+    field: Option<&'a Field>,
 }
 
 impl Default for FormatOptions<'_> {
@@ -104,6 +109,7 @@ impl<'a> FormatOptions<'a> {
             time_format: TimeFormat::Spark,
             duration_format: DurationFormat::Spark,
             timezone: None,
+            field: None,
         }
     }
 
@@ -171,6 +177,11 @@ impl<'a> FormatOptions<'a> {
     /// such as Spark's session time zone
     pub const fn with_timezone(self, timezone: Option<&'a str>) -> Self {
         Self { timezone, ..self }
+    }
+
+    /// Associates an Arrow [`Field`] so interval subrange metadata is honored during formatting
+    pub const fn with_field(self, field: Option<&'a Field>) -> Self {
+        Self { field, ..self }
     }
 }
 
@@ -760,19 +771,69 @@ duration_display!(
     DurationMillisecondFormatter,
 );
 duration_display!(
-    DurationMicrosecondType,
-    duration_us_to_duration,
-    DurationMicrosecondFormatter,
-);
-duration_display!(
     DurationNanosecondType,
     duration_ns_to_duration,
     DurationNanosecondFormatter,
 );
 
-impl DisplayIndex for &PrimitiveArray<IntervalYearMonthType> {
-    fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
-        write!(f, "{}", IntervalYearMonthFormatter(self.value(idx),))?;
+impl<'a> DisplayIndexState<'a> for &'a PrimitiveArray<DurationMicrosecondType> {
+    type State = (
+        DurationFormat,
+        Option<(DayTimeIntervalField, DayTimeIntervalField)>,
+    );
+
+    fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
+        let qualifier = match options
+            .field
+            .and_then(|f| field_spark_interval_metadata(f).ok().flatten())
+        {
+            Some(SparkIntervalMetadata::DayTime {
+                start_field,
+                end_field,
+            }) => Some((start_field, end_field)),
+            _ => None,
+        };
+        Ok((options.duration_format, qualifier))
+    }
+
+    fn write(&self, state: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
+        let v = self.value(idx);
+        match state {
+            (DurationFormat::Iso8601, _) => write!(f, "{}", duration_us_to_duration(v))?,
+            (DurationFormat::Spark, Some((start, end))) => {
+                write!(f, "{}", SparkDayTimeIntervalFormatter(v, *start, *end))?
+            }
+            (DurationFormat::Spark, None) => write!(f, "{}", DurationMicrosecondFormatter(v))?,
+        }
+        Ok(())
+    }
+}
+
+impl<'a> DisplayIndexState<'a> for &'a PrimitiveArray<IntervalYearMonthType> {
+    type State = Option<(YearMonthIntervalField, YearMonthIntervalField)>;
+
+    fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
+        let qualifier = match options
+            .field
+            .and_then(|f| field_spark_interval_metadata(f).ok().flatten())
+        {
+            Some(SparkIntervalMetadata::YearMonth {
+                start_field,
+                end_field,
+            }) => Some((start_field, end_field)),
+            _ => None,
+        };
+        Ok(qualifier)
+    }
+
+    fn write(&self, state: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
+        let v = self.value(idx);
+        match state {
+            Some((start, end)) => {
+                write!(f, "{}", SparkYearMonthIntervalFormatter(v, *start, *end))?
+            }
+            None => write!(f, "{}", IntervalYearMonthFormatter(v))?,
+        }
         Ok(())
     }
 }
@@ -843,13 +904,40 @@ impl<'a, K: RunEndIndexType> DisplayIndexState<'a> for &'a RunArray<K> {
     type State = Box<dyn DisplayIndex + 'a>;
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        make_formatter(self.values().as_ref(), options)
+        let val_field = match options.field.map(|f| f.data_type()) {
+            Some(DataType::RunEndEncoded(_, values)) => Some(values.as_ref()),
+            _ => match (*self).data_type() {
+                DataType::RunEndEncoded(_, values) => Some(values.as_ref()),
+                _ => None,
+            },
+        };
+        make_formatter(
+            self.values().as_ref(),
+            &options.clone().with_field(val_field),
+        )
     }
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
         let value_idx = self.get_physical_index(idx);
         s.as_ref().write(value_idx, f)
     }
+}
+
+fn list_element_field<'a>(
+    parent_field: Option<&'a Field>,
+    array_dt: &'a DataType,
+) -> Option<&'a Field> {
+    let extract = |dt: &'a DataType| match dt {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _) => Some(f.as_ref()),
+        _ => None,
+    };
+    parent_field
+        .and_then(|f| extract(f.data_type()))
+        .or_else(|| extract(array_dt))
 }
 
 fn write_list(
@@ -873,7 +961,8 @@ impl<'a, O: OffsetSizeTrait> DisplayIndexState<'a> for &'a GenericListArray<O> {
     type State = Box<dyn DisplayIndex + 'a>;
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        make_formatter(self.values().as_ref(), options)
+        let elem = list_element_field(options.field, (*self).data_type());
+        make_formatter(self.values().as_ref(), &options.clone().with_field(elem))
     }
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
@@ -888,7 +977,8 @@ impl<'a, O: OffsetSizeTrait> DisplayIndexState<'a> for &'a GenericListViewArray<
     type State = Box<dyn DisplayIndex + 'a>;
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        make_formatter(self.values().as_ref(), options)
+        let elem = list_element_field(options.field, (*self).data_type());
+        make_formatter(self.values().as_ref(), &options.clone().with_field(elem))
     }
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
@@ -902,7 +992,8 @@ impl<'a> DisplayIndexState<'a> for &'a FixedSizeListArray {
     type State = (usize, Box<dyn DisplayIndex + 'a>);
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let values = make_formatter(self.values().as_ref(), options)?;
+        let elem = list_element_field(options.field, (*self).data_type());
+        let values = make_formatter(self.values().as_ref(), &options.clone().with_field(elem))?;
         let length = self.value_length();
         Ok((length as usize, values))
     }
@@ -921,20 +1012,24 @@ impl<'a> DisplayIndexState<'a> for &'a StructArray {
     type State = Vec<FieldDisplay<'a>>;
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let fields = match (*self).data_type() {
-            DataType::Struct(f) => f,
-            dt => {
-                return Err(ArrowError::CastError(format!(
-                    "expected struct data type, got {dt}"
-                )));
-            }
+        let fields = match options.field.map(|f| f.data_type()) {
+            Some(DataType::Struct(f)) if f.len() == self.num_columns() => f,
+            _ => match (*self).data_type() {
+                DataType::Struct(f) => f,
+                dt => {
+                    return Err(ArrowError::CastError(format!(
+                        "expected struct data type, got {dt}"
+                    )));
+                }
+            },
         };
 
         self.columns()
             .iter()
             .zip(fields)
             .map(|(a, f)| {
-                let format = make_formatter(a.as_ref(), options)?;
+                let format =
+                    make_formatter(a.as_ref(), &options.clone().with_field(Some(f.as_ref())))?;
                 Ok((f.name().as_str(), format))
             })
             .collect()
@@ -959,8 +1054,25 @@ impl<'a> DisplayIndexState<'a> for &'a MapArray {
     type State = (Box<dyn DisplayIndex + 'a>, Box<dyn DisplayIndex + 'a>);
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let keys = make_formatter(self.keys().as_ref(), options)?;
-        let values = make_formatter(self.values().as_ref(), options)?;
+        let extract_kv = |dt: &'a DataType| match dt {
+            DataType::Map(entries, _) => match entries.data_type() {
+                DataType::Struct(kv) if kv.len() == 2 => {
+                    Some((kv.first().map(AsRef::as_ref), kv.get(1).map(AsRef::as_ref)))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let (key_field, val_field) = options
+            .field
+            .and_then(|f| extract_kv(f.data_type()))
+            .or_else(|| extract_kv((*self).data_type()))
+            .unwrap_or((None, None));
+        let keys = make_formatter(self.keys().as_ref(), &options.clone().with_field(key_field))?;
+        let values = make_formatter(
+            self.values().as_ref(),
+            &options.clone().with_field(val_field),
+        )?;
         Ok((keys, values))
     }
 
@@ -995,13 +1107,16 @@ impl<'a> DisplayIndexState<'a> for &'a UnionArray {
     );
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let (fields, mode) = match (*self).data_type() {
-            DataType::Union(fields, mode) => (fields, mode),
-            dt => {
-                return Err(ArrowError::CastError(format!(
-                    "expected union data type, got {dt}"
-                )));
-            }
+        let (fields, mode) = match options.field.map(|f| f.data_type()) {
+            Some(DataType::Union(fields, mode)) => (fields, *mode),
+            _ => match (*self).data_type() {
+                DataType::Union(fields, mode) => (fields, *mode),
+                dt => {
+                    return Err(ArrowError::CastError(format!(
+                        "expected union data type, got {dt}"
+                    )));
+                }
+            },
         };
 
         let max_id = fields
@@ -1014,12 +1129,15 @@ impl<'a> DisplayIndexState<'a> for &'a UnionArray {
             let slot_idx = usize::try_from(i).map_err(|_| {
                 ArrowError::CastError(format!("Union type id {i} cannot be negative"))
             })?;
-            let formatter = make_formatter(self.child(i).as_ref(), options)?;
+            let formatter = make_formatter(
+                self.child(i).as_ref(),
+                &options.clone().with_field(Some(field.as_ref())),
+            )?;
             if let Some(slot) = out.get_mut(slot_idx) {
                 *slot = Some((field.name().as_str(), formatter));
             }
         }
-        Ok((out, *mode))
+        Ok((out, mode))
     }
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {

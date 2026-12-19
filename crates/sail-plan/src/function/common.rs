@@ -160,15 +160,6 @@ impl ScalarFunctionBuilder {
         )
     }
 
-    pub fn cast(data_type: DataType) -> ScalarFunction {
-        Arc::new(
-            move |ScalarFunctionInput {
-                      arguments,
-                      function_context: _,
-                  }| { Ok(cast(arguments.one()?, data_type.clone())) },
-        )
-    }
-
     pub fn udf<F>(f: F) -> ScalarFunction
     where
         F: ScalarUDFImpl + Send + Sync + 'static,

@@ -7,7 +7,8 @@ use arrow::array::{Array, Decimal128Array, Int32Array, PrimitiveBuilder};
 use arrow::datatypes::{DataType, DurationMicrosecondType, Field, FieldRef, TimeUnit};
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility,
 };
 use sail_common::spec::{
     DayTimeIntervalField, SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata,
@@ -40,7 +41,10 @@ impl SparkMakeDtInterval {
     pub fn new() -> Self {
         Self {
             ansi_mode: true,
-            signature: Signature::variadic_any(Volatility::Immutable),
+            signature: Signature::one_of(
+                vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+                Volatility::Immutable,
+            ),
         }
     }
 

@@ -8,7 +8,8 @@ use arrow::datatypes::{
 };
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility,
 };
 use sail_common::utils::datetime::{MICROS_PER_HOUR, MICROS_PER_MINUTE};
 
@@ -46,7 +47,10 @@ impl SparkMakeInterval {
         Self {
             ansi_mode,
             is_try,
-            signature: Signature::variadic_any(Volatility::Immutable),
+            signature: Signature::one_of(
+                vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+                Volatility::Immutable,
+            ),
         }
     }
 

@@ -38,7 +38,10 @@ def test_arrow_nanosecond_extract_second_and_wide_second_timestamps(spark, tmp_p
                 "id": pa.array([1], type=pa.int32()),
                 "ts_ns": pa.array([45_123_456_789], type=pa.timestamp("ns", tz="UTC")),
                 "dur_ns": pa.array([45_987_654_321], type=pa.duration("ns")),
-                "ts_wide_s": pa.array([wide_sec], type=pa.timestamp("s", tz="UTC")),
+                "wide": pa.array(
+                    [{"ts_s": wide_sec}],
+                    type=pa.struct([("ts_s", pa.timestamp("s", tz="UTC"))]),
+                ),
                 "d64": pa.array([86_400_000 * 31], type=pa.date64()),
             }
         )
@@ -47,7 +50,7 @@ def test_arrow_nanosecond_extract_second_and_wide_second_timestamps(spark, tmp_p
         row = df.select(
             F.expr("EXTRACT(SECOND FROM ts_ns)").alias("sec_ts_ns"),
             F.expr("EXTRACT(SECOND FROM dur_ns)").alias("sec_dur_ns"),
-            F.expr("EXTRACT(YEAR FROM ts_wide_s) > 399000").alias("wide_year_ok"),
+            F.expr("EXTRACT(YEAR FROM wide.ts_s) > 399000").alias("wide_year_ok"),
             F.last_day("d64").cast("string").alias("d64_last_day"),
         ).collect()[0]
         assert row.sec_ts_ns == Decimal("45.123456789")

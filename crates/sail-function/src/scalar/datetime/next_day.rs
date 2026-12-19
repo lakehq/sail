@@ -217,46 +217,54 @@ impl ScalarUDFImpl for NextDay {
     }
 }
 
-/// Parses a day-of-week string into `0 = Mon .. 6 = Sun` without trimming whitespace.
+/// Parses a day-of-week string into `0 = Mon .. 6 = Sun` without trimming whitespace,
+/// matching JVM Spark's `toUpperCase(Locale.ROOT)` Unicode case folding (e.g. `'frıday'`, `'ſunday'`).
 #[inline]
 fn parse_day_of_week_mon0(day_of_week: &str) -> Option<u8> {
-    if day_of_week.eq_ignore_ascii_case("MO")
-        || day_of_week.eq_ignore_ascii_case("MON")
-        || day_of_week.eq_ignore_ascii_case("MONDAY")
-    {
-        Some(0)
-    } else if day_of_week.eq_ignore_ascii_case("TU")
-        || day_of_week.eq_ignore_ascii_case("TUE")
-        || day_of_week.eq_ignore_ascii_case("TUESDAY")
-    {
-        Some(1)
-    } else if day_of_week.eq_ignore_ascii_case("WE")
-        || day_of_week.eq_ignore_ascii_case("WED")
-        || day_of_week.eq_ignore_ascii_case("WEDNESDAY")
-    {
-        Some(2)
-    } else if day_of_week.eq_ignore_ascii_case("TH")
-        || day_of_week.eq_ignore_ascii_case("THU")
-        || day_of_week.eq_ignore_ascii_case("THURSDAY")
-    {
-        Some(3)
-    } else if day_of_week.eq_ignore_ascii_case("FR")
-        || day_of_week.eq_ignore_ascii_case("FRI")
-        || day_of_week.eq_ignore_ascii_case("FRIDAY")
-    {
-        Some(4)
-    } else if day_of_week.eq_ignore_ascii_case("SA")
-        || day_of_week.eq_ignore_ascii_case("SAT")
-        || day_of_week.eq_ignore_ascii_case("SATURDAY")
-    {
-        Some(5)
-    } else if day_of_week.eq_ignore_ascii_case("SU")
-        || day_of_week.eq_ignore_ascii_case("SUN")
-        || day_of_week.eq_ignore_ascii_case("SUNDAY")
-    {
-        Some(6)
+    fn match_ascii(s: &str) -> Option<u8> {
+        if s.eq_ignore_ascii_case("MO")
+            || s.eq_ignore_ascii_case("MON")
+            || s.eq_ignore_ascii_case("MONDAY")
+        {
+            Some(0)
+        } else if s.eq_ignore_ascii_case("TU")
+            || s.eq_ignore_ascii_case("TUE")
+            || s.eq_ignore_ascii_case("TUESDAY")
+        {
+            Some(1)
+        } else if s.eq_ignore_ascii_case("WE")
+            || s.eq_ignore_ascii_case("WED")
+            || s.eq_ignore_ascii_case("WEDNESDAY")
+        {
+            Some(2)
+        } else if s.eq_ignore_ascii_case("TH")
+            || s.eq_ignore_ascii_case("THU")
+            || s.eq_ignore_ascii_case("THURSDAY")
+        {
+            Some(3)
+        } else if s.eq_ignore_ascii_case("FR")
+            || s.eq_ignore_ascii_case("FRI")
+            || s.eq_ignore_ascii_case("FRIDAY")
+        {
+            Some(4)
+        } else if s.eq_ignore_ascii_case("SA")
+            || s.eq_ignore_ascii_case("SAT")
+            || s.eq_ignore_ascii_case("SATURDAY")
+        {
+            Some(5)
+        } else if s.eq_ignore_ascii_case("SU")
+            || s.eq_ignore_ascii_case("SUN")
+            || s.eq_ignore_ascii_case("SUNDAY")
+        {
+            Some(6)
+        } else {
+            None
+        }
+    }
+    if day_of_week.is_ascii() {
+        match_ascii(day_of_week)
     } else {
-        None
+        match_ascii(&day_of_week.to_uppercase())
     }
 }
 

@@ -383,7 +383,8 @@ fn parse_interval_year_month_string(
     let months: i128 = extract_match(&captures, "month", error)?.unwrap_or(0);
     if start_field == spec::IntervalFieldType::Year && months > 11 {
         return Err(SqlError::invalid(format!(
-            "requirement failed: month {months} outside range [0, 11]"
+            "[INVALID_INTERVAL_FORMAT.INTERVAL_PARSING] Error parsing '{s}' to interval. \
+            requirement failed: month {months} outside range [0, 11]"
         )));
     }
     let total = years
@@ -424,17 +425,20 @@ fn parse_interval_day_time_string(
     let microseconds: i128 = extract_fraction_match(&captures, "fraction", 6, error)?.unwrap_or(0);
     if start_field < spec::IntervalFieldType::Hour && hours > 23 {
         return Err(SqlError::invalid(format!(
-            "requirement failed: hour {hours} outside range [0, 23]"
+            "[INVALID_INTERVAL_FORMAT.DAY_TIME_PARSING] Error parsing '{s}' to interval. \
+            Error parsing interval day-time string: requirement failed: hour {hours} outside range [0, 23]."
         )));
     }
     if start_field < spec::IntervalFieldType::Minute && minutes > 59 {
         return Err(SqlError::invalid(format!(
-            "requirement failed: minute {minutes} outside range [0, 59]"
+            "[INVALID_INTERVAL_FORMAT.DAY_TIME_PARSING] Error parsing '{s}' to interval. \
+            Error parsing interval day-time string: requirement failed: minute {minutes} outside range [0, 59]."
         )));
     }
     if start_field < spec::IntervalFieldType::Second && seconds > 59 {
         return Err(SqlError::invalid(format!(
-            "requirement failed: second {seconds} outside range [0, 59]"
+            "[INVALID_INTERVAL_FORMAT.DAY_TIME_PARSING] Error parsing '{s}' to interval. \
+            Error parsing interval day-time string: requirement failed: second {seconds} outside range [0, 59]."
         )));
     }
     let total = days
