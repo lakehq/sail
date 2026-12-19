@@ -357,7 +357,6 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | Asia/Kolkata |
 
     # The adjacent string literals of Spark's `stringLit` are one string.
-    @sail-bug
     Scenario: SET TIME ZONE accepts a zone written as adjacent string literals
       Given config spark.sql.session.timeZone = UTC
       Given statement
@@ -388,7 +387,6 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | +01:00 |
 
     # `SET TIME ZONE .*?` is the catch-all alternative of the grammar.
-    @sail-bug
     @spark-4
     Scenario Outline: SET TIME ZONE rejects <statement> as an invalid displacement
       Given config spark.sql.session.timeZone = UTC
@@ -410,7 +408,6 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | SET TIME ZONE (INTERVAL 1 HOURS)   |
 
     # Spark names the error of an interval that it cannot read before it checks the range.
-    @sail-bug
     @spark-4
     Scenario Outline: SET TIME ZONE rejects the interval <value> with the error of Spark
       Given config spark.sql.session.timeZone = UTC
@@ -440,8 +437,6 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | 'abc' HOUR                     | Can only use numbers in the interval value part                |
 
     # Spark checks the range of every field of a `FROM ... TO ...` string (minute and second below 60, hour below 24 after a day).
-    # The interval literal of Sail adds the overflow to the next field, also in `SELECT INTERVAL '8:61:17' HOUR TO SECOND`.
-    @sail-bug
     Scenario Outline: SET TIME ZONE rejects the field out of range in the interval <value>
       Given config spark.sql.session.timeZone = UTC
       Given statement with error outside range

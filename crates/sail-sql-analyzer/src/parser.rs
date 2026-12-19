@@ -22,8 +22,7 @@ use sail_sql_parser::token::{Punctuation, Token};
 use crate::error::{SqlError, SqlResult};
 use crate::expression::{from_ast_expression, from_ast_order_by};
 use crate::literal::datetime::{
-    DateValue, TimeValue, TimestampValue, create_date_parser, create_time_parser,
-    create_timestamp_parser,
+    DateValue, TimeValue, TimestampValue, parse_date_value, parse_time_value, parse_timestamp_value,
 };
 use crate::literal::interval::{IntervalValue, parse_unqualified_interval_string};
 
@@ -51,13 +50,6 @@ macro_rules! parse {
             .map((length..length).into(), map_parser_input);
         let parser = $parser::<_, chumsky::extra::Err<chumsky::error::Rich<_, _>>>(&options);
         parser.parse(tokens).into_result().map_err(SqlError::parser)
-    }};
-}
-
-macro_rules! parse_simple {
-    ($input:ident, $parser:ident $(,)?) => {{
-        let parser = $parser::<chumsky::extra::Err<chumsky::error::Rich<_, _>>>();
-        parser.parse($input).into_result().map_err(SqlError::parser)
     }};
 }
 
@@ -180,15 +172,15 @@ pub fn parse_interval(s: &str) -> SqlResult<IntervalValue> {
 }
 
 pub fn parse_date(s: &str) -> SqlResult<DateValue> {
-    parse_simple!(s, create_date_parser)
+    parse_date_value(s)
 }
 
 pub fn parse_timestamp(s: &str) -> SqlResult<TimestampValue<'_>> {
-    parse_simple!(s, create_timestamp_parser)
+    parse_timestamp_value(s)
 }
 
 pub fn parse_time(s: &str) -> SqlResult<TimeValue> {
-    parse_simple!(s, create_time_parser)
+    parse_time_value(s)
 }
 
 #[cfg(test)]

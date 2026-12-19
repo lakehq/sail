@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::iter::once;
-
 use either::Either;
 use sail_common::spec;
 use sail_common::spec::QueryPlan;
 use sail_common::utils::datetime::{
-    MAX_TIME_ZONE_OFFSET_MICROS, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_SECOND,
-    get_system_timezone,
+    MAX_TIME_ZONE_OFFSET_MICROS, MICROS_PER_HOUR, MICROS_PER_SECOND, get_system_timezone,
 };
+use sail_sql_parser::ast::config::ConfigValue;
 use sail_sql_parser::ast::expression::{
     AtomExpr, BooleanLiteral, Expr, IntervalExpr, OrderDirection, UnaryOperator,
 };
@@ -42,8 +40,7 @@ use crate::expression::{
     expr_with_default_column_values, from_ast_expression, from_ast_function_arguments,
     from_ast_identifier_list, from_ast_object_name,
 };
-use crate::literal::interval::{IntervalValue, from_ast_signed_interval, multi_unit_interval_days};
-use crate::literal::utils::Signed;
+use crate::literal::interval::parse_calendar_interval;
 use crate::query::{from_ast_query, from_ast_with_clause};
 use crate::value::from_ast_string;
 
@@ -1565,10 +1562,14 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let node = spec::CommandNode::ClearCache;
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
-        Statement::SetTimeZone { set: _, timezone } => {
+        Statement::SetTimeZone {
+            set: _,
+            timezone,
+            rest,
+        } => {
             let node = spec::CommandNode::SetVariable {
                 variable: SESSION_TIME_ZONE_KEY.to_string(),
-                value: from_ast_time_zone(timezone)?,
+                value: from_ast_time_zone(timezone, rest)?,
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
@@ -2490,46 +2491,36 @@ fn interval_out_of_range(input: impl std::fmt::Display) -> SqlError {
 
 /// Resolves the argument of `SET TIME ZONE` to the value of the session time zone,
 /// following `SparkSqlParser.visitSetTimeZone`.
-fn from_ast_time_zone(timezone: TimeZoneValue) -> SqlResult<String> {
+fn from_ast_time_zone(
+    timezone: Option<TimeZoneValue>,
+    rest: Option<ConfigValue>,
+) -> SqlResult<String> {
+    let invalid_displacement =
+        || SqlError::invalid("[_LEGACY_ERROR_TEMP_0045] Invalid time zone displacement value.");
+    if rest.is_some() {
+        return Err(invalid_displacement());
+    }
+    let Some(timezone) = timezone else {
+        return Err(invalid_displacement());
+    };
     match timezone {
         // `LOCAL` is resolved when the statement is analyzed, like `TimeZone.getDefault`
         // in Spark. The result depends on the host.
         TimeZoneValue::Local(_) => Ok(get_system_timezone()?),
-        TimeZoneValue::Literal(x) => from_ast_string(x),
+        TimeZoneValue::Literal(head, tail) => {
+            let mut value = from_ast_string(head)?;
+            for part in tail {
+                value.push_str(&from_ast_string(part)?);
+            }
+            Ok(value)
+        }
         TimeZoneValue::Interval(_, interval) => {
             let interval = *interval;
-            // Spark keeps the months, the days and the microseconds of an interval apart
-            // (`SparkSqlParser.scala:379-399`). The days of an interval written with units are the
-            // ones of its `DAY` and `WEEK` parts. An interval written as `FROM ... TO ...` splits
-            // its whole days from the rest.
-            let unit_days = match &interval {
-                IntervalExpr::MultiUnit { head, tail } => {
-                    Some(multi_unit_interval_days(once(head).chain(tail))?)
-                }
-                IntervalExpr::Standard { .. } => None,
-                // Spark requires a unit, so `INTERVAL '1 hour'` is not a time zone displacement.
-                IntervalExpr::Literal(_) => {
-                    return Err(SqlError::invalid(
-                        "[_LEGACY_ERROR_TEMP_0045] Invalid time zone displacement value.",
-                    ));
-                }
-            };
-            let (months, micros) = match from_ast_signed_interval(Signed::Positive(interval))? {
-                IntervalValue::YearMonth { months, .. } => (i64::from(months), 0),
-                IntervalValue::Microsecond { microseconds, .. } => (0, microseconds),
-                IntervalValue::MonthDayNanosecond {
-                    months,
-                    days,
-                    nanoseconds,
-                } => (
-                    i64::from(months),
-                    i64::from(days) * MICROS_PER_DAY + nanoseconds / 1_000,
-                ),
-            };
-            let (days, microseconds) = match unit_days {
-                Some(days) => (days, micros),
-                None => (micros / MICROS_PER_DAY, micros % MICROS_PER_DAY),
-            };
+            // Spark requires a unit, so `INTERVAL '1 hour'` is not a time zone displacement.
+            if matches!(interval, IntervalExpr::Literal(_)) {
+                return Err(invalid_displacement());
+            }
+            let (months, days, microseconds) = parse_calendar_interval(interval, false)?;
             if months != 0 {
                 return Err(interval_out_of_range(months));
             }

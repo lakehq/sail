@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::iter::once;
-use std::str::FromStr;
-
-use chrono::{self, TimeDelta};
 use lazy_static::lazy_static;
 use regex::Regex;
 use sail_common::spec;
-use sail_sql_parser::ast::data_type::{IntervalDayTimeUnit, IntervalYearMonthUnit};
 use sail_sql_parser::ast::expression::{
-    AtomExpr, Expr, IntervalExpr, IntervalLiteral, IntervalQualifier, IntervalUnit,
-    IntervalValueWithUnit, UnaryOperator,
+    AtomExpr, Expr, IntervalExpr, IntervalLiteral, IntervalQualifier, IntervalTailUnit,
+    IntervalUnit, IntervalValueWithUnit, UnaryOperator,
 };
+use sail_sql_parser::ast::literal::NumberLiteral;
 
 use crate::error::{SqlError, SqlResult};
 use crate::literal::utils::{Signed, extract_fraction_match, extract_match, parse_signed_value};
@@ -115,49 +111,206 @@ impl From<IntervalValue> for spec::Literal {
     }
 }
 
-pub fn from_ast_signed_interval(value: Signed<IntervalExpr>) -> SqlResult<IntervalValue> {
-    // TODO: support the legacy calendar interval when `spark.sql.legacy.interval.enabled` is `true`
-    let negated = value.is_negative();
-    let interval = value.into_inner();
-    match interval.clone() {
-        IntervalExpr::Standard { value, qualifier } => {
-            let kind = from_ast_interval_qualifier(qualifier)?;
-            from_ast_standard_interval(value, kind, negated)
+const MICROS_PER_MILLISECOND: i64 = 1_000;
+const MICROS_PER_SECOND: i64 = 1_000_000;
+const MICROS_PER_MINUTE: i64 = 60 * MICROS_PER_SECOND;
+const MICROS_PER_HOUR: i64 = 60 * MICROS_PER_MINUTE;
+const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
+
+fn arithmetic_exception(input: &str) -> SqlError {
+    SqlError::invalid(format!(
+        "[INVALID_INTERVAL_FORMAT.ARITHMETIC_EXCEPTION] Error parsing '{input}' to interval. \
+        Uncaught arithmetic exception while parsing '{input}'."
+    ))
+}
+
+fn single_from_to_unit_error() -> SqlError {
+    SqlError::invalid(
+        "[_LEGACY_ERROR_TEMP_0024] Can only have a single from-to unit in the interval literal syntax.",
+    )
+}
+
+fn interval_unit_name(unit: &IntervalUnit) -> &'static str {
+    match unit {
+        IntervalUnit::Year(_) => "year",
+        IntervalUnit::Years(_) => "years",
+        IntervalUnit::Month(_) => "month",
+        IntervalUnit::Months(_) => "months",
+        IntervalUnit::Week(_) => "week",
+        IntervalUnit::Weeks(_) => "weeks",
+        IntervalUnit::Day(_) => "day",
+        IntervalUnit::Days(_) => "days",
+        IntervalUnit::Hour(_) => "hour",
+        IntervalUnit::Hours(_) => "hours",
+        IntervalUnit::Minute(_) => "minute",
+        IntervalUnit::Minutes(_) => "minutes",
+        IntervalUnit::Second(_) => "second",
+        IntervalUnit::Seconds(_) => "seconds",
+        IntervalUnit::Millisecond(_) => "millisecond",
+        IntervalUnit::Milliseconds(_) => "milliseconds",
+        IntervalUnit::Microsecond(_) => "microsecond",
+        IntervalUnit::Microseconds(_) => "microseconds",
+        IntervalUnit::Nanosecond(_) => "nanosecond",
+        IntervalUnit::Nanoseconds(_) => "nanoseconds",
+    }
+}
+
+/// Parses a SQL `INTERVAL` AST into pre-collapse `CalendarInterval` components
+/// `(months, days, microseconds)` matching Spark's `AstBuilder.parseIntervalLiteral`
+/// (`hours >= 24` in multi-unit literals remain in `microseconds` without folding into `days`).
+pub fn parse_calendar_interval(
+    interval: IntervalExpr,
+    negated: bool,
+) -> SqlResult<(i32, i32, i64)> {
+    match interval {
+        IntervalExpr::Standard {
+            value,
+            qualifier,
+            tail,
+        } => {
+            if !tail.is_empty() {
+                return Err(single_from_to_unit_error());
+            }
+            let (raw_str, value_negated) = extract_standard_interval_string(value, &qualifier)?;
+            let kind = from_ast_interval_qualifier(&qualifier, &raw_str)?;
+            match from_ast_standard_interval_str(&raw_str, kind, negated ^ value_negated)? {
+                IntervalValue::YearMonth { months, .. } => Ok((months, 0, 0)),
+                IntervalValue::Microsecond { microseconds, .. } => {
+                    let days = i32::try_from(microseconds / MICROS_PER_DAY)
+                        .map_err(|_| arithmetic_exception(&raw_str))?;
+                    let rem_micros = microseconds % MICROS_PER_DAY;
+                    Ok((0, days, rem_micros))
+                }
+                IntervalValue::MonthDayNanosecond {
+                    months,
+                    days,
+                    nanoseconds,
+                } => Ok((months, days, nanoseconds / 1_000)),
+            }
         }
         IntervalExpr::MultiUnit { head, tail } => {
-            if tail.is_empty() {
-                match head.unit {
-                    IntervalUnit::Year(_) | IntervalUnit::Years(_) => {
-                        from_ast_standard_interval(head.value, StandardIntervalKind::Year, negated)
-                    }
-                    IntervalUnit::Month(_) | IntervalUnit::Months(_) => {
-                        from_ast_standard_interval(head.value, StandardIntervalKind::Month, negated)
-                    }
-                    IntervalUnit::Day(_) | IntervalUnit::Days(_) => {
-                        from_ast_standard_interval(head.value, StandardIntervalKind::Day, negated)
-                    }
-                    IntervalUnit::Hour(_) | IntervalUnit::Hours(_) => {
-                        from_ast_standard_interval(head.value, StandardIntervalKind::Hour, negated)
-                    }
-                    IntervalUnit::Minute(_) | IntervalUnit::Minutes(_) => {
-                        from_ast_standard_interval(
-                            head.value,
-                            StandardIntervalKind::Minute,
-                            negated,
-                        )
-                    }
-                    IntervalUnit::Second(_) | IntervalUnit::Seconds(_) => {
-                        from_ast_standard_interval(
-                            head.value,
-                            StandardIntervalKind::Second,
-                            negated,
-                        )
-                    }
-                    _ => from_ast_multi_unit_interval(vec![head], negated),
-                }
+            let (months, days, microseconds, _, _) = parse_multi_units_raw(head, tail)?;
+            let months = if negated {
+                months
+                    .checked_neg()
+                    .ok_or_else(|| arithmetic_exception("interval"))?
             } else {
-                let values = once(head).chain(tail).collect();
-                from_ast_multi_unit_interval(values, negated)
+                months
+            };
+            let days = if negated {
+                days.checked_neg()
+                    .ok_or_else(|| arithmetic_exception("interval"))?
+            } else {
+                days
+            };
+            let microseconds = if negated {
+                microseconds
+                    .checked_neg()
+                    .ok_or_else(|| arithmetic_exception("interval"))?
+            } else {
+                microseconds
+            };
+            Ok((months, days, microseconds))
+        }
+        IntervalExpr::Literal(value) => {
+            let raw = from_ast_string(value)?;
+            let IntervalLiteral {
+                interval: _,
+                value: parsed,
+            } = parse_interval_literal(&raw)?;
+            parse_calendar_interval(parsed, negated)
+        }
+    }
+}
+
+pub fn from_ast_signed_interval(value: Signed<IntervalExpr>) -> SqlResult<IntervalValue> {
+    let negated = value.is_negative();
+    let interval = value.into_inner();
+    match interval {
+        IntervalExpr::Standard {
+            value,
+            qualifier,
+            tail,
+        } => {
+            if !tail.is_empty() {
+                return Err(single_from_to_unit_error());
+            }
+            let (raw_str, value_negated) = extract_standard_interval_string(value, &qualifier)?;
+            let kind = from_ast_interval_qualifier(&qualifier, &raw_str)?;
+            from_ast_standard_interval_str(&raw_str, kind, negated ^ value_negated)
+        }
+        IntervalExpr::MultiUnit { head, tail } => {
+            let (months, days, microseconds, year_month_fields, day_time_fields) =
+                parse_multi_units_raw(head, tail)?;
+            let has_year_month_fields = year_month_fields.0.is_some();
+            let has_day_time_fields = day_time_fields.0.is_some();
+            match (has_year_month_fields, has_day_time_fields) {
+                (true, false) => {
+                    let months = if negated {
+                        months
+                            .checked_neg()
+                            .ok_or_else(|| arithmetic_exception("interval"))?
+                    } else {
+                        months
+                    };
+                    Ok(IntervalValue::YearMonth {
+                        months,
+                        start_field: year_month_fields
+                            .0
+                            .unwrap_or(spec::IntervalFieldType::Month),
+                        end_field: year_month_fields.1,
+                    })
+                }
+                (true, true) => {
+                    let months = if negated {
+                        months
+                            .checked_neg()
+                            .ok_or_else(|| arithmetic_exception("interval"))?
+                    } else {
+                        months
+                    };
+                    let days = if negated {
+                        days.checked_neg()
+                            .ok_or_else(|| arithmetic_exception("interval"))?
+                    } else {
+                        days
+                    };
+                    let microseconds = if negated {
+                        microseconds
+                            .checked_neg()
+                            .ok_or_else(|| arithmetic_exception("interval"))?
+                    } else {
+                        microseconds
+                    };
+                    let nanoseconds = microseconds.checked_mul(1_000).ok_or_else(|| {
+                        SqlError::invalid(
+                            "[INTERVAL_ARITHMETIC_OVERFLOW] Interval arithmetic overflow.",
+                        )
+                    })?;
+                    Ok(IntervalValue::MonthDayNanosecond {
+                        months,
+                        days,
+                        nanoseconds,
+                    })
+                }
+                (false, _) => {
+                    let collapsed_i128 =
+                        i128::from(days) * i128::from(MICROS_PER_DAY) + i128::from(microseconds);
+                    let collapsed = i64::try_from(collapsed_i128)
+                        .map_err(|_| arithmetic_exception("interval"))?;
+                    let microseconds = if negated {
+                        collapsed
+                            .checked_neg()
+                            .ok_or_else(|| arithmetic_exception("interval"))?
+                    } else {
+                        collapsed
+                    };
+                    Ok(IntervalValue::Microsecond {
+                        microseconds,
+                        start_field: day_time_fields.0.unwrap_or(spec::IntervalFieldType::Second),
+                        end_field: day_time_fields.1,
+                    })
+                }
             }
         }
         IntervalExpr::Literal(value) => {
@@ -166,31 +319,54 @@ pub fn from_ast_signed_interval(value: Signed<IntervalExpr>) -> SqlResult<Interv
     }
 }
 
-struct DecimalSecond {
-    seconds: u32,
-    microseconds: u32,
+fn expr_is_signed_string_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::UnaryOperator(UnaryOperator::Plus(_) | UnaryOperator::Minus(_), inner) => {
+            expr_is_signed_string_literal(inner)
+        }
+        Expr::Atom(AtomExpr::StringLiteral(..)) => true,
+        _ => false,
+    }
 }
 
-impl FromStr for Signed<DecimalSecond> {
-    type Err = SqlError;
-
-    fn from_str(s: &str) -> SqlResult<Self> {
-        let error = || SqlError::invalid(format!("second: {s:?}"));
-        let captures = INTERVAL_SECOND_REGEX.captures(s).ok_or_else(error)?;
-        let negated = captures.name("sign").map(|s| s.as_str()) == Some("-");
-        let seconds: u32 = extract_match(&captures, "second", error)?.unwrap_or(0);
-        let microseconds: u32 =
-            extract_fraction_match(&captures, "fraction", 6, error)?.unwrap_or(0);
-        let value = DecimalSecond {
-            seconds,
-            microseconds,
-        };
-        if negated {
-            Ok(Signed::Negative(value))
-        } else {
-            Ok(Signed::Positive(value))
+fn extract_adjacent_string_expr(mut expr: Expr) -> Option<(String, bool)> {
+    let mut neg = false;
+    loop {
+        match expr {
+            Expr::UnaryOperator(UnaryOperator::Plus(_), inner) => {
+                expr = *inner;
+            }
+            Expr::UnaryOperator(UnaryOperator::Minus(_), inner) => {
+                neg = !neg;
+                expr = *inner;
+            }
+            Expr::Atom(AtomExpr::StringLiteral(head, tail)) if !tail.is_empty() => {
+                let mut out = from_ast_string(head).ok()?;
+                for part in tail {
+                    out.push_str(&from_ast_string(part).ok()?);
+                }
+                return Some((out, neg));
+            }
+            _ => return None,
         }
     }
+}
+
+fn extract_standard_interval_string(
+    value: Expr,
+    qualifier: &IntervalQualifier,
+) -> SqlResult<(String, bool)> {
+    if qualifier.1.is_some() && !expr_is_signed_string_literal(&value) {
+        return Err(SqlError::invalid(
+            "[_LEGACY_ERROR_TEMP_0027] The value of from-to unit must be a string.",
+        ));
+    }
+    if let Some((concat, neg)) = extract_adjacent_string_expr(value.clone()) {
+        return Ok((concat, neg));
+    }
+    let signed: Signed<String> = parse_signed_value(value)?;
+    let neg = signed.is_negative();
+    Ok((signed.into_inner(), neg))
 }
 
 fn parse_interval_year_month_string(
@@ -202,24 +378,21 @@ fn parse_interval_year_month_string(
 ) -> SqlResult<IntervalValue> {
     let error = || SqlError::invalid(format!("interval: {s}"));
     let captures = interval_regex.captures(s).ok_or_else(error)?;
-    let negated = negated ^ (captures.name("sign").map(|s| s.as_str()) == Some("-"));
-    let years: i64 = extract_match(&captures, "year", error)?.unwrap_or(0);
-    let months: i64 = extract_match(&captures, "month", error)?.unwrap_or(0);
+    let negated = negated ^ (captures.name("sign").map(|m| m.as_str()) == Some("-"));
+    let years: i128 = extract_match(&captures, "year", error)?.unwrap_or(0);
+    let months: i128 = extract_match(&captures, "month", error)?.unwrap_or(0);
     if start_field == spec::IntervalFieldType::Year && months > 11 {
-        return Err(error());
+        return Err(SqlError::invalid(format!(
+            "requirement failed: month {months} outside range [0, 11]"
+        )));
     }
-    let n = years
+    let total = years
         .checked_mul(12)
-        .ok_or_else(error)?
-        .checked_add(months)
-        .ok_or_else(error)?;
-    let n = if negated {
-        n.checked_mul(-1).ok_or_else(error)?
-    } else {
-        n
-    };
+        .and_then(|y| y.checked_add(months))
+        .ok_or_else(|| arithmetic_exception(s))?;
+    let signed_total = if negated { -total } else { total };
     Ok(IntervalValue::YearMonth {
-        months: n.try_into().map_err(|_| error())?,
+        months: i32::try_from(signed_total).map_err(|_| arithmetic_exception(s))?,
         start_field,
         end_field,
     })
@@ -234,32 +407,58 @@ fn parse_interval_day_time_string(
 ) -> SqlResult<IntervalValue> {
     let error = || SqlError::invalid(format!("interval: {s}"));
     let captures = interval_regex.captures(s).ok_or_else(error)?;
-    let negated = negated ^ (captures.name("sign").map(|s| s.as_str()) == Some("-"));
-    let days: i64 = extract_match(&captures, "day", error)?.unwrap_or(0);
-    let hours: i64 = extract_match(&captures, "hour", error)?.unwrap_or(0);
-    let minutes: i64 = extract_match(&captures, "minute", error)?.unwrap_or(0);
-    let seconds: i64 = extract_match(&captures, "second", error)?.unwrap_or(0);
-    let microseconds: i64 = extract_fraction_match(&captures, "fraction", 6, error)?.unwrap_or(0);
-    if (start_field < spec::IntervalFieldType::Hour && hours > 23)
-        || (start_field < spec::IntervalFieldType::Minute && minutes > 59)
-        || (start_field < spec::IntervalFieldType::Second && seconds > 59)
+    if captures
+        .name("fraction")
+        .is_some_and(|m| m.as_str().len() > 9)
     {
-        return Err(error());
+        return Err(SqlError::invalid(format!(
+            "[INVALID_INTERVAL_FORMAT.INVALID_PRECISION] Error parsing '{s}' to interval. \
+            Interval can only support nanosecond precision, '{s}' is out of range."
+        )));
     }
-    let delta = TimeDelta::try_days(days)
-        .ok_or_else(error)?
-        .checked_add(&TimeDelta::try_hours(hours).ok_or_else(error)?)
-        .ok_or_else(error)?
-        .checked_add(&TimeDelta::try_minutes(minutes).ok_or_else(error)?)
-        .ok_or_else(error)?
-        .checked_add(&TimeDelta::try_seconds(seconds).ok_or_else(error)?)
-        .ok_or_else(error)?
-        .checked_add(&TimeDelta::microseconds(microseconds))
-        .ok_or_else(error)?;
-    // Apply the sign before narrowing so that i64::MIN remains representable.
-    let delta = if negated { -delta } else { delta };
+    let negated = negated ^ (captures.name("sign").map(|m| m.as_str()) == Some("-"));
+    let days: i128 = extract_match(&captures, "day", error)?.unwrap_or(0);
+    let hours: i128 = extract_match(&captures, "hour", error)?.unwrap_or(0);
+    let minutes: i128 = extract_match(&captures, "minute", error)?.unwrap_or(0);
+    let seconds: i128 = extract_match(&captures, "second", error)?.unwrap_or(0);
+    let microseconds: i128 = extract_fraction_match(&captures, "fraction", 6, error)?.unwrap_or(0);
+    if start_field < spec::IntervalFieldType::Hour && hours > 23 {
+        return Err(SqlError::invalid(format!(
+            "requirement failed: hour {hours} outside range [0, 23]"
+        )));
+    }
+    if start_field < spec::IntervalFieldType::Minute && minutes > 59 {
+        return Err(SqlError::invalid(format!(
+            "requirement failed: minute {minutes} outside range [0, 59]"
+        )));
+    }
+    if start_field < spec::IntervalFieldType::Second && seconds > 59 {
+        return Err(SqlError::invalid(format!(
+            "requirement failed: second {seconds} outside range [0, 59]"
+        )));
+    }
+    let total = days
+        .checked_mul(i128::from(MICROS_PER_DAY))
+        .and_then(|v| {
+            hours
+                .checked_mul(i128::from(MICROS_PER_HOUR))
+                .and_then(|h| v.checked_add(h))
+        })
+        .and_then(|v| {
+            minutes
+                .checked_mul(i128::from(MICROS_PER_MINUTE))
+                .and_then(|m| v.checked_add(m))
+        })
+        .and_then(|v| {
+            seconds
+                .checked_mul(i128::from(MICROS_PER_SECOND))
+                .and_then(|sec| v.checked_add(sec))
+        })
+        .and_then(|v| v.checked_add(microseconds))
+        .ok_or_else(|| arithmetic_exception(s))?;
+    let signed_total = if negated { -total } else { total };
     Ok(IntervalValue::Microsecond {
-        microseconds: delta.num_microseconds().ok_or_else(error)?,
+        microseconds: i64::try_from(signed_total).map_err(|_| arithmetic_exception(s))?,
         start_field,
         end_field,
     })
@@ -325,7 +524,7 @@ pub fn parse_interval_with_qualifier(
         return Err(SqlError::invalid(format!("interval: {value}")));
     }
     let literal_value = match &literal.value {
-        IntervalExpr::Standard { value, .. } => value,
+        IntervalExpr::Standard { value, tail, .. } if tail.is_empty() => value,
         IntervalExpr::MultiUnit { head, tail } if tail.is_empty() => &head.value,
         _ => return Err(SqlError::invalid(format!("interval: {value}"))),
     };
@@ -370,153 +569,138 @@ fn validate_interval_fraction(value: &str) -> SqlResult<()> {
     Ok(())
 }
 
-fn from_ast_interval_qualifier(qualifier: IntervalQualifier) -> SqlResult<StandardIntervalKind> {
-    match qualifier {
-        IntervalQualifier::YearMonth(IntervalYearMonthUnit::Year(_), None) => {
-            Ok(StandardIntervalKind::Year)
+fn from_ast_interval_qualifier(
+    qualifier: &IntervalQualifier,
+    raw_input: &str,
+) -> SqlResult<StandardIntervalKind> {
+    let from_name = interval_unit_name(&qualifier.0);
+    match &qualifier.1 {
+        None => match from_name {
+            "year" => Ok(StandardIntervalKind::Year),
+            "month" => Ok(StandardIntervalKind::Month),
+            "day" => Ok(StandardIntervalKind::Day),
+            "hour" => Ok(StandardIntervalKind::Hour),
+            "minute" => Ok(StandardIntervalKind::Minute),
+            "second" => Ok(StandardIntervalKind::Second),
+            other => Err(SqlError::invalid(format!(
+                "[INVALID_INTERVAL_FORMAT.INVALID_UNIT] Error parsing '{raw_input}' to interval. \
+                Invalid unit '{other}'."
+            ))),
+        },
+        Some((_, to_unit)) => {
+            let to_name = interval_unit_name(to_unit);
+            match (from_name, to_name) {
+                ("year", "month") => Ok(StandardIntervalKind::YearToMonth),
+                ("day", "hour") => Ok(StandardIntervalKind::DayToHour),
+                ("day", "minute") => Ok(StandardIntervalKind::DayToMinute),
+                ("day", "second") => Ok(StandardIntervalKind::DayToSecond),
+                ("hour", "minute") => Ok(StandardIntervalKind::HourToMinute),
+                ("hour", "second") => Ok(StandardIntervalKind::HourToSecond),
+                ("minute", "second") => Ok(StandardIntervalKind::MinuteToSecond),
+                _ => Err(SqlError::invalid(format!(
+                    "[INVALID_INTERVAL_FORMAT.UNSUPPORTED_FROM_TO_EXPRESSION] Error parsing \
+                    '{raw_input}' to interval. Please ensure that the value provided is in a \
+                    valid format for defining an interval. You can reference the documentation \
+                    for the correct format. Cannot support (interval '{raw_input}' {from_name} \
+                    to {to_name}) expression."
+                ))),
+            }
         }
-        IntervalQualifier::YearMonth(
-            IntervalYearMonthUnit::Year(_),
-            Some((_, IntervalYearMonthUnit::Month(_))),
-        ) => Ok(StandardIntervalKind::YearToMonth),
-        IntervalQualifier::YearMonth(IntervalYearMonthUnit::Month(_), None) => {
-            Ok(StandardIntervalKind::Month)
-        }
-        IntervalQualifier::DayTime(IntervalDayTimeUnit::Day(_), None) => {
-            Ok(StandardIntervalKind::Day)
-        }
-        IntervalQualifier::DayTime(
-            IntervalDayTimeUnit::Day(_),
-            Some((_, IntervalDayTimeUnit::Hour(_))),
-        ) => Ok(StandardIntervalKind::DayToHour),
-        IntervalQualifier::DayTime(
-            IntervalDayTimeUnit::Day(_),
-            Some((_, IntervalDayTimeUnit::Minute(_))),
-        ) => Ok(StandardIntervalKind::DayToMinute),
-        IntervalQualifier::DayTime(
-            IntervalDayTimeUnit::Day(_),
-            Some((_, IntervalDayTimeUnit::Second(_))),
-        ) => Ok(StandardIntervalKind::DayToSecond),
-        IntervalQualifier::DayTime(IntervalDayTimeUnit::Hour(_), None) => {
-            Ok(StandardIntervalKind::Hour)
-        }
-        IntervalQualifier::DayTime(
-            IntervalDayTimeUnit::Hour(_),
-            Some((_, IntervalDayTimeUnit::Minute(_))),
-        ) => Ok(StandardIntervalKind::HourToMinute),
-        IntervalQualifier::DayTime(
-            IntervalDayTimeUnit::Hour(_),
-            Some((_, IntervalDayTimeUnit::Second(_))),
-        ) => Ok(StandardIntervalKind::HourToSecond),
-        IntervalQualifier::DayTime(IntervalDayTimeUnit::Minute(_), None) => {
-            Ok(StandardIntervalKind::Minute)
-        }
-        IntervalQualifier::DayTime(
-            IntervalDayTimeUnit::Minute(_),
-            Some((_, IntervalDayTimeUnit::Second(_))),
-        ) => Ok(StandardIntervalKind::MinuteToSecond),
-        IntervalQualifier::DayTime(IntervalDayTimeUnit::Second(_), None) => {
-            Ok(StandardIntervalKind::Second)
-        }
-        _ => Err(SqlError::invalid("interval qualifier")),
     }
 }
 
-fn from_ast_standard_interval(
-    value: Expr,
+fn from_ast_standard_interval_str(
+    value: &str,
     kind: StandardIntervalKind,
     negated: bool,
 ) -> SqlResult<IntervalValue> {
-    let signed: Signed<String> = parse_signed_value(value)?;
-    let negated = signed.is_negative() ^ negated;
-    let value = signed.into_inner();
     match kind {
         StandardIntervalKind::Year => parse_interval_year_month_string(
-            &value,
+            value,
             negated,
             &INTERVAL_YEAR_REGEX,
             spec::IntervalFieldType::Year,
             None,
         ),
         StandardIntervalKind::YearToMonth => parse_interval_year_month_string(
-            &value,
+            value,
             negated,
             &INTERVAL_YEAR_TO_MONTH_REGEX,
             spec::IntervalFieldType::Year,
             Some(spec::IntervalFieldType::Month),
         ),
         StandardIntervalKind::Month => parse_interval_year_month_string(
-            &value,
+            value,
             negated,
             &INTERVAL_MONTH_REGEX,
             spec::IntervalFieldType::Month,
             None,
         ),
         StandardIntervalKind::Day => parse_interval_day_time_string(
-            &value,
+            value,
             negated,
             &INTERVAL_DAY_REGEX,
             spec::IntervalFieldType::Day,
             None,
         ),
         StandardIntervalKind::DayToHour => parse_interval_day_time_string(
-            &value,
+            value,
             negated,
             &INTERVAL_DAY_TO_HOUR_REGEX,
             spec::IntervalFieldType::Day,
             Some(spec::IntervalFieldType::Hour),
         ),
         StandardIntervalKind::DayToMinute => parse_interval_day_time_string(
-            &value,
+            value,
             negated,
             &INTERVAL_DAY_TO_MINUTE_REGEX,
             spec::IntervalFieldType::Day,
             Some(spec::IntervalFieldType::Minute),
         ),
         StandardIntervalKind::DayToSecond => parse_interval_day_time_string(
-            &value,
+            value,
             negated,
             &INTERVAL_DAY_TO_SECOND_REGEX,
             spec::IntervalFieldType::Day,
             Some(spec::IntervalFieldType::Second),
         ),
         StandardIntervalKind::Hour => parse_interval_day_time_string(
-            &value,
+            value,
             negated,
             &INTERVAL_HOUR_REGEX,
             spec::IntervalFieldType::Hour,
             None,
         ),
         StandardIntervalKind::HourToMinute => parse_interval_day_time_string(
-            &value,
+            value,
             negated,
             &INTERVAL_HOUR_TO_MINUTE_REGEX,
             spec::IntervalFieldType::Hour,
             Some(spec::IntervalFieldType::Minute),
         ),
         StandardIntervalKind::HourToSecond => parse_interval_day_time_string(
-            &value,
+            value,
             negated,
             &INTERVAL_HOUR_TO_SECOND_REGEX,
             spec::IntervalFieldType::Hour,
             Some(spec::IntervalFieldType::Second),
         ),
         StandardIntervalKind::Minute => parse_interval_day_time_string(
-            &value,
+            value,
             negated,
             &INTERVAL_MINUTE_REGEX,
             spec::IntervalFieldType::Minute,
             None,
         ),
         StandardIntervalKind::MinuteToSecond => parse_interval_day_time_string(
-            &value,
+            value,
             negated,
             &INTERVAL_MINUTE_TO_SECOND_REGEX,
             spec::IntervalFieldType::Minute,
             Some(spec::IntervalFieldType::Second),
         ),
         StandardIntervalKind::Second => parse_interval_day_time_string(
-            &value,
+            value,
             negated,
             &INTERVAL_SECOND_REGEX,
             spec::IntervalFieldType::Second,
@@ -525,166 +709,288 @@ fn from_ast_standard_interval(
     }
 }
 
-/// Returns the net number of days of a multi-unit interval, where a week counts as seven days.
-/// Spark keeps the days apart from the microseconds, so `1 DAYS -24 HOURS` has one day
-/// while the folded value of the same interval is zero.
-pub fn multi_unit_interval_days<'a>(
-    values: impl IntoIterator<Item = &'a IntervalValueWithUnit>,
-) -> SqlResult<i64> {
-    let error = || SqlError::invalid("multi-unit interval");
-    let mut days = 0i64;
-    for IntervalValueWithUnit { value, unit } in values {
-        let count = match unit {
-            IntervalUnit::Week(_) | IntervalUnit::Weeks(_) => {
-                let weeks: i64 = parse_signed_value(value.clone())?;
-                weeks.checked_mul(7).ok_or_else(error)?
-            }
-            IntervalUnit::Day(_) | IntervalUnit::Days(_) => parse_signed_value(value.clone())?,
-            _ => continue,
-        };
-        days = days.checked_add(count).ok_or_else(error)?;
-    }
-    Ok(days)
+type IntervalFieldBounds = (
+    Option<spec::IntervalFieldType>,
+    Option<spec::IntervalFieldType>,
+);
+
+struct ParsedMultiUnitNumber {
+    signed_whole: i64,
+    signed_fraction_micros: i64,
+    has_fraction: bool,
+    raw_display: String,
 }
 
-fn from_ast_multi_unit_interval(
-    values: Vec<IntervalValueWithUnit>,
-    negated: bool,
-) -> SqlResult<IntervalValue> {
-    let error = || SqlError::invalid("multi-unit interval");
+fn extract_multi_unit_number_text(mut expr: Expr, unit_name: &str) -> SqlResult<(String, bool)> {
+    let mut sign_flip = false;
+    loop {
+        match expr {
+            Expr::UnaryOperator(UnaryOperator::Plus(_), inner) => {
+                expr = *inner;
+            }
+            Expr::UnaryOperator(UnaryOperator::Minus(_), inner) => {
+                sign_flip = !sign_flip;
+                expr = *inner;
+            }
+            Expr::Atom(AtomExpr::NumberLiteral(NumberLiteral {
+                span: _,
+                value,
+                suffix: None,
+            })) => {
+                return Ok((value, sign_flip));
+            }
+            Expr::Atom(AtomExpr::StringLiteral(head, tail)) => {
+                let mut raw = from_ast_string(head)?;
+                for part in tail {
+                    raw.push_str(&from_ast_string(part)?);
+                }
+                if raw.chars().any(char::is_alphabetic) {
+                    return Err(SqlError::invalid(format!(
+                        "[_LEGACY_ERROR_TEMP_0026] Can only use numbers in the interval value \
+                        part for multiple unit value pairs interval form, but got invalid value: \
+                        {raw}."
+                    )));
+                }
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(SqlError::invalid(format!(
+                        "[INVALID_INTERVAL_FORMAT.UNRECOGNIZED_NUMBER] Error parsing \
+                        '{raw} {unit_name}' to interval. Unrecognized number '{unit_name}'."
+                    )));
+                }
+                return Ok((trimmed.to_string(), sign_flip));
+            }
+            other => {
+                return Err(SqlError::invalid(format!("literal expression: {other:?}")));
+            }
+        }
+    }
+}
+
+fn parse_multi_unit_number(expr: Expr, unit_name: &str) -> SqlResult<ParsedMultiUnitNumber> {
+    let (raw, sign_flip) = extract_multi_unit_number_text(expr, unit_name)?;
+    let bytes = raw.as_bytes();
+    let invalid_value = || {
+        SqlError::invalid(format!(
+            "[INVALID_INTERVAL_FORMAT.INVALID_VALUE] Error parsing '{raw} {unit_name}' to \
+            interval. Invalid value '{raw}'."
+        ))
+    };
+    let unrecognized_number = || {
+        SqlError::invalid(format!(
+            "[INVALID_INTERVAL_FORMAT.UNRECOGNIZED_NUMBER] Error parsing '{raw} {unit_name}' to \
+            interval. Unrecognized number '{raw}'."
+        ))
+    };
+
+    let Some(&first) = bytes.first() else {
+        return Err(unrecognized_number());
+    };
+    let (is_neg, mut idx) = match first {
+        b'-' => (!sign_flip, 1usize),
+        b'+' => (sign_flip, 1usize),
+        b'0'..=b'9' | b'.' => (sign_flip, 0usize),
+        _ => return Err(unrecognized_number()),
+    };
+    while bytes.get(idx).is_some_and(u8::is_ascii_whitespace) {
+        idx += 1;
+    }
+    let Some(&after_sign) = bytes.get(idx) else {
+        return Err(invalid_value());
+    };
+
+    let mut whole = 0i64;
+    let mut has_fraction = false;
+    let mut frac_start = None;
+    let point_prefixed = after_sign == b'.';
+
+    if point_prefixed {
+        has_fraction = true;
+        frac_start = Some(idx + 1);
+    } else {
+        if !after_sign.is_ascii_digit() {
+            return Err(invalid_value());
+        }
+        while let Some(&b) = bytes.get(idx) {
+            if b.is_ascii_digit() {
+                whole = whole
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(i64::from(b - b'0')))
+                    .ok_or_else(|| arithmetic_exception(&raw))?;
+                idx += 1;
+            } else if b == b'.' {
+                has_fraction = true;
+                frac_start = Some(idx + 1);
+                break;
+            } else {
+                return Err(invalid_value());
+            }
+        }
+    }
+
+    let mut fraction_micros = 0i64;
+    if let Some(fstart) = frac_start {
+        let frac_bytes = bytes.get(fstart..).unwrap_or(&[]);
+        if point_prefixed && frac_bytes.is_empty() {
+            return Err(invalid_value());
+        }
+        let mut scale = 100_000i64;
+        for (digit_idx, &b) in frac_bytes.iter().enumerate() {
+            if !b.is_ascii_digit() {
+                return Err(invalid_value());
+            }
+            if digit_idx >= 9 {
+                return Err(SqlError::invalid(format!(
+                    "[INVALID_INTERVAL_FORMAT.INVALID_PRECISION] Error parsing '{raw} {unit_name}' \
+                    to interval. Interval can only support nanosecond precision, '{raw}' is out \
+                    of range."
+                )));
+            }
+            if scale > 0 {
+                fraction_micros += i64::from(b - b'0') * scale;
+                scale /= 10;
+            }
+        }
+    }
+
+    let signed_whole = if is_neg { -whole } else { whole };
+    let signed_fraction_micros = if is_neg {
+        -fraction_micros
+    } else {
+        fraction_micros
+    };
+
+    Ok(ParsedMultiUnitNumber {
+        signed_whole,
+        signed_fraction_micros,
+        has_fraction,
+        raw_display: raw,
+    })
+}
+
+fn parse_multi_units_raw(
+    head: IntervalValueWithUnit,
+    tail: Vec<IntervalTailUnit>,
+) -> SqlResult<(i32, i32, i64, IntervalFieldBounds, IntervalFieldBounds)> {
+    if tail.iter().any(|item| item.to.is_some()) {
+        return Err(single_from_to_unit_error());
+    }
     let mut months = 0i32;
-    let mut delta = TimeDelta::zero();
+    let mut days = 0i32;
+    let mut microseconds = 0i64;
     let mut year_month_fields = (None, None);
     let mut day_time_fields = (None, None);
-    for value in values {
-        let IntervalValueWithUnit { value, unit } = value;
+
+    let items =
+        std::iter::once((head.value, head.unit)).chain(tail.into_iter().map(|t| (t.value, t.unit)));
+
+    for (value_expr, unit) in items {
+        let unit_name = interval_unit_name(&unit);
+        let parsed = parse_multi_unit_number(value_expr, unit_name)?;
+        if parsed.has_fraction
+            && !matches!(unit, IntervalUnit::Second(_) | IntervalUnit::Seconds(_))
+        {
+            return Err(SqlError::invalid(format!(
+                "[INVALID_INTERVAL_FORMAT.INVALID_FRACTION] Error parsing '{} {unit_name}' to \
+                interval. '{unit_name}' cannot have fractional part.",
+                parsed.raw_display
+            )));
+        }
+        if matches!(
+            unit,
+            IntervalUnit::Nanosecond(_) | IntervalUnit::Nanoseconds(_)
+        ) {
+            return Err(SqlError::invalid(format!(
+                "[INVALID_INTERVAL_FORMAT.INVALID_UNIT] Error parsing '{} {unit_name}' to \
+                interval. Invalid unit '{unit_name}'.",
+                parsed.raw_display
+            )));
+        }
+
+        let err = || arithmetic_exception(&parsed.raw_display);
         match unit {
             IntervalUnit::Year(_) | IntervalUnit::Years(_) => {
                 extend_interval_fields(&mut year_month_fields, spec::IntervalFieldType::Year);
-                let value: i32 = parse_signed_value(value)?;
-                let m = value.checked_mul(12).ok_or_else(error)?;
-                months = months.checked_add(m).ok_or_else(error)?;
+                let delta = parsed
+                    .signed_whole
+                    .checked_mul(12)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .ok_or_else(err)?;
+                months = months.checked_add(delta).ok_or_else(err)?;
             }
             IntervalUnit::Month(_) | IntervalUnit::Months(_) => {
                 extend_interval_fields(&mut year_month_fields, spec::IntervalFieldType::Month);
-                let value: i32 = parse_signed_value(value)?;
-                months = months.checked_add(value).ok_or_else(error)?;
+                let delta = i32::try_from(parsed.signed_whole).map_err(|_| err())?;
+                months = months.checked_add(delta).ok_or_else(err)?;
             }
             IntervalUnit::Week(_) | IntervalUnit::Weeks(_) => {
                 extend_interval_fields(&mut day_time_fields, spec::IntervalFieldType::Day);
-                let value: i64 = parse_signed_value(value)?;
-                let weeks = TimeDelta::try_weeks(value).ok_or_else(error)?;
-                delta = delta.checked_add(&weeks).ok_or_else(error)?;
+                let delta = parsed
+                    .signed_whole
+                    .checked_mul(7)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .ok_or_else(err)?;
+                days = days.checked_add(delta).ok_or_else(err)?;
             }
             IntervalUnit::Day(_) | IntervalUnit::Days(_) => {
                 extend_interval_fields(&mut day_time_fields, spec::IntervalFieldType::Day);
-                let value: i64 = parse_signed_value(value)?;
-                let days = TimeDelta::try_days(value).ok_or_else(error)?;
-                delta = delta.checked_add(&days).ok_or_else(error)?;
+                let delta = i32::try_from(parsed.signed_whole).map_err(|_| err())?;
+                days = days.checked_add(delta).ok_or_else(err)?;
             }
             IntervalUnit::Hour(_) | IntervalUnit::Hours(_) => {
                 extend_interval_fields(&mut day_time_fields, spec::IntervalFieldType::Hour);
-                let value: i64 = parse_signed_value(value)?;
-                let hours = TimeDelta::try_hours(value).ok_or_else(error)?;
-                delta = delta.checked_add(&hours).ok_or_else(error)?;
+                let delta = parsed
+                    .signed_whole
+                    .checked_mul(MICROS_PER_HOUR)
+                    .ok_or_else(err)?;
+                microseconds = microseconds.checked_add(delta).ok_or_else(err)?;
             }
             IntervalUnit::Minute(_) | IntervalUnit::Minutes(_) => {
                 extend_interval_fields(&mut day_time_fields, spec::IntervalFieldType::Minute);
-                let value: i64 = parse_signed_value(value)?;
-                let minutes = TimeDelta::try_minutes(value).ok_or_else(error)?;
-                delta = delta.checked_add(&minutes).ok_or_else(error)?;
+                let delta = parsed
+                    .signed_whole
+                    .checked_mul(MICROS_PER_MINUTE)
+                    .ok_or_else(err)?;
+                microseconds = microseconds.checked_add(delta).ok_or_else(err)?;
             }
             IntervalUnit::Second(_) | IntervalUnit::Seconds(_) => {
                 extend_interval_fields(&mut day_time_fields, spec::IntervalFieldType::Second);
-                let value: Signed<DecimalSecond> = parse_signed_value(value)?;
-                let negated = value.is_negative();
-                let value = value.into_inner();
-                let seconds = TimeDelta::seconds(value.seconds as i64);
-                let microseconds = TimeDelta::microseconds(value.microseconds as i64);
-                if negated {
-                    delta = delta.checked_sub(&seconds).ok_or_else(error)?;
-                    delta = delta.checked_sub(&microseconds).ok_or_else(error)?;
-                } else {
-                    delta = delta.checked_add(&seconds).ok_or_else(error)?;
-                    delta = delta.checked_add(&microseconds).ok_or_else(error)?;
-                }
+                let delta = parsed
+                    .signed_whole
+                    .checked_mul(MICROS_PER_SECOND)
+                    .and_then(|v| v.checked_add(parsed.signed_fraction_micros))
+                    .ok_or_else(err)?;
+                microseconds = microseconds.checked_add(delta).ok_or_else(err)?;
             }
             IntervalUnit::Millisecond(_) | IntervalUnit::Milliseconds(_) => {
                 extend_interval_fields(&mut day_time_fields, spec::IntervalFieldType::Second);
-                let value: i64 = parse_signed_value(value)?;
-                let milliseconds = TimeDelta::try_milliseconds(value).ok_or_else(error)?;
-                delta = delta.checked_add(&milliseconds).ok_or_else(error)?;
+                let delta = parsed
+                    .signed_whole
+                    .checked_mul(MICROS_PER_MILLISECOND)
+                    .ok_or_else(err)?;
+                microseconds = microseconds.checked_add(delta).ok_or_else(err)?;
             }
             IntervalUnit::Microsecond(_) | IntervalUnit::Microseconds(_) => {
                 extend_interval_fields(&mut day_time_fields, spec::IntervalFieldType::Second);
-                let value: i64 = parse_signed_value(value)?;
-                let microseconds = TimeDelta::microseconds(value);
-                delta = delta.checked_add(&microseconds).ok_or_else(error)?;
+                microseconds = microseconds
+                    .checked_add(parsed.signed_whole)
+                    .ok_or_else(err)?;
+            }
+            IntervalUnit::Nanosecond(_) | IntervalUnit::Nanoseconds(_) => {
+                return Err(SqlError::invalid(format!(
+                    "[INVALID_INTERVAL_FORMAT.INVALID_UNIT] Invalid unit '{unit_name}'."
+                )));
             }
         }
     }
-    let has_year_month_fields = year_month_fields.0.is_some();
-    let has_day_time_fields = day_time_fields.0.is_some();
-    match (has_year_month_fields, has_day_time_fields) {
-        (true, false) => {
-            let n = if negated {
-                months.checked_mul(-1).ok_or_else(error)?
-            } else {
-                months
-            };
-            Ok(IntervalValue::YearMonth {
-                months: n,
-                start_field: year_month_fields
-                    .0
-                    .unwrap_or(spec::IntervalFieldType::Month),
-                end_field: year_month_fields.1,
-            })
-        }
-        (true, true) => {
-            let days = delta.num_days();
-            let remainder = delta - chrono::Duration::days(days);
-            let microseconds = remainder.num_microseconds().ok_or_else(error)?;
 
-            let months = if negated {
-                months.checked_mul(-1).ok_or_else(error)?
-            } else {
-                months
-            };
-            let days = if negated {
-                days.checked_mul(-1).ok_or_else(error)?
-            } else {
-                days
-            };
-            let days = i32::try_from(days).map_err(|_| {
-                SqlError::invalid(format!("Days value out of range for i32: {days}"))
-            })?;
-            let microseconds = if negated {
-                microseconds.checked_mul(-1).ok_or_else(error)?
-            } else {
-                microseconds
-            };
-            let nanoseconds = microseconds * 1_000;
-
-            Ok(IntervalValue::MonthDayNanosecond {
-                months,
-                days,
-                nanoseconds,
-            })
-        }
-        (false, _) => {
-            let microseconds = delta.num_microseconds().ok_or_else(error)?;
-            let n = if negated {
-                microseconds.checked_mul(-1).ok_or_else(error)?
-            } else {
-                microseconds
-            };
-            Ok(IntervalValue::Microsecond {
-                microseconds: n,
-                start_field: day_time_fields.0.unwrap_or(spec::IntervalFieldType::Second),
-                end_field: day_time_fields.1,
-            })
-        }
-    }
+    Ok((
+        months,
+        days,
+        microseconds,
+        year_month_fields,
+        day_time_fields,
+    ))
 }
 
 fn extend_interval_fields(

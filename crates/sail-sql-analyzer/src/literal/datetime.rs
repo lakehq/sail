@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::str::FromStr;
+use std::borrow::Cow;
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
-use chumsky::Parser;
-use chumsky::extra::ParserExtra;
-use chumsky::prelude::{any, choice, end, just, one_of};
-use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
+use sail_common::datetime::calendar::{civil_from_days_wide, days_from_civil};
+use sail_common::datetime::parse::{
+    parse_date_string, parse_time_nanoseconds, parse_timestamp_string_nanos,
+};
 
 use crate::error::{SqlError, SqlResult};
 
@@ -21,7 +21,7 @@ impl TryFrom<DateValue> for NaiveDate {
     type Error = SqlError;
 
     fn try_from(value: DateValue) -> SqlResult<Self> {
-        NaiveDate::from_ymd_opt(value.year, value.month as u32, value.day as u32)
+        NaiveDate::from_ymd_opt(value.year, u32::from(value.month), u32::from(value.day))
             .ok_or_else(|| SqlError::invalid(format!("{value:?}")))
     }
 }
@@ -38,24 +38,13 @@ impl TryFrom<TimeValue> for NaiveTime {
     type Error = SqlError;
 
     fn try_from(value: TimeValue) -> SqlResult<Self> {
-        let second = if value.second == 60 {
-            if value.hour != 23 || value.minute != 59 {
-                return Err(SqlError::invalid("leap second must be at 23:59:60"));
-            }
-            59
-        } else {
-            value.second
-        };
-
-        let time = NaiveTime::from_hms_nano_opt(
-            value.hour as u32,
-            value.minute as u32,
-            second as u32,
+        NaiveTime::from_hms_nano_opt(
+            u32::from(value.hour),
+            u32::from(value.minute),
+            u32::from(value.second),
             value.nanoseconds,
         )
-        .ok_or_else(|| SqlError::invalid(format!("{value:?}")))?;
-
-        Ok(time)
+        .ok_or_else(|| SqlError::invalid(format!("{value:?}")))
     }
 }
 
@@ -74,199 +63,98 @@ impl<'a> TimestampValue<'a> {
             timezone,
         } = self;
 
-        let is_leap_second = time.second == 60;
         let date = NaiveDate::try_from(date)?;
         let time = NaiveTime::try_from(time)?;
-        let datetime = date.and_time(time);
-
-        let datetime = if is_leap_second {
-            datetime + chrono::Duration::seconds(1)
-        } else {
-            datetime
-        };
-
-        Ok((datetime, timezone))
+        Ok((date.and_time(time), timezone))
     }
 }
 
-#[expect(clippy::unwrap_used)]
-fn signed<'a, T, E>(min_digits: usize, max_digits: usize) -> impl Parser<'a, &'a str, T, E>
-where
-    T: FromStr,
-    <T as FromStr>::Err: std::fmt::Debug,
-    E: ParserExtra<'a, &'a str> + 'a,
-{
-    one_of(['-', '+'])
-        .or_not()
-        .then(
-            one_of('0'..='9')
-                .repeated()
-                .at_least(min_digits)
-                .at_most(max_digits),
-        )
-        .to_slice()
-        .map(|s: &str| s.parse::<T>().unwrap())
+pub fn parse_date_value(s: &str) -> SqlResult<DateValue> {
+    let invalid = || SqlError::invalid(format!("invalid date: {s}"));
+    let days = parse_date_string(s).ok_or_else(invalid)?;
+    let (year, month, day) = civil_from_days_wide(i64::from(days)).ok_or_else(invalid)?;
+    let year = i32::try_from(year).map_err(|_| invalid())?;
+    Ok(DateValue { year, month, day })
 }
 
-#[expect(clippy::unwrap_used)]
-fn unsigned<'a, T, E>(min_digits: usize, max_digits: usize) -> impl Parser<'a, &'a str, T, E>
-where
-    T: FromStr,
-    <T as FromStr>::Err: std::fmt::Debug,
-    E: ParserExtra<'a, &'a str> + 'a,
-{
-    one_of('0'..='9')
-        .repeated()
-        .at_least(min_digits)
-        .at_most(max_digits)
-        .to_slice()
-        .map(|s: &str| s.parse::<T>().unwrap())
-}
-
-/// Parses fractional seconds with configurable digit range.
-///
-/// The parser accepts up to 9 digits (nanoseconds) for compatibility with Spark SQL syntax,
-/// but Spark stores timestamps with microsecond precision (6 digits). Nanosecond part is
-/// truncated during conversion to match Spark behavior.
-#[expect(clippy::unwrap_used)]
-fn fraction<'a, T, E>(min_digits: usize, max_digits: usize) -> impl Parser<'a, &'a str, T, E>
-where
-    T: FromStr,
-    <T as FromStr>::Err: std::fmt::Debug,
-    E: ParserExtra<'a, &'a str> + 'a,
-{
-    one_of('0'..='9')
-        .repeated()
-        .at_least(min_digits)
-        .at_most(max_digits)
-        .to_slice()
-        .map(move |s: &str| {
-            s.chars()
-                .chain(std::iter::repeat('0'))
-                .take(max_digits)
-                .collect::<String>()
-                .parse::<T>()
-                .unwrap()
-        })
-}
-
-fn date<'a, E>() -> impl Parser<'a, &'a str, DateValue, E>
-where
-    E: ParserExtra<'a, &'a str> + 'a,
-{
-    let year = signed(4, 7);
-    let month = unsigned(1, 2);
-    let day = unsigned(1, 2);
-
-    year.then(just('-').ignore_then(month).or_not())
-        .then(just('-').ignore_then(day).or_not())
-        .map(|((year, month), day)| DateValue {
-            year,
-            month: month.unwrap_or(1),
-            day: day.unwrap_or(1),
-        })
-}
-
-fn time<'a, E>() -> impl Parser<'a, &'a str, TimeValue, E>
-where
-    E: ParserExtra<'a, &'a str> + 'a,
-{
-    let hour = unsigned(1, 2);
-    let minute = unsigned(1, 2);
-    let second = unsigned(1, 2);
-    let nanoseconds = fraction(0, 9);
-
-    hour.then(just(':').ignore_then(minute).or_not())
-        .then(just(':').ignore_then(second).or_not())
-        .then(just('.').ignore_then(nanoseconds).or_not())
-        .map(|(((hour, minute), second), nanoseconds)| TimeValue {
-            hour,
-            minute: minute.unwrap_or(0),
-            second: second.unwrap_or(0),
-            nanoseconds: nanoseconds.unwrap_or(0),
-        })
-}
-
-fn timezone<'a, E>() -> impl Parser<'a, &'a str, &'a str, E>
-where
-    E: ParserExtra<'a, &'a str> + 'a,
-{
-    any().repeated().to_slice().map(|s: &str| {
-        let s = s.trim_matches(' ');
-        if s.eq_ignore_ascii_case("Z") {
-            "UTC"
-        } else if s.starts_with("UTC+") || s.starts_with("UTC-") {
-            // Convert "UTC+xx:xx" to "+xx:xx" and "UTC-xx:xx" to "-xx:xx"
-            &s[3..]
-        } else {
-            s
-        }
+pub fn parse_time_value(s: &str) -> SqlResult<TimeValue> {
+    let invalid = || SqlError::invalid(format!("invalid time: {s}"));
+    let nanos = parse_time_nanoseconds(s).ok_or_else(invalid)?;
+    let total_secs = nanos.div_euclid(1_000_000_000);
+    let subsec_nanos = nanos.rem_euclid(1_000_000_000);
+    let hour = u8::try_from(total_secs / 3_600).map_err(|_| invalid())?;
+    let minute = u8::try_from((total_secs / 60) % 60).map_err(|_| invalid())?;
+    let second = u8::try_from(total_secs % 60).map_err(|_| invalid())?;
+    let nanoseconds = u32::try_from(subsec_nanos).map_err(|_| invalid())?;
+    if hour >= 24 {
+        return Err(invalid());
+    }
+    Ok(TimeValue {
+        hour,
+        minute,
+        second,
+        nanoseconds,
     })
 }
 
-fn timestamp<'a, E>() -> impl Parser<'a, &'a str, TimestampValue<'a>, E>
-where
-    E: ParserExtra<'a, &'a str> + 'a,
-{
-    date()
-        .then(choice((
-            just('T')
-                .or(just('t'))
-                .padded_by(just(' ').repeated())
-                .ignored()
-                .or(just(' ').repeated().at_least(1))
-                .ignore_then(time().then(timezone()).map(Some)),
-            just(' ').repeated().map(|_| None),
-        )))
-        .map(|(date, time_and_timezone)| {
-            let (time, timezone) = match time_and_timezone {
-                None => (Default::default(), ""),
-                Some((t, tz)) => (t, tz),
-            };
-            TimestampValue {
-                date,
-                time,
-                timezone,
-            }
-        })
-}
+pub fn parse_timestamp_value<'a>(s: &'a str) -> SqlResult<TimestampValue<'a>> {
+    let invalid = || SqlError::invalid(format!("invalid timestamp: {s}"));
+    let (parsed, sub_micro_nanos) = parse_timestamp_string_nanos(s).ok_or_else(invalid)?;
+    if parsed.just_time {
+        return Err(invalid());
+    }
+    let [
+        raw_year,
+        raw_month,
+        raw_day,
+        raw_hour,
+        raw_minute,
+        raw_second,
+        raw_micros,
+        ..,
+    ] = parsed.segments;
+    let month = u8::try_from(raw_month).map_err(|_| invalid())?;
+    let day = u8::try_from(raw_day).map_err(|_| invalid())?;
+    if days_from_civil(raw_year, month, day).is_none() {
+        return Err(invalid());
+    }
+    let year = i32::try_from(raw_year).map_err(|_| invalid())?;
+    if !(0..24).contains(&raw_hour)
+        || !(0..60).contains(&raw_minute)
+        || !(0..60).contains(&raw_second)
+        || !(0..1_000_000).contains(&raw_micros)
+        || sub_micro_nanos >= 1_000
+    {
+        return Err(invalid());
+    }
+    let hour = u8::try_from(raw_hour).map_err(|_| invalid())?;
+    let minute = u8::try_from(raw_minute).map_err(|_| invalid())?;
+    let second = u8::try_from(raw_second).map_err(|_| invalid())?;
+    let nanoseconds =
+        u32::try_from(raw_micros * 1_000 + i64::from(sub_micro_nanos)).map_err(|_| invalid())?;
 
-/// Creates a parser for a date string, following Spark's `stringToDate`.
-///
-/// The date is `[+-]yyyy`, `[+-]yyyy-[m]m`, or `[+-]yyyy-[m]m-[d]d`, and leading and
-/// trailing whitespace and ISO control characters are ignored.
-pub fn create_date_parser<'a, E>() -> impl Parser<'a, &'a str, DateValue, E>
-where
-    E: ParserExtra<'a, &'a str> + 'a,
-{
-    let padding = any()
-        .filter(|c: &char| SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS.contains(*c))
-        .repeated();
-    let complete_date = signed(4, 7)
-        .then_ignore(just('-'))
-        .then(unsigned(1, 2))
-        .then_ignore(just('-'))
-        .then(unsigned(1, 2))
-        // A complete date may be followed by a space or `T` and an arbitrary string, which is ignored.
-        .then_ignore(one_of([' ', 'T']).then(any().repeated()).or_not())
-        .map(|((year, month), day)| DateValue { year, month, day });
+    let raw_tz: &'a str = match parsed.timezone {
+        Some(Cow::Borrowed(tz)) => tz,
+        Some(Cow::Owned(_)) => return Err(invalid()),
+        None => "",
+    };
+    let trimmed_tz = raw_tz.trim_matches(' ');
+    let timezone = if trimmed_tz.eq_ignore_ascii_case("Z") {
+        "UTC"
+    } else if trimmed_tz.starts_with("UTC+") || trimmed_tz.starts_with("UTC-") {
+        trimmed_tz.get(3..).unwrap_or(trimmed_tz)
+    } else {
+        trimmed_tz
+    };
 
-    // If the date is not complete, nothing may follow it.
-    choice((complete_date, date()))
-        .padded_by(padding)
-        .then_ignore(end())
-}
-
-pub fn create_timestamp_parser<'a, E>() -> impl Parser<'a, &'a str, TimestampValue<'a>, E>
-where
-    E: ParserExtra<'a, &'a str> + 'a,
-{
-    timestamp().then_ignore(end())
-}
-
-pub fn create_time_parser<'a, E>() -> impl Parser<'a, &'a str, TimeValue, E>
-where
-    E: ParserExtra<'a, &'a str> + 'a,
-{
-    time().then_ignore(end())
+    Ok(TimestampValue {
+        date: DateValue { year, month, day },
+        time: TimeValue {
+            hour,
+            minute,
+            second,
+            nanoseconds,
+        },
+        timezone,
+    })
 }

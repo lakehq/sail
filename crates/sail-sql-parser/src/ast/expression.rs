@@ -9,18 +9,18 @@ use chumsky::prelude::{any, choice, group};
 use either::Either;
 use sail_sql_macro::{TreeParser, TreeSyntax, TreeText};
 
-use crate::ast::data_type::{DataType, IntervalDayTimeUnit, IntervalYearMonthUnit};
+use crate::ast::data_type::DataType;
 use crate::ast::identifier::{Ident, ObjectName, Variable};
 use crate::ast::keywords::{
     All, And, Any, As, Asc, Between, Both, By, Case, Cast, Cube, Current, CurrentDate,
     CurrentTimestamp, CurrentUser, Date, Day, Days, Desc, Distinct, Div, Else, End, Escape, Exists,
     Extract, False, Filter, First, Following, For, From, Group, Grouping, Hour, Hours, Identifier,
     Ignore, Ilike, In, Interval, Is, Last, Leading, Like, Microsecond, Microseconds, Millisecond,
-    Milliseconds, Minute, Minutes, Month, Months, Not, Null, Nulls, Or, Order, Over, Overlay,
-    Placing, Position, Preceding, Range, Regexp, Respect, Rlike, Rollup, Row, Rows, Second,
-    Seconds, Sets, Similar, Struct, Substr, Substring, Table, Then, Time, Timestamp, TimestampLtz,
-    TimestampNtz, To, Trailing, Trim, True, TryCast, Unbounded, Unknown, Week, Weeks, When, Where,
-    Within, Year, Years,
+    Milliseconds, Minute, Minutes, Month, Months, Nanosecond, Nanoseconds, Not, Null, Nulls, Or,
+    Order, Over, Overlay, Placing, Position, Preceding, Range, Regexp, Respect, Rlike, Rollup, Row,
+    Rows, Second, Seconds, Sets, Similar, Struct, Substr, Substring, Table, Then, Time, Timestamp,
+    TimestampLtz, TimestampNtz, To, Trailing, Trim, True, TryCast, Unbounded, Unknown, Week, Weeks,
+    When, Where, Within, Year, Years,
 };
 use crate::ast::literal::{NumberLiteral, StringLiteral};
 use crate::ast::operator;
@@ -298,14 +298,16 @@ pub enum IntervalExpr {
         #[parser(function = |e, o| compose(e, o))]
         head: IntervalValueWithUnit,
         // If the unit is followed by `TO` (e.g. `'1 1' DAY TO HOUR`), it must be parsed
-        // as a standard interval,
+        // as a standard interval.
         #[parser(function = |e, o| compose(e, o).and_is(To::parser((), o).not()))]
-        tail: Vec<IntervalValueWithUnit>,
+        tail: Vec<IntervalTailUnit>,
     },
     Standard {
         #[parser(function = |e, _| e)]
         value: Expr,
         qualifier: IntervalQualifier,
+        #[parser(function = |e, o| compose(e, o))]
+        tail: Vec<IntervalTailUnit>,
     },
     Literal(StringLiteral),
 }
@@ -316,6 +318,15 @@ pub struct IntervalValueWithUnit {
     #[parser(function = |e, _| e)]
     pub value: Expr,
     pub unit: IntervalUnit,
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "Expr")]
+pub struct IntervalTailUnit {
+    #[parser(function = |e, _| e)]
+    pub value: Expr,
+    pub unit: IntervalUnit,
+    pub to: Option<(To, IntervalUnit)>,
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
@@ -338,13 +349,12 @@ pub enum IntervalUnit {
     Milliseconds(Milliseconds),
     Microsecond(Microsecond),
     Microseconds(Microseconds),
+    Nanosecond(Nanosecond),
+    Nanoseconds(Nanoseconds),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
-pub enum IntervalQualifier {
-    YearMonth(IntervalYearMonthUnit, Option<(To, IntervalYearMonthUnit)>),
-    DayTime(IntervalDayTimeUnit, Option<(To, IntervalDayTimeUnit)>),
-}
+pub struct IntervalQualifier(pub IntervalUnit, pub Option<(To, IntervalUnit)>);
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "Expr")]
