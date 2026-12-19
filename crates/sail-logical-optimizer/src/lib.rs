@@ -18,6 +18,7 @@ mod lateral_join;
 mod nested_cast;
 mod partition_sensitive_subquery;
 mod prune_seeded_random;
+mod push_down_semi_anti_join;
 mod resolve_lambda_variables;
 mod rewrite_binary_grouping;
 mod scalar_iterator_udf;
@@ -37,6 +38,7 @@ use lateral_join::DecorrelateLateralProjection;
 pub use nested_cast::rewrite_nested_nullability_casts;
 pub use partition_sensitive_subquery::pull_up_correlated_filters_in_predicate_subquery;
 use prune_seeded_random::PruneSeededRandomColumns;
+use push_down_semi_anti_join::PushLeftSemiLeftAntiThroughJoin;
 use resolve_lambda_variables::ResolveLambdaVariables;
 use rewrite_binary_grouping::RewriteBinaryGrouping;
 use scalar_iterator_udf::ExtractScalarIteratorUDF;
@@ -104,6 +106,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             custom.push(Arc::new(NormalizePredicateSubqueryKeys));
             custom.push(Arc::new(RestorePredicateSubqueryCastKeys));
             custom.push(rule);
+            custom.push(Arc::new(PushLeftSemiLeftAntiThroughJoin));
             continue;
         }
         if rule.name() == ScalarSubqueryToJoin::new().name() {
