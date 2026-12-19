@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use alloc::vec::Vec;
+
+use crate::graph::data_type::Field;
+use crate::graph::deferred::Deferred;
+use crate::graph::id::{
+    AttributeId, DataTypeId, ExpressionId, FunctionId, InputIndex, SiteId, SymbolId,
+};
+use crate::graph::metadata::Metadata;
+use crate::graph::origin::Origin;
+use crate::graph::value::TypedValue;
+
+/// Physical column slot identifying a child input and column position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputSlot {
+    pub input: InputIndex,
+    pub position: u32,
+}
+
+/// Unresolved column name syntax preserved until analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedColumn {
+    pub qualifier: Vec<SymbolId>,
+    pub name: SymbolId,
+    pub plan_id: Option<i64>,
+    pub is_metadata_column: bool,
+}
+
+/// Column reference lifecycle: unresolved syntax, resolved attribute identity, and bound physical slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnReference {
+    Unresolved(UnresolvedColumn),
+    Resolved(AttributeId),
+    Bound {
+        attribute: AttributeId,
+        slot: InputSlot,
+    },
+}
+
+/// Unary expression operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOperator {
+    Not,
+    Negate,
+    IsNull,
+    IsNotNull,
+    IsTrue,
+    IsNotTrue,
+    IsFalse,
+    IsNotFalse,
+}
+
+/// Binary expression operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOperator {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    And,
+    Or,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    IsDistinctFrom,
+    IsNotDistinctFrom,
+}
+
+/// Cast expression naming mode preserved independently of ANSI mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastNaming {
+    Cast,
+    SqlProjectionItem,
+    DataFrameProjectionItem,
+}
+
+/// Cast expression retaining target type, naming mode, and `is_try` flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CastExpression {
+    pub expr: ExpressionId,
+    pub target_type: DataTypeId,
+    pub naming: CastNaming,
+    pub is_try: bool,
+}
+
+/// Unresolved function call syntax preserved until function resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionSyntax {
+    pub name: Vec<SymbolId>,
+    pub is_distinct: bool,
+}
+
+/// Argument slot in a function call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallArgument {
+    pub name: Option<SymbolId>,
+    pub expr: ExpressionId,
+}
+
+/// Function call using one variant throughout resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionCall {
+    pub site: SiteId,
+    pub function: Deferred<FunctionId, FunctionSyntax>,
+    pub arguments: Vec<CallArgument>,
+}
+
+/// Surface alias syntax lowered during desugaring and column resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasSyntax {
+    pub expr: ExpressionId,
+    pub name: SymbolId,
+    pub metadata: Option<Metadata>,
+}
+
+/// Surface `BETWEEN` syntax lowered to comparisons during desugaring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BetweenSyntax {
+    pub expr: ExpressionId,
+    pub low: ExpressionId,
+    pub high: ExpressionId,
+    pub negated: bool,
+}
+
+/// Projection item slot in a `Project` relation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectItem {
+    Expression {
+        expr: ExpressionId,
+        alias: Option<SymbolId>,
+        metadata: Option<Metadata>,
+    },
+    Wildcard {
+        qualifier: Vec<SymbolId>,
+    },
+}
+
+/// Expression properties tracked for safe optimization and pushdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpressionProperties {
+    pub volatile: bool,
+    pub fallible: bool,
+    pub constant: bool,
+}
+
+impl ExpressionProperties {
+    pub const fn pure_total() -> Self {
+        Self {
+            volatile: false,
+            fallible: false,
+            constant: false,
+        }
+    }
+
+    pub const fn constant_total() -> Self {
+        Self {
+            volatile: false,
+            fallible: false,
+            constant: true,
+        }
+    }
+}
+
+/// Closed set of expression forms in a `PlanGraph`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpressionKind {
+    Literal(TypedValue),
+    Column(ColumnReference),
+    Unary {
+        op: UnaryOperator,
+        expr: ExpressionId,
+    },
+    Binary {
+        op: BinaryOperator,
+        left: ExpressionId,
+        right: ExpressionId,
+    },
+    Cast(CastExpression),
+    FunctionCall(FunctionCall),
+    Alias(AliasSyntax),
+    Between(BetweenSyntax),
+}
+
+/// Expression arena entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expression {
+    pub kind: ExpressionKind,
+    pub field: Deferred<Field>,
+    pub properties: Deferred<ExpressionProperties>,
+    pub origin: Origin,
+}
+
+impl Expression {
+    pub fn new(kind: ExpressionKind, origin: Origin) -> Self {
+        Self {
+            kind,
+            field: Deferred::pending(),
+            properties: Deferred::pending(),
+            origin,
+        }
+    }
+}

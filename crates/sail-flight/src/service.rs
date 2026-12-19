@@ -24,6 +24,7 @@ use sail_plan::config::PlanConfig;
 use sail_plan::resolve_and_execute_plan;
 use sail_session::session_manager::SessionManager;
 use sail_session::shutdown;
+use sail_session::unified_planner::Planner;
 use sail_sql_analyzer::parser::parse_one_statement;
 use sail_sql_analyzer::statement::from_ast_statement;
 use sail_telemetry::metrics::MetricRegistry;
@@ -100,9 +101,18 @@ impl SailFlightSqlService {
             }
             None => config,
         };
-        let (plan, _) = resolve_and_execute_plan(&ctx, config, plan)
-            .await
-            .map_err(|e| Status::internal(format!("plan error: {e}")))?;
+        let plan = match Planner::from_context(&ctx).as_ref() {
+            Planner::Legacy => {
+                resolve_and_execute_plan(&ctx, config, plan)
+                    .await
+                    .map_err(|e| Status::internal(format!("plan error: {e}")))?
+                    .0
+            }
+            Planner::Unified(unified) => unified
+                .build_physical_plan(&ctx, &plan)
+                .await
+                .map_err(|e| Status::internal(format!("plan error: {e}")))?,
+        };
         let schema = plan.schema();
         let service = ctx
             .extension::<JobService>()

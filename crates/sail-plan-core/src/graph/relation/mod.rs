@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub mod exchange;
+pub mod filter;
+pub mod project;
+pub mod scan;
+
+use crate::graph::data_type::RelationSchema;
+use crate::graph::deferred::Deferred;
+use crate::graph::id::{FragmentInputId, RelationId, SymbolId};
+use crate::graph::origin::Origin;
+pub use crate::graph::relation::exchange::{
+    ExchangeDistribution, ExchangeInputMode, ExchangeOutputMode, ExchangeRead, ExchangeWrite,
+    TaskPlacement,
+};
+pub use crate::graph::relation::filter::Filter;
+pub use crate::graph::relation::project::Project;
+pub use crate::graph::relation::scan::{
+    PushedFilter, Scan, ScanRead, SnapshotSelector, SourceOption, SourceSyntax,
+};
+
+/// Empty leaf relation producing either zero rows or one zero-column row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Empty {
+    pub produce_one_row: bool,
+}
+
+/// Subquery alias introducing a qualifier scope over a relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubqueryAlias {
+    pub input: RelationId,
+    pub alias: SymbolId,
+}
+
+/// Closed set of relational operators in a `PlanGraph`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelationKind {
+    Scan(Scan),
+    Project(Project),
+    Filter(Filter),
+    SubqueryAlias(SubqueryAlias),
+    Empty(Empty),
+    ExchangeWrite(ExchangeWrite),
+    ExchangeRead(ExchangeRead),
+    FragmentInput(FragmentInputId),
+}
+
+/// Relation arena entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relation {
+    pub kind: RelationKind,
+    pub schema: Deferred<RelationSchema>,
+    pub origin: Origin,
+}
+
+impl Relation {
+    pub fn new(kind: RelationKind, origin: Origin) -> Self {
+        Self {
+            kind,
+            schema: Deferred::pending(),
+            origin,
+        }
+    }
+}

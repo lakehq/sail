@@ -10,3 +10,70 @@ backend = "lean"
 package = "sail-common"
 include = ["sail_common::utils::datetime::civil_from_days"]
 output-dir = "../../lean/scenarios/common-utils"
+
+[scenario.plan-core]
+backend = "lean"
+package = "sail-plan-core"
+output-dir = "../../lean/scenarios/plan-core"
+charon-args = [
+  "--exclude={impl core::fmt::Debug for sail_plan_core::_}",
+  "--exclude={impl core::hash::Hash for sail_plan_core::_}",
+  "--exclude={impl core::cmp::Ord for sail_plan_core::_}",
+  "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_core::_}",
+]
+aeneas-args = ["-emit-json"]
+
+[scenario.plan-analyzer]
+backend = "lean"
+package = "sail-plan-analyzer"
+output-dir = "../../lean/scenarios/plan-analyzer"
+charon-args = [
+  "--exclude={impl core::fmt::Debug for sail_plan_analyzer::_}",
+  "--exclude={impl core::hash::Hash for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::Ord for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_analyzer::_}",
+]
+aeneas-args = [
+  "-emit-json",
+  "-external-names",
+  "../../lean/scenarios/plan-core/translation.json",
+  "-extra-includes=PlanCore.Extraction",
+]
+
+[scenario.plan-optimizer]
+backend = "lean"
+package = "sail-plan-optimizer"
+output-dir = "../../lean/scenarios/plan-optimizer"
+charon-args = [
+  "--exclude={impl core::fmt::Debug for sail_plan_optimizer::_}",
+  "--exclude={impl core::hash::Hash for sail_plan_optimizer::_}",
+  "--exclude={impl core::cmp::Ord for sail_plan_optimizer::_}",
+  "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_optimizer::_}",
+]
+aeneas-args = [
+  "-emit-json",
+  "-external-names",
+  "../../lean/scenarios/plan-core/translation.json",
+  "-extra-includes=PlanCore.Extraction",
+]
+
+[scenario.plan-engine]
+backend = "lean"
+package = "sail-plan-engine"
+output-dir = "../../lean/scenarios/plan-engine"
+charon-args = [
+  "--exclude={impl core::fmt::Debug for sail_plan_engine::_}",
+  "--exclude={impl core::hash::Hash for sail_plan_engine::_}",
+  "--exclude={impl core::cmp::Ord for sail_plan_engine::_}",
+  "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_engine::_}",
+]
+aeneas-args = [
+  "-emit-json",
+  "-external-names",
+  "../../lean/scenarios/plan-core/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-analyzer/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-optimizer/translation.json",
+  "-extra-includes=PlanCore.Extraction,PlanAnalyzer.Extraction,PlanOptimizer.Extraction",
+]

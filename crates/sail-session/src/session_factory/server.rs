@@ -37,6 +37,7 @@ use crate::planner::new_query_planner;
 use crate::runtime::{RegisteredSessionRuntime, RuntimeEnvFactory};
 use crate::session_factory::SessionFactory;
 use crate::session_manager::SessionManagerActor;
+use crate::unified_planner::Planner;
 
 pub struct ServerSessionInfo {
     pub session_id: String,
@@ -159,7 +160,8 @@ impl ServerSessionFactory {
                     .with_single_writer_task(!cluster),
             ))
             .with_extension(Arc::new(self.create_system_table_service(info)?))
-            .with_extension(Arc::new(DeltaTableCache::default()));
+            .with_extension(Arc::new(DeltaTableCache::default()))
+            .with_extension(Arc::new(Planner::from_mode(self.config.planner)));
         self.apply_execution_config(&mut config)?;
         super::apply_parquet_config(
             &mut config.options_mut().execution.parquet,

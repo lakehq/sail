@@ -10,6 +10,13 @@
     * In `kubernetes-cluster` mode, Sail manages a cluster in Kubernetes. The driver and workers run in separate
       pods and communicate with each other via RPC.
 
+- key: planner
+  type: string
+  default: "legacy"
+  description: |
+    The query planner backend to use. Valid values are `legacy` and `unified`.
+  hidden: true
+
 - key: runtime.stack_size
   type: number
   default: "8388608"
