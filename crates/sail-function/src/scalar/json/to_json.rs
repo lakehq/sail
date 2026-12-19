@@ -53,12 +53,14 @@ struct ToJsonOptions {
     timestamp_ntz_format: DateTimeFormat,
     date_format: DateTimeFormat,
     sort_keys: bool,
+    ignore_null_fields: bool,
 }
 
 impl ToJsonOptions {
     pub const TIMESTAMP_FORMAT_OPTION: &'static str = "timestampFormat";
     pub const DATE_FORMAT_OPTION: &'static str = "dateFormat";
     pub const SORT_KEYS_OPTION: &'static str = "sortKeys";
+    pub const IGNORE_NULL_FIELDS_OPTION: &'static str = "ignoreNullFields";
     // Default ISO 8601 format with timezone offset (not Z)
     // Using Java DateTimeFormatter patterns
     pub const TIMESTAMP_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXX";
@@ -66,7 +68,11 @@ impl ToJsonOptions {
     pub const DATE_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd";
 
     /// Build ToJsonOptions from a DataFusion MapArray of key-value pairs.
-    fn from_map(map: &MapArray, session_timezone: &Arc<str>) -> Result<Self> {
+    fn from_map(
+        map: &MapArray,
+        session_timezone: &Arc<str>,
+        default_ignore_null_fields: bool,
+    ) -> Result<Self> {
         let format = |option, default: &str| {
             DateTimeFormat::for_formatting(
                 find_key_value(map, option).as_deref().unwrap_or(default),
@@ -77,6 +83,11 @@ impl ToJsonOptions {
             .map(parse_boolean_option)
             .transpose()?
             .unwrap_or(false);
+        let ignore_null_fields = find_key_value(map, Self::IGNORE_NULL_FIELDS_OPTION)
+            .as_deref()
+            .map(parse_boolean_option)
+            .transpose()?
+            .unwrap_or(default_ignore_null_fields);
 
         Ok(Self {
             timezone: find_key_value(map, "timeZone")
@@ -88,6 +99,7 @@ impl ToJsonOptions {
             timestamp_ntz_format: format("timestampNTZFormat", Self::TIMESTAMP_NTZ_FORMAT_DEFAULT)?,
             date_format: format(Self::DATE_FORMAT_OPTION, Self::DATE_FORMAT_DEFAULT)?,
             sort_keys,
+            ignore_null_fields,
         })
     }
 }
@@ -106,6 +118,7 @@ impl Default for ToJsonOptions {
             date_format: DateTimeFormat::for_formatting(Self::DATE_FORMAT_DEFAULT)
                 .expect("default date format should be valid"),
             sort_keys: false,
+            ignore_null_fields: true,
         }
     }
 }
@@ -113,6 +126,7 @@ impl Default for ToJsonOptions {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ToJson {
     session_timezone: Arc<str>,
+    ignore_null_fields: bool,
     signature: Signature,
     aliases: [String; 1],
 }
@@ -122,15 +136,25 @@ impl ToJson {
         &self.session_timezone
     }
 
+    pub fn ignore_null_fields(&self) -> bool {
+        self.ignore_null_fields
+    }
+
     pub fn new(session_timezone: Arc<str>) -> Self {
         Self {
             session_timezone,
+            ignore_null_fields: true,
             signature: Signature::new(
                 TypeSignature::OneOf(vec![TypeSignature::Any(1), TypeSignature::Any(2)]),
                 Volatility::Immutable,
             ),
             aliases: ["to_json".to_string()],
         }
+    }
+
+    pub fn with_ignore_null_fields(mut self, ignore_null_fields: bool) -> Self {
+        self.ignore_null_fields = ignore_null_fields;
+        self
     }
 }
 
@@ -181,7 +205,7 @@ impl ScalarUDFImpl for ToJson {
             };
         }
         make_scalar_function(
-            |arrays| to_json_inner(arrays, &self.session_timezone),
+            |arrays| to_json_inner(arrays, &self.session_timezone, self.ignore_null_fields),
             vec![],
         )(&args.args)
     }
@@ -193,7 +217,11 @@ impl ScalarUDFImpl for ToJson {
 /// - `args`: An array of input arrays, where:
 ///   - `args[0]` is the value to convert to JSON (struct, map, array, etc.)
 ///   - `args[1]` (optional) is a `MapArray` of options like timestampFormat, dateFormat, etc.
-fn to_json_inner(args: &[ArrayRef], session_timezone: &Arc<str>) -> Result<ArrayRef> {
+fn to_json_inner(
+    args: &[ArrayRef],
+    session_timezone: &Arc<str>,
+    default_ignore_null_fields: bool,
+) -> Result<ArrayRef> {
     if args.is_empty() || args.len() > 2 {
         return Err(datafusion_common::DataFusionError::Plan(
             "to_json requires 1 or 2 arguments".to_string(),
@@ -206,10 +234,11 @@ fn to_json_inner(args: &[ArrayRef], session_timezone: &Arc<str>) -> Result<Array
                 "[INVALID_OPTIONS.NON_MAP_FUNCTION] Invalid options: Must use the `map()` function for options.".to_string(),
             )
         })?;
-        ToJsonOptions::from_map(map_array, session_timezone)?
+        ToJsonOptions::from_map(map_array, session_timezone, default_ignore_null_fields)?
     } else {
         ToJsonOptions {
             timezone: Arc::clone(session_timezone),
+            ignore_null_fields: default_ignore_null_fields,
             ..Default::default()
         }
     };
@@ -513,8 +542,8 @@ fn struct_to_json(
         let field = &fields[field_index];
         let column = &columns[field_index];
         // NullArray has no validity buffer, so is_null() alone misses untyped NULLs.
-        // TODO: Honor the ignoreNullFields option and spark.sql.jsonGenerator.ignoreNullFields.
-        if column.data_type() != &DataType::Null && !column.is_null(row_index) {
+        let is_null = column.data_type() == &DataType::Null || column.is_null(row_index);
+        if !is_null || !options.ignore_null_fields {
             let value = array_value_to_json(column, row_index, options)?;
             map.insert(field.name().clone(), value);
         }
@@ -874,7 +903,7 @@ mod tests {
         let sorted_json = map_to_json(
             &outer,
             0,
-            &ToJsonOptions::from_map(&option_map, &Arc::from("UTC"))?,
+            &ToJsonOptions::from_map(&option_map, &Arc::from("UTC"), true)?,
         )?;
         assert_eq!(
             json_string(&sorted_json)?,
@@ -1016,6 +1045,101 @@ mod tests {
             let val = struct_to_json(&sci_struct, i, &ToJsonOptions::default())?;
             assert_eq!(json_string(&val)?, *exp);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ignore_null_fields_honors_option_and_session_default() -> Result<()> {
+        use datafusion::arrow::array::NullArray;
+        use datafusion::arrow::buffer::NullBuffer;
+
+        let inner_fields = Fields::from(vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("y", DataType::Utf8, true),
+        ]);
+        let inner = StructArray::try_new(
+            inner_fields.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(10)])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+            ],
+            None,
+        )?;
+        // A null nested struct whose child arrays still hold non-null backing values.
+        let null_inner = StructArray::try_new(
+            inner_fields,
+            vec![
+                Arc::new(Int32Array::from(vec![Some(99)])),
+                Arc::new(StringArray::from(vec![Some("garbage")])),
+            ],
+            Some(NullBuffer::from(vec![false])),
+        )?;
+        let outer_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Utf8, true),
+            Field::new("c", DataType::Null, true),
+            Field::new("nested", inner.data_type().clone(), false),
+            Field::new("null_nested", null_inner.data_type().clone(), true),
+        ]);
+        let outer = Arc::new(StructArray::try_new(
+            outer_fields,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(NullArray::new(1)),
+                Arc::new(inner),
+                Arc::new(null_inner),
+            ],
+            None,
+        )?) as ArrayRef;
+        let tz: Arc<str> = Arc::from("UTC");
+
+        // 1. Session default true -> omits both typed and untyped nulls recursively
+        let res = to_json_inner(std::slice::from_ref(&outer), &tz, true)?;
+        assert_eq!(
+            res.as_string::<i32>().value(0),
+            r#"{"a":1,"nested":{"x":10}}"#
+        );
+
+        // 2. Session default false -> retains typed, untyped, and null nested struct fields
+        let res = to_json_inner(std::slice::from_ref(&outer), &tz, false)?;
+        assert_eq!(
+            res.as_string::<i32>().value(0),
+            r#"{"a":1,"b":null,"c":null,"nested":{"x":10,"y":null},"null_nested":null}"#
+        );
+
+        // 3. Per-call option ignoreNullFields=false overrides session default true
+        let opts_false = Arc::new(make_map_array(
+            Arc::new(StringArray::from(vec!["ignoreNullFields"])),
+            Arc::new(StringArray::from(vec!["false"])),
+            vec![0, 1],
+        )?) as ArrayRef;
+        let res = to_json_inner(&[Arc::clone(&outer), opts_false], &tz, true)?;
+        assert_eq!(
+            res.as_string::<i32>().value(0),
+            r#"{"a":1,"b":null,"c":null,"nested":{"x":10,"y":null},"null_nested":null}"#
+        );
+
+        // 4. Per-call option ignoreNullFields=true (case-insensitive) overrides session default false
+        let opts_true = Arc::new(make_map_array(
+            Arc::new(StringArray::from(vec!["IGNORENULLFIELDS"])),
+            Arc::new(StringArray::from(vec!["TRUE"])),
+            vec![0, 1],
+        )?) as ArrayRef;
+        let res = to_json_inner(&[Arc::clone(&outer), opts_true], &tz, false)?;
+        assert_eq!(
+            res.as_string::<i32>().value(0),
+            r#"{"a":1,"nested":{"x":10}}"#
+        );
+
+        // 5. Invalid boolean option value returns an error
+        let opts_bad = Arc::new(make_map_array(
+            Arc::new(StringArray::from(vec!["ignoreNullFields"])),
+            Arc::new(StringArray::from(vec!["invalid"])),
+            vec![0, 1],
+        )?) as ArrayRef;
+        assert!(to_json_inner(&[outer, opts_bad], &tz, true).is_err());
+
         Ok(())
     }
 }
