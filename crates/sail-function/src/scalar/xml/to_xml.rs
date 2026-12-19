@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::prelude::*;
-use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::*;
-use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err, internal_err, plan_err};
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
+};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
@@ -16,12 +17,22 @@ use quick_xml::Writer;
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::name::QName;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::{SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::display::{
     spark_f32_to_string as format_single, spark_f64_to_string as format_double,
 };
 
+use crate::scalar::datetime::convert_tz::unpack_if_encoded;
+use crate::scalar::datetime::utils::exec::StringColumnAccessor;
 use crate::scalar::datetime::utils::format::DateTimeFormat;
+use crate::scalar::datetime::utils::structured::{
+    DATE_FORMAT_DEFAULT, WRITE_TIMESTAMP_LTZ_DEFAULT, WRITE_TIMESTAMP_NTZ_DEFAULT,
+    extract_map_row0_entries, format_structured_date32, format_structured_date64,
+    format_structured_time32, format_structured_time64, format_structured_timestamp,
+    is_logical_null,
+};
 
 /// Spark-compatible `to_xml` UDF. Serializes a StructArray into XML strings.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -40,10 +51,12 @@ struct ToXmlOptions {
     value_tag: String,
     /// If Some(s), nulls are emitted as <field>s</field>. If None, they are omitted.
     null_value: Option<String>,
-    timestamp_ltz_format: Option<DateTimeFormat>,
+    timestamp_ltz_format: DateTimeFormat,
     timestamp_ntz_format: DateTimeFormat,
     date_format: DateTimeFormat,
-    session_timezone: String,
+    time_format: Option<DateTimeFormat>,
+    timezone_id: String,
+    timezone: SparkTimeZone,
 }
 
 impl ToXmlOptions {
@@ -59,15 +72,41 @@ impl ToXmlOptions {
     pub const TIMESTAMP_FORMAT_OPTION: &'static str = "timestampFormat";
     pub const TIMESTAMP_NTZ_FORMAT_OPTION: &'static str = "timestampNTZFormat";
     pub const DATE_FORMAT_OPTION: &'static str = "dateFormat";
+    pub const TIME_FORMAT_OPTION: &'static str = "timeFormat";
 
-    // Standard Spark Java DateTimeFormatter defaults
-    pub const TIMESTAMP_LTZ_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd'T'HH:mm:ss.SSSXXX";
-    pub const TIMESTAMP_NTZ_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd'T'HH:mm:ss.SSS";
-    pub const DATE_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd";
+    fn try_default(session_timezone: &str) -> Result<Self> {
+        let timezone =
+            SparkTimeZone::parse(session_timezone).map_err(|e| exec_datafusion_err!("{e}"))?;
+        Ok(Self {
+            row_tag: Self::ROW_TAG_DEFAULT.to_string(),
+            indent: "    ".to_string(),
+            validate_name: true,
+            array_element_name: Self::ARRAY_ELEMENT_NAME_DEFAULT.to_string(),
+            attribute_prefix: Self::ATTRIBUTE_PREFIX_DEFAULT.to_string(),
+            value_tag: Self::VALUE_TAG_DEFAULT.to_string(),
+            null_value: None,
+            timestamp_ltz_format: DateTimeFormat::for_formatting(WRITE_TIMESTAMP_LTZ_DEFAULT)?,
+            timestamp_ntz_format: DateTimeFormat::for_formatting(WRITE_TIMESTAMP_NTZ_DEFAULT)?,
+            date_format: DateTimeFormat::for_formatting(DATE_FORMAT_DEFAULT)?,
+            time_format: None,
+            timezone_id: session_timezone.to_string(),
+            timezone,
+        })
+    }
 
     fn from_map(map: &MapArray, session_timezone: &str) -> Result<Self> {
-        let row_tag = find_key_value(map, Self::ROW_TAG_OPTION)
-            .unwrap_or_else(|| Self::ROW_TAG_DEFAULT.to_string());
+        let mut options_map: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(entries) = extract_map_row0_entries(map)? {
+            for (k, v) in entries {
+                if let (Some(key), Some(val)) = (k, v) {
+                    options_map.insert(key.to_ascii_lowercase(), val);
+                }
+            }
+        }
+        let find = |key: &str| options_map.get(&key.to_ascii_lowercase()).cloned();
+
+        let row_tag =
+            find(Self::ROW_TAG_OPTION).unwrap_or_else(|| Self::ROW_TAG_DEFAULT.to_string());
         if row_tag.is_empty() {
             return plan_err!("`rowTag` option must not be empty");
         }
@@ -75,14 +114,14 @@ impl ToXmlOptions {
             return plan_err!("`rowTag` must not include angle brackets");
         }
 
-        let attribute_prefix = find_key_value(map, Self::ATTRIBUTE_PREFIX_OPTION)
+        let attribute_prefix = find(Self::ATTRIBUTE_PREFIX_OPTION)
             .unwrap_or_else(|| Self::ATTRIBUTE_PREFIX_DEFAULT.to_string());
         if attribute_prefix.is_empty() {
             return plan_err!("`attributePrefix` must not be empty when writing XML");
         }
 
-        let value_tag = find_key_value(map, Self::VALUE_TAG_OPTION)
-            .unwrap_or_else(|| Self::VALUE_TAG_DEFAULT.to_string());
+        let value_tag =
+            find(Self::VALUE_TAG_OPTION).unwrap_or_else(|| Self::VALUE_TAG_DEFAULT.to_string());
         if value_tag.is_empty() {
             return plan_err!("`valueTag` must not be empty");
         }
@@ -90,46 +129,43 @@ impl ToXmlOptions {
             return plan_err!("`valueTag` and `attributePrefix` must not be equal");
         }
 
-        let null_value = find_key_value(map, Self::NULL_VALUE_OPTION);
+        let null_value = find(Self::NULL_VALUE_OPTION);
+        let timezone_id = find("timeZone").unwrap_or_else(|| session_timezone.to_string());
+        let timezone =
+            SparkTimeZone::parse(&timezone_id).map_err(|e| exec_datafusion_err!("{e}"))?;
 
-        let timestamp_ltz_format = find_key_value(map, Self::TIMESTAMP_FORMAT_OPTION)
+        let timestamp_ltz_format = DateTimeFormat::for_formatting(
+            find(Self::TIMESTAMP_FORMAT_OPTION)
+                .as_deref()
+                .unwrap_or(WRITE_TIMESTAMP_LTZ_DEFAULT),
+        )?;
+        let timestamp_ntz_format = DateTimeFormat::for_formatting(
+            find(Self::TIMESTAMP_NTZ_FORMAT_OPTION)
+                .as_deref()
+                .unwrap_or(WRITE_TIMESTAMP_NTZ_DEFAULT),
+        )?;
+        let date_format = DateTimeFormat::for_formatting(
+            find(Self::DATE_FORMAT_OPTION)
+                .as_deref()
+                .unwrap_or(DATE_FORMAT_DEFAULT),
+        )?;
+        let time_format = find(Self::TIME_FORMAT_OPTION)
             .as_deref()
-            .map(DateTimeFormat::for_formatting)
+            .map(DateTimeFormat::for_time_formatting)
             .transpose()?;
-
-        let timestamp_ntz_format = find_key_value(map, Self::TIMESTAMP_NTZ_FORMAT_OPTION)
-            .as_deref()
-            .map(DateTimeFormat::for_formatting)
-            .transpose()?
-            .unwrap_or_else(|| {
-                #[expect(clippy::expect_used)]
-                DateTimeFormat::for_formatting(Self::TIMESTAMP_NTZ_FORMAT_DEFAULT)
-                    .expect("default timestamp NTZ format should be valid")
-            });
-
-        let date_format = find_key_value(map, Self::DATE_FORMAT_OPTION)
-            .as_deref()
-            .map(DateTimeFormat::for_formatting)
-            .transpose()?
-            .unwrap_or_else(|| {
-                #[expect(clippy::expect_used)]
-                DateTimeFormat::for_formatting(Self::DATE_FORMAT_DEFAULT)
-                    .expect("default date format should be valid")
-            });
 
         Ok(Self {
             row_tag,
-            indent: find_key_value(map, "indent").unwrap_or_else(|| "    ".to_string()),
-            validate_name: match find_key_value(map, "validateName")
-                .as_deref()
-                .map(str::to_ascii_lowercase)
+            indent: find("indent").unwrap_or_else(|| "    ".to_string()),
+            validate_name: match find("validateName")
+                .map(|s| s.to_ascii_lowercase())
                 .as_deref()
             {
                 None | Some("true") => true,
                 Some("false") => false,
                 _ => return plan_err!("`validateName` must be true or false"),
             },
-            array_element_name: find_key_value(map, Self::ARRAY_ELEMENT_NAME_OPTION)
+            array_element_name: find(Self::ARRAY_ELEMENT_NAME_OPTION)
                 .unwrap_or_else(|| Self::ARRAY_ELEMENT_NAME_DEFAULT.to_string()),
             attribute_prefix,
             value_tag,
@@ -137,7 +173,9 @@ impl ToXmlOptions {
             timestamp_ltz_format,
             timestamp_ntz_format,
             date_format,
-            session_timezone: session_timezone.to_string(),
+            time_format,
+            timezone_id,
+            timezone,
         })
     }
 
@@ -150,29 +188,6 @@ impl ToXmlOptions {
     fn strip_prefix<'a>(&self, name: &'a str) -> &'a str {
         name.strip_prefix(self.attribute_prefix.as_str())
             .unwrap_or(name)
-    }
-}
-
-impl Default for ToXmlOptions {
-    #[expect(clippy::expect_used)]
-    fn default() -> Self {
-        Self {
-            row_tag: Self::ROW_TAG_DEFAULT.to_string(),
-            indent: "    ".to_string(),
-            validate_name: true,
-            array_element_name: Self::ARRAY_ELEMENT_NAME_DEFAULT.to_string(),
-            attribute_prefix: Self::ATTRIBUTE_PREFIX_DEFAULT.to_string(),
-            value_tag: Self::VALUE_TAG_DEFAULT.to_string(),
-            null_value: None,
-            timestamp_ltz_format: None,
-            timestamp_ntz_format: DateTimeFormat::for_formatting(
-                Self::TIMESTAMP_NTZ_FORMAT_DEFAULT,
-            )
-            .expect("default timestamp NTZ format should be valid"),
-            date_format: DateTimeFormat::for_formatting(Self::DATE_FORMAT_DEFAULT)
-                .expect("default date format should be valid"),
-            session_timezone: "UTC".to_string(),
-        }
     }
 }
 
@@ -230,61 +245,63 @@ impl ScalarUDFImpl for ToXml {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        match arg_types.len() {
-            1 => match &arg_types[0] {
-                DataType::Struct(_) => Ok(arg_types.to_vec()),
+        match arg_types {
+            [first] => match unwrap_dictionary_and_ree(first) {
+                dt @ DataType::Struct(_) => Ok(vec![dt.clone()]),
                 other => plan_err!("`to_xml` first argument must be a struct, got {other}"),
             },
-            2 => {
-                match &arg_types[0] {
-                    DataType::Struct(_) => {}
+            [first, second] => {
+                let first_leaf = match unwrap_dictionary_and_ree(first) {
+                    dt @ DataType::Struct(_) => dt.clone(),
                     other => {
                         return plan_err!("`to_xml` first argument must be a struct, got {other}");
                     }
-                }
-                match &arg_types[1] {
-                    DataType::Map(_, _) | DataType::Null => {}
+                };
+                let second_leaf = match unwrap_dictionary_and_ree(second) {
+                    dt @ (DataType::Map(_, _) | DataType::Null) => dt.clone(),
                     other => {
                         return plan_err!(
                             "`to_xml` second argument must be a map of options, got {other}"
                         );
                     }
-                }
-                Ok(arg_types.to_vec())
+                };
+                Ok(vec![first_leaf, second_leaf])
             }
-            n => plan_err!("`to_xml` takes 1 or 2 arguments, got {n}"),
+            _ => plan_err!("`to_xml` takes 1 or 2 arguments, got {}", arg_types.len()),
         }
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ScalarFunctionArgs { args, .. } = args;
         let session_timezone = self.session_timezone.as_ref();
+        let Some(first_arg) = args.first() else {
+            return exec_err!("`to_xml` requires 1 or 2 arguments, got 0");
+        };
 
-        let options = if args.len() == 2 {
-            match &args[1] {
-                ColumnarValue::Scalar(s) if s.is_null() => ToXmlOptions {
-                    session_timezone: session_timezone.to_string(),
-                    ..ToXmlOptions::default()
-                },
-                ColumnarValue::Array(arr) if matches!(arr.data_type(), DataType::Null) => {
-                    ToXmlOptions {
-                        session_timezone: session_timezone.to_string(),
-                        ..ToXmlOptions::default()
-                    }
+        let options = if let Some(opts_col) = args.get(1) {
+            match opts_col {
+                ColumnarValue::Scalar(s) if s.is_null() => {
+                    ToXmlOptions::try_default(session_timezone)?
+                }
+                ColumnarValue::Array(arr)
+                    if unwrap_dictionary_and_ree(arr.data_type()).is_null() =>
+                {
+                    ToXmlOptions::try_default(session_timezone)?
                 }
                 _ => {
-                    let map_array = to_map_array(&args[1])?;
-                    ToXmlOptions::from_map(&map_array, session_timezone)?
+                    let map_array = to_map_array(opts_col)?;
+                    if map_array.is_empty() || map_array.is_null(0) {
+                        ToXmlOptions::try_default(session_timezone)?
+                    } else {
+                        ToXmlOptions::from_map(&map_array, session_timezone)?
+                    }
                 }
             }
         } else {
-            ToXmlOptions {
-                session_timezone: session_timezone.to_string(),
-                ..ToXmlOptions::default()
-            }
+            ToXmlOptions::try_default(session_timezone)?
         };
 
-        let struct_array = to_struct_array(&args[0])?;
+        let struct_array = to_struct_array(first_arg)?;
         let result = spark_to_xml_inner(&struct_array, &options)?;
         Ok(ColumnarValue::Array(result))
     }
@@ -298,7 +315,7 @@ fn spark_to_xml_inner(array: &StructArray, options: &ToXmlOptions) -> Result<Arr
     let mut buf = Writer::new(Vec::with_capacity(256));
 
     for row in 0..array.len() {
-        if array.is_null(row) {
+        if is_logical_null(array, row) {
             builder.append_null();
         } else {
             buf.get_mut().clear();
@@ -368,7 +385,7 @@ fn write_struct(
             continue;
         }
         let col = array.column(col_idx);
-        if col.is_null(row) {
+        if is_logical_null(col.as_ref(), row) {
             if let Some(ref nv) = options.null_value {
                 let attr_name = options.strip_prefix(field.name());
                 check_name(attr_name, options)?;
@@ -397,7 +414,7 @@ fn write_struct(
         }
         let col = array.column(col_idx);
         if field.name() == options.value_tag.as_str() {
-            if col.is_null(row) {
+            if is_logical_null(col.as_ref(), row) {
                 if let Some(ref nv) = options.null_value {
                     value_text = Some(escape_text(nv));
                 }
@@ -433,6 +450,22 @@ fn write_struct(
     Ok(())
 }
 
+fn extract_list_slice(col: &ArrayRef, row: usize, field_name: &str) -> Result<ArrayRef> {
+    if let Some(list) = col.as_any().downcast_ref::<ListArray>() {
+        Ok(list.value(row))
+    } else if let Some(list) = col.as_any().downcast_ref::<LargeListArray>() {
+        Ok(list.value(row))
+    } else if let Some(list) = col.as_any().downcast_ref::<FixedSizeListArray>() {
+        Ok(list.value(row))
+    } else if let Some(list) = col.as_any().downcast_ref::<ListViewArray>() {
+        Ok(list.value(row))
+    } else if let Some(list) = col.as_any().downcast_ref::<LargeListViewArray>() {
+        Ok(list.value(row))
+    } else {
+        exec_err!("to_xml: expected ListArray for field '{field_name}'")
+    }
+}
+
 fn write_field(
     buf: &mut Writer<Vec<u8>>,
     col: &ArrayRef,
@@ -443,7 +476,7 @@ fn write_field(
 ) -> Result<()> {
     let name = field.name().as_str();
 
-    if col.is_null(row) {
+    if is_logical_null(col.as_ref(), row) {
         if let Some(ref nv) = options.null_value {
             push_indent(buf, depth, options);
             push_element(buf, name, &escape_text(nv), options)?;
@@ -452,6 +485,19 @@ fn write_field(
     }
 
     match field.data_type() {
+        DataType::Dictionary(_, value_type) => {
+            let sliced = col.slice(row, 1);
+            let unpacked = unpack_if_encoded(&sliced)?;
+            let inner_field = Field::new(name, value_type.as_ref().clone(), field.is_nullable());
+            write_field(buf, &unpacked, 0, &inner_field, depth, options)
+        }
+        DataType::RunEndEncoded(_, values_field) => {
+            let sliced = col.slice(row, 1);
+            let unpacked = unpack_if_encoded(&sliced)?;
+            let inner_field =
+                Field::new(name, values_field.data_type().clone(), field.is_nullable());
+            write_field(buf, &unpacked, 0, &inner_field, depth, options)
+        }
         DataType::Struct(child_fields) => {
             let child = col.as_any().downcast_ref::<StructArray>().ok_or_else(|| {
                 DataFusionError::Internal(format!(
@@ -459,21 +505,22 @@ fn write_field(
                 ))
             })?;
             write_struct(buf, child, row, child_fields, name, depth, options)?;
+            Ok(())
         }
-        DataType::List(item_field) | DataType::LargeList(item_field) => {
-            write_array(buf, col, row, name, item_field, depth, options)?;
+        DataType::List(item_field)
+        | DataType::LargeList(item_field)
+        | DataType::FixedSizeList(item_field, _)
+        | DataType::ListView(item_field)
+        | DataType::LargeListView(item_field) => {
+            write_array(buf, col, row, name, item_field, depth, options)
         }
-        DataType::Map(_, _) => {
-            write_map(buf, col, row, name, depth, options)?;
-        }
+        DataType::Map(_, _) => write_map(buf, col, row, name, depth, options),
         _ => {
             let text = format_field_to_xml(col, row, field.data_type(), options)?;
             push_indent(buf, depth, options);
-            push_element(buf, name, &escape_text(&text), options)?;
+            push_element(buf, name, &escape_text(&text), options)
         }
     }
-
-    Ok(())
 }
 
 /// Serializes an array field. Spark repeats the field tag once per element for
@@ -488,27 +535,29 @@ fn write_array(
     depth: usize,
     options: &ToXmlOptions,
 ) -> Result<()> {
-    let (offsets_start, offsets_end, values): (usize, usize, ArrayRef) =
-        if let Some(list) = col.as_any().downcast_ref::<ListArray>() {
-            (
-                list.offsets()[row] as usize,
-                list.offsets()[row + 1] as usize,
-                list.values().clone(),
-            )
-        } else if let Some(list) = col.as_any().downcast_ref::<LargeListArray>() {
-            (
-                list.offsets()[row] as usize,
-                list.offsets()[row + 1] as usize,
-                list.values().clone(),
-            )
-        } else {
-            return exec_err!("to_xml: expected ListArray for field '{field_name}'");
-        };
+    let values = extract_list_slice(col, row, field_name)?;
 
-    for item_idx in offsets_start..offsets_end {
-        match item_field.data_type() {
+    let unwrapped_item_dt = unwrap_dictionary_and_ree(item_field.data_type());
+    let item_is_encoded = unwrapped_item_dt != item_field.data_type();
+
+    for item_idx in 0..values.len() {
+        if is_logical_null(values.as_ref(), item_idx) {
+            if let Some(ref nv) = options.null_value {
+                push_indent(buf, depth, options);
+                push_element(buf, field_name, &escape_text(nv), options)?;
+            }
+            continue;
+        }
+        let unpacked;
+        let (elem_arr, elem_row) = if item_is_encoded {
+            unpacked = unpack_if_encoded(&values.slice(item_idx, 1))?;
+            (&unpacked, 0)
+        } else {
+            (&values, item_idx)
+        };
+        match unwrapped_item_dt {
             DataType::Struct(child_fields) => {
-                let child = values
+                let child = elem_arr
                     .as_any()
                     .downcast_ref::<StructArray>()
                     .ok_or_else(|| {
@@ -519,21 +568,25 @@ fn write_array(
                 write_struct(
                     buf,
                     child,
-                    item_idx,
+                    elem_row,
                     child_fields,
                     field_name,
                     depth,
                     options,
                 )?;
             }
-            DataType::List(inner_field) | DataType::LargeList(inner_field) => {
+            DataType::List(inner_field)
+            | DataType::LargeList(inner_field)
+            | DataType::FixedSizeList(inner_field, _)
+            | DataType::ListView(inner_field)
+            | DataType::LargeListView(inner_field) => {
                 push_indent(buf, depth, options);
                 check_name(field_name, options)?;
                 buf.write_event(Event::Start(BytesStart::new(field_name)))?;
                 write_array(
                     buf,
-                    &values,
-                    item_idx,
+                    elem_arr,
+                    elem_row,
                     options.array_element_name.as_str(),
                     inner_field,
                     depth + 1,
@@ -543,17 +596,9 @@ fn write_array(
                 buf.write_event(Event::End(BytesEnd::new(field_name)))?;
             }
             _ => {
-                if values.is_null(item_idx) {
-                    if let Some(ref nv) = options.null_value {
-                        push_indent(buf, depth, options);
-                        push_element(buf, field_name, &escape_text(nv), options)?;
-                    }
-                } else {
-                    let text =
-                        format_field_to_xml(&values, item_idx, item_field.data_type(), options)?;
-                    push_indent(buf, depth, options);
-                    push_element(buf, field_name, &escape_text(&text), options)?;
-                }
+                let text = format_field_to_xml(elem_arr, elem_row, unwrapped_item_dt, options)?;
+                push_indent(buf, depth, options);
+                push_element(buf, field_name, &escape_text(&text), options)?;
             }
         }
     }
@@ -592,26 +637,21 @@ fn write_map(
             ))
         })?;
 
+    let key_acc = StringColumnAccessor::try_from_array(keys.as_ref()).map_err(|_| {
+        exec_datafusion_err!(
+            "to_xml: map keys must be strings to be valid XML tag names, got {:?}",
+            keys.data_type()
+        )
+    })?;
     let mut inner = Writer::new(Vec::new());
     for i in 0..num_entries {
-        if keys.is_null(i) {
+        let Some(key) = key_acc.value_at(i) else {
             return exec_err!(
                 "to_xml: map field '{field_name}' has a null key, \
                  which cannot be used as an XML tag name"
             );
-        }
-        let key_scalar = ScalarValue::try_from_array(keys, i)?;
-        let key = match key_scalar {
-            ScalarValue::Utf8(Some(s))
-            | ScalarValue::LargeUtf8(Some(s))
-            | ScalarValue::Utf8View(Some(s)) => s,
-            other => {
-                return exec_err!(
-                    "to_xml: map keys must be strings to be valid XML tag names, got {other:?}"
-                );
-            }
         };
-        write_map_entry(&mut inner, values, i, &key, depth + 1, options)?;
+        write_map_entry(&mut inner, values, i, key, depth + 1, options)?;
     }
 
     push_indent(buf, depth, options);
@@ -640,7 +680,7 @@ fn write_map_entry(
     depth: usize,
     options: &ToXmlOptions,
 ) -> Result<()> {
-    if values.is_null(i) {
+    if is_logical_null(values.as_ref(), i) {
         if let Some(ref nv) = options.null_value {
             push_indent(buf, depth, options);
             push_element(buf, key, &escape_text(nv), options)?;
@@ -649,6 +689,10 @@ fn write_map_entry(
     }
 
     match values.data_type() {
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _) => {
+            let unpacked = unpack_if_encoded(&values.slice(i, 1))?;
+            return write_map_entry(buf, &unpacked, 0, key, depth, options);
+        }
         DataType::Struct(child_fields) => {
             let child = values
                 .as_any()
@@ -660,39 +704,38 @@ fn write_map_entry(
                 })?;
             write_struct(buf, child, i, child_fields, key, depth, options)?;
         }
-        DataType::List(item_field) | DataType::LargeList(item_field) => {
-            let (offsets_start, offsets_end, array_values): (usize, usize, ArrayRef) =
-                if let Some(list) = values.as_any().downcast_ref::<ListArray>() {
-                    (
-                        list.offsets()[i] as usize,
-                        list.offsets()[i + 1] as usize,
-                        list.values().clone(),
-                    )
-                } else if let Some(list) = values.as_any().downcast_ref::<LargeListArray>() {
-                    (
-                        list.offsets()[i] as usize,
-                        list.offsets()[i + 1] as usize,
-                        list.values().clone(),
-                    )
-                } else {
-                    return exec_err!("to_xml: expected ListArray for map value '{key}'");
-                };
-            for elem_idx in offsets_start..offsets_end {
-                if array_values.is_null(elem_idx) {
+        DataType::List(item_field)
+        | DataType::LargeList(item_field)
+        | DataType::FixedSizeList(item_field, _)
+        | DataType::ListView(item_field)
+        | DataType::LargeListView(item_field) => {
+            let array_values = extract_list_slice(values, i, key)?;
+            for elem_idx in 0..array_values.len() {
+                if is_logical_null(array_values.as_ref(), elem_idx) {
                     if let Some(ref nv) = options.null_value {
                         push_indent(buf, depth, options);
                         push_element(buf, key, &escape_text(nv), options)?;
                     }
-                } else if let DataType::Struct(child_fields) = item_field.data_type() {
-                    let child = array_values
-                        .as_any()
-                        .downcast_ref::<StructArray>()
-                        .ok_or_else(|| {
-                            DataFusionError::Internal(format!(
-                                "to_xml: expected StructArray in map array value '{key}'"
-                            ))
-                        })?;
-                    write_struct(buf, child, elem_idx, child_fields, key, depth, options)?;
+                } else if let DataType::Struct(child_fields) =
+                    unwrap_dictionary_and_ree(item_field.data_type())
+                {
+                    let (elem_arr, elem_row) = if unwrap_dictionary_and_ree(item_field.data_type())
+                        != item_field.data_type()
+                    {
+                        (unpack_if_encoded(&array_values.slice(elem_idx, 1))?, 0)
+                    } else {
+                        (array_values.clone(), elem_idx)
+                    };
+                    let child =
+                        elem_arr
+                            .as_any()
+                            .downcast_ref::<StructArray>()
+                            .ok_or_else(|| {
+                                DataFusionError::Internal(format!(
+                                    "to_xml: expected StructArray in map array value '{key}'"
+                                ))
+                            })?;
+                    write_struct(buf, child, elem_row, child_fields, key, depth, options)?;
                 } else {
                     let text = format_field_to_xml(
                         &array_values,
@@ -722,74 +765,114 @@ fn format_field_to_xml(
     options: &ToXmlOptions,
 ) -> Result<String> {
     match data_type {
+        DataType::Dictionary(_, value_type) => {
+            let unpacked = unpack_if_encoded(&array.slice(row_idx, 1))?;
+            format_field_to_xml(&unpacked, 0, value_type, options)
+        }
+        DataType::RunEndEncoded(_, values_field) => {
+            let unpacked = unpack_if_encoded(&array.slice(row_idx, 1))?;
+            format_field_to_xml(&unpacked, 0, values_field.data_type(), options)
+        }
         DataType::Timestamp(time_unit, tz_opt) => {
             format_timestamp_field(array, row_idx, time_unit, tz_opt, options)
         }
         DataType::Date32 => {
-            let days = array.as_primitive::<Date32Type>().value(row_idx);
-            // 719_163 is the epoch offset for chrono NaiveDate
-            let naive =
-                chrono::NaiveDate::from_num_days_from_ce_opt(days + 719_163).ok_or_else(|| {
-                    DataFusionError::Execution(format!("Date32 value out of range: {days}"))
-                })?;
-            format_date_xml(naive, &options.date_format)
+            let arr = array
+                .as_primitive_opt::<Date32Type>()
+                .ok_or_else(|| exec_datafusion_err!("Expected Date32Array"))?;
+            format_structured_date32(arr.value(row_idx), &options.date_format)
         }
         DataType::Date64 => {
-            let millis = array.as_primitive::<Date64Type>().value(row_idx);
-            let naive = DateTime::from_timestamp(millis.div_euclid(1_000), 0)
-                .map(|dt| dt.date_naive())
-                .ok_or_else(|| {
-                    DataFusionError::Execution(format!("Date64 value out of range: {millis}"))
-                })?;
-            format_date_xml(naive, &options.date_format)
+            let arr = array
+                .as_primitive_opt::<Date64Type>()
+                .ok_or_else(|| exec_datafusion_err!("Expected Date64Array"))?;
+            format_structured_date64(arr.value(row_idx), &options.date_format)
         }
-        DataType::Decimal128(_, scale) => {
-            let raw = array.as_primitive::<Decimal128Type>().value(row_idx);
-            Ok(format_decimal128(raw, *scale as u32))
+        DataType::Time32(TimeUnit::Second) => {
+            let arr = array
+                .as_primitive_opt::<Time32SecondType>()
+                .ok_or_else(|| exec_datafusion_err!("Expected Time32SecondArray"))?;
+            format_structured_time32(
+                arr.value(row_idx),
+                TimeUnit::Second,
+                options.time_format.as_ref(),
+            )
+        }
+        DataType::Time32(TimeUnit::Millisecond) => {
+            let arr = array
+                .as_primitive_opt::<Time32MillisecondType>()
+                .ok_or_else(|| exec_datafusion_err!("Expected Time32MillisecondArray"))?;
+            format_structured_time32(
+                arr.value(row_idx),
+                TimeUnit::Millisecond,
+                options.time_format.as_ref(),
+            )
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            let arr = array
+                .as_primitive_opt::<Time64MicrosecondType>()
+                .ok_or_else(|| exec_datafusion_err!("Expected Time64MicrosecondArray"))?;
+            format_structured_time64(
+                arr.value(row_idx),
+                TimeUnit::Microsecond,
+                options.time_format.as_ref(),
+            )
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            let arr = array
+                .as_primitive_opt::<Time64NanosecondType>()
+                .ok_or_else(|| exec_datafusion_err!("Expected Time64NanosecondArray"))?;
+            format_structured_time64(
+                arr.value(row_idx),
+                TimeUnit::Nanosecond,
+                options.time_format.as_ref(),
+            )
+        }
+        DataType::Decimal32(p, scale) => {
+            let arr = array
+                .as_primitive_opt::<Decimal32Type>()
+                .ok_or_else(|| exec_datafusion_err!("Expected Decimal32Array"))?;
+            Ok(Decimal32Type::format_decimal(
+                arr.value(row_idx),
+                *p,
+                *scale,
+            ))
+        }
+        DataType::Decimal64(p, scale) => {
+            let arr = array
+                .as_primitive_opt::<Decimal64Type>()
+                .ok_or_else(|| exec_datafusion_err!("Expected Decimal64Array"))?;
+            Ok(Decimal64Type::format_decimal(
+                arr.value(row_idx),
+                *p,
+                *scale,
+            ))
+        }
+        DataType::Decimal128(p, scale) => {
+            let arr = array
+                .as_primitive_opt::<Decimal128Type>()
+                .ok_or_else(|| exec_datafusion_err!("Expected Decimal128Array"))?;
+            Ok(Decimal128Type::format_decimal(
+                arr.value(row_idx),
+                *p,
+                *scale,
+            ))
+        }
+        DataType::Decimal256(p, scale) => {
+            let arr = array
+                .as_primitive_opt::<Decimal256Type>()
+                .ok_or_else(|| exec_datafusion_err!("Expected Decimal256Array"))?;
+            Ok(Decimal256Type::format_decimal(
+                arr.value(row_idx),
+                *p,
+                *scale,
+            ))
         }
         _ => {
             let scalar = ScalarValue::try_from_array(array, row_idx)?;
             scalar_to_display_string(&scalar)
         }
     }
-}
-
-fn format_date_xml(date: chrono::NaiveDate, format: &DateTimeFormat) -> Result<String> {
-    use crate::scalar::datetime::utils::format::{
-        DateTimeFormatInput, TimePrecision, TimestampKind,
-    };
-
-    let datetime = date.and_hms_opt(0, 0, 0).ok_or_else(|| {
-        DataFusionError::Execution("Failed to create datetime from date".to_string())
-    })?;
-
-    let input = DateTimeFormatInput {
-        datetime,
-        timezone: None,
-        zone_id: None,
-        timestamp_kind: TimestampKind::Normal,
-        precision: TimePrecision::Second,
-    };
-
-    format
-        .format(input)
-        .map_err(|e| DataFusionError::Execution(format!("Failed to format date: {e}")))
-}
-
-fn format_decimal128(raw: i128, scale: u32) -> String {
-    if scale == 0 {
-        return raw.to_string();
-    }
-    let negative = raw < 0;
-    let raw_abs = raw.unsigned_abs();
-    let divisor = 10u128.pow(scale.min(38));
-    let integer_part = raw_abs / divisor;
-    let fractional_part = raw_abs % divisor;
-    let sign = if negative { "-" } else { "" };
-    format!(
-        "{sign}{integer_part}.{fractional_part:0>width$}",
-        width = scale as usize
-    )
 }
 
 fn scalar_to_display_string(scalar: &ScalarValue) -> Result<String> {
@@ -803,6 +886,7 @@ fn scalar_to_display_string(scalar: &ScalarValue) -> Result<String> {
         ScalarValue::UInt16(Some(v)) => Ok(v.to_string()),
         ScalarValue::UInt32(Some(v)) => Ok(v.to_string()),
         ScalarValue::UInt64(Some(v)) => Ok(v.to_string()),
+        ScalarValue::Float16(Some(v)) => Ok(format_single(v.to_f32())),
         ScalarValue::Float32(Some(v)) => Ok(format_single(*v)),
         ScalarValue::Float64(Some(v)) => Ok(format_double(*v)),
         ScalarValue::Utf8(Some(v))
@@ -812,6 +896,13 @@ fn scalar_to_display_string(scalar: &ScalarValue) -> Result<String> {
         | ScalarValue::LargeBinary(Some(v))
         | ScalarValue::BinaryView(Some(v))
         | ScalarValue::FixedSizeBinary(_, Some(v)) => Ok(format_binary(v)),
+        ScalarValue::DurationSecond(Some(_))
+        | ScalarValue::DurationMillisecond(Some(_))
+        | ScalarValue::DurationMicrosecond(Some(_))
+        | ScalarValue::DurationNanosecond(Some(_))
+        | ScalarValue::IntervalYearMonth(Some(_))
+        | ScalarValue::IntervalDayTime(Some(_))
+        | ScalarValue::IntervalMonthDayNano(Some(_)) => Ok(scalar.to_string()),
         sv if sv.is_null() => exec_err!("to_xml: scalar_to_display_string called on null: {sv:?}"),
         _ => exec_err!("to_xml: unsupported scalar type for XML serialization: {scalar:?}"),
     }
@@ -820,15 +911,13 @@ fn scalar_to_display_string(scalar: &ScalarValue) -> Result<String> {
 /// Spark renders binary as space-separated uppercase hex bytes in brackets,
 /// e.g. `X'48656C6C6F'` becomes `[48 65 6C 6C 6F]` and empty binary becomes `[]`.
 fn format_binary(value: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut output = String::with_capacity(value.len() * 3 + 2);
+    let mut output = String::with_capacity(value.len().saturating_mul(3).saturating_add(2));
     output.push('[');
     for (i, byte) in value.iter().enumerate() {
         if i > 0 {
             output.push(' ');
         }
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
+        let _ = std::fmt::Write::write_fmt(&mut output, format_args!("{byte:02X}"));
     }
     output.push(']');
     output
@@ -841,95 +930,37 @@ fn format_timestamp_field(
     tz_opt: &Option<Arc<str>>,
     options: &ToXmlOptions,
 ) -> Result<String> {
-    let micros = match time_unit {
-        TimeUnit::Second => array.as_primitive::<TimestampSecondType>().value(row_idx) * 1_000_000,
-        TimeUnit::Millisecond => {
-            array
-                .as_primitive::<TimestampMillisecondType>()
-                .value(row_idx)
-                * 1_000
-        }
+    let ticks = match time_unit {
+        TimeUnit::Second => array
+            .as_primitive_opt::<TimestampSecondType>()
+            .ok_or_else(|| exec_datafusion_err!("Expected TimestampSecondArray"))?
+            .value(row_idx),
+        TimeUnit::Millisecond => array
+            .as_primitive_opt::<TimestampMillisecondType>()
+            .ok_or_else(|| exec_datafusion_err!("Expected TimestampMillisecondArray"))?
+            .value(row_idx),
         TimeUnit::Microsecond => array
-            .as_primitive::<TimestampMicrosecondType>()
+            .as_primitive_opt::<TimestampMicrosecondType>()
+            .ok_or_else(|| exec_datafusion_err!("Expected TimestampMicrosecondArray"))?
             .value(row_idx),
         TimeUnit::Nanosecond => array
-            .as_primitive::<TimestampNanosecondType>()
-            .value(row_idx)
-            .div_euclid(1_000),
+            .as_primitive_opt::<TimestampNanosecondType>()
+            .ok_or_else(|| exec_datafusion_err!("Expected TimestampNanosecondArray"))?
+            .value(row_idx),
     };
-
-    let secs = micros.div_euclid(1_000_000);
-    let nanos = (micros.rem_euclid(1_000_000) * 1_000) as u32;
-    let _is_default_format = options.timestamp_ltz_format.is_none();
-
-    if tz_opt.is_some() {
-        let tz: Tz = options.session_timezone.parse().map_err(|e| {
-            DataFusionError::Execution(format!(
-                "Invalid session timezone '{}': {e}",
-                options.session_timezone
-            ))
-        })?;
-        let utc_dt = DateTime::<Utc>::from_timestamp(secs, nanos).ok_or_else(|| {
-            DataFusionError::Execution(format!("Timestamp out of range: {micros}"))
-        })?;
-        let local_dt = utc_dt.with_timezone(&tz);
-
-        use chrono::Offset;
-
-        use crate::scalar::datetime::utils::format::{
-            DateTimeFormatInput, TimePrecision, TimeZoneDisplay, TimestampKind,
-        };
-
-        let offset = local_dt.offset().fix();
-        let input = DateTimeFormatInput {
-            datetime: local_dt.naive_local(),
-            timezone: Some(TimeZoneDisplay {
-                offset,
-                name: Some(&options.session_timezone),
-            }),
-            zone_id: Some(&options.session_timezone),
-            timestamp_kind: TimestampKind::Normal,
-            precision: TimePrecision::Microsecond,
-        };
-
-        if let Some(ref fmt) = options.timestamp_ltz_format {
-            Ok(fmt.format(input).map_err(|e| {
-                DataFusionError::Execution(format!("Failed to format timestamp: {e}"))
-            })?)
+    let is_ltz = tz_opt.is_some();
+    format_structured_timestamp(
+        ticks,
+        *time_unit,
+        is_ltz,
+        if is_ltz {
+            &options.timestamp_ltz_format
         } else {
-            // Use default format
-            #[expect(clippy::expect_used)]
-            let default_fmt =
-                DateTimeFormat::for_formatting(ToXmlOptions::TIMESTAMP_LTZ_FORMAT_DEFAULT)
-                    .expect("default timestamp LTZ format should be valid");
-            Ok(default_fmt.format(input).map_err(|e| {
-                DataFusionError::Execution(format!("Failed to format timestamp: {e}"))
-            })?)
-        }
-    } else {
-        let naive = DateTime::from_timestamp(secs, nanos)
-            .map(|dt| dt.naive_utc())
-            .ok_or_else(|| {
-                DataFusionError::Execution(format!("Timestamp out of range: {micros}"))
-            })?;
-
-        use crate::scalar::datetime::utils::format::{
-            DateTimeFormatInput, TimePrecision, TimestampKind,
-        };
-
-        let input = DateTimeFormatInput {
-            datetime: naive,
-            timezone: None,
-            zone_id: None,
-            timestamp_kind: TimestampKind::Normal,
-            precision: TimePrecision::Microsecond,
-        };
-
-        Ok(options
-            .timestamp_ntz_format
-            .format(input)
-            .map_err(|e| DataFusionError::Execution(format!("Failed to format timestamp: {e}")))?)
-    }
+            &options.timestamp_ntz_format
+        },
+        options.timezone,
+        &options.timezone_id,
+    )
 }
 
 /// Match the StAX escaping rules, including XML line-ending preservation and
@@ -964,8 +995,8 @@ fn push_element(
 
 fn to_struct_array(col: &ColumnarValue) -> Result<StructArray> {
     let array = match col {
-        ColumnarValue::Array(arr) => arr.clone(),
-        ColumnarValue::Scalar(s) => s.to_array()?,
+        ColumnarValue::Array(arr) => unpack_if_encoded(arr)?,
+        ColumnarValue::Scalar(s) => unpack_if_encoded(&s.to_array()?)?,
     };
     array
         .as_any()
@@ -978,8 +1009,8 @@ fn to_struct_array(col: &ColumnarValue) -> Result<StructArray> {
 
 fn to_map_array(col: &ColumnarValue) -> Result<MapArray> {
     let array = match col {
-        ColumnarValue::Array(arr) => arr.clone(),
-        ColumnarValue::Scalar(s) => s.to_array()?,
+        ColumnarValue::Array(arr) => unpack_if_encoded(arr)?,
+        ColumnarValue::Scalar(s) => unpack_if_encoded(&s.to_array()?)?,
     };
     array
         .as_any()
@@ -988,32 +1019,6 @@ fn to_map_array(col: &ColumnarValue) -> Result<MapArray> {
         .ok_or_else(|| {
             DataFusionError::Plan("to_xml: second argument must be a map literal".to_string())
         })
-}
-
-fn find_key_value(map: &MapArray, key: &str) -> Option<String> {
-    if map.is_empty() {
-        return None;
-    }
-    let entries = map.value(0);
-    let keys = entries
-        .column_by_name(SAIL_MAP_KEY_FIELD_NAME)?
-        .as_any()
-        .downcast_ref::<StringArray>()?;
-    let values = entries
-        .column_by_name(SAIL_MAP_VALUE_FIELD_NAME)?
-        .as_any()
-        .downcast_ref::<StringArray>()?;
-
-    for i in 0..keys.len() {
-        if !keys.is_null(i) && keys.value(i).eq_ignore_ascii_case(key) {
-            return if values.is_null(i) {
-                None
-            } else {
-                Some(values.value(i).to_string())
-            };
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1087,5 +1092,16 @@ mod tests {
         assert_eq!(format_single(0.1), "0.1");
         assert_eq!(format_single(123.456), "123.456");
         assert_eq!(format_single(10000000.0), "1.0E7");
+    }
+
+    impl Default for ToXmlOptions {
+        #[expect(clippy::expect_used)]
+        fn default() -> Self {
+            Self::try_default("UTC").expect("default ToXmlOptions should be valid")
+        }
+    }
+
+    fn format_decimal128(value: i128, scale: i8) -> String {
+        Decimal128Type::format_decimal(value, 38, scale)
     }
 }

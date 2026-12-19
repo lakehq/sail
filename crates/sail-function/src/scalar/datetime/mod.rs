@@ -15,7 +15,6 @@ pub mod make_dt_interval;
 pub mod make_interval;
 pub mod make_time;
 pub mod make_timestamp;
-pub mod make_timestamp_ntz;
 pub mod make_ym_interval;
 pub mod negate_duration;
 pub mod next_day;

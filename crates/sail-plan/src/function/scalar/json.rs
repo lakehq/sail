@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use chumsky::prelude::*;
 use datafusion::arrow::datatypes::DataType;
 use datafusion_common::ScalarValue;
@@ -12,6 +14,7 @@ use sail_function::scalar::json::{
     FromJson, SchemaOfJson, ToJson, json_as_text_udf, json_length_udf, json_object_keys_udf,
 };
 
+use crate::config::DefaultTimestampType;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput};
 
@@ -112,7 +115,7 @@ fn to_json(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     // - to_json(expr) - convert expr to JSON string
     // - to_json(expr, options) - convert expr to JSON string with options
     // Note: the ToJson UDF detects Variant inputs and delegates to variant_to_json,
-    // which ignores any options provided.
+    // honoring any `timeZone` override in `options` while defaulting to `session_timezone`.
     // See: https://docs.databricks.com/en/sql/language-manual/functions/to_json.html
     match input.arguments.len() {
         1 | 2 => Ok(ScalarUDF::from(ToJson::new(
@@ -132,6 +135,10 @@ fn from_json(
     }: ScalarFunctionInput,
 ) -> PlanResult<expr::Expr> {
     let tz = function_context.plan_config.session_timezone.clone();
+    let timestamp_ntz = matches!(
+        function_context.plan_config.default_timestamp_type,
+        DefaultTimestampType::TimestampNtz
+    );
     // Try to constant-fold the schema argument (index 1) if it's not already a literal.
     // This handles cases like `from_json(col, schema_of_json(lit(...)))` where the schema
     // is a constant expression that can be evaluated at planning time.
@@ -141,8 +148,22 @@ fn from_json(
     {
         *schema_arg = expr::Expr::Literal(scalar, None);
     }
-    let udf = ScalarUDF::from(FromJson::new(tz));
+    let udf = ScalarUDF::from(FromJson::new(tz).with_timestamp_ntz(timestamp_ntz));
     Ok(udf.call(arguments))
+}
+
+fn schema_of_json(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let config = &input.function_context.plan_config;
+    let timestamp_ntz = matches!(
+        config.default_timestamp_type,
+        DefaultTimestampType::TimestampNtz
+    );
+    let udf = ScalarUDF::from(
+        SchemaOfJson::new()
+            .with_session_timezone(Arc::clone(&config.session_timezone))
+            .with_timestamp_ntz(timestamp_ntz),
+    );
+    Ok(udf.call(input.arguments))
 }
 
 fn json_tuple(input: ScalarFunctionInput) -> PlanResult<Expr> {
@@ -182,7 +203,7 @@ pub(super) fn list_built_in_json_functions() -> Vec<(&'static str, ScalarFunctio
         ("json_array_length", F::unary(json_array_length)),
         ("json_object_keys", F::unary(json_object_keys)),
         ("json_tuple", F::custom(json_tuple)),
-        ("schema_of_json", F::udf(SchemaOfJson::new())),
+        ("schema_of_json", F::custom(schema_of_json)),
         ("to_json", F::custom(to_json)),
     ]
 }

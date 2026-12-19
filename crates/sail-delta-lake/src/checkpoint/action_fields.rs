@@ -4,20 +4,24 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, Float32Array, Float64Array, StringArray, StringBuilder, StructArray,
-    UInt32Array, new_null_array,
+    Array, ArrayRef, Date32Array, Date64Array, Float32Array, Float64Array, StringArray,
+    StringBuilder, StructArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt32Array, new_null_array,
 };
 use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{
     DataType as ArrowDataType, Field, FieldRef, Fields, Schema as ArrowSchema,
-    SchemaRef as ArrowSchemaRef,
+    SchemaRef as ArrowSchemaRef, TimeUnit as ArrowTimeUnit,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::json::writer::{Encoder, EncoderFactory, LineDelimited, NullableEncoder};
 use datafusion::arrow::json::{EncoderOptions, WriterBuilder};
 use datafusion::arrow::record_batch::RecordBatch;
+use sail_common::datetime::format_iso::format_iso_date32;
 
-use crate::conversion::scalar::format_delta_non_finite_float;
+use crate::conversion::scalar::{
+    format_delta_non_finite_float, format_delta_stats_timestamp_ticks,
+};
 use crate::schema::effective_column_mapping_mode;
 use crate::snapshot::materialize::{
     parse_partition_values_array, partition_struct_type, stats_arrow_schema,
@@ -402,12 +406,18 @@ pub(crate) fn coalesce_stats_json_from_stats_parsed(
     }
 }
 
-enum DeltaFloatEncoder<'a> {
+enum DeltaStatsLeafEncoder<'a> {
     F32(&'a Float32Array),
     F64(&'a Float64Array),
+    Date32(&'a Date32Array),
+    Date64(&'a Date64Array),
+    TimestampSecond(&'a TimestampSecondArray, bool),
+    TimestampMillisecond(&'a TimestampMillisecondArray, bool),
+    TimestampMicrosecond(&'a TimestampMicrosecondArray, bool),
+    TimestampNanosecond(&'a TimestampNanosecondArray, bool),
 }
 
-impl Encoder for DeltaFloatEncoder<'_> {
+impl Encoder for DeltaStatsLeafEncoder<'_> {
     fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
         match *self {
             Self::F32(arr) if idx < arr.len() => {
@@ -426,15 +436,74 @@ impl Encoder for DeltaFloatEncoder<'_> {
                     let _ = serde_json::to_writer(out, format_delta_non_finite_float(v));
                 }
             }
+            Self::Date32(arr) if idx < arr.len() => {
+                if let Ok(formatted) = format_iso_date32(arr.value(idx)) {
+                    let _ = serde_json::to_writer(out, &formatted);
+                } else {
+                    out.extend_from_slice(b"null");
+                }
+            }
+            Self::Date64(arr) if idx < arr.len() => {
+                let days = i32::try_from(arr.value(idx).div_euclid(86_400_000)).ok();
+                if let Some(formatted) = days.and_then(|d| format_iso_date32(d).ok()) {
+                    let _ = serde_json::to_writer(out, &formatted);
+                } else {
+                    out.extend_from_slice(b"null");
+                }
+            }
+            Self::TimestampSecond(arr, is_ltz) if idx < arr.len() => {
+                if let Some(formatted) = format_delta_stats_timestamp_ticks(
+                    arr.value(idx),
+                    ArrowTimeUnit::Second,
+                    is_ltz,
+                ) {
+                    let _ = serde_json::to_writer(out, &formatted);
+                } else {
+                    out.extend_from_slice(b"null");
+                }
+            }
+            Self::TimestampMillisecond(arr, is_ltz) if idx < arr.len() => {
+                if let Some(formatted) = format_delta_stats_timestamp_ticks(
+                    arr.value(idx),
+                    ArrowTimeUnit::Millisecond,
+                    is_ltz,
+                ) {
+                    let _ = serde_json::to_writer(out, &formatted);
+                } else {
+                    out.extend_from_slice(b"null");
+                }
+            }
+            Self::TimestampMicrosecond(arr, is_ltz) if idx < arr.len() => {
+                if let Some(formatted) = format_delta_stats_timestamp_ticks(
+                    arr.value(idx),
+                    ArrowTimeUnit::Microsecond,
+                    is_ltz,
+                ) {
+                    let _ = serde_json::to_writer(out, &formatted);
+                } else {
+                    out.extend_from_slice(b"null");
+                }
+            }
+            Self::TimestampNanosecond(arr, is_ltz) if idx < arr.len() => {
+                if let Some(formatted) = format_delta_stats_timestamp_ticks(
+                    arr.value(idx),
+                    ArrowTimeUnit::Nanosecond,
+                    is_ltz,
+                ) {
+                    let _ = serde_json::to_writer(out, &formatted);
+                } else {
+                    out.extend_from_slice(b"null");
+                }
+            }
             _ => {}
         }
     }
 }
 
 #[derive(Debug)]
-struct DeltaStatsFloatEncoderFactory;
+struct DeltaStatsEncoderFactory;
 
-impl EncoderFactory for DeltaStatsFloatEncoderFactory {
+impl EncoderFactory for DeltaStatsEncoderFactory {
     fn make_default_encoder<'a>(
         &self,
         _field: &'a FieldRef,
@@ -448,7 +517,7 @@ impl EncoderFactory for DeltaStatsFloatEncoderFactory {
                     .downcast_ref::<Float32Array>()
                     .ok_or_else(|| ArrowError::JsonError("expected Float32Array".to_string()))?;
                 Ok(Some(NullableEncoder::new(
-                    Box::new(DeltaFloatEncoder::F32(arr)),
+                    Box::new(DeltaStatsLeafEncoder::F32(arr)),
                     arr.nulls().cloned(),
                 )))
             }
@@ -458,7 +527,84 @@ impl EncoderFactory for DeltaStatsFloatEncoderFactory {
                     .downcast_ref::<Float64Array>()
                     .ok_or_else(|| ArrowError::JsonError("expected Float64Array".to_string()))?;
                 Ok(Some(NullableEncoder::new(
-                    Box::new(DeltaFloatEncoder::F64(arr)),
+                    Box::new(DeltaStatsLeafEncoder::F64(arr)),
+                    arr.nulls().cloned(),
+                )))
+            }
+            ArrowDataType::Date32 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Date32Array>()
+                    .ok_or_else(|| ArrowError::JsonError("expected Date32Array".to_string()))?;
+                Ok(Some(NullableEncoder::new(
+                    Box::new(DeltaStatsLeafEncoder::Date32(arr)),
+                    arr.nulls().cloned(),
+                )))
+            }
+            ArrowDataType::Date64 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Date64Array>()
+                    .ok_or_else(|| ArrowError::JsonError("expected Date64Array".to_string()))?;
+                Ok(Some(NullableEncoder::new(
+                    Box::new(DeltaStatsLeafEncoder::Date64(arr)),
+                    arr.nulls().cloned(),
+                )))
+            }
+            ArrowDataType::Timestamp(ArrowTimeUnit::Second, tz) => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<TimestampSecondArray>()
+                    .ok_or_else(|| {
+                        ArrowError::JsonError("expected TimestampSecondArray".to_string())
+                    })?;
+                Ok(Some(NullableEncoder::new(
+                    Box::new(DeltaStatsLeafEncoder::TimestampSecond(arr, tz.is_some())),
+                    arr.nulls().cloned(),
+                )))
+            }
+            ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, tz) => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .ok_or_else(|| {
+                        ArrowError::JsonError("expected TimestampMillisecondArray".to_string())
+                    })?;
+                Ok(Some(NullableEncoder::new(
+                    Box::new(DeltaStatsLeafEncoder::TimestampMillisecond(
+                        arr,
+                        tz.is_some(),
+                    )),
+                    arr.nulls().cloned(),
+                )))
+            }
+            ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, tz) => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .ok_or_else(|| {
+                        ArrowError::JsonError("expected TimestampMicrosecondArray".to_string())
+                    })?;
+                Ok(Some(NullableEncoder::new(
+                    Box::new(DeltaStatsLeafEncoder::TimestampMicrosecond(
+                        arr,
+                        tz.is_some(),
+                    )),
+                    arr.nulls().cloned(),
+                )))
+            }
+            ArrowDataType::Timestamp(ArrowTimeUnit::Nanosecond, tz) => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<TimestampNanosecondArray>()
+                    .ok_or_else(|| {
+                        ArrowError::JsonError("expected TimestampNanosecondArray".to_string())
+                    })?;
+                Ok(Some(NullableEncoder::new(
+                    Box::new(DeltaStatsLeafEncoder::TimestampNanosecond(
+                        arr,
+                        tz.is_some(),
+                    )),
                     arr.nulls().cloned(),
                 )))
             }
@@ -487,7 +633,7 @@ fn stats_parsed_to_json_array(stats_parsed: &StructArray) -> DeltaResult<ArrayRe
     let mut buffer = Vec::new();
     {
         let mut writer = WriterBuilder::new()
-            .with_encoder_factory(Arc::new(DeltaStatsFloatEncoderFactory))
+            .with_encoder_factory(Arc::new(DeltaStatsEncoderFactory))
             .build::<_, LineDelimited>(&mut buffer);
         writer.write(&batch).map_err(DeltaTableError::generic_err)?;
         writer.finish().map_err(DeltaTableError::generic_err)?;

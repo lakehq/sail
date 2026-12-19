@@ -9,22 +9,21 @@ use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use chrono::DateTime;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeStringArray, RecordBatch, StringArray, StructArray, UInt8Array, UInt16Array,
-    UInt32Array, UInt64Array,
+    Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, StructArray,
+    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use datafusion::arrow::compute::{CastOptions, cast, cast_with_options};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
 use datafusion::common::scalar::ScalarValue;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use sail_common::datetime::calendar::{
-    WideCivilDateTime, civil_to_micros_i128, split_ticks_i128_to_civil,
+    WideCivilDateTime, civil_to_micros_i128, split_ticks_i128_to_civil, split_ticks_to_civil,
 };
-use sail_common::datetime::format_iso::write_iso_date;
-use sail_common::datetime::parse::parse_timestamp_string_nanos;
+use sail_common::datetime::format_iso::{format_iso_date32, write_iso_date};
+use sail_common::datetime::parse::{parse_date_string, parse_timestamp_string_nanos};
 use sail_common::datetime::timezone::SparkTimeZone;
 use serde_json::Value;
 
@@ -302,22 +301,64 @@ impl ScalarConverter {
         values: &[Option<&str>],
         field_dt: &ArrowDataType,
     ) -> DataFusionResult<ArrayRef> {
-        let utf8_array: ArrayRef = Arc::new(StringArray::from(
-            values
-                .iter()
-                .map(|value| value.map(ToOwned::to_owned))
-                .collect::<Vec<_>>(),
-        ));
-
         match field_dt {
-            ArrowDataType::Utf8 => Ok(utf8_array),
+            ArrowDataType::Utf8 => Ok(Arc::new(StringArray::from(
+                values
+                    .iter()
+                    .map(|value| value.map(ToOwned::to_owned))
+                    .collect::<Vec<_>>(),
+            ))),
             ArrowDataType::LargeUtf8 => Ok(Arc::new(LargeStringArray::from(
                 values
                     .iter()
                     .map(|value| value.map(ToOwned::to_owned))
                     .collect::<Vec<_>>(),
             ))),
-            _ => Ok(cast(&utf8_array, field_dt)?),
+            ArrowDataType::Date32 => {
+                let mut out = Vec::with_capacity(values.len());
+                for raw in values {
+                    match raw {
+                        Some(s) => {
+                            let days = parse_date_string(s).ok_or_else(|| {
+                                DataFusionError::Execution(format!(
+                                    "Cannot cast string '{s}' to value of Date32 type"
+                                ))
+                            })?;
+                            out.push(Some(days));
+                        }
+                        None => out.push(None),
+                    }
+                }
+                Ok(Arc::new(Date32Array::from(out)))
+            }
+            ArrowDataType::Date64 => {
+                let mut out = Vec::with_capacity(values.len());
+                for raw in values {
+                    match raw {
+                        Some(s) => {
+                            let millis = parse_date_string(s)
+                                .and_then(|d| i64::from(d).checked_mul(86_400_000))
+                                .ok_or_else(|| {
+                                    DataFusionError::Execution(format!(
+                                        "Cannot cast string '{s}' to value of Date64 type"
+                                    ))
+                                })?;
+                            out.push(Some(millis));
+                        }
+                        None => out.push(None),
+                    }
+                }
+                Ok(Arc::new(Date64Array::from(out)))
+            }
+            _ => {
+                let utf8_array: ArrayRef = Arc::new(StringArray::from(
+                    values
+                        .iter()
+                        .map(|value| value.map(ToOwned::to_owned))
+                        .collect::<Vec<_>>(),
+                ));
+                Ok(cast(&utf8_array, field_dt)?)
+            }
         }
     }
 
@@ -445,7 +486,7 @@ impl ScalarConverter {
             ArrowDataType::Timestamp(_, _) => {
                 Self::parse_timestamp_str_with_timezone(value, field_dt, default_tz)
             }
-            ArrowDataType::Date32 => Self::parse_date_str(value, field_dt),
+            ArrowDataType::Date32 | ArrowDataType::Date64 => Self::parse_date_str(value, field_dt),
             _ => ScalarValue::try_from_string(value.to_string(), field_dt),
         }
     }
@@ -465,17 +506,22 @@ impl ScalarConverter {
     }
 
     fn parse_date_str(date_str: &str, field_dt: &ArrowDataType) -> DataFusionResult<ScalarValue> {
-        let time_micro =
-            ScalarValue::try_from_string(date_str.to_string(), &ArrowDataType::Date32)?;
-        let cast_arr = cast_with_options(
-            &time_micro.to_array()?,
-            field_dt,
-            &CastOptions {
-                safe: false,
-                ..Default::default()
-            },
-        )?;
-        ScalarValue::try_from_array(&cast_arr, 0)
+        let invalid = || {
+            DataFusionError::Execution(format!(
+                "Cannot cast string '{date_str}' to value of {field_dt:?} type"
+            ))
+        };
+        let days = parse_date_string(date_str).ok_or_else(invalid)?;
+        match field_dt {
+            ArrowDataType::Date32 => Ok(ScalarValue::Date32(Some(days))),
+            ArrowDataType::Date64 => {
+                let millis = i64::from(days)
+                    .checked_mul(86_400_000)
+                    .ok_or_else(invalid)?;
+                Ok(ScalarValue::Date64(Some(millis)))
+            }
+            _ => ScalarValue::try_from_string(date_str.to_string(), field_dt),
+        }
     }
 
     fn parse_timestamp_str_with_timezone(
@@ -486,85 +532,13 @@ impl ScalarConverter {
         let ArrowDataType::Timestamp(unit, target_tz) = field_dt else {
             return ScalarValue::try_from_string(timestamp_str.to_string(), field_dt);
         };
-        let invalid = || {
-            DataFusionError::Execution(format!(
-                "Cannot cast string '{timestamp_str}' to value of {field_dt:?} type"
-            ))
-        };
-        let (parsed, sub_micro_nanos) =
-            parse_timestamp_string_nanos(timestamp_str).ok_or_else(invalid)?;
-        if parsed.just_time {
-            return Err(invalid());
-        }
-        let [
-            year,
-            raw_month,
-            raw_day,
-            raw_hour,
-            raw_minute,
-            raw_second,
-            raw_micros,
-            _,
-            _,
-        ] = parsed.segments;
-        let month = u8::try_from(raw_month).map_err(|_| invalid())?;
-        let day = u8::try_from(raw_day).map_err(|_| invalid())?;
-        let hour = u8::try_from(raw_hour).map_err(|_| invalid())?;
-        let minute = u8::try_from(raw_minute).map_err(|_| invalid())?;
-        let second = u8::try_from(raw_second).map_err(|_| invalid())?;
-        let micros = u32::try_from(raw_micros).map_err(|_| invalid())?;
-        let wall_micros = civil_to_micros_i128(year, month, day, hour, minute, second, micros)
-            .ok_or_else(invalid)?;
-
-        let ticks = if target_tz.is_some() {
-            let tz = match parsed.timezone.as_deref() {
-                Some(embedded) => SparkTimeZone::parse_embedded(embedded).map_err(|_| invalid())?,
-                None => *default_tz,
-            };
-            match unit {
-                TimeUnit::Microsecond => {
-                    let lm = i64::try_from(wall_micros).map_err(|_| invalid())?;
-                    tz.local_to_utc_micros(lm).ok_or_else(invalid)?
-                }
-                TimeUnit::Nanosecond => {
-                    let lm = i64::try_from(wall_micros).map_err(|_| invalid())?;
-                    let utc_us = tz.local_to_utc_micros(lm).ok_or_else(invalid)?;
-                    utc_us
-                        .checked_mul(1_000)
-                        .and_then(|v| v.checked_add(i64::from(sub_micro_nanos)))
-                        .ok_or_else(invalid)?
-                }
-                TimeUnit::Millisecond => {
-                    let lm_ms =
-                        i64::try_from(wall_micros.div_euclid(1_000)).map_err(|_| invalid())?;
-                    tz.local_to_utc_ticks(lm_ms, TimeUnit::Millisecond)
-                        .ok_or_else(invalid)?
-                }
-                TimeUnit::Second => {
-                    let lm_s =
-                        i64::try_from(wall_micros.div_euclid(1_000_000)).map_err(|_| invalid())?;
-                    tz.local_to_utc_ticks(lm_s, TimeUnit::Second)
-                        .ok_or_else(invalid)?
-                }
-            }
-        } else {
-            if let Some(embedded) = parsed.timezone.as_deref() {
-                SparkTimeZone::parse_embedded(embedded).map_err(|_| invalid())?;
-            }
-            match unit {
-                TimeUnit::Microsecond => i64::try_from(wall_micros).map_err(|_| invalid())?,
-                TimeUnit::Nanosecond => {
-                    i64::try_from(wall_micros * 1_000 + i128::from(sub_micro_nanos))
-                        .map_err(|_| invalid())?
-                }
-                TimeUnit::Millisecond => {
-                    i64::try_from(wall_micros.div_euclid(1_000)).map_err(|_| invalid())?
-                }
-                TimeUnit::Second => {
-                    i64::try_from(wall_micros.div_euclid(1_000_000)).map_err(|_| invalid())?
-                }
-            }
-        };
+        let ticks =
+            parse_delta_timestamp_ticks(timestamp_str, *unit, target_tz.is_some(), default_tz)
+                .ok_or_else(|| {
+                    DataFusionError::Execution(format!(
+                        "Cannot cast string '{timestamp_str}' to value of {field_dt:?} type"
+                    ))
+                })?;
 
         Ok(match unit {
             TimeUnit::Second => ScalarValue::TimestampSecond(Some(ticks), target_tz.clone()),
@@ -579,6 +553,98 @@ impl ScalarConverter {
             }
         })
     }
+}
+
+pub(crate) fn parse_delta_timestamp_ticks(
+    timestamp_str: &str,
+    unit: TimeUnit,
+    is_ltz: bool,
+    default_tz: &SparkTimeZone,
+) -> Option<i64> {
+    let (parsed, sub_micro_nanos) = parse_timestamp_string_nanos(timestamp_str)?;
+    if parsed.just_time {
+        return None;
+    }
+    let [
+        year,
+        raw_month,
+        raw_day,
+        raw_hour,
+        raw_minute,
+        raw_second,
+        raw_micros,
+        _,
+        _,
+    ] = parsed.segments;
+    let month = u8::try_from(raw_month).ok()?;
+    let day = u8::try_from(raw_day).ok()?;
+    let hour = u8::try_from(raw_hour).ok()?;
+    let minute = u8::try_from(raw_minute).ok()?;
+    let second = u8::try_from(raw_second).ok()?;
+    let micros = u32::try_from(raw_micros).ok()?;
+    let wall_micros = civil_to_micros_i128(year, month, day, hour, minute, second, micros)?;
+
+    if is_ltz {
+        let tz = match parsed.timezone.as_deref() {
+            Some(embedded) => SparkTimeZone::parse_embedded(embedded).ok()?,
+            None => *default_tz,
+        };
+        match unit {
+            TimeUnit::Microsecond => tz.local_to_utc_micros_i128(wall_micros),
+            TimeUnit::Nanosecond => tz
+                .local_to_utc_micros_i128(wall_micros)?
+                .checked_mul(1_000)
+                .and_then(|v| v.checked_add(i64::from(sub_micro_nanos))),
+            TimeUnit::Millisecond => {
+                let lm_ms = i64::try_from(wall_micros.div_euclid(1_000)).ok()?;
+                tz.local_to_utc_ticks(lm_ms, TimeUnit::Millisecond)
+            }
+            TimeUnit::Second => {
+                let lm_s = i64::try_from(wall_micros.div_euclid(1_000_000)).ok()?;
+                tz.local_to_utc_ticks(lm_s, TimeUnit::Second)
+            }
+        }
+    } else {
+        if let Some(embedded) = parsed.timezone.as_deref() {
+            SparkTimeZone::parse_embedded(embedded).ok()?;
+        }
+        match unit {
+            TimeUnit::Microsecond => i64::try_from(wall_micros).ok(),
+            TimeUnit::Nanosecond => wall_micros
+                .checked_mul(1_000)
+                .and_then(|v| v.checked_add(i128::from(sub_micro_nanos)))
+                .and_then(|v| i64::try_from(v).ok()),
+            TimeUnit::Millisecond => i64::try_from(wall_micros.div_euclid(1_000)).ok(),
+            TimeUnit::Second => i64::try_from(wall_micros.div_euclid(1_000_000)).ok(),
+        }
+    }
+}
+
+pub(crate) fn format_delta_stats_timestamp_ticks(
+    ticks: i64,
+    unit: TimeUnit,
+    is_ltz: bool,
+) -> Option<String> {
+    let millis = match unit {
+        TimeUnit::Second => ticks.checked_mul(1_000)?,
+        TimeUnit::Millisecond => ticks,
+        TimeUnit::Microsecond => ticks.div_euclid(1_000),
+        TimeUnit::Nanosecond => ticks.div_euclid(1_000_000),
+    };
+    let dt = split_ticks_to_civil(millis, TimeUnit::Millisecond)?;
+    let suffix = if is_ltz { "Z" } else { "" };
+    let mut out = String::with_capacity(24 + suffix.len());
+    write_iso_date(&mut out, dt.year, dt.month, dt.day).ok()?;
+    write!(
+        out,
+        "T{:02}:{:02}:{:02}.{:03}{suffix}",
+        dt.hour,
+        dt.minute,
+        dt.second,
+        dt.nanosecond / 1_000_000
+    )
+    .ok()?;
+    Some(out)
 }
 
 fn encode_partition_value(value: &str) -> String {
@@ -771,9 +837,7 @@ fn format_timestamp_ntz(value: i64) -> String {
 }
 
 fn format_date(days: i32) -> String {
-    DateTime::from_timestamp(days as i64 * 24 * 3600, 0)
-        .map(|date| date.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| days.to_string())
+    format_iso_date32(days).unwrap_or_else(|_| days.to_string())
 }
 
 fn serialize_decimal(bits: i128, scale: i8) -> String {

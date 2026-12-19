@@ -14,7 +14,6 @@ use sail_function::scalar::datetime::make_date::MakeDate;
 use sail_function::scalar::datetime::make_dt_interval::SparkMakeDtInterval;
 use sail_function::scalar::datetime::make_interval::SparkMakeInterval;
 use sail_function::scalar::datetime::make_timestamp::MakeTimestamp;
-use sail_function::scalar::datetime::make_timestamp_ntz::MakeTimestampNtz;
 use sail_function::scalar::datetime::make_ym_interval::MakeYmInterval;
 use sail_function::scalar::datetime::trunc_date::TruncDate;
 
@@ -48,13 +47,7 @@ pub(super) fn try_decode_standard_udf(name: &str) -> Option<Arc<ScalarUDF>> {
 }
 
 pub(super) fn try_encode_udf(node_inner: &Arc<dyn ScalarUDFImpl>) -> Option<UdfKind> {
-    if let Some(func) = node_inner.downcast_ref::<MakeTimestampNtz>() {
-        Some(UdfKind::SparkMakeTimestampNtz(
-            r#gen::SparkMakeTimestampNtzUdf {
-                is_try: func.is_try(),
-            },
-        ))
-    } else if node_inner.is::<TruncDate>() {
+    if node_inner.is::<TruncDate>() {
         Some(UdfKind::SparkTruncDate(r#gen::SparkTruncDateUdf {}))
     } else if let Some(func) = node_inner.downcast_ref::<MakeDate>() {
         Some(UdfKind::SparkMakeDate(r#gen::SparkMakeDateUdf {
@@ -115,9 +108,6 @@ pub(super) fn try_encode_udf(node_inner: &Arc<dyn ScalarUDFImpl>) -> Option<UdfK
 
 pub(super) fn try_decode_udf(udf_kind: &UdfKind) -> Result<Option<Arc<ScalarUDF>>> {
     match udf_kind {
-        UdfKind::SparkMakeTimestampNtz(r#gen::SparkMakeTimestampNtzUdf { is_try }) => Ok(Some(
-            Arc::new(ScalarUDF::from(MakeTimestampNtz::new(*is_try))),
-        )),
         UdfKind::SparkTruncDate(r#gen::SparkTruncDateUdf {}) => {
             Ok(Some(Arc::new(ScalarUDF::from(TruncDate::new()))))
         }

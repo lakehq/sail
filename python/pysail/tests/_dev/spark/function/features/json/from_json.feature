@@ -397,8 +397,7 @@ Feature: from_json function parses JSON strings into structured types
         | Timestamp NTZ field with non-string value returns null | '{"ts":true}', 'ts TIMESTAMP_NTZ' |
 
     # Spark reads a JSON number into a TIMESTAMP field as epoch seconds
-    # (`JacksonParser`: `VALUE_NUMBER_INT` -> `longToTimestamp`); Sail returns NULL.
-    @sail-bug
+    # (`JacksonParser`: `VALUE_NUMBER_INT` -> `longToTimestamp`).
     Scenario: Timestamp field with a numeric value is read as epoch seconds
       When query
         """
@@ -594,7 +593,7 @@ Feature: from_json function parses JSON strings into structured types
 
     # Spark parses TIME fields in `from_json`: the `spark.sql.timeType.enabled` gate lives in
     # `TimeExpression`, not in the type itself, so no configuration is needed here.
-    @sail-bug
+    @spark-4.1
     Scenario Outline: TIME schema type: <case>
       When query
         """
@@ -800,7 +799,7 @@ Feature: from_json function parses JSON strings into structured types
         | result |
         | {NULL} |
 
-    @sail-bug
+    @spark-4.1
     Scenario: Parse struct with time(0) field using Spark JSON schema
       When query
         """

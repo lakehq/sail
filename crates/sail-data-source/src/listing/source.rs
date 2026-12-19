@@ -6,24 +6,28 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::FileSinkConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::functions::core::get_field;
+use datafusion::logical_expr::expr::{HigherOrderFunction, LambdaVariable};
 use datafusion::logical_expr::{
-    Extension, LogicalPlan, LogicalPlanBuilder, ScalarUDF, TableSource,
+    Expr, ExprSchemable, Extension, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF,
+    TableSource, cast, lambda, lit, when,
 };
-use datafusion::physical_expr::expressions::{CastExpr, Column};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
-use datafusion::physical_expr::{
-    LexRequirement, OrderingRequirements, Partitioning, PhysicalExpr, ScalarFunctionExpr,
-};
+use datafusion::physical_expr::{LexRequirement, OrderingRequirements, Partitioning, PhysicalExpr};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{Distribution, ExecutionPlan};
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::{Result, Statistics, not_impl_err, plan_datafusion_err, plan_err};
+use datafusion_common::{
+    Column as LogicalColumn, DFSchema, Result, ScalarValue, Statistics, not_impl_err,
+    plan_datafusion_err, plan_err,
+};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
@@ -41,12 +45,23 @@ use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
 use sail_common_datafusion::session::time_zone::session_time_zone;
+use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::datetime::date::Date;
+use sail_function::scalar::datetime::date_format::DateFormat;
+use sail_function::scalar::datetime::time::{Time, time_precision_for_data_type};
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::ContainerTemporalCast;
+use sail_function::scalar::datetime::utils::format::DateTimeFormat;
+use sail_function::scalar::map::transform_keys::TransformKeys;
+use sail_function::scalar::map::transform_values::TransformValues;
+use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use url::Url;
 use uuid::Uuid;
 
+use crate::formats::json::source::{
+    SAIL_JSON_TEMPORAL_LTZ, SAIL_JSON_TEMPORAL_METADATA_KEY, SAIL_JSON_TEMPORAL_STRING,
+    is_json_temporal_ltz_field, json_temporal_ltz_data_type,
+};
 use crate::listing::catalog_commit::validate_format_partition_options;
 use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::partition::{
@@ -54,6 +69,7 @@ use crate::listing::partition::{
 };
 use crate::listing::partition_write::append_partition_directory;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, RegisteredReadOptions};
+use crate::listing::union_udf::{UnionExtractByTypeId, UnionRebuild};
 use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
 use crate::url::{
@@ -796,6 +812,38 @@ pub(super) fn nullable_listing_table_schema(
         .build()
 }
 
+const WRITE_TIMESTAMP_LTZ_DEFAULT: &str = "yyyy-MM-dd'T'HH:mm:ss[.SSS][XXXXX]";
+const WRITE_TIMESTAMP_NTZ_DEFAULT: &str = "yyyy-MM-dd'T'HH:mm:ss[.SSS]";
+const WRITE_DATE_DEFAULT: &str = "yyyy-MM-dd";
+const SPARK_DEFAULT_TIME_PATTERN: &str = "HH:mm:ss";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TextTemporalPhysicalEncoding {
+    #[default]
+    Csv,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TextTemporalReadOptions<'a> {
+    pub time_zone: Option<&'a str>,
+    pub date_format: Option<&'a str>,
+    pub timestamp_format: Option<&'a str>,
+    pub timestamp_ntz_format: Option<&'a str>,
+    pub time_format: Option<&'a str>,
+    pub is_try: bool,
+    pub encoding: TextTemporalPhysicalEncoding,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TextTemporalWriteOptions<'a> {
+    pub time_zone: Option<&'a str>,
+    pub date_format: Option<&'a str>,
+    pub timestamp_format: Option<&'a str>,
+    pub timestamp_ntz_format: Option<&'a str>,
+    pub time_format: Option<&'a str>,
+}
+
 pub(crate) fn validate_text_format_timezone_option(time_zone: Option<&str>) -> Result<()> {
     if let Some(tz) = time_zone {
         SparkTimeZone::parse(tz).map_err(|e| plan_datafusion_err!("{e}"))?;
@@ -803,8 +851,168 @@ pub(crate) fn validate_text_format_timezone_option(time_zone: Option<&str>) -> R
     Ok(())
 }
 
-fn rewrite_text_timezone_field(field: &FieldRef, arrow_tz: Option<&Arc<str>>) -> FieldRef {
-    let new_dt = rewrite_text_timezone_data_type(field.data_type(), arrow_tz);
+#[derive(Default)]
+struct ProjectedTemporalCategories {
+    has_date: bool,
+    has_timestamp_ltz: bool,
+    has_timestamp_ntz: bool,
+    has_time: bool,
+}
+
+impl ProjectedTemporalCategories {
+    fn record(&mut self, data_type: &DataType) {
+        match data_type {
+            DataType::Date32 | DataType::Date64 => self.has_date = true,
+            DataType::Timestamp(_, Some(_)) => self.has_timestamp_ltz = true,
+            DataType::Timestamp(_, None) => self.has_timestamp_ntz = true,
+            DataType::Time32(_) | DataType::Time64(_) => self.has_time = true,
+            DataType::Struct(fields) => {
+                for f in fields {
+                    self.record(f.data_type());
+                }
+            }
+            DataType::List(f)
+            | DataType::LargeList(f)
+            | DataType::FixedSizeList(f, _)
+            | DataType::ListView(f)
+            | DataType::LargeListView(f) => self.record(f.data_type()),
+            DataType::Map(entries, _) => self.record(entries.data_type()),
+            DataType::Dictionary(_, v) => self.record(v),
+            DataType::RunEndEncoded(_, values) => self.record(values.data_type()),
+            DataType::Union(fields, _) => {
+                for (_, f) in fields.iter() {
+                    self.record(f.data_type());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn validate_projected_text_temporal_read_options(
+    options: TextTemporalReadOptions<'_>,
+    categories: &ProjectedTemporalCategories,
+) -> Result<()> {
+    validate_text_format_timezone_option(options.time_zone)?;
+    if categories.has_date
+        && let Some(fmt) = options.date_format
+    {
+        DateTimeFormat::for_parsing(fmt)?;
+    }
+    if categories.has_timestamp_ltz
+        && let Some(fmt) = options.timestamp_format
+    {
+        DateTimeFormat::for_parsing(fmt)?;
+    }
+    if categories.has_timestamp_ntz
+        && let Some(fmt) = options.timestamp_ntz_format
+    {
+        DateTimeFormat::for_parsing(fmt)?;
+    }
+    if categories.has_time
+        && let Some(fmt) = options.time_format
+    {
+        DateTimeFormat::for_time_parsing(fmt)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_text_temporal_write_options(
+    options: TextTemporalWriteOptions<'_>,
+) -> Result<()> {
+    validate_text_format_timezone_option(options.time_zone)?;
+    if let Some(fmt) = options.date_format {
+        DateTimeFormat::for_formatting(fmt)?;
+    }
+    if let Some(fmt) = options.timestamp_format {
+        DateTimeFormat::for_formatting(fmt)?;
+    }
+    if let Some(fmt) = options.timestamp_ntz_format {
+        DateTimeFormat::for_formatting(fmt)?;
+    }
+    if let Some(fmt) = options.time_format {
+        DateTimeFormat::for_time_formatting(fmt)?;
+    }
+    Ok(())
+}
+
+fn contains_temporal_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Timestamp(_, _)
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_) => true,
+        DataType::Struct(fields) => fields.iter().any(|f| contains_temporal_type(f.data_type())),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f) => contains_temporal_type(f.data_type()),
+        DataType::Map(entries, _) => contains_temporal_type(entries.data_type()),
+        DataType::Dictionary(_, v) => contains_temporal_type(v),
+        DataType::RunEndEncoded(_, values) => contains_temporal_type(values.data_type()),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| contains_temporal_type(f.data_type())),
+        _ => false,
+    }
+}
+
+fn unwrap_encoded_leaf_type(data_type: &DataType) -> &DataType {
+    match data_type {
+        DataType::Dictionary(_, v) => unwrap_encoded_leaf_type(v),
+        DataType::RunEndEncoded(_, values) => unwrap_encoded_leaf_type(values.data_type()),
+        other => other,
+    }
+}
+
+fn rewrite_text_temporal_field(
+    field: &FieldRef,
+    encoding: TextTemporalPhysicalEncoding,
+    is_try: bool,
+    is_map_key: bool,
+) -> FieldRef {
+    if !contains_temporal_type(field.data_type()) {
+        return Arc::clone(field);
+    }
+    let leaf_dt = unwrap_encoded_leaf_type(field.data_type());
+    if encoding == TextTemporalPhysicalEncoding::Json && !is_map_key {
+        match leaf_dt {
+            DataType::Timestamp(_, Some(_)) => {
+                let mut metadata = field.metadata().clone();
+                metadata.insert(
+                    SAIL_JSON_TEMPORAL_METADATA_KEY.to_string(),
+                    SAIL_JSON_TEMPORAL_LTZ.to_string(),
+                );
+                return Arc::new(
+                    Field::new(
+                        field.name(),
+                        json_temporal_ltz_data_type(),
+                        field.is_nullable() || is_try,
+                    )
+                    .with_metadata(metadata),
+                );
+            }
+            DataType::Timestamp(_, None)
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_) => {
+                let mut metadata = field.metadata().clone();
+                metadata.insert(
+                    SAIL_JSON_TEMPORAL_METADATA_KEY.to_string(),
+                    SAIL_JSON_TEMPORAL_STRING.to_string(),
+                );
+                return Arc::new(
+                    Field::new(field.name(), DataType::Utf8, field.is_nullable() || is_try)
+                        .with_metadata(metadata),
+                );
+            }
+            _ => {}
+        }
+    }
+    let new_dt = rewrite_text_temporal_data_type(field.data_type(), encoding, is_try);
     if &new_dt == field.data_type() {
         Arc::clone(field)
     } else {
@@ -812,42 +1020,62 @@ fn rewrite_text_timezone_field(field: &FieldRef, arrow_tz: Option<&Arc<str>>) ->
     }
 }
 
-fn rewrite_text_timezone_data_type(data_type: &DataType, arrow_tz: Option<&Arc<str>>) -> DataType {
+fn rewrite_text_temporal_data_type(
+    data_type: &DataType,
+    encoding: TextTemporalPhysicalEncoding,
+    is_try: bool,
+) -> DataType {
+    if !contains_temporal_type(data_type) {
+        return data_type.clone();
+    }
     match data_type {
-        DataType::Timestamp(unit, Some(_)) => match arrow_tz {
-            Some(tz) => DataType::Timestamp(*unit, Some(Arc::clone(tz))),
-            None => DataType::Utf8,
-        },
+        DataType::Timestamp(_, _)
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_) => DataType::Utf8,
         DataType::Struct(fields) => DataType::Struct(
             fields
                 .iter()
-                .map(|f| rewrite_text_timezone_field(f, arrow_tz))
+                .map(|f| rewrite_text_temporal_field(f, encoding, is_try, false))
                 .collect(),
         ),
-        DataType::List(f) => DataType::List(rewrite_text_timezone_field(f, arrow_tz)),
-        DataType::LargeList(f) => DataType::LargeList(rewrite_text_timezone_field(f, arrow_tz)),
-        DataType::FixedSizeList(f, size) => {
-            DataType::FixedSizeList(rewrite_text_timezone_field(f, arrow_tz), *size)
+        DataType::List(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) => {
+            DataType::List(rewrite_text_temporal_field(f, encoding, is_try, false))
         }
-        DataType::ListView(f) => DataType::ListView(rewrite_text_timezone_field(f, arrow_tz)),
-        DataType::LargeListView(f) => {
-            DataType::LargeListView(rewrite_text_timezone_field(f, arrow_tz))
+        DataType::LargeList(f) | DataType::LargeListView(f) => {
+            DataType::LargeList(rewrite_text_temporal_field(f, encoding, is_try, false))
         }
         DataType::Map(entries, sorted) => {
-            DataType::Map(rewrite_text_timezone_field(entries, arrow_tz), *sorted)
+            let (new_entries, key_is_temporal) = match entries.data_type() {
+                DataType::Struct(fields) if fields.len() == 2 => {
+                    let (Some(k), Some(v)) = (fields.first(), fields.get(1)) else {
+                        return data_type.clone();
+                    };
+                    let key_is_temporal = contains_temporal_type(k.data_type());
+                    let new_k = rewrite_text_temporal_field(k, encoding, is_try, true);
+                    let new_v = rewrite_text_temporal_field(v, encoding, is_try, false);
+                    let new_struct = DataType::Struct(Fields::from(vec![new_k, new_v]));
+                    (
+                        Arc::new(entries.as_ref().clone().with_data_type(new_struct)),
+                        key_is_temporal,
+                    )
+                }
+                _ => (
+                    rewrite_text_temporal_field(entries, encoding, is_try, false),
+                    false,
+                ),
+            };
+            DataType::Map(new_entries, if key_is_temporal { false } else { *sorted })
         }
-        DataType::Dictionary(k, v) => DataType::Dictionary(
-            k.clone(),
-            Box::new(rewrite_text_timezone_data_type(v, arrow_tz)),
-        ),
-        DataType::RunEndEncoded(run_ends, values) => DataType::RunEndEncoded(
-            Arc::clone(run_ends),
-            rewrite_text_timezone_field(values, arrow_tz),
-        ),
+        DataType::Dictionary(_, v) => rewrite_text_temporal_data_type(v, encoding, is_try),
+        DataType::RunEndEncoded(_, values) => {
+            rewrite_text_temporal_data_type(values.data_type(), encoding, is_try)
+        }
         DataType::Union(fields, mode) => DataType::Union(
             fields
                 .iter()
-                .map(|(id, f)| (id, rewrite_text_timezone_field(f, arrow_tz)))
+                .map(|(id, f)| (id, rewrite_text_temporal_field(f, encoding, is_try, false)))
                 .collect(),
             *mode,
         ),
@@ -855,58 +1083,432 @@ fn rewrite_text_timezone_data_type(data_type: &DataType, arrow_tz: Option<&Arc<s
     }
 }
 
-pub(crate) async fn scan_exec_with_text_timezone<R: ReadFormat>(
+fn build_disambiguated_df_schema(schema: &Schema) -> Result<(DFSchema, Vec<String>)> {
+    let mut seen = HashSet::with_capacity(schema.fields().len());
+    let mut fields = Vec::with_capacity(schema.fields().len());
+    let mut col_names = Vec::with_capacity(schema.fields().len());
+    for (idx, field) in schema.fields().iter().enumerate() {
+        let mut name = field.name().clone();
+        if !seen.insert(name.clone()) {
+            name = format!("__sail_col_{idx}");
+            while !seen.insert(name.clone()) {
+                name.push('_');
+            }
+        }
+        col_names.push(name.clone());
+        fields.push(Arc::new(field.as_ref().clone().with_name(name)));
+    }
+    let df_schema = DFSchema::from_unqualified_fields(fields.into(), schema.metadata().clone())?;
+    Ok((df_schema, col_names))
+}
+
+struct ResolvedReadTemporalOptions<'a> {
+    tz_id: Arc<str>,
+    date_format: Option<&'a str>,
+    timestamp_format: Option<&'a str>,
+    timestamp_ntz_format: Option<&'a str>,
+    time_format: Option<&'a str>,
+    is_try: bool,
+}
+
+fn build_read_temporal_expr(
+    value: Expr,
+    actual_field: &FieldRef,
+    target_field: &FieldRef,
+    df_schema: &DFSchema,
+    opts: &ResolvedReadTemporalOptions<'_>,
+    depth: usize,
+) -> Result<Option<Expr>> {
+    if !contains_temporal_type(target_field.data_type())
+        || actual_field.data_type() == target_field.data_type()
+    {
+        return Ok(None);
+    }
+
+    match target_field.data_type() {
+        DataType::Date32 => {
+            let udf = Date::from_parts(
+                opts.is_try,
+                Some(Arc::clone(&opts.tz_id)),
+                !opts.is_try,
+                target_field.is_nullable(),
+                opts.is_try,
+            )
+            .with_structured_mode(true);
+            let args = match opts.date_format {
+                Some(fmt) => vec![value, lit(fmt)],
+                None => vec![value],
+            };
+            Ok(Some(ScalarUDF::from(udf).call(args)))
+        }
+        DataType::Date64 => {
+            let udf = Date::from_parts(
+                opts.is_try,
+                Some(Arc::clone(&opts.tz_id)),
+                !opts.is_try,
+                target_field.is_nullable(),
+                opts.is_try,
+            )
+            .with_structured_mode(true);
+            let args = match opts.date_format {
+                Some(fmt) => vec![value, lit(fmt)],
+                None => vec![value],
+            };
+            let date32_expr = ScalarUDF::from(udf).call(args);
+            Ok(Some(cast(date32_expr, DataType::Date64)))
+        }
+        DataType::Timestamp(target_unit, Some(target_tz)) => {
+            let make_ltz_udf = || -> Result<Timestamp> {
+                Ok(
+                    Timestamp::try_new(Some(Arc::clone(&opts.tz_id)), !opts.is_try, opts.is_try)?
+                        .with_is_ltz(true)
+                        .with_target_unit(*target_unit)
+                        .with_force_nullable(target_field.is_nullable())
+                        .with_structured_mode(true),
+                )
+            };
+            let mut ts_expr = if is_json_temporal_ltz_field(actual_field.as_ref()) {
+                let s_expr = get_field().call(vec![value.clone(), lit("s")]);
+                let epoch_expr = get_field().call(vec![value, lit("epoch_s")]);
+                let str_args = match opts.timestamp_format {
+                    Some(fmt) => vec![s_expr, lit(fmt)],
+                    None => vec![s_expr],
+                };
+                let parsed_str = ScalarUDF::from(make_ltz_udf()?).call(str_args);
+                let parsed_epoch = ScalarUDF::from(make_ltz_udf()?).call(vec![epoch_expr.clone()]);
+                when(epoch_expr.is_not_null(), parsed_epoch).otherwise(parsed_str)?
+            } else {
+                let args = match opts.timestamp_format {
+                    Some(fmt) => vec![value, lit(fmt)],
+                    None => vec![value],
+                };
+                ScalarUDF::from(make_ltz_udf()?).call(args)
+            };
+            if target_tz.as_ref() != "UTC" {
+                ts_expr = cast(
+                    ts_expr,
+                    DataType::Timestamp(*target_unit, Some(Arc::clone(target_tz))),
+                );
+            }
+            Ok(Some(ts_expr))
+        }
+        DataType::Timestamp(target_unit, None) => {
+            let ntz_udf = Timestamp::try_new(None, !opts.is_try, opts.is_try)?
+                .with_is_ltz(false)
+                .with_target_unit(*target_unit)
+                .with_force_nullable(target_field.is_nullable())
+                .with_structured_mode(true);
+            let args = match opts.timestamp_ntz_format {
+                Some(fmt) => vec![value, lit(fmt)],
+                None => vec![value],
+            };
+            Ok(Some(ScalarUDF::from(ntz_udf).call(args)))
+        }
+        DataType::Time32(_) | DataType::Time64(_) => {
+            let precision = time_precision_for_data_type(target_field.data_type()).unwrap_or(6);
+            let expr = if let Some(fmt) = opts.time_format {
+                let parsed_us = ScalarUDF::from(Time::new(opts.is_try)).call(vec![value, lit(fmt)]);
+                if precision == 6 {
+                    parsed_us
+                } else {
+                    ScalarUDF::from(Time::new_cast(
+                        !opts.is_try,
+                        Some(Arc::clone(&opts.tz_id)),
+                        precision,
+                        opts.is_try,
+                    ))
+                    .call(vec![parsed_us])
+                }
+            } else {
+                ScalarUDF::from(Time::new_cast(
+                    !opts.is_try,
+                    Some(Arc::clone(&opts.tz_id)),
+                    precision,
+                    opts.is_try,
+                ))
+                .call(vec![value])
+            };
+            Ok(Some(expr))
+        }
+        DataType::Struct(target_fields) => {
+            let DataType::Struct(actual_fields) = actual_field.data_type() else {
+                return datafusion_common::internal_err!(
+                    "expected struct physical scan field for {}, got {}",
+                    target_field.name(),
+                    actual_field.data_type()
+                );
+            };
+            if actual_fields.len() != target_fields.len() {
+                return datafusion_common::internal_err!(
+                    "struct field count mismatch for {}: {} vs {}",
+                    target_field.name(),
+                    actual_fields.len(),
+                    target_fields.len()
+                );
+            }
+            let mut changed = false;
+            let mut children = Vec::with_capacity(target_fields.len());
+            for (act_child, tgt_child) in actual_fields.iter().zip(target_fields.iter()) {
+                let child_expr = get_field().call(vec![value.clone(), lit(act_child.name())]);
+                let rewritten = build_read_temporal_expr(
+                    child_expr.clone(),
+                    act_child,
+                    tgt_child,
+                    df_schema,
+                    opts,
+                    depth + 1,
+                )?;
+                changed |= rewritten.is_some();
+                children.push(rewritten.unwrap_or(child_expr));
+            }
+            if !changed {
+                return Ok(None);
+            }
+            let names = target_fields.iter().map(|f| f.name().clone()).collect();
+            let rebuilt = ScalarUDF::from(StructFromFields::new(names)).call(children);
+            let expr = if actual_field.is_nullable() || target_field.is_nullable() {
+                let rebuilt_dt = rebuilt.get_type(df_schema)?;
+                when(
+                    value.is_null(),
+                    lit(ScalarValue::try_new_null(&rebuilt_dt)?),
+                )
+                .otherwise(rebuilt)?
+            } else {
+                rebuilt
+            };
+            Ok(Some(expr))
+        }
+        DataType::List(target_elem)
+        | DataType::LargeList(target_elem)
+        | DataType::FixedSizeList(target_elem, _)
+        | DataType::ListView(target_elem)
+        | DataType::LargeListView(target_elem) => {
+            let (DataType::List(actual_elem)
+            | DataType::LargeList(actual_elem)
+            | DataType::FixedSizeList(actual_elem, _)
+            | DataType::ListView(actual_elem)
+            | DataType::LargeListView(actual_elem)) = actual_field.data_type()
+            else {
+                return datafusion_common::internal_err!(
+                    "expected list physical scan field for {}, got {}",
+                    target_field.name(),
+                    actual_field.data_type()
+                );
+            };
+            let param = format!("__sail_scan_elem_{depth}");
+            let var = Expr::LambdaVariable(LambdaVariable::new(
+                param.clone(),
+                Some(Arc::clone(actual_elem)),
+            ));
+            let Some(body) = build_read_temporal_expr(
+                var,
+                actual_elem,
+                target_elem,
+                df_schema,
+                opts,
+                depth + 1,
+            )?
+            else {
+                return Ok(None);
+            };
+            let list_input = match actual_field.data_type() {
+                DataType::FixedSizeList(_, _) | DataType::ListView(_) => {
+                    cast(value, DataType::List(Arc::clone(actual_elem)))
+                }
+                DataType::LargeListView(_) => {
+                    cast(value, DataType::LargeList(Arc::clone(actual_elem)))
+                }
+                _ => value,
+            };
+            let transformed = Expr::HigherOrderFunction(HigherOrderFunction::new(
+                Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
+                vec![list_input, lambda([param], body)],
+            ));
+            let out_dt = transformed.get_type(df_schema)?;
+            if matches!(
+                target_field.data_type(),
+                DataType::FixedSizeList(..) | DataType::ListView(..) | DataType::LargeListView(..)
+            ) && datafusion::arrow::compute::can_cast_types(&out_dt, target_field.data_type())
+            {
+                Ok(Some(cast(transformed, target_field.data_type().clone())))
+            } else {
+                Ok(Some(transformed))
+            }
+        }
+        DataType::Map(target_entries, _) => {
+            let DataType::Map(actual_entries, _) = actual_field.data_type() else {
+                return datafusion_common::internal_err!(
+                    "expected map physical scan field for {}, got {}",
+                    target_field.name(),
+                    actual_field.data_type()
+                );
+            };
+            let (DataType::Struct(actual_kv), DataType::Struct(target_kv)) =
+                (actual_entries.data_type(), target_entries.data_type())
+            else {
+                return datafusion_common::internal_err!("map entries must be struct");
+            };
+            let (Some(act_k), Some(act_v), Some(tgt_k), Some(tgt_v)) = (
+                actual_kv.first(),
+                actual_kv.get(1),
+                target_kv.first(),
+                target_kv.get(1),
+            ) else {
+                return datafusion_common::internal_err!("map entries must have key and value");
+            };
+            let mut map_expr = value;
+            let mut changed = false;
+            if contains_temporal_type(tgt_k.data_type()) {
+                let k_param = format!("__sail_scan_mk_{depth}");
+                let v_param = format!("__sail_scan_mv_unused_{depth}");
+                let k_var = Expr::LambdaVariable(LambdaVariable::new(
+                    k_param.clone(),
+                    Some(Arc::clone(act_k)),
+                ));
+                if let Some(k_body) =
+                    build_read_temporal_expr(k_var, act_k, tgt_k, df_schema, opts, depth + 1)?
+                {
+                    changed = true;
+                    map_expr = Expr::HigherOrderFunction(HigherOrderFunction::new(
+                        Arc::new(HigherOrderUDF::new_from_impl(TransformKeys::new(false))),
+                        vec![map_expr, lambda([k_param, v_param], k_body)],
+                    ));
+                }
+            }
+            if contains_temporal_type(tgt_v.data_type()) {
+                let k_param = format!("__sail_scan_mk_unused_{depth}");
+                let v_param = format!("__sail_scan_mv_{depth}");
+                let v_var = Expr::LambdaVariable(LambdaVariable::new(
+                    v_param.clone(),
+                    Some(Arc::clone(act_v)),
+                ));
+                if let Some(v_body) =
+                    build_read_temporal_expr(v_var, act_v, tgt_v, df_schema, opts, depth + 1)?
+                {
+                    changed = true;
+                    map_expr = Expr::HigherOrderFunction(HigherOrderFunction::new(
+                        Arc::new(HigherOrderUDF::new_from_impl(TransformValues::new())),
+                        vec![map_expr, lambda([k_param, v_param], v_body)],
+                    ));
+                }
+            }
+            if !changed {
+                Ok(None)
+            } else {
+                Ok(Some(map_expr))
+            }
+        }
+        DataType::Dictionary(_, inner_dt) => {
+            let inner_target = Arc::new(
+                Field::new(
+                    target_field.name(),
+                    inner_dt.as_ref().clone(),
+                    target_field.is_nullable(),
+                )
+                .with_metadata(target_field.metadata().clone()),
+            );
+            let Some(parsed) = build_read_temporal_expr(
+                value,
+                actual_field,
+                &inner_target,
+                df_schema,
+                opts,
+                depth + 1,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(cast(parsed, target_field.data_type().clone())))
+        }
+        DataType::RunEndEncoded(_, inner_field) => {
+            let Some(parsed) = build_read_temporal_expr(
+                value,
+                actual_field,
+                inner_field,
+                df_schema,
+                opts,
+                depth + 1,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(cast(parsed, target_field.data_type().clone())))
+        }
+        DataType::Union(target_fields, target_mode) => {
+            let DataType::Union(actual_fields, _) = actual_field.data_type() else {
+                return datafusion_common::internal_err!(
+                    "expected union physical scan field for {}, got {}",
+                    target_field.name(),
+                    actual_field.data_type()
+                );
+            };
+            if actual_fields.len() != target_fields.len() {
+                return datafusion_common::internal_err!(
+                    "union field count mismatch for {}: {} vs {}",
+                    target_field.name(),
+                    actual_fields.len(),
+                    target_fields.len()
+                );
+            }
+            let mut changed = false;
+            let mut children = Vec::with_capacity(target_fields.len());
+            for ((act_tid, act_child), (tgt_tid, tgt_child)) in
+                actual_fields.iter().zip(target_fields.iter())
+            {
+                if act_tid != tgt_tid {
+                    return datafusion_common::internal_err!(
+                        "union type_id mismatch for {}: {act_tid} vs {tgt_tid}",
+                        target_field.name()
+                    );
+                }
+                let child_expr =
+                    ScalarUDF::from(UnionExtractByTypeId::new(act_tid)).call(vec![value.clone()]);
+                let rewritten = build_read_temporal_expr(
+                    child_expr.clone(),
+                    act_child,
+                    tgt_child,
+                    df_schema,
+                    opts,
+                    depth + 1,
+                )?;
+                changed |= rewritten.is_some();
+                children.push(rewritten.unwrap_or(child_expr));
+            }
+            if !changed {
+                return Ok(None);
+            }
+            let mut args = Vec::with_capacity(1 + children.len());
+            args.push(value);
+            args.extend(children);
+            Ok(Some(
+                ScalarUDF::from(UnionRebuild::new(DataType::Union(
+                    target_fields.clone(),
+                    *target_mode,
+                )))
+                .call(args),
+            ))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) async fn scan_exec_with_text_temporal_options<R: ReadFormat>(
     read_format: &R,
     ctx: &dyn Session,
     mut input: ListingScanInput,
-    explicit_time_zone: Option<&str>,
+    options: TextTemporalReadOptions<'_>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    validate_text_format_timezone_option(options.time_zone)?;
     let effective_tz_id: Arc<str> = Arc::from(
-        explicit_time_zone
+        options
+            .time_zone
             .or_else(|| session_time_zone(ctx.config_options()))
             .unwrap_or("UTC"),
     );
-    let spark_tz =
-        SparkTimeZone::parse(&effective_tz_id).map_err(|e| plan_datafusion_err!("{e}"))?;
-    let arrow_tz = spark_tz
-        .pyarrow_tz_label(&effective_tz_id)
-        .map(|tz| Arc::<str>::from(tz.as_ref()));
+    SparkTimeZone::parse(&effective_tz_id).map_err(|e| plan_datafusion_err!("{e}"))?;
 
     let logical_file_schema = Arc::clone(input.schema.file_schema());
     let num_file_cols = logical_file_schema.fields().len();
-    let mut physical_file_fields = Vec::with_capacity(num_file_cols);
-    let mut utf8_file_cols = HashSet::new();
-    let mut any_file_col_changed = false;
-
-    for (idx, field) in logical_file_schema.fields().iter().enumerate() {
-        let rewritten = rewrite_text_timezone_field(field, arrow_tz.as_ref());
-        if rewritten.data_type() != field.data_type() {
-            any_file_col_changed = true;
-            if arrow_tz.is_none() {
-                utf8_file_cols.insert(idx);
-            }
-        }
-        physical_file_fields.push(rewritten);
-    }
-
-    if !any_file_col_changed {
-        let config = read_format.scan(ctx, input).await?;
-        return Ok(DataSourceExec::from_data_source(config));
-    }
-
-    if !utf8_file_cols.is_empty() && !input.output_ordering.is_empty() {
-        let uses_utf8_sort_key = input.output_ordering.iter().any(|lex| {
-            lex.iter().any(|sort_expr| {
-                collect_columns(&sort_expr.expr)
-                    .iter()
-                    .any(|col| utf8_file_cols.contains(&col.index()))
-            })
-        });
-        if uses_utf8_sort_key {
-            input.output_ordering.clear();
-        }
-    }
-
     let logical_table_schema = Arc::clone(input.schema.table_schema());
     let projected_logical_fields: Vec<(usize, FieldRef)> = match &input.projection {
         Some(indices) => indices
@@ -932,6 +1534,45 @@ pub(crate) async fn scan_exec_with_text_timezone<R: ReadFormat>(
             .collect(),
     };
 
+    let mut projected_categories = ProjectedTemporalCategories::default();
+    for (orig_table_idx, field) in &projected_logical_fields {
+        if *orig_table_idx < num_file_cols {
+            projected_categories.record(field.data_type());
+        }
+    }
+    validate_projected_text_temporal_read_options(options, &projected_categories)?;
+
+    let mut physical_file_fields = Vec::with_capacity(num_file_cols);
+    let mut utf8_file_cols = HashSet::new();
+    let mut any_file_col_changed = false;
+
+    for (idx, field) in logical_file_schema.fields().iter().enumerate() {
+        let rewritten = rewrite_text_temporal_field(field, options.encoding, options.is_try, false);
+        if rewritten.data_type() != field.data_type() {
+            any_file_col_changed = true;
+            utf8_file_cols.insert(idx);
+        }
+        physical_file_fields.push(rewritten);
+    }
+
+    if !any_file_col_changed {
+        let config = read_format.scan(ctx, input).await?;
+        return Ok(DataSourceExec::from_data_source(config));
+    }
+
+    if !utf8_file_cols.is_empty() && !input.output_ordering.is_empty() {
+        let uses_utf8_sort_key = input.output_ordering.iter().any(|lex| {
+            lex.iter().any(|sort_expr| {
+                collect_columns(&sort_expr.expr)
+                    .iter()
+                    .any(|col| utf8_file_cols.contains(&col.index()))
+            })
+        });
+        if uses_utf8_sort_key {
+            input.output_ordering.clear();
+        }
+    }
+
     let partition_cols = input.schema.table_partition_cols().to_vec();
     let physical_file_schema = Arc::new(Schema::new_with_metadata(
         physical_file_fields,
@@ -951,6 +1592,16 @@ pub(crate) async fn scan_exec_with_text_timezone<R: ReadFormat>(
         );
     }
 
+    let resolved_opts = ResolvedReadTemporalOptions {
+        tz_id: Arc::clone(&effective_tz_id),
+        date_format: options.date_format,
+        timestamp_format: options.timestamp_format,
+        timestamp_ntz_format: options.timestamp_ntz_format,
+        time_format: options.time_format,
+        is_try: options.is_try,
+    };
+    let (df_schema, col_names) = build_disambiguated_df_schema(exec_schema.as_ref())?;
+
     let mut proj_exprs = Vec::with_capacity(projected_logical_fields.len());
     let mut any_projected_changed = false;
     for (out_idx, (actual_field, (orig_table_idx, target_field))) in exec_schema
@@ -965,53 +1616,25 @@ pub(crate) async fn scan_exec_with_text_timezone<R: ReadFormat>(
             proj_exprs.push((col_expr, target_field.name().clone()));
             continue;
         }
-        any_projected_changed = true;
-        let expr: Arc<dyn PhysicalExpr> = match target_field.data_type() {
-            DataType::Timestamp(target_unit, Some(_)) => {
-                if matches!(actual_field.data_type(), DataType::Timestamp(_, Some(_))) {
-                    Arc::new(CastExpr::new(
-                        col_expr,
-                        target_field.data_type().clone(),
-                        None,
-                    ))
-                } else {
-                    let udf = Timestamp::try_new(Some(Arc::clone(&effective_tz_id)), false, true)?
-                        .with_is_ltz(true)
-                        .with_target_unit(*target_unit);
-                    Arc::new(ScalarFunctionExpr::try_new(
-                        Arc::new(ScalarUDF::from(udf)),
-                        vec![col_expr],
-                        &exec_schema,
-                        Arc::clone(ctx.config().options()),
-                    )?)
-                }
-            }
-            target_dt => {
-                if arrow_tz.is_some()
-                    && datafusion::arrow::compute::can_cast_types(
-                        actual_field.data_type(),
-                        target_dt,
-                    )
-                {
-                    Arc::new(CastExpr::new(col_expr, target_dt.clone(), None))
-                } else {
-                    let udf = ContainerTemporalCast::new(
-                        Arc::clone(target_field),
-                        Some(Arc::clone(&effective_tz_id)),
-                        false,
-                        true,
-                        false,
-                    );
-                    Arc::new(ScalarFunctionExpr::try_new(
-                        Arc::new(ScalarUDF::from(udf)),
-                        vec![col_expr],
-                        &exec_schema,
-                        Arc::clone(ctx.config().options()),
-                    )?)
-                }
-            }
+        let Some(col_name) = col_names.get(out_idx) else {
+            return datafusion_common::internal_err!("missing column name at index {out_idx}");
         };
-        proj_exprs.push((expr, target_field.name().clone()));
+        let logical_col = Expr::Column(LogicalColumn::new_unqualified(col_name));
+        let Some(logical_expr) = build_read_temporal_expr(
+            logical_col,
+            actual_field,
+            target_field,
+            &df_schema,
+            &resolved_opts,
+            0,
+        )?
+        else {
+            proj_exprs.push((col_expr, target_field.name().clone()));
+            continue;
+        };
+        any_projected_changed = true;
+        let phys_expr = ctx.create_physical_expr(logical_expr, &df_schema)?;
+        proj_exprs.push((phys_expr, target_field.name().clone()));
     }
 
     if !any_projected_changed {
@@ -1020,23 +1643,276 @@ pub(crate) async fn scan_exec_with_text_timezone<R: ReadFormat>(
     Ok(Arc::new(ProjectionExec::try_new(proj_exprs, exec)?))
 }
 
-pub(crate) fn project_sink_with_text_timezone(
+struct ResolvedWriteTemporalOptions<'a> {
+    tz_id: Arc<str>,
+    date_format: Option<&'a str>,
+    timestamp_format: Option<&'a str>,
+    timestamp_ntz_format: Option<&'a str>,
+    time_format: Option<&'a str>,
+}
+
+fn build_write_temporal_expr(
+    value: Expr,
+    field: &FieldRef,
+    df_schema: &DFSchema,
+    opts: &ResolvedWriteTemporalOptions<'_>,
+    depth: usize,
+) -> Result<Option<Expr>> {
+    if !contains_temporal_type(field.data_type()) {
+        return Ok(None);
+    }
+
+    match field.data_type() {
+        DataType::Timestamp(_, Some(_)) => {
+            let pattern = opts.timestamp_format.unwrap_or(WRITE_TIMESTAMP_LTZ_DEFAULT);
+            Ok(Some(
+                ScalarUDF::from(DateFormat::new(Arc::clone(&opts.tz_id)))
+                    .call(vec![value, lit(pattern)]),
+            ))
+        }
+        DataType::Timestamp(_, None) => {
+            let pattern = opts
+                .timestamp_ntz_format
+                .unwrap_or(WRITE_TIMESTAMP_NTZ_DEFAULT);
+            Ok(Some(
+                ScalarUDF::from(DateFormat::new(Arc::clone(&opts.tz_id)))
+                    .call(vec![value, lit(pattern)]),
+            ))
+        }
+        DataType::Date32 | DataType::Date64 => {
+            let pattern = opts.date_format.unwrap_or(WRITE_DATE_DEFAULT);
+            Ok(Some(
+                ScalarUDF::from(DateFormat::new(Arc::clone(&opts.tz_id)))
+                    .call(vec![value, lit(pattern)]),
+            ))
+        }
+        DataType::Time32(_) | DataType::Time64(_) => {
+            if let Some(pattern) = opts
+                .time_format
+                .filter(|&pattern| pattern != SPARK_DEFAULT_TIME_PATTERN)
+            {
+                Ok(Some(
+                    ScalarUDF::from(DateFormat::new(Arc::clone(&opts.tz_id)))
+                        .call(vec![value, lit(pattern)]),
+                ))
+            } else {
+                // `ToUtf8` delegates to `sail_common_datafusion::display::ArrayFormatter`, which
+                // uses `sail_common::datetime::format_iso::write_iso_wall_time` (`HH:mm:ss[.fffffffff]`
+                // stripping trailing fractional zeros), matching Spark's `FractionTimeFormatter`.
+                Ok(Some(
+                    ScalarUDF::from(ToUtf8::new().with_timezone(Some(Arc::clone(&opts.tz_id))))
+                        .call(vec![value]),
+                ))
+            }
+        }
+        DataType::Dictionary(_, inner_dt) => {
+            let inner_field = Arc::new(
+                Field::new(field.name(), inner_dt.as_ref().clone(), field.is_nullable())
+                    .with_metadata(field.metadata().clone()),
+            );
+            match inner_dt.as_ref() {
+                DataType::Timestamp(_, _)
+                | DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_) => {
+                    build_write_temporal_expr(value, &inner_field, df_schema, opts, depth + 1)
+                }
+                _ => {
+                    let unpacked = cast(value, inner_dt.as_ref().clone());
+                    build_write_temporal_expr(unpacked, &inner_field, df_schema, opts, depth + 1)
+                }
+            }
+        }
+        DataType::RunEndEncoded(_, inner_field) => match inner_field.data_type() {
+            DataType::Timestamp(_, _)
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_) => {
+                build_write_temporal_expr(value, inner_field, df_schema, opts, depth + 1)
+            }
+            other => {
+                let unpacked = cast(value, other.clone());
+                build_write_temporal_expr(unpacked, inner_field, df_schema, opts, depth + 1)
+            }
+        },
+        DataType::Struct(fields) => {
+            let mut changed = false;
+            let mut children = Vec::with_capacity(fields.len());
+            for child_field in fields {
+                let child_expr = get_field().call(vec![value.clone(), lit(child_field.name())]);
+                let rewritten = build_write_temporal_expr(
+                    child_expr.clone(),
+                    child_field,
+                    df_schema,
+                    opts,
+                    depth + 1,
+                )?;
+                changed |= rewritten.is_some();
+                children.push(rewritten.unwrap_or(child_expr));
+            }
+            if !changed {
+                return Ok(None);
+            }
+            let names = fields.iter().map(|f| f.name().clone()).collect();
+            let rebuilt = ScalarUDF::from(StructFromFields::new(names)).call(children);
+            if field.is_nullable() {
+                let rebuilt_dt = rebuilt.get_type(df_schema)?;
+                Ok(Some(
+                    when(
+                        value.is_null(),
+                        lit(ScalarValue::try_new_null(&rebuilt_dt)?),
+                    )
+                    .otherwise(rebuilt)?,
+                ))
+            } else {
+                Ok(Some(rebuilt))
+            }
+        }
+        DataType::List(elem)
+        | DataType::LargeList(elem)
+        | DataType::FixedSizeList(elem, _)
+        | DataType::ListView(elem)
+        | DataType::LargeListView(elem) => {
+            let param = format!("__sail_sink_elem_{depth}");
+            let var =
+                Expr::LambdaVariable(LambdaVariable::new(param.clone(), Some(Arc::clone(elem))));
+            let Some(body) = build_write_temporal_expr(var, elem, df_schema, opts, depth + 1)?
+            else {
+                return Ok(None);
+            };
+            let list_input = match field.data_type() {
+                DataType::FixedSizeList(_, _) | DataType::ListView(_) => {
+                    cast(value, DataType::List(Arc::clone(elem)))
+                }
+                DataType::LargeListView(_) => cast(value, DataType::LargeList(Arc::clone(elem))),
+                _ => value,
+            };
+            Ok(Some(Expr::HigherOrderFunction(HigherOrderFunction::new(
+                Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
+                vec![list_input, lambda([param], body)],
+            ))))
+        }
+        DataType::Map(entries, _) => {
+            let DataType::Struct(kv) = entries.data_type() else {
+                return datafusion_common::internal_err!("map entries must be struct");
+            };
+            let (Some(key_field), Some(val_field)) = (kv.first(), kv.get(1)) else {
+                return datafusion_common::internal_err!("map entries must have key and value");
+            };
+            let mut map_expr = value;
+            let mut changed = false;
+            if contains_temporal_type(key_field.data_type()) {
+                let k_param = format!("__sail_sink_mk_{depth}");
+                let v_param = format!("__sail_sink_mv_unused_{depth}");
+                let k_var = Expr::LambdaVariable(LambdaVariable::new(
+                    k_param.clone(),
+                    Some(Arc::clone(key_field)),
+                ));
+                if let Some(k_body) =
+                    build_write_temporal_expr(k_var, key_field, df_schema, opts, depth + 1)?
+                {
+                    changed = true;
+                    map_expr = Expr::HigherOrderFunction(HigherOrderFunction::new(
+                        Arc::new(HigherOrderUDF::new_from_impl(TransformKeys::new(false))),
+                        vec![map_expr, lambda([k_param, v_param], k_body)],
+                    ));
+                }
+            }
+            if contains_temporal_type(val_field.data_type()) {
+                let k_param = format!("__sail_sink_mk_unused_{depth}");
+                let v_param = format!("__sail_sink_mv_{depth}");
+                let v_var = Expr::LambdaVariable(LambdaVariable::new(
+                    v_param.clone(),
+                    Some(Arc::clone(val_field)),
+                ));
+                if let Some(v_body) =
+                    build_write_temporal_expr(v_var, val_field, df_schema, opts, depth + 1)?
+                {
+                    changed = true;
+                    map_expr = Expr::HigherOrderFunction(HigherOrderFunction::new(
+                        Arc::new(HigherOrderUDF::new_from_impl(TransformValues::new())),
+                        vec![map_expr, lambda([k_param, v_param], v_body)],
+                    ));
+                }
+            }
+            if !changed {
+                Ok(None)
+            } else {
+                Ok(Some(map_expr))
+            }
+        }
+        DataType::Union(fields, _) => {
+            let mut changed = false;
+            let mut children = Vec::with_capacity(fields.len());
+            for (tid, child_field) in fields.iter() {
+                let child_expr =
+                    ScalarUDF::from(UnionExtractByTypeId::new(tid)).call(vec![value.clone()]);
+                let rewritten = build_write_temporal_expr(
+                    child_expr.clone(),
+                    child_field,
+                    df_schema,
+                    opts,
+                    depth + 1,
+                )?;
+                changed |= rewritten.is_some();
+                children.push(rewritten.unwrap_or(child_expr));
+            }
+            if !changed {
+                return Ok(None);
+            }
+            let target_union = rewrite_text_temporal_data_type(
+                field.data_type(),
+                TextTemporalPhysicalEncoding::Csv,
+                false,
+            );
+            let mut args = Vec::with_capacity(1 + children.len());
+            args.push(value);
+            args.extend(children);
+            Ok(Some(
+                ScalarUDF::from(UnionRebuild::new(target_union)).call(args),
+            ))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn project_sink_with_text_temporal_options(
     ctx: &dyn Session,
     input: &mut ListingSinkInput,
-    explicit_time_zone: Option<&str>,
+    options: TextTemporalWriteOptions<'_>,
 ) -> Result<()> {
+    validate_text_temporal_write_options(options)?;
     let effective_tz_id: Arc<str> = Arc::from(
-        explicit_time_zone
+        options
+            .time_zone
             .or_else(|| session_time_zone(ctx.config_options()))
             .unwrap_or("UTC"),
     );
-    let spark_tz =
-        SparkTimeZone::parse(&effective_tz_id).map_err(|e| plan_datafusion_err!("{e}"))?;
-    let arrow_tz = spark_tz
-        .pyarrow_tz_label(&effective_tz_id)
-        .map(|tz| Arc::<str>::from(tz.as_ref()));
+    SparkTimeZone::parse(&effective_tz_id).map_err(|e| plan_datafusion_err!("{e}"))?;
 
     let input_schema = input.input.schema();
+    let has_non_partition_temporal = input_schema.fields().iter().any(|field| {
+        let is_partition_col = input
+            .sink
+            .table_partition_cols
+            .iter()
+            .any(|(name, _)| name == field.name());
+        !is_partition_col && contains_temporal_type(field.data_type())
+    });
+    if !has_non_partition_temporal {
+        return Ok(());
+    }
+
+    let resolved_opts = ResolvedWriteTemporalOptions {
+        tz_id: Arc::clone(&effective_tz_id),
+        date_format: options.date_format,
+        timestamp_format: options.timestamp_format,
+        timestamp_ntz_format: options.timestamp_ntz_format,
+        time_format: options.time_format,
+    };
+    let (df_schema, col_names) = build_disambiguated_df_schema(input_schema.as_ref())?;
     let mut proj_exprs = Vec::with_capacity(input_schema.fields().len());
     let mut any_changed = false;
 
@@ -1047,51 +1923,23 @@ pub(crate) fn project_sink_with_text_timezone(
             .table_partition_cols
             .iter()
             .any(|(name, _)| name == field.name());
-        if is_partition_col {
+        if is_partition_col || !contains_temporal_type(field.data_type()) {
             proj_exprs.push((col_expr, field.name().clone()));
             continue;
         }
-        let rewritten_field = rewrite_text_timezone_field(field, arrow_tz.as_ref());
-        if rewritten_field.data_type() == field.data_type() {
-            proj_exprs.push((col_expr, field.name().clone()));
-            continue;
-        }
-        any_changed = true;
-        let expr: Arc<dyn PhysicalExpr> = if arrow_tz.is_some()
-            && datafusion::arrow::compute::can_cast_types(
-                field.data_type(),
-                rewritten_field.data_type(),
-            ) {
-            Arc::new(CastExpr::new(
-                col_expr,
-                rewritten_field.data_type().clone(),
-                None,
-            ))
-        } else if matches!(field.data_type(), DataType::Timestamp(_, Some(_))) {
-            let udf = ToUtf8::new().with_timezone(Some(Arc::clone(&effective_tz_id)));
-            Arc::new(ScalarFunctionExpr::try_new(
-                Arc::new(ScalarUDF::from(udf)),
-                vec![col_expr],
-                &input_schema,
-                Arc::clone(ctx.config().options()),
-            )?)
-        } else {
-            let utf8_target = rewrite_text_timezone_field(field, None);
-            let udf = ContainerTemporalCast::new(
-                utf8_target,
-                Some(Arc::clone(&effective_tz_id)),
-                input.partition_ansi_mode,
-                false,
-                false,
-            );
-            Arc::new(ScalarFunctionExpr::try_new(
-                Arc::new(ScalarUDF::from(udf)),
-                vec![col_expr],
-                &input_schema,
-                Arc::clone(ctx.config().options()),
-            )?)
+        let Some(col_name) = col_names.get(index) else {
+            return datafusion_common::internal_err!("missing column name at index {index}");
         };
-        proj_exprs.push((expr, field.name().clone()));
+        let logical_col = Expr::Column(LogicalColumn::new_unqualified(col_name));
+        let Some(logical_expr) =
+            build_write_temporal_expr(logical_col, field, &df_schema, &resolved_opts, 0)?
+        else {
+            proj_exprs.push((col_expr, field.name().clone()));
+            continue;
+        };
+        any_changed = true;
+        let phys_expr = ctx.create_physical_expr(logical_expr, &df_schema)?;
+        proj_exprs.push((phys_expr, field.name().clone()));
     }
 
     if any_changed {

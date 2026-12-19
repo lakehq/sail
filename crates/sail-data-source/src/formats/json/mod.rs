@@ -5,7 +5,8 @@ use datafusion_common::{DataFusionError, Result};
 use sail_common_datafusion::datasource::OptionLayer;
 
 use crate::listing::source::{
-    FormatFactory, ListingDataSource, validate_text_format_timezone_option,
+    FormatFactory, ListingDataSource, TextTemporalWriteOptions,
+    validate_text_format_timezone_option, validate_text_temporal_write_options,
 };
 use crate::options::ResolveOptions;
 use crate::options::r#gen::{JsonReadOptions, JsonWriteOptions};
@@ -14,9 +15,11 @@ use crate::options::r#gen::{JsonReadOptions, JsonWriteOptions};
 
 mod options;
 mod read;
+pub(crate) mod source;
 mod write;
 
 pub use read::JsonReadFormat;
+pub use source::{JsonOpener, JsonSource};
 pub use write::JsonWriteFormat;
 
 pub type JsonDataSource = ListingDataSource<JsonFormatFactory>;
@@ -40,7 +43,13 @@ impl FormatFactory for JsonFormatFactory {
 
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write> {
         let options = JsonWriteOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
-        validate_text_format_timezone_option(options.time_zone.as_deref())?;
+        validate_text_temporal_write_options(TextTemporalWriteOptions {
+            time_zone: options.time_zone.as_deref(),
+            date_format: options.date_format.as_deref(),
+            timestamp_format: options.timestamp_format.as_deref(),
+            timestamp_ntz_format: options.timestamp_ntz_format.as_deref(),
+            time_format: options.time_format.as_deref(),
+        })?;
         Ok(JsonWriteFormat { options })
     }
 }

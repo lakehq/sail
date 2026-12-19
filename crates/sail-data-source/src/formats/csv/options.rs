@@ -33,6 +33,10 @@ impl BuildPartialOptions<CsvReadPartialOptions> for CsvOptions {
             mode: None,
             path_glob_filter: None,
             time_zone: None,
+            date_format: None,
+            timestamp_format: None,
+            timestamp_ntz_format: None,
+            time_format: None,
         })
     }
 }
@@ -48,6 +52,10 @@ impl BuildPartialOptions<CsvWritePartialOptions> for CsvOptions {
             escape_quotes: self.double_quote,
             compression: Some(self.compression.to_string()),
             time_zone: None,
+            date_format: None,
+            timestamp_format: None,
+            timestamp_ntz_format: None,
+            time_format: None,
         })
     }
 }
@@ -71,6 +79,10 @@ impl CsvReadOptions {
             mode,
             path_glob_filter: _,
             time_zone: _,
+            date_format: _,
+            timestamp_format: _,
+            timestamp_ntz_format: _,
+            time_format: _,
         } = self;
         let null_regex = match (null_value.as_str(), null_regex.as_str()) {
             (nv, nr) if !nv.is_empty() && !nr.is_empty() => {
@@ -167,6 +179,10 @@ impl CsvWriteOptions {
             escape_quotes,
             compression,
             time_zone: _,
+            date_format: _,
+            timestamp_format: _,
+            timestamp_ntz_format: _,
+            time_format: _,
         } = self;
         let delimiter =
             char_to_u8(delimiter, "delimiter").map_err(|e| DataSourceError::InvalidOption {

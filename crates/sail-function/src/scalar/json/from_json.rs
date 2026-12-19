@@ -1,26 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::prelude::*;
 use datafusion::arrow::array::*;
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::*;
 use datafusion::error::{DataFusionError, Result};
-use datafusion_common::{ScalarValue, exec_err, internal_err, plan_err};
+use datafusion_common::{exec_datafusion_err, exec_err, internal_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
 use datafusion_expr_common::signature::Volatility;
 use datafusion_functions::utils::make_scalar_function;
-use sail_common::spec::{self, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
-use sail_common_datafusion::utils::datetime::{SparkZone, localize_with_fallback};
+use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::spec;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_spark::data_type::JsonDataType;
 use serde_json::Value;
 
-use crate::scalar::datetime::date::Date;
-use crate::scalar::datetime::timestamp::TimestampParser;
+use crate::scalar::datetime::convert_tz::unpack_if_encoded;
+use crate::scalar::datetime::utils::exec::{StringColumnAccessor, scalar_string_value};
 use crate::scalar::datetime::utils::format::DateTimeFormat;
-use crate::scalar::datetime::utils::parser::parse_timestamp_string;
+use crate::scalar::datetime::utils::structured::{
+    extract_map_row0_entries, parse_structured_date32, parse_structured_time_nanos,
+    parse_structured_timestamp, scale_time_nanos_to_unit,
+};
 use crate::utils::nested::downcast_arg;
 
 /// UDF implementation of `from_json`, similar to Spark's `from_json`.
@@ -37,41 +42,54 @@ use crate::utils::nested::downcast_arg;
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct FromJson {
     session_timezone: Arc<str>,
+    timestamp_ntz: bool,
     signature: Signature,
 }
 
 /// Configuration options for the `from_json` function.
 #[derive(Debug)]
 struct FromJsonOptions {
-    timezone: SparkZone,
-    timezone_name: String,
+    timezone: SparkTimeZone,
     timestamp_ntz_format: Option<DateTimeFormat>,
     timestamp_format: Option<DateTimeFormat>,
     date_format: Option<DateTimeFormat>,
+    time_format: Option<DateTimeFormat>,
 }
 
 impl FromJsonOptions {
     pub const TIMESTAMP_FORMAT_OPTION: &'static str = "timestampFormat";
+    pub const TIMESTAMP_NTZ_FORMAT_OPTION: &'static str = "timestampNTZFormat";
     pub const DATE_FORMAT_OPTION: &'static str = "dateFormat";
+    pub const TIME_FORMAT_OPTION: &'static str = "timeFormat";
 
     fn new(map: Option<&MapArray>, session_timezone: &str) -> Result<Self> {
-        let option = |key| map.and_then(|m| find_key_value(m, key));
-        let format = |key| {
-            option(key)
-                .as_deref()
-                .map(DateTimeFormat::for_parsing)
-                .transpose()
+        let mut options_map: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(m) = map
+            && let Some(entries) = extract_map_row0_entries(m)?
+        {
+            for (k, v) in entries {
+                if let (Some(key), Some(val)) = (k, v) {
+                    options_map.insert(key.to_ascii_lowercase(), val);
+                }
+            }
+        }
+        let option = |key: &str| {
+            options_map
+                .get(&key.to_ascii_lowercase())
+                .map(String::as_str)
         };
-        let timezone_name = option("timeZone").unwrap_or_else(|| session_timezone.to_string());
+        let format = |key: &str| option(key).map(DateTimeFormat::for_parsing).transpose();
+        let timezone_name = option("timeZone").unwrap_or(session_timezone);
+        let timezone =
+            SparkTimeZone::parse(timezone_name).map_err(|e| exec_datafusion_err!("{e}"))?;
         Ok(Self {
-            timezone: SparkZone::parse(&timezone_name)?,
-            timezone_name,
+            timezone,
             timestamp_format: format(Self::TIMESTAMP_FORMAT_OPTION)?,
-            timestamp_ntz_format: option("timestampNTZFormat")
-                .as_deref()
-                .map(DateTimeFormat::for_parsing)
-                .transpose()?,
+            timestamp_ntz_format: format(Self::TIMESTAMP_NTZ_FORMAT_OPTION)?,
             date_format: format(Self::DATE_FORMAT_OPTION)?,
+            time_format: option(Self::TIME_FORMAT_OPTION)
+                .map(DateTimeFormat::for_time_parsing)
+                .transpose()?,
         })
     }
 }
@@ -82,9 +100,19 @@ impl FromJson {
     pub fn new(session_timezone: Arc<str>) -> Self {
         Self {
             session_timezone,
+            timestamp_ntz: false,
             // Time-only timestamps resolve against the current date, so results are not constant.
             signature: Signature::user_defined(Volatility::Stable),
         }
+    }
+
+    pub fn with_timestamp_ntz(mut self, timestamp_ntz: bool) -> Self {
+        self.timestamp_ntz = timestamp_ntz;
+        self
+    }
+
+    pub fn timestamp_ntz(&self) -> bool {
+        self.timestamp_ntz
     }
 
     pub fn session_timezone(&self) -> &str {
@@ -111,56 +139,96 @@ impl ScalarUDFImpl for FromJson {
     /// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/jsonExpressions.scala#L273>
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let ReturnFieldArgs {
-            scalar_arguments, ..
+            arg_fields,
+            scalar_arguments,
         } = args;
-        let schema_str = if let Some(schema) = scalar_arguments.get(1) {
-            match schema {
-                Some(ScalarValue::Utf8(Some(s)))
-                | Some(ScalarValue::LargeUtf8(Some(s)))
-                | Some(ScalarValue::Utf8View(Some(s))) => s.as_str(),
-                None | Some(_) => {
+        if arg_fields.len() < 2 || arg_fields.len() > 3 {
+            return plan_err!(
+                "`{}` function requires 2 or 3 arguments, got {}",
+                Self::FROM_JSON_NAME,
+                arg_fields.len()
+            );
+        }
+        let schema_str = match scalar_arguments.get(1).and_then(|opt| opt.as_ref()) {
+            Some(scalar) => match scalar_string_value(scalar).ok().flatten() {
+                Some(s) => s,
+                None => {
                     return plan_err!(
                         "`{}` function requires the schema argument to be a string literal",
                         Self::FROM_JSON_NAME
                     );
                 }
+            },
+            None => {
+                return plan_err!(
+                    "`{}` function requires the schema argument to be a string literal",
+                    Self::FROM_JSON_NAME
+                );
             }
-        } else {
-            return plan_err!(
-                "`{}` function requires 2 or 3 arguments, got {}",
-                Self::FROM_JSON_NAME,
-                scalar_arguments.len()
-            );
         };
 
-        let dt = parse_json_schema(schema_str, &self.session_timezone)?;
+        let dt = parse_json_schema_with_tz(schema_str, &self.session_timezone, self.timestamp_ntz)?;
         Ok(Arc::new(Field::new(self.name(), dt, true)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let session_timezone = self.session_timezone.to_string();
+        let timestamp_ntz = self.timestamp_ntz;
         let ScalarFunctionArgs { args, .. } = args;
         make_scalar_function(
-            move |inner_args| from_json_inner(inner_args, session_timezone.as_str()),
+            move |inner_args| {
+                from_json_inner_with_tz(inner_args, session_timezone.as_str(), timestamp_ntz)
+            },
             vec![],
         )(&args)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        let is_str_or_null = |dt: &DataType| {
+            let leaf = unwrap_dictionary_and_ree(dt);
+            leaf.is_string() || leaf.is_null()
+        };
+        let is_str = |dt: &DataType| unwrap_dictionary_and_ree(dt).is_string();
         match arg_types {
-            [
-                DataType::Null | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
-                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
-            ] => Ok(vec![DataType::Utf8, arg_types[1].clone()]),
-            [
-                DataType::Null | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
-                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
-                DataType::Map(_, _),
-            ] => Ok(vec![
-                DataType::Utf8,
-                arg_types[1].clone(),
-                arg_types[2].clone(),
-            ]),
+            [json_dt, schema_dt] if is_str_or_null(json_dt) && is_str(schema_dt) => {
+                Ok(vec![DataType::Utf8, DataType::Utf8])
+            }
+            [json_dt, schema_dt, opts_dt]
+                if is_str_or_null(json_dt)
+                    && is_str(schema_dt)
+                    && matches!(
+                        unwrap_dictionary_and_ree(opts_dt),
+                        DataType::Map(_, _) | DataType::Null
+                    ) =>
+            {
+                let coerced_opts = if unwrap_dictionary_and_ree(opts_dt).is_null() {
+                    DataType::Map(
+                        Arc::new(Field::new(
+                            "entries",
+                            DataType::Struct(
+                                vec![
+                                    Field::new(
+                                        spec::SAIL_MAP_KEY_FIELD_NAME,
+                                        DataType::Utf8,
+                                        false,
+                                    ),
+                                    Field::new(
+                                        spec::SAIL_MAP_VALUE_FIELD_NAME,
+                                        DataType::Utf8,
+                                        true,
+                                    ),
+                                ]
+                                .into(),
+                            ),
+                            false,
+                        )),
+                        false,
+                    )
+                } else {
+                    unwrap_dictionary_and_ree(opts_dt).clone()
+                };
+                Ok(vec![DataType::Utf8, DataType::Utf8, coerced_opts])
+            }
             _ => plan_err!(
                 "`{}` function requires 2 or 3 arguments, got {}",
                 Self::FROM_JSON_NAME,
@@ -170,44 +238,51 @@ impl ScalarUDFImpl for FromJson {
     }
 }
 
-/// Core implementation of the `from_json` function logic.
-fn from_json_inner(args: &[ArrayRef], session_timezone: &str) -> Result<ArrayRef> {
-    if args.len() < 2 || args.len() > 3 {
+fn from_json_inner_with_tz(
+    args: &[ArrayRef],
+    session_timezone: &str,
+    timestamp_ntz: bool,
+) -> Result<ArrayRef> {
+    let (Some(json_arg), Some(schema_arg)) = (args.first(), args.get(1)) else {
         return exec_err!(
             "`{}` function requires 2 or 3 arguments, got {}",
             FromJson::FROM_JSON_NAME,
             args.len()
         );
     };
+    if args.len() > 3 {
+        return exec_err!(
+            "`{}` function requires 2 or 3 arguments, got {}",
+            FromJson::FROM_JSON_NAME,
+            args.len()
+        );
+    }
 
-    let rows: &StringArray = downcast_arg!(&args[0], StringArray);
-    let schema_str: &StringArray = downcast_arg!(&args[1], StringArray);
-    let schema_str: &str = if schema_str.is_empty() || schema_str.is_null(0) {
+    let rows = StringColumnAccessor::try_from_array(json_arg.as_ref())?;
+    let schema_col = StringColumnAccessor::try_from_array(schema_arg.as_ref())?;
+    let Some(schema_str) = schema_col.value_at(0) else {
         return exec_err!(
             "`{}` function requires a schema string, got an empty or null string",
             FromJson::FROM_JSON_NAME
         );
-    } else {
-        let s = schema_str.value(0);
-        if s.trim().is_empty() {
-            return exec_err!(
-                "`{}` function requires a schema string, got an empty string",
-                FromJson::FROM_JSON_NAME
-            );
-        }
-        s
     };
+    if schema_str.trim().is_empty() {
+        return exec_err!(
+            "`{}` function requires a schema string, got an empty string",
+            FromJson::FROM_JSON_NAME
+        );
+    }
 
-    let map = if let Some(options) = args.get(2) {
-        Some(downcast_arg!(options, MapArray))
-    } else {
-        None
+    let unpacked_opts = args.get(2).map(unpack_if_encoded).transpose()?;
+    let map = match unpacked_opts.as_ref() {
+        Some(arr) => Some(downcast_arg!(arr, MapArray)),
+        None => None,
     };
     let options = FromJsonOptions::new(map, session_timezone)?;
 
-    let schema_data_type = parse_json_schema(schema_str, session_timezone)?;
+    let parsed_schema = parse_json_schema_full(schema_str, session_timezone, timestamp_ntz)?;
 
-    match &schema_data_type {
+    match &parsed_schema.arrow_type {
         DataType::Struct(_) | DataType::Map(_, _) | DataType::List(_) => {}
         other => {
             return exec_err!(
@@ -218,7 +293,12 @@ fn from_json_inner(args: &[ArrayRef], session_timezone: &str) -> Result<ArrayRef
         }
     }
 
-    parse_rows(rows, &schema_data_type, &options)
+    parse_rows(
+        &rows,
+        &parsed_schema.arrow_type,
+        parsed_schema.json_type.as_ref(),
+        &options,
+    )
 }
 
 // SPDX-SnippetBegin
@@ -226,32 +306,26 @@ fn from_json_inner(args: &[ArrayRef], session_timezone: &str) -> Result<ArrayRef
 // SPDX-SnippetName: JSON-to-Arrow parsing logic inspired by DataFusion Comet
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion-comet/blob/6211315511b12905fcce48c24b3f849d16e49fcd/native/spark-expr/src/json_funcs/from_json.rs#L132-L192
 fn parse_rows(
-    rows: &StringArray,
+    rows: &StringColumnAccessor<'_>,
     schema: &DataType,
+    json_schema: Option<&JsonDataType>,
     options: &FromJsonOptions,
 ) -> Result<ArrayRef> {
-    let mut builder = create_builder(schema, rows.len())?;
+    let mut builder = create_builder(schema, json_schema, rows.len())?;
     for i in 0..rows.len() {
-        if rows.is_null(i) {
+        let Some(json_str) = rows.value_at(i) else {
             append_to_builder(&mut builder, &Value::Null, options)?;
-        } else {
-            let json_str = rows.value(i);
-            match serde_json::from_str::<serde_json::Value>(json_str) {
-                Ok(value) if is_top_level_match(&builder, &value) => {
-                    append_to_builder(&mut builder, &value, options)?;
-                }
-                Ok(value) if is_arr_and_obj_match(&builder, &value) => {
-                    let arr_wrapped_struct = Value::Array(vec![value]);
-                    append_to_builder(&mut builder, &arr_wrapped_struct, options)?;
-                }
-                // PERMISSIVE mode (only mode supported today):
-                // - parsed JSON shape doesn't match top-level builder shape
-                //   (e.g. struct schema with non-object JSON), OR
-                // - JSON failed to parse entirely.
-                // Struct → validity=true with null children.
-                // List/Map → validity=false.
-                _ => append_permissive_parse_error(&mut builder, options)?,
+            continue;
+        };
+        match serde_json::from_str::<serde_json::Value>(json_str) {
+            Ok(value) if is_top_level_match(&builder, &value) => {
+                append_to_builder(&mut builder, &value, options)?;
             }
+            Ok(value) if is_arr_and_obj_match(&builder, &value) => {
+                let arr_wrapped_struct = Value::Array(vec![value]);
+                append_to_builder(&mut builder, &arr_wrapped_struct, options)?;
+            }
+            _ => append_permissive_parse_error(&mut builder, options)?,
         }
     }
     finish_builder(builder)
@@ -336,6 +410,10 @@ enum FieldBuilder {
         builder: TimestampSecondBuilder,
         ntz: bool,
     },
+    Time32Second(Time32SecondBuilder),
+    Time32Millisecond(Time32MillisecondBuilder),
+    Time64Microsecond(Time64MicrosecondBuilder),
+    Time64Nanosecond(Time64NanosecondBuilder),
     // Some data types aren't supported by spark's json implementation
     Unsupported {
         data_type: DataType,
@@ -343,7 +421,17 @@ enum FieldBuilder {
     },
 }
 
-fn create_builder(data_type: &DataType, capacity: usize) -> Result<FieldBuilder> {
+fn create_builder(
+    data_type: &DataType,
+    json_type: Option<&JsonDataType>,
+    capacity: usize,
+) -> Result<FieldBuilder> {
+    if matches!(json_type, Some(JsonDataType::Time { precision: None })) {
+        return Ok(FieldBuilder::Unsupported {
+            data_type: data_type.clone(),
+            count: 0,
+        });
+    }
     match data_type {
         DataType::Boolean => Ok(FieldBuilder::Boolean(BooleanBuilder::with_capacity(
             capacity,
@@ -369,7 +457,11 @@ fn create_builder(data_type: &DataType, capacity: usize) -> Result<FieldBuilder>
         DataType::Int32 => Ok(FieldBuilder::Int32(Int32Builder::with_capacity(capacity))),
         DataType::Int64 => Ok(FieldBuilder::Int64(Int64Builder::with_capacity(capacity))),
         DataType::List(field) => {
-            let values = create_builder(field.data_type(), capacity)?;
+            let elem_json = match json_type {
+                Some(JsonDataType::Array { element_type, .. }) => Some(element_type.as_ref()),
+                _ => None,
+            };
+            let values = create_builder(field.data_type(), elem_json, capacity)?;
             let mut offsets = Vec::with_capacity(capacity + 1);
             offsets.push(0);
             Ok(FieldBuilder::List {
@@ -384,15 +476,33 @@ fn create_builder(data_type: &DataType, capacity: usize) -> Result<FieldBuilder>
         )),
         DataType::Map(field, ordered) => {
             let (keys_field, values_field) = match field.data_type() {
-                DataType::Struct(fields) => Ok((fields[0].clone(), fields[1].clone())),
-                other => exec_err!(
-                    "Unreachable: `{}` function handled map field that should be a struct but is {:#?}",
-                    FromJson::FROM_JSON_NAME,
-                    other
-                ),
-            }?;
-            let keys_builder = create_builder(keys_field.data_type(), capacity)?;
-            let values_builder = create_builder(values_field.data_type(), capacity)?;
+                DataType::Struct(fields) => match (fields.first(), fields.get(1)) {
+                    (Some(k), Some(v)) => (k.clone(), v.clone()),
+                    _ => {
+                        return exec_err!(
+                            "`{}` map struct must have 2 fields",
+                            FromJson::FROM_JSON_NAME
+                        );
+                    }
+                },
+                other => {
+                    return exec_err!(
+                        "Unreachable: `{}` function handled map field that should be a struct but is {:#?}",
+                        FromJson::FROM_JSON_NAME,
+                        other
+                    );
+                }
+            };
+            let (key_json, val_json) = match json_type {
+                Some(JsonDataType::Map {
+                    key_type,
+                    value_type,
+                    ..
+                }) => (Some(key_type.as_ref()), Some(value_type.as_ref())),
+                _ => (None, None),
+            };
+            let keys_builder = create_builder(keys_field.data_type(), key_json, capacity)?;
+            let values_builder = create_builder(values_field.data_type(), val_json, capacity)?;
             let mut offsets = Vec::with_capacity(capacity + 1);
             offsets.push(0);
             Ok(FieldBuilder::Map {
@@ -405,10 +515,15 @@ fn create_builder(data_type: &DataType, capacity: usize) -> Result<FieldBuilder>
             })
         }
         DataType::Struct(fields) => {
-            let nested_builders = fields
-                .iter()
-                .map(|f| create_builder(f.data_type(), capacity))
-                .collect::<Result<Vec<_>>>()?;
+            let json_fields = match json_type {
+                Some(JsonDataType::Struct { fields: jf, .. }) => Some(jf.as_slice()),
+                _ => None,
+            };
+            let mut nested_builders = Vec::with_capacity(fields.len());
+            for (idx, f) in fields.iter().enumerate() {
+                let jf = json_fields.and_then(|s| s.get(idx)).map(|sf| &sf.r#type);
+                nested_builders.push(create_builder(f.data_type(), jf, capacity)?);
+            }
             Ok(FieldBuilder::Struct {
                 fields: fields.clone(),
                 nested_builders,
@@ -418,8 +533,19 @@ fn create_builder(data_type: &DataType, capacity: usize) -> Result<FieldBuilder>
         DataType::Utf8 => Ok(FieldBuilder::String(StringBuilder::with_capacity(
             capacity, 0,
         ))),
+        DataType::Time32(TimeUnit::Second) => Ok(FieldBuilder::Time32Second(
+            Time32SecondBuilder::with_capacity(capacity),
+        )),
+        DataType::Time32(TimeUnit::Millisecond) => Ok(FieldBuilder::Time32Millisecond(
+            Time32MillisecondBuilder::with_capacity(capacity),
+        )),
+        DataType::Time64(TimeUnit::Microsecond) => Ok(FieldBuilder::Time64Microsecond(
+            Time64MicrosecondBuilder::with_capacity(capacity),
+        )),
+        DataType::Time64(TimeUnit::Nanosecond) => Ok(FieldBuilder::Time64Nanosecond(
+            Time64NanosecondBuilder::with_capacity(capacity),
+        )),
         DataType::Timestamp(time_unit, tz) => {
-            // NTZ fields store wall-clock microseconds and never use the session zone.
             let ntz = tz.is_none();
             match time_unit {
                 TimeUnit::Microsecond => Ok(FieldBuilder::TimestampMicrosecond {
@@ -581,7 +707,10 @@ fn append_to_builder(
             ..
         } => {
             match value {
-                Value::Object(obj) => {
+                Value::Object(obj)
+                    if obj.is_empty()
+                        || !matches!(keys.as_ref(), FieldBuilder::Unsupported { .. }) =>
+                {
                     // just push to struct builder
                     nulls.push(true);
                     for (k, v) in obj.iter() {
@@ -635,31 +764,95 @@ fn append_to_builder(
         }
         FieldBuilder::TimestampMicrosecond { builder, ntz } => match value {
             Value::String(string) => {
-                let parsed = parse_timestamp(string, *ntz, options);
-                builder.append_option(parsed.and_then(|x| x.to_micros()));
+                builder.append_option(parse_timestamp_ticks(
+                    string,
+                    TimeUnit::Microsecond,
+                    *ntz,
+                    options,
+                ));
+            }
+            Value::Number(num) if !*ntz => {
+                builder.append_option(num.as_i64().and_then(|s| s.checked_mul(1_000_000)));
             }
             _ => builder.append_null(),
         },
         FieldBuilder::TimestampMillisecond { builder, ntz } => match value {
             Value::String(string) => {
-                let parsed = parse_timestamp(string, *ntz, options);
-                builder.append_option(parsed.and_then(|x| x.to_millis()));
+                builder.append_option(parse_timestamp_ticks(
+                    string,
+                    TimeUnit::Millisecond,
+                    *ntz,
+                    options,
+                ));
+            }
+            Value::Number(num) if !*ntz => {
+                builder.append_option(num.as_i64().and_then(|s| s.checked_mul(1_000)));
             }
             _ => builder.append_null(),
         },
         FieldBuilder::TimestampNanosecond { builder, ntz } => match value {
             Value::String(string) => {
-                let parsed = parse_timestamp(string, *ntz, options);
-                builder.append_option(parsed.and_then(|x| x.to_nanos()));
+                builder.append_option(parse_timestamp_ticks(
+                    string,
+                    TimeUnit::Nanosecond,
+                    *ntz,
+                    options,
+                ));
+            }
+            Value::Number(num) if !*ntz => {
+                builder.append_option(num.as_i64().and_then(|s| s.checked_mul(1_000_000_000)));
             }
             _ => builder.append_null(),
         },
         FieldBuilder::TimestampSecond { builder, ntz } => match value {
             Value::String(string) => {
-                let parsed = parse_timestamp(string, *ntz, options);
-                builder.append_option(parsed.and_then(|x| x.to_seconds()));
+                builder.append_option(parse_timestamp_ticks(
+                    string,
+                    TimeUnit::Second,
+                    *ntz,
+                    options,
+                ));
+            }
+            Value::Number(num) if !*ntz => {
+                builder.append_option(num.as_i64());
             }
             _ => builder.append_null(),
+        },
+        FieldBuilder::Time32Second(b) => match value {
+            Value::String(string) => {
+                let val = parse_structured_time_nanos(string, options.time_format.as_ref())
+                    .ok()
+                    .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Second).ok())
+                    .and_then(|s| i32::try_from(s).ok());
+                b.append_option(val);
+            }
+            _ => b.append_null(),
+        },
+        FieldBuilder::Time32Millisecond(b) => match value {
+            Value::String(string) => {
+                let val = parse_structured_time_nanos(string, options.time_format.as_ref())
+                    .ok()
+                    .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Millisecond).ok())
+                    .and_then(|ms| i32::try_from(ms).ok());
+                b.append_option(val);
+            }
+            _ => b.append_null(),
+        },
+        FieldBuilder::Time64Microsecond(b) => match value {
+            Value::String(string) => {
+                let val = parse_structured_time_nanos(string, options.time_format.as_ref())
+                    .ok()
+                    .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Microsecond).ok());
+                b.append_option(val);
+            }
+            _ => b.append_null(),
+        },
+        FieldBuilder::Time64Nanosecond(b) => match value {
+            Value::String(string) => {
+                let val = parse_structured_time_nanos(string, options.time_format.as_ref()).ok();
+                b.append_option(val);
+            }
+            _ => b.append_null(),
         },
         FieldBuilder::Unsupported { count, .. } => *count += 1,
     };
@@ -695,7 +888,9 @@ fn append_permissive_parse_error(
             let curr = offsets.last().copied().unwrap_or(0);
             offsets.push(curr);
         }
-        other => unreachable!("this function shouldn't act on builder type: {other:#?}"),
+        other => {
+            return internal_err!("this function shouldn't act on builder type: {other:?}");
+        }
     };
     Ok(())
 }
@@ -720,12 +915,12 @@ fn finish_builder(builder: FieldBuilder) -> Result<ArrayRef> {
         } => {
             let deref_values = *values;
             let array_ref = finish_builder(deref_values)?;
-            Ok(Arc::new(ListArray::new(
+            Ok(Arc::new(ListArray::try_new(
                 field,
                 OffsetBuffer::new(ScalarBuffer::from(offsets)),
                 array_ref,
                 Some(NullBuffer::from(nulls)),
-            )))
+            )?))
         }
         FieldBuilder::Map {
             field,
@@ -746,14 +941,14 @@ fn finish_builder(builder: FieldBuilder) -> Result<ArrayRef> {
                 ),
             }?;
             let struct_array =
-                StructArray::new(fields.clone(), vec![finished_keys, finished_values], None);
-            Ok(Arc::new(MapArray::new(
+                StructArray::try_new(fields.clone(), vec![finished_keys, finished_values], None)?;
+            Ok(Arc::new(MapArray::try_new(
                 field,
                 OffsetBuffer::new(ScalarBuffer::from(offsets)),
                 struct_array,
                 Some(NullBuffer::from(nulls)),
                 ordered,
-            )))
+            )?))
         }
         FieldBuilder::String(mut b) => Ok(Arc::new(b.finish())),
         FieldBuilder::Struct {
@@ -765,16 +960,20 @@ fn finish_builder(builder: FieldBuilder) -> Result<ArrayRef> {
                 .into_iter()
                 .map(finish_builder)
                 .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(StructArray::new(
+            Ok(Arc::new(StructArray::try_new(
                 fields,
                 arrays,
                 Some(NullBuffer::from(nulls)),
-            )))
+            )?))
         }
         FieldBuilder::TimestampMicrosecond { mut builder, .. } => Ok(Arc::new(builder.finish())),
         FieldBuilder::TimestampMillisecond { mut builder, .. } => Ok(Arc::new(builder.finish())),
         FieldBuilder::TimestampNanosecond { mut builder, .. } => Ok(Arc::new(builder.finish())),
         FieldBuilder::TimestampSecond { mut builder, .. } => Ok(Arc::new(builder.finish())),
+        FieldBuilder::Time32Second(mut b) => Ok(Arc::new(b.finish())),
+        FieldBuilder::Time32Millisecond(mut b) => Ok(Arc::new(b.finish())),
+        FieldBuilder::Time64Microsecond(mut b) => Ok(Arc::new(b.finish())),
+        FieldBuilder::Time64Nanosecond(mut b) => Ok(Arc::new(b.finish())),
         FieldBuilder::Unsupported { data_type, count } => Ok(new_null_array(&data_type, count)),
     }
 }
@@ -898,157 +1097,122 @@ fn parse_decimal_to_i128(
 }
 
 fn parse_date32(s: &str, options: &FromJsonOptions) -> Option<i32> {
-    match &options.date_format {
-        None => Date::string_to_date32(s, true).ok().flatten(),
-        Some(format) => format
-            .parse_datetime_value(s)
-            .ok()
-            .map(|parsed| Date32Type::from_naive_date(parsed.datetime.date())),
-    }
+    parse_structured_date32(s, options.date_format.as_ref(), Some(&options.timezone)).ok()
 }
 
-/// A parsed timestamp. CAST-style parsing yields an integer count of microseconds,
-/// which can lie outside the range of chrono's `DateTime`, so it is kept as an integer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ParsedTimestamp {
-    Micros(i64),
-    DateTime(DateTime<Utc>),
-}
-
-impl ParsedTimestamp {
-    fn to_seconds(self) -> Option<i64> {
-        match self {
-            Self::Micros(x) => Some(x.div_euclid(1_000_000)),
-            Self::DateTime(x) => TimestampSecondType::from_datetime(x),
-        }
-    }
-
-    fn to_millis(self) -> Option<i64> {
-        match self {
-            Self::Micros(x) => Some(x.div_euclid(1_000)),
-            Self::DateTime(x) => TimestampMillisecondType::from_datetime(x),
-        }
-    }
-
-    fn to_micros(self) -> Option<i64> {
-        match self {
-            Self::Micros(x) => Some(x),
-            Self::DateTime(x) => TimestampMicrosecondType::from_datetime(x),
-        }
-    }
-
-    fn to_nanos(self) -> Option<i64> {
-        match self {
-            Self::Micros(x) => x.checked_mul(1_000),
-            Self::DateTime(x) => TimestampNanosecondType::from_datetime(x),
-        }
-    }
-}
-
-fn parse_timestamp(s: &str, ntz: bool, options: &FromJsonOptions) -> Option<ParsedTimestamp> {
-    if ntz {
-        let datetime = if let Some(format) = &options.timestamp_ntz_format {
-            format
-                .parse_datetime_value(s)
-                .ok()
-                .filter(|parsed| parsed.offset.is_none() && parsed.timezone.is_none())
-                .map(|parsed| ParsedTimestamp::DateTime(parsed.datetime.and_utc()))
-        } else if parse_timestamp_string(s).is_some_and(|parsed| parsed.timezone.is_none()) {
-            TimestampParser::Ntz
-                .parse_unformatted(s)
-                .ok()
-                .map(ParsedTimestamp::Micros)
-        } else {
-            None
-        };
-        return datetime;
-    }
-    let Some(format) = &options.timestamp_format else {
-        return TimestampParser::Ltz {
-            default_timezone: options.timezone_name.clone(),
-        }
-        .parse_unformatted(s)
-        .ok()
-        .map(ParsedTimestamp::Micros);
-    };
-    let parsed = format.parse_datetime_value(s).ok()?;
-
-    let datetime = if let Some(offset) = parsed.offset {
-        parsed
-            .datetime
-            .and_local_timezone(offset)
-            .single()
-            .map(|x| x.to_utc())?
+fn parse_timestamp_ticks(
+    s: &str,
+    unit: TimeUnit,
+    ntz: bool,
+    options: &FromJsonOptions,
+) -> Option<i64> {
+    let fmt = if ntz {
+        options.timestamp_ntz_format.as_ref()
     } else {
-        let zone = parsed
-            .timezone
-            .as_deref()
-            .map(SparkZone::parse)
-            .transpose()
-            .ok()?;
-        match zone.as_ref().unwrap_or(&options.timezone) {
-            SparkZone::Fixed(zone) => localize_with_fallback(zone, &parsed.datetime).ok()?,
-            SparkZone::Named(zone) => localize_with_fallback(zone, &parsed.datetime).ok()?,
-        }
+        options.timestamp_format.as_ref()
     };
-
-    Some(ParsedTimestamp::DateTime(datetime))
+    parse_structured_timestamp(s, unit, !ntz, fmt, &options.timezone).ok()
 }
 
-/// Parses a schema string into an Arrow DataType. The schema may be a bare field list
-/// like "a INT, b DOUBLE" (interpreted as a STRUCT), or a full type string like
-/// "ARRAY<INT>" or "MAP<STRING, INT>".
-fn parse_json_schema(schema: &str, session_timezone: &str) -> Result<DataType> {
+struct ParsedJsonSchema {
+    arrow_type: DataType,
+    json_type: Option<JsonDataType>,
+}
+
+fn parse_json_schema_with_tz(
+    schema: &str,
+    session_timezone: &str,
+    timestamp_ntz: bool,
+) -> Result<DataType> {
+    Ok(parse_json_schema_full(schema, session_timezone, timestamp_ntz)?.arrow_type)
+}
+
+fn parse_json_schema_full(
+    schema: &str,
+    session_timezone: &str,
+    timestamp_ntz: bool,
+) -> Result<ParsedJsonSchema> {
     let schema = schema.trim();
 
-    // Try parsing as Spark JSON schema format (e.g., {"type":"struct","fields":[...]}).
-    // PySpark serializes DataType objects to JSON format via schema.json().
-    // For inputs that clearly look like JSON, return the JSON parsing result directly
-    // so callers see the real error instead of a later DDL parsing failure.
     if schema.starts_with('{') || schema.starts_with('"') {
-        return parse_spark_json_schema(schema, session_timezone);
+        return parse_spark_json_schema(schema, session_timezone, timestamp_ntz);
     }
 
     let data_type = sail_sql_analyzer::data_type::parse_schema(schema)
         .map_err(|e| DataFusionError::Plan(format!("Failed to parse schema '{schema}': {e}")))?;
-    resolve_arrow_data_type(&data_type, session_timezone)
+    let arrow_type = resolve_arrow_data_type(&data_type, session_timezone, timestamp_ntz)?;
+    Ok(ParsedJsonSchema {
+        arrow_type,
+        json_type: None,
+    })
 }
 
-fn parse_spark_json_schema(schema: &str, session_timezone: &str) -> Result<DataType> {
-    // Spark JSON type names are not SQL type expressions. In particular, do not
-    // accept SQL-only forms such as `decimal(10)` through a DDL parser fallback.
-    let mut json_data_type: sail_common_spark::data_type::JsonDataType =
-        serde_json::from_str(schema)
-            .map_err(|e| DataFusionError::Plan(format!("Failed to parse JSON schema: {e}")))?;
+fn parse_spark_json_schema(
+    schema: &str,
+    session_timezone: &str,
+    timestamp_ntz: bool,
+) -> Result<ParsedJsonSchema> {
+    let mut json_data_type: JsonDataType = serde_json::from_str(schema)
+        .map_err(|e| DataFusionError::Plan(format!("Failed to parse JSON schema: {e}")))?;
     normalize_json_schema_for_decoding(&mut json_data_type)?;
-    let data_type = spec::DataType::try_from(json_data_type)
+    let data_type = spec::DataType::try_from(json_data_type.clone())
         .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-    resolve_arrow_data_type(&data_type, session_timezone)
+    let arrow_type = resolve_arrow_data_type(&data_type, session_timezone, timestamp_ntz)?;
+    Ok(ParsedJsonSchema {
+        arrow_type,
+        json_type: Some(json_data_type),
+    })
 }
 
-/// JSON decoding uses the underlying UDT storage type and ignores field metadata.
-fn normalize_json_schema_for_decoding(
-    data_type: &mut sail_common_spark::data_type::JsonDataType,
-) -> Result<()> {
-    use sail_common_spark::data_type::JsonDataType;
-
+/// JSON decoding uses the underlying UDT storage type and ignores field metadata, while
+/// keeping bare `"type":"time"` (`JsonDataType::Time { precision: None }`, unsupported in Spark
+/// JSON schema and decoded as `NULL`) distinct from parameterized `"type":"time(0..9)"`.
+fn normalize_json_schema_for_decoding(data_type: &mut JsonDataType) -> Result<()> {
     match data_type {
         JsonDataType::Struct { fields, .. } => {
             for field in fields {
                 field.metadata = None;
                 normalize_json_schema_for_decoding(&mut field.r#type)?;
+                if matches!(field.r#type, JsonDataType::Time { precision: None }) {
+                    field.nullable = true;
+                }
             }
         }
-        JsonDataType::Array { element_type, .. } => {
-            normalize_json_schema_for_decoding(element_type)?
+        JsonDataType::Array {
+            element_type,
+            contains_null,
+            ..
+        } => {
+            normalize_json_schema_for_decoding(element_type)?;
+            if matches!(
+                element_type.as_ref(),
+                JsonDataType::Time { precision: None }
+            ) {
+                *contains_null = true;
+            }
         }
         JsonDataType::Map {
             key_type,
             value_type,
+            value_contains_null,
             ..
         } => {
             normalize_json_schema_for_decoding(key_type)?;
             normalize_json_schema_for_decoding(value_type)?;
+            if matches!(value_type.as_ref(), JsonDataType::Time { precision: None }) {
+                *value_contains_null = true;
+            }
+        }
+        JsonDataType::Time {
+            precision: Some(precision),
+        } => {
+            *precision = match *precision {
+                0 => 0,
+                1..=3 => 3,
+                4..=6 => 6,
+                7..=9 => 9,
+                other => other,
+            };
         }
         JsonDataType::Udt { sql_type, .. } => {
             *data_type = *sql_type.take().ok_or_else(|| {
@@ -1067,10 +1231,14 @@ fn normalize_json_schema_for_decoding(
     Ok(())
 }
 
-fn resolve_arrow_data_type(dt: &spec::DataType, session_timezone: &str) -> Result<DataType> {
+fn resolve_arrow_data_type(
+    dt: &spec::DataType,
+    session_timezone: &str,
+    timestamp_ntz: bool,
+) -> Result<DataType> {
     let resolver = sail_common_datafusion::data_type::DataTypeResolver {
         session_timezone: Arc::from(session_timezone),
-        default_timestamp_ltz: true,
+        default_timestamp_ltz: !timestamp_ntz,
         use_large_var_types: false,
     };
     let dt = match dt {
@@ -1082,43 +1250,48 @@ fn resolve_arrow_data_type(dt: &spec::DataType, session_timezone: &str) -> Resul
         .map_err(|e| DataFusionError::Plan(e.to_string()))
 }
 
-/// Finds the index of a specified key in a `MapArray`.
-fn find_key_index(options: &MapArray, search_key: &str) -> Option<usize> {
-    options
-        .entries()
-        .column_by_name(SAIL_MAP_KEY_FIELD_NAME)
-        .and_then(|x| x.as_any().downcast_ref::<StringArray>())
-        .and_then(|x| {
-            x.iter().enumerate().find(|(_, x)| {
-                x.as_ref()
-                    .is_some_and(|x| x.eq_ignore_ascii_case(search_key))
-            })
-        })
-        .map(|(i, _)| i)
-}
-
-/// Retrieves the value associated with a specified key from a MapArray.
-fn find_key_value(options: &MapArray, search_key: &str) -> Option<String> {
-    if let Some(index) = find_key_index(options, search_key) {
-        options
-            .entries()
-            .column_by_name(SAIL_MAP_VALUE_FIELD_NAME)
-            .and_then(|x| x.as_any().downcast_ref::<StringArray>())
-            .and_then(|values| {
-                if values.is_null(index) {
-                    None
-                } else {
-                    Some(values.value(index).to_string())
-                }
-            })
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_json_schema(schema: &str, session_timezone: &str) -> Result<DataType> {
+        parse_json_schema_with_tz(schema, session_timezone, false)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ParsedTimestamp {
+        Micros(i64),
+    }
+
+    impl ParsedTimestamp {
+        fn to_seconds(self) -> Option<i64> {
+            match self {
+                Self::Micros(x) => Some(x.div_euclid(1_000_000)),
+            }
+        }
+
+        fn to_millis(self) -> Option<i64> {
+            match self {
+                Self::Micros(x) => Some(x.div_euclid(1_000)),
+            }
+        }
+
+        fn to_micros(self) -> Option<i64> {
+            match self {
+                Self::Micros(x) => Some(x),
+            }
+        }
+
+        fn to_nanos(self) -> Option<i64> {
+            match self {
+                Self::Micros(x) => x.checked_mul(1_000),
+            }
+        }
+    }
+
+    fn parse_timestamp(s: &str, ntz: bool, options: &FromJsonOptions) -> Option<ParsedTimestamp> {
+        parse_timestamp_ticks(s, TimeUnit::Microsecond, ntz, options).map(ParsedTimestamp::Micros)
+    }
 
     #[test]
     fn test_from_json_is_stable() {

@@ -7,7 +7,6 @@ use bytes::Buf;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::json::reader::{ValueIter, infer_json_schema_from_iterator};
 use datafusion::catalog::Session;
-use datafusion::datasource::physical_plan::JsonSource;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::{DataFusionError, Result};
@@ -16,8 +15,10 @@ use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuil
 use datafusion_datasource_json::utils::JsonArrayToNdjsonReader;
 use object_store::{GetResultPayload, ObjectStoreExt};
 
+use super::source::JsonSource;
 use crate::listing::source::{
-    ListingFileSample, ListingScanInput, ReadFormat, scan_exec_with_text_timezone,
+    ListingFileSample, ListingScanInput, ReadFormat, TextTemporalPhysicalEncoding,
+    TextTemporalReadOptions, scan_exec_with_text_temporal_options,
 };
 use crate::listing::utils::{
     NanosecondTimestamps, infer_listing_compression, try_merge_normalized,
@@ -145,7 +146,21 @@ impl ReadFormat for JsonReadFormat {
         ctx: &dyn Session,
         input: ListingScanInput,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        scan_exec_with_text_timezone(self, ctx, input, self.options.time_zone.as_deref()).await
+        scan_exec_with_text_temporal_options(
+            self,
+            ctx,
+            input,
+            TextTemporalReadOptions {
+                time_zone: self.options.time_zone.as_deref(),
+                date_format: self.options.date_format.as_deref(),
+                timestamp_format: self.options.timestamp_format.as_deref(),
+                timestamp_ntz_format: self.options.timestamp_ntz_format.as_deref(),
+                time_format: self.options.time_format.as_deref(),
+                is_try: true,
+                encoding: TextTemporalPhysicalEncoding::Json,
+            },
+        )
+        .await
     }
 
     fn path_glob_filter(&self) -> Option<&str> {

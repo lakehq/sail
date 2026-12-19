@@ -6,8 +6,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow::array::{
-    ArrayRef, Date32Builder, StringBuilder, Time32MillisecondBuilder, Time32SecondBuilder,
+    Array, ArrayRef, Date32Builder, StringBuilder, Time32MillisecondBuilder, Time32SecondBuilder,
     Time64MicrosecondBuilder, Time64NanosecondBuilder, TimestampMicrosecondBuilder,
+    TimestampMillisecondBuilder, TimestampNanosecondBuilder, TimestampSecondBuilder,
+    new_empty_array, new_null_array,
 };
 use arrow_schema::{ArrowError, DataType, Field, FieldRef};
 use chrono::{Datelike, Timelike};
@@ -30,12 +32,13 @@ use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::variant::{VARIANT_VALUE_FIELD_NAME, variant_metadata_field};
 
 use crate::error::{generic_exec_err, invalid_arg_count_exec_err, unsupported_data_type_exec_err};
+use crate::scalar::datetime::convert_tz::unpack_if_encoded;
 use crate::scalar::datetime::time::{time_data_type_for_precision, time_precision_for_data_type};
-use crate::scalar::datetime::timestamp::TimestampParser;
+use crate::scalar::datetime::timestamp::parse_unformatted_string_to_unit;
 use crate::scalar::datetime::utils::exec::{
     evaluate_special_date, local_date_for_utc_micros, scalar_string_value,
 };
-use crate::scalar::variant::utils::helper::{try_field_as_variant_array, try_parse_string_scalar};
+use crate::scalar::variant::utils::helper::try_field_as_variant_array;
 
 const CE_1970_DAYS: i32 = 719_163;
 const UPPER_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0_f64;
@@ -328,10 +331,16 @@ fn invalid_variant_cast_err(target: &str) -> datafusion_common::DataFusionError 
     exec_datafusion_err!("[INVALID_VARIANT_CAST] The variant value cannot be cast to \"{target}\".")
 }
 
-fn decimal_to_timestamp_micros_checked(unscaled: i128, scale: u8) -> Option<i64> {
-    let shift = 6_i32 - i32::from(scale);
+fn decimal_to_timestamp_ticks_checked(unscaled: i128, scale: u8, unit: TimeUnit) -> Option<i64> {
+    let target_decimals = match unit {
+        TimeUnit::Second => 0_i32,
+        TimeUnit::Millisecond => 3_i32,
+        TimeUnit::Microsecond => 6_i32,
+        TimeUnit::Nanosecond => 9_i32,
+    };
+    let shift = target_decimals - i32::from(scale);
     if shift >= 0 {
-        let factor = 10_i128.checked_pow(shift as u32)?;
+        let factor = 10_i128.checked_pow(shift.unsigned_abs())?;
         let prod = unscaled.checked_mul(factor)?;
         i64::try_from(prod).ok()
     } else {
@@ -342,15 +351,87 @@ fn decimal_to_timestamp_micros_checked(unscaled: i128, scale: u8) -> Option<i64>
     }
 }
 
-fn float_to_timestamp_micros_checked(seconds: f64) -> Option<i64> {
+fn float_to_timestamp_ticks_checked(seconds: f64, unit: TimeUnit) -> Option<i64> {
     if !seconds.is_finite() {
         return None;
     }
-    let micros = seconds * 1_000_000.0;
-    if micros >= (i64::MIN as f64) && micros < UPPER_EXCLUSIVE_F64 {
-        Some(micros as i64)
+    let scale = match unit {
+        TimeUnit::Second => 1.0,
+        TimeUnit::Millisecond => 1_000.0,
+        TimeUnit::Microsecond => 1_000_000.0,
+        TimeUnit::Nanosecond => 1_000_000_000.0,
+    };
+    let ticks = seconds * scale;
+    if ticks >= (i64::MIN as f64) && ticks < UPPER_EXCLUSIVE_F64 {
+        Some(ticks as i64)
     } else {
         None
+    }
+}
+
+fn scale_micros_and_sub_nanos_to_unit(
+    micros: i64,
+    sub_micro_nanos: u32,
+    unit: TimeUnit,
+) -> Option<i64> {
+    match unit {
+        TimeUnit::Second => Some(micros.div_euclid(1_000_000)),
+        TimeUnit::Millisecond => Some(micros.div_euclid(1_000)),
+        TimeUnit::Microsecond => Some(micros),
+        TimeUnit::Nanosecond => micros
+            .checked_mul(1_000)?
+            .checked_add(i64::from(sub_micro_nanos)),
+    }
+}
+
+enum AnyTimestampBuilder {
+    Second(TimestampSecondBuilder),
+    Millisecond(TimestampMillisecondBuilder),
+    Microsecond(TimestampMicrosecondBuilder),
+    Nanosecond(TimestampNanosecondBuilder),
+}
+
+impl AnyTimestampBuilder {
+    fn with_capacity(unit: TimeUnit, capacity: usize) -> Self {
+        match unit {
+            TimeUnit::Second => Self::Second(TimestampSecondBuilder::with_capacity(capacity)),
+            TimeUnit::Millisecond => {
+                Self::Millisecond(TimestampMillisecondBuilder::with_capacity(capacity))
+            }
+            TimeUnit::Microsecond => {
+                Self::Microsecond(TimestampMicrosecondBuilder::with_capacity(capacity))
+            }
+            TimeUnit::Nanosecond => {
+                Self::Nanosecond(TimestampNanosecondBuilder::with_capacity(capacity))
+            }
+        }
+    }
+
+    fn append_value(&mut self, value: i64) {
+        match self {
+            Self::Second(b) => b.append_value(value),
+            Self::Millisecond(b) => b.append_value(value),
+            Self::Microsecond(b) => b.append_value(value),
+            Self::Nanosecond(b) => b.append_value(value),
+        }
+    }
+
+    fn append_null(&mut self) {
+        match self {
+            Self::Second(b) => b.append_null(),
+            Self::Millisecond(b) => b.append_null(),
+            Self::Microsecond(b) => b.append_null(),
+            Self::Nanosecond(b) => b.append_null(),
+        }
+    }
+
+    fn finish(self, tz: Option<Arc<str>>) -> ArrayRef {
+        match self {
+            Self::Second(mut b) => Arc::new(b.finish().with_timezone_opt(tz)),
+            Self::Millisecond(mut b) => Arc::new(b.finish().with_timezone_opt(tz)),
+            Self::Microsecond(mut b) => Arc::new(b.finish().with_timezone_opt(tz)),
+            Self::Nanosecond(mut b) => Arc::new(b.finish().with_timezone_opt(tz)),
+        }
     }
 }
 
@@ -389,21 +470,21 @@ fn variant_dates(values: &VariantArray, spark_tz: &SparkTimeZone, safe: bool) ->
 
 fn variant_timestamps(
     values: &VariantArray,
-    timezone_id: &str,
     spark_tz: &SparkTimeZone,
+    unit: TimeUnit,
     is_ltz: bool,
     safe: bool,
 ) -> Result<ArrayRef> {
-    let mut b = TimestampMicrosecondBuilder::with_capacity(values.len());
-    let parser = if is_ltz {
-        TimestampParser::Ltz {
-            default_timezone: timezone_id.to_string(),
-        }
-    } else {
-        TimestampParser::Ntz
-    };
-    let cur_days = local_date_for_utc_micros(system_now_utc_micros(), spark_tz);
+    let mut b = AnyTimestampBuilder::with_capacity(unit, values.len());
+    let now_us = system_now_utc_micros();
+    let cur_days = local_date_for_utc_micros(now_us, spark_tz);
     let target_label = if is_ltz { "TIMESTAMP" } else { "TIMESTAMP_NTZ" };
+    let ticks_per_sec: i64 = match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => 1_000_000_000,
+    };
 
     for value in values.iter() {
         let v = value.unwrap_or(Variant::Null);
@@ -412,66 +493,132 @@ fn variant_timestamps(
             continue;
         }
         let parsed: Option<i64> = match v {
-            Variant::TimestampMicros(dt) | Variant::TimestampNanos(dt) => {
+            Variant::TimestampMicros(dt) => {
+                let utc_us = dt.timestamp_micros();
                 if is_ltz {
-                    Some(dt.timestamp_micros())
+                    scale_micros_and_sub_nanos_to_unit(utc_us, 0, unit)
                 } else {
-                    spark_tz.utc_to_local_ticks(dt.timestamp_micros(), TimeUnit::Microsecond)
+                    spark_tz
+                        .utc_to_local_ticks(utc_us, TimeUnit::Microsecond)
+                        .and_then(|local_us| scale_micros_and_sub_nanos_to_unit(local_us, 0, unit))
                 }
             }
-            Variant::TimestampNtzMicros(dt) | Variant::TimestampNtzNanos(dt) => {
+            Variant::TimestampNanos(dt) => {
+                let utc_us = dt.timestamp_micros();
+                let sub_ns = dt.timestamp_subsec_nanos() % 1_000;
+                if is_ltz {
+                    if unit == TimeUnit::Nanosecond {
+                        dt.timestamp_nanos_opt()
+                    } else {
+                        scale_micros_and_sub_nanos_to_unit(utc_us, sub_ns, unit)
+                    }
+                } else {
+                    spark_tz
+                        .utc_to_local_ticks(utc_us, TimeUnit::Microsecond)
+                        .and_then(|local_us| {
+                            scale_micros_and_sub_nanos_to_unit(local_us, sub_ns, unit)
+                        })
+                }
+            }
+            Variant::TimestampNtzMicros(dt) => {
                 let ntz_us = dt.and_utc().timestamp_micros();
                 if is_ltz {
-                    spark_tz.local_to_utc_micros(ntz_us)
+                    spark_tz
+                        .local_to_utc_micros(ntz_us)
+                        .and_then(|utc_us| scale_micros_and_sub_nanos_to_unit(utc_us, 0, unit))
                 } else {
-                    Some(ntz_us)
+                    scale_micros_and_sub_nanos_to_unit(ntz_us, 0, unit)
+                }
+            }
+            Variant::TimestampNtzNanos(dt) => {
+                let utc_view = dt.and_utc();
+                let ntz_us = utc_view.timestamp_micros();
+                let sub_ns = utc_view.timestamp_subsec_nanos() % 1_000;
+                if is_ltz {
+                    spark_tz
+                        .local_to_utc_micros(ntz_us)
+                        .and_then(|utc_us| scale_micros_and_sub_nanos_to_unit(utc_us, sub_ns, unit))
+                } else if unit == TimeUnit::Nanosecond {
+                    utc_view.timestamp_nanos_opt()
+                } else {
+                    scale_micros_and_sub_nanos_to_unit(ntz_us, sub_ns, unit)
                 }
             }
             Variant::Date(d) => {
                 let days = d.num_days_from_ce() - CE_1970_DAYS;
                 if is_ltz {
-                    spark_tz.days_to_utc_micros(days)
+                    spark_tz.days_to_utc_ticks(days, unit)
                 } else {
-                    i64::from(days).checked_mul(86_400_000_000)
+                    i64::from(days)
+                        .checked_mul(86_400)
+                        .and_then(|secs| secs.checked_mul(ticks_per_sec))
                 }
             }
             Variant::Time(t) => {
                 let tod_us = i64::from(t.num_seconds_from_midnight()) * 1_000_000
                     + i64::from(t.nanosecond() / 1_000);
+                let sub_ns = t.nanosecond() % 1_000;
                 let local_i128 = i128::from(cur_days) * 86_400_000_000 + i128::from(tod_us);
                 if is_ltz {
-                    spark_tz.local_to_utc_micros_i128(local_i128)
+                    spark_tz
+                        .local_to_utc_micros_i128(local_i128)
+                        .and_then(|utc_us| scale_micros_and_sub_nanos_to_unit(utc_us, sub_ns, unit))
                 } else {
-                    i64::try_from(local_i128).ok()
+                    match unit {
+                        TimeUnit::Second => i64::try_from(local_i128.div_euclid(1_000_000)).ok(),
+                        TimeUnit::Millisecond => i64::try_from(local_i128.div_euclid(1_000)).ok(),
+                        TimeUnit::Microsecond => i64::try_from(local_i128).ok(),
+                        TimeUnit::Nanosecond => {
+                            i64::try_from(local_i128 * 1_000 + i128::from(sub_ns)).ok()
+                        }
+                    }
                 }
             }
-            Variant::String(s) => parser.parse_unformatted(s).ok(),
-            Variant::ShortString(s) => parser.parse_unformatted(s.as_str()).ok(),
-            Variant::Int8(n) if is_ltz => i64::from(n).checked_mul(1_000_000),
-            Variant::Int16(n) if is_ltz => i64::from(n).checked_mul(1_000_000),
-            Variant::Int32(n) if is_ltz => i64::from(n).checked_mul(1_000_000),
-            Variant::Int64(n) if is_ltz => n.checked_mul(1_000_000),
+            Variant::String(s) => parse_unformatted_string_to_unit(
+                s,
+                is_ltz,
+                spark_tz,
+                unit,
+                Some(cur_days),
+                now_us,
+                true,
+            )
+            .ok(),
+            Variant::ShortString(s) => parse_unformatted_string_to_unit(
+                s.as_str(),
+                is_ltz,
+                spark_tz,
+                unit,
+                Some(cur_days),
+                now_us,
+                true,
+            )
+            .ok(),
+            Variant::Int8(n) if is_ltz => i64::from(n).checked_mul(ticks_per_sec),
+            Variant::Int16(n) if is_ltz => i64::from(n).checked_mul(ticks_per_sec),
+            Variant::Int32(n) if is_ltz => i64::from(n).checked_mul(ticks_per_sec),
+            Variant::Int64(n) if is_ltz => n.checked_mul(ticks_per_sec),
             Variant::Decimal4(d) if is_ltz => {
-                decimal_to_timestamp_micros_checked(i128::from(d.integer()), d.scale())
+                decimal_to_timestamp_ticks_checked(i128::from(d.integer()), d.scale(), unit)
             }
             Variant::Decimal8(d) if is_ltz => {
-                decimal_to_timestamp_micros_checked(i128::from(d.integer()), d.scale())
+                decimal_to_timestamp_ticks_checked(i128::from(d.integer()), d.scale(), unit)
             }
             Variant::Decimal16(d) if is_ltz => {
-                decimal_to_timestamp_micros_checked(d.integer(), d.scale())
+                decimal_to_timestamp_ticks_checked(d.integer(), d.scale(), unit)
             }
-            Variant::Float(f) if is_ltz => float_to_timestamp_micros_checked(f64::from(f)),
-            Variant::Double(f) if is_ltz => float_to_timestamp_micros_checked(f),
+            Variant::Float(f) if is_ltz => float_to_timestamp_ticks_checked(f64::from(f), unit),
+            Variant::Double(f) if is_ltz => float_to_timestamp_ticks_checked(f, unit),
             _ => None,
         };
         match parsed {
-            Some(us) => b.append_value(us),
+            Some(ticks) => b.append_value(ticks),
             None if safe => b.append_null(),
             None => return Err(invalid_variant_cast_err(target_label)),
         }
     }
     let tz: Option<Arc<str>> = is_ltz.then(|| Arc::from("UTC"));
-    Ok(Arc::new(b.finish().with_timezone_opt(tz)))
+    Ok(b.finish(tz))
 }
 
 fn truncate_nanos_to_precision(nanos: i64, precision: u8) -> i64 {
@@ -575,6 +722,26 @@ fn variant_times(
     })
 }
 
+fn unwrap_encoded_field(field: &Field) -> Field {
+    let mut metadata = field.metadata().clone();
+    let mut dt = field.data_type();
+    loop {
+        match dt {
+            DataType::Dictionary(_, values) => dt = values.as_ref(),
+            DataType::RunEndEncoded(_, values) => {
+                for (k, v) in values.metadata() {
+                    if !metadata.contains_key(k) {
+                        metadata.insert(k.clone(), v.clone());
+                    }
+                }
+                dt = values.data_type();
+            }
+            _ => break,
+        }
+    }
+    Field::new(field.name(), dt.clone(), field.is_nullable()).with_metadata(metadata)
+}
+
 fn invoke_variant_get(
     args: ScalarFunctionArgs,
     name: &str,
@@ -587,11 +754,12 @@ fn invoke_variant_get(
         .first()
         .ok_or_else(|| exec_datafusion_err!("expected argument field type"))?;
 
-    try_field_as_variant_array(variant_field.as_ref())?;
+    let unwrapped_variant_field = unwrap_encoded_field(variant_field.as_ref());
+    try_field_as_variant_array(&unwrapped_variant_field)?;
 
     let path_str = match args.args.get(1) {
-        Some(ColumnarValue::Scalar(scalar)) => match try_parse_string_scalar(scalar)? {
-            Some(s) => s.clone(),
+        Some(ColumnarValue::Scalar(scalar)) => match scalar_string_value(scalar)? {
+            Some(s) => s.to_owned(),
             None => return Err(generic_exec_err(name, "path must be a non-null string")),
         },
         _ => return Err(generic_exec_err(name, "path must be a constant string")),
@@ -599,9 +767,10 @@ fn invoke_variant_get(
 
     let type_str = if args.args.len() >= 3 {
         match args.args.get(2) {
-            Some(ColumnarValue::Scalar(scalar)) => {
-                try_parse_string_scalar(scalar)?.map(|s| s.to_string())
-            }
+            Some(ColumnarValue::Scalar(scalar)) => match scalar_string_value(scalar)? {
+                Some(s) => Some(s.to_owned()),
+                None => return Err(generic_exec_err(name, "type must be a non-null string")),
+            },
             _ => return Err(generic_exec_err(name, "type must be a constant string")),
         }
     } else {
@@ -617,10 +786,27 @@ fn invoke_variant_get(
     let Some(first_arg) = args.args.first() else {
         return exec_err!("{name}: missing variant argument");
     };
+    let is_scalar_input = matches!(first_arg, ColumnarValue::Scalar(_));
     let variant_arr = match first_arg {
-        ColumnarValue::Array(arr) => arr.clone(),
-        ColumnarValue::Scalar(s) => s.to_array_of_size(1)?,
+        ColumnarValue::Array(arr) => unpack_if_encoded(arr)?,
+        ColumnarValue::Scalar(s) => unpack_if_encoded(&s.to_array_of_size(1)?)?,
     };
+    if variant_arr.is_empty() {
+        return Ok(ColumnarValue::Array(new_empty_array(
+            args.return_field.data_type(),
+        )));
+    }
+    if variant_arr.data_type().is_null() || variant_arr.logical_null_count() == variant_arr.len() {
+        let out_dt = args.return_field.data_type();
+        return if is_scalar_input {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(out_dt)?))
+        } else {
+            Ok(ColumnarValue::Array(new_null_array(
+                out_dt,
+                variant_arr.len(),
+            )))
+        };
+    }
 
     let extract_subvariant = || -> Result<VariantArray> {
         let out_field = variant_output_field(name);
@@ -644,11 +830,11 @@ fn invoke_variant_get(
             let values = extract_subvariant()?;
             variant_dates(&values, &spark_tz, safe)?
         }
-        Some(DataType::Timestamp(_, tz_opt)) => {
+        Some(DataType::Timestamp(unit, tz_opt)) => {
             let spark_tz =
                 SparkTimeZone::parse(timezone).map_err(|e| exec_datafusion_err!("{e}"))?;
             let values = extract_subvariant()?;
-            variant_timestamps(&values, timezone, &spark_tz, tz_opt.is_some(), safe)?
+            variant_timestamps(&values, &spark_tz, *unit, tz_opt.is_some(), safe)?
         }
         Some(dt @ (DataType::Time32(_) | DataType::Time64(_))) => {
             let spark_tz =
@@ -746,7 +932,7 @@ fn invoke_variant_get(
         }
     };
 
-    if matches!(first_arg, ColumnarValue::Scalar(_)) {
+    if is_scalar_input {
         let scalar = ScalarValue::try_from_array(&result, 0)?;
         Ok(ColumnarValue::Scalar(scalar))
     } else {
@@ -780,7 +966,8 @@ pub struct VariantGet {
 impl VariantGet {
     pub fn new(safe: bool, timezone: Arc<str>) -> Self {
         Self {
-            signature: Signature::user_defined(Volatility::Immutable),
+            // Date and timestamp targets evaluate special keywords and time-only strings against query time.
+            signature: Signature::user_defined(Volatility::Stable),
             safe,
             timezone,
             timestamp_ntz: false,

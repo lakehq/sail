@@ -3,9 +3,7 @@
 use std::fmt::{self, Write};
 
 use arrow::datatypes::TimeUnit;
-use chrono::{
-    DateTime, Datelike, FixedOffset, NaiveDateTime, TimeZone as ChronoTimeZone, Timelike,
-};
+use chrono::{DateTime, TimeZone as ChronoTimeZone};
 use chrono_tz::OffsetName;
 use datafusion_common::{Result, exec_datafusion_err, internal_err};
 use sail_common::datetime::calendar::{
@@ -163,40 +161,6 @@ impl<'a> WideDateTimeFormatInput<'a> {
     }
 }
 
-// ============================================================================
-// Retained M4 -> M6 Chrono compatibility shims (used by to_csv / to_json / to_xml until M6)
-// ============================================================================
-
-#[derive(Debug, Clone, Copy)]
-pub struct TimeZoneDisplay<'a> {
-    pub offset: FixedOffset,
-    pub name: Option<&'a str>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimestampKind {
-    Normal,
-    LocalTimestamp,
-    NonlocalTimestamp,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimePrecision {
-    Second,
-    Millisecond,
-    Microsecond,
-    Nanosecond,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct DateTimeFormatInput<'a> {
-    pub datetime: NaiveDateTime,
-    pub timezone: Option<TimeZoneDisplay<'a>>,
-    pub zone_id: Option<&'a str>,
-    pub timestamp_kind: TimestampKind,
-    pub precision: TimePrecision,
-}
-
 impl DateTimeFormat {
     /// Formats `input` directly into any [`std::fmt::Write`] sink (including
     /// `arrow::array::StringBuilder` or a reusable `String`) with zero per-row heap allocations.
@@ -213,39 +177,6 @@ impl DateTimeFormat {
         let mut output = String::with_capacity(32);
         self.write_into(input, &mut output)?;
         Ok(output)
-    }
-
-    /// Thin `NaiveDateTime` adapter retained until `M6` migrates `to_csv`/`to_json`/`to_xml`.
-    pub fn format(&self, input: DateTimeFormatInput<'_>) -> Result<String> {
-        let dt = input.datetime;
-        let civil = WideCivilDateTime {
-            year: i64::from(dt.year()),
-            month: dt.month() as u8,
-            day: dt.day() as u8,
-            hour: dt.hour() as u8,
-            minute: dt.minute() as u8,
-            second: dt.second() as u8,
-            nanosecond: dt.nanosecond(),
-        };
-        let timezone = input.timezone.map(|tz| {
-            let offset_secs = tz.offset.local_minus_utc();
-            let raw_id = input.zone_id.or(tz.name).unwrap_or("UTC");
-            let parsed_zone =
-                SparkTimeZone::parse(raw_id).unwrap_or(SparkTimeZone::FixedOffset(offset_secs));
-            let local_secs = dt.and_utc().timestamp();
-            let utc_secs = local_secs.saturating_sub(i64::from(offset_secs));
-            WideTimeZoneDisplay::from_utc_ticks(
-                parsed_zone,
-                raw_id,
-                utc_secs,
-                TimeUnit::Second,
-                offset_secs,
-            )
-        });
-        self.format_wide(WideDateTimeFormatInput {
-            datetime: civil,
-            timezone,
-        })
     }
 }
 

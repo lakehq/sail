@@ -46,6 +46,7 @@ pub struct Date {
     ansi_mode: bool,
     force_nullable: bool,
     null_on_overflow: bool,
+    structured_mode: bool,
 }
 
 impl Date {
@@ -71,6 +72,7 @@ impl Date {
             ansi_mode,
             force_nullable,
             null_on_overflow,
+            structured_mode: false,
         }
     }
 
@@ -86,6 +88,11 @@ impl Date {
 
     pub fn with_null_on_overflow(mut self, null_on_overflow: bool) -> Self {
         self.null_on_overflow = null_on_overflow;
+        self
+    }
+
+    pub fn with_structured_mode(mut self, structured_mode: bool) -> Self {
+        self.structured_mode = structured_mode;
         self
     }
 
@@ -113,6 +120,10 @@ impl Date {
         self.null_on_overflow
     }
 
+    pub fn structured_mode(&self) -> bool {
+        self.structured_mode
+    }
+
     pub fn null_on_error(&self) -> bool {
         self.is_try || !self.ansi_mode
     }
@@ -130,11 +141,24 @@ impl Date {
     }
 
     pub fn string_to_date32(value: &str, is_try: bool) -> Result<Option<i32>> {
+        Self::string_to_date32_with_mode(value, is_try, false)
+    }
+
+    fn string_to_date32_with_mode(
+        value: &str,
+        is_try: bool,
+        structured_mode: bool,
+    ) -> Result<Option<i32>> {
         if let Some(days) = parse_date_string(value) {
             return Ok(Some(days));
         }
         if is_try {
             return Ok(None);
+        }
+        if structured_mode {
+            return Err(exec_datafusion_err!(
+                "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed as DATE"
+            ));
         }
         let sql_value = value.replace('\\', "\\\\").replace('\'', "\\'");
         Err(exec_datafusion_err!(
@@ -395,7 +419,8 @@ impl ScalarUDFImpl for Date {
     }
 
     fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
-        if let [arg] = args
+        if !self.structured_mode
+            && let [arg] = args
             && let Ok(Some(s)) = scalar_string_value(arg)
             && parse_special_datetime_kind(s).is_some()
         {
@@ -413,7 +438,8 @@ impl ScalarUDFImpl for Date {
 
         if args.len() == 1 {
             let arg = args.one()?;
-            if let Expr::Literal(ref sv, _) = arg
+            if !self.structured_mode
+                && let Expr::Literal(ref sv, _) = arg
                 && let Ok(Some(s)) = scalar_string_value(sv)
                 && let Some(days) = evaluate_special_date(s, &spark_tz, now_utc_micros)
             {
@@ -605,7 +631,10 @@ impl ScalarUDFImpl for Date {
                         nulls.append_null();
                         continue;
                     };
-                    if all_scalar && parse_special_datetime_kind(s).is_some() {
+                    if !self.structured_mode
+                        && all_scalar
+                        && parse_special_datetime_kind(s).is_some()
+                    {
                         let (tz, now_us) = match &special_ctx {
                             Some(ctx) => ctx,
                             None => {
@@ -624,7 +653,7 @@ impl ScalarUDFImpl for Date {
                             continue;
                         }
                     }
-                    match Self::string_to_date32(s, safe)? {
+                    match Self::string_to_date32_with_mode(s, safe, self.structured_mode)? {
                         Some(d) => {
                             values.push(d);
                             nulls.append_non_null();
@@ -714,6 +743,7 @@ impl Date {
             force_nullable,
             self.null_on_overflow,
         )
+        .with_structured_mode(self.structured_mode)
     }
 }
 

@@ -1,26 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::*;
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::kernels::cast_utils::parse_decimal;
 use datafusion::arrow::datatypes::*;
-use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err, internal_err, plan_err};
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
+};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
 use datafusion_expr_common::signature::Volatility;
 use datafusion_functions::utils::make_scalar_function;
-use sail_common::spec::{self, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
-use sail_common_datafusion::utils::datetime::localize_with_fallback;
+use half::f16;
+use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::spec;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use super::reader;
-use crate::scalar::datetime::timestamp::TimestampParser;
-use crate::scalar::datetime::utils::format::{DateTimeFormat, ParsedDateTime};
-use crate::scalar::datetime::utils::parser::parse_timestamp_string;
+use crate::scalar::datetime::convert_tz::unpack_if_encoded;
+use crate::scalar::datetime::utils::exec::{
+    StringColumnAccessor, is_empty_or_any_all_null, scalar_string_value,
+};
+use crate::scalar::datetime::utils::format::DateTimeFormat;
+use crate::scalar::datetime::utils::structured::{
+    DATE_FORMAT_DEFAULT, date32_to_date64_millis, extract_map_row0_entries,
+    parse_structured_date32, parse_structured_time_nanos, parse_structured_timestamp,
+    scale_time_nanos_to_unit,
+};
+use crate::utils::nested::downcast_arg;
 
 #[cfg(test)]
 const DEFAULT_SESSION_TIMEZONE: &str = "UTC";
@@ -31,6 +43,7 @@ const DEFAULT_SESSION_TIMEZONE: &str = "UTC";
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct FromXml {
     session_timezone: Arc<str>,
+    timestamp_ntz: bool,
     signature: Signature,
 }
 
@@ -40,9 +53,19 @@ impl FromXml {
     pub fn new(session_timezone: Arc<str>) -> Self {
         Self {
             session_timezone,
+            timestamp_ntz: false,
             // Time-only timestamps use the current date in the effective time zone.
             signature: Signature::user_defined(Volatility::Stable),
         }
+    }
+
+    pub fn with_timestamp_ntz(mut self, timestamp_ntz: bool) -> Self {
+        self.timestamp_ntz = timestamp_ntz;
+        self
+    }
+
+    pub fn timestamp_ntz(&self) -> bool {
+        self.timestamp_ntz
     }
 
     pub fn session_timezone(&self) -> &str {
@@ -64,9 +87,11 @@ struct FromXmlOptions {
     exclude_attribute: bool,
     attribute_prefix: String,
     value_tag: String,
+    timezone: SparkTimeZone,
     timestamp_ltz_format: Option<DateTimeFormat>,
     timestamp_ntz_format: Option<DateTimeFormat>,
-    date_format: DateTimeFormat,
+    date_format: Option<DateTimeFormat>,
+    time_format: Option<DateTimeFormat>,
     mode: ParseMode,
 }
 
@@ -77,54 +102,72 @@ impl FromXmlOptions {
     const ATTRIBUTE_PREFIX_DEFAULT: &'static str = "_";
     const VALUE_TAG_OPTION: &'static str = "valueTag";
     const VALUE_TAG_DEFAULT: &'static str = "_VALUE";
+    const TIMEZONE_OPTION: &'static str = "timeZone";
     const TIMESTAMP_FORMAT_OPTION: &'static str = "timestampFormat";
     const TIMESTAMP_NTZ_FORMAT_OPTION: &'static str = "timestampNTZFormat";
     const DATE_FORMAT_OPTION: &'static str = "dateFormat";
+    const TIME_FORMAT_OPTION: &'static str = "timeFormat";
+    const PREFER_DATE_OPTION: &'static str = "preferDate";
     const MODE_OPTION: &'static str = "mode";
-    const DATE_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd";
 
-    fn from_map(map: &MapArray) -> Result<Self> {
-        let null_value = find_key_value(map, Self::NULL_VALUE_OPTION);
-        let ignore_surrounding_spaces =
-            match find_key_value(map, Self::IGNORE_SURROUNDING_SPACES_OPTION)
-                .as_deref()
-                .map(str::to_ascii_lowercase)
-                .as_deref()
-            {
-                None | Some("true") => true,
-                Some("false") => false,
-                _ => return plan_err!("`ignoreSurroundingSpaces` must be true or false"),
-            };
-        let attribute_prefix = find_key_value(map, Self::ATTRIBUTE_PREFIX_OPTION)
-            .unwrap_or_else(|| Self::ATTRIBUTE_PREFIX_DEFAULT.to_string());
-        let value_tag = find_key_value(map, Self::VALUE_TAG_OPTION)
-            .unwrap_or_else(|| Self::VALUE_TAG_DEFAULT.to_string());
+    fn new(map: Option<&MapArray>, session_timezone: &str) -> Result<Self> {
+        let mut options_map: BTreeMap<String, Option<String>> = BTreeMap::new();
+        if let Some(m) = map
+            && let Some(entries) = extract_map_row0_entries(m)?
+        {
+            for (k, v) in entries {
+                if let Some(key) = k {
+                    options_map.insert(key.to_ascii_lowercase(), v);
+                }
+            }
+        }
+        let option = |key: &str| -> Option<&str> {
+            options_map
+                .get(&key.to_ascii_lowercase())
+                .and_then(Option::as_deref)
+        };
+        let boolean_opt = |key: &str, default: bool| -> Result<bool> {
+            match option(key).map(str::to_ascii_lowercase).as_deref() {
+                None => Ok(default),
+                Some("true") => Ok(true),
+                Some("false") => Ok(false),
+                _ => plan_err!("`{key}` must be true or false"),
+            }
+        };
+
+        let null_value = option(Self::NULL_VALUE_OPTION).map(str::to_string);
+        let ignore_surrounding_spaces = boolean_opt(Self::IGNORE_SURROUNDING_SPACES_OPTION, true)?;
+        let attribute_prefix = option(Self::ATTRIBUTE_PREFIX_OPTION)
+            .unwrap_or(Self::ATTRIBUTE_PREFIX_DEFAULT)
+            .to_string();
+        let value_tag = option(Self::VALUE_TAG_OPTION)
+            .unwrap_or(Self::VALUE_TAG_DEFAULT)
+            .to_string();
         if value_tag.is_empty() {
             return plan_err!("`valueTag` must not be empty");
         }
         if value_tag == attribute_prefix {
             return plan_err!("`valueTag` and `attributePrefix` must not be equal");
         }
-        let timestamp_ltz_format = find_key_value(map, Self::TIMESTAMP_FORMAT_OPTION)
-            .as_deref()
+        let tz_name = option(Self::TIMEZONE_OPTION).unwrap_or(session_timezone);
+        let timezone = SparkTimeZone::parse(tz_name).map_err(|e| exec_datafusion_err!("{e}"))?;
+        let timestamp_ltz_format = option(Self::TIMESTAMP_FORMAT_OPTION)
             .map(DateTimeFormat::for_parsing)
             .transpose()?;
-        let timestamp_ntz_format = find_key_value(map, Self::TIMESTAMP_NTZ_FORMAT_OPTION)
-            .as_deref()
+        let timestamp_ntz_format = option(Self::TIMESTAMP_NTZ_FORMAT_OPTION)
             .map(DateTimeFormat::for_parsing)
             .transpose()?;
-        let date_format = find_key_value(map, Self::DATE_FORMAT_OPTION)
-            .as_deref()
-            .map(DateTimeFormat::for_parsing)
-            .transpose()?
-            .unwrap_or_else(|| {
-                #[expect(clippy::expect_used)]
-                DateTimeFormat::for_parsing(Self::DATE_FORMAT_DEFAULT)
-                    .expect("default date format should be valid")
-            });
-        let mode = match find_key_value(map, Self::MODE_OPTION)
-            .as_deref()
-            .map(|s| s.to_ascii_uppercase())
+        let prefer_date = boolean_opt(Self::PREFER_DATE_OPTION, true)?;
+        let date_format = match option(Self::DATE_FORMAT_OPTION) {
+            Some(fmt) => Some(DateTimeFormat::for_parsing(fmt)?),
+            None if prefer_date => Some(DateTimeFormat::for_parsing(DATE_FORMAT_DEFAULT)?),
+            None => None,
+        };
+        let time_format = option(Self::TIME_FORMAT_OPTION)
+            .map(DateTimeFormat::for_time_parsing)
+            .transpose()?;
+        let mode = match option(Self::MODE_OPTION)
+            .map(str::to_ascii_uppercase)
             .as_deref()
         {
             None | Some("PERMISSIVE") => ParseMode::Permissive,
@@ -136,64 +179,17 @@ impl FromXmlOptions {
         Ok(Self {
             null_value,
             ignore_surrounding_spaces,
-            ignore_namespace: boolean_option(map, "ignoreNamespace", false)?,
-            exclude_attribute: boolean_option(map, "excludeAttribute", false)?,
+            ignore_namespace: boolean_opt("ignoreNamespace", false)?,
+            exclude_attribute: boolean_opt("excludeAttribute", false)?,
             attribute_prefix,
             value_tag,
+            timezone,
             timestamp_ltz_format,
             timestamp_ntz_format,
             date_format,
+            time_format,
             mode,
         })
-    }
-
-    fn parse_timestamp(
-        &self,
-        value: &str,
-        has_timezone: bool,
-        session_timezone: &str,
-    ) -> Result<i64> {
-        let format = if has_timezone {
-            &self.timestamp_ltz_format
-        } else {
-            &self.timestamp_ntz_format
-        };
-        if let Some(format) = format {
-            let parsed = format.parse_datetime_value(value)?;
-            return parsed_timestamp_to_micros(parsed, has_timezone, session_timezone);
-        }
-        let parser = if has_timezone {
-            TimestampParser::Ltz {
-                default_timezone: session_timezone.to_string(),
-            }
-        } else {
-            if parse_timestamp_string(value).is_some_and(|p| p.timezone.is_some()) {
-                return exec_err!("TIMESTAMP_NTZ XML values must not contain a time zone");
-            }
-            TimestampParser::Ntz
-        };
-        parser.parse_unformatted(value)
-    }
-}
-
-impl Default for FromXmlOptions {
-    fn default() -> Self {
-        Self {
-            null_value: None,
-            ignore_surrounding_spaces: true,
-            ignore_namespace: false,
-            exclude_attribute: false,
-            attribute_prefix: Self::ATTRIBUTE_PREFIX_DEFAULT.to_string(),
-            value_tag: Self::VALUE_TAG_DEFAULT.to_string(),
-            timestamp_ltz_format: None,
-            timestamp_ntz_format: None,
-            date_format: {
-                #[expect(clippy::expect_used)]
-                DateTimeFormat::for_parsing(Self::DATE_FORMAT_DEFAULT)
-                    .expect("default date format should be valid")
-            },
-            mode: ParseMode::Permissive,
-        }
     }
 }
 
@@ -215,34 +211,73 @@ impl ScalarUDFImpl for FromXml {
     /// Spark: `XmlToStructs.nullable = true`, unconditional.
     /// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/xmlExpressions.scala#L70>
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let schema_str = match args.scalar_arguments.get(1) {
-            Some(Some(
-                ScalarValue::Utf8(Some(s))
-                | ScalarValue::LargeUtf8(Some(s))
-                | ScalarValue::Utf8View(Some(s)),
-            )) => s.as_str(),
-            _ => {
+        let schema_str = match args.scalar_arguments.get(1).and_then(|opt| opt.as_ref()) {
+            Some(scalar) => match scalar_string_value(scalar).ok().flatten() {
+                Some(s) => s,
+                None => {
+                    return plan_err!(
+                        "`{}` requires the schema argument to be a string literal",
+                        Self::FROM_XML_NAME
+                    );
+                }
+            },
+            None => {
                 return plan_err!(
                     "`{}` requires the schema argument to be a string literal",
                     Self::FROM_XML_NAME
                 );
             }
         };
-        let dt = parse_xml_schema(schema_str, &self.session_timezone)?;
+        let dt = parse_xml_schema(schema_str, &self.session_timezone, self.timestamp_ntz)?;
         Ok(Arc::new(Field::new(self.name(), dt, true)))
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        let is_str_or_null = |dt: &DataType| {
+            let leaf = unwrap_dictionary_and_ree(dt);
+            leaf.is_string() || leaf.is_null()
+        };
+        let is_str = |dt: &DataType| unwrap_dictionary_and_ree(dt).is_string();
         match arg_types {
-            [
-                DataType::Null | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
-                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
-            ] => Ok(vec![DataType::Utf8, DataType::Utf8]),
-            [
-                DataType::Null | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
-                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
-                DataType::Map(_, _),
-            ] => Ok(vec![DataType::Utf8, DataType::Utf8, arg_types[2].clone()]),
+            [xml_dt, schema_dt] if is_str_or_null(xml_dt) && is_str(schema_dt) => {
+                Ok(vec![DataType::Utf8, DataType::Utf8])
+            }
+            [xml_dt, schema_dt, opts_dt]
+                if is_str_or_null(xml_dt)
+                    && is_str(schema_dt)
+                    && matches!(
+                        unwrap_dictionary_and_ree(opts_dt),
+                        DataType::Map(_, _) | DataType::Null
+                    ) =>
+            {
+                let coerced_opts = if unwrap_dictionary_and_ree(opts_dt).is_null() {
+                    DataType::Map(
+                        Arc::new(Field::new(
+                            "entries",
+                            DataType::Struct(
+                                vec![
+                                    Field::new(
+                                        spec::SAIL_MAP_KEY_FIELD_NAME,
+                                        DataType::Utf8,
+                                        false,
+                                    ),
+                                    Field::new(
+                                        spec::SAIL_MAP_VALUE_FIELD_NAME,
+                                        DataType::Utf8,
+                                        true,
+                                    ),
+                                ]
+                                .into(),
+                            ),
+                            false,
+                        )),
+                        false,
+                    )
+                } else {
+                    unwrap_dictionary_and_ree(opts_dt).clone()
+                };
+                Ok(vec![DataType::Utf8, DataType::Utf8, coerced_opts])
+            }
             _ => plan_err!(
                 "`{}` requires 2 or 3 arguments: xml STRING, schema STRING, options MAP (optional), got {:?}",
                 Self::FROM_XML_NAME,
@@ -252,17 +287,70 @@ impl ScalarUDFImpl for FromXml {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ScalarFunctionArgs {
+            args,
+            number_rows,
+            return_field,
+            ..
+        } = args;
+        let (Some(xml_arg), Some(_schema_arg)) = (args.first(), args.get(1)) else {
+            return exec_err!(
+                "`{}` requires 2 or 3 arguments, got {}",
+                Self::FROM_XML_NAME,
+                args.len()
+            );
+        };
+        if args.len() > 3 {
+            return exec_err!(
+                "`{}` requires 2 or 3 arguments, got {}",
+                Self::FROM_XML_NAME,
+                args.len()
+            );
+        }
+        if number_rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(
+                return_field.data_type(),
+            )));
+        }
+        if is_empty_or_any_all_null(number_rows, &[xml_arg]) {
+            let all_scalar = args
+                .iter()
+                .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
+            return if all_scalar {
+                Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(
+                    return_field.data_type(),
+                )?))
+            } else {
+                Ok(ColumnarValue::Array(new_null_array(
+                    return_field.data_type(),
+                    number_rows,
+                )))
+            };
+        }
         let session_timezone = self.session_timezone.to_string();
-        let ScalarFunctionArgs { args, .. } = args;
+        let timestamp_ntz = self.timestamp_ntz;
         make_scalar_function(
-            move |inner_args| spark_from_xml_inner(inner_args, session_timezone.as_str()),
+            move |inner_args| {
+                spark_from_xml_inner_with_tz(inner_args, session_timezone.as_str(), timestamp_ntz)
+            },
             vec![],
         )(&args)
     }
 }
 
-fn spark_from_xml_inner(args: &[ArrayRef], session_timezone: &str) -> Result<ArrayRef> {
-    if args.len() < 2 || args.len() > 3 {
+fn spark_from_xml_inner_with_tz(
+    args: &[ArrayRef],
+    session_timezone: &str,
+    timestamp_ntz: bool,
+) -> Result<ArrayRef> {
+    let (Some(xml_arg), Some(schema_arg)) = (args.first(), args.get(1)) else {
+        return exec_err!(
+            "`{}` requires 2 or 3 arguments, got {}",
+            FromXml::FROM_XML_NAME,
+            args.len()
+        );
+    };
+    if args.len() > 3 {
         return exec_err!(
             "`{}` requires 2 or 3 arguments, got {}",
             FromXml::FROM_XML_NAME,
@@ -270,38 +358,25 @@ fn spark_from_xml_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Arr
         );
     }
 
-    let xml_array = args[0]
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| {
-            DataFusionError::Internal("from_xml: expected StringArray for arg 0".to_string())
-        })?;
+    let xml_rows = StringColumnAccessor::try_from_array(xml_arg.as_ref())?;
+    let schema_col = StringColumnAccessor::try_from_array(schema_arg.as_ref())?;
 
-    let schema_array = args[1]
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| {
-            DataFusionError::Internal("from_xml: expected StringArray for arg 1".to_string())
-        })?;
-
-    if schema_array.is_empty() || schema_array.is_null(0) {
+    let Some(schema_str) = schema_col.value_at(0) else {
         return exec_err!(
             "`{}` requires a non-empty schema string",
             FromXml::FROM_XML_NAME
         );
-    }
-    let schema_str = schema_array.value(0);
-
-    let options = if let Some(opts) = args.get(2) {
-        let map = opts.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
-            DataFusionError::Internal("from_xml: expected MapArray for arg 2".to_string())
-        })?;
-        FromXmlOptions::from_map(map)?
-    } else {
-        FromXmlOptions::default()
     };
 
-    let schema_dt = parse_xml_schema(schema_str, session_timezone)?;
+    let unpacked_opts = args.get(2).map(unpack_if_encoded).transpose()?;
+    let map = match unpacked_opts.as_ref() {
+        Some(arr) if arr.data_type().is_null() => None,
+        Some(arr) => Some(downcast_arg!(arr, MapArray)),
+        None => None,
+    };
+    let options = FromXmlOptions::new(map, session_timezone)?;
+
+    let schema_dt = parse_xml_schema(schema_str, session_timezone, timestamp_ntz)?;
     let DataType::Struct(fields) = &schema_dt else {
         return exec_err!(
             "`{}` schema must resolve to a STRUCT type, got {:?}",
@@ -310,16 +385,15 @@ fn spark_from_xml_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Arr
         );
     };
 
-    let mut builder = create_struct_builder(fields, xml_array.len(), session_timezone)?;
+    let mut builder = create_struct_builder(fields, xml_rows.len())?;
 
-    for i in 0..xml_array.len() {
-        if xml_array.is_null(i) {
+    for i in 0..xml_rows.len() {
+        let Some(xml_str) = xml_rows.value_at(i) else {
             append_null_struct(&mut builder)?;
             continue;
-        }
+        };
 
-        let xml_str = xml_array.value(i);
-        match parse_xml_into_builder(xml_str, &mut builder, &options, session_timezone) {
+        match parse_xml_into_builder(xml_str, &mut builder, &options) {
             Ok(()) => {}
             Err(e) => {
                 if options.mode == ParseMode::FailFast {
@@ -333,17 +407,21 @@ fn spark_from_xml_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Arr
     finish_struct_builder(builder)
 }
 
-fn parse_xml_schema(schema: &str, session_timezone: &str) -> Result<DataType> {
+fn parse_xml_schema(schema: &str, session_timezone: &str, timestamp_ntz: bool) -> Result<DataType> {
     let schema = schema.trim();
     let data_type = sail_sql_analyzer::data_type::parse_schema(schema)
         .map_err(|e| DataFusionError::Plan(format!("Failed to parse schema '{schema}': {e}")))?;
-    resolve_arrow_data_type(&data_type, session_timezone)
+    resolve_arrow_data_type(&data_type, session_timezone, timestamp_ntz)
 }
 
-fn resolve_arrow_data_type(dt: &spec::DataType, session_timezone: &str) -> Result<DataType> {
+fn resolve_arrow_data_type(
+    dt: &spec::DataType,
+    session_timezone: &str,
+    timestamp_ntz: bool,
+) -> Result<DataType> {
     let resolver = sail_common_datafusion::data_type::DataTypeResolver {
         session_timezone: Arc::from(session_timezone),
-        default_timestamp_ltz: true,
+        default_timestamp_ltz: !timestamp_ntz,
         use_large_var_types: false,
     };
     let dt = match dt {
@@ -361,15 +439,50 @@ enum XmlFieldBuilder {
     Int16(Int16Builder),
     Int32(Int32Builder),
     Int64(Int64Builder),
+    UInt8(UInt8Builder),
+    UInt16(UInt16Builder),
+    UInt32(UInt32Builder),
+    UInt64(UInt64Builder),
+    Float16(Float16Builder),
     Float32(Float32Builder),
     Float64(Float64Builder),
+    Decimal32 {
+        builder: Decimal32Builder,
+        precision: u8,
+        scale: i8,
+    },
+    Decimal64 {
+        builder: Decimal64Builder,
+        precision: u8,
+        scale: i8,
+    },
     Decimal128 {
         builder: Decimal128Builder,
         precision: u8,
         scale: i8,
     },
+    Decimal256 {
+        builder: Decimal256Builder,
+        precision: u8,
+        scale: i8,
+    },
     String(StringBuilder),
+    LargeString(LargeStringBuilder),
+    StringView(StringViewBuilder),
     Date32(Date32Builder),
+    Date64(Date64Builder),
+    Time32Second(Time32SecondBuilder),
+    Time32Millisecond(Time32MillisecondBuilder),
+    Time64Microsecond(Time64MicrosecondBuilder),
+    Time64Nanosecond(Time64NanosecondBuilder),
+    TimestampSecond {
+        builder: TimestampSecondBuilder,
+        has_tz: bool,
+    },
+    TimestampMillisecond {
+        builder: TimestampMillisecondBuilder,
+        has_tz: bool,
+    },
     TimestampMicrosecond {
         builder: TimestampMicrosecondBuilder,
         has_tz: bool,
@@ -408,12 +521,7 @@ enum XmlFieldValue<'a> {
     Struct(Vec<Self>),
 }
 
-#[expect(clippy::only_used_in_recursion)]
-fn create_field_builder(
-    data_type: &DataType,
-    capacity: usize,
-    session_timezone: &str,
-) -> Result<XmlFieldBuilder> {
+fn create_field_builder(data_type: &DataType, capacity: usize) -> Result<XmlFieldBuilder> {
     match data_type {
         DataType::Boolean => Ok(XmlFieldBuilder::Boolean(BooleanBuilder::with_capacity(
             capacity,
@@ -428,12 +536,41 @@ fn create_field_builder(
         DataType::Int64 => Ok(XmlFieldBuilder::Int64(Int64Builder::with_capacity(
             capacity,
         ))),
+        DataType::UInt8 => Ok(XmlFieldBuilder::UInt8(UInt8Builder::with_capacity(
+            capacity,
+        ))),
+        DataType::UInt16 => Ok(XmlFieldBuilder::UInt16(UInt16Builder::with_capacity(
+            capacity,
+        ))),
+        DataType::UInt32 => Ok(XmlFieldBuilder::UInt32(UInt32Builder::with_capacity(
+            capacity,
+        ))),
+        DataType::UInt64 => Ok(XmlFieldBuilder::UInt64(UInt64Builder::with_capacity(
+            capacity,
+        ))),
+        DataType::Float16 => Ok(XmlFieldBuilder::Float16(Float16Builder::with_capacity(
+            capacity,
+        ))),
         DataType::Float32 => Ok(XmlFieldBuilder::Float32(Float32Builder::with_capacity(
             capacity,
         ))),
         DataType::Float64 => Ok(XmlFieldBuilder::Float64(Float64Builder::with_capacity(
             capacity,
         ))),
+        DataType::Decimal32(precision, scale) => Ok(XmlFieldBuilder::Decimal32 {
+            builder: Decimal32Builder::with_capacity(capacity)
+                .with_precision_and_scale(*precision, *scale)
+                .map_err(|e| DataFusionError::Internal(format!("Decimal32 builder error: {e}")))?,
+            precision: *precision,
+            scale: *scale,
+        }),
+        DataType::Decimal64(precision, scale) => Ok(XmlFieldBuilder::Decimal64 {
+            builder: Decimal64Builder::with_capacity(capacity)
+                .with_precision_and_scale(*precision, *scale)
+                .map_err(|e| DataFusionError::Internal(format!("Decimal64 builder error: {e}")))?,
+            precision: *precision,
+            scale: *scale,
+        }),
         DataType::Decimal128(precision, scale) => Ok(XmlFieldBuilder::Decimal128 {
             builder: Decimal128Builder::with_capacity(capacity)
                 .with_precision_and_scale(*precision, *scale)
@@ -441,13 +578,52 @@ fn create_field_builder(
             precision: *precision,
             scale: *scale,
         }),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(XmlFieldBuilder::String(
-            StringBuilder::with_capacity(capacity, capacity * 16),
+        DataType::Decimal256(precision, scale) => Ok(XmlFieldBuilder::Decimal256 {
+            builder: Decimal256Builder::with_capacity(capacity)
+                .with_precision_and_scale(*precision, *scale)
+                .map_err(|e| DataFusionError::Internal(format!("Decimal256 builder error: {e}")))?,
+            precision: *precision,
+            scale: *scale,
+        }),
+        DataType::Utf8 => Ok(XmlFieldBuilder::String(StringBuilder::with_capacity(
+            capacity,
+            capacity.saturating_mul(16),
+        ))),
+        DataType::LargeUtf8 => Ok(XmlFieldBuilder::LargeString(
+            LargeStringBuilder::with_capacity(capacity, capacity.saturating_mul(16)),
+        )),
+        DataType::Utf8View => Ok(XmlFieldBuilder::StringView(
+            StringViewBuilder::with_capacity(capacity),
         )),
         DataType::Date32 => Ok(XmlFieldBuilder::Date32(Date32Builder::with_capacity(
             capacity,
         ))),
+        DataType::Date64 => Ok(XmlFieldBuilder::Date64(Date64Builder::with_capacity(
+            capacity,
+        ))),
+        DataType::Time32(TimeUnit::Second) => Ok(XmlFieldBuilder::Time32Second(
+            Time32SecondBuilder::with_capacity(capacity),
+        )),
+        DataType::Time32(TimeUnit::Millisecond) => Ok(XmlFieldBuilder::Time32Millisecond(
+            Time32MillisecondBuilder::with_capacity(capacity),
+        )),
+        DataType::Time64(TimeUnit::Microsecond) => Ok(XmlFieldBuilder::Time64Microsecond(
+            Time64MicrosecondBuilder::with_capacity(capacity),
+        )),
+        DataType::Time64(TimeUnit::Nanosecond) => Ok(XmlFieldBuilder::Time64Nanosecond(
+            Time64NanosecondBuilder::with_capacity(capacity),
+        )),
         DataType::Timestamp(unit, tz) => match unit {
+            TimeUnit::Second => Ok(XmlFieldBuilder::TimestampSecond {
+                builder: TimestampSecondBuilder::with_capacity(capacity)
+                    .with_timezone_opt(tz.clone()),
+                has_tz: tz.is_some(),
+            }),
+            TimeUnit::Millisecond => Ok(XmlFieldBuilder::TimestampMillisecond {
+                builder: TimestampMillisecondBuilder::with_capacity(capacity)
+                    .with_timezone_opt(tz.clone()),
+                has_tz: tz.is_some(),
+            }),
             TimeUnit::Microsecond => Ok(XmlFieldBuilder::TimestampMicrosecond {
                 builder: TimestampMicrosecondBuilder::with_capacity(capacity)
                     .with_timezone_opt(tz.clone()),
@@ -458,14 +634,10 @@ fn create_field_builder(
                     .with_timezone_opt(tz.clone()),
                 has_tz: tz.is_some(),
             }),
-            other => Ok(XmlFieldBuilder::Unsupported {
-                data_type: DataType::Timestamp(*other, tz.clone()),
-                count: 0,
-            }),
         },
         DataType::List(item_field) => {
-            let values = create_field_builder(item_field.data_type(), capacity, session_timezone)?;
-            let mut offsets = Vec::with_capacity(capacity + 1);
+            let values = create_field_builder(item_field.data_type(), capacity)?;
+            let mut offsets = Vec::with_capacity(capacity.saturating_add(1));
             offsets.push(0_i32);
             Ok(XmlFieldBuilder::List {
                 field: item_field.clone(),
@@ -477,7 +649,7 @@ fn create_field_builder(
         DataType::Struct(fields) => {
             let children = fields
                 .iter()
-                .map(|f| create_field_builder(f.data_type(), capacity, session_timezone))
+                .map(|f| create_field_builder(f.data_type(), capacity))
                 .collect::<Result<Vec<_>>>()?;
             Ok(XmlFieldBuilder::Struct {
                 fields: fields.clone(),
@@ -492,14 +664,10 @@ fn create_field_builder(
     }
 }
 
-fn create_struct_builder(
-    fields: &Fields,
-    capacity: usize,
-    session_timezone: &str,
-) -> Result<TopLevelStructBuilder> {
+fn create_struct_builder(fields: &Fields, capacity: usize) -> Result<TopLevelStructBuilder> {
     let children = fields
         .iter()
-        .map(|f| create_field_builder(f.data_type(), capacity, session_timezone))
+        .map(|f| create_field_builder(f.data_type(), capacity))
         .collect::<Result<Vec<_>>>()?;
     Ok(TopLevelStructBuilder {
         fields: fields.clone(),
@@ -531,11 +699,28 @@ fn append_null_to_field(builder: &mut XmlFieldBuilder) -> Result<()> {
         XmlFieldBuilder::Int16(b) => b.append_null(),
         XmlFieldBuilder::Int32(b) => b.append_null(),
         XmlFieldBuilder::Int64(b) => b.append_null(),
+        XmlFieldBuilder::UInt8(b) => b.append_null(),
+        XmlFieldBuilder::UInt16(b) => b.append_null(),
+        XmlFieldBuilder::UInt32(b) => b.append_null(),
+        XmlFieldBuilder::UInt64(b) => b.append_null(),
+        XmlFieldBuilder::Float16(b) => b.append_null(),
         XmlFieldBuilder::Float32(b) => b.append_null(),
         XmlFieldBuilder::Float64(b) => b.append_null(),
+        XmlFieldBuilder::Decimal32 { builder: b, .. } => b.append_null(),
+        XmlFieldBuilder::Decimal64 { builder: b, .. } => b.append_null(),
         XmlFieldBuilder::Decimal128 { builder: b, .. } => b.append_null(),
+        XmlFieldBuilder::Decimal256 { builder: b, .. } => b.append_null(),
         XmlFieldBuilder::String(b) => b.append_null(),
+        XmlFieldBuilder::LargeString(b) => b.append_null(),
+        XmlFieldBuilder::StringView(b) => b.append_null(),
         XmlFieldBuilder::Date32(b) => b.append_null(),
+        XmlFieldBuilder::Date64(b) => b.append_null(),
+        XmlFieldBuilder::Time32Second(b) => b.append_null(),
+        XmlFieldBuilder::Time32Millisecond(b) => b.append_null(),
+        XmlFieldBuilder::Time64Microsecond(b) => b.append_null(),
+        XmlFieldBuilder::Time64Nanosecond(b) => b.append_null(),
+        XmlFieldBuilder::TimestampSecond { builder: b, .. } => b.append_null(),
+        XmlFieldBuilder::TimestampMillisecond { builder: b, .. } => b.append_null(),
         XmlFieldBuilder::TimestampMicrosecond { builder: b, .. } => b.append_null(),
         XmlFieldBuilder::TimestampNanosecond { builder: b, .. } => b.append_null(),
         XmlFieldBuilder::List { offsets, nulls, .. } => {
@@ -560,7 +745,6 @@ fn parse_xml_into_builder(
     xml: &str,
     builder: &mut TopLevelStructBuilder,
     options: &FromXmlOptions,
-    session_timezone: &str,
 ) -> Result<()> {
     let mut arena = xot::Xot::new();
     let doc_node = reader::parse(&mut arena, xml, reader::ParseMode::Struct)
@@ -575,7 +759,7 @@ fn parse_xml_into_builder(
     let values = read_xml_fields(xot, root, &builder.fields, &builder.children, options)?;
     builder.nulls.push(true);
     for (child, value) in builder.children.iter_mut().zip(values) {
-        append_xml_value(value, child, options, session_timezone)?;
+        append_xml_value(value, child, options)?;
     }
 
     Ok(())
@@ -634,9 +818,9 @@ fn read_xml_field<'a>(
     }
 
     let matches = child_elements_named(xot, parent, field_name, options);
-    if matches.is_empty() {
+    let Some(&last_match) = matches.last() else {
         return Ok(XmlFieldValue::Null);
-    }
+    };
 
     match builder {
         XmlFieldBuilder::List { values, .. } => matches
@@ -644,7 +828,7 @@ fn read_xml_field<'a>(
             .map(|node| read_xml_element(xot, node, values, options))
             .collect::<Result<Vec<_>>>()
             .map(XmlFieldValue::List),
-        _ => read_xml_element(xot, matches[matches.len() - 1], builder, options),
+        _ => read_xml_element(xot, last_match, builder, options),
     }
 }
 
@@ -658,7 +842,9 @@ fn read_xml_element<'a>(
         XmlFieldBuilder::Struct {
             fields, children, ..
         } => read_xml_fields(xot, node, fields, children, options).map(XmlFieldValue::Struct),
-        XmlFieldBuilder::String(_) => {
+        XmlFieldBuilder::String(_)
+        | XmlFieldBuilder::LargeString(_)
+        | XmlFieldBuilder::StringView(_) => {
             element_markup(xot, node).map(|text| XmlFieldValue::Text(Cow::Owned(text)))
         }
         XmlFieldBuilder::List { .. } | XmlFieldBuilder::Unsupported { .. } => {
@@ -672,12 +858,11 @@ fn append_xml_value(
     value: XmlFieldValue<'_>,
     builder: &mut XmlFieldBuilder,
     options: &FromXmlOptions,
-    session_timezone: &str,
 ) -> Result<()> {
     match (value, builder) {
         (XmlFieldValue::Null, builder) => append_null_to_field(builder)?,
         (XmlFieldValue::Text(text), builder) => {
-            append_text(Some(&text), builder, options, session_timezone)?;
+            append_text(Some(&text), builder, options)?;
         }
         (
             XmlFieldValue::List(items),
@@ -688,9 +873,20 @@ fn append_xml_value(
                 ..
             },
         ) => {
-            let end = offsets.last().copied().unwrap_or(0) + items.len() as i32;
+            let item_len = i32::try_from(items.len()).map_err(|_| {
+                exec_datafusion_err!(
+                    "from_xml: list length {} overflows i32 offsets",
+                    items.len()
+                )
+            })?;
+            let end = offsets
+                .last()
+                .copied()
+                .unwrap_or(0)
+                .checked_add(item_len)
+                .ok_or_else(|| exec_datafusion_err!("from_xml: list offset overflow"))?;
             for item in items {
-                append_xml_value(item, values, options, session_timezone)?;
+                append_xml_value(item, values, options)?;
             }
             offsets.push(end);
             nulls.push(true);
@@ -703,7 +899,7 @@ fn append_xml_value(
         ) => {
             nulls.push(true);
             for (child, field) in children.iter_mut().zip(fields) {
-                append_xml_value(field, child, options, session_timezone)?;
+                append_xml_value(field, child, options)?;
             }
         }
         _ => return internal_err!("from_xml: field value does not match its builder"),
@@ -715,7 +911,6 @@ fn append_text(
     text: Option<&str>,
     builder: &mut XmlFieldBuilder,
     options: &FromXmlOptions,
-    session_timezone: &str,
 ) -> Result<()> {
     let raw = match text {
         None => return append_null_to_field(builder),
@@ -751,7 +946,47 @@ fn append_text(
             Ok(v) => b.append_value(v),
             Err(_) => b.append_null(),
         },
+        XmlFieldBuilder::UInt8(b) => match raw.parse::<u8>() {
+            Ok(v) => b.append_value(v),
+            Err(_) => b.append_null(),
+        },
+        XmlFieldBuilder::UInt16(b) => match raw.parse::<u16>() {
+            Ok(v) => b.append_value(v),
+            Err(_) => b.append_null(),
+        },
+        XmlFieldBuilder::UInt32(b) => match raw.parse::<u32>() {
+            Ok(v) => b.append_value(v),
+            Err(_) => b.append_null(),
+        },
+        XmlFieldBuilder::UInt64(b) => match raw.parse::<u64>() {
+            Ok(v) => b.append_value(v),
+            Err(_) => b.append_null(),
+        },
+        XmlFieldBuilder::Float16(b) => match raw.parse::<f32>() {
+            Ok(v) => b.append_value(f16::from_f32(v)),
+            Err(_) => b.append_null(),
+        },
         XmlFieldBuilder::Float32(b) => match raw.parse::<f32>() {
+            Ok(v) => b.append_value(v),
+            Err(_) => b.append_null(),
+        },
+        XmlFieldBuilder::Float64(b) => match raw.parse::<f64>() {
+            Ok(v) => b.append_value(v),
+            Err(_) => b.append_null(),
+        },
+        XmlFieldBuilder::Decimal32 {
+            builder: b,
+            precision,
+            scale,
+        } => match parse_decimal::<Decimal32Type>(&raw.replace(',', ""), *precision, *scale) {
+            Ok(v) => b.append_value(v),
+            Err(_) => b.append_null(),
+        },
+        XmlFieldBuilder::Decimal64 {
+            builder: b,
+            precision,
+            scale,
+        } => match parse_decimal::<Decimal64Type>(&raw.replace(',', ""), *precision, *scale) {
             Ok(v) => b.append_value(v),
             Err(_) => b.append_null(),
         },
@@ -763,25 +998,133 @@ fn append_text(
             Some(v) => b.append_value(v),
             None => b.append_null(),
         },
-        XmlFieldBuilder::Float64(b) => match raw.parse::<f64>() {
+        XmlFieldBuilder::Decimal256 {
+            builder: b,
+            precision,
+            scale,
+        } => match parse_decimal::<Decimal256Type>(&raw.replace(',', ""), *precision, *scale) {
             Ok(v) => b.append_value(v),
             Err(_) => b.append_null(),
         },
-
         XmlFieldBuilder::String(b) => b.append_value(raw),
-        XmlFieldBuilder::Date32(b) => match options.date_format.parse_date_value(raw) {
-            Ok(d) => b.append_value(Date32Type::from_naive_date(d)),
-            Err(_) => b.append_null(),
-        },
+        XmlFieldBuilder::LargeString(b) => b.append_value(raw),
+        XmlFieldBuilder::StringView(b) => b.append_value(raw),
+        XmlFieldBuilder::Date32(b) => {
+            match parse_structured_date32(
+                raw,
+                options.date_format.as_ref(),
+                Some(&options.timezone),
+            ) {
+                Ok(days) => b.append_value(days),
+                Err(_) => b.append_null(),
+            }
+        }
+        XmlFieldBuilder::Date64(b) => {
+            match parse_structured_date32(
+                raw,
+                options.date_format.as_ref(),
+                Some(&options.timezone),
+            )
+            .and_then(date32_to_date64_millis)
+            {
+                Ok(millis) => b.append_value(millis),
+                Err(_) => b.append_null(),
+            }
+        }
+        XmlFieldBuilder::Time32Second(b) => {
+            match parse_structured_time_nanos(raw, options.time_format.as_ref())
+                .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Second))
+                .ok()
+                .and_then(|s| i32::try_from(s).ok())
+            {
+                Some(v) => b.append_value(v),
+                None => b.append_null(),
+            }
+        }
+        XmlFieldBuilder::Time32Millisecond(b) => {
+            match parse_structured_time_nanos(raw, options.time_format.as_ref())
+                .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Millisecond))
+                .ok()
+                .and_then(|ms| i32::try_from(ms).ok())
+            {
+                Some(v) => b.append_value(v),
+                None => b.append_null(),
+            }
+        }
+        XmlFieldBuilder::Time64Microsecond(b) => {
+            match parse_structured_time_nanos(raw, options.time_format.as_ref())
+                .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Microsecond))
+            {
+                Ok(us) => b.append_value(us),
+                Err(_) => b.append_null(),
+            }
+        }
+        XmlFieldBuilder::Time64Nanosecond(b) => {
+            match parse_structured_time_nanos(raw, options.time_format.as_ref()) {
+                Ok(ns) => b.append_value(ns),
+                Err(_) => b.append_null(),
+            }
+        }
+        XmlFieldBuilder::TimestampSecond { builder: b, has_tz } => {
+            let fmt = if *has_tz {
+                options.timestamp_ltz_format.as_ref()
+            } else {
+                options.timestamp_ntz_format.as_ref()
+            };
+            match parse_structured_timestamp(raw, TimeUnit::Second, *has_tz, fmt, &options.timezone)
+            {
+                Ok(secs) => b.append_value(secs),
+                Err(_) => b.append_null(),
+            }
+        }
+        XmlFieldBuilder::TimestampMillisecond { builder: b, has_tz } => {
+            let fmt = if *has_tz {
+                options.timestamp_ltz_format.as_ref()
+            } else {
+                options.timestamp_ntz_format.as_ref()
+            };
+            match parse_structured_timestamp(
+                raw,
+                TimeUnit::Millisecond,
+                *has_tz,
+                fmt,
+                &options.timezone,
+            ) {
+                Ok(millis) => b.append_value(millis),
+                Err(_) => b.append_null(),
+            }
+        }
         XmlFieldBuilder::TimestampMicrosecond { builder: b, has_tz } => {
-            match options.parse_timestamp(raw, *has_tz, session_timezone) {
+            let fmt = if *has_tz {
+                options.timestamp_ltz_format.as_ref()
+            } else {
+                options.timestamp_ntz_format.as_ref()
+            };
+            match parse_structured_timestamp(
+                raw,
+                TimeUnit::Microsecond,
+                *has_tz,
+                fmt,
+                &options.timezone,
+            ) {
                 Ok(micros) => b.append_value(micros),
                 Err(_) => b.append_null(),
             }
         }
         XmlFieldBuilder::TimestampNanosecond { builder: b, has_tz } => {
-            match options.parse_timestamp(raw, *has_tz, session_timezone) {
-                Ok(micros) => b.append_value(micros * 1_000),
+            let fmt = if *has_tz {
+                options.timestamp_ltz_format.as_ref()
+            } else {
+                options.timestamp_ntz_format.as_ref()
+            };
+            match parse_structured_timestamp(
+                raw,
+                TimeUnit::Nanosecond,
+                *has_tz,
+                fmt,
+                &options.timezone,
+            ) {
+                Ok(nanos) => b.append_value(nanos),
                 Err(_) => b.append_null(),
             }
         }
@@ -791,31 +1134,6 @@ fn append_text(
         XmlFieldBuilder::Unsupported { count, .. } => *count += 1,
     }
     Ok(())
-}
-
-fn parsed_timestamp_to_micros(
-    parsed: ParsedDateTime,
-    has_timezone: bool,
-    session_timezone: &str,
-) -> Result<i64> {
-    if !has_timezone {
-        return Ok(parsed.datetime.and_utc().timestamp_micros());
-    }
-
-    if let Some(offset) = parsed.offset {
-        return parsed
-            .datetime
-            .and_local_timezone(offset)
-            .single()
-            .map(|datetime| datetime.to_utc().timestamp_micros())
-            .ok_or_else(|| DataFusionError::Execution("cannot apply parsed offset".to_string()));
-    }
-
-    let timezone_name = parsed.timezone.as_deref().unwrap_or(session_timezone);
-    let timezone: Tz = timezone_name.parse().map_err(|e| {
-        DataFusionError::Execution(format!("Invalid timezone '{timezone_name}': {e}"))
-    })?;
-    Ok(localize_with_fallback(&timezone, &parsed.datetime)?.timestamp_micros())
 }
 
 fn parse_decimal128(raw: &str, precision: u8, scale: i8) -> Option<i128> {
@@ -886,19 +1204,6 @@ fn field_name<'a>(name: &'a str, options: &FromXmlOptions) -> &'a str {
     }
 }
 
-fn boolean_option(map: &MapArray, key: &str, default: bool) -> Result<bool> {
-    match find_key_value(map, key)
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None => Ok(default),
-        Some("true") => Ok(true),
-        Some("false") => Ok(false),
-        _ => plan_err!("`{key}` must be true or false"),
-    }
-}
-
 // StAX returns the inner markup for STRING fields, with expanded empty tags and
 // decoded text and attributes. Keep lexical names even with ignoreNamespace.
 fn element_markup(xot: &xot::Xot, node: xot::Node) -> Result<String> {
@@ -935,31 +1240,6 @@ fn element_markup(xot: &xot::Xot, node: xot::Node) -> Result<String> {
     String::from_utf8(writer.into_inner()).map_err(|e| DataFusionError::Execution(e.to_string()))
 }
 
-fn find_key_value(map: &MapArray, key: &str) -> Option<String> {
-    if map.is_empty() {
-        return None;
-    }
-    let entries = map.value(0);
-    let keys = entries
-        .column_by_name(SAIL_MAP_KEY_FIELD_NAME)?
-        .as_any()
-        .downcast_ref::<StringArray>()?;
-    let values = entries
-        .column_by_name(SAIL_MAP_VALUE_FIELD_NAME)?
-        .as_any()
-        .downcast_ref::<StringArray>()?;
-    for i in 0..keys.len() {
-        if !keys.is_null(i) && keys.value(i).eq_ignore_ascii_case(key) {
-            return if values.is_null(i) {
-                None
-            } else {
-                Some(values.value(i).to_string())
-            };
-        }
-    }
-    None
-}
-
 fn finish_field_builder(builder: XmlFieldBuilder) -> Result<ArrayRef> {
     match builder {
         XmlFieldBuilder::Boolean(mut b) => Ok(Arc::new(b.finish())),
@@ -967,11 +1247,28 @@ fn finish_field_builder(builder: XmlFieldBuilder) -> Result<ArrayRef> {
         XmlFieldBuilder::Int16(mut b) => Ok(Arc::new(b.finish())),
         XmlFieldBuilder::Int32(mut b) => Ok(Arc::new(b.finish())),
         XmlFieldBuilder::Int64(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::UInt8(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::UInt16(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::UInt32(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::UInt64(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::Float16(mut b) => Ok(Arc::new(b.finish())),
         XmlFieldBuilder::Float32(mut b) => Ok(Arc::new(b.finish())),
         XmlFieldBuilder::Float64(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::Decimal32 { mut builder, .. } => Ok(Arc::new(builder.finish())),
+        XmlFieldBuilder::Decimal64 { mut builder, .. } => Ok(Arc::new(builder.finish())),
         XmlFieldBuilder::Decimal128 { mut builder, .. } => Ok(Arc::new(builder.finish())),
+        XmlFieldBuilder::Decimal256 { mut builder, .. } => Ok(Arc::new(builder.finish())),
         XmlFieldBuilder::String(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::LargeString(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::StringView(mut b) => Ok(Arc::new(b.finish())),
         XmlFieldBuilder::Date32(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::Date64(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::Time32Second(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::Time32Millisecond(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::Time64Microsecond(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::Time64Nanosecond(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::TimestampSecond { mut builder, .. } => Ok(Arc::new(builder.finish())),
+        XmlFieldBuilder::TimestampMillisecond { mut builder, .. } => Ok(Arc::new(builder.finish())),
         XmlFieldBuilder::TimestampMicrosecond { mut builder, .. } => Ok(Arc::new(builder.finish())),
         XmlFieldBuilder::TimestampNanosecond { mut builder, .. } => Ok(Arc::new(builder.finish())),
         XmlFieldBuilder::List {
@@ -1024,6 +1321,10 @@ fn finish_struct_builder(builder: TopLevelStructBuilder) -> Result<ArrayRef> {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn spark_from_xml_inner(args: &[ArrayRef], session_timezone: &str) -> Result<ArrayRef> {
+        spark_from_xml_inner_with_tz(args, session_timezone, false)
+    }
 
     fn run(xml: &str, schema: &str) -> Result<ArrayRef> {
         let xml_arr = Arc::new(StringArray::from(vec![Some(xml)])) as ArrayRef;

@@ -9,14 +9,27 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, NullBufferBuilder, StringArray, StructArray};
-use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use datafusion::arrow::array::{
+    Array, ArrayRef, Date32Builder, Date64Builder, NullBufferBuilder, StringArray, StructArray,
+    TimestampMicrosecondBuilder, TimestampMillisecondBuilder, TimestampNanosecondBuilder,
+    TimestampSecondBuilder,
+};
+use datafusion::arrow::datatypes::{
+    DataType as ArrowDataType, FieldRef, SchemaRef as ArrowSchemaRef, TimeUnit as ArrowTimeUnit,
+};
+use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::json::ReaderBuilder as JsonReaderBuilder;
+use datafusion::arrow::json::reader::{
+    ArrayDecoder, DecoderContext, DecoderFactory, Tape, TapeElement,
+};
 use datafusion::arrow::record_batch::RecordBatch;
+use sail_common::datetime::parse::parse_date_string;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use crate::conversion::scalar::parse_delta_timestamp_ticks;
 use crate::spec::error::DeltaError as DeltaTableError;
 use crate::spec::fields::{
     STATS_FIELD_MAX_VALUES, STATS_FIELD_MIN_VALUES, STATS_FIELD_NULL_COUNT,
@@ -876,6 +889,135 @@ pub fn is_skipping_eligible_parquet_column(
     )
 }
 
+#[derive(Debug)]
+struct DeltaStatsTemporalDecoderFactory;
+
+impl DecoderFactory for DeltaStatsTemporalDecoderFactory {
+    fn make_default_decoder(
+        &self,
+        _ctx: &DecoderContext,
+        field: &FieldRef,
+        _is_nullable: bool,
+    ) -> Result<Option<Box<dyn ArrayDecoder>>, ArrowError> {
+        match field.data_type() {
+            ArrowDataType::Date32 => Ok(Some(Box::new(DeltaStatsDate32Decoder))),
+            ArrowDataType::Date64 => Ok(Some(Box::new(DeltaStatsDate64Decoder))),
+            ArrowDataType::Timestamp(unit, tz) => Ok(Some(Box::new(DeltaStatsTimestampDecoder {
+                unit: *unit,
+                timezone: tz.clone(),
+            }))),
+            _ => Ok(None),
+        }
+    }
+}
+
+struct DeltaStatsDate32Decoder;
+
+impl ArrayDecoder for DeltaStatsDate32Decoder {
+    fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
+        let mut builder = Date32Builder::with_capacity(pos.len());
+        for &p in pos {
+            match tape.get(p) {
+                TapeElement::Null => builder.append_null(),
+                TapeElement::String(idx) => {
+                    let s = tape.get_string(idx);
+                    let days = parse_date_string(s).ok_or_else(|| {
+                        ArrowError::JsonError(format!("failed to parse \"{s}\" as Date32"))
+                    })?;
+                    builder.append_value(days);
+                }
+                _ => {
+                    return Err(ArrowError::JsonError(
+                        "expected string or null for Date32 statistic".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(Arc::new(builder.finish()))
+    }
+}
+
+struct DeltaStatsDate64Decoder;
+
+impl ArrayDecoder for DeltaStatsDate64Decoder {
+    fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
+        let mut builder = Date64Builder::with_capacity(pos.len());
+        for &p in pos {
+            match tape.get(p) {
+                TapeElement::Null => builder.append_null(),
+                TapeElement::String(idx) => {
+                    let s = tape.get_string(idx);
+                    let millis = parse_date_string(s)
+                        .and_then(|d| i64::from(d).checked_mul(86_400_000))
+                        .ok_or_else(|| {
+                            ArrowError::JsonError(format!("failed to parse \"{s}\" as Date64"))
+                        })?;
+                    builder.append_value(millis);
+                }
+                _ => {
+                    return Err(ArrowError::JsonError(
+                        "expected string or null for Date64 statistic".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(Arc::new(builder.finish()))
+    }
+}
+
+struct DeltaStatsTimestampDecoder {
+    unit: ArrowTimeUnit,
+    timezone: Option<Arc<str>>,
+}
+
+impl ArrayDecoder for DeltaStatsTimestampDecoder {
+    fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
+        let is_ltz = self.timezone.is_some();
+        let default_tz = SparkTimeZone::FixedOffset(0);
+        let mut values = Vec::with_capacity(pos.len());
+        for &p in pos {
+            match tape.get(p) {
+                TapeElement::Null => values.push(None),
+                TapeElement::String(idx) => {
+                    let s = tape.get_string(idx);
+                    let ticks = parse_delta_timestamp_ticks(s, self.unit, is_ltz, &default_tz)
+                        .ok_or_else(|| {
+                            ArrowError::JsonError(format!(
+                                "failed to parse \"{s}\" as Timestamp({:?}, {:?})",
+                                self.unit, self.timezone
+                            ))
+                        })?;
+                    values.push(Some(ticks));
+                }
+                _ => {
+                    return Err(ArrowError::JsonError(
+                        "expected string or null for Timestamp statistic".to_string(),
+                    ));
+                }
+            }
+        }
+
+        macro_rules! build_ts {
+            ($builder_ty:ty) => {{
+                let mut builder = <$builder_ty>::with_capacity(values.len());
+                for v in values {
+                    builder.append_option(v);
+                }
+                Ok(Arc::new(
+                    builder.finish().with_timezone_opt(self.timezone.clone()),
+                ))
+            }};
+        }
+
+        match self.unit {
+            ArrowTimeUnit::Second => build_ts!(TimestampSecondBuilder),
+            ArrowTimeUnit::Millisecond => build_ts!(TimestampMillisecondBuilder),
+            ArrowTimeUnit::Microsecond => build_ts!(TimestampMicrosecondBuilder),
+            ArrowTimeUnit::Nanosecond => build_ts!(TimestampNanosecondBuilder),
+        }
+    }
+}
+
 /// Parse a column of `stats` JSON strings into a typed [`StructArray`] that mirrors
 /// `target_schema`.
 ///
@@ -909,6 +1051,7 @@ pub(crate) fn parse_stats_json_array(
 
     let mut reader = JsonReaderBuilder::new(Arc::clone(target_schema))
         .with_batch_size(num_rows.max(1))
+        .with_decoder_factory(Arc::new(DeltaStatsTemporalDecoderFactory))
         .build(Cursor::new(json_lines))
         .map_err(DeltaTableError::generic_err)?;
     let parsed = match reader.next() {

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use datafusion_expr::{Expr, ScalarUDF, expr};
 use sail_function::scalar::csv::SchemaOfCsv;
 use sail_function::scalar::csv::from_csv::FromCSV;
 use sail_function::scalar::csv::to_csv::ToCsv;
 
+use crate::config::DefaultTimestampType;
 use crate::error::PlanResult;
 use crate::function::common::{ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput};
 
@@ -15,6 +18,10 @@ fn from_csv(
     }: ScalarFunctionInput,
 ) -> PlanResult<Expr> {
     let tz = function_context.plan_config.session_timezone.clone();
+    let timestamp_ntz = matches!(
+        function_context.plan_config.default_timestamp_type,
+        DefaultTimestampType::TimestampNtz
+    );
     // Try to constant-fold the schema argument (index 1) if it's not already a literal.
     // This handles cases like `from_csv(col, schema_of_csv(value))` where the schema
     // is a constant expression that can be evaluated at planning time.
@@ -24,8 +31,22 @@ fn from_csv(
     {
         *schema_arg = expr::Expr::Literal(scalar, None);
     }
-    let udf = ScalarUDF::from(FromCSV::new(tz));
+    let udf = ScalarUDF::from(FromCSV::new(tz).with_timestamp_ntz(timestamp_ntz));
     Ok(udf.call(arguments))
+}
+
+fn schema_of_csv(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let config = &input.function_context.plan_config;
+    let timestamp_ntz = matches!(
+        config.default_timestamp_type,
+        DefaultTimestampType::TimestampNtz
+    );
+    let udf = ScalarUDF::from(
+        SchemaOfCsv::new()
+            .with_session_timezone(Arc::clone(&config.session_timezone))
+            .with_timestamp_ntz(timestamp_ntz),
+    );
+    Ok(udf.call(input.arguments))
 }
 
 fn to_csv(
@@ -45,7 +66,7 @@ fn to_csv(
 pub(super) fn list_built_in_csv_functions() -> Vec<(&'static str, ScalarFunction)> {
     vec![
         ("from_csv", F::custom(from_csv)),
-        ("schema_of_csv", F::udf(SchemaOfCsv::new())),
+        ("schema_of_csv", F::custom(schema_of_csv)),
         ("to_csv", F::custom(to_csv)),
     ]
 }

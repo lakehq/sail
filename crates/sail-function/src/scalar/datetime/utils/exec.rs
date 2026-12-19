@@ -169,7 +169,7 @@ pub(crate) enum DictKeyView<'a> {
 }
 
 impl<'a> DictKeyView<'a> {
-    fn try_new(array: &'a dyn Array, key_type: &DataType) -> Result<Self> {
+    pub(crate) fn try_new(array: &'a dyn Array, key_type: &DataType) -> Result<Self> {
         fn downcast<K: ArrowDictionaryKeyType>(array: &dyn Array) -> Result<&DictionaryArray<K>> {
             array
                 .as_any()
@@ -195,7 +195,7 @@ impl<'a> DictKeyView<'a> {
     }
 
     #[inline]
-    fn key_at(&self, row: usize) -> Option<usize> {
+    pub(crate) fn key_at(&self, row: usize) -> Option<usize> {
         match self {
             Self::I8(d) => d.key(row),
             Self::I16(d) => d.key(row),
@@ -209,7 +209,7 @@ impl<'a> DictKeyView<'a> {
     }
 
     #[inline]
-    fn values(&self) -> &'a dyn Array {
+    pub(crate) fn values(&self) -> &'a dyn Array {
         match self {
             Self::I8(d) => d.values().as_ref(),
             Self::I16(d) => d.values().as_ref(),
@@ -230,7 +230,7 @@ pub(crate) enum ReeIndexView<'a> {
 }
 
 impl<'a> ReeIndexView<'a> {
-    fn try_new(array: &'a dyn Array, index_type: &DataType) -> Result<Self> {
+    pub(crate) fn try_new(array: &'a dyn Array, index_type: &DataType) -> Result<Self> {
         fn downcast<R: RunEndIndexType>(array: &dyn Array) -> Result<&RunArray<R>> {
             array.as_any().downcast_ref::<RunArray<R>>().ok_or_else(|| {
                 datafusion_common::exec_datafusion_err!(
@@ -248,7 +248,7 @@ impl<'a> ReeIndexView<'a> {
     }
 
     #[inline]
-    fn physical_index(&self, logical_row: usize) -> usize {
+    pub(crate) fn physical_index(&self, logical_row: usize) -> usize {
         match self {
             Self::I16(r) => r.get_physical_index(logical_row),
             Self::I32(r) => r.get_physical_index(logical_row),
@@ -257,7 +257,7 @@ impl<'a> ReeIndexView<'a> {
     }
 
     #[inline]
-    fn values(&self) -> &'a dyn Array {
+    pub(crate) fn values(&self) -> &'a dyn Array {
         match self {
             Self::I16(r) => r.values().as_ref(),
             Self::I32(r) => r.values().as_ref(),

@@ -47,7 +47,7 @@ def test_chained_dataframe_temporal_cast_preserves_column_names(spark) -> None:
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC reader/writer for non-Spark Arrow types")
 def test_arrow_decimal256_uint_float16_and_out_of_range_time64_casts(spark, tmp_path: Path) -> None:
-    from decimal import Decimal  # noqa: PLC0415
+    from decimal import Decimal
 
     old_tz = spark.conf.get("spark.sql.session.timeZone")
     try:

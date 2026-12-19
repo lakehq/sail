@@ -432,21 +432,3 @@ where
     }
     Ok(())
 }
-
-/// Intra-crate `M6` compatibility shim retained for `to_json` until `M6` #1 migrates structured
-/// writers directly onto `WideDateTimeFormatInput` + `DateTimeFormat::write_into`.
-pub(crate) fn format_timestamp_value(
-    value: i64,
-    time_unit: &TimeUnit,
-    tz: Option<&Arc<str>>,
-    format: &DateTimeFormat,
-) -> Result<String> {
-    let input = match tz {
-        Some(tz_str) => {
-            let zone = SparkTimeZone::parse(tz_str).map_err(|e| exec_datafusion_err!("{e}"))?;
-            WideDateTimeFormatInput::from_utc_ticks(value, *time_unit, zone, tz_str.as_ref())?
-        }
-        None => WideDateTimeFormatInput::from_ntz_ticks(value, *time_unit)?,
-    };
-    format.format_wide(input)
-}

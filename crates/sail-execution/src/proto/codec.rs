@@ -19,8 +19,8 @@ use datafusion::datasource::file_format::file_compression_type::FileCompressionT
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
-    FileScanConfig, FileScanConfigBuilder, FileSink, FileSinkConfig, FileSource, JsonSource,
-    ParquetSource,
+    FileScanConfig, FileScanConfigBuilder, FileSink, FileSinkConfig, FileSource,
+    JsonSource as DataFusionJsonSource, ParquetSource,
 };
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::{DataSource, DataSourceExec};
@@ -129,6 +129,7 @@ use sail_data_source::formats::avro::{AvroSink, AvroSource};
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
 use sail_data_source::formats::csv::CsvSource;
+use sail_data_source::formats::json::JsonSource;
 use sail_data_source::formats::noop::NoopSinkExec;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::formats::python::{
@@ -143,6 +144,7 @@ use sail_data_source::listing::commit::{FileWriteCommitExec, FileWriteOverwriteM
 use sail_data_source::listing::delete::FileDeleteExec;
 use sail_data_source::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use sail_data_source::listing::staged_commit::{StagedFileWriteCommitExec, StagedFileWriteExec};
+use sail_data_source::listing::union_udf::{UnionExtractByTypeId, UnionRebuild};
 use sail_data_source::options::r#gen::RateReadOptions;
 use sail_delta_lake::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
@@ -774,16 +776,19 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::NdJson(r#gen::NdJsonExecNode {
                 base_config,
                 file_compression_type,
+                newline_delimited,
             }) => {
                 let file_compression_type: FileCompressionType =
                     self.try_decode_file_compression_type(file_compression_type)?;
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
+                let json_source = JsonSource::new(table_schema)
+                    .with_newline_delimited(newline_delimited.unwrap_or(true));
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(JsonSource::new(table_schema)),
+                    Arc::new(json_source),
                 )?;
                 let source = FileScanConfigBuilder::from(source)
                     .with_file_compression_type(file_compression_type)
@@ -3382,7 +3387,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         file_validators,
                         immutable_files,
                     })
-                } else if file_source.is::<JsonSource>() {
+                } else if let Some(newline_delimited) = file_source
+                    .downcast_ref::<JsonSource>()
+                    .map(JsonSource::is_newline_delimited)
+                    .or_else(|| {
+                        file_source
+                            .downcast_ref::<DataFusionJsonSource>()
+                            .map(DataFusionJsonSource::is_newline_delimited)
+                    })
+                {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
                         self,
@@ -3393,6 +3406,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     NodeKind::NdJson(r#gen::NdJsonExecNode {
                         base_config,
                         file_compression_type,
+                        newline_delimited: (!newline_delimited).then_some(false),
                     })
                 } else if let Some(arrow_source) = file_source.downcast_ref::<ArrowSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
@@ -4774,14 +4788,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::SparkSchemaOfXml(r#gen::SparkSchemaOfXmlUdf {
                 case_sensitive,
                 timestamp_ntz,
+                session_timezone,
             }) => {
-                return Ok(Arc::new(ScalarUDF::from(SchemaOfXml::new(
-                    case_sensitive,
-                    timestamp_ntz,
-                ))));
+                let session_timezone = if session_timezone.is_empty() {
+                    Arc::from("UTC")
+                } else {
+                    Arc::from(session_timezone)
+                };
+                return Ok(Arc::new(ScalarUDF::from(
+                    SchemaOfXml::new(case_sensitive, timestamp_ntz)
+                        .with_session_timezone(session_timezone),
+                )));
             }
-            UdfKind::SparkFromXml(r#gen::SparkFromXmlUdf { session_timezone }) => {
-                let udf = FromXml::new(Arc::from(session_timezone));
+            UdfKind::SparkFromXml(r#gen::SparkFromXmlUdf {
+                session_timezone,
+                timestamp_ntz,
+            }) => {
+                let udf =
+                    FromXml::new(Arc::from(session_timezone)).with_timestamp_ntz(timestamp_ntz);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkUnixTimestamp(r#gen::SparkUnixTimestampUdf {
@@ -4904,6 +4928,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 null_on_overflow,
                 is_ltz,
                 target_unit,
+                structured_mode,
             }) => {
                 let numeric_mode = match r#gen::NumericTimestampMode::try_from(numeric_mode)
                     .map_err(|_| {
@@ -4920,7 +4945,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .with_numeric_mode(numeric_mode)
                     .with_null_on_overflow(null_on_overflow)
                     .with_is_ltz(is_ltz)
-                    .with_target_unit(target_unit);
+                    .with_target_unit(target_unit)
+                    .with_structured_mode(structured_mode);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkDate(r#gen::SparkDateUdf {
@@ -4929,14 +4955,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 ansi_mode,
                 force_nullable,
                 null_on_overflow,
+                structured_mode,
             }) => {
-                return Ok(Arc::new(ScalarUDF::from(Date::from_parts(
-                    is_try,
-                    timezone.map(Arc::from),
-                    ansi_mode,
-                    force_nullable,
-                    null_on_overflow,
-                ))));
+                return Ok(Arc::new(ScalarUDF::from(
+                    Date::from_parts(
+                        is_try,
+                        timezone.map(Arc::from),
+                        ansi_mode,
+                        force_nullable,
+                        null_on_overflow,
+                    )
+                    .with_structured_mode(structured_mode),
+                )));
             }
             UdfKind::SparkCeil(r#gen::SparkCeilUdf { ansi_mode }) => {
                 return Ok(Arc::new(ScalarUDF::from(Ceil::new(ansi_mode))));
@@ -4944,21 +4974,53 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::SparkFloor(r#gen::SparkFloorUdf { ansi_mode }) => {
                 return Ok(Arc::new(ScalarUDF::from(Floor::new(ansi_mode))));
             }
-            UdfKind::SparkFromCsv(r#gen::SparkFromCsvUdf { session_timezone }) => {
-                let udf = FromCSV::new(Arc::from(session_timezone));
+            UdfKind::SparkFromCsv(r#gen::SparkFromCsvUdf {
+                session_timezone,
+                timestamp_ntz,
+            }) => {
+                let udf =
+                    FromCSV::new(Arc::from(session_timezone)).with_timestamp_ntz(timestamp_ntz);
+                return Ok(Arc::new(ScalarUDF::from(udf)));
+            }
+            UdfKind::SparkSchemaOfCsv(r#gen::SparkSchemaOfCsvUdf {
+                session_timezone,
+                timestamp_ntz,
+            }) => {
+                let udf = SchemaOfCsv::new()
+                    .with_session_timezone(Arc::from(session_timezone))
+                    .with_timestamp_ntz(timestamp_ntz);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkToCsv(r#gen::SparkToCsvUdf { session_timezone }) => {
                 let udf = ToCsv::new(Arc::from(session_timezone));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
-            UdfKind::SparkFromJson(r#gen::SparkFromJsonUdf { session_timezone }) => {
-                let udf = FromJson::new(Arc::from(session_timezone));
+            UdfKind::SparkFromJson(r#gen::SparkFromJsonUdf {
+                session_timezone,
+                timestamp_ntz,
+            }) => {
+                let udf =
+                    FromJson::new(Arc::from(session_timezone)).with_timestamp_ntz(timestamp_ntz);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
-            UdfKind::SparkVariantGet(r#gen::SparkVariantGetUdf { safe, timezone }) => {
+            UdfKind::SparkSchemaOfJson(r#gen::SparkSchemaOfJsonUdf {
+                session_timezone,
+                timestamp_ntz,
+            }) => {
+                let udf = SchemaOfJson::new()
+                    .with_session_timezone(Arc::from(session_timezone))
+                    .with_timestamp_ntz(timestamp_ntz);
+                return Ok(Arc::new(ScalarUDF::from(udf)));
+            }
+            UdfKind::SparkVariantGet(r#gen::SparkVariantGetUdf {
+                safe,
+                timezone,
+                timestamp_ntz,
+            }) => {
                 let timezone = timezone.as_deref().unwrap_or("UTC").into();
-                return Ok(Arc::new(ScalarUDF::from(VariantGet::new(safe, timezone))));
+                return Ok(Arc::new(ScalarUDF::from(
+                    VariantGet::new(safe, timezone).with_timestamp_ntz(timestamp_ntz),
+                )));
             }
             UdfKind::SparkNextDay(r#gen::SparkNextDayUdf { ansi_mode }) => {
                 return Ok(Arc::new(ScalarUDF::from(NextDay::new(ansi_mode))));
@@ -5079,8 +5141,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let target_type = self.try_decode_data_type(&target_type)?;
                 return Ok(Arc::new(ScalarUDF::from(StructRename::new(target_type))));
             }
+            UdfKind::SparkUnionExtractByTypeId(r#gen::SparkUnionExtractByTypeIdUdf { type_id }) => {
+                let type_id = i8::try_from(type_id)
+                    .map_err(|_| plan_datafusion_err!("invalid union type_id: {type_id}"))?;
+                return Ok(Arc::new(ScalarUDF::from(UnionExtractByTypeId::new(
+                    type_id,
+                ))));
+            }
+            UdfKind::SparkUnionRebuild(r#gen::SparkUnionRebuildUdf { target_type }) => {
+                let target_type = self.try_decode_data_type(&target_type)?;
+                return Ok(Arc::new(ScalarUDF::from(UnionRebuild::new(target_type))));
+            }
             UdfKind::SparkTime(_)
-            | UdfKind::SparkMakeTimestampNtz(_)
             | UdfKind::SparkTimestampToNumeric(_)
             | UdfKind::SparkTimeToNumeric(_)
             | UdfKind::SparkTimeToTimestamp(_)
@@ -5237,10 +5309,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "json_object_keys" | "json_keys" => {
                 Ok(sail_function::scalar::json::json_object_keys_udf())
             }
-            "spark_schema_of_json" | "schema_of_json" => {
-                Ok(Arc::new(ScalarUDF::from(SchemaOfJson::new())))
-            }
-            "schema_of_csv" => Ok(Arc::new(ScalarUDF::from(SchemaOfCsv::new()))),
             "xpath" => Ok(Arc::new(ScalarUDF::from(Xpath::new()))),
             "spark_base64" | "base64" => Ok(Arc::new(ScalarUDF::from(Base64::new()))),
             "spark_bround" | "bround" => Ok(Arc::new(ScalarUDF::from(BRound::new()))),
@@ -5443,8 +5511,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<RegexpExtract>()
             || node_inner.is::<RegexpExtractAll>()
             || node_inner.is::<Reverse>()
-            || node_inner.is::<SchemaOfCsv>()
-            || node_inner.is::<SchemaOfJson>()
             || node_inner.is::<Shuffle>()
             || node_inner.is::<SparkSha1>()
             || node_inner.is::<Signum>()
@@ -5574,10 +5640,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::SparkSchemaOfXml(r#gen::SparkSchemaOfXmlUdf {
                 case_sensitive: func.case_sensitive(),
                 timestamp_ntz: func.timestamp_ntz(),
+                session_timezone: func.session_timezone().to_string(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<FromXml>() {
-            let session_timezone = func.session_timezone().to_string();
-            UdfKind::SparkFromXml(r#gen::SparkFromXmlUdf { session_timezone })
+            UdfKind::SparkFromXml(r#gen::SparkFromXmlUdf {
+                session_timezone: func.session_timezone().to_string(),
+                timestamp_ntz: func.timestamp_ntz(),
+            })
         } else if let Some(func) = node.inner().downcast_ref::<UnixTimestamp>() {
             UdfKind::SparkUnixTimestamp(r#gen::SparkUnixTimestampUdf {
                 session_timezone: func.session_timezone().to_string(),
@@ -5675,6 +5744,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 null_on_overflow: func.null_on_overflow(),
                 is_ltz: func.is_ltz(),
                 target_unit: time_unit_to_proto_tag(func.target_unit()),
+                structured_mode: func.structured_mode(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<Date>() {
             UdfKind::SparkDate(r#gen::SparkDateUdf {
@@ -5683,6 +5753,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 ansi_mode: func.ansi_mode(),
                 force_nullable: func.force_nullable(),
                 null_on_overflow: func.null_on_overflow(),
+                structured_mode: func.structured_mode(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<DatePart>() {
             UdfKind::SparkDatePart(r#gen::SparkDatePartUdf {
@@ -5713,21 +5784,37 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 current_date_days: func.current_date_days(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<VariantGet>() {
-            let safe = func.safe();
-            let timezone = Some(func.timezone().to_owned());
-            UdfKind::SparkVariantGet(r#gen::SparkVariantGetUdf { safe, timezone })
+            UdfKind::SparkVariantGet(r#gen::SparkVariantGetUdf {
+                safe: func.safe(),
+                timezone: Some(func.timezone().to_owned()),
+                timestamp_ntz: func.timestamp_ntz(),
+            })
         } else if let Some(func) = node.inner().downcast_ref::<ParseJson>() {
             let safe = func.safe();
             UdfKind::SparkParseJson(r#gen::SparkParseJsonUdf { safe })
         } else if let Some(func) = node.inner().downcast_ref::<FromCSV>() {
-            let session_timezone = func.session_timezone().to_string();
-            UdfKind::SparkFromCsv(r#gen::SparkFromCsvUdf { session_timezone })
+            UdfKind::SparkFromCsv(r#gen::SparkFromCsvUdf {
+                session_timezone: func.session_timezone().to_string(),
+                timestamp_ntz: func.timestamp_ntz(),
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<SchemaOfCsv>() {
+            UdfKind::SparkSchemaOfCsv(r#gen::SparkSchemaOfCsvUdf {
+                session_timezone: func.session_timezone().to_string(),
+                timestamp_ntz: func.timestamp_ntz(),
+            })
         } else if let Some(func) = node.inner().downcast_ref::<ToCsv>() {
             let session_timezone = func.session_timezone().to_string();
             UdfKind::SparkToCsv(r#gen::SparkToCsvUdf { session_timezone })
         } else if let Some(func) = node.inner().downcast_ref::<FromJson>() {
-            let session_timezone = func.session_timezone().to_string();
-            UdfKind::SparkFromJson(r#gen::SparkFromJsonUdf { session_timezone })
+            UdfKind::SparkFromJson(r#gen::SparkFromJsonUdf {
+                session_timezone: func.session_timezone().to_string(),
+                timestamp_ntz: func.timestamp_ntz(),
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<SchemaOfJson>() {
+            UdfKind::SparkSchemaOfJson(r#gen::SparkSchemaOfJsonUdf {
+                session_timezone: func.session_timezone().to_string(),
+                timestamp_ntz: func.timestamp_ntz(),
+            })
         } else if let Some(func) = node.inner().downcast_ref::<NextDay>() {
             let ansi_mode = func.ansi_mode();
             UdfKind::SparkNextDay(r#gen::SparkNextDayUdf { ansi_mode })
@@ -5784,6 +5871,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<StructRename>() {
             let target_type = self.try_encode_data_type(func.target_type())?;
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type })
+        } else if let Some(func) = node.inner().downcast_ref::<UnionExtractByTypeId>() {
+            UdfKind::SparkUnionExtractByTypeId(r#gen::SparkUnionExtractByTypeIdUdf {
+                type_id: i32::from(func.type_id()),
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<UnionRebuild>() {
+            let target_type = self.try_encode_data_type(func.target_type())?;
+            UdfKind::SparkUnionRebuild(r#gen::SparkUnionRebuildUdf { target_type })
         } else {
             return Ok(());
         };

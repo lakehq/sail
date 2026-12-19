@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use arrow::datatypes::TimeUnit;
-use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use datafusion_common::{Result, exec_datafusion_err, internal_err};
 use sail_common::datetime::calendar::{
     MICROS_PER_SECOND, MILLIS_PER_SECOND, NANOS_PER_MICRO, NANOS_PER_SECOND, SECONDS_PER_DAY,
@@ -180,17 +179,6 @@ impl WideParsedDateTime {
     }
 }
 
-// ============================================================================
-// Retained M4 -> M6 Chrono compatibility shims (used by from_csv / from_json / from_xml until M6)
-// ============================================================================
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedDateTime {
-    pub datetime: NaiveDateTime,
-    pub offset: Option<FixedOffset>,
-    pub timezone: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct WideParseState {
     era_bc: Option<bool>,
@@ -268,48 +256,6 @@ impl DateTimeFormat {
             ));
         }
         state.resolve()
-    }
-
-    /// Thin `NaiveDateTime` adapter retained until `M6` migrates `from_csv`/`from_json`/`from_xml`.
-    pub fn parse_datetime_value(&self, value: &str) -> Result<ParsedDateTime> {
-        let wide = self.parse_wide(value)?;
-        let dt = wide.datetime;
-        let year_i32 = i32::try_from(dt.year).map_err(|_| {
-            exec_datafusion_err!("parsed year {} exceeds Chrono NaiveDate range", dt.year)
-        })?;
-        let date = NaiveDate::from_ymd_opt(year_i32, u32::from(dt.month), u32::from(dt.day))
-            .ok_or_else(|| {
-                exec_datafusion_err!(
-                    "parsed date {}-{:02}-{:02} exceeds Chrono NaiveDate range",
-                    dt.year,
-                    dt.month,
-                    dt.day
-                )
-            })?;
-        let time = NaiveTime::from_hms_nano_opt(
-            u32::from(dt.hour),
-            u32::from(dt.minute),
-            u32::from(dt.second),
-            dt.nanosecond,
-        )
-        .ok_or_else(|| exec_datafusion_err!("invalid parsed time"))?;
-        let offset = wide
-            .offset_secs
-            .map(|secs| {
-                FixedOffset::east_opt(secs)
-                    .ok_or_else(|| exec_datafusion_err!("invalid datetime offset seconds: {secs}"))
-            })
-            .transpose()?;
-        Ok(ParsedDateTime {
-            datetime: date.and_time(time),
-            offset,
-            timezone: wide.raw_timezone,
-        })
-    }
-
-    /// Thin `NaiveDate` adapter retained until `M6` migrates `from_csv`/`from_json`/`from_xml`.
-    pub fn parse_date_value(&self, value: &str) -> Result<NaiveDate> {
-        Ok(self.parse_datetime_value(value)?.datetime.date())
     }
 }
 

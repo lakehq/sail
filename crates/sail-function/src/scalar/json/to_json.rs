@@ -1,30 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray, Date32Array,
+    Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
     FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeListArray, LargeStringArray, ListArray, MapArray, StringArray, StringBuilder,
-    StringViewArray, StructArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Int64Array, LargeBinaryArray, LargeListArray, LargeListViewArray, LargeStringArray, ListArray,
+    ListViewArray, MapArray, StringArray, StringBuilder, StringViewArray, StructArray,
+    Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType, Field,
+    FieldRef, Float16Type, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
     TimestampNanosecondType, TimestampSecondType,
 };
-use datafusion_common::{Result, ScalarValue, internal_err};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
 };
 use datafusion_functions::utils::make_scalar_function;
-use sail_common::spec::{SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
+use sail_common::datetime::timezone::SparkTimeZone;
 use serde_json::{Map, Value};
 
+use crate::scalar::datetime::convert_tz::unpack_if_encoded;
 use crate::scalar::datetime::utils::format::DateTimeFormat;
+use crate::scalar::datetime::utils::structured::{
+    DATE_FORMAT_DEFAULT, WRITE_TIMESTAMP_LTZ_DEFAULT, WRITE_TIMESTAMP_NTZ_DEFAULT,
+    extract_map_row0_entries, format_structured_date32, format_structured_date64,
+    format_structured_time32, format_structured_time64, format_structured_timestamp,
+    is_logical_null,
+};
 use crate::utils::nested::opt_downcast_arg;
 
 /// Macro to simplify downcasting arrays and extracting values as JSON
@@ -46,65 +57,82 @@ macro_rules! downcast_and_convert {
 /// Options for to_json function
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ToJsonOptions {
-    timezone: Arc<str>,
+    timezone_id: Arc<str>,
+    timezone: SparkTimeZone,
     timestamp_format: DateTimeFormat,
     timestamp_ntz_format: DateTimeFormat,
     date_format: DateTimeFormat,
+    time_format: Option<DateTimeFormat>,
     sort_keys: bool,
 }
 
 impl ToJsonOptions {
     pub const TIMESTAMP_FORMAT_OPTION: &'static str = "timestampFormat";
+    pub const TIMESTAMP_NTZ_FORMAT_OPTION: &'static str = "timestampNTZFormat";
     pub const DATE_FORMAT_OPTION: &'static str = "dateFormat";
+    pub const TIME_FORMAT_OPTION: &'static str = "timeFormat";
     pub const SORT_KEYS_OPTION: &'static str = "sortKeys";
-    // Default ISO 8601 format with timezone offset (not Z)
-    // Using Java DateTimeFormatter patterns
-    pub const TIMESTAMP_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXX";
-    pub const TIMESTAMP_NTZ_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd'T'HH:mm:ss.SSS";
-    pub const DATE_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd";
 
-    /// Build ToJsonOptions from a DataFusion MapArray of key-value pairs.
+    fn try_default(session_timezone: &Arc<str>) -> Result<Self> {
+        let timezone = SparkTimeZone::parse(session_timezone.as_ref())
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
+        Ok(Self {
+            timezone_id: Arc::clone(session_timezone),
+            timezone,
+            timestamp_format: DateTimeFormat::for_formatting(WRITE_TIMESTAMP_LTZ_DEFAULT)?,
+            timestamp_ntz_format: DateTimeFormat::for_formatting(WRITE_TIMESTAMP_NTZ_DEFAULT)?,
+            date_format: DateTimeFormat::for_formatting(DATE_FORMAT_DEFAULT)?,
+            time_format: None,
+            sort_keys: false,
+        })
+    }
+
+    /// Build ToJsonOptions from a DataFusion MapArray of key-value pairs (sliced row 0, last-key-wins).
     fn from_map(map: &MapArray, session_timezone: &Arc<str>) -> Result<Self> {
-        let format = |option, default: &str| {
-            DateTimeFormat::for_formatting(
-                find_key_value(map, option).as_deref().unwrap_or(default),
-            )
+        let mut options_map: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(entries) = extract_map_row0_entries(map)? {
+            for (k, v) in entries {
+                if let (Some(key), Some(val)) = (k, v) {
+                    options_map.insert(key.to_ascii_lowercase(), val);
+                }
+            }
+        }
+        let find = |key: &str| {
+            options_map
+                .get(&key.to_ascii_lowercase())
+                .map(String::as_str)
         };
-        let sort_keys = find_key_value(map, Self::SORT_KEYS_OPTION)
-            .as_deref()
+
+        let timezone_id: Arc<str> =
+            find("timeZone").map_or_else(|| Arc::clone(session_timezone), Arc::from);
+        let timezone =
+            SparkTimeZone::parse(timezone_id.as_ref()).map_err(|e| exec_datafusion_err!("{e}"))?;
+        let timestamp_format = DateTimeFormat::for_formatting(
+            find(Self::TIMESTAMP_FORMAT_OPTION).unwrap_or(WRITE_TIMESTAMP_LTZ_DEFAULT),
+        )?;
+        let timestamp_ntz_format = DateTimeFormat::for_formatting(
+            find(Self::TIMESTAMP_NTZ_FORMAT_OPTION).unwrap_or(WRITE_TIMESTAMP_NTZ_DEFAULT),
+        )?;
+        let date_format = DateTimeFormat::for_formatting(
+            find(Self::DATE_FORMAT_OPTION).unwrap_or(DATE_FORMAT_DEFAULT),
+        )?;
+        let time_format = find(Self::TIME_FORMAT_OPTION)
+            .map(DateTimeFormat::for_time_formatting)
+            .transpose()?;
+        let sort_keys = find(Self::SORT_KEYS_OPTION)
             .map(parse_boolean_option)
             .transpose()?
             .unwrap_or(false);
 
         Ok(Self {
-            timezone: find_key_value(map, "timeZone")
-                .map_or_else(|| Arc::clone(session_timezone), Arc::from),
-            timestamp_format: format(
-                Self::TIMESTAMP_FORMAT_OPTION,
-                Self::TIMESTAMP_FORMAT_DEFAULT,
-            )?,
-            timestamp_ntz_format: format("timestampNTZFormat", Self::TIMESTAMP_NTZ_FORMAT_DEFAULT)?,
-            date_format: format(Self::DATE_FORMAT_OPTION, Self::DATE_FORMAT_DEFAULT)?,
+            timezone_id,
+            timezone,
+            timestamp_format,
+            timestamp_ntz_format,
+            date_format,
+            time_format,
             sort_keys,
         })
-    }
-}
-
-impl Default for ToJsonOptions {
-    #[expect(clippy::expect_used)]
-    fn default() -> Self {
-        Self {
-            timezone: Arc::from("UTC"),
-            timestamp_format: DateTimeFormat::for_formatting(Self::TIMESTAMP_FORMAT_DEFAULT)
-                .expect("default timestamp format should be valid"),
-            timestamp_ntz_format: DateTimeFormat::for_formatting(
-                Self::TIMESTAMP_NTZ_FORMAT_DEFAULT,
-            )
-            .expect("default timestamp NTZ format should be valid"),
-            date_format: DateTimeFormat::for_formatting(Self::DATE_FORMAT_DEFAULT)
-                .expect("default date format should be valid"),
-            sort_keys: false,
-        }
     }
 }
 
@@ -134,7 +162,7 @@ impl ToJson {
 
 impl ScalarUDFImpl for ToJson {
     fn name(&self) -> &str {
-        self.aliases[0].as_str()
+        "to_json"
     }
 
     fn aliases(&self) -> &[String] {
@@ -156,29 +184,59 @@ impl ScalarUDFImpl for ToJson {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        // If input is a Variant struct, use the shared variant-to-JSON conversion
-        // (Spark's to_json supports Variant input and ignores options for it)
-        if let Some(field) = args.arg_fields.first()
-            && matches!(field.data_type(), DataType::Struct(_))
-            && crate::scalar::variant::utils::helper::try_field_as_variant_array(field).is_ok()
-        {
-            let tz = sail_common::datetime::timezone::SparkTimeZone::parse(&self.session_timezone)
-                .map_err(|e| datafusion_common::exec_datafusion_err!("{e}"))?;
-            let result = crate::scalar::variant::variant_to_json::variant_to_json_columnar(
-                &args.args[0],
-                &tz,
-            )?;
-            // variant_to_json_columnar returns Utf8View, but to_json promises Utf8
-            return match result {
-                ColumnarValue::Scalar(ScalarValue::Utf8View(v)) => {
-                    Ok(ColumnarValue::Scalar(ScalarValue::Utf8(v)))
-                }
-                ColumnarValue::Array(arr) => Ok(ColumnarValue::Array(arrow::compute::cast(
-                    &arr,
-                    &DataType::Utf8,
-                )?)),
-                other => Ok(other),
-            };
+        if let Some(field) = args.arg_fields.first() {
+            let unwrapped_field = unwrap_encoded_field(field);
+            if matches!(unwrapped_field.data_type(), DataType::Struct(_))
+                && crate::scalar::variant::utils::helper::try_field_as_variant_array(
+                    &unwrapped_field,
+                )
+                .is_ok()
+                && let Some(first_arg) = args.args.first()
+            {
+                let options = if let Some(opts_arg) = args.args.get(1) {
+                    let opts_array = match opts_arg {
+                        ColumnarValue::Array(arr) => Arc::clone(arr),
+                        ColumnarValue::Scalar(s) => s.to_array_of_size(1)?,
+                    };
+                    let unpacked_opts = unpack_if_encoded(&opts_array)?;
+                    let map_array =
+                        opt_downcast_arg!(&unpacked_opts, MapArray).ok_or_else(|| {
+                            datafusion_common::DataFusionError::Plan(
+                                "[INVALID_OPTIONS.NON_MAP_FUNCTION] Invalid options: Must use the `map()` function for options.".to_string(),
+                            )
+                        })?;
+                    ToJsonOptions::from_map(map_array, &self.session_timezone)?
+                } else {
+                    ToJsonOptions::try_default(&self.session_timezone)?
+                };
+                let unpacked_first = match first_arg {
+                    ColumnarValue::Array(arr) => ColumnarValue::Array(unpack_if_encoded(arr)?),
+                    ColumnarValue::Scalar(s)
+                        if matches!(
+                            s.data_type(),
+                            DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+                        ) =>
+                    {
+                        let unpacked = unpack_if_encoded(&s.to_array_of_size(1)?)?;
+                        ColumnarValue::Scalar(ScalarValue::try_from_array(&unpacked, 0)?)
+                    }
+                    ColumnarValue::Scalar(s) => ColumnarValue::Scalar(s.clone()),
+                };
+                let result = crate::scalar::variant::variant_to_json::variant_to_json_columnar(
+                    &unpacked_first,
+                    &options.timezone,
+                )?;
+                return match result {
+                    ColumnarValue::Scalar(ScalarValue::Utf8View(v)) => {
+                        Ok(ColumnarValue::Scalar(ScalarValue::Utf8(v)))
+                    }
+                    ColumnarValue::Array(arr) => Ok(ColumnarValue::Array(arrow::compute::cast(
+                        &arr,
+                        &DataType::Utf8,
+                    )?)),
+                    other => Ok(other),
+                };
+            }
         }
         make_scalar_function(
             |arrays| to_json_inner(arrays, &self.session_timezone),
@@ -187,41 +245,59 @@ impl ScalarUDFImpl for ToJson {
     }
 }
 
-/// Core implementation of the `to_json` function logic.
-///
-/// # Parameters
-/// - `args`: An array of input arrays, where:
-///   - `args[0]` is the value to convert to JSON (struct, map, array, etc.)
-///   - `args[1]` (optional) is a `MapArray` of options like timestampFormat, dateFormat, etc.
+fn unwrap_encoded_field(field: &Field) -> Field {
+    let mut current_dt = field.data_type();
+    let mut metadata: HashMap<String, String> = field.metadata().clone().into();
+    loop {
+        match current_dt {
+            DataType::Dictionary(_, value_type) => {
+                current_dt = value_type.as_ref();
+            }
+            DataType::RunEndEncoded(_, values_field) => {
+                for (k, v) in values_field.metadata() {
+                    metadata.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                current_dt = values_field.data_type();
+            }
+            _ => break,
+        }
+    }
+    Field::new(field.name(), current_dt.clone(), field.is_nullable()).with_metadata(metadata)
+}
+
 fn to_json_inner(args: &[ArrayRef], session_timezone: &Arc<str>) -> Result<ArrayRef> {
-    if args.is_empty() || args.len() > 2 {
+    let Some(first_arg) = args.first() else {
+        return Err(datafusion_common::DataFusionError::Plan(
+            "to_json requires 1 or 2 arguments".to_string(),
+        ));
+    };
+    if args.len() > 2 {
         return Err(datafusion_common::DataFusionError::Plan(
             "to_json requires 1 or 2 arguments".to_string(),
         ));
     }
 
     let options = if let Some(opts_array) = args.get(1) {
-        let map_array = opt_downcast_arg!(opts_array, MapArray).ok_or_else(|| {
+        let unpacked_opts = unpack_if_encoded(opts_array)?;
+        let map_array = opt_downcast_arg!(&unpacked_opts, MapArray).ok_or_else(|| {
             datafusion_common::DataFusionError::Plan(
                 "[INVALID_OPTIONS.NON_MAP_FUNCTION] Invalid options: Must use the `map()` function for options.".to_string(),
             )
         })?;
         ToJsonOptions::from_map(map_array, session_timezone)?
     } else {
-        ToJsonOptions {
-            timezone: Arc::clone(session_timezone),
-            ..Default::default()
-        }
+        ToJsonOptions::try_default(session_timezone)?
     };
 
-    array_to_json_strings(&args[0], &options)
+    let unpacked_first = unpack_if_encoded(first_arg)?;
+    array_to_json_strings(&unpacked_first, &options)
 }
 
 fn array_to_json_strings(array: &ArrayRef, options: &ToJsonOptions) -> Result<ArrayRef> {
     let mut builder = StringBuilder::with_capacity(array.len(), array.get_buffer_memory_size());
 
     for i in 0..array.len() {
-        if array.is_null(i) {
+        if is_logical_null(array.as_ref(), i) {
             builder.append_null();
         } else {
             let json_value = array_value_to_json(array, i, options)?;
@@ -235,11 +311,20 @@ fn array_to_json_strings(array: &ArrayRef, options: &ToJsonOptions) -> Result<Ar
 }
 
 fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<Value> {
-    if array.is_null(index) {
+    if is_logical_null(array.as_ref(), index) {
         return Ok(Value::Null);
     }
 
     match array.data_type() {
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _) => {
+            let sliced = array.slice(index, 1);
+            let unpacked = unpack_if_encoded(&sliced)?;
+            if is_logical_null(unpacked.as_ref(), 0) {
+                Ok(Value::Null)
+            } else {
+                array_value_to_json(&unpacked, 0, options)
+            }
+        }
         DataType::Null => Ok(Value::Null),
         DataType::Boolean => downcast_and_convert!(array, index, BooleanArray, Value::Bool),
         DataType::Int8 => {
@@ -265,6 +350,12 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
         }
         DataType::UInt64 => {
             downcast_and_convert!(array, index, UInt64Array, |v: u64| Value::Number(v.into()))
+        }
+        DataType::Float16 => {
+            let arr = array
+                .as_primitive_opt::<Float16Type>()
+                .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Float16Array"))?;
+            Ok(number_from_f64(arr.value(index).to_f64()))
         }
         DataType::Float32 => {
             downcast_and_convert!(array, index, Float32Array, |v: f32| number_from_f64(
@@ -298,38 +389,152 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
                         "Failed to downcast to Date32Array".to_string(),
                     )
                 })?;
-            let days = arr.value(index);
-            Ok(Value::String(format_date(days, &options.date_format)))
+            Ok(Value::String(format_structured_date32(
+                arr.value(index),
+                &options.date_format,
+            )?))
         }
-        DataType::Decimal128(_, scale) => {
-            let arr = array.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>();
-            let value = arr.value(index);
-            Ok(decimal_to_json_number(value, *scale))
+        DataType::Date64 => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Date64Array>()
+                .ok_or_else(|| {
+                    datafusion_common::DataFusionError::Internal(
+                        "Failed to downcast to Date64Array".to_string(),
+                    )
+                })?;
+            Ok(Value::String(format_structured_date64(
+                arr.value(index),
+                &options.date_format,
+            )?))
+        }
+        DataType::Time32(TimeUnit::Second) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Time32SecondArray>()
+                .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Time32SecondArray"))?;
+            Ok(Value::String(format_structured_time32(
+                arr.value(index),
+                TimeUnit::Second,
+                options.time_format.as_ref(),
+            )?))
+        }
+        DataType::Time32(TimeUnit::Millisecond) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Time32MillisecondArray>()
+                .ok_or_else(|| {
+                    exec_datafusion_err!("Failed to downcast to Time32MillisecondArray")
+                })?;
+            Ok(Value::String(format_structured_time32(
+                arr.value(index),
+                TimeUnit::Millisecond,
+                options.time_format.as_ref(),
+            )?))
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Time64MicrosecondArray>()
+                .ok_or_else(|| {
+                    exec_datafusion_err!("Failed to downcast to Time64MicrosecondArray")
+                })?;
+            Ok(Value::String(format_structured_time64(
+                arr.value(index),
+                TimeUnit::Microsecond,
+                options.time_format.as_ref(),
+            )?))
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Time64NanosecondArray>()
+                .ok_or_else(|| {
+                    exec_datafusion_err!("Failed to downcast to Time64NanosecondArray")
+                })?;
+            Ok(Value::String(format_structured_time64(
+                arr.value(index),
+                TimeUnit::Nanosecond,
+                options.time_format.as_ref(),
+            )?))
+        }
+        DataType::Decimal32(p, scale) => {
+            let arr = array
+                .as_primitive_opt::<Decimal32Type>()
+                .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Decimal32Array"))?;
+            Ok(decimal_str_to_json_number(Decimal32Type::format_decimal(
+                arr.value(index),
+                *p,
+                *scale,
+            )))
+        }
+        DataType::Decimal64(p, scale) => {
+            let arr = array
+                .as_primitive_opt::<Decimal64Type>()
+                .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Decimal64Array"))?;
+            Ok(decimal_str_to_json_number(Decimal64Type::format_decimal(
+                arr.value(index),
+                *p,
+                *scale,
+            )))
+        }
+        DataType::Decimal128(p, scale) => {
+            let arr = array
+                .as_primitive_opt::<Decimal128Type>()
+                .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Decimal128Array"))?;
+            Ok(decimal_str_to_json_number(Decimal128Type::format_decimal(
+                arr.value(index),
+                *p,
+                *scale,
+            )))
+        }
+        DataType::Decimal256(p, scale) => {
+            let arr = array
+                .as_primitive_opt::<Decimal256Type>()
+                .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Decimal256Array"))?;
+            Ok(decimal_str_to_json_number(Decimal256Type::format_decimal(
+                arr.value(index),
+                *p,
+                *scale,
+            )))
         }
         DataType::Timestamp(unit, tz) => {
             let value = match unit {
-                TimeUnit::Second => array.as_primitive::<TimestampSecondType>().value(index),
+                TimeUnit::Second => array
+                    .as_primitive_opt::<TimestampSecondType>()
+                    .ok_or_else(|| exec_datafusion_err!("Expected TimestampSecondArray"))?
+                    .value(index),
                 TimeUnit::Millisecond => array
-                    .as_primitive::<TimestampMillisecondType>()
+                    .as_primitive_opt::<TimestampMillisecondType>()
+                    .ok_or_else(|| exec_datafusion_err!("Expected TimestampMillisecondArray"))?
                     .value(index),
                 TimeUnit::Microsecond => array
-                    .as_primitive::<TimestampMicrosecondType>()
+                    .as_primitive_opt::<TimestampMicrosecondType>()
+                    .ok_or_else(|| exec_datafusion_err!("Expected TimestampMicrosecondArray"))?
                     .value(index),
-                TimeUnit::Nanosecond => {
-                    array.as_primitive::<TimestampNanosecondType>().value(index)
-                }
+                TimeUnit::Nanosecond => array
+                    .as_primitive_opt::<TimestampNanosecondType>()
+                    .ok_or_else(|| exec_datafusion_err!("Expected TimestampNanosecondArray"))?
+                    .value(index),
             };
-            let formatted = crate::scalar::datetime::date_format::format_timestamp_value(
+            let is_ltz = tz.is_some();
+            let formatted = format_structured_timestamp(
                 value,
-                unit,
-                tz.as_ref().map(|_| &options.timezone),
-                if tz.is_some() {
+                *unit,
+                is_ltz,
+                if is_ltz {
                     &options.timestamp_format
                 } else {
                     &options.timestamp_ntz_format
                 },
+                options.timezone,
+                options.timezone_id.as_ref(),
             )?;
             Ok(Value::String(formatted))
+        }
+        DataType::Duration(_) | DataType::Interval(_) => {
+            let scalar = ScalarValue::try_from_array(array, index)?;
+            Ok(Value::String(scalar.to_string()))
         }
         DataType::Struct(_) => {
             let struct_array = array
@@ -344,6 +549,11 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
         }
         DataType::Binary => {
             downcast_and_convert!(array, index, BinaryArray, |v: &[u8]| Value::String(
+                BASE64_STANDARD.encode(v)
+            ))
+        }
+        DataType::LargeBinary => {
+            downcast_and_convert!(array, index, LargeBinaryArray, |v: &[u8]| Value::String(
                 BASE64_STANDARD.encode(v)
             ))
         }
@@ -368,6 +578,22 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
             })?;
             list_to_json(list_array, index, options)
         }
+        DataType::ListView(_) => {
+            let values = array
+                .as_any()
+                .downcast_ref::<ListViewArray>()
+                .ok_or_else(|| exec_datafusion_err!("Failed to downcast to ListViewArray"))?
+                .value(index);
+            array_elements_to_json(&values, options)
+        }
+        DataType::LargeListView(_) => {
+            let values = array
+                .as_any()
+                .downcast_ref::<LargeListViewArray>()
+                .ok_or_else(|| exec_datafusion_err!("Failed to downcast to LargeListViewArray"))?
+                .value(index);
+            array_elements_to_json(&values, options)
+        }
         DataType::FixedSizeList(_, _) => {
             let values = array
                 .as_any()
@@ -378,11 +604,7 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
                     )
                 })?
                 .value(index);
-            let mut json_values = Vec::with_capacity(values.len());
-            for i in 0..values.len() {
-                json_values.push(array_value_to_json(&values, i, options)?);
-            }
-            Ok(Value::Array(json_values))
+            array_elements_to_json(&values, options)
         }
         DataType::LargeList(_) => {
             let list_array = array
@@ -393,12 +615,7 @@ fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) 
                         "Failed to downcast to LargeListArray".to_string(),
                     )
                 })?;
-            let values = list_array.value(index);
-            let mut json_values = Vec::with_capacity(values.len());
-            for i in 0..values.len() {
-                json_values.push(array_value_to_json(&values, i, options)?);
-            }
-            Ok(Value::Array(json_values))
+            array_elements_to_json(&list_array.value(index), options)
         }
         DataType::Map(_, _) => {
             let map_array = array.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
@@ -425,7 +642,9 @@ fn struct_to_json(
     let sorted_indices = if options.sort_keys {
         let mut indices = (0..fields.len()).collect::<Vec<_>>();
         indices.sort_by(|left, right| {
-            compare_spark_json_keys(fields[*left].name(), fields[*right].name())
+            let left_name = fields.get(*left).map_or("", |f| f.name().as_str());
+            let right_name = fields.get(*right).map_or("", |f| f.name().as_str());
+            compare_spark_json_keys(left_name, right_name)
         });
         Some(indices)
     } else {
@@ -436,12 +655,13 @@ fn struct_to_json(
     for position in 0..fields.len() {
         let field_index = sorted_indices
             .as_ref()
-            .map_or(position, |indices| indices[position]);
-        let field = &fields[field_index];
-        let column = &columns[field_index];
-        // NullArray has no validity buffer, so is_null() alone misses untyped NULLs.
-        // TODO: Honor the ignoreNullFields option and spark.sql.jsonGenerator.ignoreNullFields.
-        if column.data_type() != &DataType::Null && !column.is_null(row_index) {
+            .and_then(|indices| indices.get(position).copied())
+            .unwrap_or(position);
+        let (Some(field), Some(column)) = (fields.get(field_index), columns.get(field_index))
+        else {
+            return exec_err!("struct field index out of bounds");
+        };
+        if !is_logical_null(column.as_ref(), row_index) {
             let value = array_value_to_json(column, row_index, options)?;
             map.insert(field.name().clone(), value);
         }
@@ -450,16 +670,16 @@ fn struct_to_json(
     Ok(Value::Object(map))
 }
 
-fn list_to_json(list_array: &ListArray, index: usize, options: &ToJsonOptions) -> Result<Value> {
-    let values = list_array.value(index);
+fn array_elements_to_json(values: &ArrayRef, options: &ToJsonOptions) -> Result<Value> {
     let mut json_values = Vec::with_capacity(values.len());
-
     for i in 0..values.len() {
-        let value = array_value_to_json(&values, i, options)?;
-        json_values.push(value);
+        json_values.push(array_value_to_json(values, i, options)?);
     }
-
     Ok(Value::Array(json_values))
+}
+
+fn list_to_json(list_array: &ListArray, index: usize, options: &ToJsonOptions) -> Result<Value> {
+    array_elements_to_json(&list_array.value(index), options)
 }
 
 fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> Result<Value> {
@@ -525,8 +745,16 @@ fn compare_spark_json_keys(left: &str, right: &str) -> Ordering {
 /// Converts a map key to JSON. For struct keys, Spark serializes them as arrays
 /// of values (without field names) rather than as objects.
 fn map_key_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<Value> {
-    if array.is_null(index) {
+    if is_logical_null(array.as_ref(), index) {
         return Ok(Value::Null);
+    }
+
+    if matches!(
+        array.data_type(),
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+    ) {
+        let unpacked = unpack_if_encoded(&array.slice(index, 1))?;
+        return map_key_to_json(&unpacked, 0, options);
     }
 
     // For struct keys, serialize as array of values (Spark behavior)
@@ -564,48 +792,7 @@ fn struct_to_values_array(
     Ok(Value::Array(json_values))
 }
 
-fn format_date(days: i32, format: &DateTimeFormat) -> String {
-    use crate::scalar::datetime::utils::format::{
-        DateTimeFormatInput, TimePrecision, TimestampKind,
-    };
-
-    chrono::DateTime::from_timestamp(days as i64 * 24 * 3600, 0)
-        .map(|date| {
-            let input = DateTimeFormatInput {
-                datetime: date.naive_utc(),
-                timezone: None,
-                zone_id: None,
-                timestamp_kind: TimestampKind::Normal,
-                precision: TimePrecision::Second,
-            };
-            format.format(input).unwrap_or_else(|_| days.to_string())
-        })
-        .unwrap_or_else(|| days.to_string())
-}
-
-fn format_decimal(value: i128, scale: i8) -> String {
-    if scale <= 0 {
-        return value.to_string();
-    }
-
-    let scale = scale as u32;
-    let divisor = 10_i128.pow(scale);
-    let integer_part = value / divisor;
-    let fractional_part = (value % divisor).abs();
-
-    format!(
-        "{}.{:0width$}",
-        integer_part,
-        fractional_part,
-        width = scale as usize
-    )
-}
-
-fn decimal_to_json_number(value: i128, scale: i8) -> Value {
-    let decimal_str = format_decimal(value, scale);
-    // Parse the formatted decimal string as a JSON number
-    // This preserves the exact decimal representation
-    // TODO: This parsing approach may not be reliable for all decimal values
+fn decimal_str_to_json_number(decimal_str: String) -> Value {
     serde_json::from_str(&decimal_str).unwrap_or(Value::String(decimal_str))
 }
 
@@ -633,41 +820,22 @@ fn parse_boolean_option(value: &str) -> Result<bool> {
     }
 }
 
-/// Finds the index of a specified key in a MapArray.
-fn find_key_index(options: &MapArray, search_key: &str) -> Option<usize> {
-    options
-        .entries()
-        .column_by_name(SAIL_MAP_KEY_FIELD_NAME)
-        .and_then(|x| x.as_any().downcast_ref::<StringArray>())
-        .and_then(|x| {
-            x.iter().enumerate().find(|(_, x)| {
-                x.as_ref()
-                    .is_some_and(|x| x.eq_ignore_ascii_case(search_key))
-            })
-        })
-        .map(|(i, _)| i)
-}
-
-/// Retrieves the value associated with a specified key from a MapArray.
-fn find_key_value(options: &MapArray, search_key: &str) -> Option<String> {
-    if let Some(index) = find_key_index(options, search_key) {
-        options
-            .entries()
-            .column_by_name(SAIL_MAP_VALUE_FIELD_NAME)
-            .and_then(|x| x.as_any().downcast_ref::<StringArray>())
-            .map(|values| values.value(index).to_string())
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use datafusion::arrow::datatypes::Fields;
-    use sail_common::spec::SAIL_MAP_FIELD_NAME;
+    use sail_common::spec::{
+        SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME,
+    };
 
     use super::*;
+
+    impl Default for ToJsonOptions {
+        #[expect(clippy::expect_used)]
+        fn default() -> Self {
+            Self::try_default(&Arc::from("UTC")).expect("default ToJsonOptions should be valid")
+        }
+    }
 
     fn make_map_array(keys: ArrayRef, values: ArrayRef, offsets: Vec<i32>) -> Result<MapArray> {
         let fields = Fields::from(vec![

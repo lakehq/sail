@@ -971,7 +971,10 @@ impl SparkTimeZone {
                 match i64::try_from(local_us_i128) {
                     Ok(local_us) => self
                         .local_to_utc_micros(local_us)
-                        .map(|u| u.div_euclid(MICROS_PER_MILLI)),
+                        .map(|u| u.div_euclid(MICROS_PER_MILLI))
+                        .or_else(|| {
+                            self.wide_local_to_utc_ticks_slow(local_ticks, TimeUnit::Millisecond)
+                        }),
                     Err(_) => self.wide_local_to_utc_ticks_slow(local_ticks, TimeUnit::Millisecond),
                 }
             }
@@ -980,7 +983,10 @@ impl SparkTimeZone {
                 match i64::try_from(local_us_i128) {
                     Ok(local_us) => self
                         .local_to_utc_micros(local_us)
-                        .map(|u| u.div_euclid(MICROS_PER_SECOND)),
+                        .map(|u| u.div_euclid(MICROS_PER_SECOND))
+                        .or_else(|| {
+                            self.wide_local_to_utc_ticks_slow(local_ticks, TimeUnit::Second)
+                        }),
                     Err(_) => self.wide_local_to_utc_ticks_slow(local_ticks, TimeUnit::Second),
                 }
             }

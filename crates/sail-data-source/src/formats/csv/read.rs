@@ -20,11 +20,13 @@ use sail_common_datafusion::type_coercion::binary_type_coercion::type_union_coer
 use super::decoder::{CsvInputDecoder, decode_csv_input_stream};
 use super::source::CsvSource;
 use crate::listing::source::{
-    ListingFileSample, ListingScanInput, ReadFormat, scan_exec_with_text_timezone,
+    ListingFileSample, ListingScanInput, ReadFormat, TextTemporalPhysicalEncoding,
+    TextTemporalReadOptions, scan_exec_with_text_temporal_options,
 };
 use crate::listing::utils::{
     NanosecondTimestamps, SchemaSampling, infer_listing_compression, try_merge_normalized,
 };
+use crate::options::ParseMode;
 use crate::options::r#gen::CsvReadOptions;
 
 #[derive(Debug, Clone)]
@@ -79,8 +81,7 @@ impl ReadFormat for CsvReadFormat {
 
         let mut schemas: Vec<Schema> = vec![];
         let Some(mut records_to_read) = options.schema_infer_max_rec else {
-            // `into_table_options` always sets `schema_infer_max_records` to `Some`
-            unreachable!();
+            return datafusion_common::internal_err!("CSV schema_infer_max_rec must be set");
         };
 
         'outer: for group in files {
@@ -202,7 +203,21 @@ impl ReadFormat for CsvReadFormat {
         ctx: &dyn Session,
         input: ListingScanInput,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        scan_exec_with_text_timezone(self, ctx, input, self.options.time_zone.as_deref()).await
+        scan_exec_with_text_temporal_options(
+            self,
+            ctx,
+            input,
+            TextTemporalReadOptions {
+                time_zone: self.options.time_zone.as_deref(),
+                date_format: self.options.date_format.as_deref(),
+                timestamp_format: self.options.timestamp_format.as_deref(),
+                timestamp_ntz_format: self.options.timestamp_ntz_format.as_deref(),
+                time_format: self.options.time_format.as_deref(),
+                is_try: self.options.mode == ParseMode::Permissive,
+                encoding: TextTemporalPhysicalEncoding::Csv,
+            },
+        )
+        .await
     }
 
     fn path_glob_filter(&self) -> Option<&str> {

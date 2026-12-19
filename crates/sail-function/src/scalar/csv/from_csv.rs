@@ -6,7 +6,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::*;
 use datafusion::error::{DataFusionError, Result};
-use datafusion_common::{ScalarValue, exec_err, internal_err, plan_err};
+use datafusion_common::{ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
@@ -14,15 +14,21 @@ use datafusion_expr_common::signature::Volatility;
 use datafusion_functions::utils::make_scalar_function;
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec;
-use sail_common_datafusion::data_type::DataTypeResolver;
+use sail_common_datafusion::data_type::{DataTypeResolver, unwrap_dictionary_and_ree};
 
 use crate::scalar::csv::options::{
     CsvFunction, find_option, find_option_with_alias, reject_null_entries, validate_options,
 };
+use crate::scalar::datetime::convert_tz::unpack_if_encoded;
 use crate::scalar::datetime::interval::{
     string_to_day_time_interval, string_to_year_month_interval,
 };
+use crate::scalar::datetime::utils::exec::{StringColumnAccessor, scalar_string_value};
 use crate::scalar::datetime::utils::format::DateTimeFormat;
+use crate::scalar::datetime::utils::structured::{
+    date32_to_date64_millis, parse_structured_date32, parse_structured_time_nanos,
+    parse_structured_timestamp, scale_time_nanos_to_unit,
+};
 use crate::utils::nested::downcast_arg;
 
 const DEFAULT_SESSION_TIMEZONE: &str = "UTC";
@@ -40,17 +46,21 @@ const DEFAULT_SESSION_TIMEZONE: &str = "UTC";
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct FromCSV {
     session_timezone: Arc<str>,
+    timestamp_ntz: bool,
     signature: Signature,
 }
 
 /// Configuration options for the `from_csv` function.
-/// These include the CSV field separator, timestamp format, date format strings, and timezone.
-#[derive(Debug)]
+/// Read defaults use `None` (flexible Spark ISO parsing), compiling strict `DateTimeFormat`
+/// patterns only when explicitly specified in the options map.
+#[derive(Debug, Default)]
 struct FromCSVOptions {
     sep: String,
-    timestamp_format: DateTimeFormat,
-    date_format: DateTimeFormat,
-    timezone: Option<String>,
+    timestamp_format: Option<DateTimeFormat>,
+    timestamp_ntz_format: Option<DateTimeFormat>,
+    date_format: Option<DateTimeFormat>,
+    time_format: Option<DateTimeFormat>,
+    timezone: Option<SparkTimeZone>,
     fail_fast: bool,
 }
 
@@ -59,66 +69,62 @@ impl FromCSVOptions {
     pub const DELIMITER_OPTION: &'static str = "delimiter";
     pub const SEP_DEFAULT: &'static str = ",";
     pub const TIMESTAMP_FORMAT_OPTION: &'static str = "timestampFormat";
+    pub const TIMESTAMP_NTZ_FORMAT_OPTION: &'static str = "timestampNTZFormat";
     pub const DATE_FORMAT_OPTION: &'static str = "dateFormat";
+    pub const TIME_FORMAT_OPTION: &'static str = "timeFormat";
     pub const TIMEZONE_OPTION: &'static str = "timeZone";
 
-    pub const TIMESTAMP_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd HH:mm:ss";
-    pub const DATE_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd";
+    fn default_options() -> Self {
+        Self {
+            sep: Self::SEP_DEFAULT.to_string(),
+            timestamp_format: None,
+            timestamp_ntz_format: None,
+            date_format: None,
+            time_format: None,
+            timezone: None,
+            fail_fast: false,
+        }
+    }
 
     /// Build `FromCSVOptions` from a DataFusion `MapArray` of key-value pairs.
     fn from_map(map: &MapArray) -> Result<Self> {
         validate_options(map, CsvFunction::From)?;
 
-        // Read through the case-insensitive, sep-before-delimiter path; `sep` wins over `delimiter`.
         let sep = find_option_with_alias(map, Self::SEP_OPTION, Self::DELIMITER_OPTION)
             .unwrap_or(Self::SEP_DEFAULT)
             .to_string();
 
         let timestamp_format = find_option(map, Self::TIMESTAMP_FORMAT_OPTION)
             .map(DateTimeFormat::for_parsing)
-            .transpose()?
-            .unwrap_or_else(|| {
-                #[expect(clippy::expect_used)]
-                DateTimeFormat::for_parsing(Self::TIMESTAMP_FORMAT_DEFAULT)
-                    .expect("default timestamp format should be valid")
-            });
+            .transpose()?;
+
+        let timestamp_ntz_format = find_option(map, Self::TIMESTAMP_NTZ_FORMAT_OPTION)
+            .map(DateTimeFormat::for_parsing)
+            .transpose()?;
 
         let date_format = find_option(map, Self::DATE_FORMAT_OPTION)
             .map(DateTimeFormat::for_parsing)
-            .transpose()?
-            .unwrap_or_else(|| {
-                #[expect(clippy::expect_used)]
-                DateTimeFormat::for_parsing(Self::DATE_FORMAT_DEFAULT)
-                    .expect("default date format should be valid")
-            });
+            .transpose()?;
 
-        let timezone = find_option(map, Self::TIMEZONE_OPTION).map(str::to_string);
+        let time_format = find_option(map, Self::TIME_FORMAT_OPTION)
+            .map(DateTimeFormat::for_time_parsing)
+            .transpose()?;
+
+        let timezone = find_option(map, Self::TIMEZONE_OPTION)
+            .map(|tz| SparkTimeZone::parse(tz).map_err(|e| exec_datafusion_err!("{e}")))
+            .transpose()?;
         let fail_fast =
             find_option(map, "mode").is_some_and(|mode| mode.eq_ignore_ascii_case("FAILFAST"));
 
         Ok(Self {
             sep,
             timestamp_format,
+            timestamp_ntz_format,
             date_format,
+            time_format,
             timezone,
             fail_fast,
         })
-    }
-}
-
-impl Default for FromCSVOptions {
-    /// Returns the default parsing options (comma separator, ISO timestamp/date formats, no timezone).
-    #[expect(clippy::expect_used)]
-    fn default() -> Self {
-        Self {
-            sep: Self::SEP_DEFAULT.to_string(),
-            timestamp_format: DateTimeFormat::for_parsing(Self::TIMESTAMP_FORMAT_DEFAULT)
-                .expect("default timestamp format should be valid"),
-            date_format: DateTimeFormat::for_parsing(Self::DATE_FORMAT_DEFAULT)
-                .expect("default date format should be valid"),
-            timezone: None,
-            fail_fast: false,
-        }
     }
 }
 
@@ -132,11 +138,19 @@ impl FromCSV {
     pub fn new(session_timezone: Arc<str>) -> Self {
         Self {
             session_timezone,
-            // - The first element is a `StringArray` containing CSV-formatted values.
-            // - The second element is a `StringArray` representing the schema associated with the CSV data.
-            // - Optionally, the third element is a `MapArray` containing options related to CSV parsing.
-            signature: Signature::user_defined(Volatility::Immutable),
+            timestamp_ntz: false,
+            // Unformatted time-only timestamps resolve against the current date.
+            signature: Signature::user_defined(Volatility::Stable),
         }
+    }
+
+    pub fn with_timestamp_ntz(mut self, timestamp_ntz: bool) -> Self {
+        self.timestamp_ntz = timestamp_ntz;
+        self
+    }
+
+    pub fn timestamp_ntz(&self) -> bool {
+        self.timestamp_ntz
     }
 
     pub fn session_timezone(&self) -> &str {
@@ -172,54 +186,90 @@ impl ScalarUDFImpl for FromCSV {
                 arg_fields.len()
             );
         };
-        let schema_str = if let Some(schema) = scalar_arguments.get(1) {
-            match schema {
-                Some(ScalarValue::Utf8(Some(s)))
-                | Some(ScalarValue::LargeUtf8(Some(s)))
-                | Some(ScalarValue::Utf8View(Some(s))) => s.as_str(),
-                None | Some(_) => {
+        let schema_str = match scalar_arguments.get(1).and_then(|opt| opt.as_ref()) {
+            Some(scalar) => match scalar_string_value(scalar).ok().flatten() {
+                Some(s) => s,
+                None => {
                     return plan_err!(
                         "`{}` function requires the schema argument to be a string literal",
                         Self::FROM_CSV_NAME
                     );
                 }
+            },
+            None => {
+                return plan_err!(
+                    "`{}` function requires the schema argument to be a string literal",
+                    Self::FROM_CSV_NAME
+                );
             }
-        } else {
-            return plan_err!(
-                "`{}` function requires 2 or 3 arguments, got {}",
-                Self::FROM_CSV_NAME,
-                scalar_arguments.len()
-            );
         };
 
-        let dt = DataType::Struct(parse_csv_schema(schema_str, &self.session_timezone)?);
+        let dt = DataType::Struct(parse_csv_schema_with_tz(
+            schema_str,
+            &self.session_timezone,
+            self.timestamp_ntz,
+        )?);
         Ok(Arc::new(Field::new(self.name(), dt, csv.is_nullable())))
     }
 
     /// Executes the function with given arguments and produces the resulting array
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let session_timezone = self.session_timezone.to_string();
+        let timestamp_ntz = self.timestamp_ntz;
         let ScalarFunctionArgs { args, .. } = args;
         make_scalar_function(
-            move |inner_args| spark_from_csv_inner(inner_args, session_timezone.as_str()),
+            move |inner_args| {
+                spark_from_csv_inner_with_tz(inner_args, session_timezone.as_str(), timestamp_ntz)
+            },
             vec![],
         )(&args)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        let is_str_or_null = |dt: &DataType| {
+            let leaf = unwrap_dictionary_and_ree(dt);
+            leaf.is_string() || leaf.is_null()
+        };
         match arg_types {
-            [DataType::Utf8, DataType::Utf8] | [DataType::LargeUtf8, DataType::Utf8] => {
-                Ok(vec![arg_types[0].clone(), arg_types[1].clone()])
+            [csv_dt, schema_dt] if is_str_or_null(csv_dt) && is_str_or_null(schema_dt) => {
+                Ok(vec![DataType::Utf8, DataType::Utf8])
             }
-            [
-                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
-                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
-                DataType::Map(_, _),
-            ] => Ok(vec![
-                arg_types[0].clone(),
-                arg_types[1].clone(),
-                arg_types[2].clone(),
-            ]),
+            [csv_dt, schema_dt, opts_dt]
+                if is_str_or_null(csv_dt)
+                    && is_str_or_null(schema_dt)
+                    && matches!(
+                        unwrap_dictionary_and_ree(opts_dt),
+                        DataType::Map(_, _) | DataType::Null
+                    ) =>
+            {
+                let coerced_opts = if unwrap_dictionary_and_ree(opts_dt).is_null() {
+                    DataType::Map(
+                        Arc::new(Field::new(
+                            "entries",
+                            DataType::Struct(
+                                vec![
+                                    Field::new(
+                                        spec::SAIL_MAP_KEY_FIELD_NAME,
+                                        DataType::Utf8,
+                                        false,
+                                    ),
+                                    Field::new(
+                                        spec::SAIL_MAP_VALUE_FIELD_NAME,
+                                        DataType::Utf8,
+                                        true,
+                                    ),
+                                ]
+                                .into(),
+                            ),
+                            false,
+                        )),
+                        false,
+                    )
+                } else {
+                    unwrap_dictionary_and_ree(opts_dt).clone()
+                };
+                Ok(vec![DataType::Utf8, DataType::Utf8, coerced_opts])
+            }
             _ => plan_err!(
                 "`{}` function requires 2 or 3 arguments, got {}",
                 Self::FROM_CSV_NAME,
@@ -230,63 +280,51 @@ impl ScalarUDFImpl for FromCSV {
 }
 
 /// Core implementation of the `from_csv` function logic.
-///
-/// This function processes an array of CSV lines, using a specified schema string,
-/// and converts them into a `StructArray` of scalar values. It supports custom parsing options
-/// including custom field delimiters and timestamp formats. It expects at least two arguments:
-/// an array of CSV strings and a schema string. Optionally, a map of parsing options can be provided.
-///
-/// # Parameters
-/// - `args`: An array of input arrays, where:
-///   - `args[0]` is a `StringArray` containing the CSV data lines.
-///   - `args[1]` is a `StringArray` containing the schema definition.
-///   - `args[2]` (optional) is a `MapArray` of options like delimiters, timestamp formats, etc.
-///
-/// # Returns
-/// A `Result` containing a `StructArray` which stores parsed CSV values per specified schema.
-///
-/// # Errors
-/// This function returns an error if:
-/// - The number of arguments is incorrect (not 2 or 3).
-/// - Schema parsing fails due to errors in the schema string.
-/// - CSV line parsing fails, such as when field count mismatches or data type conversion errors occur.
-fn spark_from_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<ArrayRef> {
-    if args.len() < 2 || args.len() > 3 {
+fn spark_from_csv_inner_with_tz(
+    args: &[ArrayRef],
+    session_timezone: &str,
+    timestamp_ntz: bool,
+) -> Result<ArrayRef> {
+    let (Some(csv_arg), Some(schema_arg)) = (args.first(), args.get(1)) else {
         return exec_err!(
             "`{}` function requires 2 or 3 arguments, got {}",
             FromCSV::FROM_CSV_NAME,
             args.len()
         );
     };
+    if args.len() > 3 {
+        return exec_err!(
+            "`{}` function requires 2 or 3 arguments, got {}",
+            FromCSV::FROM_CSV_NAME,
+            args.len()
+        );
+    }
 
-    let array: &StringArray = downcast_arg!(&args[0], StringArray);
-    let schema_str: &StringArray = downcast_arg!(&args[1], StringArray);
-    let schema_str: &str = if schema_str.is_empty() {
+    let array = StringColumnAccessor::try_from_array(csv_arg.as_ref())?;
+    let schema_col = StringColumnAccessor::try_from_array(schema_arg.as_ref())?;
+    let Some(schema_str) = schema_col.value_at(0) else {
         return exec_err!(
             "`{}` function requires a schema string, got an empty string",
             FromCSV::FROM_CSV_NAME
         );
-    } else {
-        schema_str.value(0)
     };
 
-    // Spark validates option VALUES lazily, inside the non-null evaluation path, so a bad option
-    // is not seen when every input row is NULL. A structurally invalid map (a NULL key or value)
-    // is still rejected eagerly, because Spark fails that during map conversion. See F2 in the
-    // #2255 review.
+    let has_non_null = (0..array.len()).any(|i| !array.is_null_at(i));
+
     let options: FromCSVOptions = if let Some(options) = args.get(2) {
-        let map = downcast_arg!(options, MapArray);
+        let unpacked_opts = unpack_if_encoded(options)?;
+        let map = downcast_arg!(&unpacked_opts, MapArray);
         reject_null_entries(map, CsvFunction::From)?;
-        if array.null_count() < array.len() {
+        if has_non_null {
             FromCSVOptions::from_map(map)?
         } else {
-            FromCSVOptions::default()
+            FromCSVOptions::default_options()
         }
     } else {
-        FromCSVOptions::default()
+        FromCSVOptions::default_options()
     };
 
-    let fields: Fields = parse_csv_schema(schema_str, session_timezone)?;
+    let fields: Fields = parse_csv_schema_with_tz(schema_str, session_timezone, timestamp_ntz)?;
     // The schema is constant for the batch; decode interval qualifiers before the row loop.
     let interval_qualifiers = fields
         .iter()
@@ -306,26 +344,34 @@ fn spark_from_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Arr
         vec![Vec::with_capacity(array.len()); fields.len()];
     let mut validity: Vec<bool> = Vec::with_capacity(array.len());
 
+    let resolved_tz = if has_non_null {
+        match options.timezone {
+            Some(tz) => Some(tz),
+            None => Some(
+                SparkTimeZone::parse(session_timezone).map_err(|e| exec_datafusion_err!("{e}"))?,
+            ),
+        }
+    } else {
+        None
+    };
+
     for i in 0..array.len() {
-        if array.is_null(i) {
-            for j in 0..children_scalars.len() {
-                children_scalars[j].push(ScalarValue::try_new_null(fields[j].data_type())?);
+        let Some(line) = array.value_at(i) else {
+            for (col_scalars, field) in children_scalars.iter_mut().zip(fields.iter()) {
+                col_scalars.push(ScalarValue::try_new_null(field.data_type())?);
             }
             validity.push(false);
-        } else {
-            let line: &str = array.value(i);
-            let values: Vec<ScalarValue> = parse_csv_line_to_scalar_values(
-                line,
-                &options,
-                &fields,
-                &interval_qualifiers,
-                session_timezone,
-            )?;
-            for (j, value) in values.into_iter().enumerate() {
-                children_scalars[j].push(value);
-            }
-            validity.push(true);
+            continue;
+        };
+        let tz = resolved_tz
+            .as_ref()
+            .ok_or_else(|| exec_datafusion_err!("session timezone missing for non-null CSV row"))?;
+        let values: Vec<ScalarValue> =
+            parse_csv_line_to_scalar_values(line, &options, &fields, &interval_qualifiers, tz)?;
+        for (col_scalars, value) in children_scalars.iter_mut().zip(values) {
+            col_scalars.push(value);
         }
+        validity.push(true);
     }
 
     let children_arrays: Vec<ArrayRef> = children_scalars
@@ -364,7 +410,7 @@ fn parse_csv_line_to_scalar_values(
     options: &FromCSVOptions,
     fields: &Fields,
     interval_qualifiers: &[Option<spec::SparkIntervalMetadata>],
-    session_timezone: &str,
+    effective_tz: &SparkTimeZone,
 ) -> Result<Vec<ScalarValue>> {
     let values: Vec<&str> = line.split(&options.sep).map(|s| s.trim()).collect();
 
@@ -390,10 +436,13 @@ fn parse_csv_line_to_scalar_values(
                         parse_csv_interval(value, field.data_type(), *qualifier, options.fail_fast)
                     }
                     DataType::Timestamp(_, _) => {
-                        parse_timestamp(field.data_type(), value, options, session_timezone)
+                        parse_timestamp(field.data_type(), value, options, effective_tz)
                     }
                     DataType::Date32 | DataType::Date64 => {
-                        parse_date(field.data_type(), value, options)
+                        parse_date(field.data_type(), value, options, effective_tz)
+                    }
+                    DataType::Time32(_) | DataType::Time64(_) => {
+                        parse_time(field.data_type(), value, options)
                     }
                     _ => ScalarValue::try_from_string(value.to_string(), field.data_type()),
                 }
@@ -447,153 +496,71 @@ fn parse_timestamp(
     data_type: &DataType,
     value: &str,
     options: &FromCSVOptions,
-    session_timezone: &str,
+    effective_tz: &SparkTimeZone,
 ) -> Result<ScalarValue> {
-    let (time_unit, timezone) = match data_type {
-        DataType::Timestamp(time_unit, timezone) => (*time_unit, timezone.clone()),
-        _ => {
-            return exec_err!(
-                "Expected timestamp data type for CSV timestamp parsing, got {data_type:?}"
-            );
-        }
+    let DataType::Timestamp(time_unit, timezone) = data_type else {
+        return exec_err!(
+            "Expected timestamp data type for CSV timestamp parsing, got {data_type:?}"
+        );
     };
-
-    let parsed = options
-        .timestamp_format
-        .parse_datetime_value(value)
-        .map_err(|e| {
-            DataFusionError::Execution(format!("Failed to parse timestamp '{value}': {e}"))
-        })?;
-    let naive_datetime = parsed.datetime;
-    // Preserve option validation even when NTZ ignores the timezone's value.
-    let option_timezone = match (parsed.offset, options.timezone.as_deref()) {
-        (None, Some(tz)) => Some(
-            SparkTimeZone::parse(tz)
-                .map_err(|e| DataFusionError::Execution(format!("Invalid timezone '{tz}': {e}")))?,
-        ),
-        _ => None,
-    };
-
-    let naive_micros = naive_datetime.and_utc().timestamp_micros();
-    let sub_micro_nanos = i64::from(naive_datetime.and_utc().timestamp_subsec_nanos() % 1_000);
-    let out_tz = timezone.as_ref().map(|_| Arc::from("UTC"));
-
-    let utc_micros = if timezone.is_none() {
-        naive_micros
-    } else if let Some(offset) = parsed.offset {
-        let offset_micros = i64::from(offset.local_minus_utc()) * 1_000_000;
-        naive_micros
-            .checked_sub(offset_micros)
-            .ok_or_else(|| DataFusionError::Execution("cannot apply parsed offset".to_string()))?
-    } else if let Some(ref parsed_tz) = parsed.timezone {
-        let tz = SparkTimeZone::parse(parsed_tz).map_err(|e| {
-            DataFusionError::Execution(format!("Invalid timezone '{parsed_tz}': {e}"))
-        })?;
-        tz.local_to_utc_micros(naive_micros)
-            .ok_or_else(|| DataFusionError::Execution("timestamp out of range".to_string()))?
-    } else if let Some(tz) = option_timezone {
-        tz.local_to_utc_micros(naive_micros)
-            .ok_or_else(|| DataFusionError::Execution("timestamp out of range".to_string()))?
+    let is_ltz = timezone.is_some();
+    let fmt = if is_ltz {
+        options.timestamp_format.as_ref()
     } else {
-        let tz = SparkTimeZone::parse(session_timezone).map_err(|e| {
-            DataFusionError::Execution(format!("Invalid timezone '{session_timezone}': {e}"))
-        })?;
-        tz.local_to_utc_micros(naive_micros)
-            .ok_or_else(|| DataFusionError::Execution("timestamp out of range".to_string()))?
+        options.timestamp_ntz_format.as_ref()
     };
-
+    let ticks = parse_structured_timestamp(value, *time_unit, is_ltz, fmt, effective_tz)?;
+    let out_tz = timezone.as_ref().map(|_| Arc::from("UTC"));
     match time_unit {
-        TimeUnit::Second => Ok(ScalarValue::TimestampSecond(
-            Some(utc_micros.div_euclid(1_000_000)),
-            out_tz,
-        )),
-        TimeUnit::Millisecond => Ok(ScalarValue::TimestampMillisecond(
-            Some(utc_micros.div_euclid(1_000)),
-            out_tz,
-        )),
-        TimeUnit::Microsecond => Ok(ScalarValue::TimestampMicrosecond(Some(utc_micros), out_tz)),
-        TimeUnit::Nanosecond => {
-            let nanos = utc_micros
-                .checked_mul(1_000)
-                .and_then(|v| v.checked_add(sub_micro_nanos))
-                .ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "Failed to parse timestamp '{value}': value out of range for nanoseconds"
-                    ))
-                })?;
-            Ok(ScalarValue::TimestampNanosecond(Some(nanos), out_tz))
-        }
+        TimeUnit::Second => Ok(ScalarValue::TimestampSecond(Some(ticks), out_tz)),
+        TimeUnit::Millisecond => Ok(ScalarValue::TimestampMillisecond(Some(ticks), out_tz)),
+        TimeUnit::Microsecond => Ok(ScalarValue::TimestampMicrosecond(Some(ticks), out_tz)),
+        TimeUnit::Nanosecond => Ok(ScalarValue::TimestampNanosecond(Some(ticks), out_tz)),
     }
 }
 
-/// Parses a date from a string value using a specified format.
-///
-/// This function attempts to parse the input string `value` into a date,
-/// using the Java-compatible format specified in `options`.
-///
-/// # Parameters
-/// - `data_type`: The data type of the date (Date32 or Date64).
-/// - `value`: The string representation of the date to be parsed.
-/// - `options`: An instance of `FromCSVOptions` that contains the format
-///   to use when parsing the date.
-///
-/// # Returns
-/// A `ScalarValue` representing the parsed date, or an error message if
-/// parsing fails due to incompatible formats or input.
-///
-/// # Errors
-/// Returns an error if the input `value` doesn't match the expected `format`,
-/// or if parsing the date fails.
-fn parse_date(data_type: &DataType, value: &str, options: &FromCSVOptions) -> Result<ScalarValue> {
-    let parsed = options
-        .date_format
-        .parse_datetime_value(value)
-        .map_err(|e| DataFusionError::Execution(format!("Failed to parse date '{value}': {e}")))?;
-    let naive_date = parsed.datetime.date();
-
+fn parse_date(
+    data_type: &DataType,
+    value: &str,
+    options: &FromCSVOptions,
+    effective_tz: &SparkTimeZone,
+) -> Result<ScalarValue> {
+    let days = parse_structured_date32(value, options.date_format.as_ref(), Some(effective_tz))?;
     match data_type {
-        DataType::Date32 => {
-            let days = naive_date
-                .signed_duration_since(
-                    #[expect(clippy::unwrap_used)]
-                    chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(),
-                )
-                .num_days() as i32;
-            Ok(ScalarValue::Date32(Some(days)))
-        }
-        DataType::Date64 => {
-            let millis = naive_date
-                .signed_duration_since(
-                    #[expect(clippy::unwrap_used)]
-                    chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(),
-                )
-                .num_milliseconds();
-            Ok(ScalarValue::Date64(Some(millis)))
-        }
+        DataType::Date32 => Ok(ScalarValue::Date32(Some(days))),
+        DataType::Date64 => Ok(ScalarValue::Date64(Some(date32_to_date64_millis(days)?))),
         _ => exec_err!("Expected date data type for CSV date parsing, got {data_type:?}"),
     }
 }
 
-/// Parses a schema string into Arrow `Fields`.
-///
-/// This function takes a schema definition as a string and converts it into a
-/// `Fields` structure, which represents a collection of `Field` items. Each `Field`
-/// has a name and a `DataType`, providing a detailed schema that can be used in datasets.
-///
-/// # Parameters
-/// - `schema`: A string representing the schema, which uses a format like
-///   "name STRING, age INT". This string defines the names and types of fields
-///   in a database or data structure.
-///
-/// # Returns
-/// A `Result` containing `Fields`, which are essentially a list of `Field`
-/// items. Each `Field` describes a single attribute, including its name
-/// and data type.
-///
-/// # Errors
-/// Returns an error if the schema string is invalid, such as if it contains
-/// duplicate field names or uses an unsupported field type syntax.
-fn parse_csv_schema(schema: &str, session_timezone: &str) -> Result<Fields> {
+fn parse_time(data_type: &DataType, value: &str, options: &FromCSVOptions) -> Result<ScalarValue> {
+    let nanos = parse_structured_time_nanos(value, options.time_format.as_ref())?;
+    match data_type {
+        DataType::Time32(TimeUnit::Second) => {
+            let secs = scale_time_nanos_to_unit(nanos, TimeUnit::Second)?;
+            let v = i32::try_from(secs)
+                .map_err(|_| exec_datafusion_err!("Time32(Second) overflow: {secs}"))?;
+            Ok(ScalarValue::Time32Second(Some(v)))
+        }
+        DataType::Time32(TimeUnit::Millisecond) => {
+            let millis = scale_time_nanos_to_unit(nanos, TimeUnit::Millisecond)?;
+            let v = i32::try_from(millis)
+                .map_err(|_| exec_datafusion_err!("Time32(Millisecond) overflow: {millis}"))?;
+            Ok(ScalarValue::Time32Millisecond(Some(v)))
+        }
+        DataType::Time64(TimeUnit::Microsecond) => Ok(ScalarValue::Time64Microsecond(Some(
+            scale_time_nanos_to_unit(nanos, TimeUnit::Microsecond)?,
+        ))),
+        DataType::Time64(TimeUnit::Nanosecond) => Ok(ScalarValue::Time64Nanosecond(Some(nanos))),
+        other => exec_err!("Expected time data type for CSV time parsing, got {other:?}"),
+    }
+}
+
+fn parse_csv_schema_with_tz(
+    schema: &str,
+    session_timezone: &str,
+    timestamp_ntz: bool,
+) -> Result<Fields> {
     let schema = schema.trim();
     let data_type = sail_sql_analyzer::data_type::parse_schema(schema)
         .map_err(|e| DataFusionError::Plan(format!("Failed to parse schema '{schema}': {e}")))?;
@@ -613,7 +580,7 @@ fn parse_csv_schema(schema: &str, session_timezone: &str) -> Result<Fields> {
         }
         validate_csv_data_type(&f.data_type)?;
     }
-    create_data_type_resolver(session_timezone)
+    create_data_type_resolver(session_timezone, timestamp_ntz)
         .resolve_fields(&fields)
         .map_err(|e| DataFusionError::Plan(e.to_string()))
 }
@@ -629,10 +596,10 @@ fn parse_data_type_with_session_timezone(raw: &str, session_timezone: &str) -> R
     resolve_arrow_data_type(&data_type, session_timezone)
 }
 
-fn create_data_type_resolver(session_timezone: &str) -> DataTypeResolver {
+fn create_data_type_resolver(session_timezone: &str, timestamp_ntz: bool) -> DataTypeResolver {
     DataTypeResolver {
         session_timezone: Arc::from(session_timezone),
-        default_timestamp_ltz: true,
+        default_timestamp_ltz: !timestamp_ntz,
         use_large_var_types: false,
     }
 }
@@ -643,7 +610,7 @@ fn resolve_arrow_data_type(dt: &spec::DataType, session_timezone: &str) -> Resul
         spec::DataType::UserDefined { sql_type, .. } => sql_type,
         dt => dt,
     };
-    create_data_type_resolver(session_timezone)
+    create_data_type_resolver(session_timezone, false)
         .resolve_data_type(dt)
         .map_err(|e| DataFusionError::Plan(e.to_string()))
 }
@@ -689,6 +656,14 @@ mod tests {
     };
 
     use super::*;
+
+    fn spark_from_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<ArrayRef> {
+        spark_from_csv_inner_with_tz(args, session_timezone, false)
+    }
+
+    fn parse_csv_schema(schema: &str, session_timezone: &str) -> Result<Fields> {
+        parse_csv_schema_with_tz(schema, session_timezone, false)
+    }
 
     /// Unit test for `spark_from_csv_inner` that verifies CSV parsing into a `StructArray`.
     /// This test simulates a column of CSV lines and checks:

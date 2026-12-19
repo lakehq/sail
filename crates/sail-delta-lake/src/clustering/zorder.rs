@@ -17,6 +17,9 @@ use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit, i256};
 use datafusion::common::{Result, ScalarValue, exec_err, plan_err};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::PhysicalExpr;
+use sail_common::datetime::calendar::civil_to_micros_i128;
+use sail_common::datetime::parse::{parse_date_string, parse_timestamp_string_nanos};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 
 use crate::clustering::hilbert::str_to_sortable_u64_with_boundaries;
@@ -972,24 +975,55 @@ fn stat_value_to_coord(
             Some(str_to_sortable_u64_with_boundaries(s, string_boundaries))
         }
         (StatValue::String(s), DataType::Date32) => {
-            let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
-            let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?;
-            let days = i32::try_from(date.signed_duration_since(epoch).num_days()).ok()?;
+            if s.trim().contains(['T', ' ']) {
+                return None;
+            }
+            let days = parse_date_string(s)?;
             Some(((((days as u32) ^ 0x8000_0000) as u64) << 32).max(1))
         }
         (StatValue::String(s), DataType::Timestamp(unit, _)) => {
-            let dt = chrono::DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.to_utc())
-                .or_else(|_| {
-                    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
-                        .map(|ndt| ndt.and_utc())
-                })
-                .ok()?;
+            let (parsed, sub_micro_nanos) = parse_timestamp_string_nanos(s)?;
+            if parsed.just_time || sub_micro_nanos >= 1_000 {
+                return None;
+            }
+            let [
+                year,
+                raw_month,
+                raw_day,
+                raw_hour,
+                raw_minute,
+                raw_second,
+                raw_micros,
+                _,
+                _,
+            ] = parsed.segments;
+            let month = u8::try_from(raw_month).ok()?;
+            let day = u8::try_from(raw_day).ok()?;
+            let hour = u8::try_from(raw_hour).ok()?;
+            let minute = u8::try_from(raw_minute).ok()?;
+            let second = u8::try_from(raw_second).ok()?;
+            let micros = u32::try_from(raw_micros).ok()?;
+            let wall_micros = civil_to_micros_i128(year, month, day, hour, minute, second, micros)?;
+            let tz = match parsed.timezone.as_deref() {
+                Some(embedded) => SparkTimeZone::parse_embedded(embedded).ok()?,
+                None => SparkTimeZone::FixedOffset(0),
+            };
             let val = match unit {
-                TimeUnit::Second => dt.timestamp(),
-                TimeUnit::Millisecond => dt.timestamp_millis(),
-                TimeUnit::Microsecond => dt.timestamp_micros(),
-                TimeUnit::Nanosecond => dt.timestamp_nanos_opt()?,
+                TimeUnit::Second => {
+                    let lm_s = i64::try_from(wall_micros.div_euclid(1_000_000)).ok()?;
+                    tz.local_to_utc_ticks(lm_s, TimeUnit::Second)?
+                }
+                TimeUnit::Millisecond => {
+                    let lm_ms = i64::try_from(wall_micros.div_euclid(1_000)).ok()?;
+                    tz.local_to_utc_ticks(lm_ms, TimeUnit::Millisecond)?
+                }
+                TimeUnit::Microsecond => tz.local_to_utc_micros_i128(wall_micros)?,
+                TimeUnit::Nanosecond => {
+                    let utc_us = tz.local_to_utc_micros_i128(wall_micros)?;
+                    utc_us
+                        .checked_mul(1_000)?
+                        .checked_add(i64::from(sub_micro_nanos))?
+                }
             };
             Some(((val as u64) ^ 0x8000_0000_0000_0000).max(1))
         }

@@ -3,18 +3,22 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, Decimal128Array, Decimal256Array, Float32Array, Float64Array, Int64Array,
-    StringArray, UInt64Array,
+    Array, ArrayRef, Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
+    Float16Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, i256};
-use datafusion_common::{Result, exec_err, internal_err};
+use datafusion_common::{Result, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_functions::utils::make_scalar_function;
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
+use crate::scalar::datetime::convert_tz::unpack_if_encoded;
+use crate::scalar::datetime::utils::exec::StringColumnAccessor;
 use crate::utils::nested::downcast_arg;
 
 /// The `to_char` / `to_varchar` function for numeric input, formatting a decimal value
@@ -75,8 +79,10 @@ impl ScalarUDFImpl for ToChar {
                 args.arg_fields.len(),
             ));
         };
+        let val_leaf = unwrap_dictionary_and_ree(value.data_type());
+        let fmt_leaf = unwrap_dictionary_and_ree(format.data_type());
         let nullable = matches!(
-            value.data_type(),
+            val_leaf,
             DataType::Float16
                 | DataType::Float32
                 | DataType::Float64
@@ -85,8 +91,10 @@ impl ScalarUDFImpl for ToChar {
                 | DataType::Utf8View
                 | DataType::Null
         ) || value.is_nullable()
+            || unpacked_values_nullable(value.data_type())
             || format.is_nullable()
-            || format.data_type().is_null();
+            || unpacked_values_nullable(format.data_type())
+            || fmt_leaf.is_null();
         Ok(Arc::new(Field::new(self.name(), DataType::Utf8, nullable)))
     }
 
@@ -98,18 +106,18 @@ impl ScalarUDFImpl for ToChar {
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         let func_name = self.name();
-        if arg_types.len() != 2 {
+        let [val_dt, fmt_dt] = arg_types else {
             return Err(invalid_arg_count_exec_err(
                 func_name,
                 (2, 2),
                 arg_types.len(),
             ));
-        }
+        };
         // Mirror Spark's implicit cast of the input to `DecimalType`:
         // integers convert exactly, floats keep Spark's `DecimalType.forType` semantics
         // (handled natively at runtime to match the JVM's shortest decimal representation),
         // and strings are parsed as `DecimalType.SYSTEM_DEFAULT`, i.e. DECIMAL(38, 18).
-        let value_type = match &arg_types[0] {
+        let value_type = match unwrap_dictionary_and_ree(val_dt) {
             DataType::Null => DataType::Null,
             DataType::Int8
             | DataType::Int16
@@ -121,21 +129,23 @@ impl ScalarUDFImpl for ToChar {
             DataType::UInt64 => DataType::UInt64,
             DataType::Float16 | DataType::Float32 => DataType::Float32,
             DataType::Float64 => DataType::Float64,
+            DataType::Decimal32(precision, scale) => DataType::Decimal32(*precision, *scale),
+            DataType::Decimal64(precision, scale) => DataType::Decimal64(*precision, *scale),
             DataType::Decimal128(precision, scale) => DataType::Decimal128(*precision, *scale),
             DataType::Decimal256(precision, scale) => DataType::Decimal256(*precision, *scale),
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
-            other => {
+            _ => {
                 return Err(unsupported_data_type_exec_err(
                     func_name,
                     "NUMERIC or STRING",
-                    other,
+                    val_dt,
                 ));
             }
         };
-        match &arg_types[1] {
+        match unwrap_dictionary_and_ree(fmt_dt) {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => {}
-            other => {
-                return Err(unsupported_data_type_exec_err(func_name, "STRING", other));
+            _ => {
+                return Err(unsupported_data_type_exec_err(func_name, "STRING", fmt_dt));
             }
         }
         Ok(vec![value_type, DataType::Utf8])
@@ -143,20 +153,27 @@ impl ScalarUDFImpl for ToChar {
 }
 
 fn spark_to_char_impl(args: &[ArrayRef], ansi_mode: bool) -> Result<ArrayRef> {
-    let num_rows = args[0].len();
+    let [value_arg, format_arg] = args else {
+        return Err(invalid_arg_count_exec_err(
+            "spark_to_char",
+            (2, 2),
+            args.len(),
+        ));
+    };
+    let num_rows = value_arg.len();
     if num_rows == 0 {
         return Ok(Arc::new(StringArray::from(Vec::<Option<String>>::new())));
     }
     // The format is foldable in Spark, so all (expanded) rows hold the same value.
-    let format_arr = downcast_arg!(&args[1], StringArray);
-    if format_arr.is_null(0) {
+    let format_acc = StringColumnAccessor::try_from_array(format_arg.as_ref())?;
+    let Some(raw_format) = format_acc.value_at(0) else {
         return Ok(Arc::new(StringArray::from(vec![None::<String>; num_rows])));
-    }
+    };
     // Spark uppercases the format before parsing it, making it case-insensitive.
-    let format = format_arr.value(0).to_uppercase();
+    let format = raw_format.to_uppercase();
     let number_format = NumberFormat::try_new(&format)?;
 
-    let values = decimal_string_values(&args[0], ansi_mode)?;
+    let values = decimal_string_values(value_arg, ansi_mode)?;
     let result: Result<Vec<Option<String>>> = values
         .into_iter()
         .map(|value| match value {
@@ -233,7 +250,7 @@ impl DecimalString {
             Some((integer, fraction)) => (integer, fraction),
             None => (unsigned, ""),
         };
-        let (integer, fraction) = round_half_up(integer, fraction, scale);
+        let (integer, fraction) = round_half_up(integer, fraction, scale)?;
         if integer.trim_start_matches('0').len() > precision - scale {
             return overflow(&formatted);
         }
@@ -250,13 +267,13 @@ impl DecimalString {
 
 /// Rounds a decimal number given as integer and fraction digit strings to `scale`
 /// fractional digits, rounding half-up (away from zero) like Java's `RoundingMode.HALF_UP`.
-fn round_half_up(integer: &str, fraction: &str, scale: usize) -> (String, String) {
+fn round_half_up(integer: &str, fraction: &str, scale: usize) -> Result<(String, String)> {
     if fraction.len() <= scale {
-        return (integer.to_string(), fraction.to_string());
+        return Ok((integer.to_string(), fraction.to_string()));
     }
     let (kept, rest) = fraction.split_at(scale);
     let mut combined: Vec<u8> = integer.bytes().chain(kept.bytes()).collect();
-    if rest.as_bytes()[0] >= b'5' {
+    if rest.as_bytes().first().is_some_and(|&b| b >= b'5') {
         let mut i = combined.len();
         loop {
             if i == 0 {
@@ -264,28 +281,75 @@ fn round_half_up(integer: &str, fraction: &str, scale: usize) -> (String, String
                 break;
             }
             i -= 1;
-            if combined[i] == b'9' {
-                combined[i] = b'0';
+            let Some(slot) = combined.get_mut(i) else {
+                return internal_err!("to_char: rounding index out of bounds");
+            };
+            if *slot == b'9' {
+                *slot = b'0';
             } else {
-                combined[i] += 1;
+                *slot += 1;
                 break;
             }
         }
     }
-    let split = combined.len() - scale;
-    #[expect(clippy::unwrap_used)]
-    let combined = String::from_utf8(combined).unwrap();
+    let split = combined.len().saturating_sub(scale);
+    let combined = String::from_utf8(combined)
+        .map_err(|e| exec_datafusion_err!("to_char: invalid UTF-8 digits: {e}"))?;
     let (integer, fraction) = combined.split_at(split);
-    (integer.to_string(), fraction.to_string())
+    Ok((integer.to_string(), fraction.to_string()))
 }
 
 /// Converts the value array into per-row decimal strings, mirroring Spark's implicit
 /// cast of the `to_char` input to a decimal type.
 fn decimal_string_values(array: &ArrayRef, ansi_mode: bool) -> Result<Vec<Option<DecimalString>>> {
+    let unpacked = unpack_if_encoded(array)?;
+    let array = &unpacked;
     match array.data_type() {
         DataType::Null => Ok(vec![None; array.len()]),
+        DataType::Int8 => {
+            let values = downcast_arg!(array, Int8Array);
+            Ok(values
+                .iter()
+                .map(|v| v.map(|v| DecimalString::from_unscaled(&v.to_string(), 0)))
+                .collect())
+        }
+        DataType::Int16 => {
+            let values = downcast_arg!(array, Int16Array);
+            Ok(values
+                .iter()
+                .map(|v| v.map(|v| DecimalString::from_unscaled(&v.to_string(), 0)))
+                .collect())
+        }
+        DataType::Int32 => {
+            let values = downcast_arg!(array, Int32Array);
+            Ok(values
+                .iter()
+                .map(|v| v.map(|v| DecimalString::from_unscaled(&v.to_string(), 0)))
+                .collect())
+        }
         DataType::Int64 => {
             let values = downcast_arg!(array, Int64Array);
+            Ok(values
+                .iter()
+                .map(|v| v.map(|v| DecimalString::from_unscaled(&v.to_string(), 0)))
+                .collect())
+        }
+        DataType::UInt8 => {
+            let values = downcast_arg!(array, UInt8Array);
+            Ok(values
+                .iter()
+                .map(|v| v.map(|v| DecimalString::from_unscaled(&v.to_string(), 0)))
+                .collect())
+        }
+        DataType::UInt16 => {
+            let values = downcast_arg!(array, UInt16Array);
+            Ok(values
+                .iter()
+                .map(|v| v.map(|v| DecimalString::from_unscaled(&v.to_string(), 0)))
+                .collect())
+        }
+        DataType::UInt32 => {
+            let values = downcast_arg!(array, UInt32Array);
             Ok(values
                 .iter()
                 .map(|v| v.map(|v| DecimalString::from_unscaled(&v.to_string(), 0)))
@@ -299,6 +363,18 @@ fn decimal_string_values(array: &ArrayRef, ansi_mode: bool) -> Result<Vec<Option
                 .collect())
         }
         // Spark widens floats to double before converting to DECIMAL(14, 7).
+        DataType::Float16 => {
+            let values = downcast_arg!(array, Float16Array);
+            values
+                .iter()
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(v) => {
+                        DecimalString::try_from_float(f64::from(v.to_f32()), 14, 7, ansi_mode)
+                    }
+                })
+                .collect()
+        }
         DataType::Float32 => {
             let values = downcast_arg!(array, Float32Array);
             values
@@ -319,6 +395,22 @@ fn decimal_string_values(array: &ArrayRef, ansi_mode: bool) -> Result<Vec<Option
                 })
                 .collect()
         }
+        DataType::Decimal32(_, scale) => {
+            let scale = i32::from(*scale);
+            let values = downcast_arg!(array, Decimal32Array);
+            Ok(values
+                .iter()
+                .map(|v| v.map(|v| DecimalString::from_unscaled(&v.to_string(), scale)))
+                .collect())
+        }
+        DataType::Decimal64(_, scale) => {
+            let scale = i32::from(*scale);
+            let values = downcast_arg!(array, Decimal64Array);
+            Ok(values
+                .iter()
+                .map(|v| v.map(|v| DecimalString::from_unscaled(&v.to_string(), scale)))
+                .collect())
+        }
         DataType::Decimal128(_, scale) => {
             let scale = *scale as i32;
             let values = downcast_arg!(array, Decimal128Array);
@@ -335,7 +427,7 @@ fn decimal_string_values(array: &ArrayRef, ansi_mode: bool) -> Result<Vec<Option
                 .map(|v| v.map(|v: i256| DecimalString::from_unscaled(&v.to_string(), scale)))
                 .collect())
         }
-        DataType::Utf8 => {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
             // Parse strings as DECIMAL(38, 18) like Spark; in non-ANSI mode a safe cast
             // turns unparseable or overflowing values into NULL.
             let options = CastOptions {
@@ -527,7 +619,12 @@ impl NumberFormat {
                         match group_token {
                             GroupToken::Digits(digits) if !reached_decimal_point => {
                                 for _ in 0..digits.count() {
-                                    match input_before[before_index] {
+                                    let Some(&ch) = input_before.get(before_index) else {
+                                        return internal_err!(
+                                            "to_char: before_index out of bounds"
+                                        );
+                                    };
+                                    match ch {
                                         // The format has more digits than the value:
                                         // a `0`-led sequence zero-pads the result, while
                                         // other sequences space-pad it (keeping any sign
@@ -543,7 +640,10 @@ impl NumberFormat {
                             }
                             GroupToken::Digits(digits) => {
                                 for _ in 0..digits.count() {
-                                    result.push(input_after[after_index]);
+                                    let Some(&ch) = input_after.get(after_index) else {
+                                        return internal_err!("to_char: after_index out of bounds");
+                                    };
+                                    result.push(ch);
                                     after_index += 1;
                                 }
                             }
@@ -609,8 +709,8 @@ impl NumberFormat {
             );
         }
         strip_trailing_lone_decimal_point(&mut result);
-        #[expect(clippy::unwrap_used)]
-        let result = String::from_utf8(result).unwrap();
+        let result = String::from_utf8(result)
+            .map_err(|e| exec_datafusion_err!("to_char: invalid UTF-8 output: {e}"))?;
         if result.is_empty() || result == "+" || result == "-" {
             Ok("0".to_string())
         } else {

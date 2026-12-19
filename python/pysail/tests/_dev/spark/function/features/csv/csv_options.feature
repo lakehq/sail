@@ -996,7 +996,6 @@ Feature: CSV expression functions handle Spark's CSV options
         | encoding shadows bad charset  | 'encoding', 'utf-8', 'charset', 'utf-99'  |
         | compression shadows bad codec | 'compression', 'gzip', 'codec', 'garbage' |
 
-    @sail-bug
     Scenario: from_csv rejects an unknown timeZone
       When query
         """

@@ -106,15 +106,30 @@ fn scale_micros_and_sub_nanos_to_unit(
     }
 }
 
-fn cast_invalid_timestamp_err(value: &str, is_ltz: bool) -> datafusion_common::DataFusionError {
-    let sql_value = value.replace('\\', "\\\\").replace('\'', "\\'");
+fn cast_invalid_timestamp_err(
+    value: &str,
+    is_ltz: bool,
+    structured_mode: bool,
+) -> datafusion_common::DataFusionError {
     let target_name = if is_ltz { "TIMESTAMP" } else { "TIMESTAMP_NTZ" };
+    if structured_mode {
+        return exec_datafusion_err!(
+            "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed as {target_name}"
+        );
+    }
+    let sql_value = value.replace('\\', "\\\\").replace('\'', "\\'");
     exec_datafusion_err!(
         "[CAST_INVALID_INPUT] The value '{sql_value}' of the type \"STRING\" cannot be cast to \"{target_name}\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead."
     )
 }
 
-fn parse_unformatted_string_to_unit(
+#[derive(Clone, Copy)]
+struct UnformattedParseMode {
+    allow_special: bool,
+    structured_mode: bool,
+}
+
+pub(crate) fn parse_unformatted_string_to_unit(
     value: &str,
     is_ltz: bool,
     session_tz: &SparkTimeZone,
@@ -123,7 +138,34 @@ fn parse_unformatted_string_to_unit(
     now_utc_micros: i64,
     allow_special: bool,
 ) -> Result<i64> {
-    if allow_special && parse_special_datetime_kind(value).is_some() {
+    parse_unformatted_string_to_unit_with_mode(
+        value,
+        is_ltz,
+        session_tz,
+        target_unit,
+        current_date_days,
+        now_utc_micros,
+        UnformattedParseMode {
+            allow_special,
+            structured_mode: false,
+        },
+    )
+}
+
+fn parse_unformatted_string_to_unit_with_mode(
+    value: &str,
+    is_ltz: bool,
+    session_tz: &SparkTimeZone,
+    target_unit: TimeUnit,
+    current_date_days: Option<i32>,
+    now_utc_micros: i64,
+    mode: UnformattedParseMode,
+) -> Result<i64> {
+    let UnformattedParseMode {
+        allow_special,
+        structured_mode,
+    } = mode;
+    if allow_special && !structured_mode && parse_special_datetime_kind(value).is_some() {
         return evaluate_special_timestamp(value, session_tz, now_utc_micros, is_ltz, target_unit)
             .ok_or_else(|| {
                 exec_datafusion_err!(
@@ -133,12 +175,18 @@ fn parse_unformatted_string_to_unit(
     }
 
     let (parsed, sub_micro_nanos) = parse_timestamp_string_nanos(value)
-        .ok_or_else(|| cast_invalid_timestamp_err(value, is_ltz))?;
+        .ok_or_else(|| cast_invalid_timestamp_err(value, is_ltz, structured_mode))?;
+
+    if !is_ltz && structured_mode && parsed.timezone.is_some() {
+        return Err(exec_datafusion_err!(
+            "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed: Cannot parse TIMESTAMP_NTZ with explicit timezone or offset"
+        ));
+    }
 
     let parsed_zone = match parsed.timezone.as_deref() {
         Some(tz_str) => Some(
             SparkTimeZone::parse_embedded(tz_str)
-                .map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?,
+                .map_err(|_| cast_invalid_timestamp_err(value, is_ltz, structured_mode))?,
         ),
         None => None,
     };
@@ -146,7 +194,7 @@ fn parse_unformatted_string_to_unit(
     let [s0, s1, s2, s3, s4, s5, s6, ..] = parsed.segments;
     let (year, month, day) = if parsed.just_time {
         if !is_ltz {
-            return Err(cast_invalid_timestamp_err(value, false));
+            return Err(cast_invalid_timestamp_err(value, false, structured_mode));
         }
         let eff_tz = parsed_zone.as_ref().unwrap_or(session_tz);
         let days = match (&parsed_zone, current_date_days) {
@@ -159,14 +207,20 @@ fn parse_unformatted_string_to_unit(
     } else {
         (
             s0,
-            u32::try_from(s1).map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?,
-            u32::try_from(s2).map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?,
+            u32::try_from(s1)
+                .map_err(|_| cast_invalid_timestamp_err(value, is_ltz, structured_mode))?,
+            u32::try_from(s2)
+                .map_err(|_| cast_invalid_timestamp_err(value, is_ltz, structured_mode))?,
         )
     };
-    let hour = u32::try_from(s3).map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?;
-    let minute = u32::try_from(s4).map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?;
-    let second = u32::try_from(s5).map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?;
-    let micros = u32::try_from(s6).map_err(|_| cast_invalid_timestamp_err(value, is_ltz))?;
+    let hour = u32::try_from(s3)
+        .map_err(|_| cast_invalid_timestamp_err(value, is_ltz, structured_mode))?;
+    let minute = u32::try_from(s4)
+        .map_err(|_| cast_invalid_timestamp_err(value, is_ltz, structured_mode))?;
+    let second = u32::try_from(s5)
+        .map_err(|_| cast_invalid_timestamp_err(value, is_ltz, structured_mode))?;
+    let micros = u32::try_from(s6)
+        .map_err(|_| cast_invalid_timestamp_err(value, is_ltz, structured_mode))?;
 
     let (local_micros_i128, sub_nanos) = local_timestamp_nanos_parts(
         year,
@@ -178,22 +232,22 @@ fn parse_unformatted_string_to_unit(
         micros,
         sub_micro_nanos,
     )
-    .ok_or_else(|| cast_invalid_timestamp_err(value, is_ltz))?;
+    .ok_or_else(|| cast_invalid_timestamp_err(value, is_ltz, structured_mode))?;
 
     if is_ltz {
         let eff_tz = parsed_zone.as_ref().unwrap_or(session_tz);
         if target_unit == TimeUnit::Second && i64::try_from(local_micros_i128).is_err() {
             let local_secs = i64::try_from(local_micros_i128.div_euclid(1_000_000))
-                .map_err(|_| cast_invalid_timestamp_err(value, true))?;
+                .map_err(|_| cast_invalid_timestamp_err(value, true, structured_mode))?;
             return eff_tz
                 .local_to_utc_ticks(local_secs, TimeUnit::Second)
-                .ok_or_else(|| cast_invalid_timestamp_err(value, true));
+                .ok_or_else(|| cast_invalid_timestamp_err(value, true, structured_mode));
         }
         let utc_micros = eff_tz
             .local_to_utc_micros_i128(local_micros_i128)
-            .ok_or_else(|| cast_invalid_timestamp_err(value, true))?;
+            .ok_or_else(|| cast_invalid_timestamp_err(value, true, structured_mode))?;
         scale_micros_and_sub_nanos_to_unit(utc_micros, sub_nanos, target_unit)
-            .ok_or_else(|| cast_invalid_timestamp_err(value, true))
+            .ok_or_else(|| cast_invalid_timestamp_err(value, true, structured_mode))
     } else {
         match target_unit {
             TimeUnit::Second => i64::try_from(local_micros_i128.div_euclid(1_000_000)),
@@ -203,7 +257,7 @@ fn parse_unformatted_string_to_unit(
                 i64::try_from(local_micros_i128 * 1_000 + i128::from(sub_nanos))
             }
         }
-        .map_err(|_| cast_invalid_timestamp_err(value, false))
+        .map_err(|_| cast_invalid_timestamp_err(value, false, structured_mode))
     }
 }
 
@@ -214,6 +268,7 @@ fn parse_formatted_string_to_unit(
     session_tz: &SparkTimeZone,
     target_unit: TimeUnit,
     safe: bool,
+    allow_ntz_timezone: bool,
 ) -> Result<Option<i64>> {
     let parsed = match format.parse_wide(value) {
         Ok(v) => v,
@@ -227,7 +282,7 @@ fn parse_formatted_string_to_unit(
     let ticks = if is_ltz {
         parsed.to_utc_ticks(target_unit, session_tz)
     } else {
-        parsed.to_ntz_ticks(target_unit, true)
+        parsed.to_ntz_ticks(target_unit, allow_ntz_timezone)
     };
     match ticks {
         Ok(v) => Ok(Some(v)),
@@ -415,6 +470,7 @@ pub struct Timestamp {
     force_nullable: bool,
     numeric_mode: NumericTimestampMode,
     null_on_overflow: bool,
+    structured_mode: bool,
     signature: Signature,
 }
 
@@ -439,6 +495,7 @@ impl Timestamp {
             force_nullable: false,
             numeric_mode,
             null_on_overflow: false,
+            structured_mode: false,
             signature: Signature::variadic_any(Volatility::Stable),
         })
     }
@@ -470,6 +527,11 @@ impl Timestamp {
 
     pub fn with_null_on_overflow(mut self, null_on_overflow: bool) -> Self {
         self.null_on_overflow = null_on_overflow;
+        self
+    }
+
+    pub fn with_structured_mode(mut self, structured_mode: bool) -> Self {
+        self.structured_mode = structured_mode;
         self
     }
 
@@ -511,6 +573,10 @@ impl Timestamp {
 
     pub fn null_on_overflow(&self) -> bool {
         self.null_on_overflow
+    }
+
+    pub fn structured_mode(&self) -> bool {
+        self.structured_mode
     }
 
     fn timestamp_type(&self) -> DataType {
@@ -863,7 +929,7 @@ impl ScalarUDFImpl for Timestamp {
     fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
         if let [arg] = args
             && let Ok(Some(s)) = scalar_string_value(arg)
-            && (parse_special_datetime_kind(s).is_some()
+            && ((!self.structured_mode && parse_special_datetime_kind(s).is_some())
                 || parse_timestamp_string(s).is_some_and(|p| p.just_time))
         {
             return false;
@@ -880,7 +946,8 @@ impl ScalarUDFImpl for Timestamp {
 
         if args.len() == 1 {
             let arg = args.one()?;
-            if let Expr::Literal(ref sv, _) = arg
+            if !self.structured_mode
+                && let Expr::Literal(ref sv, _) = arg
                 && let Ok(Some(s)) = scalar_string_value(sv)
                 && let Some(ticks) = evaluate_special_timestamp(
                     s,
@@ -1018,14 +1085,17 @@ impl ScalarUDFImpl for Timestamp {
                 for i in 0..row_count {
                     match val_acc.value_at(i) {
                         None => values.push(None),
-                        Some(s) => match parse_unformatted_string_to_unit(
+                        Some(s) => match parse_unformatted_string_to_unit_with_mode(
                             s,
                             self.is_ltz,
                             &spark_tz,
                             self.target_unit,
                             self.current_date_days,
                             now_utc_micros,
-                            all_scalars,
+                            UnformattedParseMode {
+                                allow_special: all_scalars && !self.structured_mode,
+                                structured_mode: self.structured_mode,
+                            },
                         ) {
                             Ok(v) => values.push(Some(v)),
                             Err(_) if safe => values.push(None),
@@ -1076,6 +1146,7 @@ impl ScalarUDFImpl for Timestamp {
                         &spark_tz,
                         self.target_unit,
                         safe,
+                        !self.structured_mode,
                     )?);
                 }
                 let out = finish_timestamp_builder!(self, self.target_unit, values);
@@ -1105,6 +1176,7 @@ impl Timestamp {
             force_nullable: self.force_nullable,
             numeric_mode: self.numeric_mode,
             null_on_overflow: self.null_on_overflow,
+            structured_mode: self.structured_mode,
             signature: Signature::variadic_any(Volatility::Stable),
         }
     }
@@ -1120,6 +1192,7 @@ impl Timestamp {
             force_nullable,
             numeric_mode: self.numeric_mode,
             null_on_overflow: self.null_on_overflow,
+            structured_mode: self.structured_mode,
             signature: Signature::variadic_any(Volatility::Stable),
         }
     }
