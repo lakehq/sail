@@ -2,13 +2,15 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use datafusion::prelude::SessionContext;
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
-use datafusion_expr::{EmptyRelation, Expr, Filter, LogicalPlan, Projection};
+use datafusion_expr::{EmptyRelation, Expr, ExprSchemable, LogicalPlan, Projection};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::session::shared_cte::SharedCteConfig;
@@ -131,25 +133,26 @@ impl<'a> PlanResolver<'a> {
     }
 
     /// Analyzes a standalone command/DML predicate against `schema` using Sail's
-    /// out-of-band analyzer rules, coercing the predicate as a `Filter` condition.
+    /// out-of-band analyzer rules, validating and coercing the predicate to `Boolean`.
     pub(crate) fn analyze_command_predicate(
         &self,
         expr: Expr,
         schema: &DFSchemaRef,
     ) -> PlanResult<Expr> {
-        let empty = LogicalPlan::EmptyRelation(EmptyRelation {
-            produce_one_row: false,
-            schema: Arc::clone(schema),
-        });
-        let plan = LogicalPlan::Filter(Filter::try_new(expr, Arc::new(empty))?);
-        let options = self.effective_config_options()?;
-        let analyzed = sail_logical_optimizer::analyze_view_plan(plan, &options)?;
-        let LogicalPlan::Filter(filter) = analyzed else {
-            return Err(PlanError::internal(
-                "expected Filter after command predicate analysis",
-            ));
-        };
-        Ok(filter.predicate)
+        let expr = self.analyze_standalone_expr(expr, schema)?;
+        let data_type = expr.get_type(schema)?;
+        if data_type == DataType::Boolean {
+            return Ok(expr);
+        }
+        if matches!(
+            unwrap_dictionary_and_ree(&data_type),
+            DataType::Boolean | DataType::Null
+        ) {
+            return Ok(expr.cast_to(&DataType::Boolean, schema)?);
+        }
+        Err(PlanError::invalid(format!(
+            "Condition must evaluate to boolean, got {data_type}"
+        )))
     }
 
     /// Evaluates a constant expression under the current session's timezone, ANSI mode,

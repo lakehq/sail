@@ -696,6 +696,7 @@ impl PlanResolver<'_> {
         if matches!(
             data_type,
             LakeProcedureDataType::Boolean
+                | LakeProcedureDataType::TimestampMicros
                 | LakeProcedureDataType::Utf8
                 | LakeProcedureDataType::SqlPredicate
                 | LakeProcedureDataType::RelationName
@@ -704,9 +705,12 @@ impl PlanResolver<'_> {
                 .resolve_expression(argument.clone(), schema, state)
                 .await?;
             let source = expression.get_type(schema)?;
+            let source_leaf = unwrap_dictionary_and_ree(&source);
             if data_type == LakeProcedureDataType::Boolean {
-                validate_procedure_boolean_argument_type(&source)?;
-            } else if source.is_nested() {
+                validate_procedure_boolean_argument_type(source_leaf)?;
+            } else if data_type == LakeProcedureDataType::TimestampMicros {
+                validate_procedure_timestamp_argument_type(&source)?;
+            } else if source_leaf.is_nested() {
                 return Err(PlanError::invalid(format!(
                     "Procedure argument cannot be implicitly cast from {source} to String"
                 )));
@@ -801,6 +805,24 @@ fn validate_procedure_boolean_argument_type(source: &DataType) -> PlanResult<()>
     if source.is_numeric() {
         return Err(PlanError::invalid(format!(
             "Procedure argument cannot be implicitly cast from {source} to Boolean"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_procedure_timestamp_argument_type(source: &DataType) -> PlanResult<()> {
+    if !matches!(
+        unwrap_dictionary_and_ree(source),
+        DataType::Null
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Timestamp(..)
+            | DataType::Date32
+            | DataType::Date64
+    ) {
+        return Err(PlanError::invalid(format!(
+            "Procedure argument cannot be implicitly cast from {source} to Timestamp"
         )));
     }
     Ok(())

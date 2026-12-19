@@ -260,6 +260,136 @@ fn common_case_type(then_types: &[DataType], else_type: Option<&DataType>) -> Op
     coerce_nested_type(common_type, &sources).ok()
 }
 
+fn widen_newly_nullable_field(target: &FieldRef, before: &FieldRef, after: &FieldRef) -> FieldRef {
+    let newly_nullable = !before.is_nullable() && after.is_nullable();
+    let new_nullable = target.is_nullable() || newly_nullable;
+    let new_dt =
+        widen_newly_nullable_nested_type(target.data_type(), before.data_type(), after.data_type());
+    if new_nullable == target.is_nullable() && &new_dt == target.data_type() {
+        Arc::clone(target)
+    } else {
+        Arc::new(
+            target
+                .as_ref()
+                .clone()
+                .with_data_type(new_dt)
+                .with_nullable(new_nullable),
+        )
+    }
+}
+
+/// Widens nested field nullability on `target` only at positions where `before_src` was
+/// non-nullable and `after_src` became nullable due to lowering a child cast inside
+/// [`SessionTimestampRewriter`], preserving explicit narrowing casts and all field metadata.
+fn widen_newly_nullable_nested_type(
+    target: &DataType,
+    before_src: &DataType,
+    after_src: &DataType,
+) -> DataType {
+    match (target, before_src, after_src) {
+        (DataType::Struct(tf), DataType::Struct(bf), DataType::Struct(af))
+            if tf.len() == bf.len() && bf.len() == af.len() =>
+        {
+            DataType::Struct(
+                tf.iter()
+                    .zip(bf.iter().zip(af.iter()))
+                    .map(|(t, (b, a))| widen_newly_nullable_field(t, b, a))
+                    .collect(),
+            )
+        }
+        (
+            DataType::List(tf)
+            | DataType::LargeList(tf)
+            | DataType::FixedSizeList(tf, _)
+            | DataType::ListView(tf)
+            | DataType::LargeListView(tf),
+            DataType::List(bf)
+            | DataType::LargeList(bf)
+            | DataType::FixedSizeList(bf, _)
+            | DataType::ListView(bf)
+            | DataType::LargeListView(bf),
+            DataType::List(af)
+            | DataType::LargeList(af)
+            | DataType::FixedSizeList(af, _)
+            | DataType::ListView(af)
+            | DataType::LargeListView(af),
+        ) => {
+            let widened = widen_newly_nullable_field(tf, bf, af);
+            match target {
+                DataType::List(_) => DataType::List(widened),
+                DataType::LargeList(_) => DataType::LargeList(widened),
+                DataType::FixedSizeList(_, size) => DataType::FixedSizeList(widened, *size),
+                DataType::ListView(_) => DataType::ListView(widened),
+                DataType::LargeListView(_) => DataType::LargeListView(widened),
+                _ => target.clone(),
+            }
+        }
+        (DataType::Map(te, sorted), DataType::Map(be, _), DataType::Map(ae, _)) => {
+            if let (DataType::Struct(tkv), DataType::Struct(bkv), DataType::Struct(akv)) =
+                (te.data_type(), be.data_type(), ae.data_type())
+                && tkv.len() == 2
+                && bkv.len() == 2
+                && akv.len() == 2
+                && let (Some(tk), Some(tv), Some(bk), Some(bv), Some(ak), Some(av)) = (
+                    tkv.first(),
+                    tkv.get(1),
+                    bkv.first(),
+                    bkv.get(1),
+                    akv.first(),
+                    akv.get(1),
+                )
+            {
+                let new_key_dt = widen_newly_nullable_nested_type(
+                    tk.data_type(),
+                    bk.data_type(),
+                    ak.data_type(),
+                );
+                let new_key = if &new_key_dt == tk.data_type() {
+                    Arc::clone(tk)
+                } else {
+                    Arc::new(tk.as_ref().clone().with_data_type(new_key_dt))
+                };
+                let new_val = widen_newly_nullable_field(tv, bv, av);
+                if Arc::ptr_eq(&new_key, tk) && Arc::ptr_eq(&new_val, tv) {
+                    target.clone()
+                } else {
+                    DataType::Map(
+                        Arc::new(
+                            te.as_ref()
+                                .clone()
+                                .with_data_type(DataType::Struct(vec![new_key, new_val].into())),
+                        ),
+                        *sorted,
+                    )
+                }
+            } else {
+                target.clone()
+            }
+        }
+        (
+            DataType::RunEndEncoded(tr, tv),
+            DataType::RunEndEncoded(_, bv),
+            DataType::RunEndEncoded(_, av),
+        ) => DataType::RunEndEncoded(Arc::clone(tr), widen_newly_nullable_field(tv, bv, av)),
+        (DataType::Union(tf, mode), DataType::Union(bf, _), DataType::Union(af, _)) => {
+            let new_fields = tf
+                .iter()
+                .map(|(id, t)| {
+                    let b = bf.iter().find(|(bid, _)| *bid == id).map(|(_, f)| f);
+                    let a = af.iter().find(|(aid, _)| *aid == id).map(|(_, f)| f);
+                    let merged = match (b, a) {
+                        (Some(b), Some(a)) => widen_newly_nullable_field(t, b, a),
+                        _ => Arc::clone(t),
+                    };
+                    (id, merged)
+                })
+                .collect();
+            DataType::Union(new_fields, *mode)
+        }
+        _ => target.clone(),
+    }
+}
+
 /// Session-aware expression rewriter shared by `sail-logical-optimizer` and out-of-band
 /// logical/physical predicate and constant evaluators.
 pub struct SessionTimestampRewriter<'a> {
@@ -288,11 +418,49 @@ impl<'a> SessionTimestampRewriter<'a> {
         &self.session_tz_arc
     }
 
+    #[recursive::recursive]
     pub fn rewrite_expr(&self, expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-        expr.transform_down_up(
-            |e| self.rewrite_down(e, schema),
-            |e| self.rewrite_up(e, schema),
-        )
+        let before_case_types = if let Expr::Case(case) = &expr {
+            let then_types = case
+                .when_then_expr
+                .iter()
+                .map(|(_, t)| t.get_type(schema))
+                .collect::<Result<Vec<_>>>()
+                .ok();
+            let else_type = case
+                .else_expr
+                .as_ref()
+                .map(|e| e.get_type(schema))
+                .transpose()
+                .ok();
+            then_types.zip(else_type)
+        } else {
+            None
+        };
+
+        let down = self.rewrite_down(expr, schema)?;
+        let before_cast_src_dt = match &down.data {
+            Expr::Cast(c) if c.field.data_type().is_nested() => c.expr.get_type(schema).ok(),
+            _ => None,
+        };
+
+        let children = down
+            .data
+            .map_children(|child| self.rewrite_expr(child, schema))?;
+        if !children.transformed {
+            return Ok(Transformed::new_transformed(
+                children.data,
+                down.transformed,
+            ));
+        }
+
+        let up = self.rewrite_up(
+            children.data,
+            before_cast_src_dt.as_ref(),
+            before_case_types.as_ref(),
+            schema,
+        )?;
+        Ok(Transformed::yes(up.data))
     }
 
     fn rewrite_down(&self, expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
@@ -380,23 +548,32 @@ impl<'a> SessionTimestampRewriter<'a> {
         }
     }
 
-    fn rewrite_up(&self, expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    fn rewrite_up(
+        &self,
+        expr: Expr,
+        before_cast_src_dt: Option<&DataType>,
+        before_case_types: Option<&(Vec<DataType>, Option<DataType>)>,
+        schema: &DFSchema,
+    ) -> Result<Transformed<Expr>> {
         match expr {
             // Re-widen nested nullability on pinning Arrow `Cast`s (such as `cast_nested_value`
-            // inside `CASE`) when a child cast inside the container expression was lowered to a
-            // nullable temporal UDF.
+            // inside `CASE`) only at nested positions where lowering a child cast inside the
+            // container expression transitioned that child from non-nullable to nullable.
             Expr::Cast(Cast { expr: inner, field }) if field.data_type().is_nested() => {
-                if let Ok(actual_src_dt) = inner.get_type(schema)
-                    && let Ok(widened) = coerce_nested_type(
-                        field.data_type().clone(),
-                        &[&actual_src_dt, field.data_type()],
-                    )
-                    && &widened != field.data_type()
+                if let Some(before_src_dt) = before_cast_src_dt
+                    && let Ok(after_src_dt) = inner.get_type(schema)
                 {
-                    let new_field = Arc::new(field.as_ref().clone().with_data_type(widened));
-                    return Ok(Transformed::yes(Expr::Cast(Cast::new_from_field(
-                        inner, new_field,
-                    ))));
+                    let widened = widen_newly_nullable_nested_type(
+                        field.data_type(),
+                        before_src_dt,
+                        &after_src_dt,
+                    );
+                    if &widened != field.data_type() {
+                        let new_field = Arc::new(field.as_ref().clone().with_data_type(widened));
+                        return Ok(Transformed::yes(Expr::Cast(Cast::new_from_field(
+                            inner, new_field,
+                        ))));
+                    }
                 }
                 Ok(Transformed::no(Expr::Cast(Cast { expr: inner, field })))
             }
@@ -411,6 +588,12 @@ impl<'a> SessionTimestampRewriter<'a> {
                     .as_ref()
                     .map(|e| e.get_type(schema))
                     .transpose()?;
+                if let Some((before_then, before_else)) = before_case_types
+                    && &then_types == before_then
+                    && &else_type == before_else
+                {
+                    return Ok(Transformed::no(Expr::Case(case)));
+                }
                 let Some(common_type) = common_case_type(&then_types, else_type.as_ref()) else {
                     return Ok(Transformed::no(Expr::Case(case)));
                 };

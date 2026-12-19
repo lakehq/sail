@@ -35,6 +35,7 @@ pub(crate) fn convert_session_timestamp_casts(
     Ok(rewrite_plan_bottom_up(plan, &EMPTY_SCHEMA, &rewriter)?.data)
 }
 
+#[recursive::recursive]
 fn rewrite_plan_bottom_up(
     plan: LogicalPlan,
     external_schema: &DFSchema,

@@ -335,13 +335,8 @@ impl ScalarUDFImpl for Date {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let typed_nullable = |arg1_dt: &DataType, arg1_nullable: bool, force_nullable: bool| {
             match arg1_dt {
-                DataType::Date32 => arg1_nullable || force_nullable,
-                DataType::Date64 => arg1_nullable || self.null_on_overflow || force_nullable,
-                DataType::Timestamp(unit, Some(_)) => {
-                    arg1_nullable
-                        || (self.null_on_overflow
-                            && matches!(unit, TimeUnit::Second | TimeUnit::Millisecond))
-                        || force_nullable
+                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, Some(_)) => {
+                    arg1_nullable || self.null_on_overflow || force_nullable
                 }
                 // `Cast.forceNullable(TimestampNTZType, DateType) == true` & `String -> Date` == true.
                 _ => true,

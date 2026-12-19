@@ -20,6 +20,8 @@ import pyarrow as pa
 import pytest
 from pyarrow import ipc
 from pyspark.sql import functions as F  # noqa: N812
+from pyspark.sql.connect.dataframe import DataFrame as ConnectDataFrame
+from pyspark.sql.connect.plan import LocalRelation
 from pyspark.sql.pandas.functions import pandas_udf
 from pyspark.sql.types import IntegerType, StringType, StructField, StructType, TimestampType
 
@@ -47,9 +49,6 @@ def _raw_wire_table(frame) -> pa.Table:
 
 
 def test_local_relation_explicit_schema_temporal_cast_and_non_null(spark) -> None:
-    from pyspark.sql.connect.dataframe import DataFrame as ConnectDataFrame  # noqa: PLC0415
-    from pyspark.sql.connect.plan import LocalRelation  # noqa: PLC0415
-
     old_tz = spark.conf.get("spark.sql.session.timeZone")
     try:
         spark.conf.set("spark.sql.session.timeZone", "+05:30:45")
@@ -68,7 +67,12 @@ def test_local_relation_explicit_schema_temporal_cast_and_non_null(spark) -> Non
                 [pa.field("id", pa.int32(), nullable=False), pa.field("ts", pa.timestamp("us"), nullable=False)]
             ),
         )
-        df = ConnectDataFrame(LocalRelation(table=arrow_input, schema=schema.json()), spark)
+        rel = LocalRelation(table=arrow_input, schema=schema.json())
+        df = (
+            ConnectDataFrame.withPlan(rel, session=spark)
+            if hasattr(ConnectDataFrame, "withPlan")
+            else ConnectDataFrame(rel, spark)
+        )
         assert df.schema["id"].nullable is False
         assert df.schema["ts"].nullable is False
         rows = df.select("id", F.unix_seconds("ts").alias("epoch_s")).orderBy("id").collect()
@@ -170,6 +174,14 @@ def test_sail_non_spark_arrow_temporal_types_wire_normalization(spark, tmp_path:
     old_tz = spark.conf.get("spark.sql.session.timeZone")
     try:
         spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        dict_ts = pa.DictionaryArray.from_arrays(
+            pa.array([0, 1], type=pa.int32()),
+            pa.array([-1, 0], type=pa.timestamp("s", tz="UTC")),
+        )
+        ree_d64 = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1, 2], type=pa.int32()),
+            pa.array([-86_400_000, 86_400_000], type=pa.date64()),
+        )
         table = pa.table(
             {
                 "id": pa.array([1, 2], type=pa.int32()),
@@ -178,9 +190,11 @@ def test_sail_non_spark_arrow_temporal_types_wire_normalization(spark, tmp_path:
                 "ts_ns": pa.array([-1, 1_500], type=pa.timestamp("ns", tz="UTC")),
                 "ntz_ns": pa.array([-1, 1_500], type=pa.timestamp("ns")),
                 "d64": pa.array([-1, 86_400_000], type=pa.date64()),
-                "t32_s": pa.array([0, 3661], type=pa.time32("s")),
-                "t32_ms": pa.array([0, 3_661_123], type=pa.time32("ms")),
+                "dur_s": pa.array([-1, 2], type=pa.duration("s")),
+                "dur_ns": pa.array([-1, 1_500], type=pa.duration("ns")),
                 "f16": pa.array([1.5, -2.0], type=pa.float16()),
+                "dict_ts": dict_ts,
+                "ree_d64": ree_d64,
             }
         )
         src = _write_arrow(tmp_path / "m2_arrow_src", table)
@@ -190,12 +204,19 @@ def test_sail_non_spark_arrow_temporal_types_wire_normalization(spark, tmp_path:
         assert str(raw_table.schema.field("ts_ns").type) == "timestamp[us, tz=America/Los_Angeles]"
         assert str(raw_table.schema.field("ntz_ns").type) == "timestamp[us]"
         assert str(raw_table.schema.field("d64").type) == "date32[day]"
-        assert str(raw_table.schema.field("t32_s").type) == "time64[ns]"
+        assert str(raw_table.schema.field("dur_s").type) == "duration[us]"
+        assert str(raw_table.schema.field("dur_ns").type) == "duration[us]"
         assert str(raw_table.schema.field("f16").type) == "float"
+        assert str(raw_table.schema.field("dict_ts").type) == "timestamp[us, tz=America/Los_Angeles]"
+        assert str(raw_table.schema.field("ree_d64").type) == "date32[day]"
         # Euclidean div_euclid pre-1970: -1 ns -> -1 us (1969-12-31 23:59:59.999999), -1 ms Date64 -> 1969-12-31 (-1 day)
         assert raw_table.column("ts_ns").cast(pa.int64()).to_pylist() == [-1, 1]
         assert raw_table.column("ntz_ns").cast(pa.int64()).to_pylist() == [-1, 1]
         assert raw_table.column("d64").cast(pa.int32()).to_pylist() == [-1, 1]
+        assert raw_table.column("dur_s").cast(pa.int64()).to_pylist() == [-1_000_000, 2_000_000]
+        assert raw_table.column("dur_ns").cast(pa.int64()).to_pylist() == [-1, 1]
+        assert raw_table.column("dict_ts").cast(pa.int64()).to_pylist() == [-1_000_000, 0]
+        assert raw_table.column("ree_d64").cast(pa.int32()).to_pylist() == [-1, 1]
         if hasattr(df, "toArrow"):
             out = df.toArrow()
             assert str(out.schema.field("ts_s").type) == "timestamp[us, tz=UTC]"
@@ -203,3 +224,27 @@ def test_sail_non_spark_arrow_temporal_types_wire_normalization(spark, tmp_path:
             assert out.column("ts_ns").cast(pa.int64()).to_pylist() == [-1, 1]
     finally:
         spark.conf.set("spark.sql.session.timeZone", old_tz)
+
+
+@pytest.mark.spark(
+    version=">=4.1",
+    skip_if_jvm=True,
+    reason="PySpark TimeType requires >=4.1; Sail Arrow IPC reader for non-Spark physical Arrow Time32/Time64 types",
+)
+def test_sail_non_spark_arrow_time_types_wire_normalization(spark, tmp_path: Path) -> None:
+    table = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int32()),
+            "t32_s": pa.array([0, 3661], type=pa.time32("s")),
+            "t32_ms": pa.array([0, 3_661_123], type=pa.time32("ms")),
+            "t64_ns": pa.array([0, 3_661_000_000_456], type=pa.time64("ns")),
+        }
+    )
+    src = _write_arrow(tmp_path / "m2_arrow_time_src", table)
+    df = spark.read.format("arrow").load(str(src)).orderBy("id")
+    raw_table = _raw_wire_table(df)
+    assert str(raw_table.schema.field("t32_s").type) == "time64[ns]"
+    assert str(raw_table.schema.field("t32_ms").type) == "time64[ns]"
+    assert str(raw_table.schema.field("t64_ns").type) == "time64[ns]"
+    assert raw_table.column("t32_s").cast(pa.int64()).to_pylist() == [0, 3_661_000_000_000]
+    assert raw_table.column("t64_ns").cast(pa.int64()).to_pylist() == [0, 3_661_000_000_456]

@@ -18,7 +18,11 @@ import pyspark
 from pyspark.serializers import CPickleSerializer
 from pyspark.sql.pandas.types import from_arrow_type
 from pyspark.sql.types import ArrayType, DataType, MapType, Row, StructField, StructType, TimestampType
-from pyspark.util import PythonEvalType
+
+try:
+    from pyspark.util import PythonEvalType
+except ImportError:
+    from pyspark.rdd import PythonEvalType  # type: ignore[no-redef]
 
 # Populated in-process by `PySpark::module` in `crates/sail-python-udf/src/python/spark.rs`.
 utc_to_local_array: Callable[[pa.Array, str], pa.Array] = None  # type: ignore[assignment]
@@ -773,6 +777,9 @@ def _wrap_udtf_handler_class(handler_cls: type, spark_return_type: StructType, f
     return wrapped_cls
 
 
+_PICKLED_UDF_PAIR_LEN = 2
+
+
 def _create_pickle_serializer(eval_type: int, config, udtf_return_type: pa.DataType | None = None):
     fallback_tz = config.fallback_timezone if config is not None else None
     if fallback_tz is None:
@@ -796,7 +803,7 @@ def _create_pickle_serializer(eval_type: int, config, udtf_return_type: pa.DataT
             res = super().loads(obj, *args, **kwargs)
             if (
                 isinstance(res, tuple)
-                and len(res) == 2
+                and len(res) == _PICKLED_UDF_PAIR_LEN
                 and callable(res[0])
                 and isinstance(res[1], DataType)
                 and _spark_type_has_ltz(res[1])

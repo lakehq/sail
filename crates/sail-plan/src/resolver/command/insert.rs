@@ -44,7 +44,7 @@ fn parse_partition_timestamp(
 ) -> datafusion_common::Result<i64> {
     let invalid = || {
         datafusion_common::exec_datafusion_err!(
-            "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed at index 0"
+            "[CANNOT_PARSE_TIMESTAMP] invalid timestamp: '{value}'"
         )
     };
     let parsed = parse_timestamp_string(value).ok_or_else(invalid)?;
