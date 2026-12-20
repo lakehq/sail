@@ -115,9 +115,15 @@ fn to_json(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     // honoring any `timeZone` override in `options` while defaulting to `session_timezone`.
     // See: https://docs.databricks.com/en/sql/language-manual/functions/to_json.html
     match input.arguments.len() {
-        1 | 2 => Ok(ScalarUDF::from(ToJson::new(
-            input.function_context.plan_config.session_timezone.clone(),
-        ))
+        1 | 2 => Ok(ScalarUDF::from(
+            ToJson::new(input.function_context.plan_config.session_timezone.clone())
+                .with_ignore_null_fields(
+                    input
+                        .function_context
+                        .plan_config
+                        .json_generator_ignore_null_fields,
+                ),
+        )
         .call(input.arguments)),
         n => Err(PlanError::invalid(format!(
             "to_json expects 1 or 2 arguments, got {n}"

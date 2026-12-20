@@ -4835,12 +4835,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = XpathTyped::new(kind);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
-            UdfKind::VariantToJson(r#gen::SparkToJsonUdf { session_timezone }) => {
+            UdfKind::VariantToJson(r#gen::SparkToJsonUdf {
+                session_timezone, ..
+            }) => {
                 let udf = VariantToJsonUdf::new(Arc::from(session_timezone));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
-            UdfKind::SparkToJson(r#gen::SparkToJsonUdf { session_timezone }) => {
-                let udf = ToJson::new(Arc::from(session_timezone));
+            UdfKind::SparkToJson(r#gen::SparkToJsonUdf {
+                session_timezone,
+                ignore_null_fields,
+            }) => {
+                let udf = ToJson::new(Arc::from(session_timezone))
+                    .with_ignore_null_fields(ignore_null_fields.unwrap_or(true));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkToXml(r#gen::SparkToXmlUdf { session_timezone }) => {
@@ -5855,10 +5861,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::XpathTyped(r#gen::XpathTypedUdf { name })
         } else if let Some(func) = node.inner().downcast_ref::<VariantToJsonUdf>() {
             let session_timezone = func.timezone().to_string();
-            UdfKind::VariantToJson(r#gen::SparkToJsonUdf { session_timezone })
+            UdfKind::VariantToJson(r#gen::SparkToJsonUdf {
+                session_timezone,
+                ignore_null_fields: None,
+            })
         } else if let Some(func) = node.inner().downcast_ref::<ToJson>() {
             let session_timezone = func.session_timezone().to_string();
-            UdfKind::SparkToJson(r#gen::SparkToJsonUdf { session_timezone })
+            UdfKind::SparkToJson(r#gen::SparkToJsonUdf {
+                session_timezone,
+                ignore_null_fields: Some(func.ignore_null_fields()),
+            })
         } else if let Some(func) = node.inner().downcast_ref::<ToXml>() {
             let session_timezone = func.session_timezone().to_string();
             UdfKind::SparkToXml(r#gen::SparkToXmlUdf { session_timezone })
@@ -14013,6 +14025,14 @@ mod tests {
         let decoded = round_trip_udf(ScalarUDF::from(ToJson::new(timezone.into())))?;
         let decoded = downcast_udf::<ToJson>(&decoded, "ToJson")?;
         assert_eq!(decoded.session_timezone(), timezone);
+        assert!(decoded.ignore_null_fields());
+
+        let decoded = round_trip_udf(ScalarUDF::from(
+            ToJson::new(timezone.into()).with_ignore_null_fields(false),
+        ))?;
+        let decoded = downcast_udf::<ToJson>(&decoded, "ToJson")?;
+        assert_eq!(decoded.session_timezone(), timezone);
+        assert!(!decoded.ignore_null_fields());
 
         Ok(())
     }

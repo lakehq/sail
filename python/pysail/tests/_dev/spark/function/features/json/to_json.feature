@@ -193,8 +193,6 @@ Feature: to_json
         | 0  | {"id":0}                   | NULL            |
         | 1  | {"id":1,"typed":"present"} | {"a":1}         |
 
-    # TODO: honor the per-call ignoreNullFields option; Sail currently always omits null fields.
-    @sail-bug
     Scenario: to_json can retain null fields with the ignoreNullFields option
       When query
         """
@@ -205,8 +203,6 @@ Feature: to_json
         | result                    |
         | {"a":1,"b":null,"c":null} |
 
-    # TODO: use spark.sql.jsonGenerator.ignoreNullFields when no per-call option is supplied.
-    @sail-bug
     Scenario: to_json can retain null fields with the session configuration
       Given config spark.sql.jsonGenerator.ignoreNullFields = false
       When query
@@ -216,6 +212,19 @@ Feature: to_json
       Then query result
         | result                    |
         | {"a":1,"b":null,"c":null} |
+
+    Scenario: to_json per-call ignoreNullFields option overrides the session configuration
+      Given config spark.sql.jsonGenerator.ignoreNullFields = false
+      When query
+        """
+        SELECT
+          to_json(named_struct('a', 1, 'b', CAST(NULL AS STRING), 'nested', named_struct('x', 2, 'y', NULL))) AS session_false,
+          to_json(named_struct('a', 1, 'b', CAST(NULL AS STRING), 'nested', named_struct('x', 2, 'y', NULL)),
+            map('ignoreNullFields', 'true')) AS call_override_true
+        """
+      Then query result
+        | session_false                              | call_override_true       |
+        | {"a":1,"b":null,"nested":{"x":2,"y":null}} | {"a":1,"nested":{"x":2}} |
 
   Rule: Map key order
 
