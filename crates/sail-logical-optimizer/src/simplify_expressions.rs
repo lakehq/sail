@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::optimizer::simplify_expressions::SimplifyExpressions as DataFusionSimplifyExpressions;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -43,10 +43,10 @@ impl OptimizerRule for SimplifyExpressions {
         // Folding first exposes constants written as casts or constant expressions.
         rewrite_plan_casts(plan)?
             .transform_data(|plan| {
-                let orig_nested_types = capture_projection_nested_types(&plan);
-                self.0
-                    .rewrite(plan, config)?
-                    .transform_data(|plan| restore_projection_nested_types(plan, orig_nested_types))
+                let orig_nested_fields = capture_projection_nested_fields(&plan);
+                self.0.rewrite(plan, config)?.transform_data(|plan| {
+                    restore_projection_nested_types(plan, orig_nested_fields)
+                })
             })?
             .transform_data(|plan| {
                 let mut candidate = false;
@@ -101,20 +101,34 @@ impl OptimizerRule for SimplifyExpressions {
     }
 }
 
-fn capture_projection_nested_types(plan: &LogicalPlan) -> Option<Vec<Option<DataType>>> {
-    let LogicalPlan::Projection(_) = plan else {
+fn is_nested_or_ree(data_type: &DataType) -> bool {
+    data_type.is_nested() || matches!(data_type, DataType::RunEndEncoded(_, _))
+}
+
+fn capture_projection_nested_fields(plan: &LogicalPlan) -> Option<Vec<Option<FieldRef>>> {
+    let LogicalPlan::Projection(proj) = plan else {
         return None;
     };
-    let fields = plan.schema().fields();
-    if !fields.iter().any(|f| f.data_type().is_nested()) {
+    if !proj
+        .schema
+        .fields()
+        .iter()
+        .any(|f| is_nested_or_ree(f.data_type()))
+    {
         return None;
     }
-    Some(
-        fields
-            .iter()
-            .map(|f| f.data_type().is_nested().then(|| f.data_type().clone()))
-            .collect(),
-    )
+    let input_schema = proj.input.schema();
+    let fields: Vec<Option<FieldRef>> = proj
+        .expr
+        .iter()
+        .map(|expr| {
+            expr.to_field(input_schema)
+                .ok()
+                .map(|(_, field)| field)
+                .filter(|field| is_nested_or_ree(field.data_type()))
+        })
+        .collect();
+    fields.iter().any(Option::is_some).then_some(fields)
 }
 
 /// Constant folding inside `DataFusionSimplifyExpressions` can narrow nested field nullability
@@ -125,43 +139,60 @@ fn capture_projection_nested_types(plan: &LogicalPlan) -> Option<Vec<Option<Data
 /// so `SimplifyExpressions` preserves the projection's nested schema contract.
 fn restore_projection_nested_types(
     plan: LogicalPlan,
-    orig_nested_types: Option<Vec<Option<DataType>>>,
+    orig_nested_fields: Option<Vec<Option<FieldRef>>>,
 ) -> Result<Transformed<LogicalPlan>> {
-    let Some(orig_types) = orig_nested_types else {
+    let Some(orig_fields) = orig_nested_fields else {
         return Ok(Transformed::no(plan));
     };
     let LogicalPlan::Projection(proj) = plan else {
         return Ok(Transformed::no(plan));
     };
-    if proj.expr.len() != orig_types.len() {
+    if proj.expr.len() != orig_fields.len() {
         return Ok(Transformed::no(LogicalPlan::Projection(proj)));
     }
     let input_schema = proj.input.schema();
-    let needs_restore = proj
-        .expr
-        .iter()
-        .zip(&orig_types)
-        .any(|(expr, orig_dt)| match orig_dt {
-            Some(expected) => expr.get_type(input_schema).is_ok_and(|actual| {
-                &actual != expected && can_relabel_zero_copy(&actual, expected)
-            }),
-            None => false,
-        });
+    let needs_restore =
+        proj.expr
+            .iter()
+            .zip(&orig_fields)
+            .any(|(expr, orig_field)| match orig_field {
+                Some(expected) => expr.get_type(input_schema).is_ok_and(|actual| {
+                    &actual != expected.data_type()
+                        && can_relabel_zero_copy(&actual, expected.data_type())
+                }),
+                None => false,
+            });
     if !needs_restore {
         return Ok(Transformed::no(LogicalPlan::Projection(proj)));
     }
+    let names = NamePreserver::new_for_projection();
     let new_exprs = proj
         .expr
         .into_iter()
-        .zip(orig_types)
-        .map(|(expr, orig_dt)| {
-            let Some(expected) = orig_dt else {
+        .zip(orig_fields)
+        .map(|(expr, orig_field)| {
+            let Some(expected_field) = orig_field else {
                 return Ok(expr);
             };
-            let actual = expr.get_type(input_schema)?;
-            if actual == expected || !can_relabel_zero_copy(&actual, &expected) {
+            let (_, actual_field) = expr.to_field(input_schema)?;
+            let expected = expected_field.data_type();
+            if actual_field.data_type() == expected
+                || !can_relabel_zero_copy(actual_field.data_type(), expected)
+            {
                 return Ok(expr);
             }
+            let make_cast = |other: Expr| {
+                if expected_field.metadata().is_empty() {
+                    Expr::Cast(Cast::new(Box::new(other), expected.clone()))
+                } else {
+                    let target = Arc::new(
+                        Field::new("cast", expected.clone(), actual_field.is_nullable())
+                            .with_metadata(expected_field.metadata().clone()),
+                    );
+                    Expr::Cast(Cast::new_from_field(Box::new(other), target))
+                }
+            };
+            let saved_name = (!matches!(expr, Expr::Alias(_))).then(|| names.save(&expr));
             let (inner, alias) = match expr {
                 Expr::Alias(Alias {
                     expr,
@@ -175,22 +206,23 @@ fn restore_projection_nested_types(
                 Expr::Literal(sv, lit_meta) => {
                     let relabeled = sv
                         .to_array_of_size(1)
-                        .and_then(|arr| relabel_array(&arr, &expected))
+                        .and_then(|arr| relabel_array(&arr, expected))
                         .and_then(|arr| scalar_from_array(&arr, 0));
                     match relabeled {
-                        Ok(new_sv) if new_sv.data_type() == expected => {
+                        Ok(new_sv) if new_sv.data_type() == *expected => {
                             Expr::Literal(new_sv, lit_meta)
                         }
-                        _ => Expr::Cast(Cast::new(Box::new(Expr::Literal(sv, lit_meta)), expected)),
+                        _ => make_cast(Expr::Literal(sv, lit_meta)),
                     }
                 }
-                other => Expr::Cast(Cast::new(Box::new(other), expected)),
+                other => make_cast(other),
             };
-            Ok(match alias {
-                Some((relation, name, metadata)) => {
+            Ok(match (alias, saved_name) {
+                (Some((relation, name, metadata)), _) => {
                     restored.alias_qualified_with_metadata(relation, name, metadata)
                 }
-                None => restored,
+                (None, Some(saved)) => saved.restore(restored),
+                (None, None) => restored,
             })
         })
         .collect::<Result<Vec<_>>>()?;

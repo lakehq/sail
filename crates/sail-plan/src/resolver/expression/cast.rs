@@ -3,7 +3,7 @@
 use std::ops::{Div, Mul};
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
+use arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit, UnionFields};
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
 use sail_common::datetime::calendar::time_unit_to_multiplier;
@@ -925,6 +925,17 @@ fn unique_struct_field_names(data_type: &DataType) -> DataType {
         DataType::Dictionary(key, val) => {
             DataType::Dictionary(key.clone(), Box::new(unique_struct_field_names(val)))
         }
+        DataType::RunEndEncoded(run_ends, values) => {
+            DataType::RunEndEncoded(run_ends.clone(), nested(values))
+        }
+        DataType::Union(fields, mode) => {
+            let (type_ids, new_fields): (Vec<i8>, Vec<Arc<Field>>) =
+                fields.iter().map(|(id, field)| (id, nested(field))).unzip();
+            DataType::Union(
+                UnionFields::try_new(type_ids, new_fields).unwrap_or_else(|_| fields.clone()),
+                *mode,
+            )
+        }
         _ => data_type.clone(),
     }
 }
@@ -971,8 +982,8 @@ fn list_item_field(dt: &DataType) -> Option<&Arc<Field>> {
 }
 
 /// Returns true if the cast from `from` to `to` involves a Struct
-/// (possibly nested in a List/LargeList/FixedSizeList/ListView/LargeListView/Map/Dictionary)
-/// whose field names differ positionally.
+/// (possibly nested in a List/LargeList/FixedSizeList/ListView/LargeListView/Map/Dictionary/
+/// RunEndEncoded/Union) whose field names differ positionally.
 fn needs_struct_field_rename(from: &DataType, to: &DataType) -> bool {
     match (from, to) {
         (DataType::Struct(a), DataType::Struct(b)) => {
@@ -988,6 +999,21 @@ fn needs_struct_field_rename(from: &DataType, to: &DataType) -> bool {
         (DataType::Dictionary(_, a), DataType::Dictionary(_, b)) => needs_struct_field_rename(a, b),
         (DataType::Dictionary(_, a), b) => needs_struct_field_rename(a, b),
         (a, DataType::Dictionary(_, b)) => needs_struct_field_rename(a, b),
+        (DataType::RunEndEncoded(_, a), DataType::RunEndEncoded(_, b)) => {
+            needs_struct_field_rename(a.data_type(), b.data_type())
+        }
+        (DataType::RunEndEncoded(_, a), b) => needs_struct_field_rename(a.data_type(), b),
+        (a, DataType::RunEndEncoded(_, b)) => needs_struct_field_rename(a, b.data_type()),
+        (DataType::Union(a, ma), DataType::Union(b, mb)) => {
+            ma == mb
+                && a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|((id_a, _), (id_b, _))| id_a == id_b)
+                && a.iter().zip(b.iter()).any(|((_, fa), (_, fb))| {
+                    needs_struct_field_rename(fa.data_type(), fb.data_type())
+                })
+        }
         _ => list_item_field(from)
             .zip(list_item_field(to))
             .is_some_and(|(a, b)| needs_struct_field_rename(a.data_type(), b.data_type())),
@@ -1032,6 +1058,47 @@ fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
             DataType::Dictionary(k.clone(), Box::new(build_rename_target_type(src_val, tgt)))
         }
         (src, DataType::Dictionary(_, tgt_val)) => build_rename_target_type(src, tgt_val),
+        (DataType::RunEndEncoded(run_ends, src_val), DataType::RunEndEncoded(_, tgt_val)) => {
+            let new_val = Arc::new(src_val.as_ref().clone().with_data_type(
+                build_rename_target_type(src_val.data_type(), tgt_val.data_type()),
+            ));
+            DataType::RunEndEncoded(run_ends.clone(), new_val)
+        }
+        (DataType::RunEndEncoded(run_ends, src_val), tgt) => {
+            let new_val = Arc::new(
+                src_val
+                    .as_ref()
+                    .clone()
+                    .with_data_type(build_rename_target_type(src_val.data_type(), tgt)),
+            );
+            DataType::RunEndEncoded(run_ends.clone(), new_val)
+        }
+        (src, DataType::RunEndEncoded(_, tgt_val)) => {
+            build_rename_target_type(src, tgt_val.data_type())
+        }
+        (DataType::Union(src_fields, src_mode), DataType::Union(tgt_fields, tgt_mode))
+            if src_mode == tgt_mode
+                && src_fields.len() == tgt_fields.len()
+                && src_fields
+                    .iter()
+                    .zip(tgt_fields.iter())
+                    .all(|((id_a, _), (id_b, _))| id_a == id_b) =>
+        {
+            let (type_ids, new_fields): (Vec<i8>, Vec<Arc<Field>>) = src_fields
+                .iter()
+                .zip(tgt_fields.iter())
+                .map(|((id, src), (_, tgt))| {
+                    let new_field = Arc::new(src.as_ref().clone().with_data_type(
+                        build_rename_target_type(src.data_type(), tgt.data_type()),
+                    ));
+                    (id, new_field)
+                })
+                .unzip();
+            DataType::Union(
+                UnionFields::try_new(type_ids, new_fields).unwrap_or_else(|_| src_fields.clone()),
+                *src_mode,
+            )
+        }
         _ => {
             if let (Some(src), Some(tgt)) = (list_item_field(from), list_item_field(to)) {
                 let item = renamed_child(src, tgt);

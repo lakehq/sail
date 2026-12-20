@@ -515,41 +515,33 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
             }
             DataType::RunEndEncoded(run_ends, values) => {
                 let target_leaf = crate::data_type::unwrap_dictionary_and_ree(values.data_type());
+                let target_is_time = default_time_precision(target_leaf).is_some();
                 let owned_value_sources = sources
                     .iter()
                     .copied()
                     .filter_map(|source| match source.data_type() {
                         DataType::RunEndEncoded(_, source_values) => {
-                            let mut field = source_values.as_ref().clone();
-                            if default_time_precision(crate::data_type::unwrap_dictionary_and_ree(
-                                field.data_type(),
-                            ))
-                            .is_some()
-                                && let Some(precision) =
-                                    source.metadata().get(SAIL_TIME_PRECISION_METADATA_KEY)
-                            {
-                                field.metadata_mut().insert(
-                                    SAIL_TIME_PRECISION_METADATA_KEY.to_string(),
-                                    precision.clone(),
-                                );
-                            }
-                            Some(field)
+                            Some(source_values.as_ref().clone())
                         }
                         other => {
                             let source_leaf = crate::data_type::unwrap_dictionary_and_ree(other);
                             (source_leaf == target_leaf
-                                || (default_time_precision(source_leaf).is_some()
-                                    && default_time_precision(target_leaf).is_some())
                                 || (source_leaf.is_nested() && target_leaf.is_nested()))
                             .then(|| source.clone())
                         }
                     })
                     .collect::<Vec<_>>();
                 let value_source_refs = owned_value_sources.iter().collect::<Vec<_>>();
-                DataType::RunEndEncoded(
-                    Arc::clone(run_ends),
-                    Arc::new(coerced_type_field(values, &value_source_refs)?),
-                )
+                let mut coerced_values = coerced_type_field(values, &value_source_refs)?;
+                if target_is_time {
+                    // `sail:time_precision` lives on the outer `Field` (set via
+                    // `widest_time_precision` below), never on `RunEndEncoded`'s inner `values`
+                    // `Field`, because Arrow's `RunArray::try_new` resets `values` metadata to `{}`.
+                    coerced_values
+                        .metadata_mut()
+                        .remove(SAIL_TIME_PRECISION_METADATA_KEY);
+                }
+                DataType::RunEndEncoded(Arc::clone(run_ends), Arc::new(coerced_values))
             }
             DataType::Dictionary(key_type, value_type) => {
                 if may_contain_nested_field_metadata(value_type) {

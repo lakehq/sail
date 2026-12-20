@@ -92,6 +92,56 @@ pub fn match_reordered_struct_fields(
     Some(mapping)
 }
 
+/// Returns `true` when `lhs` and `rhs` have equal physical Arrow types
+/// ([`DataType::equals_datatype`]) and contain no nested `Struct` pair whose unique field names
+/// are a non-identity permutation of each other ([`match_reordered_struct_fields`]).
+///
+/// `Map` entry structs are compared positionally (key at index 0, value at index 1) while structs
+/// nested inside map keys or values are checked by name.
+pub fn equals_datatype_aligned(lhs: &DataType, rhs: &DataType) -> bool {
+    lhs.equals_datatype(rhs) && has_aligned_struct_fields(lhs, rhs)
+}
+
+fn has_aligned_struct_fields(lhs: &DataType, rhs: &DataType) -> bool {
+    match (lhs, rhs) {
+        (DataType::Struct(lf), DataType::Struct(rf)) => {
+            match_reordered_struct_fields(lf, rf).is_none()
+                && lf
+                    .iter()
+                    .zip(rf.iter())
+                    .all(|(l, r)| has_aligned_struct_fields(l.data_type(), r.data_type()))
+        }
+        (DataType::List(l), DataType::List(r))
+        | (DataType::LargeList(l), DataType::LargeList(r))
+        | (DataType::FixedSizeList(l, _), DataType::FixedSizeList(r, _))
+        | (DataType::ListView(l), DataType::ListView(r))
+        | (DataType::LargeListView(l), DataType::LargeListView(r)) => {
+            has_aligned_struct_fields(l.data_type(), r.data_type())
+        }
+        (DataType::Map(l, _), DataType::Map(r, _)) => match (l.data_type(), r.data_type()) {
+            (DataType::Struct(lf), DataType::Struct(rf)) => {
+                lf.len() == rf.len()
+                    && lf
+                        .iter()
+                        .zip(rf.iter())
+                        .all(|(l, r)| has_aligned_struct_fields(l.data_type(), r.data_type()))
+            }
+            (lt, rt) => has_aligned_struct_fields(lt, rt),
+        },
+        (DataType::Union(lf, _), DataType::Union(rf, _)) => lf
+            .iter()
+            .zip(rf.iter())
+            .all(|((_, l), (_, r))| has_aligned_struct_fields(l.data_type(), r.data_type())),
+        (DataType::Dictionary(_, lv), DataType::Dictionary(_, rv)) => {
+            has_aligned_struct_fields(lv, rv)
+        }
+        (DataType::RunEndEncoded(_, lv), DataType::RunEndEncoded(_, rv)) => {
+            has_aligned_struct_fields(lv.data_type(), rv.data_type())
+        }
+        _ => true,
+    }
+}
+
 /// Direction for [`shift_timestamp_array_ticks`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TimestampShiftDirection {

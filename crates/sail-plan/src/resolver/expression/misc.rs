@@ -13,6 +13,7 @@ use datafusion_functions::expr_fn as datafusion_fn;
 use datafusion_functions_nested::expr_fn::array_length;
 use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::collection::element::{array_element, map_element};
@@ -419,16 +420,26 @@ impl PlanResolver<'_> {
                             " elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.",
                         ),
                     ]);
-                    let error = cast(
-                        ScalarUDF::from(RaiseError::new()).call(vec![message]),
-                        field.data_type().clone(),
-                    );
+                    let target_field =
+                        Arc::new(field_with_type_metadata("cast", field.as_ref(), true));
+                    let error = expr::Expr::Cast(expr::Cast::new_from_field(
+                        Box::new(ScalarUDF::from(RaiseError::new()).call(vec![message])),
+                        Arc::clone(&target_field),
+                    ));
                     let out_of_bounds = match index {
                         Some(index) if index < 0 => expr.is_not_null(),
                         Some(index) => expr.is_not_null().and(length.lt_eq(lit(index))),
                         None => lit(false),
                     };
-                    when(out_of_bounds, error).otherwise(element)?
+                    let case_expr = when(out_of_bounds, error).otherwise(element)?;
+                    if target_field.metadata().is_empty() {
+                        case_expr
+                    } else {
+                        expr::Expr::Cast(expr::Cast::new_from_field(
+                            Box::new(case_expr),
+                            target_field,
+                        ))
+                    }
                 } else {
                     element
                 }

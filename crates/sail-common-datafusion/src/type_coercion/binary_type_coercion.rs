@@ -738,7 +738,7 @@ pub fn type_union_resolution(data_types: &[DataType]) -> Option<DataType> {
             // For example,
             //  i64 and decimal(7, 2) are expect to get coerced type decimal(22, 2)
             //  numeric string ('1') and numeric (2) are expect to get coerced type numeric (1, 2)
-            let t = type_union_resolution_coercion(data_type, candidate_t)?;
+            let t = type_union_resolution_coercion(candidate_t, data_type)?;
             candidate_type = Some(t);
         } else {
             candidate_type = Some(data_type.clone());
@@ -1013,7 +1013,7 @@ pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<D
 /// widens compatible numeric, datetime, string, binary, null, and nested container types
 /// without coercing strings with numeric or temporal types.
 pub fn tightest_common_type(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    if lhs_type.equals_datatype(rhs_type) {
+    if crate::array::transform::equals_datatype_aligned(lhs_type, rhs_type) {
         return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
     }
     binary_numeric_coercion(lhs_type, rhs_type)
@@ -1112,7 +1112,7 @@ fn type_union_coercion_inner<F>(
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
-    if lhs_type.equals_datatype(rhs_type) {
+    if crate::array::transform::equals_datatype_aligned(lhs_type, rhs_type) {
         return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
     }
     binary_numeric_coercion(lhs_type, rhs_type)
@@ -1203,7 +1203,7 @@ fn comparison_coercion_inner<F>(
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
-    if lhs_type.equals_datatype(rhs_type) {
+    if crate::array::transform::equals_datatype_aligned(lhs_type, rhs_type) {
         // Physical equality does not imply agreement on nested logical types.
         return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
     }

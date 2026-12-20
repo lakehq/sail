@@ -28,6 +28,7 @@ use sail_function::scalar::array::arrays_zip::ArraysZip;
 use sail_function::scalar::array::sequence::{Sequence, SequenceLazy};
 use sail_function::scalar::array::shuffle::Shuffle;
 use sail_function::scalar::collection::concat::Concat;
+use sail_function::scalar::collection::element::array_element as spark_array_element;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::lower_cast::cast_timestamp_tz_and_unit;
@@ -172,7 +173,7 @@ fn array_prepend(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 }
 
 fn array_element(array: expr::Expr, element: expr::Expr) -> expr::Expr {
-    expr_fn::array_element(array, element + lit(1_i64))
+    spark_array_element(array, element + lit(1_i64))
 }
 
 fn array_contains(array: expr::Expr, element: expr::Expr) -> PlanResult<expr::Expr> {

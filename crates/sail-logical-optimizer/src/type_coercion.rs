@@ -1462,7 +1462,10 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             }
             Expr::Cast(Cast { expr: inner, field }) => {
                 let (mut field, mut field_widened) = self.widen_nested_cast_field(&inner, field);
-                if !field.name().is_empty()
+                let is_explicit_target = !(field.name().is_empty()
+                    && field.is_nullable()
+                    && field.metadata().is_empty());
+                if is_explicit_target
                     && let Ok(inner_nullable) = inner.nullable(self.schema)
                     && inner_nullable != field.is_nullable()
                 {
@@ -2213,18 +2216,18 @@ fn coerce_array_signature_time_args(
                 DataType::Null => elem_fields.push(field.as_ref()),
                 DataType::List(elem) | DataType::ListView(elem) => {
                     fixed_size = false;
-                    array_elem_nullables.push(elem.is_nullable() || elem.data_type().is_null());
+                    array_elem_nullables.push(elem.is_nullable());
                     elem_fields.push(elem.as_ref());
                 }
                 DataType::LargeList(elem) | DataType::LargeListView(elem) => {
                     large_list = true;
                     fixed_size = false;
-                    array_elem_nullables.push(elem.is_nullable() || elem.data_type().is_null());
+                    array_elem_nullables.push(elem.is_nullable());
                     elem_fields.push(elem.as_ref());
                 }
                 DataType::FixedSizeList(elem, size) => {
                     list_sizes.push(*size);
-                    array_elem_nullables.push(elem.is_nullable() || elem.data_type().is_null());
+                    array_elem_nullables.push(elem.is_nullable());
                     elem_fields.push(elem.as_ref());
                 }
                 _ => return Ok(Transformed::no(args)),
@@ -2300,9 +2303,8 @@ fn coerce_array_signature_time_args(
                 | DataType::FixedSizeList(orig_elem, _)
                 | DataType::ListView(orig_elem)
                 | DataType::LargeListView(orig_elem) => {
-                    let target_nullable = orig_elem.is_nullable()
-                        || orig_elem.data_type().is_null()
-                        || (has_multi_array && any_array_elem_nullable);
+                    let target_nullable =
+                        orig_elem.is_nullable() || (has_multi_array && any_array_elem_nullable);
                     let target_elem = Arc::new(
                         overlay_type_metadata(orig_elem.as_ref(), &unified_elem)
                             .with_name(orig_elem.name())
@@ -2319,7 +2321,12 @@ fn coerce_array_signature_time_args(
                         || (has_multi_array
                             && any_array_elem_nullable
                             && !is_cast_or_cast_udf(&arg)
-                            && !matches!(arg, Expr::Literal(_, _)));
+                            && !matches!(
+                                arg,
+                                Expr::Column(_)
+                                    | Expr::OuterReferenceColumn(_, _)
+                                    | Expr::Literal(_, _)
+                            ));
                     if needs_cast {
                         changed = true;
                         Ok(Expr::Cast(Cast::new(Box::new(arg), target_list_dt)))
@@ -2409,13 +2416,49 @@ fn coerce_scalar_function_arguments_for_signature<F: UDFCoercionExt>(
         .into_iter()
         .map(|field| field.data_type().clone())
         .collect::<Vec<_>>();
+    let has_time_source = current_fields.iter().any(|field| {
+        matches!(
+            unwrap_dictionary_and_ree(field.data_type()),
+            DataType::Time32(_) | DataType::Time64(_)
+        )
+    });
 
     expressions
         .into_iter()
-        .zip(current_fields)
-        .zip(coerced_types)
+        .zip(&current_fields)
+        .zip(&coerced_types)
         .map(|((expr, current_field), data_type)| {
-            coerce_scalar_function_argument(expr, current_field.as_ref(), &data_type, schema)
+            let sibling_time_fields: Vec<&Field> = if has_time_source
+                && !matches!(
+                    unwrap_dictionary_and_ree(current_field.data_type()),
+                    DataType::Time32(_) | DataType::Time64(_)
+                )
+                && matches!(
+                    unwrap_dictionary_and_ree(data_type),
+                    DataType::Time32(_) | DataType::Time64(_)
+                ) {
+                current_fields
+                    .iter()
+                    .zip(&coerced_types)
+                    .filter_map(|(src, tgt)| {
+                        (matches!(
+                            unwrap_dictionary_and_ree(src.data_type()),
+                            DataType::Time32(_) | DataType::Time64(_)
+                        ) && unwrap_dictionary_and_ree(tgt)
+                            == unwrap_dictionary_and_ree(data_type))
+                        .then_some(src.as_ref())
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            coerce_scalar_function_argument(
+                expr,
+                current_field.as_ref(),
+                data_type,
+                &sibling_time_fields,
+                schema,
+            )
         })
         .collect()
 }
@@ -2492,10 +2535,45 @@ pub fn cast_with_preserved_time_precision(
     expr.cast_to(target_type, schema)
 }
 
+fn cast_scalar_arg_with_time_precision(
+    expr: Expr,
+    source_field: &Field,
+    target_type: &DataType,
+    sibling_time_fields: &[&Field],
+    schema: &DFSchema,
+) -> Result<Expr> {
+    if let Some(field) = time_cast_target_field(source_field, target_type)? {
+        return Ok(Expr::Cast(Cast::new_from_field(Box::new(expr), field)));
+    }
+    if !sibling_time_fields.is_empty()
+        && source_field.data_type() != target_type
+        && matches!(
+            unwrap_dictionary_and_ree(target_type),
+            DataType::Time32(_) | DataType::Time64(_)
+        )
+    {
+        let coerced = coerced_type_field(
+            &Field::new("cast", target_type.clone(), source_field.is_nullable()),
+            sibling_time_fields,
+        )?;
+        if coerced
+            .metadata()
+            .contains_key(SAIL_TIME_PRECISION_METADATA_KEY)
+        {
+            return Ok(Expr::Cast(Cast::new_from_field(
+                Box::new(expr),
+                Arc::new(coerced),
+            )));
+        }
+    }
+    expr.cast_to(target_type, schema)
+}
+
 fn coerce_scalar_function_argument(
     expr: Expr,
     current_field: &Field,
     data_type: &DataType,
+    sibling_time_fields: &[&Field],
     schema: &DFSchema,
 ) -> Result<Expr> {
     if matches!(&expr, Expr::Cast(_) | Expr::TryCast(_)) && expr.get_type(schema)? == *data_type {
@@ -2503,7 +2581,13 @@ fn coerce_scalar_function_argument(
     }
 
     let Expr::Literal(value, metadata) = expr else {
-        return cast_with_preserved_time_precision(expr, current_field, data_type, schema);
+        return cast_scalar_arg_with_time_precision(
+            expr,
+            current_field,
+            data_type,
+            sibling_time_fields,
+            schema,
+        );
     };
 
     let source_type = value.data_type();
@@ -2528,10 +2612,11 @@ fn coerce_scalar_function_argument(
     // A failed value cast remains an expression cast so execution produces the
     // same error as before. Since it is no longer a literal at the coerced type,
     // it is reported as `None` in `ReturnFieldArgs::scalar_arguments`.
-    cast_with_preserved_time_precision(
+    cast_scalar_arg_with_time_precision(
         Expr::Literal(value, metadata),
         current_field,
         data_type,
+        sibling_time_fields,
         schema,
     )
 }

@@ -504,6 +504,232 @@ Feature: Epoch timestamp/date/time conversions and non-null current temporal fun
         | [{00:00:01, 1}]   | array<struct<a:time(7),b:bigint>> |
 
     @spark-4.1
+    @sail-only
+    Scenario: Reordered same-positional-type structs preserve widened TIME precision across ARRAY, concat, GREATEST, and array_intersect
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(array(
+            named_struct('a', TIME '00:00:01.1234567', 'b', TIME '00:00:02'),
+            named_struct('b', TIME '00:00:03.12345678', 'a', TIME '00:00:04')
+          )) AS arr_tp,
+          CAST(array(
+            named_struct('a', TIME '00:00:01.1234567', 'b', TIME '00:00:02'),
+            named_struct('b', TIME '00:00:03.12345678', 'a', TIME '00:00:04')
+          ) AS STRING) AS arr_str,
+          typeof(concat(
+            array(named_struct('a', TIME '00:00:01.1234567', 'b', TIME '00:00:02')),
+            array(named_struct('b', TIME '00:00:03.12345678', 'a', TIME '00:00:04'))
+          )) AS concat_tp,
+          CAST(concat(
+            array(named_struct('a', TIME '00:00:01.1234567', 'b', TIME '00:00:02')),
+            array(named_struct('b', TIME '00:00:03.12345678', 'a', TIME '00:00:04'))
+          ) AS STRING) AS concat_str,
+          typeof(greatest(
+            named_struct('a', TIME '00:00:01.1234567', 'b', TIME '00:00:02'),
+            named_struct('b', TIME '00:00:03.12345678', 'a', TIME '00:00:04')
+          )) AS gr_tp,
+          CAST(greatest(
+            named_struct('a', TIME '00:00:01.1234567', 'b', TIME '00:00:02'),
+            named_struct('b', TIME '00:00:03.12345678', 'a', TIME '00:00:04')
+          ) AS STRING) AS gr_str,
+          typeof(array_intersect(
+            array(named_struct('a', TIME '00:00:01.0000000', 'b', TIME '00:00:02')),
+            array(named_struct('b', TIME '00:00:02.00000000', 'a', TIME '00:00:01'))
+          )) AS ai_tp,
+          CAST(array_intersect(
+            array(named_struct('a', TIME '00:00:01.0000000', 'b', TIME '00:00:02')),
+            array(named_struct('b', TIME '00:00:02.00000000', 'a', TIME '00:00:01'))
+          ) AS STRING) AS ai_str
+        """
+      Then query result
+        | arr_tp                            | arr_str                                                  | concat_tp                         | concat_str                                               | gr_tp                     | gr_str                       | ai_tp                             | ai_str               |
+        | array<struct<a:time(7),b:time(8)>> | [{00:00:01.1234567, 00:00:02}, {00:00:04, 00:00:03.12345678}] | array<struct<a:time(7),b:time(8)>> | [{00:00:01.1234567, 00:00:02}, {00:00:04, 00:00:03.12345678}] | struct<a:time(7),b:time(8)> | {00:00:04, 00:00:03.12345678} | array<struct<a:time(7),b:time(8)>> | [{00:00:01, 00:00:02}] |
+
+    @spark-4.1
+    @sail-only
+    Scenario: Reordered same-positional-type structs preserve widened TIME precision across UNION ALL, VALUES, and CASE
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        WITH
+          u AS (
+            SELECT 0 AS ord, named_struct('a', TIME '00:00:01.1234567', 'b', TIME '00:00:02') AS s
+            UNION ALL
+            SELECT 1 AS ord, named_struct('b', TIME '00:00:03.12345678', 'a', TIME '00:00:04') AS s
+          ),
+          v AS (
+            SELECT ord, s
+            FROM VALUES
+              (0, named_struct('a', TIME '00:00:01.1234567', 'b', TIME '00:00:02')),
+              (1, named_struct('b', TIME '00:00:03.12345678', 'a', TIME '00:00:04')) AS t(ord, s)
+          ),
+          c AS (
+            SELECT
+              CAST(id AS INT) AS ord,
+              CASE WHEN id = 0
+                THEN named_struct('a', TIME '00:00:01.1234567', 'b', TIME '00:00:02')
+                ELSE named_struct('b', TIME '00:00:03.12345678', 'a', TIME '00:00:04')
+              END AS s
+            FROM range(2)
+          )
+        SELECT
+          u.ord,
+          typeof(u.s) AS u_tp,
+          CAST(u.s AS STRING) AS u_str,
+          typeof(v.s) AS v_tp,
+          CAST(v.s AS STRING) AS v_str,
+          typeof(c.s) AS c_tp,
+          CAST(c.s AS STRING) AS c_str
+        FROM u
+        JOIN v ON u.ord = v.ord
+        JOIN c ON u.ord = c.ord
+        ORDER BY u.ord
+        """
+      Then query result ordered
+        | ord | u_tp                        | u_str                        | v_tp                        | v_str                        | c_tp                        | c_str                        |
+        | 0   | struct<a:time(7),b:time(8)> | {00:00:01.1234567, 00:00:02} | struct<a:time(7),b:time(8)> | {00:00:01.1234567, 00:00:02} | struct<b:time(8),a:time(7)> | {00:00:02, 00:00:01.1234567} |
+        | 1   | struct<a:time(7),b:time(8)> | {00:00:04, 00:00:03.12345678} | struct<a:time(7),b:time(8)> | {00:00:04, 00:00:03.12345678} | struct<b:time(8),a:time(7)> | {00:00:03.12345678, 00:00:04} |
+
+    Scenario: Projection simplification preserves column qualifiers in subquery over transform
+      When query
+        """
+        SELECT r, r[0] AS e0
+        FROM (SELECT transform(array(CASE WHEN 1 = 1 THEN 1 END), x -> x) AS r)
+        """
+      Then query result
+        | r   | e0 |
+        | [1] | 1  |
+
+    Scenario: Projection simplification preserves column qualifiers in CTE over transform
+      When query
+        """
+        WITH q AS (SELECT transform(array(CASE WHEN 1 = 1 THEN 1 END), x -> x) AS r)
+        SELECT r, r[0] AS e0 FROM q
+        """
+      Then query result
+        | r   | e0 |
+        | [1] | 1  |
+
+    @spark-4.1
+    @sail-only
+    Scenario: Projection simplification preserves column qualifiers in transform over time_from_seconds
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT typeof(r) AS tp, CAST(r AS STRING) AS s, r[0] AS e0
+        FROM (SELECT transform(array(time_from_seconds(14.123456789BD)), x -> x) AS r)
+        """
+      Then query result
+        | tp             | s                 | e0              |
+        | array<time(6)> | [00:00:14.123456] | 00:00:14.123456 |
+
+    @spark-4.1
+    Scenario: COALESCE with STRING and TIME(7) in ANSI mode and array indexing on TIME(7) preserve TIME(7)
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          COALESCE('14:30:45.1234567', TIME '14:30:45.1234567') AS coal_val,
+          typeof(COALESCE('14:30:45.1234567', TIME '14:30:45.1234567')) AS coal_tp,
+          get(array(TIME '00:00:01.1234567'), 0) AS get_val,
+          typeof(get(array(TIME '00:00:01.1234567'), 0)) AS get_tp,
+          typeof(element_at(array(TIME '00:00:01.1234567'), 1)) AS elem_tp,
+          array(TIME '00:00:01.1234567')[0] AS idx_val,
+          typeof(array(TIME '00:00:01.1234567')[0]) AS idx_tp
+        """
+      Then query result
+        | coal_val         | coal_tp | get_val          | get_tp  | elem_tp | idx_val          | idx_tp  |
+        | 14:30:45.1234567 | time(7) | 00:00:01.1234567 | time(7) | time(7) | 00:00:01.1234567 | time(7) |
+
+    @spark-4.1
+    @sail-only
+    Scenario: GREATEST and LEAST with STRING and TIME(7) preserve TIME(7) precision
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          GREATEST('14:30:45.1234567', TIME '14:30:45.1234568') AS gr_val,
+          typeof(GREATEST('14:30:45.1234567', TIME '14:30:45.1234568')) AS gr_tp,
+          LEAST('14:30:45.1234567', TIME '14:30:45.1234568') AS ls_val,
+          typeof(LEAST('14:30:45.1234567', TIME '14:30:45.1234568')) AS ls_tp
+        """
+      Then query result
+        | gr_val           | gr_tp   | ls_val           | ls_tp   |
+        | 14:30:45.1234568 | time(7) | 14:30:45.1234567 | time(7) |
+
+    @spark-4.1
+    Scenario: Volatile NULLIF with STRING or NULL first operand and TIME(7) keeps first operand type and value
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          NULLIF(CASE WHEN rand() >= 0 THEN 'abc' END, TIME '14:30:45.1234567') AS ni_str,
+          typeof(NULLIF(CASE WHEN rand() >= 0 THEN 'abc' END, TIME '14:30:45.1234567')) AS ni_str_tp,
+          NULLIF(CASE WHEN rand() >= 0 THEN NULL END, TIME '14:30:45.1234567') AS ni_null,
+          typeof(NULLIF(CASE WHEN rand() >= 0 THEN NULL END, TIME '14:30:45.1234567')) AS ni_null_tp,
+          typeof(array(TIME '00:00:01.1234567')[0]) AS idx_tp
+        """
+      Then query result
+        | ni_str | ni_str_tp | ni_null | ni_null_tp | idx_tp  |
+        | abc    | string    | NULL    | void       | time(7) |
+
+    @spark-4.1
+    Scenario: Volatile NULLIF over struct containing TIME and TIMESTAMP_NTZ respects session time zone
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          NULLIF(
+            CASE WHEN rand() >= 0
+              THEN named_struct('a', TIME '00:00:01', 'b', TIMESTAMP_NTZ '2024-01-01 00:00:00')
+              ELSE named_struct('a', TIME '00:00:02', 'b', TIMESTAMP_NTZ '2024-01-02 00:00:00')
+            END,
+            named_struct('a', TIME '00:00:01', 'b', TIMESTAMP '2024-01-01 00:00:00')
+          ) AS ni_tz
+        """
+      Then query result
+        | ni_tz |
+        | NULL  |
+
+    @spark-4.1
+    @sail-only
+    Scenario: Empty array() and map() do not widen containsNull or valueContainsNull while NULL elements do
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          concat(array(), array(1)) AS c_empty_int,
+          map_concat(map(), map('a', 1)) AS mc_empty_int,
+          array_union(array(), array(TIME '00:00:01.1234567')) AS au_empty_t7,
+          array_union(array(NULL), array(TIME '00:00:01.1234567')) AS au_null_t7,
+          map_concat(map('a', CAST(NULL AS VOID)), map('b', TIME '00:00:01.1234567')) AS mc_null_t7
+        """
+      Then query schema
+        """
+        root
+         |-- c_empty_int: array (nullable = false)
+         |    |-- element: integer (containsNull = false)
+         |-- mc_empty_int: map (nullable = true)
+         |    |-- key: string
+         |    |-- value: integer (valueContainsNull = false)
+         |-- au_empty_t7: array (nullable = true)
+         |    |-- element: time(7) (containsNull = false)
+         |-- au_null_t7: array (nullable = true)
+         |    |-- element: time(7) (containsNull = true)
+         |-- mc_null_t7: map (nullable = true)
+         |    |-- key: string
+         |    |-- value: time(7) (valueContainsNull = true)
+        """
+      And query result
+        | c_empty_int | mc_empty_int | au_empty_t7        | au_null_t7               | mc_null_t7                         |
+        | [1]         | {a -> 1}     | [00:00:01.1234567] | [NULL, 00:00:01.1234567] | {a -> NULL, b -> 00:00:01.1234567} |
+
+    @spark-4.1
     Scenario Outline: time_from_* raises DATETIME_FIELD_OUT_OF_BOUNDS even when ANSI is false: <case>
       Given config spark.sql.timeType.enabled = true
       Given config spark.sql.ansi.enabled = false

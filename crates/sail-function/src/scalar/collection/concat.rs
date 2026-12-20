@@ -17,6 +17,7 @@ use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_functions_nested::concat::ArrayConcat;
+use sail_common_datafusion::array::transform::equals_datatype_aligned;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
@@ -427,7 +428,7 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
             match arg_type {
                 DataType::List(field) => {
                     if field.data_type().equals_datatype(&DataType::Null) {
-                        has_null_list = true;
+                        has_null_list |= field.is_nullable();
                     } else {
                         let dims = list_ndims(arg_type);
                         expr_type = Some(match max_dims.cmp(&dims) {
@@ -464,7 +465,12 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
             ),
             Some(expr_type) => Ok(expr_type),
             None => match arg_types.first() {
-                Some(first) => normalize_list_type(first),
+                Some(first) => match normalize_list_type(first)? {
+                    DataType::List(field) if has_null_list && !field.is_nullable() => Ok(
+                        DataType::List(Arc::new(field.as_ref().clone().with_nullable(true))),
+                    ),
+                    other => Ok(other),
+                },
                 None => Ok(DataType::Utf8),
             },
         }
@@ -513,7 +519,7 @@ fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType
             Ok(Some(DataType::List(Arc::new(merged))))
         }
         (DataType::Null, other) | (other, DataType::Null) => Ok(Some(other.clone())),
-        _ if left.equals_datatype(right) => {
+        _ if equals_datatype_aligned(left, right) => {
             Ok(Some(coerce_nested_type(left.clone(), &[left, right])?))
         }
         _ => match try_type_union_resolution(&[left.clone(), right.clone()]) {

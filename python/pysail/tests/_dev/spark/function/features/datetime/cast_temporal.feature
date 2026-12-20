@@ -419,3 +419,18 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
       Then query result
         | ts_swap                     | nested_ts_swap                | time_swap_keep       | time_swap_conv       |
         | {2023-11-14 22:13:20, 1}    | {{2023-11-14 22:13:20, 1}}    | {06:00:00, 00:00:02} | {06:00:00, 00:00:02} |
+
+    @spark-4.1
+    Scenario: Explicit SQL CAST and TRY_CAST on swapped-name structs with TIME and ARRAY keep positional matching
+      Given config spark.sql.session.timeZone = America/New_York
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          CAST(CAST(array(named_struct('b', 1700000000L, 'a', 1)) AS ARRAY<STRUCT<a: TIMESTAMP, b: BIGINT>>) AS STRING) AS arr_ts_swap,
+          CAST(TRY_CAST(named_struct('b', 'not-a-time', 'a', TIME '00:00:02') AS STRUCT<a: TIME, b: STRING>) AS STRING) AS try_time_swap,
+          CAST(CAST(named_struct('b', TIME '00:00:03.12345678', 'a', TIME '00:00:04') AS STRUCT<a: TIME(6), b: TIME(9)>) AS STRING) AS time_prec_swap
+        """
+      Then query result
+        | arr_ts_swap                | try_time_swap    | time_prec_swap              |
+        | [{2023-11-14 17:13:20, 1}] | {null, 00:00:02} | {00:00:03.123456, 00:00:04} |

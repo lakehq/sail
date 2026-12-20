@@ -204,9 +204,9 @@ fn map_concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         let DataType::Struct(fields) = entries.data_type() else {
             return false;
         };
-        fields
-            .get(1)
-            .is_some_and(|value_field| value_field.data_type().is_null())
+        fields.get(1).is_some_and(|value_field| {
+            value_field.is_nullable() && value_field.data_type().is_null()
+        })
     });
 
     // Build the result expression

@@ -19,13 +19,19 @@ use itertools::Itertools;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    coerce_nested_type, coerced_type_field, widest_interval_metadata,
+    coerce_nested_type, coerced_type_field, field_time_precision, widest_interval_metadata,
 };
-use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
+use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
+use sail_common_datafusion::type_coercion::binary_type_coercion::{
+    cast_forces_nullable, try_type_union_resolution,
+};
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::conditional::coalesce_lazy::CoalesceLazy;
-use crate::scalar::conditional::greatest_least_nullif::{cast_array_to_type, cast_scalar_to_type};
+use crate::scalar::conditional::greatest_least_nullif::{
+    cast_array_to_field, cast_scalar_to_field,
+};
+use crate::scalar::datetime::time::Time;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct CoalesceFunc {
@@ -63,8 +69,6 @@ impl ScalarUDFImpl for CoalesceFunc {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        // If any of the arguments in coalesce is non-null, the result is non-null
-        let nullable = args.arg_fields.iter().all(|f| f.is_nullable());
         let arg_types = args
             .arg_fields
             .iter()
@@ -85,6 +89,11 @@ impl ScalarUDFImpl for CoalesceFunc {
                 dt
             }
         };
+        // If any argument in coalesce is guaranteed non-null after coercion, the result is non-null.
+        let nullable = args
+            .arg_fields
+            .iter()
+            .all(|f| f.is_nullable() || cast_forces_nullable(f.data_type(), &return_type));
         let sources = args
             .arg_fields
             .iter()
@@ -124,8 +133,13 @@ impl ScalarUDFImpl for CoalesceFunc {
     /// re-evaluating a volatile argument or to preserve or strip field
     /// metadata); evaluates each argument exactly once.
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let return_field = args.return_field;
-        let args = args.args;
+        let ScalarFunctionArgs {
+            args,
+            arg_fields,
+            return_field,
+            config_options,
+            ..
+        } = args;
         // do not accept 0 arguments.
         if args.is_empty() {
             return exec_err!(
@@ -158,15 +172,21 @@ impl ScalarUDFImpl for CoalesceFunc {
             let mut current_value = new_null_array(&return_type, size);
             let mut remainder = BooleanArray::from(vec![true; size]);
 
-            for arg in args {
+            for (idx, arg) in args.into_iter().enumerate() {
                 // Fixed[16] and TIME coercion preserve untyped NULL for identity/precision
                 // consensus.
                 if arg.data_type().is_null() {
                     continue;
                 }
+                let source_field = arg_fields.get(idx).map(Arc::as_ref);
                 match arg {
                     ColumnarValue::Array(array) => {
-                        let array = cast_array_to_type(&array, &return_type)?;
+                        let array = cast_array_to_field(
+                            &array,
+                            source_field,
+                            return_field.as_ref(),
+                            &config_options,
+                        )?;
                         let to_apply = and(&remainder, &is_not_null(array.as_ref())?)?;
                         current_value = zip(&to_apply, &array, &current_value)?;
                         remainder = and(&remainder, &is_null(&array)?)?;
@@ -175,7 +195,15 @@ impl ScalarUDFImpl for CoalesceFunc {
                         if value.is_null() {
                             continue;
                         } else {
-                            let value = cast_scalar_to_type(value, &return_type)?;
+                            let value = cast_scalar_to_field(
+                                value,
+                                source_field,
+                                return_field.as_ref(),
+                                &config_options,
+                            )?;
+                            if value.is_null() {
+                                continue;
+                            }
                             let last_value = value.to_scalar()?;
                             current_value = zip(&remainder, &last_value, &current_value)?;
                             break;
@@ -188,16 +216,23 @@ impl ScalarUDFImpl for CoalesceFunc {
             }
             Ok(ColumnarValue::Array(current_value))
         } else {
-            match args
-                .iter()
-                .find(|x| matches!(x, ColumnarValue::Scalar(s) if !s.is_null()))
-            {
-                Some(ColumnarValue::Scalar(value)) => Ok(ColumnarValue::Scalar(
-                    cast_scalar_to_type(value.clone(), &return_type)?,
-                )),
-                Some(value) => Ok(value.clone()),
-                None => Ok(ColumnarValue::Scalar(ScalarValue::try_from(&return_type)?)),
+            for (idx, arg) in args.into_iter().enumerate() {
+                if let ColumnarValue::Scalar(value) = arg
+                    && !value.is_null()
+                {
+                    let source_field = arg_fields.get(idx).map(Arc::as_ref);
+                    let value = cast_scalar_to_field(
+                        value,
+                        source_field,
+                        return_field.as_ref(),
+                        &config_options,
+                    )?;
+                    if !value.is_null() {
+                        return Ok(ColumnarValue::Scalar(value));
+                    }
+                }
             }
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from(&return_type)?))
         }
     }
 
@@ -299,19 +334,40 @@ impl ScalarUDFImpl for CoalesceFunc {
         };
 
         let return_type = return_field.data_type();
+        let time_precision = field_time_precision(&return_field);
         let cast_if_needed = |expr: Expr| -> Result<Expr> {
-            if expr.get_type(info.schema())? == *return_type {
+            let expr_dt = expr.get_type(info.schema())?;
+            if expr_dt == *return_type {
                 Ok(expr)
+            } else if let Some(precision) = time_precision
+                && unwrap_dictionary_and_ree(&expr_dt).is_string()
+            {
+                let (tz_id, _, ansi_mode) = SparkSessionTimeZone::resolve(info.config_options())?;
+                Ok(ScalarUDF::from(Time::new_cast(
+                    ansi_mode,
+                    Some(Arc::from(tz_id)),
+                    precision,
+                    false,
+                ))
+                .call(vec![expr]))
             } else {
                 Ok(cast(expr, return_type.clone()))
             }
         };
-        let whens = prefix.iter().map(|x| x.clone().is_not_null()).collect();
-        let thens = prefix
-            .iter()
-            .cloned()
-            .map(&cast_if_needed)
-            .collect::<Result<Vec<_>>>()?;
+        let mut whens = Vec::with_capacity(prefix.len());
+        let mut thens = Vec::with_capacity(prefix.len());
+        for x in prefix {
+            let expr_dt = x.get_type(info.schema())?;
+            let casted = cast_if_needed(x.clone())?;
+            let cond_expr =
+                if time_precision.is_some() && unwrap_dictionary_and_ree(&expr_dt).is_string() {
+                    casted.clone()
+                } else {
+                    x.clone()
+                };
+            whens.push(cond_expr.is_not_null());
+            thens.push(casted);
+        }
         let else_expr = cast_if_needed(rest)?;
         Ok(ExprSimplifyResult::Simplified(
             CaseBuilder::new(None, whens, thens, Some(Box::new(else_expr))).end()?,
@@ -339,12 +395,22 @@ impl ScalarUDFImpl for CoalesceFunc {
 
         // DataFusion inserts casts before deriving the return field. Preserve
         // untyped NULL here so it cannot become a typed fixed[16] UUID veto,
-        // and preserve untyped NULL / mixed-unit TIME inputs so precision
-        // metadata is widened accurately before casting.
+        // and preserve untyped NULL / mixed-unit TIME / STRING+TIME inputs so
+        // precision metadata is widened accurately before casting.
         if is_all_null_or_fixed16(arg_types) || is_all_null_or_time(arg_types) {
             return Ok(arg_types.to_vec());
         }
-        let mut coerced = try_type_union_resolution(arg_types)?;
+        let unwrapped: Vec<DataType>;
+        let inputs: &[DataType] = if should_unwrap_encoded_args(arg_types) {
+            unwrapped = arg_types
+                .iter()
+                .map(|t| unwrap_dictionary_and_ree(t).clone())
+                .collect();
+            &unwrapped
+        } else {
+            arg_types
+        };
+        let mut coerced = try_type_union_resolution(inputs)?;
         if let Some(common) = coerced.first() {
             let sources = arg_types.iter().collect::<Vec<_>>();
             let resolved = coerce_nested_type(common.clone(), &sources)?;
@@ -354,29 +420,67 @@ impl ScalarUDFImpl for CoalesceFunc {
     }
 }
 
-fn resolve_coalesce_type(arg_types: &[DataType]) -> Result<Option<DataType>> {
-    if is_all_null_or_time(arg_types) {
-        let mut non_null = arg_types.iter().filter(|t| !t.is_null());
-        let first = non_null.next();
-        let mixed_with_ree = first.is_some_and(|first| {
-            let has_ree = matches!(first, DataType::RunEndEncoded(_, _))
-                || arg_types
-                    .iter()
-                    .any(|t| matches!(t, DataType::RunEndEncoded(_, _)));
-            has_ree && non_null.any(|t| t != first)
-        });
-        if mixed_with_ree {
-            let unwrapped = arg_types
+fn is_unpackable_dict_value(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(_, _)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_)
+            | DataType::Map(_, _)
+    )
+}
+
+fn should_unwrap_encoded_args(arg_types: &[DataType]) -> bool {
+    let mut non_null = arg_types.iter().filter(|t| !t.is_null());
+    let Some(first) = non_null.next() else {
+        return false;
+    };
+    let rest = non_null.collect::<Vec<_>>();
+    if rest.is_empty() {
+        return false;
+    }
+    let has_ree = matches!(first, DataType::RunEndEncoded(_, _))
+        || rest
+            .iter()
+            .any(|t| matches!(t, DataType::RunEndEncoded(_, _)));
+    if has_ree && rest.iter().any(|t| *t != first) {
+        return true;
+    }
+    let has_dict = matches!(first, DataType::Dictionary(_, _))
+        || rest.iter().any(|t| matches!(t, DataType::Dictionary(_, _)));
+    if has_dict {
+        let mixed_with_non_dict = !matches!(first, DataType::Dictionary(_, _))
+            || rest
                 .iter()
-                .map(|t| unwrap_dictionary_and_ree(t).clone())
-                .collect::<Vec<_>>();
-            let Ok(coerced) = try_type_union_resolution(&unwrapped) else {
-                return Ok(None);
-            };
-            return Ok(coerced.into_iter().next());
+                .any(|t| !matches!(t, DataType::Dictionary(_, _)));
+        if mixed_with_non_dict {
+            return true;
+        }
+        let has_unpackable_dict = matches!(first, DataType::Dictionary(_, inner) if is_unpackable_dict_value(inner))
+            || rest.iter().any(
+                |t| matches!(t, DataType::Dictionary(_, inner) if is_unpackable_dict_value(inner)),
+            );
+        if has_unpackable_dict {
+            return true;
         }
     }
-    let Ok(coerced) = try_type_union_resolution(arg_types) else {
+    false
+}
+
+fn resolve_coalesce_type(arg_types: &[DataType]) -> Result<Option<DataType>> {
+    let unwrapped: Vec<DataType>;
+    let inputs: &[DataType] = if should_unwrap_encoded_args(arg_types) {
+        unwrapped = arg_types
+            .iter()
+            .map(|t| unwrap_dictionary_and_ree(t).clone())
+            .collect();
+        &unwrapped
+    } else {
+        arg_types
+    };
+    let Ok(coerced) = try_type_union_resolution(inputs) else {
         return Ok(None);
     };
     let Some(common) = coerced.into_iter().next() else {
@@ -400,10 +504,11 @@ pub(super) fn is_all_null_or_time(arg_types: &[DataType]) -> bool {
             DataType::Time32(_) | DataType::Time64(_)
         )
     }) && arg_types.iter().all(|t| {
+        let leaf = unwrap_dictionary_and_ree(t);
         matches!(
-            unwrap_dictionary_and_ree(t),
+            leaf,
             DataType::Null | DataType::Time32(_) | DataType::Time64(_)
-        )
+        ) || leaf.is_string()
     })
 }
 
