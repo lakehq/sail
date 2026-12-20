@@ -8,8 +8,10 @@ use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, col, lit};
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
-use sail_common::datetime::calendar::{civil_from_days_wide, civil_to_micros_i128};
-use sail_common::datetime::parse::parse_timestamp_string;
+use sail_common::datetime::parse::{
+    TimestampParseOptions, evaluate_special_timestamp, parse_iso_timestamp_ticks,
+    parse_timestamp_string,
+};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec;
 use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
@@ -22,6 +24,7 @@ use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, SourceInfo, find_path_in_options,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::session::time_zone::effective_query_start_utc_micros;
 use sail_data_source::listing::{cast_catalog_partition_value, cast_interval_partition_value};
 use sail_function::scalar::datetime::date::Date;
 
@@ -41,49 +44,35 @@ pub(super) enum StaticPartitionOperation {
 fn parse_partition_timestamp(
     value: &str,
     default_tz: Option<&SparkTimeZone>,
+    now_utc_micros: i64,
 ) -> datafusion_common::Result<i64> {
     let invalid = || {
         datafusion_common::exec_datafusion_err!(
             "[CANNOT_PARSE_TIMESTAMP] invalid timestamp: '{value}'"
         )
     };
-    let parsed = parse_timestamp_string(value).ok_or_else(invalid)?;
-    let embedded_tz = match parsed.timezone.as_deref() {
-        Some(tz_str) => Some(SparkTimeZone::parse_embedded(tz_str).map_err(|_| invalid())?),
-        None => None,
-    };
-    let (year, month, day) = if parsed.just_time {
-        let Some(default_tz) = default_tz else {
-            return Err(invalid());
-        };
-        let eff_tz = embedded_tz.as_ref().unwrap_or(default_tz);
-        let now_micros = chrono::Utc::now().timestamp_micros();
-        let local_now = eff_tz.utc_to_local_micros(now_micros).ok_or_else(invalid)?;
-        let days = local_now.div_euclid(86_400_000_000);
-        civil_from_days_wide(days).ok_or_else(invalid)?
-    } else {
-        let [year, raw_month, raw_day, ..] = parsed.segments;
-        (
-            year,
-            u8::try_from(raw_month).map_err(|_| invalid())?,
-            u8::try_from(raw_day).map_err(|_| invalid())?,
-        )
-    };
-    let [_, _, _, raw_hour, raw_min, raw_sec, raw_micros, _, _] = parsed.segments;
-    let hour = u8::try_from(raw_hour).map_err(|_| invalid())?;
-    let minute = u8::try_from(raw_min).map_err(|_| invalid())?;
-    let second = u8::try_from(raw_sec).map_err(|_| invalid())?;
-    let micros = u32::try_from(raw_micros).map_err(|_| invalid())?;
-    let local_micros =
-        civil_to_micros_i128(year, month, day, hour, minute, second, micros).ok_or_else(invalid)?;
-    if let Some(default_tz) = default_tz {
-        let eff_tz = embedded_tz.as_ref().unwrap_or(default_tz);
-        eff_tz
-            .local_to_utc_micros_i128(local_micros)
-            .ok_or_else(invalid)
-    } else {
-        i64::try_from(local_micros).map_err(|_| invalid())
+    let is_ltz = default_tz.is_some();
+    let zone = default_tz.unwrap_or(&SparkTimeZone::FixedOffset(0));
+    if let Some(micros) =
+        evaluate_special_timestamp(value, zone, now_utc_micros, is_ltz, TimeUnit::Microsecond)
+    {
+        return Ok(micros);
     }
+    if !is_ltz && parse_timestamp_string(value).is_some_and(|parsed| parsed.just_time) {
+        return Err(invalid());
+    }
+    parse_iso_timestamp_ticks(
+        value,
+        TimeUnit::Microsecond,
+        is_ltz,
+        zone,
+        TimestampParseOptions {
+            allow_tz_for_ntz: true,
+            now_utc_micros: Some(now_utc_micros),
+            ..Default::default()
+        },
+    )
+    .map_err(|_| invalid())
 }
 
 impl PlanResolver<'_> {
@@ -367,7 +356,9 @@ impl PlanResolver<'_> {
                     ),
                 };
                 let parse_tz = is_ltz.then_some(&self.config.spark_timezone);
-                let micros = parse_partition_timestamp(&value, parse_tz)?;
+                let now_us =
+                    effective_query_start_utc_micros(&self.effective_config_options()?, None);
+                let micros = parse_partition_timestamp(&value, parse_tz, now_us)?;
                 spec::Expr::Literal(spec::Literal::TimestampMicrosecond {
                     microseconds: Some(micros),
                     timestamp_type,
@@ -454,8 +445,10 @@ impl PlanResolver<'_> {
             (DataType::Timestamp(_, zone), ScalarValue::Utf8(Some(text))) => {
                 let timezone = zone.as_ref().map(|_| &self.config.spark_timezone);
                 let canonical_zone = zone.as_ref().map(|_| Arc::from("UTC"));
+                let now_us =
+                    effective_query_start_utc_micros(&self.effective_config_options()?, None);
                 ScalarValue::TimestampMicrosecond(
-                    Some(parse_partition_timestamp(&text, timezone)?),
+                    Some(parse_partition_timestamp(&text, timezone, now_us)?),
                     canonical_zone,
                 )
             }

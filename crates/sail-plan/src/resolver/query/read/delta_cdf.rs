@@ -10,7 +10,6 @@ use datafusion_common::{DFSchema, ScalarValue};
 use datafusion_expr::{Expr, LogicalPlan};
 use sail_common::spec;
 use sail_function::scalar::datetime::timestamp::TimestampParser;
-use sail_logical_plan::session_timestamp::coerce_and_simplify_with_session_timezone;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::TABLE_CHANGES;
@@ -42,16 +41,15 @@ impl PlanResolver<'_> {
             ))
         })?;
 
-        let session = self.effective_session_state()?;
+        let config_options = Arc::new(self.effective_config_options()?);
         let mut options = vec![("readChangeFeed".to_string(), "true".to_string())];
         for (prefix, argument) in ["starting", "ending"].into_iter().zip(arguments) {
             let expr = state.bind_query_parameters(argument)?;
-            let expr = self.analyze_standalone_expr(expr, &schema)?;
-            let expr = coerce_and_simplify_with_session_timezone(expr, &schema, &session)?;
+            let scalar = Self::evaluate_constant_expr_with_options(&config_options, &schema, expr)?;
             options.push(cdf_boundary_option(
                 function,
                 prefix,
-                expr,
+                Expr::Literal(scalar, None),
                 &self.config.session_timezone,
             )?);
         }

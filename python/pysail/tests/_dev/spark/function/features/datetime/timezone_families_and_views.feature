@@ -296,21 +296,33 @@ Feature: Timezone families, Arrow wire labels, view scoping, container casts, an
         | 1  | 0           | 0            |
         | 2  | 1721024955  | 1721024955   |
 
-  Rule: Intentional Sail divergences D3 and D5 for lazy row-level timezone validation
+  Rule: Constant timezone validation on runtime NULL timestamps
 
-    @sail-only
-    Scenario: Runtime NULL timestamps skip invalid timezone validation in from_utc_timestamp, to_utc_timestamp, and convert_timezone
+    Scenario: convert_timezone skips invalid timezone validation on runtime NULL timestamp
       When query
         """
-        SELECT
-          from_utc_timestamp(ts, 'Not/AZone') AS r_from,
-          to_utc_timestamp(ts, 'Not/AZone') AS r_to,
-          convert_timezone('Not/AZone', 'UTC', CAST(ts AS TIMESTAMP_NTZ)) AS r_conv
+        SELECT convert_timezone('Not/AZone', 'UTC', CAST(ts AS TIMESTAMP_NTZ)) AS r_conv
         FROM (
           SELECT CASE WHEN id = 0 THEN CAST(NULL AS TIMESTAMP) ELSE timestamp_micros(0) END AS ts
           FROM range(1)
         )
         """
       Then query result
-        | r_from | r_to | r_conv |
-        | NULL   | NULL | NULL   |
+        | r_conv |
+        | NULL   |
+
+    Scenario Outline: <fn> validates constant invalid timezone on runtime NULL timestamp
+      When query
+        """
+        SELECT <fn>(ts, 'Not/AZone') AS r
+        FROM (
+          SELECT CASE WHEN id = 0 THEN CAST(NULL AS TIMESTAMP) ELSE timestamp_micros(0) END AS ts
+          FROM range(1)
+        )
+        """
+      Then query error INVALID_TIMEZONE
+
+      Examples:
+        | fn                 |
+        | from_utc_timestamp |
+        | to_utc_timestamp   |

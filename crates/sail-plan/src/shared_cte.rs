@@ -326,6 +326,26 @@ pub fn analyze_shared_ctes(
     analyze(plan)
 }
 
+fn collect_cte_definitions(
+    plan: &LogicalPlan,
+    definitions: &mut BTreeMap<usize, Arc<CteDefinition>>,
+) -> Result<()> {
+    plan.apply_with_subqueries(|plan| {
+        if let LogicalPlan::TableScan(scan) = plan
+            && let Some(reference) = CteReference::try_from_scan(scan)
+            && !definitions.contains_key(&reference.definition.index)
+        {
+            definitions.insert(
+                reference.definition.index,
+                Arc::clone(&reference.definition),
+            );
+            collect_cte_definitions(&reference.definition.resolved, definitions)?;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
+}
+
 /// Analyzes a stored temporary view plan and any volatile [`CteReference`] definitions
 /// bottom-up in definition order so view schemas and column types are frozen at `CREATE VIEW`
 /// time without losing volatile CTE sharing.
@@ -333,29 +353,10 @@ pub fn analyze_view_plan_with_ctes(
     plan: LogicalPlan,
     config: &ConfigOptions,
 ) -> Result<LogicalPlan> {
-    fn collect(
-        plan: &LogicalPlan,
-        definitions: &mut BTreeMap<usize, Arc<CteDefinition>>,
-    ) -> Result<()> {
-        plan.apply_with_subqueries(|plan| {
-            if let LogicalPlan::TableScan(scan) = plan
-                && let Some(reference) = CteReference::try_from_scan(scan)
-                && !definitions.contains_key(&reference.definition.index)
-            {
-                definitions.insert(
-                    reference.definition.index,
-                    Arc::clone(&reference.definition),
-                );
-                collect(&reference.definition.resolved, definitions)?;
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        Ok(())
-    }
-
     fn rebind(
         plan: LogicalPlan,
         renewed: &HashMap<usize, Arc<CteDefinition>>,
+        schema_changed: bool,
     ) -> Result<LogicalPlan> {
         if renewed.is_empty() {
             return Ok(plan);
@@ -376,17 +377,24 @@ pub fn analyze_view_plan_with_ctes(
                 }
                 Ok(Transformed::no(LogicalPlan::TableScan(scan)))
             }
-            other => Ok(Transformed::yes(other.recompute_schema()?)),
+            other if schema_changed => Ok(Transformed::yes(other.recompute_schema()?)),
+            other => Ok(Transformed::no(other)),
         })
         .data()
     }
 
     let mut definitions = BTreeMap::new();
-    collect(&plan, &mut definitions)?;
+    collect_cte_definitions(&plan, &mut definitions)?;
     let mut renewed = HashMap::new();
+    let mut schema_changed = false;
     for (index, definition) in definitions {
-        let rebound = rebind(definition.resolved.as_ref().clone(), &renewed)?;
+        let rebound = rebind(
+            definition.resolved.as_ref().clone(),
+            &renewed,
+            schema_changed,
+        )?;
         let analyzed = sail_logical_optimizer::analyze_view_plan(rebound, config)?;
+        schema_changed |= analyzed.schema().inner() != &definition.schema;
         let analyzed_def = Arc::new(CteDefinition::new(
             index,
             definition.name.clone(),
@@ -395,7 +403,7 @@ pub fn analyze_view_plan_with_ctes(
         ));
         renewed.insert(index, analyzed_def);
     }
-    let rebound = rebind(plan, &renewed)?;
+    let rebound = rebind(plan, &renewed, schema_changed)?;
     sail_logical_optimizer::analyze_view_plan(rebound, config)
 }
 
@@ -423,25 +431,6 @@ pub fn transform_cte_definitions_up(
     register: &mut dyn FnMut(Arc<CteDefinition>),
     map_node: &mut dyn FnMut(LogicalPlan) -> Result<Transformed<LogicalPlan>>,
 ) -> Result<LogicalPlan> {
-    fn collect(
-        plan: &LogicalPlan,
-        definitions: &mut BTreeMap<usize, Arc<CteDefinition>>,
-    ) -> Result<()> {
-        plan.apply_with_subqueries(|plan| {
-            if let LogicalPlan::TableScan(scan) = plan
-                && let Some(reference) = CteReference::try_from_scan(scan)
-                && !definitions.contains_key(&reference.definition.index)
-            {
-                definitions.insert(
-                    reference.definition.index,
-                    Arc::clone(&reference.definition),
-                );
-                collect(&reference.definition.resolved, definitions)?;
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        Ok(())
-    }
     fn bind(
         plan: LogicalPlan,
         renewed: &HashMap<usize, Arc<CteDefinition>>,
@@ -465,7 +454,7 @@ pub fn transform_cte_definitions_up(
         .data()
     }
     let mut definitions = BTreeMap::new();
-    collect(&plan, &mut definitions)?;
+    collect_cte_definitions(&plan, &mut definitions)?;
     let mut renewed = HashMap::new();
     // A definition refers only to the definitions at earlier positions.
     for (index, definition) in definitions {

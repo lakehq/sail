@@ -36,8 +36,9 @@ use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
-use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::date::Date;
+use sail_function::scalar::datetime::lower_cast::cast_timestamp_tz_and_unit;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::TimestampUnitDownscale;
 use sail_function::scalar::map::map_entries::MapEntries;
@@ -1536,9 +1537,19 @@ impl PlanResolver<'_> {
                 }
             }
             (DataType::Timestamp(_, Some(_)), DataType::Boolean) if legacy => {
+                let value = if from_outer == from {
+                    value
+                } else {
+                    cast(value, from.clone())
+                };
                 cast(value, DataType::Int64).not_eq(lit(0_i64))
             }
             (DataType::Boolean, DataType::Timestamp(to_unit, Some(_))) if legacy => {
+                let value = if from_outer == from {
+                    value
+                } else {
+                    cast(value, from.clone())
+                };
                 let micros = cast(
                     cast(value, DataType::Int64),
                     DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
@@ -1581,18 +1592,22 @@ impl PlanResolver<'_> {
                 )
                 .call(vec![value])
             }
-            (DataType::Timestamp(from_unit, None), DataType::Timestamp(to_unit, Some(_))) => {
-                sail_logical_plan::session_timestamp::cast_timestamp_tz_and_unit(
-                    value, *from_unit, *to_unit, true, zone, false,
-                )
-            }
-            (DataType::Timestamp(from_unit, Some(_)), DataType::Timestamp(to_unit, None)) => {
-                sail_logical_plan::session_timestamp::cast_timestamp_tz_and_unit(
-                    value, *from_unit, *to_unit, false, zone, false,
-                )
+            (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_)))
+            | (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
+                let value = if from_outer == from {
+                    value
+                } else {
+                    cast(value, from.clone())
+                };
+                cast_timestamp_tz_and_unit(value, from, to, zone)
             }
             (DataType::Timestamp(from_unit, Some(_)), _) if to.is_numeric() => {
                 // Spark casts the instant to epoch seconds, rounding down for integer targets.
+                let value = if from_outer == from {
+                    value
+                } else {
+                    cast(value, from.clone())
+                };
                 let micros_ts = match from_unit {
                     TimeUnit::Microsecond => value,
                     TimeUnit::Second | TimeUnit::Millisecond => cast(
@@ -1632,8 +1647,13 @@ impl PlanResolver<'_> {
                     || from.is_floating()
                     || matches!(from, DataType::Timestamp(_, _))) =>
             {
-                ScalarUDF::from(ToUtf8::new().with_timezone(Some(Arc::clone(zone))))
-                    .call(vec![value])
+                let tz = Some(Arc::clone(zone));
+                let udf = match to {
+                    DataType::LargeUtf8 => ScalarUDF::from(ToLargeUtf8::new().with_timezone(tz)),
+                    DataType::Utf8View => ScalarUDF::from(ToUtf8View::new().with_timezone(tz)),
+                    _ => ScalarUDF::from(ToUtf8::new().with_timezone(tz)),
+                };
+                udf.call(vec![value])
             }
             _ if from.is_string() && to.is_floating() => {
                 // Java accepts an optional float or double suffix on numeric literals.

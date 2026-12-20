@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use datafusion::execution::SessionState;
 use datafusion_common::arrow::datatypes::{Field, FieldRef, Fields, Schema};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue, TableReference};
@@ -381,8 +380,6 @@ pub(super) struct PlanResolverState {
     shared_catalog_tables: HashMap<SharedCatalogTableKey, CatalogTableLookup>,
     /// Live table origins recorded while resolving a temporary view definition.
     view_definition: Option<ViewDefinitionReads>,
-    /// Effective session state for out-of-band constant evaluation during resolution.
-    session_state: Option<SessionState>,
 }
 
 /// A catalog table or view, with the lakehouse resolution of a catalog table, shared via `Arc`
@@ -429,17 +426,7 @@ impl PlanResolverState {
             catalog_table_lookups: HashMap::new(),
             shared_catalog_tables: HashMap::new(),
             view_definition: None,
-            session_state: None,
         }
-    }
-
-    pub fn with_session_state(mut self, session_state: SessionState) -> Self {
-        self.session_state = Some(session_state);
-        self
-    }
-
-    pub fn session_state(&self) -> Option<&SessionState> {
-        self.session_state.as_ref()
     }
 
     pub fn register_relation_name(&mut self, name: Vec<String>) -> TableReference {

@@ -25,6 +25,7 @@ use sail_common_datafusion::lakesource::{
     LakeSourceCreateTableResult, LakeSourceMetadata, LakeSourcePostCommit, TableMetadataRequest,
 };
 use sail_common_datafusion::session::plan::PlanService;
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -495,6 +496,7 @@ impl CatalogCommand {
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateTable { table, options } => {
+                let session_tz = session_spark_time_zone(ctx.session_config().options());
                 let delta_create_or_replace = is_delta_ddl_create_or_replace(&options);
                 if delta_create_or_replace && manager.delta_table_path(&table).await?.is_some() {
                     // A path has no catalog entry to replace. Create or verify the log only.
@@ -604,7 +606,7 @@ impl CatalogCommand {
                         }
                     }
                     if let Some(mut staged) = manager
-                        .stage_table_replacement(&table, stage_options)
+                        .stage_table_replacement_in_time_zone(&table, stage_options, session_tz)
                         .await?
                         && !matches!(
                             staged.replacement.authority,
@@ -716,7 +718,7 @@ impl CatalogCommand {
                     (registered?, TableStorageCredentialsUpdate::NotLoaded)
                 } else {
                     manager
-                        .create_table_with_credentials(&table, options)
+                        .create_table_with_credentials_in_time_zone(&table, options, session_tz)
                         .await?
                 };
                 if let Some(post_commit) = post_commit {
@@ -1077,6 +1079,7 @@ impl CatalogCommand {
                 if_exists,
                 options,
             } => {
+                let session_tz = session_spark_time_zone(ctx.session_config().options());
                 if matches!(
                     options,
                     AlterTableOptions::SetTableProperties { .. }
@@ -1247,7 +1250,9 @@ impl CatalogCommand {
                         ));
                     }
                     if !is_lakehouse_format(&format) {
-                        manager.alter_table(&table, options).await?;
+                        manager
+                            .alter_table_in_time_zone(&table, options, session_tz)
+                            .await?;
                         // TODO: Evict credentials for the previous path after SET LOCATION
                         // so direct path reads cannot keep using them until the next table lookup.
                         return Ok(display.bools().to_record_batch(vec![true])?);
@@ -1282,7 +1287,9 @@ impl CatalogCommand {
                                 | sail_common_datafusion::catalog::CommitAuthority::VersionedCatalogCommit
                         )
                     {
-                        manager.alter_table(&table, options).await?;
+                        manager
+                            .alter_table_in_time_zone(&table, options, session_tz)
+                            .await?;
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
                     let lakehouse_table = if is_snapshot_ref {
@@ -1361,7 +1368,9 @@ impl CatalogCommand {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 }
 
-                manager.alter_table(&table, options).await?;
+                manager
+                    .alter_table_in_time_zone(&table, options, session_tz)
+                    .await?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::ListColumns { table } => {

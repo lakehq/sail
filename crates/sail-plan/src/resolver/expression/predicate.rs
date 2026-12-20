@@ -16,8 +16,7 @@ use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
-use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
+use sail_function::scalar::datetime::lower_cast::contains_temporal_or_interval_type;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_logical_optimizer::type_coercion::{
@@ -176,7 +175,6 @@ fn apply_timestamp_string_in_coercion(
     coercion: &TimestampStringInCoercion,
     schema: &DFSchemaRef,
     session_timezone: &Arc<str>,
-    ansi_mode: bool,
     list_depth: usize,
 ) -> DataFusionResult<expr::Expr> {
     if !timestamp_string_coercion_requires_rewrite(data_type, coercion) {
@@ -192,33 +190,11 @@ fn apply_timestamp_string_in_coercion(
             }
         }
         TimestampStringInCoercion::ToTimestamp { is_ltz, unit } => {
-            let canonical_tz: Option<Arc<str>> = is_ltz.then(|| Arc::from("UTC"));
-            let target_type = DataType::Timestamp(*unit, canonical_tz);
-            let raw = unwrap_dictionary_and_ree(data_type);
-            Ok(match raw {
-                raw if raw.is_string() || matches!(raw, DataType::Date32 | DataType::Date64) => {
-                    ScalarUDF::from(
-                        Timestamp::try_new(Some(Arc::clone(session_timezone)), ansi_mode, false)?
-                            .with_is_ltz(*is_ltz)
-                            .with_target_unit(*unit),
-                    )
-                    .call(vec![expression])
-                }
-                DataType::Timestamp(src_unit, None) if *is_ltz => {
-                    let unwrapped = if data_type == raw {
-                        expression
-                    } else {
-                        cast(expression, raw.clone())
-                    };
-                    let ltz = cast_timestamp_ntz_to_ltz(unwrapped, session_timezone, false);
-                    if src_unit == unit {
-                        ltz
-                    } else {
-                        cast(ltz, target_type)
-                    }
-                }
-                DataType::Null | DataType::Timestamp(_, _) => cast(expression, target_type),
-                _ => expression,
+            let target_type = DataType::Timestamp(*unit, is_ltz.then(|| Arc::from("UTC")));
+            Ok(if data_type == &target_type {
+                expression
+            } else {
+                cast(expression, target_type)
             })
         }
         TimestampStringInCoercion::List {
@@ -247,7 +223,6 @@ fn apply_timestamp_string_in_coercion(
                 element,
                 schema,
                 session_timezone,
-                ansi_mode,
                 list_depth + 1,
             )?;
             Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
@@ -301,7 +276,6 @@ fn apply_timestamp_string_in_coercion(
                     field_coercion,
                     schema,
                     session_timezone,
-                    ansi_mode,
                     list_depth,
                 )?;
                 expression = ScalarUDF::from(UpdateStructField::new(vec![unique_name.clone()]))
@@ -450,7 +424,6 @@ pub(super) fn coerce_comparison_predicate(
                 &coercion,
                 schema,
                 &config.session_timezone,
-                config.ansi_mode,
                 0,
             )?;
             let list = list
@@ -463,7 +436,6 @@ pub(super) fn coerce_comparison_predicate(
                         &coercion,
                         schema,
                         &config.session_timezone,
-                        config.ansi_mode,
                         0,
                     )
                 })
@@ -631,6 +603,9 @@ pub(super) fn coerce_conditional_values(
         expr::Expr::ScalarFunction(function) if function.name() == "coalesce" => {
             Ok(cast_nested_coalesce_arguments(function, schema.as_ref()))
         }
+        expr::Expr::ScalarFunction(function) if matches!(function.name(), "greatest" | "least") => {
+            Ok(cast_temporal_varargs(function, schema.as_ref()))
+        }
         expression => Ok(expression),
     }
 }
@@ -721,6 +696,41 @@ fn cast_nested_coalesce_arguments(
         .map(|(arg, (data_type, coerced_type))| {
             if data_type == coerced_type {
                 cast_nested_value(arg, data_type)
+            } else if !data_type.is_null() && contains_temporal_or_interval_type(coerced_type) {
+                cast(arg, coerced_type.clone())
+            } else {
+                arg
+            }
+        })
+        .collect();
+    expr::Expr::ScalarFunction(function)
+}
+
+/// Casts mixed temporal arguments of `greatest`/`least` to their common type so enclosing
+/// expressions (`typeof`, `CAST(... AS TIMESTAMP_NTZ)`, `hour`, etc.) observe the resolved
+/// common temporal type before analyzer `TypeCoercion` runs.
+fn cast_temporal_varargs(mut function: expr::ScalarFunction, schema: &DFSchema) -> expr::Expr {
+    let Ok(data_types) = function
+        .args
+        .iter()
+        .map(|arg| arg.get_type(schema))
+        .collect::<DataFusionResult<Vec<_>>>()
+    else {
+        return expr::Expr::ScalarFunction(function);
+    };
+    if !data_types.iter().any(contains_temporal_or_interval_type) {
+        return expr::Expr::ScalarFunction(function);
+    }
+    let Ok(coerced_types) = try_type_union_resolution(&data_types) else {
+        return expr::Expr::ScalarFunction(function);
+    };
+    function.args = function
+        .args
+        .into_iter()
+        .zip(data_types.iter().zip(&coerced_types))
+        .map(|(arg, (data_type, coerced_type))| {
+            if data_type != coerced_type && !data_type.is_null() {
+                cast(arg, coerced_type.clone())
             } else {
                 arg
             }
@@ -918,58 +928,7 @@ fn coerce_comparison_pair(
         }
     }
 
-    if let Some((is_ltz, target_unit)) = timestamp_parse_target_for_type(&left_type)
-        && is_string_type(&right_type)
-    {
-        let expected_left = DataType::Timestamp(target_unit, is_ltz.then(|| Arc::from("UTC")));
-        let left = if left_type == expected_left {
-            left
-        } else {
-            cast(left, expected_left)
-        };
-        let right = coerce_string_to_timestamp(
-            right,
-            &config.session_timezone,
-            is_ltz,
-            target_unit,
-            config.ansi_mode,
-        )?;
-        return Ok((left, right));
-    }
-    if let Some((is_ltz, target_unit)) = timestamp_parse_target_for_type(&right_type)
-        && is_string_type(&left_type)
-    {
-        let left = coerce_string_to_timestamp(
-            left,
-            &config.session_timezone,
-            is_ltz,
-            target_unit,
-            config.ansi_mode,
-        )?;
-        let expected_right = DataType::Timestamp(target_unit, is_ltz.then(|| Arc::from("UTC")));
-        let right = if right_type == expected_right {
-            right
-        } else {
-            cast(right, expected_right)
-        };
-        return Ok((left, right));
-    }
     Ok((left, right))
-}
-
-fn coerce_string_to_timestamp(
-    expression: expr::Expr,
-    session_timezone: &Arc<str>,
-    is_ltz: bool,
-    target_unit: TimeUnit,
-    ansi_mode: bool,
-) -> DataFusionResult<expr::Expr> {
-    let function = ScalarUDF::from(
-        Timestamp::try_new(Some(Arc::clone(session_timezone)), ansi_mode, false)?
-            .with_is_ltz(is_ltz)
-            .with_target_unit(target_unit),
-    );
-    Ok(function.call(vec![expression]))
 }
 
 fn stringify_non_ansi_expression(
@@ -1115,7 +1074,6 @@ pub(super) fn coerce_in_subquery_pair(
         &coercion,
         left_schema,
         &config.session_timezone,
-        config.ansi_mode,
         0,
     )?;
     let right = apply_timestamp_string_in_coercion(
@@ -1124,17 +1082,9 @@ pub(super) fn coerce_in_subquery_pair(
         &coercion,
         right_schema,
         &config.session_timezone,
-        config.ansi_mode,
         0,
     )?;
     Ok((left, right, left_changed, right_changed))
-}
-
-fn timestamp_parse_target_for_type(data_type: &DataType) -> Option<(bool, TimeUnit)> {
-    match unwrap_dictionary_and_ree(data_type) {
-        DataType::Timestamp(unit, tz) => Some((tz.is_some(), (*unit).max(TimeUnit::Microsecond))),
-        _ => None,
-    }
 }
 
 fn is_date_or_timestamp_ltz(data_type: &DataType) -> bool {

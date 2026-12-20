@@ -19,7 +19,8 @@ use datafusion_expr::{
 use datafusion_functions_nested::concat::ArrayConcat;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
-use sail_common_datafusion::metadata::coerced_type_field;
+use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
+use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -88,14 +89,26 @@ impl ScalarUDFImpl for Concat {
             return Ok(vec![]);
         }
         let return_type = concat_return_type(arg_types)?;
-        if matches!(
-            return_type,
-            DataType::List(_) | DataType::Binary | DataType::LargeBinary
-        ) {
+        if matches!(return_type, DataType::List(_)) {
+            let target_dims = list_ndims(&return_type);
+            return Ok(arg_types
+                .iter()
+                .map(|dt| match dt {
+                    DataType::List(field)
+                        if !field.data_type().equals_datatype(&DataType::Null)
+                            && list_ndims(dt) == target_dims =>
+                    {
+                        return_type.clone()
+                    }
+                    _ => dt.clone(),
+                })
+                .collect());
+        }
+        if matches!(return_type, DataType::Binary | DataType::LargeBinary) {
             return Ok(arg_types.to_vec());
         }
         // Coerce temporal/interval arguments to the output string type so
-        // `SessionTimestampRewriter` rewrites them to session-timezone-aware formatting.
+        // temporal cast lowering rewrites them to session-timezone-aware formatting.
         Ok(arg_types
             .iter()
             .map(|dt| {
@@ -158,7 +171,7 @@ impl ScalarUDFImpl for Concat {
         // the argument unchanged here would break the type contract advertised by
         // `concat_return_type`. Numeric, timestamp, and other non-string scalars are
         // also excluded so the invoke path can apply Spark-specific coercions
-        // (e.g. timestamp formatting via `spark_format_timestamp_str`).
+        // (e.g. float formatting via `spark_format_float`).
         if matches!(
             info.get_data_type(&arg)?,
             DataType::Utf8
@@ -482,14 +495,7 @@ fn normalize_list_type(data_type: &DataType) -> Result<DataType> {
 fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType>> {
     match (left, right) {
         (DataType::List(left), DataType::List(right)) => {
-            let Some(data_type) =
-                merge_list_types(left.data_type(), right.data_type())?.or_else(|| {
-                    // Leaf list item types may only differ by field/nullability metadata.
-                    left.data_type()
-                        .equals_datatype(right.data_type())
-                        .then(|| left.data_type().clone())
-                })
-            else {
+            let Some(data_type) = merge_list_types(left.data_type(), right.data_type())? else {
                 return Ok(None);
             };
             let target = Field::new(
@@ -501,6 +507,12 @@ fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType
             Ok(Some(DataType::List(Arc::new(merged))))
         }
         _ if left.equals_datatype(right) => Ok(Some(left.clone())),
-        _ => Ok(None),
+        _ => match try_type_union_resolution(&[left.clone(), right.clone()]) {
+            Ok(coerced) => match coerced.first() {
+                Some(common) => Ok(Some(coerce_nested_type(common.clone(), &[left, right])?)),
+                None => Ok(None),
+            },
+            Err(_) => Ok(None),
+        },
     }
 }

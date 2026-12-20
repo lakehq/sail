@@ -8,21 +8,16 @@ use sail_function::scalar::variant::to_variant_object::ToVariantObjectUdf;
 use sail_function::scalar::variant::variant_get::VariantGet;
 use sail_function::scalar::variant::variant_to_json::VariantToJsonUdf;
 
-use crate::config::DefaultTimestampType;
 use crate::function::common::ScalarFunction;
 
 fn variant_get(safe: bool) -> ScalarFunction {
     crate::function::common::ScalarFunctionBuilder::custom(move |input| {
         let config = &input.function_context.plan_config;
-        let timezone = config.session_timezone.clone();
-        let timestamp_ntz = matches!(
-            config.default_timestamp_type,
-            DefaultTimestampType::TimestampNtz
-        );
-        Ok(
-            ScalarUDF::from(VariantGet::new(safe, timezone).with_timestamp_ntz(timestamp_ntz))
-                .call(input.arguments),
+        Ok(ScalarUDF::from(
+            VariantGet::new(safe, config.session_timezone.clone())
+                .with_timestamp_ntz(config.is_timestamp_ntz()),
         )
+        .call(input.arguments))
     })
 }
 

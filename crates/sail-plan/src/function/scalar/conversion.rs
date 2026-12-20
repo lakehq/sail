@@ -35,68 +35,41 @@ fn cast_alias(
     )
 }
 
+fn cast_alias_fn(name: &'static str, target_type: DataType) -> ScalarFunction {
+    crate::function::common::ScalarFunctionBuilder::custom(move |input| {
+        cast_alias(name, target_type.clone(), input)
+    })
+}
+
 pub(super) fn list_built_in_conversion_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
-        (
-            "bigint",
-            F::custom(|input| cast_alias("bigint", DataType::Int64, input)),
-        ),
-        (
-            "binary",
-            F::custom(|input| cast_alias("binary", DataType::Binary, input)),
-        ),
-        (
-            "boolean",
-            F::custom(|input| cast_alias("boolean", DataType::Boolean, input)),
-        ),
+        ("bigint", cast_alias_fn("bigint", DataType::Int64)),
+        ("binary", cast_alias_fn("binary", DataType::Binary)),
+        ("boolean", cast_alias_fn("boolean", DataType::Boolean)),
         ("cast", F::unknown("cast")),
-        (
-            "date",
-            F::custom(|input| cast_alias("date", DataType::Date32, input)),
-        ),
+        ("date", cast_alias_fn("date", DataType::Date32)),
         (
             "decimal",
-            F::custom(|input| cast_alias("decimal", DataType::Decimal128(10, 0), input)),
+            cast_alias_fn("decimal", DataType::Decimal128(10, 0)),
         ),
-        (
-            "double",
-            F::custom(|input| cast_alias("double", DataType::Float64, input)),
-        ),
-        (
-            "float",
-            F::custom(|input| cast_alias("float", DataType::Float32, input)),
-        ),
-        (
-            "int",
-            F::custom(|input| cast_alias("int", DataType::Int32, input)),
-        ),
-        (
-            "smallint",
-            F::custom(|input| cast_alias("smallint", DataType::Int16, input)),
-        ),
-        (
-            "string",
-            F::custom(|input| cast_alias("string", DataType::Utf8, input)),
-        ),
+        ("double", cast_alias_fn("double", DataType::Float64)),
+        ("float", cast_alias_fn("float", DataType::Float32)),
+        ("int", cast_alias_fn("int", DataType::Int32)),
+        ("smallint", cast_alias_fn("smallint", DataType::Int16)),
+        ("string", cast_alias_fn("string", DataType::Utf8)),
         (
             "time",
-            F::custom(|input| cast_alias("time", DataType::Time64(TimeUnit::Microsecond), input)),
+            cast_alias_fn("time", DataType::Time64(TimeUnit::Microsecond)),
         ),
         (
             "timestamp",
-            F::custom(|input| {
-                cast_alias(
-                    "timestamp",
-                    DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-                    input,
-                )
-            }),
+            cast_alias_fn(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+            ),
         ),
-        (
-            "tinyint",
-            F::custom(|input| cast_alias("tinyint", DataType::Int8, input)),
-        ),
+        ("tinyint", cast_alias_fn("tinyint", DataType::Int8)),
     ]
 }

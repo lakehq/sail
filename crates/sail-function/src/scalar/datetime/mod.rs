@@ -10,6 +10,7 @@ pub mod epoch_time;
 pub mod interval;
 pub mod interval_arithmetic;
 pub mod last_day;
+pub mod lower_cast;
 pub mod make_date;
 pub mod make_time;
 pub mod make_timestamp;

@@ -8,11 +8,9 @@ use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, Tre
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue, plan_err};
 use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable};
 use datafusion_expr::{
-    ExprSchemable, HigherOrderUDF, LambdaParametersProgress, ScalarUDF, ValueOrLambda, cast, expr,
-    lit,
+    ExprSchemable, HigherOrderUDF, LambdaParametersProgress, ValueOrLambda, cast, expr, lit,
 };
 use datafusion_functions_nested::expr_fn;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_aggregate::{ArrayAggregate, accumulator_field};
@@ -22,15 +20,13 @@ use sail_function::scalar::array::array_forall::ArrayForall;
 use sail_function::scalar::array::array_sort::ArraySort;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::array::array_zip_with::ArrayZipWith;
-use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
-use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::lower_cast::contains_temporal_or_interval_type;
 use sail_function::scalar::map::map_filter::MapFilter;
 use sail_function::scalar::map::map_zip_with::MapZipWith;
 use sail_function::scalar::map::transform_keys::TransformKeys;
 use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::map::utils::map_type_from_key_value_types;
 use sail_logical_optimizer::type_coercion::TypeCoercionRewriter;
-use sail_logical_plan::session_timestamp::cast_timestamp_tz_and_unit;
 
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
@@ -647,121 +643,36 @@ fn map_key_type(data_type: &DataType) -> Option<&DataType> {
     fields.first().map(|field| field.data_type())
 }
 
-fn rewrite_map_zip_with_temporal_key(
+fn cast_map_temporal_key(
     map: expr::Expr,
+    map_type: &DataType,
     target_key_type: &DataType,
-    schema: &DFSchemaRef,
-    ansi_mode: bool,
-    session_timezone: &Arc<str>,
-) -> PlanResult<expr::Expr> {
-    let map_type = map.get_type(schema.as_ref())?;
-    let DataType::Map(entries, _) = &map_type else {
-        return Ok(map);
+) -> expr::Expr {
+    let DataType::Map(entries, sorted) = map_type else {
+        return map;
     };
     let DataType::Struct(fields) = entries.data_type() else {
-        return Ok(map);
+        return map;
     };
-    if fields.len() != 2 {
-        return Ok(map);
+    let [key_field, value_field] = fields.as_ref() else {
+        return map;
+    };
+    if key_field.data_type() == target_key_type
+        || (!contains_temporal_or_interval_type(key_field.data_type())
+            && !contains_temporal_or_interval_type(target_key_type))
+    {
+        return map;
     }
-    let key_field = &fields[0];
-    let source_key_type = key_field.data_type();
-    if source_key_type == target_key_type {
-        return Ok(map);
-    }
-
-    let key_parameter = "__map_zip_temporal_key";
-    let value_parameter = "__map_zip_temporal_value";
-    let key = expr::Expr::LambdaVariable(LambdaVariable::new(
-        key_parameter.to_owned(),
-        Some(Arc::clone(key_field)),
-    ));
-    let source_raw = unwrap_dictionary_and_ree(source_key_type);
-    let key_unpacked = if source_raw == source_key_type {
-        key
-    } else {
-        cast(key, source_raw.clone())
-    };
-    let body = match (source_raw, target_key_type) {
-        (
-            DataType::Date32
-            | DataType::Date64
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View,
-            DataType::Timestamp(to_unit, timezone),
-        ) => ScalarUDF::from(
-            Timestamp::try_new(Some(Arc::clone(session_timezone)), ansi_mode, false)?
-                .with_is_ltz(timezone.is_some())
-                .with_target_unit(*to_unit),
-        )
-        .call(vec![key_unpacked]),
-        (DataType::Timestamp(from_unit, None), DataType::Timestamp(to_unit, Some(_))) => {
-            cast_timestamp_tz_and_unit(
-                key_unpacked,
-                *from_unit,
-                *to_unit,
-                true,
-                session_timezone,
-                false,
-            )
-        }
-        (DataType::Timestamp(from_unit, Some(_)), DataType::Timestamp(to_unit, None)) => {
-            cast_timestamp_tz_and_unit(
-                key_unpacked,
-                *from_unit,
-                *to_unit,
-                false,
-                session_timezone,
-                false,
-            )
-        }
-        (
-            DataType::Date32
-            | DataType::Date64
-            | DataType::Time32(_)
-            | DataType::Time64(_)
-            | DataType::Duration(_)
-            | DataType::Interval(_)
-            | DataType::Timestamp(_, _),
-            DataType::Utf8,
-        ) => ScalarUDF::from(ToUtf8::new().with_timezone(Some(Arc::clone(session_timezone))))
-            .call(vec![key_unpacked]),
-        (
-            DataType::Date32
-            | DataType::Date64
-            | DataType::Time32(_)
-            | DataType::Time64(_)
-            | DataType::Duration(_)
-            | DataType::Interval(_)
-            | DataType::Timestamp(_, _),
-            DataType::LargeUtf8,
-        ) => ScalarUDF::from(ToLargeUtf8::new().with_timezone(Some(Arc::clone(session_timezone))))
-            .call(vec![key_unpacked]),
-        (
-            DataType::Date32
-            | DataType::Date64
-            | DataType::Time32(_)
-            | DataType::Time64(_)
-            | DataType::Duration(_)
-            | DataType::Interval(_)
-            | DataType::Timestamp(_, _),
-            DataType::Utf8View,
-        ) => ScalarUDF::from(ToUtf8View::new().with_timezone(Some(Arc::clone(session_timezone))))
-            .call(vec![key_unpacked]),
-        _ => return Ok(map),
-    };
-    let lambda = expr::Expr::Lambda(Lambda::new(
-        vec![key_parameter.to_owned(), value_parameter.to_owned()],
-        body,
-    ));
-    let udf = Arc::new(HigherOrderUDF::new_from_impl(
-        TransformKeys::new_preserving_duplicates(),
-    ));
-    Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
-        udf,
-        vec![map, lambda],
-    )))
+    let new_key_field = Arc::new(
+        key_field
+            .as_ref()
+            .clone()
+            .with_data_type(target_key_type.clone()),
+    );
+    let new_entries = Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(
+        vec![new_key_field, Arc::clone(value_field)].into(),
+    )));
+    cast(map, DataType::Map(new_entries, *sorted))
 }
 
 fn map_zip_with(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -787,20 +698,8 @@ fn map_zip_with(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         && let Some(target_key_type) =
             set_operation_coercion(left_key, right_key, plan_config.ansi_mode, "UTC")
     {
-        left = rewrite_map_zip_with_temporal_key(
-            left,
-            &target_key_type,
-            schema,
-            plan_config.ansi_mode,
-            &plan_config.session_timezone,
-        )?;
-        right = rewrite_map_zip_with_temporal_key(
-            right,
-            &target_key_type,
-            schema,
-            plan_config.ansi_mode,
-            &plan_config.session_timezone,
-        )?;
+        left = cast_map_temporal_key(left, &left_type, &target_key_type);
+        right = cast_map_temporal_key(right, &right_type, &target_key_type);
     }
     let right = lambda_with_fresh_parameter(right, "__map_zip_right")?;
     let udf = MapZipWith::new(plan_config.ansi_mode, Arc::from("UTC"));

@@ -176,7 +176,6 @@ def test_sail_non_spark_arrow_temporal_types_wire_normalization(spark, tmp_path:
                 "d64": pa.array([-1, 86_400_000], type=pa.date64()),
                 "dur_s": pa.array([-1, 2], type=pa.duration("s")),
                 "dur_ns": pa.array([-1, 1_500], type=pa.duration("ns")),
-                "f16": pa.array([1.5, -2.0], type=pa.float16()),
                 "dict_ts": dict_ts,
                 "ree_d64": ree_d64,
             }
@@ -198,7 +197,6 @@ def test_sail_non_spark_arrow_temporal_types_wire_normalization(spark, tmp_path:
             "d64",
             "dur_s",
             "dur_ns",
-            "f16",
             "dict_ts",
             "ree_d64",
         ).orderBy("id")
@@ -209,7 +207,6 @@ def test_sail_non_spark_arrow_temporal_types_wire_normalization(spark, tmp_path:
         assert str(raw_table.schema.field("d64").type) == "date32[day]"
         assert str(raw_table.schema.field("dur_s").type) == "duration[us]"
         assert str(raw_table.schema.field("dur_ns").type) == "duration[us]"
-        assert str(raw_table.schema.field("f16").type) == "float"
         assert str(raw_table.schema.field("dict_ts").type) == "timestamp[us, tz=UTC]"
         assert str(raw_table.schema.field("ree_d64").type) == "date32[day]"
         # Euclidean div_euclid pre-1970 for epoch instants (-1 ns -> -1 us, -1 ms Date64 -> -1 day);

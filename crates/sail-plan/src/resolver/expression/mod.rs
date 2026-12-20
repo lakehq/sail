@@ -13,11 +13,11 @@ use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
 pub(super) mod attribute;
-pub(crate) mod cast;
+pub(super) mod cast;
 mod function;
 mod grouping;
 mod lambda;
-pub(crate) mod literal;
+mod literal;
 mod misc;
 mod predicate;
 mod sort;

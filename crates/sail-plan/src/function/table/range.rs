@@ -5,15 +5,13 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
+use datafusion::catalog::{Session, TableFunctionImpl, TableProvider};
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion_common::{DFSchema, Result, exec_err};
+use datafusion_common::{Result, exec_err};
 use datafusion_expr::{Expr, LogicalPlan, TableType, UserDefinedLogicalNodeCore, logical_plan};
-use sail_common_datafusion::literal::LiteralValue;
+use sail_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
 use sail_logical_plan::range::RangeNode;
 use sail_physical_plan::range::RangeExec;
-
-use crate::resolver::PlanResolver;
 
 #[derive(Debug)]
 struct RangeTableProvider {
@@ -58,25 +56,28 @@ impl TableProvider for RangeTableProvider {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct RangeTableFunction;
+pub struct RangeTableFunction {
+    evaluator: LiteralEvaluator,
+}
+
+impl Debug for RangeTableFunction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RangeTableFunction").finish()
+    }
+}
 
 impl RangeTableFunction {
     pub fn new() -> Self {
-        Self
+        let evaluator = LiteralEvaluator::new();
+        Self { evaluator }
     }
 }
 
 impl TableFunctionImpl for RangeTableFunction {
-    fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
-        let empty_schema = DFSchema::empty();
-        let session = args.session();
+    fn call(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
         let args = args
-            .exprs()
             .iter()
-            .map(|x| {
-                PlanResolver::evaluate_constant_expr_with_session(session, &empty_schema, x.clone())
-            })
+            .map(|x| self.evaluator.evaluate(x))
             .collect::<Result<Vec<_>>>()?;
         let (start, end, step, num_partitions) = match args.len() {
             1 => (0, LiteralValue(&args[0]).try_to_i64()?, 1, 1),

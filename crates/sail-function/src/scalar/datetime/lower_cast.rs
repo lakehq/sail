@@ -1,0 +1,948 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Single authoritative temporal cast lowerer and session-timezone expression rewriter shared
+//! by `sail-logical-optimizer`, `sail-logical-plan`, and `sail-plan`.
+
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
+use datafusion::catalog::Session;
+use datafusion::logical_expr::simplify::SimplifyContextBuilder;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion_common::config::ConfigOptions;
+use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::{DFSchema, Result, ScalarValue};
+use datafusion_expr::expr::{Cast, ScalarFunction, TryCast};
+use datafusion_expr::{
+    BinaryExpr, Expr, ExprSchemable, Operator, ScalarUDF, ScalarUDFImpl, cast, lit,
+};
+use sail_common::datetime::calendar::unit_rank;
+use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common_datafusion::array::record_batch::normalize_field_timestamps_to_utc;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::metadata::field_spark_interval_metadata;
+use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
+
+use crate::scalar::conversion::cast_string_to_int32::CastStringToInt32;
+use crate::scalar::conversion::float_to_decimal::FloatToDecimal;
+use crate::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
+use crate::scalar::datetime::convert_tz::{
+    ConvertTz, ConvertTzMode, bijective_monotone_local_ticks, date_utc_bounds_ticks,
+};
+use crate::scalar::datetime::date::Date;
+use crate::scalar::datetime::interval::{CalendarInterval, DayTimeInterval, YearMonthInterval};
+use crate::scalar::datetime::time::{Time, time_precision_for_data_type};
+use crate::scalar::datetime::timestamp::{NumericTimestampMode, Timestamp};
+use crate::scalar::datetime::timestamp_cast::{
+    ContainerTemporalCast, TimestampUnitDownscale, cast_timestamp_ltz_to_ntz,
+    cast_timestamp_ntz_to_ltz,
+};
+use crate::scalar::datetime::timestamp_numeric::{
+    TimeToNumeric, TimeToTimestamp, TimestampToNumeric,
+};
+use crate::scalar::datetime::utils::common::make_timestamp_scalar;
+
+/// Metadata for a 1-argument Sail cast UDF, separating explicit `TRY_CAST` from non-ANSI
+/// null-on-error `CAST`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CastUdfInfo {
+    pub is_try: bool,
+    pub null_on_error: bool,
+}
+
+/// Classifies a 1-argument Sail cast UDF without duplicating downcast tables across crates.
+pub fn cast_udf_info(func: &dyn ScalarUDFImpl) -> Option<CastUdfInfo> {
+    if let Some(f) = func.downcast_ref::<FloatToDecimal>() {
+        let safe = f.null_on_overflow();
+        Some(CastUdfInfo {
+            is_try: safe,
+            null_on_error: safe,
+        })
+    } else if func.is::<CastStringToInt32>() {
+        Some(CastUdfInfo {
+            is_try: false,
+            null_on_error: true,
+        })
+    } else if let Some(f) = func.downcast_ref::<Timestamp>() {
+        let is_try = f.is_try() || f.null_on_overflow();
+        Some(CastUdfInfo {
+            is_try,
+            null_on_error: is_try
+                || !f.ansi_mode()
+                || f.numeric_mode() != NumericTimestampMode::Ansi,
+        })
+    } else if func.is::<TimestampUnitDownscale>()
+        || func.is::<ToUtf8>()
+        || func.is::<ToLargeUtf8>()
+        || func.is::<ToUtf8View>()
+    {
+        Some(CastUdfInfo {
+            is_try: false,
+            null_on_error: false,
+        })
+    } else if let Some(f) = func.downcast_ref::<TimeToTimestamp>() {
+        Some(CastUdfInfo {
+            is_try: f.is_try(),
+            null_on_error: f.is_try(),
+        })
+    } else if let Some(f) = func.downcast_ref::<TimestampToNumeric>() {
+        Some(CastUdfInfo {
+            is_try: f.is_try(),
+            null_on_error: f.null_on_error(),
+        })
+    } else if let Some(f) = func.downcast_ref::<TimeToNumeric>() {
+        Some(CastUdfInfo {
+            is_try: f.is_try(),
+            null_on_error: f.null_on_error(),
+        })
+    } else if let Some(f) = func.downcast_ref::<Date>() {
+        let is_try = f.is_try() || f.null_on_overflow();
+        Some(CastUdfInfo {
+            is_try,
+            null_on_error: f.null_on_error() || f.null_on_overflow(),
+        })
+    } else if let Some(f) = func.downcast_ref::<ConvertTz>() {
+        match f.mode() {
+            ConvertTzMode::Cast => Some(CastUdfInfo {
+                is_try: false,
+                null_on_error: false,
+            }),
+            ConvertTzMode::TryCast => Some(CastUdfInfo {
+                is_try: true,
+                null_on_error: true,
+            }),
+            ConvertTzMode::Function => None,
+        }
+    } else if let Some(f) = func.downcast_ref::<Time>() {
+        f.is_cast().then(|| CastUdfInfo {
+            is_try: f.is_try(),
+            null_on_error: f.null_on_error(),
+        })
+    } else if let Some(f) = func.downcast_ref::<ContainerTemporalCast>() {
+        let is_try = f.is_try() || f.null_on_overflow();
+        Some(CastUdfInfo {
+            is_try,
+            null_on_error: f.null_on_error() || f.null_on_overflow(),
+        })
+    } else if let Some(f) = func.downcast_ref::<YearMonthInterval>() {
+        Some(CastUdfInfo {
+            is_try: f.safe(),
+            null_on_error: f.safe(),
+        })
+    } else if let Some(f) = func.downcast_ref::<DayTimeInterval>() {
+        Some(CastUdfInfo {
+            is_try: f.safe(),
+            null_on_error: f.safe(),
+        })
+    } else {
+        func.downcast_ref::<CalendarInterval>()
+            .map(|f| CastUdfInfo {
+                is_try: f.safe(),
+                null_on_error: f.safe(),
+            })
+    }
+}
+
+/// Returns `true` when `dt` is or recursively contains a temporal, duration, or interval type
+/// across all 10 Arrow container/encoding variants.
+pub fn contains_temporal_or_interval_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::Timestamp(_, _)
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Duration(_)
+        | DataType::Interval(_) => true,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| contains_temporal_or_interval_type(f.data_type())),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => contains_temporal_or_interval_type(f.data_type()),
+        DataType::Dictionary(_, v) => contains_temporal_or_interval_type(v),
+        DataType::RunEndEncoded(_, f) => contains_temporal_or_interval_type(f.data_type()),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| contains_temporal_or_interval_type(f.data_type())),
+        _ => false,
+    }
+}
+
+fn is_structural_container(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Struct(_)
+            | DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(_, _)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_)
+            | DataType::Map(_, _)
+            | DataType::Union(_, _)
+    )
+}
+
+fn is_any_container_or_encoded(dt: &DataType) -> bool {
+    is_structural_container(dt)
+        || matches!(
+            dt,
+            DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+        )
+}
+
+fn is_numeric_or_decimal(dt: &DataType) -> bool {
+    dt.is_numeric()
+        || matches!(
+            dt,
+            DataType::Decimal32(..)
+                | DataType::Decimal64(..)
+                | DataType::Decimal128(..)
+                | DataType::Decimal256(..)
+        )
+}
+
+fn leaf_cast_requires_sail_temporal(src_leaf: &DataType, tgt_leaf: &DataType) -> bool {
+    if src_leaf == tgt_leaf || matches!(src_leaf, DataType::Null) {
+        return false;
+    }
+    match (src_leaf, tgt_leaf) {
+        (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
+            tz1.is_some() != tz2.is_some() || unit_rank(*u1) > unit_rank(*u2)
+        }
+        (DataType::Date32, DataType::Timestamp(TimeUnit::Microsecond, None)) => false,
+        (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, _))
+        | (DataType::Timestamp(_, _), DataType::Date32 | DataType::Date64)
+        | (DataType::Date64, DataType::Date32)
+        | (
+            DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Timestamp(_, _),
+            DataType::Time32(_) | DataType::Time64(_),
+        )
+        | (
+            DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Timestamp(_, _)
+            | DataType::Duration(_)
+            | DataType::Interval(_),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        )
+        | (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+            | DataType::Interval(_)
+            | DataType::Duration(_),
+        )
+        | (DataType::Boolean, DataType::Timestamp(_, Some(_)))
+        | (
+            DataType::Timestamp(_, Some(_)) | DataType::Date32 | DataType::Date64,
+            DataType::Boolean,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when casting `source` to `target` involves at least one leaf or container
+/// temporal conversion requiring Spark session-timezone-aware Sail cast lowering.
+pub fn is_session_timezone_sensitive_cast(source: &DataType, target: &DataType) -> bool {
+    if source == target || matches!(source, DataType::Null) {
+        return false;
+    }
+    if let DataType::Dictionary(_, inner_src) = source {
+        return is_session_timezone_sensitive_cast(inner_src, target);
+    }
+    if let DataType::RunEndEncoded(_, inner_src) = source {
+        return is_session_timezone_sensitive_cast(inner_src.data_type(), target);
+    }
+    if let DataType::Dictionary(_, inner_tgt) = target {
+        return is_session_timezone_sensitive_cast(source, inner_tgt);
+    }
+    if let DataType::RunEndEncoded(_, inner_tgt) = target {
+        return is_session_timezone_sensitive_cast(source, inner_tgt.data_type());
+    }
+
+    match (source, target) {
+        (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => sf
+            .iter()
+            .zip(tf.iter())
+            .any(|(s, t)| is_session_timezone_sensitive_cast(s.data_type(), t.data_type())),
+        (
+            DataType::List(s)
+            | DataType::LargeList(s)
+            | DataType::FixedSizeList(s, _)
+            | DataType::ListView(s)
+            | DataType::LargeListView(s),
+            DataType::List(t)
+            | DataType::LargeList(t)
+            | DataType::FixedSizeList(t, _)
+            | DataType::ListView(t)
+            | DataType::LargeListView(t),
+        ) => is_session_timezone_sensitive_cast(s.data_type(), t.data_type()),
+        (DataType::Map(se, _), DataType::Map(te, _)) => {
+            is_session_timezone_sensitive_cast(se.data_type(), te.data_type())
+        }
+        (DataType::Union(sf, sm), DataType::Union(tf, tm)) if sm == tm && sf.len() == tf.len() => {
+            sf.iter().zip(tf.iter()).any(|((_, s), (_, t))| {
+                is_session_timezone_sensitive_cast(s.data_type(), t.data_type())
+            })
+        }
+        (_, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+            if is_structural_container(source) =>
+        {
+            contains_temporal_or_interval_type(source)
+        }
+        _ if !is_structural_container(source) && !is_structural_container(target) => {
+            leaf_cast_requires_sail_temporal(source, target)
+        }
+        _ => false,
+    }
+}
+
+fn rescale_timestamp_expr_inner(
+    expr: Expr,
+    source_unit: TimeUnit,
+    target_unit: TimeUnit,
+    target_is_ltz: bool,
+    is_try: bool,
+) -> Expr {
+    if source_unit == target_unit {
+        return expr;
+    }
+    if unit_rank(source_unit) > unit_rank(target_unit) {
+        ScalarUDF::from(TimestampUnitDownscale::new(target_unit, target_is_ltz)).call(vec![expr])
+    } else {
+        let target_dt = DataType::Timestamp(target_unit, target_is_ltz.then(|| Arc::from("UTC")));
+        if is_try {
+            Expr::TryCast(TryCast::new(Box::new(expr), target_dt))
+        } else {
+            cast(expr, target_dt)
+        }
+    }
+}
+
+/// Rescales a timestamp expression from `source_unit` to `target_unit`, using
+/// [`TimestampUnitDownscale`] (Euclidean floor division) when narrowing precision and Arrow
+/// `Cast` when widening precision.
+pub fn rescale_timestamp_expr(
+    expr: Expr,
+    source_unit: TimeUnit,
+    target_unit: TimeUnit,
+    tz: Option<Arc<str>>,
+) -> Expr {
+    rescale_timestamp_expr_inner(expr, source_unit, target_unit, tz.is_some(), false)
+}
+
+fn cast_timestamp_tz_and_unit_inner(
+    expr: Expr,
+    from_unit: TimeUnit,
+    to_unit: TimeUnit,
+    target_is_ltz: bool,
+    session_tz: &str,
+    is_try: bool,
+) -> Expr {
+    let converted = if target_is_ltz {
+        let tz: Arc<str> = Arc::from(session_tz);
+        cast_timestamp_ntz_to_ltz(expr, &tz, is_try)
+    } else {
+        cast_timestamp_ltz_to_ntz(expr, session_tz, is_try)
+    };
+    rescale_timestamp_expr_inner(converted, from_unit, to_unit, target_is_ltz, is_try)
+}
+
+/// Converts a timestamp expression across `TIMESTAMP_NTZ <-> TIMESTAMP_LTZ` in `session_tz`
+/// and/or rescales across `TimeUnit`s.
+pub fn cast_timestamp_tz_and_unit(
+    expr: Expr,
+    source_type: &DataType,
+    target_type: &DataType,
+    session_tz: &str,
+) -> Expr {
+    let source_leaf = unwrap_dictionary_and_ree(source_type);
+    let target_leaf = unwrap_dictionary_and_ree(target_type);
+    let (DataType::Timestamp(from_unit, from_tz), DataType::Timestamp(to_unit, to_tz)) =
+        (source_leaf, target_leaf)
+    else {
+        return cast(expr, target_type.clone());
+    };
+    let converted = match (from_tz.is_some(), to_tz.is_some()) {
+        (false, true) => {
+            cast_timestamp_tz_and_unit_inner(expr, *from_unit, *to_unit, true, session_tz, false)
+        }
+        (true, false) => {
+            cast_timestamp_tz_and_unit_inner(expr, *from_unit, *to_unit, false, session_tz, false)
+        }
+        (true, true) => {
+            if from_unit == to_unit {
+                let canonical = DataType::Timestamp(*to_unit, Some(Arc::from("UTC")));
+                if source_type == &canonical {
+                    expr
+                } else {
+                    cast(expr, canonical)
+                }
+            } else {
+                rescale_timestamp_expr_inner(expr, *from_unit, *to_unit, true, false)
+            }
+        }
+        (false, false) => {
+            if from_unit == to_unit {
+                if source_type == target_type {
+                    expr
+                } else {
+                    cast(expr, target_type.clone())
+                }
+            } else {
+                rescale_timestamp_expr_inner(expr, *from_unit, *to_unit, false, false)
+            }
+        }
+    };
+    if target_type != target_leaf {
+        cast(converted, target_type.clone())
+    } else {
+        converted
+    }
+}
+
+fn lower_temporal_cast_transformed(
+    expr: Expr,
+    source_type: &DataType,
+    target_type: &DataType,
+    is_try: bool,
+    session_tz: &str,
+    ansi_mode: bool,
+    target_field: Option<&Field>,
+) -> Result<Transformed<Expr>> {
+    if !contains_temporal_or_interval_type(source_type)
+        && !contains_temporal_or_interval_type(target_type)
+    {
+        return Ok(Transformed::no(expr));
+    }
+
+    let source_leaf = unwrap_dictionary_and_ree(source_type);
+    if matches!(source_leaf, DataType::Null) {
+        return Ok(Transformed::no(expr));
+    }
+    let session_tz_arc: Arc<str> = Arc::from(session_tz);
+
+    // 1. Temporal/interval (or container containing temporal/interval) -> String
+    if matches!(
+        target_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) && contains_temporal_or_interval_type(source_leaf)
+    {
+        let tz = Some(session_tz_arc);
+        let udf = match target_type {
+            DataType::LargeUtf8 => ScalarUDF::from(ToLargeUtf8::new().with_timezone(tz)),
+            DataType::Utf8View => ScalarUDF::from(ToUtf8View::new().with_timezone(tz)),
+            _ => ScalarUDF::from(ToUtf8::new().with_timezone(tz)),
+        };
+        return Ok(Transformed::yes(udf.call(vec![expr])));
+    }
+
+    // 2. Structural container or encoded target casts
+    if is_structural_container(source_type) || is_any_container_or_encoded(target_type) {
+        if is_session_timezone_sensitive_cast(source_type, target_type) {
+            let field_ref: FieldRef = match target_field {
+                Some(f) => Arc::new(f.clone().with_data_type(target_type.clone())),
+                None => Arc::new(Field::new("", target_type.clone(), true)),
+            };
+            let normalized = normalize_field_timestamps_to_utc(&field_ref);
+            let udf = ContainerTemporalCast::new(
+                normalized,
+                Some(session_tz_arc),
+                ansi_mode,
+                is_try,
+                is_try,
+            );
+            return Ok(Transformed::yes(ScalarUDF::from(udf).call(vec![expr])));
+        }
+        return Ok(Transformed::no(expr));
+    }
+
+    // Never lower internal raw physical tick casts (`Numeric <-> Timestamp`, `Numeric <-> Time`,
+    // `Time -> Timestamp`); explicit SQL casts handle those at plan resolution.
+    if (is_numeric_or_decimal(source_leaf)
+        && matches!(
+            target_type,
+            DataType::Timestamp(_, _) | DataType::Time32(_) | DataType::Time64(_)
+        ))
+        || (matches!(
+            source_leaf,
+            DataType::Timestamp(_, _) | DataType::Time32(_) | DataType::Time64(_)
+        ) && is_numeric_or_decimal(target_type))
+        || (matches!(source_leaf, DataType::Time32(_) | DataType::Time64(_))
+            && matches!(target_type, DataType::Timestamp(_, _)))
+    {
+        return Ok(Transformed::no(expr));
+    }
+
+    // 3. Timestamp <-> Timestamp
+    if let (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) = (source_leaf, target_type)
+    {
+        return match (tz1.is_some(), tz2.is_some()) {
+            (true, true) => {
+                if u1 == u2 {
+                    let canonical = DataType::Timestamp(*u2, Some(Arc::from("UTC")));
+                    if source_type == &canonical {
+                        Ok(Transformed::yes(expr))
+                    } else {
+                        Ok(Transformed::no(expr))
+                    }
+                } else if unit_rank(*u1) > unit_rank(*u2) {
+                    Ok(Transformed::yes(
+                        ScalarUDF::from(TimestampUnitDownscale::new(*u2, true)).call(vec![expr]),
+                    ))
+                } else {
+                    Ok(Transformed::no(expr))
+                }
+            }
+            (false, false) => {
+                if u1 == u2 && source_type == target_type {
+                    Ok(Transformed::yes(expr))
+                } else if unit_rank(*u1) > unit_rank(*u2) {
+                    Ok(Transformed::yes(
+                        ScalarUDF::from(TimestampUnitDownscale::new(*u2, false)).call(vec![expr]),
+                    ))
+                } else {
+                    Ok(Transformed::no(expr))
+                }
+            }
+            (false, true) => Ok(Transformed::yes(cast_timestamp_tz_and_unit_inner(
+                expr, *u1, *u2, true, session_tz, is_try,
+            ))),
+            (true, false) => Ok(Transformed::yes(cast_timestamp_tz_and_unit_inner(
+                expr, *u1, *u2, false, session_tz, is_try,
+            ))),
+        };
+    }
+
+    // 4. Date32 / Date64 -> Timestamp (keep proleptic `Date32 -> Timestamp(us, None)` as Arrow Cast)
+    if let (DataType::Date32 | DataType::Date64, DataType::Timestamp(u, tz_opt)) =
+        (source_leaf, target_type)
+    {
+        if matches!(source_leaf, DataType::Date32)
+            && *u == TimeUnit::Microsecond
+            && tz_opt.is_none()
+        {
+            return Ok(Transformed::no(expr));
+        }
+        let udf = Timestamp::try_new(Some(session_tz_arc), ansi_mode, is_try)?
+            .with_is_ltz(tz_opt.is_some())
+            .with_target_unit(*u)
+            .with_null_on_overflow(is_try);
+        return Ok(Transformed::yes(ScalarUDF::from(udf).call(vec![expr])));
+    }
+
+    // 5. Timestamp | Date64 | String -> Date32 / Date64
+    if matches!(target_type, DataType::Date32 | DataType::Date64)
+        && (matches!(source_leaf, DataType::Timestamp(_, _))
+            || (matches!(source_leaf, DataType::Date64) && *target_type == DataType::Date32)
+            || source_leaf.is_string())
+    {
+        let date_expr = ScalarUDF::from(Date::from_parts(
+            is_try,
+            Some(session_tz_arc),
+            ansi_mode,
+            false,
+            is_try,
+        ))
+        .call(vec![expr]);
+        let out = if *target_type == DataType::Date64 {
+            cast(date_expr, DataType::Date64)
+        } else {
+            date_expr
+        };
+        return Ok(Transformed::yes(out));
+    }
+
+    // 6. String | Time | Timestamp -> Time32 / Time64
+    if matches!(target_type, DataType::Time32(_) | DataType::Time64(_))
+        && (source_leaf.is_string()
+            || matches!(
+                source_leaf,
+                DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _)
+            ))
+    {
+        if source_type == target_type {
+            return Ok(Transformed::yes(expr));
+        }
+        let precision = time_precision_for_data_type(target_type).unwrap_or(6);
+        let udf = Time::new_cast(ansi_mode, Some(session_tz_arc), precision, is_try);
+        return Ok(Transformed::yes(ScalarUDF::from(udf).call(vec![expr])));
+    }
+
+    // 7. String -> Timestamp
+    if source_leaf.is_string()
+        && let DataType::Timestamp(u, tz_opt) = target_type
+    {
+        let udf = Timestamp::try_new(Some(session_tz_arc), ansi_mode, is_try)?
+            .with_is_ltz(tz_opt.is_some())
+            .with_target_unit(*u)
+            .with_null_on_overflow(is_try);
+        return Ok(Transformed::yes(ScalarUDF::from(udf).call(vec![expr])));
+    }
+
+    // 8. String -> Interval / Duration
+    if source_leaf.is_string() {
+        let qualifier = target_field
+            .map(field_spark_interval_metadata)
+            .transpose()?
+            .flatten();
+        match target_type {
+            DataType::Interval(IntervalUnit::YearMonth) => {
+                return Ok(Transformed::yes(
+                    ScalarUDF::from(YearMonthInterval::new(qualifier, is_try)).call(vec![expr]),
+                ));
+            }
+            DataType::Duration(TimeUnit::Microsecond) => {
+                return Ok(Transformed::yes(
+                    ScalarUDF::from(DayTimeInterval::new(qualifier, is_try)).call(vec![expr]),
+                ));
+            }
+            DataType::Interval(IntervalUnit::MonthDayNano) => {
+                return Ok(Transformed::yes(
+                    ScalarUDF::from(CalendarInterval::new(qualifier, is_try || !ansi_mode))
+                        .call(vec![expr]),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(Transformed::no(expr))
+}
+
+/// Lowers a single temporal/interval `Cast` or `TryCast` to its Spark-compatible Sail UDF,
+/// returning `Ok(Some(lowered))` if rewritten or `Ok(None)` if Arrow `Cast` suffices.
+pub fn lower_temporal_cast(
+    expr: Expr,
+    source_type: &DataType,
+    target_type: &DataType,
+    is_try: bool,
+    session_tz: &str,
+    ansi_mode: bool,
+    target_field: Option<&Field>,
+) -> Result<Option<Expr>> {
+    let result = lower_temporal_cast_transformed(
+        expr,
+        source_type,
+        target_type,
+        is_try,
+        session_tz,
+        ansi_mode,
+        target_field,
+    )?;
+    Ok(result.transformed.then_some(result.data))
+}
+
+fn is_comparison(op: Operator) -> bool {
+    matches!(
+        op,
+        Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+    )
+}
+
+fn literal_timestamp_ltz_ticks(expr: &Expr, unit: TimeUnit) -> Option<i64> {
+    let sv = match expr {
+        Expr::Literal(v, _) => v,
+        Expr::Cast(Cast { expr: inner, field }) => match inner.as_ref() {
+            Expr::Literal(v, _)
+                if matches!(
+                    (v.data_type(), field.data_type()),
+                    (DataType::Timestamp(u1, Some(_)), DataType::Timestamp(u2, Some(_)))
+                        if u1 == *u2
+                ) =>
+            {
+                v
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match (sv, unit) {
+        (ScalarValue::TimestampSecond(Some(v), Some(_)), TimeUnit::Second)
+        | (ScalarValue::TimestampMillisecond(Some(v), Some(_)), TimeUnit::Millisecond)
+        | (ScalarValue::TimestampMicrosecond(Some(v), Some(_)), TimeUnit::Microsecond)
+        | (ScalarValue::TimestampNanosecond(Some(v), Some(_)), TimeUnit::Nanosecond) => Some(*v),
+        _ => None,
+    }
+}
+
+fn literal_date_days(expr: &Expr, target_dt: &DataType) -> Option<i32> {
+    let Expr::Literal(sv, _) = expr else {
+        return None;
+    };
+    match (sv, target_dt) {
+        (ScalarValue::Date32(Some(days)), DataType::Date32) => Some(*days),
+        (ScalarValue::Date64(Some(ms)), DataType::Date64) if ms.rem_euclid(86_400_000) == 0 => {
+            i32::try_from(ms.div_euclid(86_400_000)).ok()
+        }
+        _ => None,
+    }
+}
+
+fn unwrap_ntz_to_ltz_literal(
+    cast_expr: &Expr,
+    constant: &Expr,
+    spark_tz: SparkTimeZone,
+    schema: &DFSchema,
+) -> Option<(Expr, Expr)> {
+    let (value, target_unit, tz): (&Expr, TimeUnit, SparkTimeZone) = match cast_expr {
+        Expr::Cast(Cast { expr, field }) => {
+            let DataType::Timestamp(unit, Some(_)) = field.data_type() else {
+                return None;
+            };
+            (expr.as_ref(), *unit, spark_tz)
+        }
+        Expr::ScalarFunction(ScalarFunction { func, args }) => {
+            let conv = func.inner().downcast_ref::<ConvertTz>()?;
+            if conv.mode() != ConvertTzMode::Cast || !conv.output_ltz() {
+                return None;
+            }
+            let [arg] = args.as_slice() else {
+                return None;
+            };
+            let DataType::Timestamp(unit, None) =
+                *unwrap_dictionary_and_ree(&arg.get_type(schema).ok()?)
+            else {
+                return None;
+            };
+            let tz = match conv.fixed_source_tz() {
+                Some(raw) => SparkTimeZone::parse(raw).ok()?,
+                None => spark_tz,
+            };
+            (arg, unit, tz)
+        }
+        _ => return None,
+    };
+    if matches!(value, Expr::Literal(..)) || value.is_volatile() {
+        return None;
+    }
+    let raw_val_dt = value.get_type(schema).ok()?;
+    let DataType::Timestamp(value_unit, None) = *unwrap_dictionary_and_ree(&raw_val_dt) else {
+        return None;
+    };
+    let u_ticks = literal_timestamp_ltz_ticks(constant, target_unit)?;
+    let w_ticks = bijective_monotone_local_ticks(&tz, u_ticks, target_unit)?;
+    let rescaled = if value_unit != target_unit {
+        rescale_timestamp_expr_inner(value.clone(), value_unit, target_unit, false, false)
+    } else if matches!(raw_val_dt, DataType::Timestamp(_, None)) {
+        value.clone()
+    } else {
+        cast(value.clone(), DataType::Timestamp(target_unit, None))
+    };
+    Some((
+        rescaled,
+        lit(make_timestamp_scalar(w_ticks, target_unit, None)),
+    ))
+}
+
+fn unwrap_date_cast_literal(
+    cast_expr: &Expr,
+    op: Operator,
+    constant: &Expr,
+    spark_tz: SparkTimeZone,
+    schema: &DFSchema,
+) -> Option<Expr> {
+    let (value, target_dt, tz): (&Expr, DataType, SparkTimeZone) = match cast_expr {
+        Expr::Cast(Cast { expr, field }) => {
+            let dt = field.data_type();
+            if !matches!(dt, DataType::Date32 | DataType::Date64) {
+                return None;
+            }
+            (expr.as_ref(), dt.clone(), spark_tz)
+        }
+        Expr::ScalarFunction(ScalarFunction { func, args }) => {
+            let date = func.inner().downcast_ref::<Date>()?;
+            if date.is_try() || date.null_on_overflow() {
+                return None;
+            }
+            let [arg] = args.as_slice() else {
+                return None;
+            };
+            let tz = match date.timezone() {
+                Some(raw) => SparkTimeZone::parse(raw).ok()?,
+                None => spark_tz,
+            };
+            (arg, DataType::Date32, tz)
+        }
+        _ => return None,
+    };
+    if matches!(value, Expr::Literal(..)) || value.is_volatile() {
+        return None;
+    }
+    let raw_val_dt = value.get_type(schema).ok()?;
+    let DataType::Timestamp(unit, Some(ref col_tz)) = *unwrap_dictionary_and_ree(&raw_val_dt)
+    else {
+        return None;
+    };
+    if !matches!(unit, TimeUnit::Microsecond | TimeUnit::Nanosecond) {
+        return None;
+    }
+    let days = literal_date_days(constant, &target_dt)?;
+    let (lower, upper) = date_utc_bounds_ticks(&tz, days, unit)?;
+    let val_expr = if matches!(raw_val_dt, DataType::Timestamp(_, Some(_))) {
+        value.clone()
+    } else {
+        cast(
+            value.clone(),
+            DataType::Timestamp(unit, Some(Arc::clone(col_tz))),
+        )
+    };
+    let start = lit(make_timestamp_scalar(lower, unit, Some(Arc::clone(col_tz))));
+    let end = lit(make_timestamp_scalar(upper, unit, Some(Arc::clone(col_tz))));
+    Some(match op {
+        Operator::Eq => val_expr.clone().gt_eq(start).and(val_expr.lt(end)),
+        Operator::NotEq => val_expr.clone().lt(start).or(val_expr.gt_eq(end)),
+        Operator::Lt => val_expr.lt(start),
+        Operator::LtEq => val_expr.lt(end),
+        Operator::Gt => val_expr.gt_eq(end),
+        Operator::GtEq => val_expr.gt_eq(start),
+        Operator::IsNotDistinctFrom => val_expr
+            .clone()
+            .is_not_null()
+            .and(val_expr.clone().gt_eq(start))
+            .and(val_expr.lt(end)),
+        Operator::IsDistinctFrom => val_expr
+            .clone()
+            .lt(start)
+            .or(val_expr.clone().gt_eq(end))
+            .or(val_expr.is_null()),
+        _ => return None,
+    })
+}
+
+/// Rewrites a single logical expression's temporal casts and bijective-monotone literal
+/// comparisons using `config`'s Spark session time zone and ANSI mode. Complex constant
+/// expressions and `IN`-list range rewrites are delegated to DataFusion's `ExprSimplifier`
+/// via `ScalarUDFImpl::preimage` on `Date`, `ConvertTz`, `Timestamp`, and
+/// `TimestampUnitDownscale`.
+pub fn rewrite_session_timestamp_expr_transformed(
+    expr: Expr,
+    schema: &DFSchema,
+    config: &ConfigOptions,
+) -> Result<Transformed<Expr>> {
+    let (session_tz, spark_tz, ansi_mode) = SparkSessionTimeZone::resolve(config)?;
+    expr.transform_down(|node| match node {
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) if is_comparison(op) => {
+            if let Some(unwrapped) = unwrap_date_cast_literal(&left, op, &right, spark_tz, schema)
+                .or_else(|| {
+                    op.swap()
+                        .and_then(|s| unwrap_date_cast_literal(&right, s, &left, spark_tz, schema))
+                })
+            {
+                Ok(Transformed::yes(unwrapped))
+            } else if let Some((value, wall)) =
+                unwrap_ntz_to_ltz_literal(&left, &right, spark_tz, schema)
+            {
+                Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(value),
+                    op,
+                    Box::new(wall),
+                ))))
+            } else if let Some((value, wall)) =
+                unwrap_ntz_to_ltz_literal(&right, &left, spark_tz, schema)
+            {
+                Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(wall),
+                    op,
+                    Box::new(value),
+                ))))
+            } else {
+                Ok(Transformed::no(Expr::BinaryExpr(BinaryExpr {
+                    left,
+                    op,
+                    right,
+                })))
+            }
+        }
+        Expr::Cast(Cast { expr: value, field }) => {
+            lower_cast_node(*value, field, false, session_tz, ansi_mode, schema)
+        }
+        Expr::TryCast(TryCast { expr: value, field }) => {
+            lower_cast_node(*value, field, true, session_tz, ansi_mode, schema)
+        }
+        other => Ok(Transformed::no(other)),
+    })
+}
+
+fn lower_cast_node(
+    value: Expr,
+    field: FieldRef,
+    is_try: bool,
+    session_tz: &str,
+    ansi_mode: bool,
+    schema: &DFSchema,
+) -> Result<Transformed<Expr>> {
+    let restore = |value: Expr, field: FieldRef| {
+        if is_try {
+            Expr::TryCast(TryCast::new_from_field(Box::new(value), field))
+        } else {
+            Expr::Cast(Cast::new_from_field(Box::new(value), field))
+        }
+    };
+    let raw_source_type = value.get_type(schema)?;
+    let lowered = lower_temporal_cast_transformed(
+        value,
+        &raw_source_type,
+        field.data_type(),
+        is_try,
+        session_tz,
+        ansi_mode,
+        Some(field.as_ref()),
+    )?;
+    if lowered.transformed {
+        return Ok(lowered);
+    }
+    let normalized_field = normalize_field_timestamps_to_utc(&field);
+    if normalized_field != field {
+        return Ok(Transformed::yes(restore(lowered.data, normalized_field)));
+    }
+    Ok(Transformed::no(restore(lowered.data, field)))
+}
+
+/// Rewrites a single logical expression's temporal casts and bijective-monotone literal
+/// comparisons using `config`'s Spark session time zone and ANSI mode.
+pub fn rewrite_session_timestamp_expr(
+    expr: Expr,
+    schema: &DFSchema,
+    config: &ConfigOptions,
+) -> Result<Expr> {
+    rewrite_session_timestamp_expr_transformed(expr, schema, config).map(|t| t.data)
+}
+
+/// Coerces, rewrites temporal casts/comparisons in `session`'s active Spark session time zone,
+/// and simplifies `expr` against `schema` without cloning `SessionState`.
+pub fn coerce_and_simplify_with_session_timezone(
+    expr: Expr,
+    schema: &DFSchema,
+    session: &dyn Session,
+) -> Result<Expr> {
+    let schema_ref = Arc::new(schema.clone());
+    let context = SimplifyContextBuilder::default()
+        .with_schema(Arc::clone(&schema_ref))
+        .with_config_options(Arc::new(session.config_options().clone()))
+        .with_query_execution_start_time(session.execution_props().query_execution_start_time)
+        .build();
+    let simplifier = ExprSimplifier::new(context).with_max_cycles(10);
+    let coerced = simplifier.coerce(expr, schema)?;
+    let rewritten = rewrite_session_timestamp_expr(coerced, schema, session.config_options())?;
+    simplifier.simplify(rewritten)
+}

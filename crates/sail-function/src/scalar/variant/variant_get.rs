@@ -26,7 +26,7 @@ use sail_common::datetime::calendar::{
     NANOS_PER_SECOND, ticks_per_day, ticks_per_second,
 };
 use sail_common::datetime::format_iso::{
-    format_iso_date32, format_iso_time64_nanos, format_iso_timestamp,
+    format_iso_date32_infallible, format_iso_time, format_iso_timestamp,
 };
 use sail_common::datetime::parse::{
     TimestampParseOptions, evaluate_special_date, evaluate_special_timestamp, parse_date_string,
@@ -140,16 +140,14 @@ fn variant_strings(
             Variant::Double(v) => strings.append_value(spark_f64_to_string(v)),
             Variant::Uuid(v) => strings.append_value(v.to_string()),
             Variant::Date(v) => {
-                strings.append_value(
-                    format_iso_date32(Date32Type::from_naive_date(v))
-                        .map_err(|e| exec_datafusion_err!("{e}"))?,
-                );
+                strings.append_value(format_iso_date32_infallible(Date32Type::from_naive_date(v)));
             }
             Variant::Time(v) => {
                 let nanos = i64::from(v.num_seconds_from_midnight()) * NANOS_PER_SECOND
                     + i64::from(v.nanosecond());
                 strings.append_value(
-                    format_iso_time64_nanos(nanos).map_err(|e| exec_datafusion_err!("{e}"))?,
+                    format_iso_time(nanos, TimeUnit::Nanosecond)
+                        .map_err(|e| exec_datafusion_err!("{e}"))?,
                 );
             }
             Variant::TimestampMicros(v) => {

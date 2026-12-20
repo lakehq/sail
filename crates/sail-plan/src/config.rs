@@ -33,8 +33,6 @@ pub enum MapKeyDedupPolicy {
 pub struct PlanConfig {
     /// The raw Spark session time zone string. Set it with [`PlanConfig::with_session_timezone`].
     pub session_timezone: Arc<str>,
-    /// The time zone id of the session as it was set, which `current_timezone()` returns.
-    pub session_timezone_id: Arc<str>,
     /// The validated [`SparkTimeZone`] parsed from [`PlanConfig::session_timezone`].
     pub spark_timezone: SparkTimeZone,
     /// Format-specific runtime settings forwarded to lakehouse procedure planning.
@@ -104,10 +102,15 @@ impl PlanConfig {
     /// Validates and sets the session time zone id.
     pub fn with_session_timezone(mut self, id: &str) -> PlanResult<Self> {
         self.spark_timezone = SparkTimeZone::parse(id)?;
-        let raw: Arc<str> = Arc::from(id);
-        self.session_timezone = Arc::clone(&raw);
-        self.session_timezone_id = raw;
+        self.session_timezone = Arc::from(id);
         Ok(self)
+    }
+
+    pub fn is_timestamp_ntz(&self) -> bool {
+        matches!(
+            self.default_timestamp_type,
+            DefaultTimestampType::TimestampNtz
+        )
     }
 }
 
@@ -115,7 +118,6 @@ impl Default for PlanConfig {
     fn default() -> Self {
         Self {
             session_timezone: Arc::from("UTC"),
-            session_timezone_id: Arc::from("UTC"),
             spark_timezone: SparkTimeZone::FixedOffset(0),
             lakehouse_options: vec![],
             session_locale: Arc::from("en-US"),

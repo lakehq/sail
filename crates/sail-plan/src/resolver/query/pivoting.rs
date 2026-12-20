@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, StructArray};
 use arrow::datatypes::DataType;
+use datafusion::common::config::ConfigOptions;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, ScalarValue};
@@ -15,6 +16,7 @@ use datafusion_expr::{
 use datafusion_functions_nested::expr_fn as nested_fn;
 use sail_common::spec;
 use sail_common_datafusion::display::{ArrayFormatter, FormatOptions};
+use sail_function::scalar::datetime::lower_cast::contains_temporal_or_interval_type;
 use sail_function::scalar::explode;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
@@ -83,6 +85,7 @@ impl PlanResolver<'_> {
         // Each pivot value becomes one output column per aggregate. Values may be
         // given explicitly (`... IN (v1, v2)`); otherwise infer the distinct values
         // from the data (matching Spark's `pivot(column)`).
+        let mut eval_options: Option<Arc<ConfigOptions>> = None;
         let pivot_values: Vec<(ScalarValue, Option<String>)> = if values.is_empty() {
             let pivot_column_name = pivot_column_display_name(&pivot_column, state)?;
             self.infer_pivot_values(&input, &pivot_column, &pivot_column_name)
@@ -93,7 +96,7 @@ impl PlanResolver<'_> {
         } else {
             // Each pivot value is a foldable expression (literal, typed literal such as
             // `DATE'...'`, or cast). Resolve it against an empty schema and fold it to a scalar
-            // under the session timezone and UDF registry.
+            // under the session timezone and ANSI mode.
             let empty_schema = Arc::new(DFSchema::empty());
             let mut resolved = Vec::with_capacity(values.len());
             for value in values {
@@ -116,9 +119,16 @@ impl PlanResolver<'_> {
                 } else {
                     make_pivot_struct(exprs)
                 };
-                let scalar = self
-                    .evaluate_constant_expr(expr, &empty_schema)
-                    .map_err(|e| PlanError::invalid(e.to_string()))?;
+                let scalar = if let expr::Expr::Literal(scalar, _) = expr {
+                    scalar
+                } else {
+                    let options = match &eval_options {
+                        Some(opts) => opts,
+                        None => eval_options.insert(Arc::new(self.effective_config_options()?)),
+                    };
+                    Self::evaluate_constant_expr_with_options(options, &empty_schema, expr)
+                        .map_err(|e| PlanError::invalid(e.to_string()))?
+                };
                 resolved.push((scalar, alias.map(String::from)));
             }
             resolved
@@ -152,7 +162,7 @@ impl PlanResolver<'_> {
             let predicate = if is_null {
                 pivot_column.clone().is_null()
             } else {
-                let scalar = self.coerce_pivot_scalar(scalar, &column_type)?;
+                let scalar = self.coerce_pivot_scalar(scalar, &column_type, &mut eval_options)?;
                 // Spark's PivotFirst fast path creates a NaN column but does not match NaN rows into it.
                 if spark_uses_pivot_first && scalar_is_nan(&scalar) {
                     lit(false)
@@ -448,9 +458,18 @@ impl PlanResolver<'_> {
         &self,
         scalar: ScalarValue,
         target_type: &DataType,
+        eval_options: &mut Option<Arc<ConfigOptions>>,
     ) -> PlanResult<ScalarValue> {
-        if scalar.data_type() == *target_type {
+        let source_type = scalar.data_type();
+        if source_type == *target_type {
             return Ok(scalar);
+        }
+        if !contains_temporal_or_interval_type(&source_type)
+            && !contains_temporal_or_interval_type(target_type)
+        {
+            return scalar
+                .cast_to(target_type)
+                .map_err(|e| PlanError::invalid(e.to_string()));
         }
         if let (ScalarValue::Struct(arr), DataType::Struct(target_fields)) = (&scalar, target_type)
             && arr.num_columns() == target_fields.len()
@@ -461,7 +480,8 @@ impl PlanResolver<'_> {
             let mut cols: Vec<ArrayRef> = Vec::with_capacity(target_fields.len());
             for (col_arr, field) in arr.columns().iter().zip(target_fields.iter()) {
                 let child_scalar = ScalarValue::try_from_array(col_arr, 0)?;
-                let coerced = self.coerce_pivot_scalar(child_scalar, field.data_type())?;
+                let coerced =
+                    self.coerce_pivot_scalar(child_scalar, field.data_type(), eval_options)?;
                 cols.push(coerced.to_array_of_size(1)?);
             }
             return Ok(ScalarValue::Struct(Arc::new(StructArray::try_new(
@@ -470,10 +490,14 @@ impl PlanResolver<'_> {
                 None,
             )?)));
         }
+        let options = match eval_options {
+            Some(opts) => opts,
+            None => eval_options.insert(Arc::new(self.effective_config_options()?)),
+        };
         let empty_schema = DFSchema::empty();
         let cast_expr =
             expr::Expr::Cast(expr::Cast::new(Box::new(lit(scalar)), target_type.clone()));
-        self.evaluate_constant_expr(cast_expr, &empty_schema)
+        Self::evaluate_constant_expr_with_options(options, &empty_schema, cast_expr)
             .map_err(|e| PlanError::invalid(e.to_string()))
     }
 }

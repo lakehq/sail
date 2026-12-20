@@ -19,7 +19,6 @@ use sail_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_logical_optimizer::{exists_by_count, pull_up_correlated_filters_in_predicate_subquery};
 
-use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::tree::{PlanRewriter, empty_logical_plan};
 use crate::shared_cte::{CteReference, exists_in_plan_or_cte_definitions};
@@ -219,25 +218,17 @@ impl ExistsRewriter<'_> {
     }
 
     /// Returns the plan in which the bounds of each limit are integer literals.
-    fn literal_limits(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
-        let session = self.state.session_state();
+    fn literal_limits(plan: LogicalPlan) -> Result<LogicalPlan> {
         plan.transform_up(|plan| {
             let LogicalPlan::Limit(mut limit) = plan else {
                 return Ok(Transformed::no(plan));
             };
-            let input_schema = limit.input.schema();
+            let evaluator = LiteralEvaluator::new();
             for bound in [&mut limit.skip, &mut limit.fetch].into_iter().flatten() {
                 if bound.is_volatile() {
                     return Err(plan_datafusion_err!("LIMIT/OFFSET must be constant"));
                 }
-                let value = match session {
-                    Some(session) => PlanResolver::evaluate_constant_expr_with_session(
-                        session,
-                        input_schema,
-                        (**bound).clone(),
-                    )?,
-                    None => LiteralEvaluator::new().evaluate(bound)?,
-                };
+                let value = evaluator.evaluate(bound)?;
                 **bound = lit(LiteralValue(&value).try_to_i64()?);
             }
             Ok(Transformed::yes(LogicalPlan::Limit(limit)))
@@ -252,7 +243,7 @@ impl ExistsRewriter<'_> {
 
     fn correlated_exists(&mut self, query: LogicalPlan) -> Result<Expr> {
         let mut query =
-            self.literal_limits(pull_up_correlated_filters_in_predicate_subquery(query)?.data)?;
+            Self::literal_limits(pull_up_correlated_filters_in_predicate_subquery(query)?.data)?;
         let query = loop {
             query = match query {
                 LogicalPlan::Projection(projection) => Arc::unwrap_or_clone(projection.input),
@@ -298,7 +289,7 @@ impl ExistsRewriter<'_> {
                         if !(reference.definition().volatile()
                             && Self::stops_in(reference.definition().resolved())) =>
                     {
-                        self.literal_limits(reference.definition().resolved().as_ref().clone())?
+                        Self::literal_limits(reference.definition().resolved().as_ref().clone())?
                     }
                     _ => break LogicalPlan::TableScan(scan),
                 },

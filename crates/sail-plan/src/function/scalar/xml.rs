@@ -8,7 +8,6 @@ use sail_function::scalar::xml::to_xml::ToXml;
 use sail_function::scalar::xml::xpath::Xpath;
 use sail_function::scalar::xml::xpath_typed::{XpathTyped, XpathTypedKind};
 
-use crate::config::DefaultTimestampType;
 use crate::error::PlanResult;
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 
@@ -44,25 +43,21 @@ fn from_xml(
         function_context,
     }: ScalarFunctionInput,
 ) -> PlanResult<Expr> {
-    let tz = function_context.plan_config.session_timezone.clone();
-    let timestamp_ntz = matches!(
-        function_context.plan_config.default_timestamp_type,
-        DefaultTimestampType::TimestampNtz
-    );
-    if let Some(schema_arg) = arguments.get_mut(1)
-        && !matches!(schema_arg, expr::Expr::Literal(_, _))
-        && let Ok(scalar) = function_context.evaluate_constant(schema_arg.clone())
-    {
-        let scalar = match scalar {
+    let config = &function_context.plan_config;
+    if let Some(schema_arg) = arguments.get_mut(1) {
+        function_context.fold_literal_arg(schema_arg);
+        if let expr::Expr::Literal(
             datafusion_common::ScalarValue::Utf8View(v)
-            | datafusion_common::ScalarValue::LargeUtf8(v) => {
-                datafusion_common::ScalarValue::Utf8(v)
-            }
-            other => other,
-        };
-        *schema_arg = expr::Expr::Literal(scalar, None);
+            | datafusion_common::ScalarValue::LargeUtf8(v),
+            _,
+        ) = schema_arg
+        {
+            *schema_arg = expr::Expr::Literal(datafusion_common::ScalarValue::Utf8(v.take()), None);
+        }
     }
-    let udf = ScalarUDF::from(FromXml::new(tz).with_timestamp_ntz(timestamp_ntz));
+    let udf = ScalarUDF::from(
+        FromXml::new(config.session_timezone.clone()).with_timestamp_ntz(config.is_timestamp_ntz()),
+    );
     Ok(udf.call(arguments))
 }
 
@@ -77,10 +72,7 @@ pub(super) fn list_built_in_xml_functions() -> Vec<(&'static str, ScalarFunction
                 let config = &input.function_context.plan_config;
                 let udf = ScalarUDF::from(SchemaOfXml::new(
                     config.case_sensitive,
-                    matches!(
-                        config.default_timestamp_type,
-                        crate::config::DefaultTimestampType::TimestampNtz
-                    ),
+                    config.is_timestamp_ntz(),
                 ));
                 Ok(udf.call(input.arguments))
             }),

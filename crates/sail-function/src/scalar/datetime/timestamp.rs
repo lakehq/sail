@@ -10,6 +10,8 @@ use arrow::datatypes::{
 };
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
+use datafusion_expr::interval_arithmetic::Interval;
+use datafusion_expr::preimage::PreimageResult;
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
@@ -31,6 +33,7 @@ use sail_common_datafusion::session::time_zone::{
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
+use crate::scalar::datetime::convert_tz::{bijective_monotone_local_ticks, is_offset_stable_36h};
 use crate::scalar::datetime::make_date::finish_columnar;
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, is_empty_or_any_all_null, make_timestamp_scalar, scalar_str_ref,
@@ -292,7 +295,7 @@ impl Timestamp {
             numeric_mode,
             null_on_overflow: false,
             structured_mode: false,
-            signature: Signature::user_defined(Volatility::Stable),
+            signature: Signature::user_defined(Volatility::Immutable),
         })
     }
 
@@ -385,7 +388,7 @@ impl Timestamp {
             numeric_mode: self.numeric_mode,
             null_on_overflow: self.null_on_overflow,
             structured_mode: self.structured_mode,
-            signature: Signature::user_defined(Volatility::Stable),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 
@@ -687,6 +690,136 @@ impl ScalarUDFImpl for Timestamp {
         }
 
         Ok(ExprSimplifyResult::Original(args))
+    }
+
+    fn preimage(
+        &self,
+        args: &[Expr],
+        lit_expr: &Expr,
+        info: &SimplifyContext,
+    ) -> Result<PreimageResult> {
+        if self.is_try || self.null_on_overflow {
+            return Ok(PreimageResult::None);
+        }
+        let ([arg], Expr::Literal(lit_val, _)) = (args, lit_expr) else {
+            return Ok(PreimageResult::None);
+        };
+        let u_const = match (lit_val, self.target_unit) {
+            (ScalarValue::TimestampSecond(Some(v), tz), TimeUnit::Second)
+            | (ScalarValue::TimestampMillisecond(Some(v), tz), TimeUnit::Millisecond)
+            | (ScalarValue::TimestampMicrosecond(Some(v), tz), TimeUnit::Microsecond)
+            | (ScalarValue::TimestampNanosecond(Some(v), tz), TimeUnit::Nanosecond)
+                if tz.is_some() == self.is_ltz =>
+            {
+                *v
+            }
+            _ => return Ok(PreimageResult::None),
+        };
+
+        match info.get_data_type(arg)? {
+            DataType::Date32 if self.target_unit != TimeUnit::Nanosecond => {
+                let (lo, hi) = if self.is_ltz {
+                    let Ok(tz) = self.resolve_spark_tz(info.config_options()) else {
+                        return Ok(PreimageResult::None);
+                    };
+                    let Some(d) = tz.utc_ticks_to_days(u_const, self.target_unit) else {
+                        return Ok(PreimageResult::None);
+                    };
+                    let (Some(d_prev), Some(d_next)) = (d.checked_sub(1), d.checked_add(1)) else {
+                        return Ok(PreimageResult::None);
+                    };
+                    let (Some(s_prev), Some(s_d), Some(s_next)) = (
+                        tz.days_to_utc_ticks(d_prev, self.target_unit),
+                        tz.days_to_utc_ticks(d, self.target_unit),
+                        tz.days_to_utc_ticks(d_next, self.target_unit),
+                    ) else {
+                        return Ok(PreimageResult::None);
+                    };
+                    if !(s_prev < s_d && s_d <= u_const && u_const < s_next)
+                        || !is_offset_stable_36h(&tz, s_d, self.target_unit)
+                        || !is_offset_stable_36h(&tz, s_next, self.target_unit)
+                    {
+                        return Ok(PreimageResult::None);
+                    }
+                    (if u_const == s_d { d } else { d_next }, d_next)
+                } else {
+                    let tpd = ticks_per_day(self.target_unit);
+                    let Ok(d) = i32::try_from(u_const.div_euclid(tpd)) else {
+                        return Ok(PreimageResult::None);
+                    };
+                    let Some(d_next) = d.checked_add(1) else {
+                        return Ok(PreimageResult::None);
+                    };
+                    (
+                        if u_const.rem_euclid(tpd) == 0 {
+                            d
+                        } else {
+                            d_next
+                        },
+                        d_next,
+                    )
+                };
+                Ok(PreimageResult::Range {
+                    expr: arg.clone(),
+                    interval: Box::new(Interval::try_new(
+                        ScalarValue::Date32(Some(lo)),
+                        ScalarValue::Date32(Some(hi)),
+                    )?),
+                })
+            }
+            DataType::Timestamp(from_unit, from_tz)
+                if unit_rank(from_unit) >= unit_rank(self.target_unit) =>
+            {
+                let unshifted = if from_tz.is_some() == self.is_ltz {
+                    u_const
+                } else {
+                    let Ok(tz) = self.resolve_spark_tz(info.config_options()) else {
+                        return Ok(PreimageResult::None);
+                    };
+                    if self.is_ltz {
+                        let Some(w) =
+                            bijective_monotone_local_ticks(&tz, u_const, self.target_unit)
+                        else {
+                            return Ok(PreimageResult::None);
+                        };
+                        w
+                    } else {
+                        let Some(u) = tz.local_to_utc_ticks(u_const, self.target_unit) else {
+                            return Ok(PreimageResult::None);
+                        };
+                        if tz.utc_to_local_ticks(u, self.target_unit) != Some(u_const)
+                            || !is_offset_stable_36h(&tz, u, self.target_unit)
+                        {
+                            return Ok(PreimageResult::None);
+                        }
+                        u
+                    }
+                };
+                let (lo, hi) = if from_unit == self.target_unit {
+                    let Some(hi) = unshifted.checked_add(1) else {
+                        return Ok(PreimageResult::None);
+                    };
+                    (unshifted, hi)
+                } else {
+                    let factor = unit_scale_factor(from_unit, self.target_unit);
+                    let Some(lo) = unshifted.checked_mul(factor) else {
+                        return Ok(PreimageResult::None);
+                    };
+                    let Some(hi) = lo.checked_add(factor) else {
+                        return Ok(PreimageResult::None);
+                    };
+                    (lo, hi)
+                };
+                Ok(PreimageResult::Range {
+                    expr: arg.clone(),
+                    interval: Box::new(Interval::try_new(
+                        make_timestamp_scalar(lo, from_unit, from_tz.clone()),
+                        make_timestamp_scalar(hi, from_unit, from_tz),
+                    )?),
+                })
+            }
+            _ => Ok(PreimageResult::None),
+        }
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

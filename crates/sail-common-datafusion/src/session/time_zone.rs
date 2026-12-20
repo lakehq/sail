@@ -147,28 +147,12 @@ pub fn set_spark_session_time_zone(options: &mut ConfigOptions, time_zone: &str)
     Ok(())
 }
 
-/// Transitional wrapper: sets `options.execution.enable_ansi_mode` and the Spark session time zone.
-pub fn set_spark_session_time_zone_and_ansi_mode(
-    options: &mut ConfigOptions,
-    time_zone: &str,
-    ansi_mode: bool,
-) -> Result<()> {
-    options.execution.enable_ansi_mode = ansi_mode;
-    set_spark_session_time_zone(options, time_zone)
-}
-
 /// Read the Spark session time zone extension when set.
 pub fn spark_session_time_zone(options: &ConfigOptions) -> Option<&str> {
     options
         .extensions
         .get::<SparkSessionTimeZone>()
         .map(SparkSessionTimeZone::id)
-}
-
-/// Transitional wrapper reading DataFusion's `options.execution.enable_ansi_mode`.
-#[inline]
-pub fn spark_session_ansi_mode(options: &ConfigOptions) -> Option<bool> {
-    Some(options.execution.enable_ansi_mode)
 }
 
 /// Read the session time zone with full Spark offset precision when available.

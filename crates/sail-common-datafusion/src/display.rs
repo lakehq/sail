@@ -24,9 +24,10 @@ use datafusion::arrow::temporal_conversions::{
 use parquet_variant::Variant;
 use parquet_variant_compute::VariantArray;
 use parquet_variant_json::VariantToJson;
+use sail_common::datetime::calendar::{MILLIS_PER_DAY, civil_from_days};
 use sail_common::datetime::format_iso::{
-    format_iso_date32, format_iso_timestamp, write_iso_civil_datetime, write_iso_date32,
-    write_iso_date64, write_iso_offset, write_iso_time, write_iso_timestamp,
+    format_iso_date32_infallible, format_iso_timestamp, write_iso_civil_datetime, write_iso_date,
+    write_iso_offset, write_iso_time, write_iso_timestamp,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata, YearMonthIntervalField};
@@ -487,7 +488,7 @@ pub fn write_spark_variant_json(
         }
         Variant::Date(d) => {
             let days = d.num_days_from_ce() - VARIANT_CE_1970_DAYS;
-            let s = format_iso_date32(days).map_err(|e| ArrowError::CastError(e.to_string()))?;
+            let s = format_iso_date32_infallible(days);
             std::io::Write::write_fmt(out, format_args!(r#""{s}""#))
                 .map_err(|e| ArrowError::CastError(e.to_string()))?;
         }
@@ -695,15 +696,17 @@ timestamp_display!(TimestampNanosecondType, TimeUnit::Nanosecond);
 
 impl DisplayIndex for &PrimitiveArray<Date32Type> {
     fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
-        write_iso_date32(f, self.value(idx))
-            .map_err(|e| FormatError::Arrow(ArrowError::CastError(e.to_string())))
+        let (y, m, d) = civil_from_days(i64::from(self.value(idx)));
+        write_iso_date(f, y, m, d)?;
+        Ok(())
     }
 }
 
 impl DisplayIndex for &PrimitiveArray<Date64Type> {
     fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
-        write_iso_date64(f, self.value(idx))
-            .map_err(|e| FormatError::Arrow(ArrowError::CastError(e.to_string())))
+        let (y, m, d) = civil_from_days(self.value(idx).div_euclid(MILLIS_PER_DAY));
+        write_iso_date(f, y, m, d)?;
+        Ok(())
     }
 }
 

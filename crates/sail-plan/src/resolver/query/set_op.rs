@@ -1,35 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
-use datafusion::arrow::datatypes::DataType;
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::optimizer::AnalyzerRule;
-use datafusion_common::{Column, DFSchema, JoinType, NullEquality, ScalarValue};
+use datafusion_common::{Column, JoinType, NullEquality, ScalarValue};
 use datafusion_expr::builder::project;
-use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable, WindowFunctionParams};
+use datafusion_expr::expr::WindowFunctionParams;
 use datafusion_expr::{
-    Expr, ExprSchemable, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, WindowFrame,
-    WindowFunctionDefinition, cast, expr, lit, when,
+    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, WindowFrame, WindowFunctionDefinition,
+    cast, expr,
 };
-use datafusion_functions::core::get_field;
 use sail_common::spec;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
-use sail_function::scalar::array::array_transform::ArrayTransform;
-use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
-use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::map::map_entries::MapEntries;
-use sail_function::scalar::map::map_from::MapFromEntries;
-use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_optimizer::type_coercion::TypeCoercion;
-use sail_logical_plan::session_timestamp::cast_timestamp_tz_and_unit;
 
-use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
-use crate::function::datetime_utils::{cast_to_common_timestamp_type, session_timestamp_targets};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
@@ -199,7 +184,6 @@ impl PlanResolver<'_> {
                 } else {
                     (left, right)
                 };
-                let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
                 // Spark Connect treats Union as a leaf for DataFrame plan IDs.
                 // WithCTE restores separately reachable definition bindings.
                 for field in left.schema().fields() {
@@ -232,7 +216,6 @@ impl PlanResolver<'_> {
                         "`EXCEPT ALL` must have the same number of columns. Left has {left_len} columns, right has {right_len} columns."
                     )));
                 }
-                let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
 
                 let types = left
                     .schema()
@@ -264,15 +247,11 @@ impl PlanResolver<'_> {
                         .map(|(column, data_type)| {
                             let value = Expr::Column(column.clone());
                             let source_type = value.get_type(plan.schema())?;
-                            let value = self
-                                .rewrite_set_operation_temporal_cast(
-                                    &value,
-                                    &source_type,
-                                    data_type,
-                                    0,
-                                )?
-                                .unwrap_or(value)
-                                .cast_to(data_type, plan.schema())?;
+                            let value = if source_type == *data_type {
+                                value
+                            } else {
+                                cast(value, data_type.clone())
+                            };
                             Ok(value.alias_qualified(column.relation, column.name))
                         })
                         .collect::<PlanResult<Vec<_>>>()?;
@@ -375,256 +354,5 @@ impl PlanResolver<'_> {
                 Ok(plan)
             }
         }
-    }
-
-    /// Rewrite only the temporal conversions that differ from Arrow's cast.
-    /// Numeric widening and unchanged subtrees stay in the final generic cast.
-    fn rewrite_set_operation_temporal_cast(
-        &self,
-        value: &Expr,
-        source_type: &DataType,
-        target_type: &DataType,
-        list_depth: usize,
-    ) -> PlanResult<Option<Expr>> {
-        if source_type == target_type {
-            return Ok(None);
-        }
-        let source_raw = unwrap_dictionary_and_ree(source_type);
-        if source_raw != source_type {
-            let unpacked = cast(value.clone(), source_raw.clone());
-            return match self.rewrite_set_operation_temporal_cast(
-                &unpacked,
-                source_raw,
-                target_type,
-                list_depth,
-            )? {
-                Some(rewritten) => Ok(Some(rewritten)),
-                None => Ok(None),
-            };
-        }
-        let rewritten = match (source_type, target_type) {
-            (
-                DataType::List(source)
-                | DataType::LargeList(source)
-                | DataType::FixedSizeList(source, _)
-                | DataType::ListView(source)
-                | DataType::LargeListView(source),
-                DataType::List(target)
-                | DataType::LargeList(target)
-                | DataType::FixedSizeList(target, _)
-                | DataType::ListView(target)
-                | DataType::LargeListView(target),
-            ) => {
-                let parameter = format!("__sail_set_operation_element_{list_depth}");
-                let variable = Expr::LambdaVariable(LambdaVariable::new(
-                    parameter.clone(),
-                    Some(Arc::clone(source)),
-                ));
-                let Some(body) = self.rewrite_set_operation_temporal_cast(
-                    &variable,
-                    source.data_type(),
-                    target.data_type(),
-                    list_depth + 1,
-                )?
-                else {
-                    return Ok(None);
-                };
-                // transform accepts variable-size lists; the final cast restores
-                // the common list representation and element field metadata.
-                let value = match source_type {
-                    DataType::FixedSizeList(_, _) | DataType::ListView(_) => {
-                        cast(value.clone(), DataType::List(Arc::clone(source)))
-                    }
-                    DataType::LargeListView(_) => {
-                        cast(value.clone(), DataType::LargeList(Arc::clone(source)))
-                    }
-                    _ => value.clone(),
-                };
-                Expr::HigherOrderFunction(HigherOrderFunction::new(
-                    Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
-                    vec![value, Expr::Lambda(Lambda::new(vec![parameter], body))],
-                ))
-            }
-            (DataType::Map(source_entries, _), DataType::Map(target_entries, _)) => {
-                let parameter = format!("__sail_set_operation_entry_{list_depth}");
-                let variable = Expr::LambdaVariable(LambdaVariable::new(
-                    parameter.clone(),
-                    Some(Arc::clone(source_entries)),
-                ));
-                let Some(body) = self.rewrite_set_operation_temporal_cast(
-                    &variable,
-                    source_entries.data_type(),
-                    target_entries.data_type(),
-                    list_depth + 1,
-                )?
-                else {
-                    return Ok(None);
-                };
-                let entries = ScalarUDF::from(MapEntries::new()).call(vec![value.clone()]);
-                let transformed = Expr::HigherOrderFunction(HigherOrderFunction::new(
-                    Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
-                    vec![entries, Expr::Lambda(Lambda::new(vec![parameter], body))],
-                ));
-                let last_win = self.config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
-                ScalarUDF::from(MapFromEntries::new(last_win)).call(vec![transformed])
-            }
-            (DataType::Struct(source), DataType::Struct(target)) => {
-                // Match the final Arrow cast by name without scanning the target
-                // schema for each source field.
-                let mut targets = HashMap::with_capacity(target.len());
-                for field in target {
-                    targets.entry(field.name()).or_insert(field);
-                }
-                let mut changed = false;
-                let mut children = Vec::with_capacity(source.len());
-                for field in source {
-                    let child = get_field().call(vec![value.clone(), lit(field.name().clone())]);
-                    let rewritten = match targets.get(field.name()) {
-                        Some(target) => self.rewrite_set_operation_temporal_cast(
-                            &child,
-                            field.data_type(),
-                            target.data_type(),
-                            list_depth,
-                        )?,
-                        None => None,
-                    };
-                    changed |= rewritten.is_some();
-                    children.push(rewritten.unwrap_or(child));
-                }
-                if !changed {
-                    return Ok(None);
-                }
-                // Build all converted fields together. A chain of field updates
-                // would copy the whole struct once per converted field.
-                let names = source.iter().map(|field| field.name().clone()).collect();
-                let rebuilt = ScalarUDF::from(StructFromFields::new(names)).call(children);
-                when(value.clone().is_null(), lit(ScalarValue::Null)).otherwise(rebuilt)?
-            }
-            (
-                DataType::Date32
-                | DataType::Date64
-                | DataType::Utf8
-                | DataType::LargeUtf8
-                | DataType::Utf8View,
-                DataType::Timestamp(to_unit, timezone),
-            ) => ScalarUDF::from(
-                Timestamp::try_new(
-                    Some(Arc::clone(&self.config.session_timezone)),
-                    self.config.ansi_mode,
-                    false,
-                )?
-                .with_is_ltz(timezone.is_some())
-                .with_target_unit(*to_unit),
-            )
-            .call(vec![value.clone()]),
-            (DataType::Timestamp(from_unit, None), DataType::Timestamp(to_unit, Some(_))) => {
-                cast_timestamp_tz_and_unit(
-                    value.clone(),
-                    *from_unit,
-                    *to_unit,
-                    true,
-                    &self.config.session_timezone,
-                    false,
-                )
-            }
-            (DataType::Timestamp(from_unit, Some(_)), DataType::Timestamp(to_unit, None)) => {
-                cast_timestamp_tz_and_unit(
-                    value.clone(),
-                    *from_unit,
-                    *to_unit,
-                    false,
-                    &self.config.session_timezone,
-                    false,
-                )
-            }
-            (
-                DataType::Date32
-                | DataType::Date64
-                | DataType::Time32(_)
-                | DataType::Time64(_)
-                | DataType::Duration(_)
-                | DataType::Interval(_)
-                | DataType::Timestamp(_, _),
-                DataType::Utf8,
-            ) => ScalarUDF::from(
-                ToUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
-            )
-            .call(vec![value.clone()]),
-            (
-                DataType::Date32
-                | DataType::Date64
-                | DataType::Time32(_)
-                | DataType::Time64(_)
-                | DataType::Duration(_)
-                | DataType::Interval(_)
-                | DataType::Timestamp(_, _),
-                DataType::LargeUtf8,
-            ) => ScalarUDF::from(
-                ToLargeUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
-            )
-            .call(vec![value.clone()]),
-            (
-                DataType::Date32
-                | DataType::Date64
-                | DataType::Time32(_)
-                | DataType::Time64(_)
-                | DataType::Duration(_)
-                | DataType::Interval(_)
-                | DataType::Timestamp(_, _),
-                DataType::Utf8View,
-            ) => ScalarUDF::from(
-                ToUtf8View::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
-            )
-            .call(vec![value.clone()]),
-            _ => return Ok(None),
-        };
-        Ok(Some(rewritten))
-    }
-
-    /// Spark's common type for TIMESTAMP_NTZ and TIMESTAMP columns of a set operation.
-    fn coerce_set_operation_timestamps(
-        &self,
-        left: LogicalPlan,
-        right: LogicalPlan,
-    ) -> PlanResult<(LogicalPlan, LogicalPlan)> {
-        let left_schema = Arc::clone(left.schema());
-        let right_schema = Arc::clone(right.schema());
-        let timezone = &self.config.session_timezone;
-        let is_mix =
-            |left: &DataType, right: &DataType| session_timestamp_targets(left, right).is_some();
-        if left_schema.fields().len() != right_schema.fields().len()
-            || !left_schema
-                .fields()
-                .iter()
-                .zip(right_schema.fields())
-                .any(|(left, right)| is_mix(left.data_type(), right.data_type()))
-        {
-            return Ok((left, right));
-        }
-        let coerce = |schema: &DFSchema, other: &DFSchema| {
-            schema
-                .iter()
-                .zip(other.fields())
-                .map(|((qualifier, field), other)| {
-                    let column = Expr::Column(Column::from((qualifier, field.as_ref())));
-                    match session_timestamp_targets(field.data_type(), other.data_type()) {
-                        Some((target, _)) => cast_to_common_timestamp_type(
-                            column,
-                            field.data_type(),
-                            &target,
-                            timezone,
-                        )
-                        .alias_qualified(qualifier.cloned(), field.name()),
-                        None => column,
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-        let left_expressions = coerce(&left_schema, &right_schema);
-        let right_expressions = coerce(&right_schema, &left_schema);
-        Ok((
-            project(left, left_expressions)?,
-            project(right, right_expressions)?,
-        ))
     }
 }

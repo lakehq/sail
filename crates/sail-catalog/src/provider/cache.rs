@@ -8,6 +8,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use moka::future::Cache;
 use moka::policy::EvictionPolicy;
 use sail_common::config::CatalogCacheConfig;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 
@@ -301,9 +302,25 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+        self.create_table_with_credentials_in_time_zone(
+            database,
+            table,
+            options,
+            SparkTimeZone::FixedOffset(0),
+        )
+        .await
+    }
+
+    async fn create_table_with_credentials_in_time_zone(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+        session_tz: SparkTimeZone,
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         let result = self
             .inner
-            .create_table_with_credentials(database, table, options)
+            .create_table_with_credentials_in_time_zone(database, table, options, session_tz)
             .await;
         if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
             && let Some(c) = self.table_cache.as_ref()
@@ -386,8 +403,24 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: StageTableOptions,
     ) -> CatalogResult<Option<StagedTableReplacement>> {
+        self.stage_table_replacement_in_time_zone(
+            database,
+            table,
+            options,
+            SparkTimeZone::FixedOffset(0),
+        )
+        .await
+    }
+
+    async fn stage_table_replacement_in_time_zone(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: StageTableOptions,
+        session_tz: SparkTimeZone,
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         self.inner
-            .stage_table_replacement(database, table, options)
+            .stage_table_replacement_in_time_zone(database, table, options, session_tz)
             .await
     }
 
@@ -671,7 +704,21 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        let result = self.inner.alter_table(database, table, options).await;
+        self.alter_table_in_time_zone(database, table, options, SparkTimeZone::FixedOffset(0))
+            .await
+    }
+
+    async fn alter_table_in_time_zone(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: AlterTableOptions,
+        session_tz: SparkTimeZone,
+    ) -> CatalogResult<()> {
+        let result = self
+            .inner
+            .alter_table_in_time_zone(database, table, options, session_tz)
+            .await;
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;

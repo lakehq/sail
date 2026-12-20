@@ -426,23 +426,10 @@ impl PlanResolver<'_> {
         let interval = resolved
             .to_field(schema)
             .ok()
-            .and_then(|(_, field)| field_spark_interval_metadata_raw(&field).map(str::to_owned));
-        let analyzed = self
-            .analyze_standalone_expr(resolved, schema)
-            .map_err(|e| {
-                PlanError::invalid(format!(
-                    "window boundary must be a constant expression: {e}"
-                ))
-            })?;
-        let interval = match interval {
-            Some(value) => Some(value),
-            None => analyzed.to_field(schema).ok().and_then(|(_, field)| {
-                field_spark_interval_metadata_raw(&field).map(str::to_owned)
-            }),
-        }
-        .map(|value| spec::SparkIntervalMetadata::from_json(&value))
-        .transpose()?;
-        let scalar = self.evaluate_constant_expr(analyzed, schema).map_err(|e| {
+            .and_then(|(_, field)| field_spark_interval_metadata_raw(&field).map(str::to_owned))
+            .map(|value| spec::SparkIntervalMetadata::from_json(&value))
+            .transpose()?;
+        let scalar = self.evaluate_constant_expr(resolved, schema).map_err(|e| {
             PlanError::invalid(format!(
                 "window boundary must be a constant expression: {e}"
             ))
@@ -549,10 +536,9 @@ impl PlanResolver<'_> {
                 }
                 let zero = ScalarValue::new_zero(&value.data_type())?;
                 match value.partial_cmp(&zero) {
-                    Some(Ordering::Less) => match negate_window_bound_scalar(value.clone()) {
-                        Ok(negated) => Ok(WindowFrameBound::Preceding(negated)),
-                        Err(_) => Ok(WindowFrameBound::Following(value)),
-                    },
+                    Some(Ordering::Less) => Ok(WindowFrameBound::Preceding(
+                        negate_window_bound_scalar(value)?,
+                    )),
                     Some(Ordering::Greater) | None => Ok(WindowFrameBound::Following(value)),
                     Some(Ordering::Equal) => Ok(WindowFrameBound::CurrentRow),
                 }
@@ -626,22 +612,34 @@ fn validate_range_frame_bound_order(
                 WindowFrameBound::Following(v) => Some(signed_range_scalar(v, false)),
             }
         };
-    let (Some((dt_l, ticks_l, sv_l)), Some((dt_u, ticks_u, sv_u))) =
-        (signed_bound(start), signed_bound(end))
-    else {
-        return Ok(());
-    };
-    if dt_l != dt_u {
-        return Err(PlanError::invalid(format!(
-            "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_DIFF_TYPES] The lower bound ({dt_l}) and upper bound ({dt_u}) of a RANGE window frame must be of the same data type."
-        )));
-    }
-    let is_greater = match (ticks_l, ticks_u) {
-        (Some(l), Some(u)) => l > u,
-        _ => match (sv_l, sv_u) {
-            (Some(l), Some(u)) => l.partial_cmp(&u) == Some(Ordering::Greater),
-            _ => false,
-        },
+    let is_greater = match (signed_bound(start), signed_bound(end)) {
+        (Some((dt_l, ticks_l, sv_l)), Some((dt_u, ticks_u, sv_u))) => {
+            if dt_l != dt_u {
+                return Err(PlanError::invalid(format!(
+                    "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_DIFF_TYPES] The lower bound ({dt_l}) and upper bound ({dt_u}) of a RANGE window frame must be of the same data type."
+                )));
+            }
+            match (ticks_l, ticks_u) {
+                (Some(l), Some(u)) => l > u,
+                _ => match (sv_l, sv_u) {
+                    (Some(l), Some(u)) => l.partial_cmp(&u) == Some(Ordering::Greater),
+                    _ => false,
+                },
+            }
+        }
+        (None, Some((_, Some(u), _))) if matches!(start, WindowFrameBound::CurrentRow) => 0 > u,
+        (None, Some((dt, None, Some(u)))) if matches!(start, WindowFrameBound::CurrentRow) => {
+            ScalarValue::new_zero(&dt)
+                .ok()
+                .is_some_and(|zero| zero.partial_cmp(&u) == Some(Ordering::Greater))
+        }
+        (Some((_, Some(l), _)), None) if matches!(end, WindowFrameBound::CurrentRow) => l > 0,
+        (Some((dt, None, Some(l))), None) if matches!(end, WindowFrameBound::CurrentRow) => {
+            ScalarValue::new_zero(&dt)
+                .ok()
+                .is_some_and(|zero| l.partial_cmp(&zero) == Some(Ordering::Greater))
+        }
+        _ => false,
     };
     if is_greater {
         return Err(PlanError::invalid(
@@ -753,14 +751,6 @@ fn date_frame_offset(
         (DataType::Date32 | DataType::Date64, ScalarValue::IntervalDayTime(None)) => {
             Ok(ScalarValue::IntervalDayTime(None))
         }
-        (DataType::Date32 | DataType::Date64, ScalarValue::IntervalMonthDayNano(Some(mdn)))
-            if mdn.nanoseconds == 0 =>
-        {
-            Ok(ScalarValue::IntervalMonthDayNano(Some(mdn)))
-        }
-        (DataType::Date32 | DataType::Date64, ScalarValue::IntervalMonthDayNano(None)) => {
-            Ok(ScalarValue::IntervalMonthDayNano(None))
-        }
         (DataType::Date32 | DataType::Date64, _) => Err(date_range_frame_invalid_type()),
         (DataType::Timestamp(_, _), value) => match value {
             ScalarValue::DurationSecond(_)
@@ -777,10 +767,6 @@ fn date_frame_offset(
         {
             Ok(value)
         }
-        (DataType::Time32(_) | DataType::Time64(_), value) => {
-            Err(range_frame_invalid_type(order_by_type, &value.data_type()))
-        }
-        (_, value) if order_by_type.is_numeric() => Ok(value),
         (_, value) => Err(range_frame_invalid_type(order_by_type, &value.data_type())),
     }
 }

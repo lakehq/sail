@@ -5,13 +5,14 @@ use std::hash::Hash;
 
 use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
-use datafusion_common::{DataFusionError, Result, ScalarValue, plan_err};
+use datafusion_common::{DataFusionError, Result, ScalarValue, not_impl_err, plan_err};
 use half::f16;
 use sail_common::datetime::format_iso::{
-    format_iso_date32, format_iso_date64, format_iso_time32_millis, format_iso_time32_seconds,
-    format_iso_time64_micros, format_iso_time64_nanos, format_iso_timestamp,
+    format_iso_date32_infallible, format_iso_date64_infallible, format_iso_time,
+    format_iso_timestamp,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::formatter::{
     DurationMicrosecondFormatter, DurationMillisecondFormatter, DurationNanosecondFormatter,
@@ -20,6 +21,8 @@ use sail_common_datafusion::formatter::{
 };
 use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::utils::items::ItemTaker;
+
+pub(crate) const SAIL_TIME_PRECISION_METADATA_KEY: &str = "sail:time_precision";
 
 #[derive(Debug, PartialEq, Eq, Hash, PartialOrd)]
 pub struct SparkPlanFormatter;
@@ -41,6 +44,12 @@ impl PlanFormatter for SparkPlanFormatter {
             Ok("uuid".to_string())
         } else if sail_common_datafusion::variant::is_variant_storage_field(field) {
             Ok("variant".to_string())
+        } else if matches!(
+            unwrap_dictionary_and_ree(field.data_type()),
+            DataType::Time32(_) | DataType::Time64(_)
+        ) && let Some(p) = field.metadata().get(SAIL_TIME_PRECISION_METADATA_KEY)
+        {
+            Ok(format!("time({p})"))
         } else {
             self.data_type_to_simple_string(field.data_type())
         }
@@ -65,10 +74,9 @@ impl PlanFormatter for SparkPlanFormatter {
             DataType::Float16 => Ok("half float".to_string()),
             DataType::Float32 => Ok("float".to_string()),
             DataType::Float64 => Ok("double".to_string()),
-            DataType::Decimal32(precision, scale)
-            | DataType::Decimal64(precision, scale)
-            | DataType::Decimal128(precision, scale)
-            | DataType::Decimal256(precision, scale) => Ok(format!("decimal({precision},{scale})")),
+            DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale) => {
+                Ok(format!("decimal({precision},{scale})"))
+            }
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok("string".to_string()),
             DataType::Date32 => Ok("date".to_string()),
             DataType::Date64 => Ok("date64".to_string()),
@@ -137,6 +145,9 @@ impl PlanFormatter for SparkPlanFormatter {
                 self.data_type_to_simple_string(value_type)?
             )),
             DataType::RunEndEncoded(_, values) => self.field_to_simple_string(values),
+            DataType::Decimal32(_, _) | DataType::Decimal64(_, _) => {
+                not_impl_err!("data type: {data_type:?}")
+            }
         }
     }
 
@@ -244,24 +255,19 @@ impl PlanFormatter for SparkPlanFormatter {
                 None => Ok("NULL".to_string()),
             },
             ScalarValue::Date32(days) => match days {
-                Some(days) => {
-                    let s = format_iso_date32(*days)
-                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-                    Ok(format!("DATE '{s}'"))
-                }
+                Some(days) => Ok(format!("DATE '{}'", format_iso_date32_infallible(*days))),
                 None => Ok("NULL".to_string()),
             },
             ScalarValue::Date64(milliseconds) => match milliseconds {
-                Some(milliseconds) => {
-                    let s = format_iso_date64(*milliseconds)
-                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-                    Ok(format!("DATE '{s}'"))
-                }
+                Some(milliseconds) => Ok(format!(
+                    "DATE '{}'",
+                    format_iso_date64_infallible(*milliseconds)
+                )),
                 None => Ok("NULL".to_string()),
             },
             ScalarValue::Time32Second(seconds) => match seconds {
                 Some(seconds) => {
-                    let s = format_iso_time32_seconds(*seconds)
+                    let s = format_iso_time(i64::from(*seconds), TimeUnit::Second)
                         .map_err(|e| DataFusionError::Execution(e.to_string()))?;
                     Ok(format!("TIME '{s}'"))
                 }
@@ -269,7 +275,7 @@ impl PlanFormatter for SparkPlanFormatter {
             },
             ScalarValue::Time32Millisecond(milliseconds) => match milliseconds {
                 Some(milliseconds) => {
-                    let s = format_iso_time32_millis(*milliseconds)
+                    let s = format_iso_time(i64::from(*milliseconds), TimeUnit::Millisecond)
                         .map_err(|e| DataFusionError::Execution(e.to_string()))?;
                     Ok(format!("TIME '{s}'"))
                 }
@@ -277,7 +283,7 @@ impl PlanFormatter for SparkPlanFormatter {
             },
             ScalarValue::Time64Microsecond(microseconds) => match microseconds {
                 Some(microseconds) => {
-                    let s = format_iso_time64_micros(*microseconds)
+                    let s = format_iso_time(*microseconds, TimeUnit::Microsecond)
                         .map_err(|e| DataFusionError::Execution(e.to_string()))?;
                     Ok(format!("TIME '{s}'"))
                 }
@@ -285,7 +291,7 @@ impl PlanFormatter for SparkPlanFormatter {
             },
             ScalarValue::Time64Nanosecond(nanoseconds) => match nanoseconds {
                 Some(nanoseconds) => {
-                    let s = format_iso_time64_nanos(*nanoseconds)
+                    let s = format_iso_time(*nanoseconds, TimeUnit::Nanosecond)
                         .map_err(|e| DataFusionError::Execution(e.to_string()))?;
                     Ok(format!("TIME '{s}'"))
                 }

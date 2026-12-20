@@ -346,12 +346,6 @@ pub fn civil_from_days_i128(days: i128) -> Option<(i64, u8, u8)> {
     Some((i64::try_from(y).ok()?, m, d))
 }
 
-/// Transitional compatibility wrapper around infallible [`civil_from_days`].
-#[inline]
-pub const fn civil_from_days_wide(days: i64) -> Option<(i64, u8, u8)> {
-    Some(civil_from_days(days))
-}
-
 #[inline]
 pub fn day_of_year(year: i64, month: u8, day: u8) -> Option<u16> {
     let max_day = days_in_month(year, month)?;

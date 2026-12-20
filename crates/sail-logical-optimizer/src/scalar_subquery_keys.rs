@@ -21,22 +21,7 @@ use datafusion_expr::{
 };
 use projection::project_with_keys;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
-use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
-use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
-use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
-use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzMode};
-use sail_function::scalar::datetime::date::Date;
-use sail_function::scalar::datetime::interval::{
-    CalendarInterval, DayTimeInterval, YearMonthInterval,
-};
-use sail_function::scalar::datetime::time::Time;
-use sail_function::scalar::datetime::timestamp::{NumericTimestampMode, Timestamp};
-use sail_function::scalar::datetime::timestamp_cast::{
-    ContainerTemporalCast, TimestampUnitDownscale,
-};
-use sail_function::scalar::datetime::timestamp_numeric::{
-    TimeToNumeric, TimeToTimestamp, TimestampToNumeric,
-};
+use sail_function::scalar::datetime::lower_cast::cast_udf_info;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
 use crate::float_decimal_keys::restore_cast_keys;
@@ -159,63 +144,8 @@ fn normalize_subqueries(
     })
 }
 
-/// Returns `Some(null_on_error)` when `function` is a 1-argument Sail cast UDF.
-pub(crate) fn sail_cast_udf_null_on_error(function: &ScalarFunction) -> Option<bool> {
-    if function.args.len() != 1 {
-        return None;
-    }
-    let inner = function.func.inner();
-    if let Some(f) = inner.downcast_ref::<FloatToDecimal>() {
-        Some(f.null_on_overflow())
-    } else if inner.is::<CastStringToInt32>() {
-        Some(true)
-    } else if let Some(f) = inner.downcast_ref::<Timestamp>() {
-        Some(
-            f.is_try()
-                || f.null_on_overflow()
-                || !f.ansi_mode()
-                || f.numeric_mode() != NumericTimestampMode::Ansi,
-        )
-    } else if inner.is::<TimestampUnitDownscale>()
-        || inner.is::<TimeToTimestamp>()
-        || inner.is::<ToUtf8>()
-        || inner.is::<ToLargeUtf8>()
-        || inner.is::<ToUtf8View>()
-    {
-        Some(false)
-    } else if let Some(f) = inner.downcast_ref::<TimestampToNumeric>() {
-        Some(f.null_on_error())
-    } else if let Some(f) = inner.downcast_ref::<TimeToNumeric>() {
-        Some(f.null_on_error())
-    } else if let Some(f) = inner.downcast_ref::<Date>() {
-        Some(f.null_on_error() || f.null_on_overflow())
-    } else if let Some(f) = inner.downcast_ref::<ConvertTz>() {
-        match f.mode() {
-            ConvertTzMode::Cast => Some(false),
-            ConvertTzMode::TryCast => Some(true),
-            ConvertTzMode::Function => None,
-        }
-    } else if let Some(f) = inner.downcast_ref::<Time>() {
-        f.is_cast().then(|| f.null_on_error())
-    } else if let Some(f) = inner.downcast_ref::<ContainerTemporalCast>() {
-        Some(f.null_on_error() || f.null_on_overflow())
-    } else if let Some(f) = inner.downcast_ref::<YearMonthInterval>() {
-        Some(f.safe())
-    } else if let Some(f) = inner.downcast_ref::<DayTimeInterval>() {
-        Some(f.safe())
-    } else {
-        inner
-            .downcast_ref::<CalendarInterval>()
-            .map(CalendarInterval::safe)
-    }
-}
-
-pub(crate) fn is_strict_sail_cast_udf(function: &ScalarFunction) -> bool {
-    sail_cast_udf_null_on_error(function) == Some(false)
-}
-
-pub(crate) fn is_sail_cast_udf(function: &ScalarFunction) -> bool {
-    sail_cast_udf_null_on_error(function).is_some()
+fn is_sail_cast_udf(function: &ScalarFunction) -> bool {
+    function.args.len() == 1 && cast_udf_info(function.func.inner().as_ref()).is_some()
 }
 
 fn native_equality<'a>(expression: &'a Expr, schema: &DFSchema) -> Option<(&'a Expr, &'a Expr)> {

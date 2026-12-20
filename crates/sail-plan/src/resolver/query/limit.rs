@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use datafusion_common::ScalarValue;
-use datafusion_expr::{EmptyRelation, Expr, Extension, Limit, LogicalPlan};
+use datafusion_common::tree_node::TreeNode;
+use datafusion_expr::{EmptyRelation, Expr, Extension, Limit, LogicalPlan, Volatility};
 use sail_common::spec;
 use sail_logical_plan::tail::TailNode;
 
@@ -22,16 +23,42 @@ impl PlanResolver<'_> {
         let input = self
             .resolve_query_plan_with_hidden_fields(input, state)
             .await?;
+        let in_view = state.view_definition_mut().is_some();
+        let fold_bound = |expr: Expr| -> PlanResult<Expr> {
+            if matches!(expr, Expr::Literal(..)) || expr.is_volatile() {
+                return Ok(expr);
+            }
+            if in_view
+                && expr.exists(|node| {
+                    Ok(match node {
+                        Expr::ScalarFunction(f) => {
+                            f.func.signature().volatility != Volatility::Immutable
+                        }
+                        Expr::HigherOrderFunction(f) => {
+                            f.func.signature().volatility != Volatility::Immutable
+                        }
+                        _ => false,
+                    })
+                })?
+            {
+                return Ok(expr);
+            }
+            match self.evaluate_constant_expr(expr.clone(), input.schema()) {
+                Ok(scalar) => Ok(Expr::Literal(scalar, None)),
+                Err(_) => Ok(expr),
+            }
+        };
         let skip = if let Some(skip) = skip {
-            Some(self.resolve_expression(skip, input.schema(), state).await?)
+            let expr = self.resolve_expression(skip, input.schema(), state).await?;
+            Some(fold_bound(expr)?)
         } else {
             None
         };
         let limit = if let Some(limit) = limit {
-            Some(
-                self.resolve_expression(limit, input.schema(), state)
-                    .await?,
-            )
+            let expr = self
+                .resolve_expression(limit, input.schema(), state)
+                .await?;
+            Some(fold_bound(expr)?)
         } else {
             None
         };

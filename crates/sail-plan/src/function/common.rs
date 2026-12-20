@@ -43,6 +43,14 @@ impl FunctionContextInput<'_> {
         PlanResolver::new(self.session_context, Arc::clone(self.plan_config))
             .evaluate_constant_expr(expr, self.schema)
     }
+
+    pub(crate) fn fold_literal_arg(&self, arg: &mut expr::Expr) {
+        if !matches!(arg, expr::Expr::Literal(..))
+            && let Ok(scalar) = self.evaluate_constant(arg.clone())
+        {
+            *arg = expr::Expr::Literal(scalar, None);
+        }
+    }
 }
 
 pub struct ScalarFunctionInput<'a> {

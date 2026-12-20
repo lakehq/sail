@@ -10,9 +10,10 @@ use datafusion_common::{Column, Result};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator};
+use sail_function::scalar::datetime::lower_cast::cast_udf_info;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
-use crate::scalar_subquery_keys::{is_strict_sail_cast_udf, normalize_user_window_keys};
+use crate::scalar_subquery_keys::normalize_user_window_keys;
 
 /// Evaluate non-equality scalar aggregates over the distinct outer values.
 /// Native decorrelation can then pull up equality on those values without
@@ -603,7 +604,11 @@ pub(crate) fn correlated_equality_key(expr: &Expr, cast: bool) -> Option<&Column
 pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
     let input = match expression {
         Expr::Cast(cast) => cast.expr.as_ref(),
-        Expr::ScalarFunction(function) if is_strict_sail_cast_udf(function) => {
+        Expr::ScalarFunction(function)
+            if function.args.len() == 1
+                && cast_udf_info(function.func.inner().as_ref())
+                    .is_some_and(|info| !info.is_try) =>
+        {
             function.args.first()?
         }
         _ => return None,

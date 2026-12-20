@@ -118,11 +118,6 @@ impl TreeNodeRewriter for ExplodeRewriter<'_> {
         } else {
             ident(&name)
         };
-        let refine_non_null_list_struct = matches!(
-            (&data_type, with_position, is_inline, null_handling),
-            (ExplodeDataType::List, false, false, NullHandling::Drop)
-        ) && !return_field.is_nullable()
-            && matches!(return_field.data_type(), DataType::Struct(_));
         let mut inline_projections = vec![];
         let out = match (data_type, with_position, is_inline) {
             (ExplodeDataType::List, false, false) => vec![ident(&name).alias("col")],
@@ -196,32 +191,6 @@ impl TreeNodeRewriter for ExplodeRewriter<'_> {
             columns_to_unnest,
             UnnestOptions::new().with_null_handling(null_handling),
         )?;
-        if refine_non_null_list_struct {
-            // Refine `#name` inside `self.plan` right above `Unnest` so downstream callers
-            // (including `expand_grouping_generators` on `GROUP BY window(...)`, which expects
-            // `out` to remain `Expr::Alias(Expr::Column(#name), "col")`) see both `Expr::Column`
-            // and `nullable = false` on the unnested struct column.
-            let refine_projections = self
-                .plan
-                .schema()
-                .columns()
-                .into_iter()
-                .map(|col| {
-                    if col.relation.is_none() && col.name == name {
-                        ScalarUDF::from(MapExplodeEntry::default())
-                            .call(vec![Expr::Column(col)])
-                            .alias(&name)
-                    } else {
-                        Expr::Column(col)
-                    }
-                })
-                .collect::<Vec<_>>();
-            let unnested = mem::replace(&mut self.plan, empty_logical_plan());
-            self.plan = LogicalPlan::Projection(Projection::try_new(
-                refine_projections,
-                Arc::new(unnested),
-            )?);
-        }
 
         let out = match out.one_or_more()? {
             Either::Left(node) => node,

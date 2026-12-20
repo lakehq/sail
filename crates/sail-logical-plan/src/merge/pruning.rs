@@ -12,13 +12,7 @@ use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Operator, lit};
 use sail_common_datafusion::datasource::MergeInfo;
 use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
-use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
-use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzMode};
-use sail_function::scalar::datetime::date::Date;
-use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::TimestampUnitDownscale;
-
-use crate::session_timestamp::rewrite_session_timestamp_expr;
+use sail_function::scalar::datetime::lower_cast::{cast_udf_info, rewrite_session_timestamp_expr};
 
 // Bound per-key memory and the size of the metadata predicate sent to workers.
 const MAX_DISTINCT_KEYS: usize = 64;
@@ -30,6 +24,9 @@ pub fn merge_key_file_predicates(info: &MergeInfo) -> Vec<Expr> {
         return vec![];
     }
     let mut config = ConfigOptions::default();
+    // Enforce ANSI mode during pruning so malformed literal casts bail out safely instead
+    // of folding to NULL and emitting a spurious `lit(false)` file-pruning predicate.
+    config.execution.enable_ansi_mode = true;
     if !info.options.session_timezone.is_empty()
         && set_spark_session_time_zone(&mut config, &info.options.session_timezone).is_err()
     {
@@ -217,19 +214,7 @@ fn inline_expr_values(
             inline_expr_values(&rewritten, input, evaluator, config)
         }
         Expr::ScalarFunction(function)
-            if function.func.inner().is::<Date>()
-                || function.func.inner().is::<Timestamp>()
-                || function.func.inner().is::<TimestampUnitDownscale>()
-                || function.func.inner().is::<ToUtf8>()
-                || function.func.inner().is::<ToLargeUtf8>()
-                || function.func.inner().is::<ToUtf8View>()
-                || function
-                    .func
-                    .inner()
-                    .downcast_ref::<ConvertTz>()
-                    .is_some_and(|c| {
-                        matches!(c.mode(), ConvertTzMode::Cast | ConvertTzMode::TryCast)
-                    }) =>
+            if cast_udf_info(function.func.inner().as_ref()).is_some() =>
         {
             let [arg] = function.args.as_slice() else {
                 return None;

@@ -24,6 +24,7 @@ use sail_catalog_iceberg::{
     REST_CATALOG_PROP_WAREHOUSE,
 };
 use sail_catalog_unity::{UnityCatalogOptions, UnityCatalogProvider};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::http::SAIL_USER_AGENT;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
@@ -318,9 +319,25 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+        self.create_table_with_credentials_in_time_zone(
+            database,
+            table,
+            options,
+            SparkTimeZone::FixedOffset(0),
+        )
+        .await
+    }
+
+    async fn create_table_with_credentials_in_time_zone(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+        session_tz: SparkTimeZone,
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         let (status, credentials) = self
             .inner
-            .create_table_with_credentials(database, table, options)
+            .create_table_with_credentials_in_time_zone(database, table, options, session_tz)
             .await?;
         Ok((self.normalize_table_status(status), credentials))
     }
@@ -377,8 +394,24 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         options: StageTableOptions,
     ) -> CatalogResult<Option<StagedTableReplacement>> {
+        self.stage_table_replacement_in_time_zone(
+            database,
+            table,
+            options,
+            SparkTimeZone::FixedOffset(0),
+        )
+        .await
+    }
+
+    async fn stage_table_replacement_in_time_zone(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: StageTableOptions,
+        session_tz: SparkTimeZone,
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         self.inner
-            .stage_table_replacement(database, table, options)
+            .stage_table_replacement_in_time_zone(database, table, options, session_tz)
             .await
     }
 
@@ -540,7 +573,20 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        self.inner.alter_table(database, table, options).await
+        self.alter_table_in_time_zone(database, table, options, SparkTimeZone::FixedOffset(0))
+            .await
+    }
+
+    async fn alter_table_in_time_zone(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: AlterTableOptions,
+        session_tz: SparkTimeZone,
+    ) -> CatalogResult<()> {
+        self.inner
+            .alter_table_in_time_zone(database, table, options, session_tz)
+            .await
     }
 
     async fn create_view(

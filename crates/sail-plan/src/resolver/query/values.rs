@@ -10,8 +10,8 @@ use datafusion_expr::logical_plan::Values;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast};
 use sail_common::spec;
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
+use sail_function::scalar::datetime::lower_cast::contains_temporal_or_interval_type;
 use sail_logical_optimizer::type_coercion::cast_nested_value;
-use sail_logical_plan::session_timestamp::contains_temporal_or_interval_type;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -287,7 +287,7 @@ impl PlanResolver<'_> {
                     if src_dt != &target_type
                         && let Some(cell) = row.get_mut(col_idx)
                     {
-                        *cell = cast_nested_value(cell.clone(), &target_type);
+                        *cell = cast(cell.clone(), target_type.clone());
                     }
                 }
             }

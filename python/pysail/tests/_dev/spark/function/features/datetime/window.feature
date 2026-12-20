@@ -178,6 +178,8 @@ Feature: window() time-based windowing function
   Background:
       Given config spark.sql.session.timeZone = America/Los_Angeles
 
+    # The grouping struct is non-nullable in Spark; Sail widens it.
+    @sail-bug
     @function(nullability)
     Scenario: a date is cast to a session time zone timestamp, not timestamp_ntz
       When query

@@ -12,7 +12,6 @@ use datafusion_expr::{
 use datafusion_functions::core::expr_ext::FieldAccessor;
 use sail_common::spec;
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_function::scalar::explode::MapExplodeEntry;
 use sail_logical_plan::map_partitions::MapPartitionsNode;
 use sail_python_udf::cereal::pyspark_udf::PySparkUdfPayload;
 use sail_python_udf::get_udf_name;
@@ -269,9 +268,7 @@ impl PlanResolver<'_> {
                 output_fields
                     .iter()
                     .map(|f| {
-                        let entry = ScalarUDF::from(MapExplodeEntry::default())
-                            .call(vec![Expr::Column(output_col.clone())]);
-                        let expr = entry.field(f.name());
+                        let expr = Expr::Column(output_col.clone()).field(f.name());
                         let name = state.register_field(f);
                         Ok(expr.alias(name))
                     })
@@ -402,9 +399,7 @@ impl PlanResolver<'_> {
                 output_fields
                     .iter()
                     .map(|f| {
-                        let entry = ScalarUDF::from(MapExplodeEntry::default())
-                            .call(vec![Expr::Column(output_col.clone())]);
-                        let expr = entry.field(f.name());
+                        let expr = Expr::Column(output_col.clone()).field(f.name());
                         let name = state.register_field(f);
                         Ok(expr.alias(name))
                     })

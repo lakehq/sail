@@ -3,25 +3,24 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{
-    Array, ArrayRef, FixedSizeListArray, GenericListViewArray, LargeListArray, ListArray, MapArray,
-    RecordBatch, StructArray, new_empty_array,
-};
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::array::{Array, RecordBatch, new_empty_array};
+use datafusion::arrow::datatypes::Schema;
 use datafusion::catalog::MemTable;
 use datafusion_common::{DFSchema, DFSchemaRef, ParamValues, ScalarValue};
-use datafusion_expr::{EmptyRelation, Expr, Extension, LogicalPlan, UNNAMED_TABLE};
+use datafusion_expr::{
+    ColumnarValue, EmptyRelation, Expr, Extension, LogicalPlan, ScalarFunctionArgs, ScalarUDFImpl,
+    UNNAMED_TABLE,
+};
 use log::warn;
 use sail_common::spec;
 use sail_common_datafusion::array::record_batch::{
     cast_record_batch_positionally, normalize_record_batch_timestamps_to_utc, read_record_batches,
 };
 use sail_common_datafusion::variant::is_variant_storage_field;
+use sail_function::scalar::datetime::lower_cast::contains_temporal_or_interval_type;
+use sail_function::scalar::datetime::timestamp_cast::ContainerTemporalCast;
 use sail_logical_plan::range::RangeNode;
 use sail_logical_plan::repartition::{ExplicitRepartitionKind, ExplicitRepartitionNode};
-use sail_logical_plan::session_timestamp::{
-    coerce_and_simplify_with_session_timezone, contains_temporal_or_interval_type,
-};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -135,140 +134,99 @@ impl PlanResolver<'_> {
         let (schema, batches) = if let Some(spec_schema) = schema {
             let spec_fields = spec_schema.fields.clone();
             let target_schema = Arc::new(self.resolve_schema(spec_schema, state)?);
-            let batches = if let Some(first_batch) = batches.first() {
-                let mut column_arrays: Vec<Vec<ArrayRef>> = (0..first_batch.num_columns())
-                    .map(|col_idx| {
-                        batches
-                            .iter()
-                            .map(|b| Arc::clone(b.column(col_idx)))
-                            .collect()
-                    })
-                    .collect();
-                let source_schema = first_batch.schema();
-                let num_cols = target_schema
-                    .fields()
-                    .len()
-                    .min(source_schema.fields().len());
-                let mut session_opt = None;
-                for col_idx in 0..num_cols {
-                    let src_field = source_schema.field(col_idx);
-                    let dst_field = target_schema.field(col_idx);
-                    let Some(spec_field) = spec_fields.get(col_idx) else {
-                        continue;
-                    };
-                    if src_field.data_type() == dst_field.data_type()
-                        || is_variant_storage_field(src_field)
-                        || is_variant_storage_field(dst_field)
-                        || matches!(
-                            spec_field.data_type,
-                            spec::DataType::UserDefined { .. }
-                                | spec::DataType::Variant
-                                | spec::DataType::Geometry { .. }
-                                | spec::DataType::Geography { .. }
-                        )
-                        || (!contains_temporal_or_interval_type(src_field.data_type())
-                            && !contains_temporal_or_interval_type(dst_field.data_type()))
-                    {
-                        continue;
-                    }
-                    let aligned_first = align_local_relation_struct_names(
-                        first_batch.column(col_idx),
-                        dst_field.data_type(),
-                    )?;
-                    let aligned_src_field =
-                        Field::new("__sail_local_col", aligned_first.data_type().clone(), true)
-                            .with_metadata(src_field.metadata().clone());
-                    let one_col_arrow = Arc::new(Schema::new(vec![aligned_src_field]));
-                    let mut col_state = PlanResolverState::new();
-                    let registered_id = col_state.register_field_name("__sail_local_col");
-                    let one_col_df = Arc::new(DFSchema::try_from(Schema::new(vec![
-                        Field::new(&registered_id, aligned_first.data_type().clone(), true)
-                            .with_metadata(src_field.metadata().clone()),
-                    ]))?);
-                    let cast_spec = spec::Expr::Cast {
-                        expr: Box::new(spec::Expr::UnresolvedAttribute {
-                            name: spec::ObjectName::bare("__sail_local_col"),
-                            plan_id: None,
-                            is_metadata_column: false,
-                        }),
-                        cast_to_type: spec_field.data_type.clone(),
-                        naming: spec::CastNaming::Cast,
-                        is_try: false,
-                    };
-                    let resolved_cast = self
-                        .resolve_expression(cast_spec, &one_col_df, &mut col_state)
-                        .await?;
-                    let analyzed_cast = self.analyze_standalone_expr(resolved_cast, &one_col_df)?;
-                    let session = match &session_opt {
-                        Some(s) => s,
-                        None => session_opt.insert(self.effective_session_state()?),
-                    };
-                    let simplified_cast = coerce_and_simplify_with_session_timezone(
-                        analyzed_cast,
-                        &one_col_df,
-                        session,
-                    )?;
-                    let eval_df = Arc::new(DFSchema::try_from(Arc::clone(&one_col_arrow))?);
-                    let phys_expr = session.create_physical_expr(
-                        rewrite_single_column_ref(
-                            simplified_cast,
-                            &registered_id,
-                            "__sail_local_col",
-                        )?,
-                        &eval_df,
-                    )?;
-                    if let Some(cols_for_idx) = column_arrays.get_mut(col_idx) {
-                        for (batch_idx, col_arr) in cols_for_idx.iter_mut().enumerate() {
-                            let num_rows = batches.get(batch_idx).map_or(0, RecordBatch::num_rows);
-                            if num_rows == 0 {
-                                *col_arr = new_empty_array(dst_field.data_type());
-                            } else {
-                                let aligned = align_local_relation_struct_names(
-                                    col_arr,
-                                    dst_field.data_type(),
-                                )?;
-                                let one_col_batch = RecordBatch::try_new(
-                                    Arc::clone(&one_col_arrow),
-                                    vec![aligned],
-                                )?;
-                                *col_arr =
-                                    phys_expr.evaluate(&one_col_batch)?.into_array(num_rows)?;
-                            }
-                        }
-                    }
-                }
+            let batches = if batches.is_empty() {
+                vec![]
+            } else {
+                let mut options_opt = None;
                 batches
-                    .iter()
-                    .enumerate()
-                    .map(|(batch_idx, orig_batch)| {
-                        let cols: Vec<ArrayRef> = column_arrays
-                            .iter()
-                            .filter_map(|per_batch| per_batch.get(batch_idx).cloned())
-                            .collect();
-                        let updated_fields: Vec<Arc<Field>> = orig_batch
-                            .schema()
+                    .into_iter()
+                    .map(|batch| {
+                        let source_schema = batch.schema();
+                        let num_rows = batch.num_rows();
+                        let mut cols = Vec::with_capacity(batch.num_columns());
+                        let mut fields = Vec::with_capacity(batch.num_columns());
+                        for (col_idx, (src_field, col_arr)) in source_schema
                             .fields()
                             .iter()
-                            .zip(cols.iter())
-                            .map(|(f, arr)| {
-                                Arc::new(
-                                    f.as_ref()
+                            .zip(batch.columns())
+                            .enumerate()
+                        {
+                            let dst_field = target_schema.fields().get(col_idx);
+                            let spec_field = spec_fields.get(col_idx);
+                            let needs_temporal_cast = match (dst_field, spec_field) {
+                                (Some(dst), Some(sf)) => {
+                                    src_field.data_type() != dst.data_type()
+                                        && !is_variant_storage_field(src_field)
+                                        && !is_variant_storage_field(dst)
+                                        && !matches!(
+                                            sf.data_type,
+                                            spec::DataType::UserDefined { .. }
+                                                | spec::DataType::Variant
+                                                | spec::DataType::Geometry { .. }
+                                                | spec::DataType::Geography { .. }
+                                        )
+                                        && (contains_temporal_or_interval_type(
+                                            src_field.data_type(),
+                                        ) || contains_temporal_or_interval_type(
+                                            dst.data_type(),
+                                        ))
+                                }
+                                _ => false,
+                            };
+                            if let (true, Some(dst)) = (needs_temporal_cast, dst_field) {
+                                let converted = if num_rows == 0 {
+                                    new_empty_array(dst.data_type())
+                                } else {
+                                    let options = match &options_opt {
+                                        Some(opts) => opts,
+                                        None => options_opt
+                                            .insert(Arc::new(self.effective_config_options()?)),
+                                    };
+                                    let target_field =
+                                        Arc::new(dst.as_ref().clone().with_nullable(
+                                            src_field.is_nullable() || dst.is_nullable(),
+                                        ));
+                                    let udf = ContainerTemporalCast::new(
+                                        Arc::clone(&target_field),
+                                        Some(Arc::clone(&self.config.session_timezone)),
+                                        self.config.ansi_mode,
+                                        false,
+                                        false,
+                                    );
+                                    udf.invoke_with_args(ScalarFunctionArgs {
+                                        args: vec![ColumnarValue::Array(Arc::clone(col_arr))],
+                                        arg_fields: vec![Arc::clone(src_field)],
+                                        number_rows: num_rows,
+                                        return_field: target_field,
+                                        config_options: Arc::clone(options),
+                                    })?
+                                    .into_array(num_rows)?
+                                };
+                                fields.push(Arc::new(
+                                    src_field
+                                        .as_ref()
                                         .clone()
-                                        .with_data_type(arr.data_type().clone())
-                                        .with_nullable(f.is_nullable() || arr.null_count() > 0),
-                                )
-                            })
-                            .collect();
+                                        .with_data_type(converted.data_type().clone())
+                                        .with_nullable(
+                                            src_field.is_nullable() || converted.null_count() > 0,
+                                        ),
+                                ));
+                                cols.push(converted);
+                            } else {
+                                fields.push(Arc::clone(src_field));
+                                cols.push(Arc::clone(col_arr));
+                            }
+                        }
                         let interim_schema = Arc::new(Schema::new_with_metadata(
-                            updated_fields,
-                            orig_batch.schema().metadata().clone(),
+                            fields,
+                            source_schema.metadata().clone(),
                         ));
                         let interim = if cols.is_empty() {
                             RecordBatch::try_new_with_options(
                                 interim_schema,
                                 cols,
                                 &datafusion::arrow::record_batch::RecordBatchOptions::new()
-                                    .with_row_count(Some(orig_batch.num_rows())),
+                                    .with_row_count(Some(num_rows)),
                             )?
                         } else {
                             RecordBatch::try_new(interim_schema, cols)?
@@ -279,8 +237,6 @@ impl PlanResolver<'_> {
                         )?)
                     })
                     .collect::<PlanResult<Vec<_>>>()?
-            } else {
-                vec![]
             };
             (target_schema, batches)
         } else if let [batch, ..] = batches.as_slice() {
@@ -498,180 +454,5 @@ fn literal_partition_count(hint_name: &str, expr: &Expr) -> PlanResult<usize> {
         _ => Err(PlanError::analysis(format!(
             "{hint_name} hint partition count must be an integer"
         ))),
-    }
-}
-
-fn rewrite_single_column_ref(expr: Expr, from_name: &str, to_name: &str) -> PlanResult<Expr> {
-    use datafusion_common::Column;
-    use datafusion_common::tree_node::{Transformed, TreeNode};
-    Ok(expr
-        .transform_up(|node| match node {
-            Expr::Column(col) if col.name == from_name => Ok(Transformed::yes(Expr::Column(
-                Column::new_unqualified(to_name),
-            ))),
-            other => Ok(Transformed::no(other)),
-        })?
-        .data)
-}
-
-fn align_local_relation_struct_names(
-    array: &ArrayRef,
-    target_type: &DataType,
-) -> PlanResult<ArrayRef> {
-    match (array.data_type(), target_type) {
-        (DataType::Struct(src_fields), DataType::Struct(dst_fields))
-            if src_fields.len() == dst_fields.len() =>
-        {
-            let Some(struct_arr) = array.as_any().downcast_ref::<StructArray>() else {
-                return Ok(Arc::clone(array));
-            };
-            let mut new_fields = Vec::with_capacity(src_fields.len());
-            let mut new_cols = Vec::with_capacity(src_fields.len());
-            for ((src_f, dst_f), col) in src_fields
-                .iter()
-                .zip(dst_fields.iter())
-                .zip(struct_arr.columns())
-            {
-                let aligned_col = align_local_relation_struct_names(col, dst_f.data_type())?;
-                new_fields.push(Arc::new(
-                    Field::new(
-                        dst_f.name(),
-                        aligned_col.data_type().clone(),
-                        src_f.is_nullable(),
-                    )
-                    .with_metadata(src_f.metadata().clone()),
-                ));
-                new_cols.push(aligned_col);
-            }
-            Ok(Arc::new(StructArray::try_new(
-                new_fields.into(),
-                new_cols,
-                struct_arr.nulls().cloned(),
-            )?))
-        }
-        (DataType::List(src_item), DataType::List(dst_item)) => {
-            let Some(list_arr) = array.as_any().downcast_ref::<ListArray>() else {
-                return Ok(Arc::clone(array));
-            };
-            let aligned_vals =
-                align_local_relation_struct_names(list_arr.values(), dst_item.data_type())?;
-            let new_item = Arc::new(
-                src_item
-                    .as_ref()
-                    .clone()
-                    .with_data_type(aligned_vals.data_type().clone()),
-            );
-            Ok(Arc::new(ListArray::try_new(
-                new_item,
-                list_arr.offsets().clone(),
-                aligned_vals,
-                list_arr.nulls().cloned(),
-            )?))
-        }
-        (DataType::LargeList(src_item), DataType::LargeList(dst_item)) => {
-            let Some(list_arr) = array.as_any().downcast_ref::<LargeListArray>() else {
-                return Ok(Arc::clone(array));
-            };
-            let aligned_vals =
-                align_local_relation_struct_names(list_arr.values(), dst_item.data_type())?;
-            let new_item = Arc::new(
-                src_item
-                    .as_ref()
-                    .clone()
-                    .with_data_type(aligned_vals.data_type().clone()),
-            );
-            Ok(Arc::new(LargeListArray::try_new(
-                new_item,
-                list_arr.offsets().clone(),
-                aligned_vals,
-                list_arr.nulls().cloned(),
-            )?))
-        }
-        (DataType::FixedSizeList(src_item, size), DataType::FixedSizeList(dst_item, _)) => {
-            let Some(list_arr) = array.as_any().downcast_ref::<FixedSizeListArray>() else {
-                return Ok(Arc::clone(array));
-            };
-            let aligned_vals =
-                align_local_relation_struct_names(list_arr.values(), dst_item.data_type())?;
-            let new_item = Arc::new(
-                src_item
-                    .as_ref()
-                    .clone()
-                    .with_data_type(aligned_vals.data_type().clone()),
-            );
-            Ok(Arc::new(FixedSizeListArray::try_new(
-                new_item,
-                *size,
-                aligned_vals,
-                list_arr.nulls().cloned(),
-            )?))
-        }
-        (DataType::ListView(src_item), DataType::ListView(dst_item)) => {
-            let Some(list_arr) = array.as_any().downcast_ref::<GenericListViewArray<i32>>() else {
-                return Ok(Arc::clone(array));
-            };
-            let aligned_vals =
-                align_local_relation_struct_names(list_arr.values(), dst_item.data_type())?;
-            let new_item = Arc::new(
-                src_item
-                    .as_ref()
-                    .clone()
-                    .with_data_type(aligned_vals.data_type().clone()),
-            );
-            Ok(Arc::new(GenericListViewArray::<i32>::try_new(
-                new_item,
-                list_arr.offsets().clone(),
-                list_arr.sizes().clone(),
-                aligned_vals,
-                list_arr.nulls().cloned(),
-            )?))
-        }
-        (DataType::LargeListView(src_item), DataType::LargeListView(dst_item)) => {
-            let Some(list_arr) = array.as_any().downcast_ref::<GenericListViewArray<i64>>() else {
-                return Ok(Arc::clone(array));
-            };
-            let aligned_vals =
-                align_local_relation_struct_names(list_arr.values(), dst_item.data_type())?;
-            let new_item = Arc::new(
-                src_item
-                    .as_ref()
-                    .clone()
-                    .with_data_type(aligned_vals.data_type().clone()),
-            );
-            Ok(Arc::new(GenericListViewArray::<i64>::try_new(
-                new_item,
-                list_arr.offsets().clone(),
-                list_arr.sizes().clone(),
-                aligned_vals,
-                list_arr.nulls().cloned(),
-            )?))
-        }
-        (DataType::Map(src_entries, sorted), DataType::Map(dst_entries, _)) => {
-            let Some(map_arr) = array.as_any().downcast_ref::<MapArray>() else {
-                return Ok(Arc::clone(array));
-            };
-            let aligned_entries = align_local_relation_struct_names(
-                &(Arc::new(map_arr.entries().clone()) as ArrayRef),
-                dst_entries.data_type(),
-            )?;
-            let Some(entries_struct) = aligned_entries.as_any().downcast_ref::<StructArray>()
-            else {
-                return Ok(Arc::clone(array));
-            };
-            let new_entries_field = Arc::new(
-                src_entries
-                    .as_ref()
-                    .clone()
-                    .with_data_type(entries_struct.data_type().clone()),
-            );
-            Ok(Arc::new(MapArray::try_new(
-                new_entries_field,
-                map_arr.offsets().clone(),
-                entries_struct.clone(),
-                map_arr.nulls().cloned(),
-                *sorted,
-            )?))
-        }
-        _ => Ok(Arc::clone(array)),
     }
 }

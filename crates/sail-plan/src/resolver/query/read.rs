@@ -878,12 +878,24 @@ impl PlanResolver<'_> {
                     .await
             } else {
                 let schema = Arc::new(DFSchema::empty());
-                let arguments = self
-                    .resolve_expressions(arguments, &schema, state)
-                    .await?
-                    .into_iter()
-                    .map(|arg| self.analyze_standalone_expr(arg, &schema))
-                    .collect::<PlanResult<Vec<_>>>()?;
+                let raw_arguments = self.resolve_expressions(arguments, &schema, state).await?;
+                let mut options = None;
+                let mut arguments = Vec::with_capacity(raw_arguments.len());
+                for arg in raw_arguments {
+                    if matches!(arg, Expr::Literal(..)) || arg.is_volatile() {
+                        arguments.push(arg);
+                    } else {
+                        let opts = match &options {
+                            Some(opts) => opts,
+                            None => options.insert(Arc::new(self.effective_config_options()?)),
+                        };
+                        let folded =
+                            Self::evaluate_constant_expr_with_options(opts, &schema, arg.clone())
+                                .map(|scalar| Expr::Literal(scalar, None))
+                                .unwrap_or(arg);
+                        arguments.push(folded);
+                    }
+                }
                 let table_function = match self.ctx.table_function(&canonical_function_name) {
                     Ok(f) => f,
                     _ => match get_built_in_table_function(&canonical_function_name) {
@@ -895,7 +907,7 @@ impl PlanResolver<'_> {
                         }
                     },
                 };
-                let session_state = self.effective_session_state()?;
+                let session_state = self.ctx.state();
                 let table_provider = table_function.create_table_provider_with_args(
                     TableFunctionArgs::new(&arguments, &session_state),
                 )?;

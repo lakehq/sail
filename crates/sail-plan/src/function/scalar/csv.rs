@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use datafusion_expr::{Expr, ScalarUDF, expr};
+use datafusion_expr::{Expr, ScalarUDF};
 use sail_function::scalar::csv::SchemaOfCsv;
 use sail_function::scalar::csv::from_csv::FromCSV;
 use sail_function::scalar::csv::to_csv::ToCsv;
 
-use crate::config::DefaultTimestampType;
 use crate::error::PlanResult;
 use crate::function::common::{ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput};
 
@@ -15,31 +14,21 @@ fn from_csv(
         function_context,
     }: ScalarFunctionInput,
 ) -> PlanResult<Expr> {
-    let tz = function_context.plan_config.session_timezone.clone();
-    let timestamp_ntz = matches!(
-        function_context.plan_config.default_timestamp_type,
-        DefaultTimestampType::TimestampNtz
-    );
-    // Try to constant-fold the schema argument (index 1) if it's not already a literal.
-    // This handles cases like `from_csv(col, schema_of_csv(value))` where the schema
-    // is a constant expression that can be evaluated at planning time.
-    if let Some(schema_arg) = arguments.get_mut(1)
-        && !matches!(schema_arg, expr::Expr::Literal(_, _))
-        && let Ok(scalar) = function_context.evaluate_constant(schema_arg.clone())
-    {
-        *schema_arg = expr::Expr::Literal(scalar, None);
+    let config = &function_context.plan_config;
+    if let Some(schema_arg) = arguments.get_mut(1) {
+        function_context.fold_literal_arg(schema_arg);
     }
-    let udf = ScalarUDF::from(FromCSV::new(tz).with_timestamp_ntz(timestamp_ntz));
+    let udf = ScalarUDF::from(
+        FromCSV::new(config.session_timezone.clone()).with_timestamp_ntz(config.is_timestamp_ntz()),
+    );
     Ok(udf.call(arguments))
 }
 
 fn schema_of_csv(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let config = &input.function_context.plan_config;
-    let timestamp_ntz = matches!(
-        config.default_timestamp_type,
-        DefaultTimestampType::TimestampNtz
+    let udf = ScalarUDF::from(
+        SchemaOfCsv::new()
+            .with_timestamp_ntz(input.function_context.plan_config.is_timestamp_ntz()),
     );
-    let udf = ScalarUDF::from(SchemaOfCsv::new().with_timestamp_ntz(timestamp_ntz));
     Ok(udf.call(input.arguments))
 }
 

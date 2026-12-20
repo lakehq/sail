@@ -11,6 +11,7 @@ use datafusion_expr::{
 };
 use datafusion_spark::function::math::expr_fn as math_fn;
 use half::f16;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
@@ -52,10 +53,38 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
-use crate::function::datetime_utils::{
-    add_interval_in_session_timezone, is_interval, session_timestamp_interval_arithmetic,
-    with_timestamp_ntz_coercion,
-};
+
+fn is_interval(data_type: &DataType) -> bool {
+    matches!(
+        unwrap_dictionary_and_ree(data_type),
+        DataType::Duration(_) | DataType::Interval(_)
+    )
+}
+
+fn timestamp_add_interval_udf(
+    timestamp: Expr,
+    interval: Expr,
+    is_sub: bool,
+    is_try: bool,
+    is_ltz: bool,
+    session_timezone: &Arc<str>,
+    ansi_mode: bool,
+) -> Expr {
+    let zone = if is_ltz {
+        session_timezone.as_ref()
+    } else {
+        "UTC"
+    };
+    let tz_opt = is_ltz.then(|| Arc::clone(session_timezone));
+    let udf = if is_try {
+        TimestampAddInterval::try_variant().with_timezone(tz_opt)
+    } else {
+        TimestampAddInterval::new()
+            .with_ansi_mode(ansi_mode)
+            .with_timezone(tz_opt)
+    };
+    ScalarUDF::from(udf).call(vec![timestamp, interval, lit(zone), lit(is_sub)])
+}
 
 fn unwrap_encoded_expr(expr: Expr, outer: &DataType, raw: &DataType) -> Expr {
     if outer == raw {
@@ -100,19 +129,15 @@ fn add_interval_to_string(
     .with_null_on_overflow(is_try);
     let timestamp = ScalarUDF::from(ts_udf).call(vec![string]);
     let interval = unwrap_encoded_expr(interval, interval_outer, interval_raw);
-    let shifted = if is_try {
-        ScalarUDF::from(
-            TimestampAddInterval::try_variant().with_timezone(Some(Arc::clone(&session_timezone))),
-        )
-        .call(vec![
-            timestamp,
-            interval,
-            lit(session_timezone.as_ref()),
-            lit(is_sub),
-        ])
-    } else {
-        add_interval_in_session_timezone(timestamp, interval, is_sub, &session_timezone, ansi_mode)
-    };
+    let shifted = timestamp_add_interval_udf(
+        timestamp,
+        interval,
+        is_sub,
+        is_try,
+        true,
+        &session_timezone,
+        ansi_mode,
+    );
     match unwrap_dictionary_and_ree(string_type) {
         DataType::Utf8 => Ok(
             ScalarUDF::from(ToUtf8::new().with_timezone(Some(session_timezone)))
@@ -251,33 +276,20 @@ fn resolve_temporal_add_sub(
         } else {
             (iv_e.clone(), iv_outer.clone(), iv_raw.clone())
         };
-        if !is_try {
-            let op = if is_sub {
-                Operator::Minus
-            } else {
-                Operator::Plus
-            };
-            if let Some(expr) = session_timestamp_interval_arithmetic(
-                ts_e,
-                ts_outer,
-                op,
-                &iv_coerced_e,
-                &iv_coerced_outer,
-                session_tz,
-                spark_tz,
-                ansi_mode,
-            ) {
-                return Ok(Some(expr));
-            }
-            if unit == TimeUnit::Microsecond
-                && ts_outer == unwrap_dictionary_and_ree(ts_outer)
-                && iv_coerced_outer == iv_coerced_raw
-                && matches!(
-                    iv_coerced_raw,
-                    DataType::Duration(TimeUnit::Microsecond)
-                        | DataType::Interval(IntervalUnit::YearMonth | IntervalUnit::MonthDayNano)
-                )
-            {
+        let is_ltz = tz.is_some();
+        let ts_raw = unwrap_dictionary_and_ree(ts_outer);
+        let has_encoded_wrapper = ts_outer != ts_raw || iv_coerced_outer != iv_coerced_raw;
+        let arrow_native_iv = matches!(
+            iv_coerced_raw,
+            DataType::Duration(TimeUnit::Microsecond)
+                | DataType::Interval(IntervalUnit::YearMonth | IntervalUnit::MonthDayNano)
+        );
+        if !is_try && !has_encoded_wrapper && unit == TimeUnit::Microsecond && arrow_native_iv {
+            let direct_arrow_ok = !is_ltz
+                || spark_tz.is_fixed_zero_offset()
+                || (matches!(spark_tz, SparkTimeZone::FixedOffset(_))
+                    && matches!(iv_coerced_raw, DataType::Duration(TimeUnit::Microsecond)));
+            if direct_arrow_ok {
                 if iv_raw.is_null() {
                     return Ok(Some(if is_sub {
                         ts_e.clone() - iv_coerced_e
@@ -288,9 +300,6 @@ fn resolve_temporal_add_sub(
                 return Ok(None);
             }
         }
-        let is_ltz = tz.is_some();
-        let ts_raw = unwrap_dictionary_and_ree(ts_outer);
-        let ts_unwrapped = unwrap_encoded_expr(ts_e.clone(), ts_outer, ts_raw);
         let target_unit = if unit == TimeUnit::Nanosecond
             || matches!(iv_coerced_raw, DataType::Duration(TimeUnit::Nanosecond))
         {
@@ -298,6 +307,7 @@ fn resolve_temporal_add_sub(
         } else {
             TimeUnit::Microsecond
         };
+        let ts_unwrapped = unwrap_encoded_expr(ts_e.clone(), ts_outer, ts_raw);
         let target_ts_type = DataType::Timestamp(target_unit, is_ltz.then(|| Arc::from("UTC")));
         let timestamp = if ts_raw == &target_ts_type {
             ts_unwrapped
@@ -305,21 +315,22 @@ fn resolve_temporal_add_sub(
             cast(ts_unwrapped, target_ts_type)
         };
         let interval = unwrap_encoded_expr(iv_coerced_e, &iv_coerced_outer, &iv_coerced_raw);
-        let zone = if is_ltz { session_tz.as_ref() } else { "UTC" };
-        let tz_opt = is_ltz.then(|| Arc::clone(session_tz));
-        let udf = if is_try {
-            TimestampAddInterval::try_variant().with_timezone(tz_opt)
-        } else {
-            TimestampAddInterval::new()
-                .with_ansi_mode(ansi_mode)
-                .with_timezone(tz_opt)
-        };
-        return Ok(Some(ScalarUDF::from(udf).call(vec![
-            timestamp,
-            interval,
-            lit(zone),
-            lit(is_sub),
-        ])));
+        // A sub-day day-time interval literal only shifts the instant.
+        if !is_try
+            && is_ltz
+            && target_unit == TimeUnit::Microsecond
+            && let Expr::Literal(ScalarValue::DurationMicrosecond(Some(micros)), _) = &interval
+            && micros.unsigned_abs() < 86_400_000_000
+        {
+            return Ok(Some(if is_sub {
+                timestamp - interval
+            } else {
+                timestamp + interval
+            }));
+        }
+        return Ok(Some(timestamp_add_interval_udf(
+            timestamp, interval, is_sub, is_try, is_ltz, session_tz, ansi_mode,
+        )));
     }
 
     // 2. DATE +/- Interval | Duration (and commuted Interval | Duration + DATE, or DATE + NULL)
@@ -708,13 +719,37 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
 /// If there is a discrepancy in parity, check the link below and adjust Sail's logic accordingly:
 ///   https://github.com/apache/datafusion/blob/a28f2834c6969a0c0eb26165031f8baa1e1156a5/datafusion/expr-common/src/type_coercion/binary.rs#L194
 fn spark_multiply(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let (left, right) = input.arguments.two()?;
-    Ok(left * right)
-}
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
 
-fn spark_try_multiply(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let (left, right) = input.arguments.two()?;
-    Ok(ScalarUDF::from(TryMult::new()).call(vec![left, right]))
+    let (left, right) = arguments.two()?;
+    let (left_type, right_type) = (
+        left.get_type(function_context.schema),
+        right.get_type(function_context.schema),
+    );
+    Ok(match (left_type, right_type) {
+        // TODO: Casting DataType::Interval(_) to DataType::Int64 is not supported yet.
+        //  Seems to be a bug in DataFusion.
+        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => {
+            // Match duration because we cast Spark's DayTime interval to Duration.
+            cast(
+                cast(left, DataType::Int64) * right,
+                DataType::Duration(TimeUnit::Microsecond),
+            )
+        }
+        (Ok(_), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
+            // Match duration because we cast Spark's DayTime interval to Duration.
+            cast(
+                left * cast(right, DataType::Int64),
+                DataType::Duration(TimeUnit::Microsecond),
+            )
+        }
+        // TODO: In case getting the type fails, we don't want to fail the query.
+        //  Future work is needed here, ideally we create something like `Operator::SparkMultiply`.
+        (Ok(_), Ok(_)) | (Err(_), _) | (_, Err(_)) => left * right,
+    })
 }
 
 /// Check if an expression represents a zero literal value.
@@ -844,16 +879,23 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
     );
 
     let div_expr = match (&dividend_type, &divisor_type) {
+        // TODO: Casting DataType::Interval(_) to DataType::Int64 is not supported yet.
+        //  Seems to be a bug in DataFusion.
         // TODO: Cast the precision and scale that matches the Spark's behavior after the division.
         //  See `test_divide` in python/pysail/tests/spark/test_math.py
-        (Ok(DataType::Decimal32(_, _)), Ok(_))
-        | (Ok(_), Ok(DataType::Decimal32(_, _)))
-        | (Ok(DataType::Decimal64(_, _)), Ok(_))
-        | (Ok(_), Ok(DataType::Decimal64(_, _)))
-        | (Ok(DataType::Decimal128(_, _)), Ok(_))
+        (Ok(DataType::Decimal128(_, _)), Ok(_))
         | (Ok(_), Ok(DataType::Decimal128(_, _)))
         | (Ok(DataType::Decimal256(_, _)), Ok(_))
-        | (Ok(_), Ok(DataType::Decimal256(_, _))) => dividend / divisor,
+        | (Ok(_), Ok(DataType::Decimal256(_, _)))
+        | (Ok(DataType::Interval(IntervalUnit::YearMonth)), Ok(_))
+        | (Ok(DataType::Interval(IntervalUnit::DayTime)), Ok(_)) => dividend / divisor,
+        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => {
+            // Match duration because we cast Spark's DayTime interval to Duration.
+            cast(
+                cast(dividend, DataType::Int64) / divisor,
+                DataType::Duration(TimeUnit::Microsecond),
+            )
+        }
         (Ok(_), Ok(_)) => cast(dividend, DataType::Float64) / cast(divisor, DataType::Float64),
         // TODO: In case getting the type fails, we don't want to fail the query.
         //  Future work is needed here, ideally we create something like `Operator::SparkDivide`.
@@ -861,11 +903,6 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
     };
 
     Ok(div_expr)
-}
-
-fn spark_try_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let (dividend, divisor) = input.arguments.two()?;
-    Ok(ScalarUDF::from(TryDiv::new()).call(vec![dividend, divisor]))
 }
 
 /// Returns the integral part of the division of dividend by divisor.
@@ -1255,16 +1292,10 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("expm1", F::unary(math_fn::expm1)),
         ("factorial", F::unary(expr_fn::factorial)),
         ("floor", F::custom(|arg| ceil_floor(arg, "floor"))),
-        (
-            "greatest",
-            F::custom(with_timestamp_ntz_coercion(expr_fn::greatest)),
-        ),
+        ("greatest", F::var_arg(expr_fn::greatest)),
         ("hex", F::unary(math_fn::hex)),
         ("hypot", F::binary(hypot)),
-        (
-            "least",
-            F::custom(with_timestamp_ntz_coercion(expr_fn::least)),
-        ),
+        ("least", F::var_arg(expr_fn::least)),
         ("ln", F::unary(double(ln))),
         ("log", F::binary(double2(log))),
         ("log10", F::unary(double(log10))),
@@ -1296,8 +1327,8 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
             "try_add",
             F::custom(|input| try_interval_arithmetic(input, false)),
         ),
-        ("try_divide", F::custom(spark_try_divide)),
-        ("try_multiply", F::custom(spark_try_multiply)),
+        ("try_divide", F::udf(TryDiv::new())),
+        ("try_multiply", F::udf(TryMult::new())),
         ("try_mod", F::udf(TryMod::new())),
         (
             "try_subtract",

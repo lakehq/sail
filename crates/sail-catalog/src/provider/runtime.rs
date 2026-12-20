@@ -4,6 +4,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::runtime::HandleExt;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
@@ -191,19 +192,39 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+        self.create_table_with_credentials_in_time_zone(
+            database,
+            table,
+            options,
+            SparkTimeZone::FixedOffset(0),
+        )
+        .await
+    }
+
+    async fn create_table_with_credentials_in_time_zone(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+        session_tz: SparkTimeZone,
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         let database = database.clone();
         let table = table.to_string();
         if options.mode.is_replace() {
             self.run_commit(move |inner| async move {
                 inner
-                    .create_table_with_credentials(&database, &table, options)
+                    .create_table_with_credentials_in_time_zone(
+                        &database, &table, options, session_tz,
+                    )
                     .await
             })
             .await
         } else {
             self.run_write("create_table_with_credentials", move |inner| async move {
                 inner
-                    .create_table_with_credentials(&database, &table, options)
+                    .create_table_with_credentials_in_time_zone(
+                        &database, &table, options, session_tz,
+                    )
                     .await
             })
             .await
@@ -265,11 +286,27 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         table: &str,
         options: StageTableOptions,
     ) -> CatalogResult<Option<StagedTableReplacement>> {
+        self.stage_table_replacement_in_time_zone(
+            database,
+            table,
+            options,
+            SparkTimeZone::FixedOffset(0),
+        )
+        .await
+    }
+
+    async fn stage_table_replacement_in_time_zone(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: StageTableOptions,
+        session_tz: SparkTimeZone,
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         let database = database.clone();
         let table = table.to_string();
         self.run_write("stage_table_replacement", move |inner| async move {
             inner
-                .stage_table_replacement(&database, &table, options)
+                .stage_table_replacement_in_time_zone(&database, &table, options, session_tz)
                 .await
         })
         .await
@@ -576,10 +613,23 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
+        self.alter_table_in_time_zone(database, table, options, SparkTimeZone::FixedOffset(0))
+            .await
+    }
+
+    async fn alter_table_in_time_zone(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: AlterTableOptions,
+        session_tz: SparkTimeZone,
+    ) -> CatalogResult<()> {
         let database = database.clone();
         let table = table.to_string();
         self.run_write("alter_table", move |inner| async move {
-            inner.alter_table(&database, &table, options).await
+            inner
+                .alter_table_in_time_zone(&database, &table, options, session_tz)
+                .await
         })
         .await
     }

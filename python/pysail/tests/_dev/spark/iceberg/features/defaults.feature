@@ -88,3 +88,71 @@ Feature: Iceberg initial and write defaults
       | id | value |
       | 1  | NULL  |
       | 2  | NULL  |
+
+  Scenario: ALTER COLUMN SET DEFAULT resolves TIMESTAMP defaults in active session time zone
+    Given config spark.sql.session.timeZone = America/New_York
+    Given variable location for temporary directory iceberg_tz_defaults
+    Given final statement
+      """
+      DROP TABLE IF EXISTS iceberg_tz_defaults
+      """
+    Given statement template
+      """
+      CREATE TABLE iceberg_tz_defaults (
+        id BIGINT,
+        ts_winter TIMESTAMP,
+        ts_summer TIMESTAMP,
+        ts_explicit TIMESTAMP,
+        ts_str TIMESTAMP,
+        ts_ntz TIMESTAMP_NTZ
+      ) USING iceberg
+      LOCATION {{ location.uri }} TBLPROPERTIES ('format-version' = '3')
+      """
+    Given statement
+      """
+      ALTER TABLE iceberg_tz_defaults ALTER COLUMN ts_winter SET DEFAULT TIMESTAMP '2026-01-15 10:00:00'
+      """
+    Given statement
+      """
+      ALTER TABLE iceberg_tz_defaults ALTER COLUMN ts_summer SET DEFAULT TIMESTAMP '2026-07-15 10:00:00'
+      """
+    Given statement
+      """
+      ALTER TABLE iceberg_tz_defaults ALTER COLUMN ts_explicit SET DEFAULT TIMESTAMP '2026-01-15 10:00:00+02:00'
+      """
+    Given statement
+      """
+      ALTER TABLE iceberg_tz_defaults ALTER COLUMN ts_str SET DEFAULT '2026-01-15 10:00:00'
+      """
+    Given statement
+      """
+      ALTER TABLE iceberg_tz_defaults ALTER COLUMN ts_ntz SET DEFAULT TIMESTAMP_NTZ '2026-01-15 10:00:00'
+      """
+    Given statement
+      """
+      SET TIME ZONE 'UTC'
+      """
+    Given statement
+      """
+      INSERT INTO iceberg_tz_defaults (id) VALUES (1L)
+      """
+    Given statement
+      """
+      INSERT INTO iceberg_tz_defaults VALUES (2L, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT)
+      """
+    When query
+      """
+      SELECT
+        id,
+        CAST(ts_winter AS STRING) AS ts_winter,
+        CAST(ts_summer AS STRING) AS ts_summer,
+        CAST(ts_explicit AS STRING) AS ts_explicit,
+        CAST(ts_str AS STRING) AS ts_str,
+        CAST(ts_ntz AS STRING) AS ts_ntz
+      FROM iceberg_tz_defaults
+      ORDER BY id
+      """
+    Then query result ordered
+      | id | ts_winter           | ts_summer           | ts_explicit         | ts_str              | ts_ntz              |
+      | 1  | 2026-01-15 15:00:00 | 2026-07-15 14:00:00 | 2026-01-15 08:00:00 | 2026-01-15 15:00:00 | 2026-01-15 10:00:00 |
+      | 2  | 2026-01-15 15:00:00 | 2026-07-15 14:00:00 | 2026-01-15 08:00:00 | 2026-01-15 15:00:00 | 2026-01-15 10:00:00 |

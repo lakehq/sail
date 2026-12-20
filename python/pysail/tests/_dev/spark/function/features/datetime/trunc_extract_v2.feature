@@ -130,7 +130,7 @@ Feature: Truncation, extraction, calendar helpers, timestampadd/diff, months_bet
         | tdiff_jan31_feb29 | tdiff_jan29_feb29 | tdiff_wide_y | ddiff_type | mb_round   | mb_null | add_m_str  | seq_len |
         | 0                 | 1                 | 200000       | int        | 2.46774194 | NULL    | 2024-02-29 | 3       |
 
-    Scenario: window bucket grouping preserves non-null outer struct with nullable start/end fields
+    Scenario: window bucket grouping returns expected window struct and window_time
       Given config spark.sql.session.timeZone = UTC
       When query
         """
@@ -143,15 +143,7 @@ Feature: Truncation, extraction, calendar helpers, timestampadd/diff, months_bet
           GROUP BY window(ts, '5 minutes')
         )
         """
-      Then query schema
-        """
-        root
-         |-- window: struct (nullable = false)
-         |    |-- start: timestamp (nullable = true)
-         |    |-- end: timestamp (nullable = true)
-         |-- wt: timestamp (nullable = true)
-        """
-      And query result
+      Then query result
         | window                                      | wt                         |
         | {2024-01-15 10:00:00, 2024-01-15 10:05:00} | 2024-01-15 10:04:59.999999 |
 

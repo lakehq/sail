@@ -14,6 +14,7 @@ use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
 use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_compact::ArrayCompact;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
@@ -25,18 +26,15 @@ use sail_function::scalar::array::sequence::{Sequence, SequenceLazy};
 use sail_function::scalar::array::shuffle::Shuffle;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::datetime::date::Date;
+use sail_function::scalar::datetime::lower_cast::cast_timestamp_tz_and_unit;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::string::btrim::BTrimFunc;
-use sail_logical_plan::session_timestamp::cast_timestamp_tz_and_unit;
 use sail_python_udf::udf::expr_contains_python_udf;
 
 use super::lambda::lambda_with_fresh_parameter;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
-use crate::function::datetime_utils::{
-    coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_arrays, with_timestamp_ntz_coercion,
-};
 
 fn array_repeat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
@@ -141,15 +139,9 @@ fn sort_array(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 fn array_append(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
     let (array, element) = input.arguments.two()?;
-    let (array, element) = coerce_timestamp_ntz_array_element(
-        array,
-        element,
-        schema,
-        &input.function_context.plan_config.session_timezone,
-    )?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
+    let output_type = array_update_output_type(&array_input, &element, schema)?;
     let appended = expr_fn::array_append(array_input, element);
-    let output_type = with_list_value_nullability(&appended.get_type(schema.as_ref())?, true);
     let appended = cast(appended, output_type);
     Ok(when(array.clone().is_not_null(), appended).end()?)
 }
@@ -157,12 +149,6 @@ fn array_append(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 fn array_prepend(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
     let (array, element) = input.arguments.two()?;
-    let (array, element) = coerce_timestamp_ntz_array_element(
-        array,
-        element,
-        schema,
-        &input.function_context.plan_config.session_timezone,
-    )?;
     let array = cast_list_value_nullability(array, schema, true)?;
     Ok(when(
         array.clone().is_not_null(),
@@ -189,12 +175,6 @@ fn array_contains_all(array: expr::Expr, element: expr::Expr) -> expr::Expr {
 fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
     let (array, position, value) = input.arguments.three()?;
-    let (array, value) = coerce_timestamp_ntz_array_element(
-        array,
-        value,
-        schema,
-        &input.function_context.plan_config.session_timezone,
-    )?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let output_type = array_update_output_type(&array_input, &value, schema)?;
     let array_input = cast(array_input, output_type.clone());
@@ -275,15 +255,10 @@ fn arrays_overlap(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     } = input;
 
     let (left, right) = arguments.two()?;
-    let (left, right) = coerce_timestamp_ntz_arrays(
-        left,
-        right,
-        function_context.schema,
-        &function_context.plan_config.session_timezone,
-    )?;
-
-    let nullable_array_type =
-        with_list_value_nullability(&left.get_type(function_context.schema.as_ref())?, true);
+    let left_type = left.get_type(function_context.schema.as_ref())?;
+    let right_type = right.get_type(function_context.schema.as_ref())?;
+    let common_type = comparison_coercion(&left_type, &right_type).unwrap_or(left_type);
+    let nullable_array_type = with_list_value_nullability(&common_type, true);
     let left = cast(left, nullable_array_type.clone());
     let right = cast(right, nullable_array_type.clone());
     let same_type_null_only_array = cast(
@@ -391,20 +366,13 @@ fn sequence_cast(
                 .with_target_unit(*to_unit),
         )
         .call(vec![argument]),
-        (DataType::Timestamp(from_unit, None), DataType::Timestamp(to_unit, Some(_))) => {
+        (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_))) => {
             let unpacked = if source_type == source_raw {
                 argument
             } else {
                 cast(argument, source_raw.clone())
             };
-            cast_timestamp_tz_and_unit(
-                unpacked,
-                *from_unit,
-                *to_unit,
-                true,
-                session_timezone,
-                false,
-            )
+            cast_timestamp_tz_and_unit(unpacked, source_raw, target_type, session_timezone)
         }
         _ => cast(argument, target_type.clone()),
     })
@@ -481,10 +449,48 @@ fn array_update_output_type(
     schema: &datafusion_common::DFSchemaRef,
 ) -> PlanResult<DataType> {
     let updated = expr_fn::array_append(array.clone(), element.clone());
-    Ok(with_list_value_nullability(
-        &updated.get_type(schema.as_ref())?,
-        true,
-    ))
+    let array_type = updated.get_type(schema.as_ref())?;
+    let element_type = element.get_type(schema.as_ref())?;
+    let coerced = match &array_type {
+        DataType::List(field) => {
+            let common = comparison_coercion(field.data_type(), &element_type)
+                .unwrap_or_else(|| field.data_type().clone());
+            DataType::List(Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(common)
+                    .with_nullable(true),
+            ))
+        }
+        DataType::LargeList(field) => {
+            let common = comparison_coercion(field.data_type(), &element_type)
+                .unwrap_or_else(|| field.data_type().clone());
+            DataType::LargeList(Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(common)
+                    .with_nullable(true),
+            ))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let common = comparison_coercion(field.data_type(), &element_type)
+                .unwrap_or_else(|| field.data_type().clone());
+            DataType::FixedSizeList(
+                Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(common)
+                        .with_nullable(true),
+                ),
+                *size,
+            )
+        }
+        other => other.clone(),
+    };
+    Ok(coerced)
 }
 
 fn cast_list_value_nullability(
@@ -547,106 +553,31 @@ fn make_nullable_array_type(data_type: &DataType) -> DataType {
     }
 }
 
-/// A function of an array and an element, which are cast to their common type when they mix
-/// TIMESTAMP_NTZ and TIMESTAMP values.
-fn with_array_element_timestamp_ntz_coercion<F>(
-    f: F,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static
-where
-    F: Fn(expr::Expr, expr::Expr) -> PlanResult<expr::Expr> + Send + Sync + 'static,
-{
-    move |input| {
-        let (array, element) = input.arguments.two()?;
-        let (array, element) = coerce_timestamp_ntz_array_element(
-            array,
-            element,
-            input.function_context.schema,
-            &input.function_context.plan_config.session_timezone,
-        )?;
-        f(array, element)
-    }
-}
-
-/// A function of two arrays, which are cast to their common type when their elements mix
-/// TIMESTAMP_NTZ and TIMESTAMP values.
-fn with_arrays_timestamp_ntz_coercion<F>(
-    f: F,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static
-where
-    F: Fn(expr::Expr, expr::Expr) -> PlanResult<expr::Expr> + Send + Sync + 'static,
-{
-    move |input| {
-        let (left, right) = input.arguments.two()?;
-        let (left, right) = coerce_timestamp_ntz_arrays(
-            left,
-            right,
-            input.function_context.schema,
-            &input.function_context.plan_config.session_timezone,
-        )?;
-        f(left, right)
-    }
-}
-
 pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
-        (
-            "array",
-            F::custom(with_timestamp_ntz_coercion(|arguments| {
-                ScalarUDF::from(ArrayFromValues::new()).call(arguments)
-            })),
-        ),
+        ("array", F::udf(ArrayFromValues::new())),
         ("array_append", F::custom(array_append)),
         ("array_compact", F::unary(array_compact)),
-        (
-            "array_contains",
-            F::custom(with_array_element_timestamp_ntz_coercion(array_contains)),
-        ),
+        ("array_contains", F::binary(array_contains)),
         ("array_contains_all", F::binary(array_contains_all)),
         ("array_distinct", F::unary(expr_fn::array_distinct)),
-        (
-            "array_except",
-            F::custom(with_arrays_timestamp_ntz_coercion(|left, right| {
-                Ok(expr_fn::array_except(left, right))
-            })),
-        ),
+        ("array_except", F::binary(expr_fn::array_except)),
         ("array_insert", F::custom(array_insert)),
-        (
-            "array_intersect",
-            F::custom(with_arrays_timestamp_ntz_coercion(|left, right| {
-                Ok(ScalarUDF::from(ArrayIntersect::new()).call(vec![left, right]))
-            })),
-        ),
+        ("array_intersect", F::udf(ArrayIntersect::new())),
         ("array_join", F::udf(ArrayToString::new())),
         ("array_max", F::udf(ArrayMax::new())),
         ("array_min", F::udf(ArrayMin::new())),
-        (
-            "array_position",
-            F::custom(with_array_element_timestamp_ntz_coercion(
-                |array, element| {
-                    Ok(ScalarUDF::from(ArrayPosition::new()).call(vec![array, element]))
-                },
-            )),
-        ),
+        ("array_position", F::udf(ArrayPosition::new())),
         ("array_prepend", F::custom(array_prepend)),
-        (
-            "array_remove",
-            F::custom(with_array_element_timestamp_ntz_coercion(
-                |array, element| Ok(expr_fn::array_remove_all(array, element)),
-            )),
-        ),
+        ("array_remove", F::binary(expr_fn::array_remove_all)),
         ("array_repeat", F::custom(array_repeat)),
         (
             "array_size",
             F::unary(|array| cast(expr_fn::array_length(array), DataType::Int32)),
         ),
-        (
-            "array_union",
-            F::custom(with_arrays_timestamp_ntz_coercion(|left, right| {
-                Ok(expr_fn::array_union(left, right))
-            })),
-        ),
+        ("array_union", F::binary(expr_fn::array_union)),
         ("arrays_overlap", F::custom(arrays_overlap)),
         ("arrays_zip", F::custom(arrays_zip)),
         ("flatten", F::custom(flatten)),

@@ -150,6 +150,7 @@ impl PlanResolver<'_> {
                 // Extract literal values from argument expressions.
                 // Each projection is wrapped in an Alias after `rewrite_named_expressions`,
                 // so we need to unwrap the alias to get the inner expression.
+                let mut config_options = None;
                 let arg_literals: Vec<Option<ScalarValue>> = projections[passthrough_columns..]
                     .iter()
                     .map(|e| {
@@ -157,11 +158,26 @@ impl PlanResolver<'_> {
                             Expr::Alias(alias) => alias.expr.as_ref(),
                             other => other,
                         };
+                        if let Expr::Literal(scalar, _) = inner {
+                            return Some(scalar.clone());
+                        }
                         if inner.is_volatile() {
                             return None;
                         }
-                        self.evaluate_constant_expr(inner.clone(), plan.schema())
-                            .ok()
+                        let options = match &config_options {
+                            Some(options) => Arc::clone(options),
+                            None => {
+                                let built = Arc::new(self.effective_config_options().ok()?);
+                                config_options = Some(Arc::clone(&built));
+                                built
+                            }
+                        };
+                        Self::evaluate_constant_expr_with_options(
+                            &options,
+                            plan.schema(),
+                            inner.clone(),
+                        )
+                        .ok()
                     })
                     .collect();
                 PySparkUdtfPayload::analyze(

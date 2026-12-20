@@ -7668,14 +7668,12 @@ name = "sail-logical-optimizer"
 version = "0.8.0"
 dependencies = [
  "arrow",
- "chrono",
  "datafusion",
  "datafusion-common",
  "datafusion-expr",
  "datafusion-spark",
  "insta",
  "itertools 0.15.0",
- "recursive",
  "sail-common",
  "sail-common-datafusion",
  "sail-data-source",
@@ -7695,7 +7693,6 @@ dependencies = [
  "educe",
  "html-escape",
  "log",
- "recursive",
  "sail-common",
  "sail-common-datafusion",
  "sail-function",

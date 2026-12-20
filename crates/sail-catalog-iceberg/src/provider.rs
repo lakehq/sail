@@ -23,6 +23,7 @@ use sail_catalog::provider::{
     RegisteredIcebergSnapshot, StageTableOptions,
 };
 use sail_catalog::utils::{get_property, quote_name_if_needed, quote_namespace_if_needed};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::http::SAIL_USER_AGENT;
 use sail_common_datafusion::catalog::managed::METADATA_LOCATION_KEY;
 use sail_common_datafusion::catalog::{
@@ -2210,6 +2211,22 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+        self.create_table_with_credentials_in_time_zone(
+            database,
+            table,
+            options,
+            SparkTimeZone::FixedOffset(0),
+        )
+        .await
+    }
+
+    async fn create_table_with_credentials_in_time_zone(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+        session_tz: SparkTimeZone,
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         let CreateTableOptions {
             columns,
             comment,
@@ -2262,7 +2279,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
         let catalog_config = self.resolved_catalog_config().await?;
         let format_version = requested_iceberg_format_version(&properties)?;
-        let fields = columns_to_nested_fields(&columns, format_version)?;
+        let fields = columns_to_nested_fields(&columns, format_version, &session_tz)?;
 
         let struct_type = StructType::new(fields.clone());
 
@@ -2379,6 +2396,22 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         table: &str,
         options: StageTableOptions,
     ) -> CatalogResult<Option<StagedTableReplacement>> {
+        self.stage_table_replacement_in_time_zone(
+            database,
+            table,
+            options,
+            SparkTimeZone::FixedOffset(0),
+        )
+        .await
+    }
+
+    async fn stage_table_replacement_in_time_zone(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: StageTableOptions,
+        session_tz: SparkTimeZone,
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         use sail_common_datafusion::catalog::{
             LakehouseOperation, ReplacementAuthority, TableReplacement,
         };
@@ -2435,7 +2468,8 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 } else {
                     version
                 };
-                let fields = columns_to_nested_fields(&options.columns, schema_version)?;
+                let fields =
+                    columns_to_nested_fields(&options.columns, schema_version, &session_tz)?;
                 let (names, _) = sail_iceberg::spec::SchemaBuilder::build_name_indexes(
                     &StructType::new(fields.clone()),
                 );
@@ -2745,20 +2779,25 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
+        self.alter_table_in_time_zone(database, table, options, SparkTimeZone::FixedOffset(0))
+            .await
+    }
+
+    async fn alter_table_in_time_zone(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: AlterTableOptions,
+        session_tz: SparkTimeZone,
+    ) -> CatalogResult<()> {
         let result = self.load_table_result(database, table, None).await?;
         let metadata = serde_json::to_vec(result.metadata.as_ref())
             .map_err(|error| CatalogError::External(error.to_string()))?;
         let metadata = sail_iceberg::spec::TableMetadata::from_json(&metadata)
             .map_err(|error| CatalogError::External(error.to_string()))?;
-        // TODO: `CatalogProvider::alter_table` / `AlterTableOptions::AlterColumnDefault` do not
-        // yet carry the active Spark session time zone (or pre-resolved timestamp defaults), so
-        // REST catalog `ALTER COLUMN SET DEFAULT` for `TIMESTAMP` still falls back to UTC here.
-        let (requirements, updates) = sail_iceberg::ddl::catalog_alter_updates(
-            &metadata,
-            &(&options).into(),
-            &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
-        )
-        .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?;
+        let (requirements, updates) =
+            sail_iceberg::ddl::catalog_alter_updates(&metadata, &(&options).into(), &session_tz)
+                .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?;
         if updates.is_empty() {
             return Ok(());
         }
@@ -3649,6 +3688,7 @@ fn requested_iceberg_format_version(
 fn columns_to_nested_fields(
     columns: &[CreateTableColumnOptions],
     format_version: FormatVersion,
+    session_tz: &SparkTimeZone,
 ) -> CatalogResult<Vec<Arc<NestedField>>> {
     let mut fields = Vec::new();
     for col in columns.iter() {
@@ -3672,27 +3712,21 @@ fn columns_to_nested_fields(
             .clone();
 
         // `default` is not supported until Iceberg V3.
-        // TODO: `CatalogProvider::{create_table, stage_table}` / `CreateTableColumnOptions` do not
-        // yet carry the active Spark session time zone (or pre-resolved timestamp defaults), so
-        // REST catalog `CREATE TABLE ... DEFAULT` for `TIMESTAMP` still falls back to UTC here.
         let default_literal = if let Some(default) = default {
             if format_version >= FormatVersion::V3 {
                 Some(
-                    Literal::try_from_str(
-                        default,
-                        &field_type,
-                        &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
-                    )
-                    .map_err(|e| {
-                        CatalogError::InvalidArgument(format!(
-                            "Failed to convert default value to Iceberg literal for column '{name}': {e}"
-                        ))
-                    })?
-                    .ok_or_else(|| {
-                        CatalogError::InvalidArgument(format!(
-                            "column '{name}' has NULL/null default; null defaults are not supported here"
-                        ))
-                    })?)
+                    Literal::try_from_str(default, &field_type, session_tz)
+                        .map_err(|e| {
+                            CatalogError::InvalidArgument(format!(
+                                "Failed to convert default value to Iceberg literal for column '{name}': {e}"
+                            ))
+                        })?
+                        .ok_or_else(|| {
+                            CatalogError::InvalidArgument(format!(
+                                "column '{name}' has NULL/null default; null defaults are not supported here"
+                            ))
+                        })?,
+                )
             } else {
                 None
             }

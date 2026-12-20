@@ -129,7 +129,7 @@ impl PlanResolver<'_> {
         use datafusion::functions_aggregate::expr_fn::count;
         use datafusion_common::Column;
         use datafusion_expr::{LogicalPlanBuilder, ScalarUDF, lit};
-        use sail_common_datafusion::literal::LiteralValue;
+        use sail_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
         use sail_function::aggregate::first_last::first_value;
         use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
         use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
@@ -163,14 +163,14 @@ impl PlanResolver<'_> {
         }
         let mut limited = false;
         if let LogicalPlan::Limit(limit) = &query {
-            let input_schema = limit.input.schema();
+            let evaluator = LiteralEvaluator::new();
             let skip = limit
                 .skip
                 .as_ref()
                 .map(|expr| {
-                    let scalar =
-                        self.evaluate_constant_expr(expr.as_ref().clone(), input_schema)?;
-                    Ok::<_, PlanError>(LiteralValue(&scalar).try_to_i64()?)
+                    evaluator
+                        .evaluate(expr)
+                        .and_then(|value| LiteralValue(&value).try_to_i64())
                 })
                 .transpose()?
                 .unwrap_or(0);
@@ -178,9 +178,9 @@ impl PlanResolver<'_> {
                 .fetch
                 .as_ref()
                 .map(|expr| {
-                    let scalar =
-                        self.evaluate_constant_expr(expr.as_ref().clone(), input_schema)?;
-                    Ok::<_, PlanError>(LiteralValue(&scalar).try_to_i64()?)
+                    evaluator
+                        .evaluate(expr)
+                        .and_then(|value| LiteralValue(&value).try_to_i64())
                 })
                 .transpose()?;
             if skip == 0 && fetch == Some(0) {
