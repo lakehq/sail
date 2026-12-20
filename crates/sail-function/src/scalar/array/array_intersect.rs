@@ -19,7 +19,7 @@ use datafusion_common::{DataFusionError, HashSet, Result, exec_err, internal_err
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common_datafusion::metadata::coerced_type_field;
+use sail_common_datafusion::metadata::{coerced_type_field, overlay_type_metadata};
 use sail_common_datafusion::type_coercion::binary_type_coercion::tightest_common_type;
 
 use crate::scalar::utils::make_scalar_function;
@@ -150,14 +150,17 @@ impl ScalarUDFImpl for ArrayIntersect {
                                 f2.data_type()
                             ))
                         })?;
-                    let c1 = coerced_type_field(
-                        &Field::new(f1.name(), common.clone(), f1.is_nullable()),
+                    let typed = coerced_type_field(
+                        &Field::new(f1.name(), common, f1.is_nullable()),
                         &[f1.as_ref(), f2.as_ref()],
                     )?;
-                    let c2 = coerced_type_field(
-                        &Field::new(f2.name(), common, f2.is_nullable()),
-                        &[f1.as_ref(), f2.as_ref()],
-                    )?;
+                    let c1 = overlay_type_metadata(f1.as_ref(), &typed);
+                    let c2 = overlay_type_metadata(
+                        f2.as_ref(),
+                        &typed
+                            .with_name(f2.name().clone())
+                            .with_nullable(f2.is_nullable()),
+                    );
                     (Arc::new(c1), Arc::new(c2))
                 };
                 if is_large {

@@ -10,7 +10,8 @@ use arrow::buffer::{NullBuffer, ScalarBuffer};
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
     DataType, Date32Type, Date64Type, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type,
-    DecimalType, Field, FieldRef, Float64Type, Int32Type, Int64Type, IntervalUnit, TimeUnit, i256,
+    DecimalType, Field, FieldRef, Fields, Float64Type, Int32Type, Int64Type, IntervalUnit,
+    Metadata, TimeUnit, i256,
 };
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
@@ -31,7 +32,8 @@ use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata, YearMonthIntervalField};
 use sail_common_datafusion::array::placeholder::placeholder_array;
 use sail_common_datafusion::array::transform::{
-    MapArrayOptions, cast_with_options_euclid, map_arrow_array_with_fields, relabel_array,
+    MapArrayOptions, cast_with_options_euclid, map_arrow_array_with_fields,
+    match_reordered_struct_fields, relabel_array,
 };
 use sail_common_datafusion::data_type::unpacked_values_nullable;
 use sail_common_datafusion::metadata::{field_spark_interval_metadata, field_time_precision};
@@ -476,6 +478,7 @@ impl ScalarUDFImpl for ContainerTemporalCast {
                 },
                 mask_inactive_slots: true,
                 mask_same_type: false,
+                match_struct_fields_by_name: true,
             };
             let fallback_source_field;
             let source_field: &Field = match args.arg_fields.first() {
@@ -566,10 +569,9 @@ fn list_item_field(dt: &DataType) -> Option<&FieldRef> {
     }
 }
 
-fn reconcile_child_field(schema_field: &Field, runtime_field: &Field) -> FieldRef {
-    let mut meta = schema_field.metadata().clone();
-    let mut schema_dt = schema_field.data_type();
-    let runtime_dt = runtime_field.data_type();
+fn unwrap_schema_encoding<'a>(field: &'a Field, runtime_dt: &DataType) -> (&'a DataType, Metadata) {
+    let mut meta = field.metadata().clone();
+    let mut schema_dt = field.data_type();
     loop {
         match schema_dt {
             DataType::RunEndEncoded(_, inner)
@@ -588,6 +590,12 @@ fn reconcile_child_field(schema_field: &Field, runtime_field: &Field) -> FieldRe
             _ => break,
         }
     }
+    (schema_dt, meta)
+}
+
+fn reconcile_child_field(schema_field: &Field, runtime_field: &Field) -> FieldRef {
+    let runtime_dt = runtime_field.data_type();
+    let (schema_dt, mut meta) = unwrap_schema_encoding(schema_field, runtime_dt);
     for (k, v) in runtime_field.metadata() {
         if !meta.contains_key(k) {
             meta.insert(k.clone(), v.clone());
@@ -595,6 +603,30 @@ fn reconcile_child_field(schema_field: &Field, runtime_field: &Field) -> FieldRe
     }
     let dt = reconcile_source_data_type(schema_dt, runtime_dt);
     Arc::new(runtime_field.clone().with_data_type(dt).with_metadata(meta))
+}
+
+fn reconcile_struct_fields(
+    schema_fields: &Fields,
+    runtime_fields: &Fields,
+    match_by_name: bool,
+) -> Fields {
+    let reorder = match_by_name
+        .then(|| match_reordered_struct_fields(schema_fields, runtime_fields))
+        .flatten();
+    runtime_fields
+        .iter()
+        .enumerate()
+        .map(|(rf_i, r)| {
+            let sf_i = reorder
+                .as_ref()
+                .and_then(|map| map.get(rf_i).copied())
+                .unwrap_or(rf_i);
+            match schema_fields.get(sf_i) {
+                Some(s) => reconcile_child_field(s, r),
+                None => Arc::clone(r),
+            }
+        })
+        .collect()
 }
 
 fn reconcile_source_data_type(schema_dt: &DataType, runtime_dt: &DataType) -> DataType {
@@ -613,14 +645,31 @@ fn reconcile_source_data_type(schema_dt: &DataType, runtime_dt: &DataType) -> Da
         };
     }
     match (schema_dt, runtime_dt) {
-        (DataType::Struct(sf), DataType::Struct(rf)) if sf.len() == rf.len() => DataType::Struct(
-            sf.iter()
-                .zip(rf.iter())
-                .map(|(s, r)| reconcile_child_field(s, r))
-                .collect(),
-        ),
+        (DataType::Struct(sf), DataType::Struct(rf)) if sf.len() == rf.len() => {
+            DataType::Struct(reconcile_struct_fields(sf, rf, true))
+        }
         (DataType::Map(s, _), DataType::Map(r, sorted)) => {
-            DataType::Map(reconcile_child_field(s, r), *sorted)
+            // Map entries are always positional (key at 0, value at 1), never matched by name.
+            let entries = match (s.data_type(), r.data_type()) {
+                (DataType::Struct(sf), DataType::Struct(rf)) if sf.len() == rf.len() => {
+                    let mut meta = s.metadata().clone();
+                    for (k, v) in r.metadata() {
+                        if !meta.contains_key(k) {
+                            meta.insert(k.clone(), v.clone());
+                        }
+                    }
+                    Arc::new(
+                        r.as_ref()
+                            .clone()
+                            .with_data_type(DataType::Struct(reconcile_struct_fields(
+                                sf, rf, false,
+                            )))
+                            .with_metadata(meta),
+                    )
+                }
+                _ => reconcile_child_field(s, r),
+            };
+            DataType::Map(entries, *sorted)
         }
         (DataType::Union(sf, _), DataType::Union(rf, mode)) => {
             let fields = rf
@@ -660,26 +709,7 @@ fn reconcile_source_data_type(schema_dt: &DataType, runtime_dt: &DataType) -> Da
 }
 
 fn reconcile_source_field(field: &Field, array_type: &DataType) -> Field {
-    let mut meta = field.metadata().clone();
-    let mut schema_dt = field.data_type();
-    loop {
-        match schema_dt {
-            DataType::RunEndEncoded(_, inner)
-                if !matches!(array_type, DataType::RunEndEncoded(_, _)) =>
-            {
-                for (k, v) in inner.metadata() {
-                    if !meta.contains_key(k) {
-                        meta.insert(k.clone(), v.clone());
-                    }
-                }
-                schema_dt = inner.data_type();
-            }
-            DataType::Dictionary(_, inner) if !matches!(array_type, DataType::Dictionary(_, _)) => {
-                schema_dt = inner.as_ref();
-            }
-            _ => break,
-        }
-    }
+    let (schema_dt, meta) = unwrap_schema_encoding(field, array_type);
     let dt = reconcile_source_data_type(schema_dt, array_type);
     field.clone().with_data_type(dt).with_metadata(meta)
 }

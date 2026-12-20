@@ -2,16 +2,21 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::optimizer::simplify_expressions::SimplifyExpressions as DataFusionSimplifyExpressions;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, Result, ScalarValue};
+use datafusion_expr::expr::{Alias, Cast};
 use datafusion_expr::expr_rewriter::NamePreserver;
+use datafusion_expr::logical_plan::Projection;
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     AggregateUDF, BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, WindowFunctionDefinition,
     lit,
 };
+use sail_common_datafusion::array::transform::{can_relabel_zero_copy, relabel_array};
+use sail_common_datafusion::utils::scalar::scalar_from_array;
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::hll_sketch::HllSketchAgg;
 
@@ -37,7 +42,12 @@ impl OptimizerRule for SimplifyExpressions {
     ) -> Result<Transformed<LogicalPlan>> {
         // Folding first exposes constants written as casts or constant expressions.
         rewrite_plan_casts(plan)?
-            .transform_data(|plan| self.0.rewrite(plan, config))?
+            .transform_data(|plan| {
+                let orig_nested_types = capture_projection_nested_types(&plan);
+                self.0
+                    .rewrite(plan, config)?
+                    .transform_data(|plan| restore_projection_nested_types(plan, orig_nested_types))
+            })?
             .transform_data(|plan| {
                 let mut candidate = false;
                 plan.apply_expressions(|expr| {
@@ -89,6 +99,104 @@ impl OptimizerRule for SimplifyExpressions {
             })?
             .transform_data(bind_sketch_aggregate_configs)
     }
+}
+
+fn capture_projection_nested_types(plan: &LogicalPlan) -> Option<Vec<Option<DataType>>> {
+    let LogicalPlan::Projection(_) = plan else {
+        return None;
+    };
+    let fields = plan.schema().fields();
+    if !fields.iter().any(|f| f.data_type().is_nested()) {
+        return None;
+    }
+    Some(
+        fields
+            .iter()
+            .map(|f| f.data_type().is_nested().then(|| f.data_type().clone()))
+            .collect(),
+    )
+}
+
+/// Constant folding inside `DataFusionSimplifyExpressions` can narrow nested field nullability
+/// (for example, `array(CASE WHEN 1 = 1 THEN ... END)` folding from `List(nullable T)` to
+/// `List(non-null T)`), silently changing a `Projection`'s output schema and breaking downstream
+/// nested comparisons that already coerced siblings to the original nullable type. Restore any
+/// narrowed nested output type (zero-copy for folded literals, or via `CAST` for non-literals)
+/// so `SimplifyExpressions` preserves the projection's nested schema contract.
+fn restore_projection_nested_types(
+    plan: LogicalPlan,
+    orig_nested_types: Option<Vec<Option<DataType>>>,
+) -> Result<Transformed<LogicalPlan>> {
+    let Some(orig_types) = orig_nested_types else {
+        return Ok(Transformed::no(plan));
+    };
+    let LogicalPlan::Projection(proj) = plan else {
+        return Ok(Transformed::no(plan));
+    };
+    if proj.expr.len() != orig_types.len() {
+        return Ok(Transformed::no(LogicalPlan::Projection(proj)));
+    }
+    let input_schema = proj.input.schema();
+    let needs_restore = proj
+        .expr
+        .iter()
+        .zip(&orig_types)
+        .any(|(expr, orig_dt)| match orig_dt {
+            Some(expected) => expr.get_type(input_schema).is_ok_and(|actual| {
+                &actual != expected && can_relabel_zero_copy(&actual, expected)
+            }),
+            None => false,
+        });
+    if !needs_restore {
+        return Ok(Transformed::no(LogicalPlan::Projection(proj)));
+    }
+    let new_exprs = proj
+        .expr
+        .into_iter()
+        .zip(orig_types)
+        .map(|(expr, orig_dt)| {
+            let Some(expected) = orig_dt else {
+                return Ok(expr);
+            };
+            let actual = expr.get_type(input_schema)?;
+            if actual == expected || !can_relabel_zero_copy(&actual, &expected) {
+                return Ok(expr);
+            }
+            let (inner, alias) = match expr {
+                Expr::Alias(Alias {
+                    expr,
+                    relation,
+                    name,
+                    metadata,
+                }) => (*expr, Some((relation, name, metadata))),
+                other => (other, None),
+            };
+            let restored = match inner {
+                Expr::Literal(sv, lit_meta) => {
+                    let relabeled = sv
+                        .to_array_of_size(1)
+                        .and_then(|arr| relabel_array(&arr, &expected))
+                        .and_then(|arr| scalar_from_array(&arr, 0));
+                    match relabeled {
+                        Ok(new_sv) if new_sv.data_type() == expected => {
+                            Expr::Literal(new_sv, lit_meta)
+                        }
+                        _ => Expr::Cast(Cast::new(Box::new(Expr::Literal(sv, lit_meta)), expected)),
+                    }
+                }
+                other => Expr::Cast(Cast::new(Box::new(other), expected)),
+            };
+            Ok(match alias {
+                Some((relation, name, metadata)) => {
+                    restored.alias_qualified_with_metadata(relation, name, metadata)
+                }
+                None => restored,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Transformed::yes(LogicalPlan::Projection(
+        Projection::try_new(new_exprs, proj.input)?,
+    )))
 }
 
 fn is_unbound_sketch_udaf(func: &AggregateUDF) -> bool {

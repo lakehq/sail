@@ -14,7 +14,9 @@ use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
 use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
+use sail_common_datafusion::metadata::{
+    coerce_nested_type, coerced_type_field, field_with_type_metadata,
+};
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_compact::ArrayCompact;
@@ -25,6 +27,7 @@ use sail_function::scalar::array::array_position::ArrayPosition;
 use sail_function::scalar::array::arrays_zip::ArraysZip;
 use sail_function::scalar::array::sequence::{Sequence, SequenceLazy};
 use sail_function::scalar::array::shuffle::Shuffle;
+use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::lower_cast::cast_timestamp_tz_and_unit;
@@ -41,9 +44,14 @@ fn array_repeat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
     let (element, count) = input.arguments.two()?;
     let count = cast(count, DataType::Int64);
-    let output_type = make_nullable_array_type(
-        &expr_fn::array_repeat(element.clone(), count.clone()).get_type(schema.as_ref())?,
-    );
+    let (_, element_field) = element.to_field(schema.as_ref())?;
+    let item_field =
+        field_with_type_metadata(Field::LIST_FIELD_DEFAULT_NAME, element_field.as_ref(), true)
+            .with_data_type(make_nullable_array_type(element_field.data_type()));
+    let output_type = match element_field.data_type() {
+        DataType::LargeList(_) => DataType::LargeList(Arc::new(item_field)),
+        _ => DataType::List(Arc::new(item_field)),
+    };
     array_repeat_with_nullable_element(element, count, output_type, schema)
 }
 
@@ -53,9 +61,15 @@ fn array_repeat_with_nullable_element(
     output_type: DataType,
     schema: &datafusion_common::DFSchemaRef,
 ) -> PlanResult<expr::Expr> {
-    let element_type = make_nullable_array_type(&element.get_type(schema.as_ref())?);
+    let orig_type = element.get_type(schema.as_ref())?;
+    let element_type = make_nullable_array_type(&orig_type);
+    let element = if element_type == orig_type {
+        element
+    } else {
+        cast(element, element_type)
+    };
     // A CASE without ELSE keeps the value but makes DataFusion plan it as nullable.
-    let nullable_element = when(lit(true), cast(element, element_type)).end()?;
+    let nullable_element = when(lit(true), element).end()?;
     Ok(cast(
         expr_fn::array_repeat(nullable_element, count),
         output_type,
@@ -150,12 +164,11 @@ fn array_append(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 fn array_prepend(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
     let (array, element) = input.arguments.two()?;
-    let array = cast_list_value_nullability(array, schema, true)?;
-    Ok(when(
-        array.clone().is_not_null(),
-        expr_fn::array_prepend(element, array),
-    )
-    .end()?)
+    let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
+    let output_type = array_update_output_type(&array_input, &element, schema)?;
+    let prepended = expr_fn::array_prepend(element, array_input);
+    let prepended = cast(prepended, output_type);
+    Ok(when(array.clone().is_not_null(), prepended).end()?)
 }
 
 fn array_element(array: expr::Expr, element: expr::Expr) -> expr::Expr {
@@ -171,6 +184,14 @@ fn array_contains(array: expr::Expr, element: expr::Expr) -> PlanResult<expr::Ex
 
 fn array_contains_all(array: expr::Expr, element: expr::Expr) -> expr::Expr {
     nvl(expr_fn::array_has_all(array, element), lit(false))
+}
+
+fn concat_arrays(arrays: Vec<expr::Expr>, output_type: &DataType) -> expr::Expr {
+    if matches!(output_type, DataType::List(_)) {
+        ScalarUDF::from(Concat::new()).call(arrays)
+    } else {
+        cast(expr_fn::array_concat(arrays), output_type.clone())
+    }
 }
 
 fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -199,52 +220,77 @@ fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     .when(pos_from_zero.clone().is_null(), zero_index_error)
     .when(
         pos_from_zero.clone().lt(lit(0)),
-        expr_fn::array_concat(vec![
-            array_repeat_with_nullable_element(value.clone(), lit(1), output_type.clone(), schema)?,
-            array_repeat_with_nullable_element(
-                lit(ScalarValue::Null),
-                -pos_from_zero.clone(),
-                output_type.clone(),
-                schema,
-            )?,
-            array_input.clone(),
-        ]),
+        concat_arrays(
+            vec![
+                array_repeat_with_nullable_element(
+                    value.clone(),
+                    lit(1),
+                    output_type.clone(),
+                    schema,
+                )?,
+                array_repeat_with_nullable_element(
+                    lit(ScalarValue::Null),
+                    -pos_from_zero.clone(),
+                    output_type.clone(),
+                    schema,
+                )?,
+                array_input.clone(),
+            ],
+            &output_type,
+        ),
     )
     .when(
         pos_from_zero.clone().eq(lit(0)),
-        expr_fn::array_prepend(value.clone(), array_input.clone()),
+        cast(
+            expr_fn::array_prepend(value.clone(), array_input.clone()),
+            output_type.clone(),
+        ),
     )
     .when(
         pos_from_zero
             .clone()
             .between(lit(1), array_len.clone() - lit(1)),
-        expr_fn::array_concat(vec![
-            expr_fn::array_slice(array_input.clone(), lit(1), pos_from_zero.clone(), None),
-            array_repeat_with_nullable_element(value.clone(), lit(1), output_type.clone(), schema)?,
-            expr_fn::array_slice(
-                array_input.clone(),
-                pos_from_zero.clone() + lit(1),
-                array_len.clone(),
-                None,
-            ),
-        ]),
+        concat_arrays(
+            vec![
+                expr_fn::array_slice(array_input.clone(), lit(1), pos_from_zero.clone(), None),
+                array_repeat_with_nullable_element(
+                    value.clone(),
+                    lit(1),
+                    output_type.clone(),
+                    schema,
+                )?,
+                expr_fn::array_slice(
+                    array_input.clone(),
+                    pos_from_zero.clone() + lit(1),
+                    array_len.clone(),
+                    None,
+                ),
+            ],
+            &output_type,
+        ),
     )
     .when(
         pos_from_zero.clone().eq(array_len.clone()),
-        expr_fn::array_append(array_input.clone(), value.clone()),
+        cast(
+            expr_fn::array_append(array_input.clone(), value.clone()),
+            output_type.clone(),
+        ),
     )
     .when(
         pos_from_zero.clone().gt(array_len.clone()),
-        expr_fn::array_concat(vec![
-            array_input,
-            array_repeat_with_nullable_element(
-                lit(ScalarValue::Null),
-                pos_from_zero - array_len,
-                output_type.clone(),
-                schema,
-            )?,
-            array_repeat_with_nullable_element(value, lit(1), output_type, schema)?,
-        ]),
+        concat_arrays(
+            vec![
+                array_input,
+                array_repeat_with_nullable_element(
+                    lit(ScalarValue::Null),
+                    pos_from_zero - array_len,
+                    output_type.clone(),
+                    schema,
+                )?,
+                array_repeat_with_nullable_element(value, lit(1), output_type.clone(), schema)?,
+            ],
+            &output_type,
+        ),
     )
     .end()?)
 }
@@ -516,24 +562,34 @@ fn make_nullable_array_type(data_type: &DataType) -> DataType {
     match data_type {
         DataType::List(field) => {
             let inner_type = make_nullable_array_type(field.data_type());
-            DataType::List(Arc::new(arrow::datatypes::Field::new(
-                field.name(),
-                inner_type,
-                true,
-            )))
+            DataType::List(Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(inner_type)
+                    .with_nullable(true),
+            ))
         }
         DataType::LargeList(field) => {
             let inner_type = make_nullable_array_type(field.data_type());
-            DataType::LargeList(Arc::new(arrow::datatypes::Field::new(
-                field.name(),
-                inner_type,
-                true,
-            )))
+            DataType::LargeList(Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(inner_type)
+                    .with_nullable(true),
+            ))
         }
         DataType::FixedSizeList(field, size) => {
             let inner_type = make_nullable_array_type(field.data_type());
             DataType::FixedSizeList(
-                Arc::new(arrow::datatypes::Field::new(field.name(), inner_type, true)),
+                Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(inner_type)
+                        .with_nullable(true),
+                ),
                 *size,
             )
         }

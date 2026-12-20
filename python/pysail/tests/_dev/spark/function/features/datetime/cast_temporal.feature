@@ -403,3 +403,19 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
          |-- arr_date_to_ntz: array (nullable = false)
          |    |-- element: timestamp_ntz (containsNull = true)
         """
+
+    @spark-4.1
+    Scenario: Explicit SQL CAST on swapped struct field names matches positionally
+      Given config spark.sql.session.timeZone = UTC
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          CAST(CAST(named_struct('b', 1700000000L, 'a', 1) AS STRUCT<a: TIMESTAMP, b: BIGINT>) AS STRING) AS ts_swap,
+          CAST(CAST(named_struct('outer', named_struct('b', 1700000000L, 'a', 1)) AS STRUCT<outer: STRUCT<a: TIMESTAMP, b: BIGINT>>) AS STRING) AS nested_ts_swap,
+          CAST(CAST(named_struct('b', '06:00:00', 'a', TIME '00:00:02') AS STRUCT<a: STRING, b: TIME>) AS STRING) AS time_swap_keep,
+          CAST(CAST(named_struct('b', '06:00:00', 'a', TIME '00:00:02') AS STRUCT<a: TIME, b: STRING>) AS STRING) AS time_swap_conv
+        """
+      Then query result
+        | ts_swap                     | nested_ts_swap                | time_swap_keep       | time_swap_conv       |
+        | {2023-11-14 22:13:20, 1}    | {{2023-11-14 22:13:20, 1}}    | {06:00:00, 00:00:02} | {06:00:00, 00:00:02} |

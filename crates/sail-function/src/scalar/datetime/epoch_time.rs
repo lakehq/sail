@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, Decimal128Array, Int64Array,
-    PrimitiveArray, StringBuilder, Time64MicrosecondArray, Time64NanosecondArray,
-    TimestampMicrosecondArray, downcast_integer_array, new_null_array,
+    PrimitiveArray, StringBuilder, Time64MicrosecondArray, TimestampMicrosecondArray,
+    downcast_integer_array, new_null_array,
 };
 use arrow::datatypes::{
     ArrowTimestampType, DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type,
@@ -20,7 +20,6 @@ use datafusion_expr::{
 use sail_common::datetime::calendar::{MICROS_PER_DAY, NANOS_PER_DAY, ticks_per_second};
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::metadata::field_with_time_precision;
 use sail_common_datafusion::session::time_zone::effective_query_start_utc_micros;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
@@ -613,70 +612,47 @@ fn eval_timestamp_seconds(fn_name: &str, args: ScalarFunctionArgs) -> Result<Col
     wrap_columnar_output(Arc::new(ts.with_timezone("UTC")), is_scalar)
 }
 
-fn time_from_seconds_needs_nanos(arg_dt: &DataType) -> bool {
-    match unwrap_dictionary_and_ree(arg_dt) {
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
-        DataType::Decimal32(_, s)
-        | DataType::Decimal64(_, s)
-        | DataType::Decimal128(_, s)
-        | DataType::Decimal256(_, s) => *s > 6,
-        _ => false,
-    }
-}
-
 fn eval_time_from_seconds(fn_name: &str, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-    // Spark's `TimeFromSeconds` declares `TimeType(6)` (`TIME(6)`). For `Null`, integral types,
-    // and `Decimal*(p, s <= 6)`, exact values fit losslessly in canonical `Time64(Microsecond)`.
-    // For `Float*` and `Decimal*(p, s > 6)`, we emit `Time64(Nanosecond)` tagged with
-    // `sail:time_precision = "6"` so exact nanosecond ticks are retained without truncation.
-    let emit_nanos = args.return_field.data_type() == &DataType::Time64(TimeUnit::Nanosecond);
-    let out_dt = if emit_nanos {
-        DataType::Time64(TimeUnit::Nanosecond)
-    } else {
-        DataType::Time64(TimeUnit::Microsecond)
-    };
+    // Spark's `TimeFromSeconds` declares `TimeType(6)` (`TIME(6)`). Emit canonical
+    // `Time64(Microsecond)`, validating exact nanosecond bounds and truncating any
+    // sub-microsecond fraction toward zero to whole microseconds.
+    let out_dt = DataType::Time64(TimeUnit::Microsecond);
     let (unpacked, is_scalar) = match prep_unary(fn_name, &out_dt, &args)? {
         Ok(v) => v,
         Err(short) => return Ok(short),
     };
-    let post_div = if emit_nanos { 1 } else { 1_000 };
-    let int_scale = if emit_nanos { 1_000_000_000 } else { 1_000_000 };
     let spec = ExactScaleSpec {
         target_exp: 9,
         min_incl: 0,
         max_incl: i128::from(NANOS_PER_DAY - 1),
-        post_div,
+        post_div: 1_000,
         overflow_msg: TIME_OOB,
         rounding_msg: TIME_OVF,
     };
-    let eval_f64 = |d: f64| {
-        if !d.is_finite() {
-            return exec_err!(
-                "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Cannot convert NaN or Infinite value to TIME."
-            );
-        }
-        let nanos = (d * 1_000_000_000.0) as i64;
-        if d < 0.0 || !(0..NANOS_PER_DAY).contains(&nanos) {
-            return exec_err!("{TIME_OOB}");
-        }
-        Ok(Some(nanos / post_div))
-    };
-    let eval_i128 = |wide: i128| {
-        if !(0..86_400_i128).contains(&wide) {
-            return exec_err!("{TIME_OOB}");
-        }
-        Ok((wide as i64) * int_scale)
-    };
-    let out: ArrayRef = if emit_nanos {
-        let arr: Time64NanosecondArray =
-            eval_numeric_seconds(fn_name, &unpacked, &spec, eval_f64, eval_i128)?;
-        Arc::new(arr)
-    } else {
-        let arr: Time64MicrosecondArray =
-            eval_numeric_seconds(fn_name, &unpacked, &spec, eval_f64, eval_i128)?;
-        Arc::new(arr)
-    };
-    wrap_columnar_output(out, is_scalar)
+    let arr: Time64MicrosecondArray = eval_numeric_seconds(
+        fn_name,
+        &unpacked,
+        &spec,
+        |d| {
+            if !d.is_finite() {
+                return exec_err!(
+                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Cannot convert NaN or Infinite value to TIME."
+                );
+            }
+            let nanos = (d * 1_000_000_000.0) as i64;
+            if d < 0.0 || !(0..NANOS_PER_DAY).contains(&nanos) {
+                return exec_err!("{TIME_OOB}");
+            }
+            Ok(Some(nanos / 1_000))
+        },
+        |wide| {
+            if !(0..86_400_i128).contains(&wide) {
+                return exec_err!("{TIME_OOB}");
+            }
+            Ok((wide as i64) * 1_000_000)
+        },
+    )?;
+    wrap_columnar_output(Arc::new(arr), is_scalar)
 }
 
 fn eval_integral_to_ts(
@@ -933,60 +909,13 @@ define_epoch_udf!(
     |_: &ReturnFieldArgs| true,
     |n: &str, a: ScalarFunctionArgs| eval_time_to_int(n, false, a)
 );
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct TimeFromSeconds {
-    signature: Signature,
-}
-
-impl Default for TimeFromSeconds {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl TimeFromSeconds {
-    pub fn new() -> Self {
-        Self {
-            signature: Signature::any(1, Volatility::Immutable),
-        }
-    }
-}
-
-impl ScalarUDFImpl for TimeFromSeconds {
-    fn name(&self) -> &str {
-        "spark_time_from_seconds"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let needs_nanos = args
-            .arg_fields
-            .first()
-            .is_some_and(|f| time_from_seconds_needs_nanos(f.data_type()));
-        let field = if needs_nanos {
-            field_with_time_precision(
-                Field::new(self.name(), DataType::Time64(TimeUnit::Nanosecond), true),
-                6,
-            )
-        } else {
-            Field::new(self.name(), DataType::Time64(TimeUnit::Microsecond), true)
-        };
-        Ok(Arc::new(field))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        eval_time_from_seconds(self.name(), args)
-    }
-}
+define_epoch_udf!(
+    TimeFromSeconds,
+    "spark_time_from_seconds",
+    DataType::Time64(TimeUnit::Microsecond),
+    |_: &ReturnFieldArgs| true,
+    eval_time_from_seconds
+);
 define_epoch_udf!(
     TimeFromMillis,
     "spark_time_from_millis",

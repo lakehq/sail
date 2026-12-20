@@ -42,10 +42,15 @@ impl PlanFormatter for SparkPlanFormatter {
             Ok("uuid".to_string())
         } else if sail_common_datafusion::variant::is_variant_storage_field(field) {
             Ok("variant".to_string())
-        } else if !matches!(field.data_type(), DataType::Dictionary(_, _))
-            && let Some(p) = field_time_precision(field)
-        {
-            Ok(format!("time({p})"))
+        } else if let Some(p) = field_time_precision(field) {
+            if let DataType::Dictionary(key_type, _) = field.data_type() {
+                Ok(format!(
+                    "dictionary<{},time({p})>",
+                    self.data_type_to_simple_string(key_type)?
+                ))
+            } else {
+                Ok(format!("time({p})"))
+            }
         } else {
             self.data_type_to_simple_string(field.data_type())
         }

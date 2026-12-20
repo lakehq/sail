@@ -422,10 +422,13 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
     {
         let mut expr_type: Option<DataType> = None;
         let mut max_dims = 0;
+        let mut has_null_list = false;
         for arg_type in arg_types {
             match arg_type {
                 DataType::List(field) => {
-                    if !field.data_type().equals_datatype(&DataType::Null) {
+                    if field.data_type().equals_datatype(&DataType::Null) {
+                        has_null_list = true;
+                    } else {
                         let dims = list_ndims(arg_type);
                         expr_type = Some(match max_dims.cmp(&dims) {
                             Ordering::Greater => expr_type.unwrap_or_else(|| arg_type.clone()),
@@ -456,6 +459,9 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
         }
         // All arrays had Null element type (e.g. array() + array()) — keep as List(Null)
         match expr_type {
+            Some(DataType::List(field)) if has_null_list && !field.is_nullable() => Ok(
+                DataType::List(Arc::new(field.as_ref().clone().with_nullable(true))),
+            ),
             Some(expr_type) => Ok(expr_type),
             None => match arg_types.first() {
                 Some(first) => normalize_list_type(first),
@@ -506,7 +512,10 @@ fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType
             let merged = coerced_type_field(&target, &[left.as_ref(), right.as_ref()])?;
             Ok(Some(DataType::List(Arc::new(merged))))
         }
-        _ if left.equals_datatype(right) => Ok(Some(left.clone())),
+        (DataType::Null, other) | (other, DataType::Null) => Ok(Some(other.clone())),
+        _ if left.equals_datatype(right) => {
+            Ok(Some(coerce_nested_type(left.clone(), &[left, right])?))
+        }
         _ => match try_type_union_resolution(&[left.clone(), right.clone()]) {
             Ok(coerced) => match coerced.first() {
                 Some(common) => Ok(Some(coerce_nested_type(common.clone(), &[left, right])?)),

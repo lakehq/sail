@@ -816,7 +816,7 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
                 .with_data_type(new_val)
                 .with_nullable(nullable);
             let val_field = if crate::metadata::contains_time_precision_metadata(val)
-                || may_contain_field_metadata(other)
+                || crate::metadata::may_contain_nested_field_metadata(other)
             {
                 let other_field = Field::new("", other.clone(), true);
                 overlay_coerced_field_time_precision(val_field, val.as_ref(), &other_field)
@@ -1130,14 +1130,6 @@ where
         .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
 }
 
-fn may_contain_field_metadata(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Dictionary(_, value_type) => may_contain_field_metadata(value_type),
-        DataType::RunEndEncoded(_, _) => true,
-        other => other.is_nested(),
-    }
-}
-
 fn overlay_coerced_field_time_precision(base: Field, lhs: &Field, rhs: &Field) -> Field {
     if !crate::metadata::contains_time_precision_metadata(lhs)
         && !crate::metadata::contains_time_precision_metadata(rhs)
@@ -1152,7 +1144,7 @@ fn overlay_coerced_field_time_precision(base: Field, lhs: &Field, rhs: &Field) -
 
 /// Retain physical coercion while resolving nested logical identity from both inputs.
 fn coerced_nested_type(target: DataType, lhs: &DataType, rhs: &DataType) -> Option<DataType> {
-    if !may_contain_field_metadata(&target) {
+    if !crate::metadata::may_contain_nested_field_metadata(&target) {
         return Some(target);
     }
     let lhs_field = Field::new("", lhs.clone(), true);
@@ -1166,6 +1158,8 @@ fn coerced_nested_type(target: DataType, lhs: &DataType, rhs: &DataType) -> Opti
     let target_field = Field::new("", target, true);
     let coerced =
         crate::metadata::coerced_type_field(&target_field, &[&lhs_field, &rhs_field]).ok()?;
+    // UUID coercion strips non-type nested metadata via `coerced_type_field` so
+    // `coerce(a, b) == coerce(b, a)` holds even when column/Parquet field metadata differs.
     if has_uuid {
         Some(coerced.data_type().clone())
     } else {

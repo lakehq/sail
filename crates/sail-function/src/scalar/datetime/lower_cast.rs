@@ -17,6 +17,7 @@ use sail_common::datetime::calendar::{MILLIS_PER_DAY, ticks_per_second, unit_ran
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata};
 use sail_common_datafusion::array::record_batch::normalize_field_timestamps_to_utc;
+use sail_common_datafusion::array::transform::match_reordered_struct_fields;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
     SAIL_TIME_PRECISION_METADATA_KEY, field_spark_interval_metadata, field_time_precision,
@@ -32,9 +33,7 @@ use crate::scalar::datetime::convert_tz::{
 };
 use crate::scalar::datetime::date::Date;
 use crate::scalar::datetime::interval::{CalendarInterval, DayTimeInterval, YearMonthInterval};
-use crate::scalar::datetime::time::{
-    Time, time_data_type_for_precision, time_precision_for_data_type,
-};
+use crate::scalar::datetime::time::{Time, time_data_type_for_precision};
 use crate::scalar::datetime::timestamp::{NumericTimestampMode, Timestamp};
 use crate::scalar::datetime::timestamp_cast::{
     ContainerTemporalCast, TimestampUnitDownscale, cast_timestamp_ltz_to_ntz,
@@ -273,10 +272,20 @@ pub fn is_session_timezone_sensitive_cast(source: &DataType, target: &DataType) 
     }
 
     match (source, target) {
-        (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => sf
-            .iter()
-            .zip(tf.iter())
-            .any(|(s, t)| field_is_session_timezone_sensitive_cast(s, t)),
+        (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => {
+            match match_reordered_struct_fields(sf, tf) {
+                Some(reorder) => tf.iter().enumerate().any(|(tgt_i, t)| {
+                    reorder
+                        .get(tgt_i)
+                        .and_then(|&src_i| sf.get(src_i))
+                        .is_some_and(|s| field_is_session_timezone_sensitive_cast(s, t))
+                }),
+                None => sf
+                    .iter()
+                    .zip(tf.iter())
+                    .any(|(s, t)| field_is_session_timezone_sensitive_cast(s, t)),
+            }
+        }
         (
             DataType::List(s)
             | DataType::LargeList(s)
@@ -289,9 +298,14 @@ pub fn is_session_timezone_sensitive_cast(source: &DataType, target: &DataType) 
             | DataType::ListView(t)
             | DataType::LargeListView(t),
         ) => field_is_session_timezone_sensitive_cast(s, t),
-        (DataType::Map(se, _), DataType::Map(te, _)) => {
-            field_is_session_timezone_sensitive_cast(se, te)
-        }
+        (DataType::Map(se, _), DataType::Map(te, _)) => match (se.data_type(), te.data_type()) {
+            // Map entries are always positional (key at 0, value at 1), never matched by name.
+            (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => sf
+                .iter()
+                .zip(tf.iter())
+                .any(|(s, t)| field_is_session_timezone_sensitive_cast(s, t)),
+            _ => field_is_session_timezone_sensitive_cast(se, te),
+        },
         (DataType::Union(sf, sm), DataType::Union(tf, tm)) if sm == tm && sf.len() == tf.len() => {
             sf.iter()
                 .zip(tf.iter())
@@ -556,9 +570,7 @@ fn lower_temporal_cast_transformed(
         {
             return Ok(Transformed::yes(expr));
         }
-        let precision = field_time_precision(target_field)
-            .or_else(|| time_precision_for_data_type(target_type))
-            .unwrap_or(6);
+        let precision = field_time_precision(target_field).unwrap_or(6);
         let converted = ScalarUDF::from(Time::new_cast(
             ansi_mode,
             Some(session_tz_arc),
@@ -974,7 +986,40 @@ pub fn rewrite_session_timestamp_expr_transformed(
     expr.transform_down(|node| rewrite_single_node(node, schema, session_tz, spark_tz, ansi_mode))
 }
 
+fn is_always_null_expr(expr: &Expr, schema: &DFSchema) -> bool {
+    match expr {
+        Expr::Literal(v, _) => v.is_null(),
+        Expr::Alias(alias) => is_always_null_expr(&alias.expr, schema),
+        Expr::Cast(Cast { expr: inner, .. }) | Expr::TryCast(TryCast { expr: inner, .. }) => {
+            is_always_null_expr(inner, schema)
+        }
+        Expr::Case(case) => {
+            case.when_then_expr
+                .iter()
+                .all(|(_, then_expr)| is_always_null_expr(then_expr, schema))
+                && case
+                    .else_expr
+                    .as_deref()
+                    .is_none_or(|else_expr| is_always_null_expr(else_expr, schema))
+        }
+        _ => expr
+            .to_field(schema)
+            .ok()
+            .is_some_and(|(_, f)| unwrap_dictionary_and_ree(f.data_type()).is_null()),
+    }
+}
+
+fn time_unit_of(dt: &DataType) -> Option<TimeUnit> {
+    match unwrap_dictionary_and_ree(dt) {
+        DataType::Time32(unit) | DataType::Time64(unit) => Some(*unit),
+        _ => None,
+    }
+}
+
 fn effective_time_precision(expr: &Expr, source_field: &Field, schema: &DFSchema) -> Option<u8> {
+    if is_always_null_expr(expr, schema) {
+        return field_time_precision(source_field).map(|_| 0);
+    }
     match expr {
         Expr::Alias(alias) => {
             if let Some(meta) = &alias.metadata
@@ -985,22 +1030,36 @@ fn effective_time_precision(expr: &Expr, source_field: &Field, schema: &DFSchema
             let (_, inner_field) = alias.expr.to_field(schema).ok()?;
             effective_time_precision(&alias.expr, inner_field.as_ref(), schema)
         }
+        Expr::Cast(Cast { expr: inner, .. }) | Expr::TryCast(TryCast { expr: inner, .. }) => {
+            let cast_p = field_time_precision(source_field)?;
+            if let Ok((_, inner_field)) = inner.to_field(schema)
+                && let (Some(inner_u), Some(cast_u)) = (
+                    time_unit_of(inner_field.data_type()),
+                    time_unit_of(source_field.data_type()),
+                )
+                && unit_rank(inner_u) < unit_rank(cast_u)
+                && let Some(inner_p) = effective_time_precision(inner, inner_field.as_ref(), schema)
+            {
+                return Some(inner_p.min(cast_p));
+            }
+            Some(cast_p)
+        }
         Expr::Case(case) => {
             let mut max_p: Option<u8> = None;
             for (_, then_expr) in &case.when_then_expr {
-                let (_, branch_field) = then_expr.to_field(schema).ok()?;
-                if unwrap_dictionary_and_ree(branch_field.data_type()).is_null() {
+                if is_always_null_expr(then_expr, schema) {
                     continue;
                 }
+                let (_, branch_field) = then_expr.to_field(schema).ok()?;
                 let p = effective_time_precision(then_expr, branch_field.as_ref(), schema)?;
                 max_p = Some(max_p.map_or(p, |cur| cur.max(p)));
             }
-            if let Some(else_expr) = &case.else_expr {
+            if let Some(else_expr) = &case.else_expr
+                && !is_always_null_expr(else_expr, schema)
+            {
                 let (_, branch_field) = else_expr.to_field(schema).ok()?;
-                if !unwrap_dictionary_and_ree(branch_field.data_type()).is_null() {
-                    let p = effective_time_precision(else_expr, branch_field.as_ref(), schema)?;
-                    max_p = Some(max_p.map_or(p, |cur| cur.max(p)));
-                }
+                let p = effective_time_precision(else_expr, branch_field.as_ref(), schema)?;
+                max_p = Some(max_p.map_or(p, |cur| cur.max(p)));
             }
             max_p
         }

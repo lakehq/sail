@@ -7,32 +7,25 @@ use arrow::array::{BooleanArray, new_null_array};
 use arrow::compute::kernels::zip::zip;
 use arrow::compute::{and, is_not_null, is_null};
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
-use datafusion_common::utils::take_function_args;
-use datafusion_common::{
-    Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_datafusion_err, plan_err,
-};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
 use datafusion_expr::conditional_expressions::CaseBuilder;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
-    ColumnarValue, Documentation, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, Volatility, cast,
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility, cast,
 };
-use datafusion_functions::core::greatest::GreatestFunc;
-use datafusion_functions::core::least::LeastFunc;
-use datafusion_functions::core::nullif::NullIfFunc;
 use itertools::Itertools;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    coerce_nested_type, coerced_type_field, field_with_type_metadata, widest_interval_metadata,
+    coerce_nested_type, coerced_type_field, widest_interval_metadata,
 };
-use sail_common_datafusion::type_coercion::binary_type_coercion::{
-    comparison_coercion, try_type_union_resolution,
-};
+use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::conditional::coalesce_lazy::CoalesceLazy;
+use crate::scalar::conditional::greatest_least_nullif::{cast_array_to_type, cast_scalar_to_type};
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct CoalesceFunc {
@@ -77,22 +70,20 @@ impl ScalarUDFImpl for CoalesceFunc {
             .iter()
             .map(|f| f.data_type().clone())
             .collect::<Vec<_>>();
-        let return_type = if is_all_null_or_time(&arg_types) {
-            try_type_union_resolution(&arg_types)?
-                .into_iter()
-                .next()
-                .ok_or_else(|| plan_datafusion_err!("coalesce must have at least one argument"))?
-        } else {
-            let Some(dt) = args
-                .arg_fields
-                .iter()
-                .map(|f| f.data_type())
-                .find_or_first(|d| !d.is_null())
-                .cloned()
-            else {
-                return plan_err!("coalesce must have at least one argument");
-            };
-            dt
+        let return_type = match resolve_coalesce_type(&arg_types)? {
+            Some(dt) => dt,
+            None => {
+                let Some(dt) = args
+                    .arg_fields
+                    .iter()
+                    .map(|f| f.data_type())
+                    .find_or_first(|d| !d.is_null())
+                    .cloned()
+                else {
+                    return plan_err!("coalesce must have at least one argument");
+                };
+                dt
+            }
         };
         let sources = args
             .arg_fields
@@ -175,11 +166,7 @@ impl ScalarUDFImpl for CoalesceFunc {
                 }
                 match arg {
                     ColumnarValue::Array(array) => {
-                        let array = if array.data_type() == &return_type {
-                            array
-                        } else {
-                            arrow::compute::cast(array.as_ref(), &return_type)?
-                        };
+                        let array = cast_array_to_type(&array, &return_type)?;
                         let to_apply = and(&remainder, &is_not_null(array.as_ref())?)?;
                         current_value = zip(&to_apply, &array, &current_value)?;
                         remainder = and(&remainder, &is_null(&array)?)?;
@@ -188,11 +175,7 @@ impl ScalarUDFImpl for CoalesceFunc {
                         if value.is_null() {
                             continue;
                         } else {
-                            let value = if value.data_type() == return_type {
-                                value
-                            } else {
-                                value.cast_to(&return_type)?
-                            };
+                            let value = cast_scalar_to_type(value, &return_type)?;
                             let last_value = value.to_scalar()?;
                             current_value = zip(&remainder, &last_value, &current_value)?;
                             break;
@@ -209,14 +192,9 @@ impl ScalarUDFImpl for CoalesceFunc {
                 .iter()
                 .find(|x| matches!(x, ColumnarValue::Scalar(s) if !s.is_null()))
             {
-                Some(ColumnarValue::Scalar(value)) => {
-                    let value = if value.data_type() == return_type {
-                        value.clone()
-                    } else {
-                        value.cast_to(&return_type)?
-                    };
-                    Ok(ColumnarValue::Scalar(value))
-                }
+                Some(ColumnarValue::Scalar(value)) => Ok(ColumnarValue::Scalar(
+                    cast_scalar_to_type(value.clone(), &return_type)?,
+                )),
                 Some(value) => Ok(value.clone()),
                 None => Ok(ColumnarValue::Scalar(ScalarValue::try_from(&return_type)?)),
             }
@@ -239,7 +217,9 @@ impl ScalarUDFImpl for CoalesceFunc {
                     arg_fields: &[Arc::clone(&arg_field)],
                     scalar_arguments: &[scalar_argument],
                 })?;
-                if arg_field.metadata() != return_field.metadata() {
+                if arg_field.metadata() != return_field.metadata()
+                    || arg_field.data_type() != return_field.data_type()
+                {
                     // Keep `CoalesceFunc` so non-type column metadata (e.g. `comment`,
                     // `PARQUET:field_id`) is stripped as required by `return_field_from_args`.
                     return Ok(ExprSimplifyResult::Original(args));
@@ -365,9 +345,7 @@ impl ScalarUDFImpl for CoalesceFunc {
             return Ok(arg_types.to_vec());
         }
         let mut coerced = try_type_union_resolution(arg_types)?;
-        if let Some(common) = coerced.first()
-            && common.is_nested()
-        {
+        if let Some(common) = coerced.first() {
             let sources = arg_types.iter().collect::<Vec<_>>();
             let resolved = coerce_nested_type(common.clone(), &sources)?;
             coerced.fill(resolved);
@@ -376,366 +354,57 @@ impl ScalarUDFImpl for CoalesceFunc {
     }
 }
 
-fn is_all_null_or_fixed16(arg_types: &[DataType]) -> bool {
+fn resolve_coalesce_type(arg_types: &[DataType]) -> Result<Option<DataType>> {
+    if is_all_null_or_time(arg_types) {
+        let mut non_null = arg_types.iter().filter(|t| !t.is_null());
+        let first = non_null.next();
+        let mixed_with_ree = first.is_some_and(|first| {
+            let has_ree = matches!(first, DataType::RunEndEncoded(_, _))
+                || arg_types
+                    .iter()
+                    .any(|t| matches!(t, DataType::RunEndEncoded(_, _)));
+            has_ree && non_null.any(|t| t != first)
+        });
+        if mixed_with_ree {
+            let unwrapped = arg_types
+                .iter()
+                .map(|t| unwrap_dictionary_and_ree(t).clone())
+                .collect::<Vec<_>>();
+            let Ok(coerced) = try_type_union_resolution(&unwrapped) else {
+                return Ok(None);
+            };
+            return Ok(coerced.into_iter().next());
+        }
+    }
+    let Ok(coerced) = try_type_union_resolution(arg_types) else {
+        return Ok(None);
+    };
+    let Some(common) = coerced.into_iter().next() else {
+        return Ok(None);
+    };
+    let sources = arg_types.iter().collect::<Vec<_>>();
+    Ok(Some(coerce_nested_type(common, &sources)?))
+}
+
+pub(super) fn is_all_null_or_fixed16(arg_types: &[DataType]) -> bool {
     arg_types.contains(&DataType::FixedSizeBinary(16))
         && arg_types
             .iter()
             .all(|t| matches!(t, DataType::Null | DataType::FixedSizeBinary(16)))
 }
 
-fn is_all_null_or_time(arg_types: &[DataType]) -> bool {
-    arg_types
-        .iter()
-        .any(|t| matches!(t, DataType::Time32(_) | DataType::Time64(_)))
-        && arg_types.iter().all(|t| {
-            matches!(
-                t,
-                DataType::Null | DataType::Time32(_) | DataType::Time64(_)
-            )
-        })
-}
-
-fn align_columnar_to_type(value: ColumnarValue, target_type: &DataType) -> Result<ColumnarValue> {
-    match value {
-        ColumnarValue::Array(array) => {
-            if array.data_type() == target_type {
-                Ok(ColumnarValue::Array(array))
-            } else if array.data_type().is_null() {
-                Ok(ColumnarValue::Array(new_null_array(
-                    target_type,
-                    array.len(),
-                )))
-            } else {
-                Ok(ColumnarValue::Array(arrow::compute::cast(
-                    array.as_ref(),
-                    target_type,
-                )?))
-            }
-        }
-        ColumnarValue::Scalar(scalar) => {
-            if &scalar.data_type() == target_type {
-                Ok(ColumnarValue::Scalar(scalar))
-            } else if scalar.is_null() {
-                Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(
-                    target_type,
-                )?))
-            } else {
-                Ok(ColumnarValue::Scalar(scalar.cast_to(target_type)?))
-            }
-        }
-    }
-}
-
-fn resolve_greatest_least_type(name: &str, arg_types: &[DataType]) -> Result<DataType> {
-    let Some((first, rest)) = arg_types.split_first() else {
-        return plan_err!("{name} was called without any arguments. It requires at least 1.");
-    };
-    let mut common = first.clone();
-    for dt in rest {
-        let Some(next) = comparison_coercion(&common, dt) else {
-            return plan_err!("Cannot find a common type for arguments to {name}");
-        };
-        common = next;
-    }
-    if common.is_nested() {
-        let sources = arg_types.iter().collect::<Vec<_>>();
-        common = coerce_nested_type(common, &sources)?;
-    }
-    Ok(common)
-}
-
-fn coerce_greatest_least_types(name: &str, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-    let common = resolve_greatest_least_type(name, arg_types)?;
-    if is_all_null_or_fixed16(arg_types) || is_all_null_or_time(arg_types) {
-        return Ok(arg_types.to_vec());
-    }
-    Ok(vec![common; arg_types.len()])
-}
-
-fn greatest_least_return_field(name: &str, args: ReturnFieldArgs) -> Result<FieldRef> {
-    let arg_types = args
-        .arg_fields
-        .iter()
-        .map(|f| f.data_type().clone())
-        .collect::<Vec<_>>();
-    let common = resolve_greatest_least_type(name, &arg_types)?;
-    let sources = args
-        .arg_fields
-        .iter()
-        .map(AsRef::as_ref)
-        .collect::<Vec<_>>();
-    let mut field = coerced_type_field(&Field::new(name, common, true), &sources)?;
-    if matches!(
-        unwrap_dictionary_and_ree(field.data_type()),
-        DataType::Duration(_) | DataType::Interval(IntervalUnit::YearMonth | IntervalUnit::DayTime)
-    ) {
-        let fields = args
-            .arg_fields
-            .iter()
-            .map(|f| f.as_ref())
-            .zip(args.scalar_arguments.iter().copied());
-        match widest_interval_metadata(fields)? {
-            Some(interval) => {
-                field
-                    .metadata_mut()
-                    .insert(SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), interval);
-            }
-            None => {
-                field
-                    .metadata_mut()
-                    .remove(SAIL_SPARK_INTERVAL_METADATA_KEY);
-            }
-        }
-    }
-    Ok(Arc::new(field))
-}
-
-fn invoke_greatest_least(
-    delegate: &impl ScalarUDFImpl,
-    args: ScalarFunctionArgs,
-) -> Result<ColumnarValue> {
-    let target_type = args.return_field.data_type().clone();
-    if args.args.iter().all(|a| a.data_type() == target_type) {
-        return delegate.invoke_with_args(args);
-    }
-    let aligned_args = args
-        .args
-        .into_iter()
-        .map(|arg| align_columnar_to_type(arg, &target_type))
-        .collect::<Result<Vec<_>>>()?;
-    let arg_fields = args
-        .arg_fields
-        .into_iter()
-        .map(|f| Arc::new(f.as_ref().clone().with_data_type(target_type.clone())))
-        .collect();
-    delegate.invoke_with_args(ScalarFunctionArgs {
-        args: aligned_args,
-        arg_fields,
-        number_rows: args.number_rows,
-        return_field: args.return_field,
-        config_options: args.config_options,
+pub(super) fn is_all_null_or_time(arg_types: &[DataType]) -> bool {
+    arg_types.iter().any(|t| {
+        matches!(
+            unwrap_dictionary_and_ree(t),
+            DataType::Time32(_) | DataType::Time64(_)
+        )
+    }) && arg_types.iter().all(|t| {
+        matches!(
+            unwrap_dictionary_and_ree(t),
+            DataType::Null | DataType::Time32(_) | DataType::Time64(_)
+        )
     })
-}
-
-/// Spark-compatible `greatest` delegating to DataFusion's `GreatestFunc` while preserving
-/// logical-type metadata (including widened `sail:time_precision`, interval qualifiers, and UUID
-/// consensus) and supporting cross-unit `TIME` coercion.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct SparkGreatest {
-    delegate: GreatestFunc,
-}
-
-impl Default for SparkGreatest {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SparkGreatest {
-    pub fn new() -> Self {
-        Self {
-            delegate: GreatestFunc::new(),
-        }
-    }
-}
-
-impl ScalarUDFImpl for SparkGreatest {
-    fn name(&self) -> &str {
-        self.delegate.name()
-    }
-
-    fn signature(&self) -> &Signature {
-        self.delegate.signature()
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        greatest_least_return_field(self.name(), args)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        invoke_greatest_least(&self.delegate, args)
-    }
-
-    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        coerce_greatest_least_types(self.name(), arg_types)
-    }
-
-    fn documentation(&self) -> Option<&Documentation> {
-        self.delegate.documentation()
-    }
-}
-
-/// Spark-compatible `least` delegating to DataFusion's `LeastFunc` while preserving logical-type
-/// metadata (including widened `sail:time_precision`, interval qualifiers, and UUID consensus) and
-/// supporting cross-unit `TIME` coercion.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct SparkLeast {
-    delegate: LeastFunc,
-}
-
-impl Default for SparkLeast {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SparkLeast {
-    pub fn new() -> Self {
-        Self {
-            delegate: LeastFunc::new(),
-        }
-    }
-}
-
-impl ScalarUDFImpl for SparkLeast {
-    fn name(&self) -> &str {
-        self.delegate.name()
-    }
-
-    fn signature(&self) -> &Signature {
-        self.delegate.signature()
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        greatest_least_return_field(self.name(), args)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        invoke_greatest_least(&self.delegate, args)
-    }
-
-    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        coerce_greatest_least_types(self.name(), arg_types)
-    }
-
-    fn documentation(&self) -> Option<&Documentation> {
-        self.delegate.documentation()
-    }
-}
-
-/// Spark-compatible `nullif` delegating to DataFusion's `NullIfFunc` while preserving argument
-/// 0's logical-type metadata (e.g. `NULLIF(TIME(p1), TIME(p2)) -> TIME(p1)`) and widening
-/// mismatched `TIME` comparison units cleanly at execution time.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct SparkNullIf {
-    delegate: NullIfFunc,
-    signature: Signature,
-}
-
-impl Default for SparkNullIf {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SparkNullIf {
-    pub fn new() -> Self {
-        Self {
-            delegate: NullIfFunc::new(),
-            signature: Signature::user_defined(Volatility::Immutable),
-        }
-    }
-}
-
-impl ScalarUDFImpl for SparkNullIf {
-    fn name(&self) -> &str {
-        self.delegate.name()
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let [lhs, _rhs] = take_function_args(self.name(), args.arg_fields)?;
-        Ok(Arc::new(field_with_type_metadata(
-            self.name(),
-            lhs.as_ref(),
-            true,
-        )))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [lhs, rhs] = take_function_args(self.name(), &args.args)?;
-        let lhs_dt = lhs.data_type();
-        let rhs_dt = rhs.data_type();
-        let return_dt = args.return_field.data_type().clone();
-        if lhs_dt == rhs_dt && lhs_dt == return_dt {
-            return self.delegate.invoke_with_args(args);
-        }
-        let cmp_dt = comparison_coercion(&lhs_dt, &rhs_dt).ok_or_else(|| {
-            exec_datafusion_err!(
-                "Cannot find a common type for arguments to {}: {lhs_dt} and {rhs_dt}",
-                self.name()
-            )
-        })?;
-        let [lhs, rhs] = take_function_args(self.name(), args.args)?;
-        let lhs_cmp = align_columnar_to_type(lhs, &cmp_dt)?;
-        let rhs_cmp = align_columnar_to_type(rhs, &cmp_dt)?;
-        let arg_fields = args
-            .arg_fields
-            .into_iter()
-            .map(|f| Arc::new(f.as_ref().clone().with_data_type(cmp_dt.clone())))
-            .collect();
-        let cmp_return_field = Arc::new(args.return_field.as_ref().clone().with_data_type(cmp_dt));
-        let result = self.delegate.invoke_with_args(ScalarFunctionArgs {
-            args: vec![lhs_cmp, rhs_cmp],
-            arg_fields,
-            number_rows: args.number_rows,
-            return_field: cmp_return_field,
-            config_options: args.config_options,
-        })?;
-        align_columnar_to_type(result, &return_dt)
-    }
-
-    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        let [lhs, rhs] = take_function_args(self.name(), arg_types)?;
-        if matches!(lhs, DataType::Time32(_) | DataType::Time64(_))
-            && matches!(
-                rhs,
-                DataType::Null | DataType::Time32(_) | DataType::Time64(_)
-            )
-        {
-            return Ok(vec![lhs.clone(), rhs.clone()]);
-        }
-        if lhs.is_null() && rhs.is_null() {
-            return Ok(vec![DataType::Utf8View, DataType::Utf8View]);
-        }
-        let Some(common) = comparison_coercion(lhs, rhs) else {
-            return plan_err!(
-                "Cannot find a common type for arguments to {}: {lhs} and {rhs}",
-                self.name()
-            );
-        };
-        let common = if common.is_nested() {
-            coerce_nested_type(common, &[lhs, rhs])?
-        } else {
-            common
-        };
-        Ok(vec![common.clone(), common])
-    }
-
-    fn documentation(&self) -> Option<&Documentation> {
-        self.delegate.documentation()
-    }
 }
 
 // See `CoalesceFunc::simplify`.

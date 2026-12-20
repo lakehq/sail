@@ -106,8 +106,9 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = function_context.schema;
     let (_, left_field) = left.to_field(schema)?;
     let left_type = left_field.data_type().clone();
-    // The first argument is evaluated twice, so a volatile one keeps the native function.
-    // TODO: The native function returns the common type rather than the first argument's type.
+    // The CASE lowering below evaluates the first argument twice, so a volatile first argument
+    // delegates to `SparkNullIf` (which preserves the first argument's `TIME` type/precision while
+    // delegating non-`TIME` inputs to DataFusion's `NullIfFunc`).
     if left.is_volatile() {
         return Ok(ScalarUDF::from(SparkNullIf::new()).call(vec![left, right]));
     }

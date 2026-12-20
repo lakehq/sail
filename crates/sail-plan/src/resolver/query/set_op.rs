@@ -16,6 +16,7 @@ use datafusion_expr::{
 use sail_common::spec;
 use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, coerce_nested_type, coerced_type_field, overlay_type_metadata,
+    sync_top_level_type_metadata,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_logical_optimizer::type_coercion::{TypeCoercion, coerce_union_schema};
@@ -290,14 +291,10 @@ impl PlanResolver<'_> {
                             {
                                 cast(value, data_type.clone())
                             } else {
-                                let mut cast_meta = source_field.metadata().clone();
-                                for key in TYPE_METADATA_KEYS {
-                                    if let Some(meta_val) = target_meta.get(key) {
-                                        cast_meta.insert(key.to_string(), meta_val.clone());
-                                    } else {
-                                        cast_meta.remove(key);
-                                    }
-                                }
+                                let cast_meta = sync_top_level_type_metadata(
+                                    source_field.metadata(),
+                                    target_meta,
+                                );
                                 let cast_field = Arc::new(
                                     Field::new(
                                         "cast",

@@ -2,5 +2,6 @@
 
 pub mod coalesce;
 pub mod coalesce_lazy;
+pub mod greatest_least_nullif;
 
-pub use coalesce::{SparkGreatest, SparkLeast, SparkNullIf};
+pub use greatest_least_nullif::{SparkGreatest, SparkLeast, SparkNullIf};

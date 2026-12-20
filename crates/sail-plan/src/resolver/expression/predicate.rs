@@ -26,6 +26,7 @@ use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_logical_optimizer::type_coercion::{
     case_result_type, cast_case_result_value, cast_nested_value,
     cast_with_preserved_time_precision, coerce_array_signature_time_arguments,
+    pin_nested_comparison_value,
 };
 
 use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal};
@@ -390,16 +391,18 @@ pub(super) fn coerce_comparison_predicate(
                 && let Some(targets) =
                     ansi_float_comparison_types(&data_types, config.case_sensitive)
             {
-                widened = true;
-                expr = Box::new(cast_comparison_operand(*expr, &expr_type, &targets[0]));
-                list = list
-                    .into_iter()
-                    .zip(&list_types)
-                    .zip(&targets[1..])
-                    .map(|((value, from), to)| cast_comparison_operand(value, from, to))
-                    .collect();
-                expr_type = targets[0].clone();
-                list_types = targets[1..].to_vec();
+                if let Some((expr_target, list_targets)) = targets.split_first() {
+                    widened = true;
+                    expr = Box::new(pin_nested_comparison_value(*expr, &expr_type, expr_target));
+                    list = list
+                        .into_iter()
+                        .zip(&list_types)
+                        .zip(list_targets)
+                        .map(|((value, from), to)| pin_nested_comparison_value(value, from, to))
+                        .collect();
+                    expr_type = expr_target.clone();
+                    list_types = list_targets.to_vec();
+                }
                 data_types = targets;
             }
 
@@ -534,7 +537,7 @@ pub(super) fn coerce_ansi_float_widening(
             values
                 .into_iter()
                 .zip(&types)
-                .map(|(value, from)| cast_comparison_operand(value, from, &DataType::Float64))
+                .map(|(value, from)| pin_nested_comparison_value(value, from, &DataType::Float64))
                 .collect()
         } else {
             values
@@ -587,7 +590,8 @@ pub(super) fn coerce_ansi_float_widening(
     })
 }
 
-/// Casts the values of a conditional expression to their common type.
+/// Casts the values of a conditional expression to their common type and pre-coerces mixed-unit
+/// or mixed-precision `TIME` arguments of `ArraySignature` scalar functions.
 ///
 /// DataFusion types a CASE expression by its first non-null result value, and the analyzer
 /// casts the values to their common type only after the expression is resolved. Casting the
@@ -598,6 +602,11 @@ pub(super) fn coerce_ansi_float_widening(
 /// can make nested fields of the value non-nullable later (e.g. `array(named_struct('a', 1))`),
 /// but CASE evaluation requires every value to have exactly the type of the expression.
 /// This also applies to the arguments of `coalesce`, which is evaluated as a CASE expression.
+///
+/// Similarly, scalar UDFs with [`datafusion_expr::TypeSignature::ArraySignature`] delegate
+/// type coercion to upstream DataFusion, which does not widen cross-unit `TIME` operands or
+/// preserve `sail:time_precision` metadata; pre-coercing them here ensures plan-time type
+/// queries (`typeof`, nested casts) observe the unified `TIME` precision before analysis.
 pub(super) fn coerce_conditional_values(
     expression: expr::Expr,
     schema: &DFSchemaRef,
@@ -605,8 +614,7 @@ pub(super) fn coerce_conditional_values(
     let expression = expression
         .transform_up(|expr| {
             if matches!(expr, expr::Expr::ScalarFunction(_)) {
-                let coerced = coerce_array_signature_time_arguments(expr, schema.as_ref())?;
-                Ok(Transformed::yes(coerced))
+                coerce_array_signature_time_arguments(expr, schema.as_ref())
             } else {
                 Ok(Transformed::no(expr))
             }
@@ -744,9 +752,7 @@ fn cast_nested_coalesce_arguments(
     let Ok(mut coerced_types) = try_type_union_resolution(&data_types) else {
         return Ok(expr::Expr::ScalarFunction(function));
     };
-    if let Some(common) = coerced_types.first()
-        && common.is_nested()
-    {
+    if let Some(common) = coerced_types.first() {
         let sources = data_types.iter().collect::<Vec<_>>();
         let Ok(resolved) = coerce_nested_type(common.clone(), &sources) else {
             return Ok(expr::Expr::ScalarFunction(function));
@@ -900,26 +906,6 @@ pub(in crate::resolver) fn ansi_float_comparison_types(
     }
 }
 
-fn cast_comparison_operand(expression: expr::Expr, from: &DataType, to: &DataType) -> expr::Expr {
-    if from == to {
-        if to.is_nested()
-            && !matches!(
-                expression,
-                expr::Expr::Column(_)
-                    | expr::Expr::OuterReferenceColumn(_, _)
-                    | expr::Expr::Literal(_, _)
-            )
-        {
-            cast_nested_value(expression, to)
-        } else {
-            expression
-        }
-    } else {
-        // Cast the complete operand once, including volatile arrays and structs.
-        cast(expression, to.clone())
-    }
-}
-
 fn has_mixed_time_units(left: &DataType, right: &DataType) -> bool {
     let left = unwrap_dictionary_and_ree(left);
     let right = unwrap_dictionary_and_ree(right);
@@ -978,8 +964,8 @@ fn coerce_comparison_pair(
         )
         && let Ok((left_target, right_target)) = targets.two()
     {
-        left = cast_comparison_operand(left, &left_type, &left_target);
-        right = cast_comparison_operand(right, &right_type, &right_target);
+        left = pin_nested_comparison_value(left, &left_type, &left_target);
+        right = pin_nested_comparison_value(right, &right_type, &right_target);
         left_type = left_target;
         right_type = right_target;
     }
@@ -995,8 +981,8 @@ fn coerce_comparison_pair(
         )
     {
         return Ok((
-            cast_comparison_operand(left, &left_type, &common_type),
-            cast_comparison_operand(right, &right_type, &common_type),
+            pin_nested_comparison_value(left, &left_type, &common_type),
+            pin_nested_comparison_value(right, &right_type, &common_type),
         ));
     }
 
@@ -1121,25 +1107,62 @@ pub(super) fn coerce_in_subquery_pair(
         )
     })
     .flatten();
-    let (left, right, left_type, right_type, left_numeric, right_numeric) =
-        if let Some(targets) = targets {
+    let (left, right, left_type, right_type, left_numeric, right_numeric) = if let Some(targets) =
+        targets
+        && let Ok((left_target, right_target)) = targets.two()
+    {
+        let left_was_cast = matches!(left, expr::Expr::Cast(_) | expr::Expr::TryCast(_));
+        let right_was_cast = matches!(right, expr::Expr::Cast(_) | expr::Expr::TryCast(_));
+        let left_coerced = pin_nested_comparison_value(left, left_type, &left_target);
+        let right_coerced = pin_nested_comparison_value(right, right_type, &right_target);
+        let left_changed = left_type != &left_target
+            || (!left_was_cast && matches!(left_coerced, expr::Expr::Cast(_)));
+        let right_changed = right_type != &right_target
+            || (!right_was_cast && matches!(right_coerced, expr::Expr::Cast(_)));
+        (
+            left_coerced,
+            right_coerced,
+            left_target,
+            right_target,
+            left_changed,
+            right_changed,
+        )
+    } else {
+        (
+            left,
+            right,
+            left_type.clone(),
+            right_type.clone(),
+            false,
+            false,
+        )
+    };
+    let (left, right, left_type, right_type, left_time, right_time) =
+        if has_mixed_time_units(&left_type, &right_type)
+            && let Some(common_type) = comparison_coercion_with_session_timezone(
+                &left_type,
+                &right_type,
+                Some(config.session_timezone.as_ref()),
+            )
+        {
+            let left_was_cast = matches!(left, expr::Expr::Cast(_) | expr::Expr::TryCast(_));
+            let right_was_cast = matches!(right, expr::Expr::Cast(_) | expr::Expr::TryCast(_));
+            let left_coerced = pin_nested_comparison_value(left, &left_type, &common_type);
+            let right_coerced = pin_nested_comparison_value(right, &right_type, &common_type);
+            let left_changed = left_type != common_type
+                || (!left_was_cast && matches!(left_coerced, expr::Expr::Cast(_)));
+            let right_changed = right_type != common_type
+                || (!right_was_cast && matches!(right_coerced, expr::Expr::Cast(_)));
             (
-                cast_comparison_operand(left, left_type, &targets[0]),
-                cast_comparison_operand(right, right_type, &targets[1]),
-                targets[0].clone(),
-                targets[1].clone(),
-                left_type != &targets[0],
-                right_type != &targets[1],
+                left_coerced,
+                right_coerced,
+                common_type.clone(),
+                common_type,
+                left_changed,
+                right_changed,
             )
         } else {
-            (
-                left,
-                right,
-                left_type.clone(),
-                right_type.clone(),
-                false,
-                false,
-            )
+            (left, right, left_type, right_type, false, false)
         };
     let Some(coercion) = find_timestamp_string_in_coercion(
         &[left_type.clone(), right_type.clone()],
@@ -1149,16 +1172,18 @@ pub(super) fn coerce_in_subquery_pair(
         return Ok((
             left,
             right,
-            left_numeric || left_renamed,
-            right_numeric || right_renamed,
+            left_numeric || left_time || left_renamed,
+            right_numeric || right_time || right_renamed,
         ));
     };
 
     let left_changed = left_renamed
         || left_numeric
+        || left_time
         || timestamp_string_coercion_requires_rewrite(&left_type, &coercion);
     let right_changed = right_renamed
         || right_numeric
+        || right_time
         || timestamp_string_coercion_requires_rewrite(&right_type, &coercion);
     let left = apply_timestamp_string_in_coercion(
         left,

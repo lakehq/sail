@@ -110,17 +110,8 @@ Feature: to_time (strict variant)
         | a pattern with an unmatched literal quote | '10:30'              | concat('HH', chr(39), 'mm')     | (?i)INVALID_DATETIME_PATTERN\|invalid datetime pattern             |
 
   Rule: The first argument must be a STRING, in BOTH the one- and two-argument forms
-    # Measured on Spark JVM 4.2.0 with spark.sql.timeType.enabled=true (the internal gate
-    # whose default is `Utils.isTesting`, so TIME is unreachable in a normal session
-    # unless the conf is set explicitly).
-    #
-    # Spark's ToTime declares the first parameter as STRING only and enforces it at
-    # ANALYSIS time, including in the one-argument form. Sail instead coerces DATE /
-    # TIMESTAMP / TIMESTAMP_NTZ / TIME straight to TIME and returns the time-of-day, so it
-    # ACCEPTS every query below. That makes Sail a superset of Spark here, which is a
-    # divergence rather than a feature: the @sail-only "Two-arg" outline earlier in this
-    # file asserts Sail's behaviour as if it were correct, and because @sail-only is
-    # skipped on the JVM it can never catch this.
+    # Spark 4.2+ ToTime declares the first parameter as STRING only and enforces it at
+    # analysis time in both the one- and two-argument forms.
 
     Scenario Outline: One-arg form rejects a non-STRING first argument: <case>
       Given config spark.sql.timeType.enabled = true

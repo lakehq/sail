@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use datafusion::arrow::datatypes::DataType;
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::functions_nested::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
+use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from::{MapFromArrays, MapFromEntries};
 use sail_function::scalar::map::str_to_map::StrToMap;
@@ -152,6 +156,32 @@ fn map_entries(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     Ok(ScalarUDF::from(MapEntries::new()).call(vec![map]))
 }
 
+fn map_keys_with_metadata(map: expr::Expr, schema: &DFSchemaRef) -> expr::Expr {
+    let keys = expr_fn::map_keys(map.clone());
+    let Ok((_, map_field)) = map.to_field(schema.as_ref()) else {
+        return keys;
+    };
+    let DataType::Map(entries, _) = unwrap_dictionary_and_ree(map_field.data_type()) else {
+        return keys;
+    };
+    let DataType::Struct(fields) = entries.data_type() else {
+        return keys;
+    };
+    let Some(key_field) = fields.first() else {
+        return keys;
+    };
+    let item_field = field_with_type_metadata(Field::LIST_FIELD_DEFAULT_NAME, key_field, true);
+    if item_field.metadata().is_empty() {
+        return keys;
+    }
+    cast(keys, DataType::List(Arc::new(item_field)))
+}
+
+fn map_keys(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let map = input.arguments.one()?;
+    Ok(map_keys_with_metadata(map, input.function_context.schema))
+}
+
 fn map_concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     use datafusion_expr::Expr;
 
@@ -163,20 +193,42 @@ fn map_concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         return Ok(lit(ScalarValue::Null));
     }
 
+    let schema = input.function_context.schema;
+    let any_null_value = input.arguments.iter().any(|map| {
+        let Ok((_, map_field)) = map.to_field(schema.as_ref()) else {
+            return false;
+        };
+        let DataType::Map(entries, _) = unwrap_dictionary_and_ree(map_field.data_type()) else {
+            return false;
+        };
+        let DataType::Struct(fields) = entries.data_type() else {
+            return false;
+        };
+        fields
+            .get(1)
+            .is_some_and(|value_field| value_field.data_type().is_null())
+    });
+
     // Build the result expression
-    let (keys, values) = input
+    let (keys, values): (Vec<_>, Vec<_>) = input
         .arguments
         .iter()
         .map(|map| {
-            (
-                expr_fn::map_keys(map.clone()),
-                expr_fn::map_values(map.clone()),
-            )
+            let map_keys = map_keys_with_metadata(map.clone(), schema);
+            let mut map_values = expr_fn::map_values(map.clone());
+            if any_null_value
+                && let Ok(DataType::List(item_field)) = map_values.get_type(schema.as_ref())
+                && !item_field.is_nullable()
+            {
+                let nullable_item = Arc::new(item_field.as_ref().clone().with_nullable(true));
+                map_values = cast(map_values, DataType::List(nullable_item));
+            }
+            (map_keys, map_values)
         })
         .unzip();
 
-    let keys = expr_fn::array_concat(keys);
-    let values = expr_fn::array_concat(values);
+    let keys = ScalarUDF::from(Concat::new()).call(keys);
+    let values = ScalarUDF::from(Concat::new()).call(values);
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
     let result = F::udf(MapFromArrays::new(last_value_wins))(ScalarFunctionInput {
@@ -205,8 +257,12 @@ fn map_concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     }
 }
 
-fn map_contains_key(map: expr::Expr, key: expr::Expr) -> expr::Expr {
-    expr_fn::array_has(expr_fn::map_keys(map), key)
+fn map_contains_key(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let (map, key) = input.arguments.two()?;
+    Ok(expr_fn::array_has(
+        map_keys_with_metadata(map, input.function_context.schema),
+        key,
+    ))
 }
 
 fn str_to_map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -231,11 +287,11 @@ pub(super) fn list_built_in_map_functions() -> Vec<(&'static str, ScalarFunction
     vec![
         ("map", F::custom(map)),
         ("map_concat", F::custom(map_concat)),
-        ("map_contains_key", F::binary(map_contains_key)),
+        ("map_contains_key", F::custom(map_contains_key)),
         ("map_entries", F::custom(map_entries)),
         ("map_from_arrays", F::custom(map_from_arrays)),
         ("map_from_entries", F::custom(map_from_entries)),
-        ("map_keys", F::unary(expr_fn::map_keys)),
+        ("map_keys", F::custom(map_keys)),
         ("map_values", F::unary(expr_fn::map_values)),
         ("str_to_map", F::custom(str_to_map)),
     ]

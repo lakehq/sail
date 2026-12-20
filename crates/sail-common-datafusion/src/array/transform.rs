@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -13,7 +14,7 @@ use datafusion::arrow::compute::{CastOptions, cast_with_options, take};
 use datafusion::arrow::datatypes::{
     ArrowNativeType, ArrowPrimitiveType, ArrowTimestampType, DataType, Date32Type, Date64Type,
     DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType, DurationSecondType,
-    Field, FieldRef, Int16Type, Int32Type, Int64Type, IntervalDayTimeType, IntervalUnit,
+    Field, FieldRef, Fields, Int16Type, Int32Type, Int64Type, IntervalDayTimeType, IntervalUnit,
     RunEndIndexType, Schema, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType,
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UnionFields, UnionMode,
 };
@@ -29,6 +30,10 @@ pub struct MapArrayOptions {
     pub mask_inactive_slots: bool,
     /// Also mask inactive slots when a child's source and target `DataType` are identical.
     pub mask_same_type: bool,
+    /// Match `Struct` fields by name when source and target share the same set of unique field
+    /// names in a different order (falling back to positional matching otherwise). `Map` entry
+    /// structs are always matched positionally (key at index 0, value at index 1).
+    pub match_struct_fields_by_name: bool,
 }
 
 impl MapArrayOptions {
@@ -40,8 +45,51 @@ impl MapArrayOptions {
             },
             mask_inactive_slots: true,
             mask_same_type: false,
+            match_struct_fields_by_name: false,
         }
     }
+}
+
+/// Returns `Some(indices)` mapping each target struct field index `i` to its matching source
+/// field index `indices[i]` when `source_fields` and `target_fields` have the same length and
+/// contain the exact same set of unique field names in a different order (a non-identity
+/// permutation).
+///
+/// Returns `None` when field names already align positionally, lengths differ, either struct has
+/// duplicate field names, or the field-name sets do not match (such as explicit SQL
+/// `CAST(struct<x, y> AS struct<a, b>)`). Callers fall back to positional matching whenever this
+/// returns `None`.
+pub fn match_reordered_struct_fields(
+    source_fields: &[FieldRef],
+    target_fields: &[FieldRef],
+) -> Option<Vec<usize>> {
+    if source_fields.len() != target_fields.len() || source_fields.len() < 2 {
+        return None;
+    }
+    if source_fields
+        .iter()
+        .zip(target_fields.iter())
+        .all(|(s, t)| s.name() == t.name())
+    {
+        return None;
+    }
+    let mut source_by_name: HashMap<&str, usize> = HashMap::with_capacity(source_fields.len());
+    for (idx, field) in source_fields.iter().enumerate() {
+        if source_by_name.insert(field.name().as_str(), idx).is_some() {
+            return None;
+        }
+    }
+    let mut seen_target: HashSet<&str> = HashSet::with_capacity(target_fields.len());
+    let mut mapping = Vec::with_capacity(target_fields.len());
+    for target in target_fields.iter() {
+        let name = target.name().as_str();
+        if !seen_target.insert(name) {
+            return None;
+        }
+        let &src_idx = source_by_name.get(name)?;
+        mapping.push(src_idx);
+    }
+    Some(mapping)
 }
 
 /// Direction for [`shift_timestamp_array_ticks`].
@@ -677,45 +725,15 @@ where
     }
 
     match (array.data_type(), target_field.data_type()) {
-        (DataType::Struct(_), DataType::Struct(target_fields)) => {
-            let s = array.as_struct_opt().ok_or_else(|| {
-                DataFusionError::Internal("Failed to downcast StructArray".to_string())
-            })?;
-            if s.num_columns() != target_fields.len() {
-                return Err(DataFusionError::Plan(format!(
-                    "Struct field count mismatch: expected {} fields but found {} fields",
-                    target_fields.len(),
-                    s.num_columns()
-                )));
-            }
-            if target_fields.is_empty() {
-                return Ok(Arc::new(StructArray::new_empty_fields(
-                    s.len(),
-                    s.nulls().cloned(),
-                )));
-            }
-            let child_nulls = NullBuffer::union(inherited_nulls, s.nulls());
-            let source_fields = source_field.and_then(|sf| match sf.data_type() {
-                DataType::Struct(fields) => Some(fields),
-                _ => None,
-            });
-            let children = s
-                .columns()
-                .iter()
-                .zip(target_fields.iter())
-                .enumerate()
-                .map(|(i, (c, tf))| {
-                    let sf = source_fields.and_then(|fields| fields.get(i).map(Arc::as_ref));
-                    map_arrow_array_impl(c, sf, tf, child_nulls.as_ref(), options, leaf_fn)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(StructArray::try_new_with_length(
-                target_fields.clone(),
-                children,
-                s.nulls().cloned(),
-                s.len(),
-            )?))
-        }
+        (DataType::Struct(_), DataType::Struct(target_fields)) => map_struct_array(
+            array,
+            source_field,
+            target_fields,
+            inherited_nulls,
+            options,
+            leaf_fn,
+            options.match_struct_fields_by_name,
+        ),
         (DataType::List(_), DataType::List(tf)) => map_generic_list::<i32, _>(
             array,
             source_list_elem(source_field),
@@ -1224,6 +1242,68 @@ where
     )?))
 }
 
+fn map_struct_array<F>(
+    array: &ArrayRef,
+    source_field: Option<&Field>,
+    target_fields: &Fields,
+    inherited_nulls: Option<&NullBuffer>,
+    options: &MapArrayOptions,
+    leaf_fn: &F,
+    match_by_name: bool,
+) -> Result<ArrayRef>
+where
+    F: Fn(&ArrayRef, Option<&Field>, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
+{
+    let s = array
+        .as_struct_opt()
+        .ok_or_else(|| DataFusionError::Internal("Failed to downcast StructArray".to_string()))?;
+    if s.num_columns() != target_fields.len() {
+        return Err(DataFusionError::Plan(format!(
+            "Struct field count mismatch: expected {} fields but found {} fields",
+            target_fields.len(),
+            s.num_columns()
+        )));
+    }
+    if target_fields.is_empty() {
+        return Ok(Arc::new(StructArray::new_empty_fields(
+            s.len(),
+            s.nulls().cloned(),
+        )));
+    }
+    let child_nulls = NullBuffer::union(inherited_nulls, s.nulls());
+    let source_fields = source_field.and_then(|sf| match sf.data_type() {
+        DataType::Struct(fields) => Some(fields),
+        _ => None,
+    });
+    let reorder = match_by_name
+        .then(|| match_reordered_struct_fields(s.fields(), target_fields))
+        .flatten();
+    let children = target_fields
+        .iter()
+        .enumerate()
+        .map(|(tgt_i, tf)| {
+            let src_i = reorder
+                .as_ref()
+                .and_then(|map| map.get(tgt_i).copied())
+                .unwrap_or(tgt_i);
+            let c = s.columns().get(src_i).ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "Struct source column index {src_i} out of bounds for {} columns",
+                    s.num_columns()
+                ))
+            })?;
+            let sf = source_fields.and_then(|fields| fields.get(src_i).map(Arc::as_ref));
+            map_arrow_array_impl(c, sf, tf, child_nulls.as_ref(), options, leaf_fn)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(StructArray::try_new_with_length(
+        target_fields.clone(),
+        children,
+        s.nulls().cloned(),
+        s.len(),
+    )?))
+}
+
 fn map_map_array<F>(
     array: &ArrayRef,
     source_entries: Option<&Field>,
@@ -1249,14 +1329,31 @@ where
         options.mask_inactive_slots
             && (options.mask_same_type || entries_arr.data_type() != target_entries.data_type()),
     )?;
-    let converted = map_arrow_array_impl(
-        &active_entries,
-        source_entries,
-        target_entries,
-        None,
-        options,
-        leaf_fn,
-    )?;
+    let converted =
+        if let Some(mapped) = leaf_fn(&active_entries, source_entries, target_entries, None)? {
+            mapped
+        } else if let DataType::Struct(target_fields) = target_entries.data_type() {
+            // Map entries are always positional (key at 0, value at 1), never matched by name,
+            // while structs nested inside keys/values still honor `options.match_struct_fields_by_name`.
+            map_struct_array(
+                &active_entries,
+                source_entries,
+                target_fields,
+                None,
+                options,
+                leaf_fn,
+                false,
+            )?
+        } else {
+            map_arrow_array_impl(
+                &active_entries,
+                source_entries,
+                target_entries,
+                None,
+                options,
+                leaf_fn,
+            )?
+        };
     let struct_entries = converted
         .as_struct_opt()
         .ok_or_else(|| {

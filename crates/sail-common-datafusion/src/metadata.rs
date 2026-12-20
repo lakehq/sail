@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
+use arrow_schema::Metadata;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
@@ -514,22 +515,40 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
             }
             DataType::RunEndEncoded(run_ends, values) => {
                 let target_leaf = crate::data_type::unwrap_dictionary_and_ree(values.data_type());
-                let value_sources = sources
+                let owned_value_sources = sources
                     .iter()
+                    .copied()
                     .filter_map(|source| match source.data_type() {
-                        DataType::RunEndEncoded(_, source_values) => Some(source_values.as_ref()),
+                        DataType::RunEndEncoded(_, source_values) => {
+                            let mut field = source_values.as_ref().clone();
+                            if default_time_precision(crate::data_type::unwrap_dictionary_and_ree(
+                                field.data_type(),
+                            ))
+                            .is_some()
+                                && let Some(precision) =
+                                    source.metadata().get(SAIL_TIME_PRECISION_METADATA_KEY)
+                            {
+                                field.metadata_mut().insert(
+                                    SAIL_TIME_PRECISION_METADATA_KEY.to_string(),
+                                    precision.clone(),
+                                );
+                            }
+                            Some(field)
+                        }
                         other => {
                             let source_leaf = crate::data_type::unwrap_dictionary_and_ree(other);
                             (source_leaf == target_leaf
                                 || (default_time_precision(source_leaf).is_some()
-                                    && default_time_precision(target_leaf).is_some()))
-                            .then_some(*source)
+                                    && default_time_precision(target_leaf).is_some())
+                                || (source_leaf.is_nested() && target_leaf.is_nested()))
+                            .then(|| source.clone())
                         }
                     })
                     .collect::<Vec<_>>();
+                let value_source_refs = owned_value_sources.iter().collect::<Vec<_>>();
                 DataType::RunEndEncoded(
                     Arc::clone(run_ends),
-                    Arc::new(coerced_type_field(values, &value_sources)?),
+                    Arc::new(coerced_type_field(values, &value_source_refs)?),
                 )
             }
             DataType::Dictionary(key_type, value_type) => {
@@ -688,18 +707,25 @@ fn overlay_type_metadata_data_type(base_dt: &DataType, typed_dt: &DataType) -> D
     }
 }
 
-/// Builds a [`Field`] with `typed`'s name, nullability, and `DataType` structure,
-/// preserving all non-type metadata from `base` recursively while replacing only
-/// [`TYPE_METADATA_KEYS`] at every matching level from `typed`.
-pub fn overlay_type_metadata(base: &Field, typed: &Field) -> Field {
-    let mut metadata = base.metadata().clone();
+/// Builds a metadata map preserving all non-type metadata from `base` while
+/// synchronizing only [`TYPE_METADATA_KEYS`] from `typed`.
+pub fn sync_top_level_type_metadata(base: &Metadata, typed: &Metadata) -> Metadata {
+    let mut metadata = base.clone();
     for key in TYPE_METADATA_KEYS {
-        if let Some(value) = typed.metadata().get(key) {
-            metadata.insert(key.to_string(), value.clone());
+        if let Some(value) = typed.get(key) {
+            metadata.insert(key, value.clone());
         } else {
             metadata.remove(key);
         }
     }
+    metadata
+}
+
+/// Builds a [`Field`] with `typed`'s name, nullability, and `DataType` structure,
+/// preserving all non-type metadata from `base` recursively while replacing only
+/// [`TYPE_METADATA_KEYS`] at every matching level from `typed`.
+pub fn overlay_type_metadata(base: &Field, typed: &Field) -> Field {
+    let metadata = sync_top_level_type_metadata(base.metadata(), typed.metadata());
     let data_type = if crate::schema::is_opaque_storage_field(typed) {
         typed.data_type().clone()
     } else {
@@ -835,7 +861,7 @@ fn with_nested_nullability(data_type: DataType, source: &DataType) -> DataType {
     }
 }
 
-fn may_contain_nested_field_metadata(data_type: &DataType) -> bool {
+pub(crate) fn may_contain_nested_field_metadata(data_type: &DataType) -> bool {
     match data_type {
         DataType::Dictionary(_, value_type) => may_contain_nested_field_metadata(value_type),
         DataType::RunEndEncoded(_, _) => true,
