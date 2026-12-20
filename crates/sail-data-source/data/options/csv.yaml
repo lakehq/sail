@@ -912,7 +912,7 @@
   default:
     value: "true"
     parser: crate::options::parsers::parse_bool
-  supported: false
+  supported: true
   rust_type: bool
   scopes:
     - read
@@ -926,6 +926,29 @@
       keys:
         - option.prefer_date
         - option.preferDate
+      parser: crate::options::parsers::parse_bool
+
+- key: prefer_timestamp_ntz
+  description: |
+    During schema inference (`infer_schema`), prefers `TIMESTAMP_NTZ` over `TIMESTAMP_LTZ` for offset-free timestamp
+    strings when `true`.
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_bool
+  supported: true
+  rust_type: bool
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - prefer_timestamp_ntz
+        - preferTimestampNTZ
+      parser: crate::options::parsers::parse_bool
+    - type: table_property
+      keys:
+        - option.prefer_timestamp_ntz
+        - option.preferTimestampNTZ
       parser: crate::options::parsers::parse_bool
 
 - key: enable_date_time_parsing_fallback

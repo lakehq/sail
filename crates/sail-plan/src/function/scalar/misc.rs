@@ -2,16 +2,17 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field};
 use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit, when};
 use datafusion_spark::function::bitmap::expr_fn as bitmap_fn;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::utils::quote_namespace_if_needed;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::input_file::{InputFileBlockLengthFunc, InputFileBlockStartFunc};
-use sail_common_datafusion::session::plan::PlanService;
+use sail_common_datafusion::session::plan::{PlanFormatter, PlanService};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::misc::aes::{AESDecrypt, AESEncrypt, TryAESDecrypt, TryAESEncrypt};
@@ -29,6 +30,7 @@ use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::resolver::expression::literal::SAIL_TIME_PRECISION_METADATA_KEY;
 
 fn assert_true(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput { arguments, .. } = input;
@@ -108,19 +110,66 @@ fn input_file_block_length() -> expr::Expr {
     ScalarUDF::from(InputFileBlockLengthFunc::new()).call(vec![])
 }
 
+fn format_typeof_field(field: &Field, formatter: &dyn PlanFormatter) -> PlanResult<String> {
+    if matches!(
+        unwrap_dictionary_and_ree(field.data_type()),
+        DataType::Time32(_) | DataType::Time64(_)
+    ) && let Some(p) = field.metadata().get(SAIL_TIME_PRECISION_METADATA_KEY)
+    {
+        return Ok(format!("time({p})"));
+    }
+    match field.data_type() {
+        DataType::List(inner)
+        | DataType::FixedSizeList(inner, _)
+        | DataType::LargeList(inner)
+        | DataType::ListView(inner)
+        | DataType::LargeListView(inner) => {
+            Ok(format!("array<{}>", format_typeof_field(inner, formatter)?))
+        }
+        DataType::Struct(fields)
+            if !sail_common_datafusion::variant::is_variant_storage_field(field) =>
+        {
+            let parts = fields
+                .iter()
+                .map(|f| {
+                    Ok(format!(
+                        "{}:{}",
+                        f.name(),
+                        format_typeof_field(f, formatter)?
+                    ))
+                })
+                .collect::<PlanResult<Vec<_>>>()?;
+            Ok(format!("struct<{}>", parts.join(",")))
+        }
+        DataType::Map(entry, _) => {
+            if let DataType::Struct(fields) = entry.data_type()
+                && let [k, v] = fields.as_ref()
+            {
+                Ok(format!(
+                    "map<{},{}>",
+                    format_typeof_field(k, formatter)?,
+                    format_typeof_field(v, formatter)?
+                ))
+            } else {
+                Ok(formatter.field_to_simple_string(field)?)
+            }
+        }
+        DataType::RunEndEncoded(_, values) => format_typeof_field(values, formatter),
+        _ => Ok(formatter.field_to_simple_string(field)?),
+    }
+}
+
 fn type_of(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
     let expr = arguments.one()?;
-    let data_type = expr.get_type(function_context.schema)?;
+    let (_, field) = expr.to_field(function_context.schema)?;
     let service = function_context
         .session_context
         .extension::<PlanService>()?;
-    let type_of = service
-        .plan_formatter()
-        .data_type_to_simple_string(&data_type)?;
+    let type_of = format_typeof_field(field.as_ref(), service.plan_formatter())?;
     Ok(lit(type_of))
 }
 

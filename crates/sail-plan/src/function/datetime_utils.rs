@@ -10,41 +10,13 @@ use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
-use sail_function::scalar::datetime::timestamp_cast::{
-    TimestampUnitDownscale, cast_timestamp_ntz_to_ltz, session_wall_clock,
-};
+use sail_logical_plan::session_timestamp::{cast_timestamp_tz_and_unit, rescale_timestamp_expr};
 
 use crate::error::PlanResult;
 use crate::function::common::ScalarFunctionInput;
 
 fn canonical_utc_timestamp_type(unit: TimeUnit) -> DataType {
     DataType::Timestamp(unit, Some(Arc::from("UTC")))
-}
-
-fn scale_timestamp_expr(
-    value: expr::Expr,
-    from_unit: TimeUnit,
-    to_unit: TimeUnit,
-    is_ltz: bool,
-) -> expr::Expr {
-    if from_unit == to_unit {
-        return value;
-    }
-    let is_downscale = matches!(
-        (from_unit, to_unit),
-        (TimeUnit::Nanosecond, _)
-            | (
-                TimeUnit::Microsecond,
-                TimeUnit::Millisecond | TimeUnit::Second
-            )
-            | (TimeUnit::Millisecond, TimeUnit::Second)
-    );
-    if is_downscale {
-        ScalarUDF::from(TimestampUnitDownscale::new(to_unit, is_ltz)).call(vec![value])
-    } else {
-        let tz = is_ltz.then(|| Arc::from("UTC"));
-        cast(value, DataType::Timestamp(to_unit, tz))
-    }
 }
 
 /// Spark's TIMESTAMP +/- INTERVAL, which adds the months and days of the interval to the
@@ -155,156 +127,6 @@ pub(crate) fn add_interval_in_session_timezone(
     ])
 }
 
-/// Spark's `SubtractTimestamps` (`TIMESTAMP - TIMESTAMP`, `TIMESTAMP - DATE`, `TIMESTAMP - STRING`),
-/// which subtracts microsecond wall-clock times in the session time zone for LTZ pairs and unifies
-/// cross-family LTZ/NTZ pairs in NTZ, returning `Duration(TimeUnit::Microsecond)`.
-pub(crate) fn session_timestamp_subtraction(
-    left: &expr::Expr,
-    left_type: &DataType,
-    right: &expr::Expr,
-    right_type: &DataType,
-    session_timezone: &Arc<str>,
-    spark_timezone: &SparkTimeZone,
-) -> Option<expr::Expr> {
-    let left_raw = unwrap_dictionary_and_ree(left_type);
-    let right_raw = unwrap_dictionary_and_ree(right_type);
-    let ntz_micros = DataType::Timestamp(TimeUnit::Microsecond, None);
-    let ltz_micros = canonical_utc_timestamp_type(TimeUnit::Microsecond);
-
-    let unwrap_expr = |e: &expr::Expr, outer: &DataType, inner: &DataType| {
-        if outer == inner {
-            e.clone()
-        } else {
-            cast(e.clone(), inner.clone())
-        }
-    };
-
-    match (left_raw, right_raw) {
-        (DataType::Timestamp(u1, Some(_)), DataType::Timestamp(u2, Some(_))) => {
-            if matches!(spark_timezone, SparkTimeZone::FixedOffset(_))
-                && *u1 == TimeUnit::Microsecond
-                && *u2 == TimeUnit::Microsecond
-                && left_type == left_raw
-                && right_type == right_raw
-            {
-                return None;
-            }
-            let l = unwrap_expr(left, left_type, left_raw);
-            let r = unwrap_expr(right, right_type, right_raw);
-            Some(
-                session_wall_clock(l, *u1, &ntz_micros, session_timezone)
-                    - session_wall_clock(r, *u2, &ntz_micros, session_timezone),
-            )
-        }
-        (DataType::Timestamp(u1, Some(_)), DataType::Timestamp(u2, None)) => {
-            let l = unwrap_expr(left, left_type, left_raw);
-            let r = unwrap_expr(right, right_type, right_raw);
-            Some(
-                session_wall_clock(l, *u1, &ntz_micros, session_timezone)
-                    - scale_timestamp_expr(r, *u2, TimeUnit::Microsecond, false),
-            )
-        }
-        (DataType::Timestamp(u1, None), DataType::Timestamp(u2, Some(_))) => {
-            let l = unwrap_expr(left, left_type, left_raw);
-            let r = unwrap_expr(right, right_type, right_raw);
-            Some(
-                scale_timestamp_expr(l, *u1, TimeUnit::Microsecond, false)
-                    - session_wall_clock(r, *u2, &ntz_micros, session_timezone),
-            )
-        }
-        (DataType::Timestamp(u1, None), DataType::Timestamp(u2, None)) => {
-            if *u1 == TimeUnit::Microsecond
-                && *u2 == TimeUnit::Microsecond
-                && left_type == left_raw
-                && right_type == right_raw
-            {
-                return None;
-            }
-            let l = unwrap_expr(left, left_type, left_raw);
-            let r = unwrap_expr(right, right_type, right_raw);
-            Some(
-                scale_timestamp_expr(l, *u1, TimeUnit::Microsecond, false)
-                    - scale_timestamp_expr(r, *u2, TimeUnit::Microsecond, false),
-            )
-        }
-        (DataType::Timestamp(u1, Some(_)), DataType::Date32 | DataType::Date64) => {
-            let l = unwrap_expr(left, left_type, left_raw);
-            let r_ltz = cast(right.clone(), ltz_micros);
-            Some(
-                session_wall_clock(l, *u1, &ntz_micros, session_timezone)
-                    - session_wall_clock(
-                        r_ltz,
-                        TimeUnit::Microsecond,
-                        &ntz_micros,
-                        session_timezone,
-                    ),
-            )
-        }
-        (DataType::Date32 | DataType::Date64, DataType::Timestamp(u2, Some(_))) => {
-            let l_ltz = cast(left.clone(), ltz_micros);
-            let r = unwrap_expr(right, right_type, right_raw);
-            Some(
-                session_wall_clock(l_ltz, TimeUnit::Microsecond, &ntz_micros, session_timezone)
-                    - session_wall_clock(r, *u2, &ntz_micros, session_timezone),
-            )
-        }
-        (DataType::Timestamp(u1, None), DataType::Date32 | DataType::Date64) => {
-            let l = unwrap_expr(left, left_type, left_raw);
-            let r_ntz = cast(right.clone(), ntz_micros);
-            Some(scale_timestamp_expr(l, *u1, TimeUnit::Microsecond, false) - r_ntz)
-        }
-        (DataType::Date32 | DataType::Date64, DataType::Timestamp(u2, None)) => {
-            let l_ntz = cast(left.clone(), ntz_micros);
-            let r = unwrap_expr(right, right_type, right_raw);
-            Some(l_ntz - scale_timestamp_expr(r, *u2, TimeUnit::Microsecond, false))
-        }
-        (DataType::Timestamp(u1, Some(_)), other) if other.is_string() => {
-            let l = unwrap_expr(left, left_type, left_raw);
-            let r_ltz = cast(right.clone(), ltz_micros);
-            if matches!(spark_timezone, SparkTimeZone::FixedOffset(_))
-                && *u1 == TimeUnit::Microsecond
-            {
-                Some(l - r_ltz)
-            } else {
-                Some(
-                    session_wall_clock(l, *u1, &ntz_micros, session_timezone)
-                        - session_wall_clock(
-                            r_ltz,
-                            TimeUnit::Microsecond,
-                            &ntz_micros,
-                            session_timezone,
-                        ),
-                )
-            }
-        }
-        (other, DataType::Timestamp(u2, Some(_))) if other.is_string() => {
-            let l_ltz = cast(left.clone(), ltz_micros);
-            let r = unwrap_expr(right, right_type, right_raw);
-            if matches!(spark_timezone, SparkTimeZone::FixedOffset(_))
-                && *u2 == TimeUnit::Microsecond
-            {
-                Some(l_ltz - r)
-            } else {
-                Some(
-                    session_wall_clock(l_ltz, TimeUnit::Microsecond, &ntz_micros, session_timezone)
-                        - session_wall_clock(r, *u2, &ntz_micros, session_timezone),
-                )
-            }
-        }
-        (DataType::Timestamp(u1, None), other) if other.is_string() => {
-            let l = unwrap_expr(left, left_type, left_raw);
-            let r_ntz = cast(right.clone(), ntz_micros);
-            Some(scale_timestamp_expr(l, *u1, TimeUnit::Microsecond, false) - r_ntz)
-        }
-        (other, DataType::Timestamp(u2, None)) if other.is_string() => {
-            let l_ntz = cast(left.clone(), ntz_micros);
-            let r = unwrap_expr(right, right_type, right_raw);
-            Some(l_ntz - scale_timestamp_expr(r, *u2, TimeUnit::Microsecond, false))
-        }
-        _ => None,
-    }
-}
-
 pub(super) fn is_interval(data_type: &DataType) -> bool {
     matches!(
         unwrap_dictionary_and_ree(data_type),
@@ -406,8 +228,14 @@ fn cast_to_session_timestamp_unit(
             } else {
                 cast(value, raw.clone())
             };
-            let ltz = cast_timestamp_ntz_to_ltz(unwrapped, session_timezone, false);
-            scale_timestamp_expr(ltz, *from_unit, target_unit, true)
+            cast_timestamp_tz_and_unit(
+                unwrapped,
+                *from_unit,
+                target_unit,
+                true,
+                session_timezone,
+                false,
+            )
         }
         DataType::Timestamp(from_unit, Some(_)) => {
             if data_type == &target {
@@ -418,7 +246,8 @@ fn cast_to_session_timestamp_unit(
                 } else {
                     cast(value, raw.clone())
                 };
-                let scaled = scale_timestamp_expr(unwrapped, *from_unit, target_unit, true);
+                let scaled =
+                    rescale_timestamp_expr(unwrapped, *from_unit, target_unit, true, false);
                 if *from_unit == target_unit && raw != &target {
                     cast(scaled, target)
                 } else {

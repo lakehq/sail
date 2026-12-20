@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::functions::expr_fn::nvl;
 use datafusion::functions_nested::expr_fn;
 use datafusion_common::ScalarValue;
@@ -26,11 +26,9 @@ use sail_function::scalar::array::shuffle::Shuffle;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::{
-    TimestampUnitDownscale, cast_timestamp_ntz_to_ltz,
-};
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::string::btrim::BTrimFunc;
+use sail_logical_plan::session_timestamp::cast_timestamp_tz_and_unit;
 use sail_python_udf::udf::expr_contains_python_udf;
 
 use super::lambda::lambda_with_fresh_parameter;
@@ -399,22 +397,14 @@ fn sequence_cast(
             } else {
                 cast(argument, source_raw.clone())
             };
-            let ltz = cast_timestamp_ntz_to_ltz(unpacked, session_timezone, false);
-            if from_unit == to_unit {
-                ltz
-            } else if matches!(
-                (from_unit, to_unit),
-                (TimeUnit::Nanosecond, _)
-                    | (
-                        TimeUnit::Microsecond,
-                        TimeUnit::Millisecond | TimeUnit::Second
-                    )
-                    | (TimeUnit::Millisecond, TimeUnit::Second)
-            ) {
-                ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, true)).call(vec![ltz])
-            } else {
-                cast(ltz, target_type.clone())
-            }
+            cast_timestamp_tz_and_unit(
+                unpacked,
+                *from_unit,
+                *to_unit,
+                true,
+                session_timezone,
+                false,
+            )
         }
         _ => cast(argument, target_type.clone()),
     })

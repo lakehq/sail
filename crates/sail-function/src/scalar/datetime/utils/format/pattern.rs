@@ -46,15 +46,54 @@ impl DateTimeFormat {
         Ok(fmt)
     }
 
+    pub fn for_date_formatting(pattern: &str) -> Result<Self> {
+        let fmt = Self::for_formatting(pattern)?;
+        fmt.validate_date_only(pattern)?;
+        Ok(fmt)
+    }
+
+    pub fn for_timestamp_ntz_formatting(pattern: &str) -> Result<Self> {
+        let fmt = Self::for_formatting(pattern)?;
+        fmt.validate_timestamp_ntz(pattern)?;
+        Ok(fmt)
+    }
+
     /// Validates that `self` contains only time-of-day fields and literals (rejecting date and
     /// timezone fields on `TIME` values per Spark's `TimeFormatter` / `DateFormatClass`).
     pub fn validate_time_only(&self, pattern: &str) -> Result<()> {
         validate_items_time_only(&self.items, pattern)
     }
 
-    /// Returns whether `self` contains any timezone or offset token.
+    /// Validates that `self` requires no time-of-day, fractional-second, or timezone/offset fields
+    /// when formatting `DATE` (`LocalDate`) values.
+    pub fn validate_date_only(&self, pattern: &str) -> Result<()> {
+        if self.has_time_or_zone_fields() {
+            return exec_err!(
+                "[INVALID_PARAMETER_VALUE.PATTERN] Unsupported time or timezone field in pattern for DATE: '{pattern}'"
+            );
+        }
+        Ok(())
+    }
+
+    /// Validates that `self` requires no timezone or offset fields when formatting
+    /// `TIMESTAMP_NTZ` (`LocalDateTime`) values.
+    pub fn validate_timestamp_ntz(&self, pattern: &str) -> Result<()> {
+        if self.has_zone_fields() {
+            return exec_err!(
+                "[INVALID_PARAMETER_VALUE.PATTERN] Unsupported timezone field in pattern for TIMESTAMP_NTZ: '{pattern}'"
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns whether `self` requires any non-optional timezone or offset token.
     pub fn has_zone_fields(&self) -> bool {
-        items_have_zone(&self.items)
+        items_have_required_zone(&self.items)
+    }
+
+    /// Returns whether `self` requires any non-optional time-of-day, fraction, or timezone token.
+    pub fn has_time_or_zone_fields(&self) -> bool {
+        items_have_required_time_or_zone(&self.items)
     }
 }
 
@@ -74,11 +113,17 @@ fn validate_items_time_only(items: &[DateTimeItem], pattern: &str) -> Result<()>
     Ok(())
 }
 
-fn items_have_zone(items: &[DateTimeItem]) -> bool {
+fn items_have_required_zone(items: &[DateTimeItem]) -> bool {
+    items
+        .iter()
+        .any(|item| matches!(item, DateTimeItem::Zone(_)))
+}
+
+fn items_have_required_time_or_zone(items: &[DateTimeItem]) -> bool {
     items.iter().any(|item| match item {
-        DateTimeItem::Zone(_) => true,
-        DateTimeItem::Optional(inner) => items_have_zone(inner),
-        _ => false,
+        DateTimeItem::Fraction(_) | DateTimeItem::Zone(_) => true,
+        DateTimeItem::Field(spec) => spec.kind.is_time_field(),
+        DateTimeItem::Literal(_) | DateTimeItem::Optional(_) => false,
     })
 }
 
@@ -156,10 +201,6 @@ pub(crate) enum FieldStyle {
     TextShort,
     TextFull,
     TextNarrow,
-    #[expect(dead_code)]
-    StandaloneTextShort,
-    #[expect(dead_code)]
-    StandaloneTextFull,
     LocalizedNumeric,
 }
 
@@ -183,10 +224,6 @@ pub(crate) struct FractionSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum FractionField {
     NanoOfSecond,
-    #[expect(dead_code)]
-    NanoOfDay,
-    #[expect(dead_code)]
-    MilliOfDay,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

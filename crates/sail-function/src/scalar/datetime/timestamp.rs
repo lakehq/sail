@@ -818,9 +818,8 @@ impl ScalarUDFImpl for Timestamp {
     fn name(&self) -> &str {
         match (self.is_ltz, self.is_try) {
             (true, false) => "to_timestamp",
-            (true, true) => "try_to_timestamp",
             (false, false) => "to_timestamp_ntz",
-            (false, true) => "try_to_timestamp_ntz",
+            (_, true) => "try_to_timestamp",
         }
     }
 

@@ -24,7 +24,7 @@ use sail_common::datetime::calendar::{
     MICROS_PER_DAY, MILLIS_PER_DAY, NANOS_PER_DAY, SECONDS_PER_DAY,
 };
 use sail_common::datetime::parse::parse_date_string;
-use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -757,11 +757,13 @@ fn ltz_array_to_date32<T: ArrowTimestampType>(
     })?;
     let mut values = Vec::with_capacity(prim.len());
     let mut nulls = NullBufferBuilder::new(prim.len());
+    let mut cached_span: Option<UtcSpan> = None;
     for (i, &ticks) in prim.values().iter().enumerate() {
         if prim.is_null(i) {
             values.push(0);
             nulls.append_null();
-        } else if let Some(days) = tz.utc_ticks_to_days(ticks, T::UNIT) {
+        } else if let Some(days) = tz.utc_ticks_to_days_with_span(ticks, T::UNIT, &mut cached_span)
+        {
             values.push(days);
             nulls.append_non_null();
         } else if null_on_overflow {

@@ -14,6 +14,9 @@ use sail_common::datetime::parse::{
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::formatter::{
+    SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter,
+};
 use sail_common_datafusion::session::plan::PlanService;
 
 use crate::config::DefaultTimestampType;
@@ -21,6 +24,8 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
+
+pub(crate) const SAIL_TIME_PRECISION_METADATA_KEY: &str = "sail:time_precision";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpecialLiteralKind {
@@ -144,6 +149,7 @@ fn resolve_special_timestamp_micros(
 
 fn parsed_timestamp_to_micros(
     value: &str,
+    literal_type: &'static str,
     parsed: &ParsedTimestamp<'_>,
     is_ltz: bool,
     session_tz: &SparkTimeZone,
@@ -151,7 +157,7 @@ fn parsed_timestamp_to_micros(
 ) -> PlanResult<i64> {
     let cannot_parse = || {
         PlanError::invalid(format!(
-            "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed as TIMESTAMP."
+            "[INVALID_TYPED_LITERAL] The value of the typed literal \"{literal_type}\" is invalid: '{value}'."
         ))
     };
     // Validate any embedded timezone suffix even when `TIMESTAMP_NTZ` ignores the offset.
@@ -251,8 +257,8 @@ impl PlanResolver<'_> {
         literal: spec::Literal,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let field_metadata = literal
-            .spark_interval_metadata()?
+        let interval_metadata = literal.spark_interval_metadata()?;
+        let field_metadata = interval_metadata
             .map(|metadata| {
                 let metadata = metadata.to_json()?;
                 Ok::<_, crate::error::PlanError>(FieldMetadata::from(HashMap::from([(
@@ -262,10 +268,28 @@ impl PlanResolver<'_> {
             })
             .transpose()?;
         let literal = self.resolve_literal(literal, state)?;
-        let service = self.ctx.extension::<PlanService>()?;
-        let name = service
-            .plan_formatter()
-            .literal_to_string(&literal, &self.config.session_timezone)?;
+        let name = match (&literal, interval_metadata) {
+            (
+                datafusion_common::ScalarValue::IntervalYearMonth(Some(months)),
+                Some(spec::SparkIntervalMetadata::YearMonth {
+                    start_field,
+                    end_field,
+                }),
+            ) => SparkYearMonthIntervalFormatter(*months, start_field, end_field).to_string(),
+            (
+                datafusion_common::ScalarValue::DurationMicrosecond(Some(micros)),
+                Some(spec::SparkIntervalMetadata::DayTime {
+                    start_field,
+                    end_field,
+                }),
+            ) => SparkDayTimeIntervalFormatter(*micros, start_field, end_field).to_string(),
+            _ => {
+                let service = self.ctx.extension::<PlanService>()?;
+                service
+                    .plan_formatter()
+                    .literal_to_string(&literal, &self.config.session_timezone)?
+            }
+        };
         Ok(NamedExpr::new(
             vec![name],
             expr::Expr::Literal(literal, field_metadata),
@@ -299,9 +323,14 @@ impl PlanResolver<'_> {
     ) -> PlanResult<NamedExpr> {
         let now_utc_micros = self.query_now_utc_micros();
         let session_tz = &self.config.spark_timezone;
+        let literal_type = match timestamp_type {
+            spec::TimestampType::WithoutTimeZone => "TIMESTAMP_NTZ",
+            spec::TimestampType::WithLocalTimeZone => "TIMESTAMP_LTZ",
+            spec::TimestampType::Configured => "TIMESTAMP",
+        };
         let cannot_parse = || {
             PlanError::invalid(format!(
-                "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed as TIMESTAMP."
+                "[INVALID_TYPED_LITERAL] The value of the typed literal \"{literal_type}\" is invalid: '{value}'."
             ))
         };
 
@@ -317,6 +346,7 @@ impl PlanResolver<'_> {
                             parse_timestamp_string_nanos(&value).ok_or_else(cannot_parse)?;
                         let micros = parsed_timestamp_to_micros(
                             &value,
+                            literal_type,
                             &parsed,
                             false,
                             session_tz,
@@ -336,6 +366,7 @@ impl PlanResolver<'_> {
                             parse_timestamp_string_nanos(&value).ok_or_else(cannot_parse)?;
                         let micros = parsed_timestamp_to_micros(
                             &value,
+                            literal_type,
                             &parsed,
                             true,
                             session_tz,
@@ -346,8 +377,8 @@ impl PlanResolver<'_> {
                 }
                 (spec::TimestampType::Configured, DefaultTimestampType::TimestampNtz) => {
                     // Per `AstBuilder.scala:4585-4597`, evaluate `SpecialDatetimeValues` BEFORE
-                    // checking `has_explicit_timezone` so `TIMESTAMP 'tomorrow CET'` / `TIMESTAMP 'today'`
-                    // produces `TIMESTAMP_NTZ` in `spark_timezone`.
+                    // checking `parsed.timezone.is_some()` so `TIMESTAMP 'tomorrow CET'` /
+                    // `TIMESTAMP 'today'` produces `TIMESTAMP_NTZ` in `spark_timezone`.
                     if let Some(special) =
                         resolve_special_timestamp_micros(&value, session_tz, now_utc_micros, false)
                     {
@@ -362,6 +393,7 @@ impl PlanResolver<'_> {
                         };
                         let micros = parsed_timestamp_to_micros(
                             &value,
+                            literal_type,
                             &parsed,
                             is_ltz,
                             session_tz,
@@ -406,6 +438,21 @@ impl PlanResolver<'_> {
                 microseconds: Some(nanoseconds / 1_000),
             }
         };
-        self.resolve_expression_literal(literal, state)
+        let mut named = self.resolve_expression_literal(literal, state)?;
+        if matches!(frac_digits, 7 | 8) {
+            let precision = frac_digits.to_string();
+            if let expr::Expr::Literal(scalar, _) = named.expr {
+                let field_metadata = FieldMetadata::from(HashMap::from([(
+                    SAIL_TIME_PRECISION_METADATA_KEY.to_string(),
+                    precision.clone(),
+                )]));
+                named.expr = expr::Expr::Literal(scalar, Some(field_metadata));
+            }
+            named = named.with_metadata(vec![(
+                SAIL_TIME_PRECISION_METADATA_KEY.to_string(),
+                precision,
+            )]);
+        }
+        Ok(named)
     }
 }

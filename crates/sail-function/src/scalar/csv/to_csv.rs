@@ -11,7 +11,7 @@ use datafusion_expr::{
 };
 use datafusion_expr_common::signature::Volatility;
 use datafusion_functions::utils::make_scalar_function;
-use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use crate::scalar::csv::options::{
@@ -21,9 +21,12 @@ use crate::scalar::csv::options::{
 use crate::scalar::datetime::convert_tz::unpack_if_encoded;
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 use crate::scalar::datetime::utils::structured::{
-    DATE_FORMAT_DEFAULT, WRITE_TIMESTAMP_LTZ_DEFAULT, WRITE_TIMESTAMP_NTZ_DEFAULT,
-    format_structured_date32, format_structured_date64, format_structured_time32,
-    format_structured_time64, format_structured_timestamp, is_logical_null,
+    DATE_FORMAT_DEFAULT, StructuredDateFormat, StructuredTimestampNtzFormat,
+    WRITE_TIMESTAMP_LTZ_DEFAULT, WRITE_TIMESTAMP_NTZ_DEFAULT, format_structured_date32_checked,
+    format_structured_date64_checked, format_structured_interval_or_duration,
+    format_structured_time32, format_structured_time64, format_structured_timestamp_ltz_with_span,
+    format_structured_timestamp_ntz, is_columnar_all_logical_null, is_logical_null,
+    short_circuit_empty_or_null_first_arg,
 };
 
 #[cfg(test)]
@@ -55,8 +58,8 @@ struct ToCsvOptions {
     ignore_leading_whitespace: bool,
     ignore_trailing_whitespace: bool,
     timestamp_format: DateTimeFormat,
-    timestamp_ntz_format: DateTimeFormat,
-    date_format: DateTimeFormat,
+    timestamp_ntz_format: StructuredTimestampNtzFormat,
+    date_format: StructuredDateFormat,
     time_format: Option<DateTimeFormat>,
     timezone: Option<String>,
     parsed_timezone: Option<SparkTimeZone>,
@@ -96,8 +99,10 @@ impl ToCsvOptions {
             ignore_leading_whitespace: true,
             ignore_trailing_whitespace: true,
             timestamp_format: DateTimeFormat::for_formatting(WRITE_TIMESTAMP_LTZ_DEFAULT)?,
-            timestamp_ntz_format: DateTimeFormat::for_formatting(WRITE_TIMESTAMP_NTZ_DEFAULT)?,
-            date_format: DateTimeFormat::for_formatting(DATE_FORMAT_DEFAULT)?,
+            timestamp_ntz_format: StructuredTimestampNtzFormat::for_formatting(
+                WRITE_TIMESTAMP_NTZ_DEFAULT,
+            )?,
+            date_format: StructuredDateFormat::for_formatting(DATE_FORMAT_DEFAULT)?,
             time_format: None,
             timezone: None,
             parsed_timezone: None,
@@ -144,11 +149,11 @@ impl ToCsvOptions {
         let timestamp_format = DateTimeFormat::for_formatting(
             find_option(map, Self::TIMESTAMP_FORMAT_OPTION).unwrap_or(WRITE_TIMESTAMP_LTZ_DEFAULT),
         )?;
-        let timestamp_ntz_format = DateTimeFormat::for_formatting(
+        let timestamp_ntz_format = StructuredTimestampNtzFormat::for_formatting(
             find_option(map, Self::TIMESTAMP_NTZ_FORMAT_OPTION)
                 .unwrap_or(WRITE_TIMESTAMP_NTZ_DEFAULT),
         )?;
-        let date_format = DateTimeFormat::for_formatting(
+        let date_format = StructuredDateFormat::for_formatting(
             find_option(map, Self::DATE_FORMAT_OPTION).unwrap_or(DATE_FORMAT_DEFAULT),
         )?;
         let time_format = find_option(map, Self::TIME_FORMAT_OPTION)
@@ -234,8 +239,53 @@ impl ScalarUDFImpl for ToCsv {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ScalarFunctionArgs {
+            args,
+            number_rows,
+            return_field,
+            ..
+        } = args;
+        if !(1..=2).contains(&args.len()) {
+            return exec_err!(
+                "`{}` function requires 1 or 2 arguments, got {}",
+                Self::TO_CSV_NAME,
+                args.len()
+            );
+        }
+        if number_rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(
+                return_field.data_type(),
+            )));
+        }
+        if let Some(first_arg) = args.first()
+            && is_columnar_all_logical_null(first_arg, number_rows)
+        {
+            if let Some(opts_arg) = args.get(1) {
+                let opts_arr = match opts_arg {
+                    ColumnarValue::Array(arr) => Arc::clone(arr),
+                    ColumnarValue::Scalar(s) => s.to_array_of_size(1)?,
+                };
+                let unpacked_opts = unpack_if_encoded(&opts_arr)?;
+                if !unpacked_opts.data_type().is_null() {
+                    let map = unpacked_opts
+                        .as_any()
+                        .downcast_ref::<MapArray>()
+                        .ok_or_else(|| {
+                            DataFusionError::Execution(format!(
+                                "`{}` function requires a MapArray as second argument",
+                                Self::TO_CSV_NAME
+                            ))
+                        })?;
+                    reject_null_entries(map, CsvFunction::To)?;
+                }
+            }
+            if let Some(out) =
+                short_circuit_empty_or_null_first_arg(&args, number_rows, return_field.data_type())?
+            {
+                return Ok(out);
+            }
+        }
         let session_timezone = self.session_timezone.to_string();
-        let ScalarFunctionArgs { args, .. } = args;
         make_scalar_function(
             move |inner_args| spark_to_csv_inner(inner_args, session_timezone.as_str()),
             vec![],
@@ -293,6 +343,7 @@ fn spark_to_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Array
         })?;
 
     let num_rows = struct_array.len();
+    let has_non_null = (0..num_rows).any(|i| !is_logical_null(struct_array, i));
 
     let mut options: ToCsvOptions = if let Some(opts) = args.get(1) {
         let unpacked_opts = unpack_if_encoded(opts)?;
@@ -306,7 +357,7 @@ fn spark_to_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Array
                 ))
             })?;
         reject_null_entries(map, CsvFunction::To)?;
-        if struct_array.null_count() < num_rows {
+        if has_non_null {
             ToCsvOptions::from_map(map)?
         } else {
             ToCsvOptions::try_default()?
@@ -315,7 +366,7 @@ fn spark_to_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Array
         ToCsvOptions::try_default()?
     };
 
-    if struct_array.null_count() < num_rows && options.parsed_timezone.is_none() {
+    if has_non_null && options.parsed_timezone.is_none() {
         let raw_tz_id = options.timezone.as_deref().unwrap_or(session_timezone);
         options.parsed_timezone =
             Some(SparkTimeZone::parse(raw_tz_id).map_err(|e| exec_datafusion_err!("{e}"))?);
@@ -326,6 +377,7 @@ fn spark_to_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Array
 
     let mut builder = StringBuilder::with_capacity(num_rows, 0);
     let mut row = String::new();
+    let mut cached_span: Option<UtcSpan> = None;
 
     for row_idx in 0..num_rows {
         if struct_array.is_null(row_idx) {
@@ -345,8 +397,10 @@ fn spark_to_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Array
                     col,
                     row_idx,
                     field.data_type(),
+                    Some(field.as_ref()),
                     &options,
                     session_timezone,
+                    &mut cached_span,
                 )?;
                 row.push_str(&write_csv_field(&value_str, &options));
             }
@@ -365,6 +419,7 @@ fn format_timestamp_field(
     tz_opt: &Option<Arc<str>>,
     options: &ToCsvOptions,
     session_timezone: &str,
+    cached_span: &mut Option<UtcSpan>,
 ) -> Result<String> {
     let ticks = match time_unit {
         TimeUnit::Second => array
@@ -401,23 +456,16 @@ fn format_timestamp_field(
             Some(z) => z,
             None => SparkTimeZone::parse(raw_tz_id).map_err(|e| exec_datafusion_err!("{e}"))?,
         };
-        format_structured_timestamp(
+        format_structured_timestamp_ltz_with_span(
             ticks,
             *time_unit,
-            true,
             &options.timestamp_format,
             zone,
             raw_tz_id,
+            cached_span,
         )
     } else {
-        format_structured_timestamp(
-            ticks,
-            *time_unit,
-            false,
-            &options.timestamp_ntz_format,
-            SparkTimeZone::FixedOffset(0),
-            "UTC",
-        )
+        format_structured_timestamp_ntz(ticks, *time_unit, &options.timestamp_ntz_format)
     }
 }
 
@@ -425,8 +473,10 @@ fn format_field_to_csv(
     array: &ArrayRef,
     row_idx: usize,
     data_type: &DataType,
+    field: Option<&Field>,
     options: &ToCsvOptions,
     session_timezone: &str,
+    cached_span: &mut Option<UtcSpan>,
 ) -> Result<String> {
     match data_type {
         DataType::Dictionary(_, value_type) => {
@@ -435,7 +485,15 @@ fn format_field_to_csv(
             if is_logical_null(unpacked.as_ref(), 0) {
                 return Ok(String::new());
             }
-            format_field_to_csv(&unpacked, 0, value_type, options, session_timezone)
+            format_field_to_csv(
+                &unpacked,
+                0,
+                value_type,
+                field,
+                options,
+                session_timezone,
+                cached_span,
+            )
         }
         DataType::RunEndEncoded(_, values_field) => {
             let sliced = array.slice(row_idx, 1);
@@ -443,30 +501,44 @@ fn format_field_to_csv(
             if is_logical_null(unpacked.as_ref(), 0) {
                 return Ok(String::new());
             }
+            let next_field = field
+                .filter(|f| !f.metadata().is_empty())
+                .or(Some(values_field.as_ref()));
             format_field_to_csv(
                 &unpacked,
                 0,
                 values_field.data_type(),
+                next_field,
                 options,
                 session_timezone,
+                cached_span,
             )
         }
-        DataType::Timestamp(time_unit, tz_opt) => {
-            format_timestamp_field(array, row_idx, time_unit, tz_opt, options, session_timezone)
-        }
+        DataType::Timestamp(time_unit, tz_opt) => format_timestamp_field(
+            array,
+            row_idx,
+            time_unit,
+            tz_opt,
+            options,
+            session_timezone,
+            cached_span,
+        ),
         DataType::Date32 => {
             let arr = array
                 .as_any()
                 .downcast_ref::<Date32Array>()
                 .ok_or_else(|| DataFusionError::Execution("Expected Date32Array".to_string()))?;
-            format_structured_date32(arr.value(row_idx), &options.date_format)
+            format_structured_date32_checked(arr.value(row_idx), &options.date_format)
         }
         DataType::Date64 => {
             let arr = array
                 .as_any()
                 .downcast_ref::<Date64Array>()
                 .ok_or_else(|| DataFusionError::Execution("Expected Date64Array".to_string()))?;
-            format_structured_date64(arr.value(row_idx), &options.date_format)
+            format_structured_date64_checked(arr.value(row_idx), &options.date_format)
+        }
+        DataType::Duration(_) | DataType::Interval(_) => {
+            format_structured_interval_or_duration(array.as_ref(), row_idx, field)
         }
         DataType::Time32(TimeUnit::Second) => {
             let arr = array
@@ -520,43 +592,49 @@ fn format_field_to_csv(
                 options.time_format.as_ref(),
             )
         }
-        DataType::List(field) => {
+        DataType::List(elem_field) => {
             let arr = array
                 .as_any()
                 .downcast_ref::<ListArray>()
                 .ok_or_else(|| DataFusionError::Execution("Expected ListArray".to_string()))?;
             format_list_to_csv(
                 &arr.value(row_idx),
-                field.data_type(),
+                elem_field.data_type(),
+                Some(elem_field.as_ref()),
                 options,
                 session_timezone,
+                cached_span,
             )
         }
-        DataType::LargeList(field) => {
+        DataType::LargeList(elem_field) => {
             let arr = array
                 .as_any()
                 .downcast_ref::<LargeListArray>()
                 .ok_or_else(|| DataFusionError::Execution("Expected LargeListArray".to_string()))?;
             format_list_to_csv(
                 &arr.value(row_idx),
-                field.data_type(),
+                elem_field.data_type(),
+                Some(elem_field.as_ref()),
                 options,
                 session_timezone,
+                cached_span,
             )
         }
-        DataType::ListView(field) => {
+        DataType::ListView(elem_field) => {
             let arr = array
                 .as_any()
                 .downcast_ref::<ListViewArray>()
                 .ok_or_else(|| DataFusionError::Execution("Expected ListViewArray".to_string()))?;
             format_list_to_csv(
                 &arr.value(row_idx),
-                field.data_type(),
+                elem_field.data_type(),
+                Some(elem_field.as_ref()),
                 options,
                 session_timezone,
+                cached_span,
             )
         }
-        DataType::LargeListView(field) => {
+        DataType::LargeListView(elem_field) => {
             let arr = array
                 .as_any()
                 .downcast_ref::<LargeListViewArray>()
@@ -565,12 +643,14 @@ fn format_field_to_csv(
                 })?;
             format_list_to_csv(
                 &arr.value(row_idx),
-                field.data_type(),
+                elem_field.data_type(),
+                Some(elem_field.as_ref()),
                 options,
                 session_timezone,
+                cached_span,
             )
         }
-        DataType::FixedSizeList(field, _) => {
+        DataType::FixedSizeList(elem_field, _) => {
             let arr = array
                 .as_any()
                 .downcast_ref::<FixedSizeListArray>()
@@ -579,9 +659,11 @@ fn format_field_to_csv(
                 })?;
             format_list_to_csv(
                 &arr.value(row_idx),
-                field.data_type(),
+                elem_field.data_type(),
+                Some(elem_field.as_ref()),
                 options,
                 session_timezone,
+                cached_span,
             )
         }
         DataType::Map(_, _) => {
@@ -589,14 +671,14 @@ fn format_field_to_csv(
                 .as_any()
                 .downcast_ref::<MapArray>()
                 .ok_or_else(|| DataFusionError::Execution("Expected MapArray".to_string()))?;
-            format_map_to_csv(arr, row_idx, options, session_timezone)
+            format_map_to_csv(arr, row_idx, options, session_timezone, cached_span)
         }
         DataType::Struct(_) => {
             let arr = array
                 .as_any()
                 .downcast_ref::<StructArray>()
                 .ok_or_else(|| DataFusionError::Execution("Expected StructArray".to_string()))?;
-            format_struct_to_csv(arr, row_idx, options, session_timezone)
+            format_struct_to_csv(arr, row_idx, options, session_timezone, cached_span)
         }
         _ => {
             let scalar = ScalarValue::try_from_array(array, row_idx)?;
@@ -608,8 +690,10 @@ fn format_field_to_csv(
 fn format_list_to_csv(
     values: &ArrayRef,
     element_type: &DataType,
+    element_field: Option<&Field>,
     options: &ToCsvOptions,
     session_timezone: &str,
+    cached_span: &mut Option<UtcSpan>,
 ) -> Result<String> {
     let mut output = String::from("[");
     for i in 0..values.len() {
@@ -626,8 +710,10 @@ fn format_list_to_csv(
                 values,
                 i,
                 element_type,
+                element_field,
                 options,
                 session_timezone,
+                cached_span,
             )?);
         }
     }
@@ -640,6 +726,7 @@ fn format_map_to_csv(
     index: usize,
     options: &ToCsvOptions,
     session_timezone: &str,
+    cached_span: &mut Option<UtcSpan>,
 ) -> Result<String> {
     let entries = map_array.value(index);
     let struct_array = entries
@@ -669,8 +756,10 @@ fn format_map_to_csv(
             keys,
             i,
             key_type,
+            Some(key_field.as_ref()),
             options,
             session_timezone,
+            cached_span,
         )?);
         output.push_str(" ->");
         if is_logical_null(values.as_ref(), i) {
@@ -681,8 +770,10 @@ fn format_map_to_csv(
                 values,
                 i,
                 value_type,
+                Some(val_field.as_ref()),
                 options,
                 session_timezone,
+                cached_span,
             )?);
         }
     }
@@ -695,6 +786,7 @@ fn format_struct_to_csv(
     index: usize,
     options: &ToCsvOptions,
     session_timezone: &str,
+    cached_span: &mut Option<UtcSpan>,
 ) -> Result<String> {
     let fields = struct_array.fields();
     let columns = struct_array.columns();
@@ -714,8 +806,10 @@ fn format_struct_to_csv(
                 column,
                 index,
                 field.data_type(),
+                Some(field.as_ref()),
                 options,
                 session_timezone,
+                cached_span,
             )?);
         }
     }
@@ -764,13 +858,6 @@ fn scalar_to_display_string(scalar: &ScalarValue) -> String {
         ScalarValue::Decimal256(Some(v), p, scale) => {
             Decimal256Type::format_decimal(*v, *p, *scale)
         }
-        ScalarValue::DurationSecond(Some(_))
-        | ScalarValue::DurationMillisecond(Some(_))
-        | ScalarValue::DurationMicrosecond(Some(_))
-        | ScalarValue::DurationNanosecond(Some(_))
-        | ScalarValue::IntervalYearMonth(Some(_))
-        | ScalarValue::IntervalDayTime(Some(_))
-        | ScalarValue::IntervalMonthDayNano(Some(_)) => scalar.to_string(),
         _ => String::new(),
     }
 }
@@ -1224,8 +1311,10 @@ mod tests {
                     &columns[i],
                     0,
                     f.data_type(),
+                    Some(f.as_ref()),
                     &options,
                     DEFAULT_SESSION_TIMEZONE,
+                    &mut None,
                 )
             })
             .collect::<Result<_>>()?;
@@ -1307,8 +1396,10 @@ mod tests {
             format_list_to_csv(
                 &values,
                 &DataType::Int32,
+                None,
                 &options,
                 DEFAULT_SESSION_TIMEZONE,
+                &mut None,
             )?,
             "[ -, 1]"
         );
@@ -1321,7 +1412,13 @@ mod tests {
         let col_b = Arc::new(Int32Array::from(vec![Some(1)])) as ArrayRef;
         let struct_array = StructArray::new(fields, vec![col_a, col_b], None);
         assert_eq!(
-            format_struct_to_csv(&struct_array, 0, &options, DEFAULT_SESSION_TIMEZONE)?,
+            format_struct_to_csv(
+                &struct_array,
+                0,
+                &options,
+                DEFAULT_SESSION_TIMEZONE,
+                &mut None,
+            )?,
             "{ -, 1}"
         );
         Ok(())
@@ -1501,8 +1598,10 @@ mod tests {
             &struct_arr.columns()[0],
             0,
             field.data_type(),
+            Some(field.as_ref()),
             &options,
             DEFAULT_SESSION_TIMEZONE,
+            &mut None,
         )?;
 
         assert_eq!(result, "26/08/2015");

@@ -13,6 +13,9 @@ use sail_common_datafusion::schema::PySparkWireOptions;
 pub struct PySparkUdfConfig {
     #[pyo3(get)]
     pub session_timezone: String,
+    /// External constraint: PyArrow's C++ `tzdb` raises `ArrowInvalid` on sub-minute fixed
+    /// offsets (`+HH:MM:SS`) and the 6 DST `SystemV/*DT` zone IDs, so Arrow schemas use `"UTC"`
+    /// while Pandas UDF inputs/outputs localize in `spark.py` using this raw Spark zone ID.
     #[pyo3(get)]
     pub pandas_fallback_timezone: Option<String>,
     #[pyo3(get, name = "window_bound_types")]

@@ -23,8 +23,9 @@ use crate::scalar::datetime::convert_tz::unpack_if_encoded;
 use crate::scalar::datetime::utils::exec::{StringColumnAccessor, scalar_string_value};
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 use crate::scalar::datetime::utils::structured::{
-    extract_map_row0_entries, parse_structured_date32, parse_structured_time_nanos,
-    parse_structured_timestamp, scale_time_nanos_to_unit,
+    date32_to_date64_millis, extract_map_row0_entries, parse_structured_date32,
+    parse_structured_time_nanos, parse_structured_timestamp, scale_time_nanos_to_unit,
+    short_circuit_empty_or_null_first_arg,
 };
 use crate::utils::nested::downcast_arg;
 
@@ -54,6 +55,7 @@ struct FromJsonOptions {
     timestamp_format: Option<DateTimeFormat>,
     date_format: Option<DateTimeFormat>,
     time_format: Option<DateTimeFormat>,
+    fail_fast: bool,
 }
 
 impl FromJsonOptions {
@@ -78,6 +80,15 @@ impl FromJsonOptions {
                 .get(&key.to_ascii_lowercase())
                 .map(String::as_str)
         };
+        let fail_fast = match option("mode").map(str::to_uppercase).as_deref() {
+            Some("DROPMALFORMED") => {
+                return exec_err!(
+                    "[PARSE_MODE_UNSUPPORTED] The function `from_json` doesn't support the DROPMALFORMED mode. Acceptable modes are PERMISSIVE and FAILFAST."
+                );
+            }
+            Some("FAILFAST") => true,
+            _ => false,
+        };
         let format = |key: &str| option(key).map(DateTimeFormat::for_parsing).transpose();
         let timezone_name = option("timeZone").unwrap_or(session_timezone);
         let timezone =
@@ -90,6 +101,7 @@ impl FromJsonOptions {
             time_format: option(Self::TIME_FORMAT_OPTION)
                 .map(DateTimeFormat::for_time_parsing)
                 .transpose()?,
+            fail_fast,
         })
     }
 }
@@ -172,9 +184,26 @@ impl ScalarUDFImpl for FromJson {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ScalarFunctionArgs {
+            args,
+            number_rows,
+            return_field,
+            ..
+        } = args;
+        if !(2..=3).contains(&args.len()) {
+            return exec_err!(
+                "`{}` function requires 2 or 3 arguments, got {}",
+                Self::FROM_JSON_NAME,
+                args.len()
+            );
+        }
+        if let Some(out) =
+            short_circuit_empty_or_null_first_arg(&args, number_rows, return_field.data_type())?
+        {
+            return Ok(out);
+        }
         let session_timezone = self.session_timezone.to_string();
         let timestamp_ntz = self.timestamp_ntz;
-        let ScalarFunctionArgs { args, .. } = args;
         make_scalar_function(
             move |inner_args| {
                 from_json_inner_with_tz(inner_args, session_timezone.as_str(), timestamp_ntz)
@@ -325,6 +354,16 @@ fn parse_rows(
                 let arr_wrapped_struct = Value::Array(vec![value]);
                 append_to_builder(&mut builder, &arr_wrapped_struct, options)?;
             }
+            Ok(_) if options.fail_fast => {
+                return exec_err!(
+                    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Malformed records are detected in record parsing: {json_str}"
+                );
+            }
+            Err(e) if options.fail_fast => {
+                return exec_err!(
+                    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Malformed records are detected in record parsing: {e}"
+                );
+            }
             _ => append_permissive_parse_error(&mut builder, options)?,
         }
     }
@@ -362,6 +401,7 @@ fn is_arr_and_obj_match(builder: &FieldBuilder, value: &Value) -> bool {
 enum FieldBuilder {
     Boolean(BooleanBuilder),
     Date32(Date32Builder),
+    Date64(Date64Builder),
     Decimal128 {
         builder: Decimal128Builder,
         precision: u8,
@@ -437,6 +477,7 @@ fn create_builder(
             capacity,
         ))),
         DataType::Date32 => Ok(FieldBuilder::Date32(Date32Builder::with_capacity(capacity))),
+        DataType::Date64 => Ok(FieldBuilder::Date64(Date64Builder::with_capacity(capacity))),
         DataType::Decimal128(precision, scale) => {
             let builder = Decimal128Builder::with_capacity(capacity)
                 .with_precision_and_scale(*precision, *scale)?;
@@ -589,7 +630,43 @@ fn append_to_builder(
         },
         FieldBuilder::Date32(b) => match value {
             Value::String(string) => {
-                b.append_option(parse_date32(string, options));
+                match parse_structured_date32(
+                    string,
+                    options.date_format.as_ref(),
+                    Some(&options.timezone),
+                ) {
+                    Ok(days) => b.append_value(days),
+                    Err(e) if options.fail_fast => return Err(e),
+                    Err(_) => b.append_null(),
+                }
+            }
+            Value::Null => b.append_null(),
+            _ if options.fail_fast => {
+                return exec_err!(
+                    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON value {value} as DATE"
+                );
+            }
+            _ => b.append_null(),
+        },
+        FieldBuilder::Date64(b) => match value {
+            Value::String(string) => {
+                match parse_structured_date32(
+                    string,
+                    options.date_format.as_ref(),
+                    Some(&options.timezone),
+                )
+                .and_then(date32_to_date64_millis)
+                {
+                    Ok(millis) => b.append_value(millis),
+                    Err(e) if options.fail_fast => return Err(e),
+                    Err(_) => b.append_null(),
+                }
+            }
+            Value::Null => b.append_null(),
+            _ if options.fail_fast => {
+                return exec_err!(
+                    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON value {value} as DATE64"
+                );
             }
             _ => b.append_null(),
         },
@@ -764,93 +841,183 @@ fn append_to_builder(
         }
         FieldBuilder::TimestampMicrosecond { builder, ntz } => match value {
             Value::String(string) => {
-                builder.append_option(parse_timestamp_ticks(
-                    string,
-                    TimeUnit::Microsecond,
-                    *ntz,
-                    options,
-                ));
+                match parse_timestamp_ticks_result(string, TimeUnit::Microsecond, *ntz, options) {
+                    Ok(ticks) => builder.append_value(ticks),
+                    Err(e) if options.fail_fast => return Err(e),
+                    Err(_) => builder.append_null(),
+                }
             }
             Value::Number(num) if !*ntz => {
-                builder.append_option(num.as_i64().and_then(|s| s.checked_mul(1_000_000)));
+                match num.as_i64().and_then(|s| s.checked_mul(1_000_000)) {
+                    Some(ticks) => builder.append_value(ticks),
+                    None if options.fail_fast => {
+                        return exec_err!(
+                            "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON number {num} as TIMESTAMP"
+                        );
+                    }
+                    None => builder.append_null(),
+                }
+            }
+            Value::Null => builder.append_null(),
+            _ if options.fail_fast => {
+                return exec_err!(
+                    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON value {value} as TIMESTAMP"
+                );
             }
             _ => builder.append_null(),
         },
         FieldBuilder::TimestampMillisecond { builder, ntz } => match value {
             Value::String(string) => {
-                builder.append_option(parse_timestamp_ticks(
-                    string,
-                    TimeUnit::Millisecond,
-                    *ntz,
-                    options,
-                ));
+                match parse_timestamp_ticks_result(string, TimeUnit::Millisecond, *ntz, options) {
+                    Ok(ticks) => builder.append_value(ticks),
+                    Err(e) if options.fail_fast => return Err(e),
+                    Err(_) => builder.append_null(),
+                }
             }
-            Value::Number(num) if !*ntz => {
-                builder.append_option(num.as_i64().and_then(|s| s.checked_mul(1_000)));
+            Value::Number(num) if !*ntz => match num.as_i64().and_then(|s| s.checked_mul(1_000)) {
+                Some(ticks) => builder.append_value(ticks),
+                None if options.fail_fast => {
+                    return exec_err!(
+                        "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON number {num} as TIMESTAMP"
+                    );
+                }
+                None => builder.append_null(),
+            },
+            Value::Null => builder.append_null(),
+            _ if options.fail_fast => {
+                return exec_err!(
+                    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON value {value} as TIMESTAMP"
+                );
             }
             _ => builder.append_null(),
         },
         FieldBuilder::TimestampNanosecond { builder, ntz } => match value {
             Value::String(string) => {
-                builder.append_option(parse_timestamp_ticks(
-                    string,
-                    TimeUnit::Nanosecond,
-                    *ntz,
-                    options,
-                ));
+                match parse_timestamp_ticks_result(string, TimeUnit::Nanosecond, *ntz, options) {
+                    Ok(ticks) => builder.append_value(ticks),
+                    Err(e) if options.fail_fast => return Err(e),
+                    Err(_) => builder.append_null(),
+                }
             }
             Value::Number(num) if !*ntz => {
-                builder.append_option(num.as_i64().and_then(|s| s.checked_mul(1_000_000_000)));
+                match num.as_i64().and_then(|s| s.checked_mul(1_000_000_000)) {
+                    Some(ticks) => builder.append_value(ticks),
+                    None if options.fail_fast => {
+                        return exec_err!(
+                            "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON number {num} as TIMESTAMP"
+                        );
+                    }
+                    None => builder.append_null(),
+                }
+            }
+            Value::Null => builder.append_null(),
+            _ if options.fail_fast => {
+                return exec_err!(
+                    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON value {value} as TIMESTAMP"
+                );
             }
             _ => builder.append_null(),
         },
         FieldBuilder::TimestampSecond { builder, ntz } => match value {
             Value::String(string) => {
-                builder.append_option(parse_timestamp_ticks(
-                    string,
-                    TimeUnit::Second,
-                    *ntz,
-                    options,
-                ));
+                match parse_timestamp_ticks_result(string, TimeUnit::Second, *ntz, options) {
+                    Ok(ticks) => builder.append_value(ticks),
+                    Err(e) if options.fail_fast => return Err(e),
+                    Err(_) => builder.append_null(),
+                }
             }
-            Value::Number(num) if !*ntz => {
-                builder.append_option(num.as_i64());
+            Value::Number(num) if !*ntz => match num.as_i64() {
+                Some(ticks) => builder.append_value(ticks),
+                None if options.fail_fast => {
+                    return exec_err!(
+                        "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON number {num} as TIMESTAMP"
+                    );
+                }
+                None => builder.append_null(),
+            },
+            Value::Null => builder.append_null(),
+            _ if options.fail_fast => {
+                return exec_err!(
+                    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON value {value} as TIMESTAMP"
+                );
             }
             _ => builder.append_null(),
         },
         FieldBuilder::Time32Second(b) => match value {
             Value::String(string) => {
-                let val = parse_structured_time_nanos(string, options.time_format.as_ref())
-                    .ok()
-                    .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Second).ok())
-                    .and_then(|s| i32::try_from(s).ok());
-                b.append_option(val);
+                let parsed = parse_structured_time_nanos(string, options.time_format.as_ref())
+                    .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Second))
+                    .and_then(|s| {
+                        i32::try_from(s)
+                            .map_err(|_| exec_datafusion_err!("Time32(Second) overflow: {s}"))
+                    });
+                match parsed {
+                    Ok(v) => b.append_value(v),
+                    Err(e) if options.fail_fast => return Err(e),
+                    Err(_) => b.append_null(),
+                }
+            }
+            Value::Null => b.append_null(),
+            _ if options.fail_fast => {
+                return exec_err!(
+                    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON value {value} as TIME"
+                );
             }
             _ => b.append_null(),
         },
         FieldBuilder::Time32Millisecond(b) => match value {
             Value::String(string) => {
-                let val = parse_structured_time_nanos(string, options.time_format.as_ref())
-                    .ok()
-                    .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Millisecond).ok())
-                    .and_then(|ms| i32::try_from(ms).ok());
-                b.append_option(val);
+                let parsed = parse_structured_time_nanos(string, options.time_format.as_ref())
+                    .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Millisecond))
+                    .and_then(|ms| {
+                        i32::try_from(ms)
+                            .map_err(|_| exec_datafusion_err!("Time32(Millisecond) overflow: {ms}"))
+                    });
+                match parsed {
+                    Ok(v) => b.append_value(v),
+                    Err(e) if options.fail_fast => return Err(e),
+                    Err(_) => b.append_null(),
+                }
+            }
+            Value::Null => b.append_null(),
+            _ if options.fail_fast => {
+                return exec_err!(
+                    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON value {value} as TIME"
+                );
             }
             _ => b.append_null(),
         },
         FieldBuilder::Time64Microsecond(b) => match value {
             Value::String(string) => {
-                let val = parse_structured_time_nanos(string, options.time_format.as_ref())
-                    .ok()
-                    .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Microsecond).ok());
-                b.append_option(val);
+                match parse_structured_time_nanos(string, options.time_format.as_ref())
+                    .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Microsecond))
+                {
+                    Ok(v) => b.append_value(v),
+                    Err(e) if options.fail_fast => return Err(e),
+                    Err(_) => b.append_null(),
+                }
+            }
+            Value::Null => b.append_null(),
+            _ if options.fail_fast => {
+                return exec_err!(
+                    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON value {value} as TIME"
+                );
             }
             _ => b.append_null(),
         },
         FieldBuilder::Time64Nanosecond(b) => match value {
             Value::String(string) => {
-                let val = parse_structured_time_nanos(string, options.time_format.as_ref()).ok();
-                b.append_option(val);
+                match parse_structured_time_nanos(string, options.time_format.as_ref()) {
+                    Ok(v) => b.append_value(v),
+                    Err(e) if options.fail_fast => return Err(e),
+                    Err(_) => b.append_null(),
+                }
+            }
+            Value::Null => b.append_null(),
+            _ if options.fail_fast => {
+                return exec_err!(
+                    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Cannot parse JSON value {value} as TIME"
+                );
             }
             _ => b.append_null(),
         },
@@ -899,6 +1066,7 @@ fn finish_builder(builder: FieldBuilder) -> Result<ArrayRef> {
     match builder {
         FieldBuilder::Boolean(mut b) => Ok(Arc::new(b.finish())),
         FieldBuilder::Date32(mut b) => Ok(Arc::new(b.finish())),
+        FieldBuilder::Date64(mut b) => Ok(Arc::new(b.finish())),
         FieldBuilder::Decimal128 { mut builder, .. } => Ok(Arc::new(builder.finish())),
         FieldBuilder::Float32(mut b) => Ok(Arc::new(b.finish())),
         FieldBuilder::Float64(mut b) => Ok(Arc::new(b.finish())),
@@ -1096,22 +1264,28 @@ fn parse_decimal_to_i128(
     Ok(result)
 }
 
-fn parse_date32(s: &str, options: &FromJsonOptions) -> Option<i32> {
-    parse_structured_date32(s, options.date_format.as_ref(), Some(&options.timezone)).ok()
+fn parse_timestamp_ticks_result(
+    s: &str,
+    unit: TimeUnit,
+    ntz: bool,
+    options: &FromJsonOptions,
+) -> Result<i64> {
+    let fmt = if ntz {
+        options.timestamp_ntz_format.as_ref()
+    } else {
+        options.timestamp_format.as_ref()
+    };
+    parse_structured_timestamp(s, unit, !ntz, fmt, &options.timezone)
 }
 
+#[cfg(test)]
 fn parse_timestamp_ticks(
     s: &str,
     unit: TimeUnit,
     ntz: bool,
     options: &FromJsonOptions,
 ) -> Option<i64> {
-    let fmt = if ntz {
-        options.timestamp_ntz_format.as_ref()
-    } else {
-        options.timestamp_format.as_ref()
-    };
-    parse_structured_timestamp(s, unit, !ntz, fmt, &options.timezone).ok()
+    parse_timestamp_ticks_result(s, unit, ntz, options).ok()
 }
 
 struct ParsedJsonSchema {

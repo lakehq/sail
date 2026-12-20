@@ -162,10 +162,13 @@ fn date_from_unix_date(input: ScalarFunctionInput) -> PlanResult<Expr> {
         let unpacked = if dt == raw {
             arg
         } else {
-            cast(arg, raw.clone())
+            cast(arg, DataType::Utf8)
         };
         if ansi_mode {
-            cast(unpacked, DataType::Int32)
+            cast(
+                crate::resolver::expression::cast::spark_trim_control_and_whitespace(unpacked),
+                DataType::Int32,
+            )
         } else {
             ScalarUDF::from(CastStringToInt32::new()).call(vec![unpacked])
         }

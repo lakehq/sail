@@ -12,14 +12,10 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, BooleanBuilder, Int32Array, Int64Array, PrimitiveArray,
-    UInt64Array,
+    Array, ArrayRef, BooleanArray, BooleanBuilder, Int32Array, Int64Array, UInt64Array,
 };
 use datafusion::arrow::compute::{SortOptions, filter_record_batch};
-use datafusion::arrow::datatypes::{
-    ArrowTimestampType, DataType, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
-};
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::context::TaskContext;
 use datafusion::physical_expr::expressions::Column;
@@ -38,7 +34,6 @@ use futures::stream::{StreamExt, once};
 use object_store::ObjectStoreExt;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
-use sail_common_datafusion::array::record_batch::cast_array_recursively;
 use sail_common_datafusion::datasource::{
     MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode, RowLevelOperationType,
 };
@@ -51,7 +46,10 @@ use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::physical_plan::{
     DeltaWriteContext, ExecCommitMeta, delta_action_schema, encode_actions,
 };
-use crate::schema::{adapt_array_to_physical_field, effective_column_mapping_mode};
+use crate::schema::{
+    adapt_array_to_physical_field_with_timezone, cast_array_for_delta_write,
+    effective_column_mapping_mode,
+};
 use crate::spec::{
     Action, ColumnMappingMode, DeltaOperation, ExistingClusteringContext, Protocol, StructType,
     TableFeature, TableProperties, effective_clustering_columns_for_write,
@@ -1391,64 +1389,20 @@ impl DeltaWriterExec {
                         && let Some(logical_field) = logical_field
                         && matching_nested_types(logical_field.data_type(), final_field.data_type())
                     {
-                        adapted_columns.push(adapt_array_to_physical_field(
+                        adapted_columns.push(adapt_array_to_physical_field_with_timezone(
                             batch_column,
                             logical_field,
                             final_field,
+                            spark_timezone,
                         )?);
                     } else if batch_column.data_type() == final_field.data_type() {
                         adapted_columns.push(batch_column.clone());
                     } else {
-                        let casted_column =
-                            match (batch_column.data_type(), final_field.data_type()) {
-                                (
-                                    DataType::Timestamp(unit_from, Some(_)),
-                                    DataType::Timestamp(unit_to, Some(target_tz)),
-                                ) if unit_from == unit_to => reinterpret_timestamp_timezone(
-                                    batch_column,
-                                    *unit_to,
-                                    Some(target_tz.clone()),
-                                )?,
-                                (
-                                    DataType::Timestamp(unit_from, None),
-                                    DataType::Timestamp(_unit_to, Some(target_tz)),
-                                ) => {
-                                    let localized = convert_timestamp_array_timezone(
-                                        batch_column,
-                                        *unit_from,
-                                        Some(target_tz.clone()),
-                                        spark_timezone,
-                                        true,
-                                    )?;
-                                    if localized.data_type() == final_field.data_type() {
-                                        localized
-                                    } else {
-                                        cast_array_recursively(&localized, final_field.data_type())?
-                                    }
-                                }
-                                (
-                                    DataType::Timestamp(unit_from, Some(_)),
-                                    DataType::Timestamp(_unit_to, None),
-                                ) => {
-                                    let wall_clock = convert_timestamp_array_timezone(
-                                        batch_column,
-                                        *unit_from,
-                                        None,
-                                        spark_timezone,
-                                        false,
-                                    )?;
-                                    if wall_clock.data_type() == final_field.data_type() {
-                                        wall_clock
-                                    } else {
-                                        cast_array_recursively(
-                                            &wall_clock,
-                                            final_field.data_type(),
-                                        )?
-                                    }
-                                }
-                                _ => cast_array_recursively(batch_column, final_field.data_type())?,
-                            };
-                        adapted_columns.push(casted_column);
+                        adapted_columns.push(cast_array_for_delta_write(
+                            batch_column,
+                            final_field.data_type(),
+                            spark_timezone,
+                        )?);
                     }
                 }
                 None => {
@@ -1472,83 +1426,6 @@ impl DeltaWriterExec {
         // Create new RecordBatch with adapted columns
         RecordBatch::try_new(final_schema.clone(), adapted_columns)
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
-    }
-}
-
-fn reinterpret_timestamp_timezone(
-    array: &ArrayRef,
-    unit: TimeUnit,
-    target_tz: Option<Arc<str>>,
-) -> Result<ArrayRef> {
-    fn adjust<T: ArrowTimestampType>(
-        array: &ArrayRef,
-        target_tz: Option<Arc<str>>,
-    ) -> Result<ArrayRef> {
-        let ts_array = array
-            .as_any()
-            .downcast_ref::<PrimitiveArray<T>>()
-            .ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "Failed to downcast timestamp array for timezone rewrite: {:?}",
-                    array.data_type()
-                ))
-            })?;
-
-        Ok(Arc::new(ts_array.clone().with_timezone_opt(target_tz)))
-    }
-
-    match unit {
-        TimeUnit::Second => adjust::<TimestampSecondType>(array, target_tz),
-        TimeUnit::Millisecond => adjust::<TimestampMillisecondType>(array, target_tz),
-        TimeUnit::Microsecond => adjust::<TimestampMicrosecondType>(array, target_tz),
-        TimeUnit::Nanosecond => adjust::<TimestampNanosecondType>(array, target_tz),
-    }
-}
-
-fn convert_timestamp_array_timezone(
-    array: &ArrayRef,
-    unit: TimeUnit,
-    target_tz: Option<Arc<str>>,
-    spark_timezone: &sail_common::datetime::timezone::SparkTimeZone,
-    local_to_utc: bool,
-) -> Result<ArrayRef> {
-    fn convert<T: ArrowTimestampType>(
-        array: &ArrayRef,
-        target_tz: Option<Arc<str>>,
-        spark_timezone: &sail_common::datetime::timezone::SparkTimeZone,
-        local_to_utc: bool,
-    ) -> Result<ArrayRef> {
-        let ts_array = array
-            .as_any()
-            .downcast_ref::<PrimitiveArray<T>>()
-            .ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "Failed to downcast timestamp array for timezone conversion: {:?}",
-                    array.data_type()
-                ))
-            })?;
-        let converted = if local_to_utc {
-            spark_timezone.local_to_utc_ticks_array(ts_array, false)
-        } else {
-            spark_timezone.utc_to_local_ticks_array(ts_array, false)
-        }
-        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-        Ok(Arc::new(converted.with_timezone_opt(target_tz)))
-    }
-
-    match unit {
-        TimeUnit::Second => {
-            convert::<TimestampSecondType>(array, target_tz, spark_timezone, local_to_utc)
-        }
-        TimeUnit::Millisecond => {
-            convert::<TimestampMillisecondType>(array, target_tz, spark_timezone, local_to_utc)
-        }
-        TimeUnit::Microsecond => {
-            convert::<TimestampMicrosecondType>(array, target_tz, spark_timezone, local_to_utc)
-        }
-        TimeUnit::Nanosecond => {
-            convert::<TimestampNanosecondType>(array, target_tz, spark_timezone, local_to_utc)
-        }
     }
 }
 

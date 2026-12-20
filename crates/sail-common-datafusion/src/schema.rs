@@ -19,7 +19,7 @@ use datafusion::arrow::datatypes::{
     Int64Type, IntervalDayTimeType, IntervalUnit, Metadata, RunEndIndexType, Schema,
     Time32MillisecondType, Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
     TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType,
+    TimestampSecondType, UnionMode,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion_common::{DataFusionError, Result};
@@ -228,42 +228,6 @@ pub fn spark_arrow_record_batch(batch: &RecordBatch) -> Result<RecordBatch> {
         columns,
         &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
     )?)
-}
-
-pub fn record_batch_has_views(batch: &RecordBatch) -> bool {
-    batch
-        .schema()
-        .fields()
-        .iter()
-        .any(|field| data_type_has_views(field.data_type()))
-}
-
-fn data_type_has_views(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Utf8View
-        | DataType::BinaryView
-        | DataType::ListView(_)
-        | DataType::LargeListView(_) => true,
-
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::Map(field, _) => data_type_has_views(field.data_type()),
-
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|field| data_type_has_views(field.data_type())),
-
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, field)| data_type_has_views(field.data_type())),
-
-        DataType::Dictionary(_, value_type) => data_type_has_views(value_type),
-
-        DataType::RunEndEncoded(_, values) => data_type_has_views(values.data_type()),
-
-        _ => false,
-    }
 }
 
 pub fn normalize_record_batch(
@@ -787,11 +751,38 @@ fn convert_list_to_wire<O: OffsetSizeTrait>(
             DataFusionError::Internal("Failed to downcast GenericListArray".to_string())
         })?;
     let offsets = list.offsets();
+    let has_non_empty_null_slice = list.null_count() > 0
+        && data_type_has_fallible_wire_conversion(&list.value_type())
+        && (0..list.len()).any(|i| {
+            list.is_null(i)
+                && offsets
+                    .get(i)
+                    .zip(offsets.get(i + 1))
+                    .is_some_and(|(&s, &e)| s < e)
+        });
     let (active_values, rebased_offsets) = if list.is_empty() {
         (
             new_empty_array(&list.value_type()),
             OffsetBuffer::new_empty(),
         )
+    } else if has_non_empty_null_slice {
+        let mut lengths = Vec::with_capacity(list.len());
+        let mut gather_indices = Vec::<i64>::new();
+        for i in 0..list.len() {
+            if list.is_null(i) {
+                lengths.push(0usize);
+            } else {
+                let start = offsets.get(i).map_or(0, |o| o.as_usize());
+                let end = offsets.get(i + 1).map_or(start, |o| o.as_usize());
+                lengths.push(end.saturating_sub(start));
+                for j in start..end {
+                    gather_indices.push(j as i64);
+                }
+            }
+        }
+        let idx_arr = PrimitiveArray::<Int64Type>::from(gather_indices);
+        let gathered = take(list.values().as_ref(), &idx_arr, None)?;
+        (gathered, OffsetBuffer::from_lengths(lengths))
     } else {
         let first = offsets.first().as_usize();
         let last = offsets.last().as_usize();
@@ -883,6 +874,27 @@ pub fn pyspark_wire_array_with_field(
     target_field: &Field,
     options: &PySparkWireOptions,
 ) -> Result<ArrayRef> {
+    pyspark_wire_array_inner(array, target_field, options, None)
+}
+
+fn pyspark_wire_array_inner(
+    array: &ArrayRef,
+    target_field: &Field,
+    options: &PySparkWireOptions,
+    inherited_nulls: Option<&NullBuffer>,
+) -> Result<ArrayRef> {
+    let masked_holder;
+    let array = if let Some(parent_nulls) = inherited_nulls
+        && parent_nulls.null_count() > 0
+        && !matches!(array.data_type(), DataType::Union(_, _))
+        && data_type_has_fallible_wire_conversion(array.data_type())
+    {
+        masked_holder = mask_array_nulls(array, parent_nulls)?;
+        &masked_holder
+    } else {
+        array
+    };
+
     if array.data_type() == target_field.data_type()
         && field_matches_pyspark_wire(target_field, options)
         && data_type_matches_pyspark_wire(array.data_type(), options)
@@ -1167,16 +1179,20 @@ pub fn pyspark_wire_array_with_field(
                     fsl.len(),
                 )?));
             }
-            let values = if let Some(parent_nulls) = fsl.nulls()
+            let expanded_nulls = if let Some(parent_nulls) = fsl.nulls()
                 && parent_nulls.null_count() > 0
                 && data_type_has_fallible_wire_conversion(fsl.values().data_type())
             {
-                let expanded = parent_nulls.expand(*size as usize);
-                mask_array_nulls(fsl.values(), &expanded)?
+                Some(parent_nulls.expand(*size as usize))
             } else {
-                Arc::clone(fsl.values())
+                None
             };
-            let converted_values = pyspark_wire_array_with_field(&values, target_elem, options)?;
+            let converted_values = pyspark_wire_array_inner(
+                fsl.values(),
+                target_elem,
+                options,
+                expanded_nulls.as_ref(),
+            )?;
             Ok(Arc::new(FixedSizeListArray::try_new_with_length(
                 Arc::clone(target_elem),
                 *size,
@@ -1203,16 +1219,7 @@ pub fn pyspark_wire_array_with_field(
             }
             let mut children = Vec::with_capacity(target_fields.len());
             for (col, tf) in s.columns().iter().zip(target_fields.iter()) {
-                let col_to_convert = if let Some(parent_nulls) = s.nulls()
-                    && parent_nulls.null_count() > 0
-                    && !matches!(col.data_type(), DataType::Union(_, _))
-                    && data_type_has_fallible_wire_conversion(col.data_type())
-                {
-                    mask_array_nulls(col, parent_nulls)?
-                } else {
-                    Arc::clone(col)
-                };
-                children.push(pyspark_wire_array_with_field(&col_to_convert, tf, options)?);
+                children.push(pyspark_wire_array_inner(col, tf, options, s.nulls())?);
             }
             Ok(Arc::new(StructArray::try_new(
                 target_fields.clone(),
@@ -1242,12 +1249,47 @@ pub fn pyspark_wire_array_with_field(
                 DataFusionError::Internal("Failed to downcast MapArray".to_string())
             })?;
             let offsets = map.offsets();
+            let has_non_empty_null_slice = map.null_count() > 0
+                && (data_type_has_fallible_wire_conversion(map.key_type())
+                    || data_type_has_fallible_wire_conversion(map.value_type()))
+                && (0..map.len()).any(|i| {
+                    map.is_null(i)
+                        && offsets
+                            .get(i)
+                            .zip(offsets.get(i + 1))
+                            .is_some_and(|(&s, &e)| s < e)
+                });
             let (active_keys, active_vals, rebased_offsets) = if map.is_empty() {
                 (
                     new_empty_array(map.key_type()),
                     new_empty_array(map.value_type()),
                     OffsetBuffer::new_empty(),
                 )
+            } else if has_non_empty_null_slice {
+                let mut lengths = Vec::with_capacity(map.len());
+                let mut gather_indices = Vec::<i64>::new();
+                for i in 0..map.len() {
+                    if map.is_null(i) {
+                        lengths.push(0usize);
+                    } else {
+                        let start = offsets
+                            .get(i)
+                            .and_then(|&o| usize::try_from(o).ok())
+                            .unwrap_or(0);
+                        let end = offsets
+                            .get(i + 1)
+                            .and_then(|&o| usize::try_from(o).ok())
+                            .unwrap_or(start);
+                        lengths.push(end.saturating_sub(start));
+                        for j in start..end {
+                            gather_indices.push(j as i64);
+                        }
+                    }
+                }
+                let idx_arr = PrimitiveArray::<Int64Type>::from(gather_indices);
+                let keys = take(map.keys().as_ref(), &idx_arr, None)?;
+                let vals = take(map.values().as_ref(), &idx_arr, None)?;
+                (keys, vals, OffsetBuffer::from_lengths(lengths))
             } else {
                 let first = usize::try_from(offsets.first()).unwrap_or(0);
                 let last = usize::try_from(offsets.last()).unwrap_or(0);
@@ -1281,7 +1323,7 @@ pub fn pyspark_wire_array_with_field(
                 *target_sorted,
             )?))
         }
-        DataType::Union(_, _) => {
+        DataType::Union(_, union_mode) => {
             let DataType::Union(target_fields, _) = target_field.data_type() else {
                 return Err(DataFusionError::Internal(format!(
                     "Expected Union target type, got {}",
@@ -1294,7 +1336,40 @@ pub fn pyspark_wire_array_with_field(
             let mut children = Vec::with_capacity(target_fields.len());
             for (type_id, tf) in target_fields.iter() {
                 let child = u.child(type_id);
-                children.push(pyspark_wire_array_with_field(child, tf, options)?);
+                let child_mask = if !data_type_has_fallible_wire_conversion(child.data_type()) {
+                    None
+                } else {
+                    match union_mode {
+                        UnionMode::Sparse if !u.is_empty() => {
+                            Some(NullBuffer::from_iter((0..u.len()).map(|i| {
+                                u.type_id(i) == type_id
+                                    && inherited_nulls.is_none_or(|n| n.is_valid(i))
+                            })))
+                        }
+                        UnionMode::Dense
+                            if inherited_nulls.is_some_and(|n| n.null_count() > 0)
+                                && !child.is_empty() =>
+                        {
+                            let mut active = vec![false; child.len()];
+                            for i in 0..u.len() {
+                                if inherited_nulls.is_none_or(|n| n.is_valid(i))
+                                    && u.type_id(i) == type_id
+                                    && let Some(slot) = active.get_mut(u.value_offset(i))
+                                {
+                                    *slot = true;
+                                }
+                            }
+                            Some(NullBuffer::from(active))
+                        }
+                        _ => None,
+                    }
+                };
+                children.push(pyspark_wire_array_inner(
+                    child,
+                    tf,
+                    options,
+                    child_mask.as_ref(),
+                )?);
             }
             Ok(Arc::new(UnionArray::try_new(
                 target_fields.clone(),

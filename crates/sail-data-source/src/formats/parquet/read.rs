@@ -400,9 +400,16 @@ pub fn infer_parquet_file_schema(arrow_metadata: &ArrowReaderMetadata) -> Result
     let spark_fields = schema
         .metadata
         .remove("org.apache.spark.sql.parquet.row.metadata")
-        .and_then(|raw| spark_footer_fields(&raw, &resolver));
+        .and_then(|raw| spark_footer_fields(&raw, &resolver))
+        .map(|fields| {
+            propagate_parquet_timestamp_nanos_fields(
+                &fields,
+                &schema.fields,
+                StructFieldMatching::Name,
+            )
+        });
     let fields = match spark_fields {
-        Some(fields) => fields,
+        Some(fields) => fields.iter().map(normalize_parquet_field).collect(),
         None => schema
             .fields
             .iter()
@@ -438,6 +445,128 @@ fn spark_footer_fields(schema: &str, resolver: &DataTypeResolver) -> Option<Fiel
         return None;
     };
     resolver.resolve_fields(&fields).ok()
+}
+
+fn propagate_parquet_timestamp_nanos_fields(
+    spark_fields: &Fields,
+    physical_fields: &Fields,
+    matching: StructFieldMatching,
+) -> Fields {
+    spark_fields
+        .iter()
+        .map(|spark_field| {
+            find_matching_struct_field(physical_fields, spark_field, matching)
+                .ok()
+                .flatten()
+                .map(|(_, phys_field)| {
+                    propagate_parquet_timestamp_nanos_field(spark_field, phys_field, matching)
+                })
+                .unwrap_or_else(|| Arc::clone(spark_field))
+        })
+        .collect()
+}
+
+fn propagate_parquet_timestamp_nanos_field(
+    spark_field: &Arc<Field>,
+    phys_field: &Arc<Field>,
+    matching: StructFieldMatching,
+) -> Arc<Field> {
+    let phys_dt = dictionary_value_type(phys_field.data_type());
+    let new_ty = match (spark_field.data_type(), phys_dt) {
+        (DataType::Struct(s_fields), DataType::Struct(p_fields)) => DataType::Struct(
+            propagate_parquet_timestamp_nanos_fields(s_fields, p_fields, matching),
+        ),
+        (
+            DataType::List(s),
+            DataType::List(p)
+            | DataType::LargeList(p)
+            | DataType::FixedSizeList(p, _)
+            | DataType::ListView(p)
+            | DataType::LargeListView(p),
+        ) => DataType::List(propagate_parquet_timestamp_nanos_field(s, p, matching)),
+        (
+            DataType::LargeList(s),
+            DataType::List(p)
+            | DataType::LargeList(p)
+            | DataType::FixedSizeList(p, _)
+            | DataType::ListView(p)
+            | DataType::LargeListView(p),
+        ) => DataType::LargeList(propagate_parquet_timestamp_nanos_field(s, p, matching)),
+        (
+            DataType::FixedSizeList(s, n),
+            DataType::List(p)
+            | DataType::LargeList(p)
+            | DataType::FixedSizeList(p, _)
+            | DataType::ListView(p)
+            | DataType::LargeListView(p),
+        ) => DataType::FixedSizeList(propagate_parquet_timestamp_nanos_field(s, p, matching), *n),
+        (
+            DataType::ListView(s),
+            DataType::List(p)
+            | DataType::LargeList(p)
+            | DataType::FixedSizeList(p, _)
+            | DataType::ListView(p)
+            | DataType::LargeListView(p),
+        ) => DataType::ListView(propagate_parquet_timestamp_nanos_field(s, p, matching)),
+        (
+            DataType::LargeListView(s),
+            DataType::List(p)
+            | DataType::LargeList(p)
+            | DataType::FixedSizeList(p, _)
+            | DataType::ListView(p)
+            | DataType::LargeListView(p),
+        ) => DataType::LargeListView(propagate_parquet_timestamp_nanos_field(s, p, matching)),
+        (DataType::Map(s_entries, sorted), DataType::Map(p_entries, _)) => {
+            let (DataType::Struct(s_kv), DataType::Struct(p_kv)) =
+                (s_entries.data_type(), p_entries.data_type())
+            else {
+                return Arc::clone(spark_field);
+            };
+            let new_kv: Fields = s_kv
+                .iter()
+                .zip(p_kv.iter())
+                .map(|(s_child, p_child)| {
+                    propagate_parquet_timestamp_nanos_field(s_child, p_child, matching)
+                })
+                .collect();
+            let entries = Arc::new(
+                s_entries
+                    .as_ref()
+                    .clone()
+                    .with_data_type(DataType::Struct(new_kv)),
+            );
+            DataType::Map(entries, *sorted)
+        }
+        (DataType::RunEndEncoded(ends, s_val), DataType::RunEndEncoded(_, p_val)) => {
+            DataType::RunEndEncoded(
+                Arc::clone(ends),
+                propagate_parquet_timestamp_nanos_field(s_val, p_val, matching),
+            )
+        }
+        _ => {
+            if matches!(
+                dictionary_value_type(spark_field.data_type()),
+                DataType::Timestamp(TimeUnit::Nanosecond, _)
+            ) && field_has_parquet_timestamp_nanos(phys_field)
+                && !spark_field
+                    .metadata()
+                    .contains_key(SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY)
+            {
+                let mut f = spark_field.as_ref().clone();
+                f.metadata_mut().insert(
+                    SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY.to_owned(),
+                    "true".to_owned(),
+                );
+                return Arc::new(f);
+            }
+            return Arc::clone(spark_field);
+        }
+    };
+    if &new_ty == spark_field.data_type() {
+        Arc::clone(spark_field)
+    } else {
+        Arc::new(spark_field.as_ref().clone().with_data_type(new_ty))
+    }
 }
 
 #[async_trait::async_trait]
@@ -561,7 +690,10 @@ impl ReadFormat for ParquetReadFormat {
             let spark_fields = schema
                 .metadata
                 .remove("org.apache.spark.sql.parquet.row.metadata")
-                .and_then(|raw| spark_footer_fields(&raw, &resolver));
+                .and_then(|raw| spark_footer_fields(&raw, &resolver))
+                .map(|fields| {
+                    propagate_parquet_timestamp_nanos_fields(&fields, &schema.fields, self.matching)
+                });
             let has_spark_schema = spark_fields.is_some();
             schema.fields = spark_fields
                 .as_ref()

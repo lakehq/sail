@@ -347,10 +347,13 @@ pub(crate) async fn plan_delta_scan(
 
     let table_url = log_store.config().location.clone();
     let target_partitions = session.config().target_partitions().max(1);
+    let session_tz = sail_common_datafusion::session::time_zone::session_spark_time_zone(
+        session.config_options(),
+    );
     let (find_files, output_statistics): (Arc<dyn ExecutionPlan>, Option<_>) = match file_source {
         DeltaFileSource::Eager(files) => {
             let output_statistics = snapshot
-                .datafusion_table_statistics_for_adds(files.as_ref())
+                .datafusion_table_statistics_for_adds_with_timezone(files.as_ref(), &session_tz)
                 .map(|statistics| {
                     map_statistics_to_schema(&statistics, &stats_source_schema, &logical_schema)
                 })
@@ -376,7 +379,7 @@ pub(crate) async fn plan_delta_scan(
             let has_pruning_expr = pruning_expr.is_some();
             let _ = snapshot.load_validated_checksum(log_store.as_ref()).await;
             let output_statistics = snapshot
-                .datafusion_table_statistics()
+                .datafusion_table_statistics_with_timezone(&session_tz)
                 .map(|statistics| {
                     map_statistics_to_schema(&statistics, &stats_source_schema, &logical_schema)
                 })

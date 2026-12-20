@@ -3,25 +3,19 @@
 use std::fmt::{self, Write};
 
 use arrow::datatypes::TimeUnit;
-use chrono::{DateTime, TimeZone as ChronoTimeZone};
 use chrono_tz::OffsetName;
 use datafusion_common::{Result, exec_datafusion_err, internal_err};
 use sail_common::datetime::calendar::{
-    MICROS_PER_SECOND, MILLIS_PER_DAY, NANOS_PER_DAY, NANOS_PER_MICRO, NANOS_PER_SECOND,
-    WideCivilDateTime, civil_from_days_i128, civil_from_days_wide, day_of_year,
-    days_from_civil_i128, split_ticks_to_civil,
+    MILLIS_PER_DAY, NANOS_PER_DAY, NANOS_PER_SECOND, WideCivilDateTime, civil_from_days_i128,
+    civil_from_days_wide, day_of_year, days_from_civil_i128, split_ticks_to_civil,
 };
-use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 
 use super::locale::LocaleData;
 use super::pattern::{
     DateTimeField, DateTimeFieldSpec, DateTimeFormat, DateTimeItem, FieldStyle, FractionField,
     FractionSpec, ZoneField, ZoneSpec, ZoneStyle,
 };
-
-const UTC_1800_01_01_SECS: i64 = -5_364_662_400;
-const UTC_2100_01_01_SECS: i64 = 4_102_444_800;
-const REP_YEAR_BY_MAR1_WEEKDAY: [i32; 7] = [2094, 2095, 2096, 2091, 2097, 2098, 2093];
 
 /// Wide timezone display metadata preserving both the pre-parsed [`SparkTimeZone`] and `&raw_id`
 /// so `'z'`, `'zzzz'`, and `'VV'` match OpenJDK 17 (`java.time.format.DateTimeFormatter`, `Locale.US`).
@@ -30,24 +24,25 @@ pub struct WideTimeZoneDisplay<'a> {
     pub zone: SparkTimeZone,
     pub raw_id: &'a str,
     pub offset_secs: i32,
-    pub utc_secs_clamped: i64,
+    pub utc_ticks: i64,
+    pub unit: TimeUnit,
 }
 
 impl<'a> WideTimeZoneDisplay<'a> {
     #[inline]
-    pub fn from_utc_ticks(
+    pub const fn from_utc_ticks(
         zone: SparkTimeZone,
         raw_id: &'a str,
         utc_ticks: i64,
         unit: TimeUnit,
         offset_secs: i32,
     ) -> Self {
-        let utc_secs_clamped = clamp_or_fold_utc_secs_for_tzdb(utc_ticks, unit);
         Self {
             zone,
             raw_id,
             offset_secs,
-            utc_secs_clamped,
+            utc_ticks,
+            unit,
         }
     }
 }
@@ -57,6 +52,8 @@ impl<'a> WideTimeZoneDisplay<'a> {
 pub struct WideDateTimeFormatInput<'a> {
     pub datetime: WideCivilDateTime,
     pub timezone: Option<WideTimeZoneDisplay<'a>>,
+    pub(crate) has_date: bool,
+    pub(crate) has_time: bool,
 }
 
 impl<'a> WideDateTimeFormatInput<'a> {
@@ -80,6 +77,34 @@ impl<'a> WideDateTimeFormatInput<'a> {
                 unit,
                 offset_secs,
             )),
+            has_date: true,
+            has_time: true,
+        })
+    }
+
+    /// Batch-amortized variant of [`Self::from_utc_ticks`] reusing `cached_span`.
+    #[inline]
+    pub fn from_utc_ticks_with_span(
+        ticks: i64,
+        unit: TimeUnit,
+        zone: SparkTimeZone,
+        raw_id: &'a str,
+        cached_span: &mut Option<UtcSpan>,
+    ) -> Result<Self> {
+        let (datetime, offset_secs) = zone
+            .utc_to_local_civil_and_offset_with_span(ticks, unit, cached_span)
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
+        Ok(Self {
+            datetime,
+            timezone: Some(WideTimeZoneDisplay::from_utc_ticks(
+                zone,
+                raw_id,
+                ticks,
+                unit,
+                offset_secs,
+            )),
+            has_date: true,
+            has_time: true,
         })
     }
 
@@ -92,10 +117,12 @@ impl<'a> WideDateTimeFormatInput<'a> {
         Ok(Self {
             datetime,
             timezone: None,
+            has_date: true,
+            has_time: true,
         })
     }
 
-    /// Interprets Arrow `Date32` epoch `days` at `00:00:00`.
+    /// Interprets Arrow `Date32` epoch `days` as a date-only (`LocalDate`) value.
     #[inline]
     pub fn from_date32(days: i32) -> Result<Self> {
         let (year, month, day) = civil_from_days_wide(i64::from(days)).ok_or_else(|| {
@@ -112,10 +139,12 @@ impl<'a> WideDateTimeFormatInput<'a> {
                 nanosecond: 0,
             },
             timezone: None,
+            has_date: true,
+            has_time: false,
         })
     }
 
-    /// Interprets Arrow `Date64` epoch `millis` (`div_euclid(86_400_000)`) at `00:00:00`.
+    /// Interprets Arrow `Date64` epoch `millis` (`div_euclid(86_400_000)`) as a date-only (`LocalDate`) value.
     #[inline]
     pub fn from_date64(millis: i64) -> Result<Self> {
         let days = millis.div_euclid(MILLIS_PER_DAY);
@@ -133,10 +162,12 @@ impl<'a> WideDateTimeFormatInput<'a> {
                 nanosecond: 0,
             },
             timezone: None,
+            has_date: true,
+            has_time: false,
         })
     }
 
-    /// Interprets time-of-day `nanos` (`0..86_400_000_000_000`) on `1970-01-01`.
+    /// Interprets time-of-day `nanos` (`0..86_400_000_000_000`) as a time-only (`LocalTime`) value.
     #[inline]
     pub fn from_time_nanos(nanos: i64) -> Result<Self> {
         if !(0..NANOS_PER_DAY).contains(&nanos) {
@@ -157,6 +188,8 @@ impl<'a> WideDateTimeFormatInput<'a> {
                 nanosecond,
             },
             timezone: None,
+            has_date: false,
+            has_time: true,
         })
     }
 }
@@ -199,11 +232,31 @@ fn format_items(
                 format_zone_spec(zone_spec, input, output)?;
             }
             DateTimeItem::Optional(nested) => {
-                format_items(nested, input, locale, output)?;
+                if optional_items_supported(nested, input) {
+                    format_items(nested, input, locale, output)?;
+                }
             }
         }
     }
     Ok(())
+}
+
+/// Returns whether all non-optional items directly inside an optional `[...]` section are
+/// supported by `input` (`LocalDate`, `LocalTime`, `LocalDateTime`, or `ZonedDateTime`), matching
+/// OpenJDK `CompositePrinterParser` (`optional = true`).
+fn optional_items_supported(items: &[DateTimeItem], input: WideDateTimeFormatInput<'_>) -> bool {
+    items.iter().all(|item| match item {
+        DateTimeItem::Literal(_) | DateTimeItem::Optional(_) => true,
+        DateTimeItem::Field(spec) => {
+            if spec.kind.is_time_field() {
+                input.has_time
+            } else {
+                input.has_date
+            }
+        }
+        DateTimeItem::Fraction(_) => input.has_time,
+        DateTimeItem::Zone(_) => input.timezone.is_some(),
+    })
 }
 
 #[inline]
@@ -385,10 +438,12 @@ fn format_offset(
     zero_as_z: bool,
     output: &mut (impl Write + ?Sized),
 ) -> Result<()> {
-    if zero_as_z && offset_secs == 0 {
+    let abs = offset_secs.unsigned_abs();
+    // OpenJDK `OffsetIdPrinterParser`: widths 1..=3 ('X', 'XX', 'XXX') omit seconds and emit 'Z'
+    // whenever truncated `absHours == 0 && absMinutes == 0` (`|offset_secs| < 60`).
+    if zero_as_z && ((count <= 3 && abs < 60) || offset_secs == 0) {
         return write_char(output, 'Z');
     }
-    let abs = offset_secs.unsigned_abs();
     let minutes = (abs % 3_600) / 60;
     let secs = abs % 60;
     match count {
@@ -497,6 +552,18 @@ fn format_field_spec(
     locale: &LocaleData,
     output: &mut (impl Write + ?Sized),
 ) -> Result<()> {
+    if spec.kind.is_time_field() && !input.has_time {
+        return Err(exec_datafusion_err!(
+            "[INVALID_PARAMETER_VALUE.PATTERN] Unsupported time field {:?} for DATE value",
+            spec.kind
+        ));
+    }
+    if !spec.kind.is_time_field() && !input.has_date {
+        return Err(exec_datafusion_err!(
+            "[INVALID_PARAMETER_VALUE.PATTERN] Unsupported date field {:?} for TIME value",
+            spec.kind
+        ));
+    }
     let dt = input.datetime;
     match spec.kind {
         DateTimeField::Era => format_era(dt.year <= 0, spec.width, locale, output),
@@ -601,23 +668,14 @@ fn format_fraction_spec(
     input: WideDateTimeFormatInput<'_>,
     output: &mut (impl Write + ?Sized),
 ) -> Result<()> {
+    if !input.has_time {
+        return Err(exec_datafusion_err!(
+            "[INVALID_PARAMETER_VALUE.PATTERN] Unsupported fractional seconds field for DATE value"
+        ));
+    }
     let dt = input.datetime;
     match spec.field {
         FractionField::NanoOfSecond => format_fraction(dt.nanosecond, spec.min_width, output),
-        FractionField::NanoOfDay => {
-            let nanos = ((u64::from(dt.hour) * 60 + u64::from(dt.minute)) * 60
-                + u64::from(dt.second))
-                * 1_000_000_000
-                + u64::from(dt.nanosecond);
-            push_unsigned_padded(nanos, spec.min_width, output)
-        }
-        FractionField::MilliOfDay => {
-            let millis = ((u64::from(dt.hour) * 60 + u64::from(dt.minute)) * 60
-                + u64::from(dt.second))
-                * 1_000
-                + u64::from(dt.nanosecond / 1_000_000);
-            push_unsigned_padded(millis, spec.min_width, output)
-        }
     }
 }
 
@@ -626,56 +684,19 @@ fn format_zone_spec(
     input: WideDateTimeFormatInput<'_>,
     output: &mut (impl Write + ?Sized),
 ) -> Result<()> {
-    let offset_secs = input.timezone.map(|tz| tz.offset_secs).unwrap_or(0);
+    let Some(tz) = input.timezone else {
+        return Err(exec_datafusion_err!(
+            "[INVALID_PARAMETER_VALUE.PATTERN] Unsupported timezone/offset field on zoneless datetime value"
+        ));
+    };
+    let offset_secs = tz.offset_secs;
     match spec.kind {
         ZoneField::IsoOffset => format_offset(offset_secs, spec.width, spec.zero_as_z, output),
         ZoneField::Rfc822Offset => push_offset(offset_secs, false, true, false, output),
         ZoneField::LocalizedOffset => format_localized_offset(offset_secs, spec.width, output),
-        ZoneField::ZoneId => match input.timezone {
-            Some(tz) => write_openjdk_zone_id(tz, output),
-            None => write_str(output, "UTC"),
-        },
-        ZoneField::ZoneName => match input.timezone {
-            Some(tz) => write_openjdk_zone_name(tz, spec.style, output),
-            None => {
-                if spec.style == ZoneStyle::Full {
-                    write_str(output, "Coordinated Universal Time")
-                } else {
-                    write_str(output, "UTC")
-                }
-            }
-        },
+        ZoneField::ZoneId => write_openjdk_zone_id(tz, output),
+        ZoneField::ZoneName => write_openjdk_zone_name(tz, spec.style, output),
     }
-}
-
-/// Folds or clamps UTC ticks into `[UTC_1800_01_01_SECS, UTC_2100_01_01_SECS)` so `chrono-tz`
-/// abbreviation lookup is total across `±292B` years.
-fn clamp_or_fold_utc_secs_for_tzdb(utc_ticks: i64, unit: TimeUnit) -> i64 {
-    let utc_secs = match unit {
-        TimeUnit::Second => utc_ticks,
-        TimeUnit::Millisecond => utc_ticks.div_euclid(1_000),
-        TimeUnit::Microsecond => utc_ticks.div_euclid(MICROS_PER_SECOND),
-        TimeUnit::Nanosecond => utc_ticks.div_euclid(NANOS_PER_SECOND),
-    };
-    if utc_secs < UTC_1800_01_01_SECS {
-        return UTC_1800_01_01_SECS;
-    }
-    if utc_secs < UTC_2100_01_01_SECS {
-        return utc_secs;
-    }
-    let utc_days = utc_secs.div_euclid(86_400);
-    let sec_of_day = utc_secs.rem_euclid(86_400);
-    if let Some((year, _, _)) = civil_from_days_i128(i128::from(utc_days))
-        && let Some(mar1) = days_from_civil_i128(year, 3, 1)
-        && let Some(&rep_y) = REP_YEAR_BY_MAR1_WEEKDAY.get(mar1.rem_euclid(7) as usize)
-        && let Some(rep_mar1) = days_from_civil_i128(i64::from(rep_y), 3, 1)
-    {
-        let folded_days = i128::from(utc_days) - (mar1 - rep_mar1);
-        if let Ok(folded_secs) = i64::try_from(folded_days * 86_400 + i128::from(sec_of_day)) {
-            return folded_secs.clamp(UTC_1800_01_01_SECS, UTC_2100_01_01_SECS - 1);
-        }
-    }
-    UTC_2100_01_01_SECS - 86_400
 }
 
 fn write_canonical_offset_id(
@@ -771,7 +792,9 @@ fn cldr_full_name_for_abbr(zone_name: &str, abbr: &str) -> Option<&'static str> 
         "EST" => Some("Eastern Standard Time"),
         "EDT" => Some("Eastern Daylight Time"),
         "CST" => {
-            if zone_name.starts_with("Asia/") || zone_name == "PRC" {
+            if zone_name == "Asia/Taipei" {
+                Some("Taipei Standard Time")
+            } else if zone_name.starts_with("Asia/") || zone_name == "PRC" {
                 Some("China Standard Time")
             } else if zone_name == "America/Havana" || zone_name == "Cuba" {
                 Some("Cuba Standard Time")
@@ -844,6 +867,90 @@ fn cldr_full_name_for_abbr(zone_name: &str, abbr: &str) -> Option<&'static str> 
         "CAT" => Some("Central Africa Time"),
         "WAT" => Some("West Africa Time"),
         "SAST" => Some("South Africa Standard Time"),
+        "ART" => Some("Argentina Standard Time"),
+        "BRT" => Some("Brasilia Standard Time"),
+        "BRST" => Some("Brasilia Summer Time"),
+        "BDT" => Some("Bangladesh Standard Time"),
+        "ICT" => Some("Indochina Time"),
+        "AMT" => Some("Armenia Standard Time"),
+        "WSST" => Some("Apia Standard Time"),
+        "WSDT" => Some("Apia Daylight Time"),
+        "SBT" => Some("Solomon Islands Time"),
+        "GST" => Some("Gulf Standard Time"),
+        "NPT" => Some("Nepal Time"),
+        "TRT" => Some("Turkey Time"),
+        _ => None,
+    }
+}
+
+/// CLDR `Locale.US` `(short, full)` fallback for IANA zones whose modern `tzdata` entries carry
+/// numeric designations (`"-03"`, `"+06"`, `"+04"`, `"+07"`, `"+11"`, `"+13"`, etc.) instead of
+/// traditional alphabetic abbreviations, matching OpenJDK 17 `ZoneName` / CLDR metazones.
+fn cldr_zone_names_fallback(
+    zone_name: &str,
+    offset_secs: i32,
+) -> Option<(&'static str, &'static str)> {
+    if zone_name.starts_with("America/Argentina/") || zone_name == "America/Buenos_Aires" {
+        return Some(if offset_secs == -2 * 3_600 {
+            ("ARST", "Argentina Summer Time")
+        } else {
+            ("ART", "Argentina Standard Time")
+        });
+    }
+    match zone_name {
+        "America/Sao_Paulo" | "Brazil/East" => Some(if offset_secs == -2 * 3_600 {
+            ("BRST", "Brasilia Summer Time")
+        } else {
+            ("BRT", "Brasilia Standard Time")
+        }),
+        "Asia/Dhaka" | "Asia/Dacca" => Some(if offset_secs == 7 * 3_600 {
+            ("BDST", "Bangladesh Summer Time")
+        } else {
+            ("BDT", "Bangladesh Standard Time")
+        }),
+        "Asia/Ho_Chi_Minh" | "Asia/Saigon" | "Asia/Bangkok" | "Asia/Phnom_Penh"
+        | "Asia/Vientiane" => Some(("ICT", "Indochina Time")),
+        "Asia/Yerevan" => Some(if offset_secs == 5 * 3_600 {
+            ("AMST", "Armenia Summer Time")
+        } else {
+            ("AMT", "Armenia Standard Time")
+        }),
+        "Pacific/Apia" => Some(if offset_secs == 14 * 3_600 {
+            ("WSDT", "Apia Daylight Time")
+        } else if offset_secs == -11 * 3_600 {
+            ("SST", "Samoa Standard Time")
+        } else {
+            ("WSST", "Apia Standard Time")
+        }),
+        "Pacific/Guadalcanal" => Some(("SBT", "Solomon Islands Time")),
+        "Asia/Dubai" | "Asia/Muscat" => Some(("GST", "Gulf Standard Time")),
+        "Asia/Tbilisi" => Some(("GET", "Georgia Standard Time")),
+        "Asia/Baku" => Some(("AZT", "Azerbaijan Standard Time")),
+        "Asia/Tashkent" | "Asia/Samarkand" => Some(("UZT", "Uzbekistan Standard Time")),
+        "Asia/Almaty" => Some(("ALMT", "Alma-Ata Time")),
+        "Asia/Kathmandu" | "Asia/Katmandu" => Some(("NPT", "Nepal Time")),
+        "Asia/Colombo" => Some(("IST", "India Standard Time")),
+        "Asia/Yangon" | "Asia/Rangoon" => Some(("MMT", "Myanmar Time")),
+        "Asia/Kuala_Lumpur" | "Asia/Kuching" => Some(("MYT", "Malaysia Time")),
+        "Asia/Singapore" | "Singapore" => Some(("SGT", "Singapore Standard Time")),
+        "Asia/Manila" => Some(("PST", "Philippine Standard Time")),
+        "America/Bogota" => Some(("COT", "Colombia Time")),
+        "America/Lima" => Some(("PET", "Peru Time")),
+        "America/Santiago" => Some(if offset_secs == -3 * 3_600 {
+            ("CLST", "Chile Summer Time")
+        } else {
+            ("CLT", "Chile Standard Time")
+        }),
+        "America/Caracas" => Some(("VET", "Venezuela Time")),
+        "America/Montevideo" => Some(("UYT", "Uruguay Standard Time")),
+        "Europe/Istanbul" | "Asia/Istanbul" | "Turkey" => Some(("TRT", "Turkey Time")),
+        "Europe/Moscow" => Some(("MSK", "Moscow Standard Time")),
+        "Pacific/Fiji" => Some(("FJT", "Fiji Standard Time")),
+        "Pacific/Noumea" => Some(("NCT", "New Caledonia Standard Time")),
+        "Pacific/Port_Moresby" => Some(("PGT", "Papua New Guinea Time")),
+        "Pacific/Tahiti" => Some(("TAHT", "Tahiti Time")),
+        "Indian/Mauritius" => Some(("MUT", "Mauritius Standard Time")),
+        "Indian/Maldives" => Some(("MVT", "Maldives Time")),
         _ => None,
     }
 }
@@ -896,26 +1003,38 @@ fn write_openjdk_zone_name(
             write_openjdk_zone_id(tz, output)
         }
         SparkTimeZone::Iana(iana) => {
-            let utc_dt = DateTime::from_timestamp(tz.utc_secs_clamped, 0)
-                .unwrap_or(DateTime::UNIX_EPOCH)
-                .naive_utc();
-            let tz_offset = iana.offset_from_utc_datetime(&utc_dt);
-            let abbr = tz_offset.tz_id();
-            if abbr.starts_with(['+', '-']) {
-                return format_localized_offset(tz.offset_secs, 4, output);
-            }
-            if style == ZoneStyle::Full {
-                if let Some(full) = cldr_full_name_for_abbr(iana.name(), abbr) {
-                    write_str(output, full)
+            let tz_offset = tz.zone.iana_tz_offset_at_utc_ticks(tz.utc_ticks, tz.unit);
+            let abbr_opt = tz_offset
+                .as_ref()
+                .and_then(|off| off.abbreviation())
+                .filter(|abbr| !abbr.is_empty() && !abbr.starts_with(['+', '-']));
+
+            if let Some(abbr) = abbr_opt {
+                if style == ZoneStyle::Full {
+                    if let Some(full) = cldr_full_name_for_abbr(iana.name(), abbr).or_else(|| {
+                        cldr_zone_names_fallback(iana.name(), tz.offset_secs).map(|(_, full)| full)
+                    }) {
+                        write_str(output, full)
+                    } else {
+                        format_localized_offset(tz.offset_secs, 4, output)
+                    }
                 } else {
-                    format_localized_offset(tz.offset_secs, 4, output)
+                    write_str(output, abbr)
                 }
+            } else if let Some((short, full)) =
+                cldr_zone_names_fallback(iana.name(), tz.offset_secs)
+            {
+                write_str(
+                    output,
+                    if style == ZoneStyle::Full {
+                        full
+                    } else {
+                        short
+                    },
+                )
             } else {
-                write_str(output, abbr)
+                format_localized_offset(tz.offset_secs, 4, output)
             }
         }
     }
 }
-
-/// Ensures `NANOS_PER_MICRO` stays referenced when compiling with all feature combinations.
-const _: i64 = NANOS_PER_MICRO;

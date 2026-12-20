@@ -208,37 +208,6 @@ impl ConvertTz {
         Self::from_parts(ConvertTzMode::Function, true, None, None)
     }
 
-    pub fn cast(is_try: bool) -> Self {
-        Self::from_parts(
-            if is_try {
-                ConvertTzMode::TryCast
-            } else {
-                ConvertTzMode::Cast
-            },
-            false,
-            None,
-            None,
-        )
-    }
-
-    pub fn fixed_cast(
-        is_try: bool,
-        output_ltz: bool,
-        fixed_source_tz: Option<Arc<str>>,
-        fixed_target_tz: Option<Arc<str>>,
-    ) -> Self {
-        Self::from_parts(
-            if is_try {
-                ConvertTzMode::TryCast
-            } else {
-                ConvertTzMode::Cast
-            },
-            output_ltz,
-            fixed_source_tz,
-            fixed_target_tz,
-        )
-    }
-
     pub fn from_parts(
         mode: ConvertTzMode,
         output_ltz: bool,
@@ -282,25 +251,6 @@ impl ConvertTz {
         )
     }
 
-    pub fn with_output_ltz(mut self, output_ltz: bool) -> Self {
-        self.output_ltz = output_ltz;
-        self
-    }
-
-    pub fn with_fixed_timezones(
-        mut self,
-        source: Option<Arc<str>>,
-        target: Option<Arc<str>>,
-    ) -> Self {
-        self.fixed_source_tz = source;
-        self.fixed_target_tz = target;
-        self
-    }
-
-    pub fn with_fixed_zones(self, source: Option<Arc<str>>, target: Option<Arc<str>>) -> Self {
-        self.with_fixed_timezones(source, target)
-    }
-
     pub fn mode(&self) -> ConvertTzMode {
         self.mode
     }
@@ -315,14 +265,6 @@ impl ConvertTz {
 
     pub fn fixed_target_tz(&self) -> Option<&str> {
         self.fixed_target_tz.as_deref()
-    }
-
-    pub fn fixed_source_tz_arc(&self) -> Option<&Arc<str>> {
-        self.fixed_source_tz.as_ref()
-    }
-
-    pub fn fixed_target_tz_arc(&self) -> Option<&Arc<str>> {
-        self.fixed_target_tz.as_ref()
     }
 
     fn out_tz(&self) -> Option<Arc<str>> {

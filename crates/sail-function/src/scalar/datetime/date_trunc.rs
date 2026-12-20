@@ -828,7 +828,19 @@ impl ScalarUDFImpl for DateTrunc {
         let [granularity, value] = input else {
             return Ok(SortProperties::Unordered);
         };
-        if matches!(granularity.sort_properties, SortProperties::Singleton) {
+        if !matches!(granularity.sort_properties, SortProperties::Singleton) {
+            return Ok(SortProperties::Unordered);
+        }
+        let val_dt = value.range.data_type();
+        let is_monotone = match unwrap_dictionary_and_ree(&val_dt) {
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None) => true,
+            DataType::Timestamp(_, Some(_)) => self
+                .timezone()
+                .and_then(|tz_str| SparkTimeZone::parse(tz_str).ok())
+                .is_some_and(|tz| tz.is_fixed_offset()),
+            _ => false,
+        };
+        if is_monotone {
             Ok(value.sort_properties)
         } else {
             Ok(SortProperties::Unordered)

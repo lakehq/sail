@@ -4,7 +4,7 @@
 use std::fmt::{Display, Formatter, Write};
 use std::ops::Range;
 
-use chrono::{Duration, NaiveDate, TimeZone};
+use chrono::{Datelike, Duration, NaiveDate, TimeZone};
 use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, DataType, Date32Type, Date64Type, Decimal32Type,
@@ -22,11 +22,13 @@ use datafusion::arrow::temporal_conversions::{
     duration_us_to_duration, time32ms_to_time, time32s_to_time, time64ns_to_time, time64us_to_time,
     try_duration_ms_to_duration, try_duration_s_to_duration,
 };
+use parquet_variant::Variant;
 use parquet_variant_compute::VariantArray;
 use parquet_variant_json::VariantToJson;
 use sail_common::datetime::format_iso::{
-    write_iso_date32, write_iso_date64, write_iso_time32_millis, write_iso_time32_seconds,
-    write_iso_time64_micros, write_iso_time64_nanos, write_iso_timestamp, write_rfc3339_timestamp,
+    format_iso_date32, format_iso_timestamp, write_iso_civil_datetime, write_iso_date32,
+    write_iso_date64, write_iso_time32_millis, write_iso_time32_seconds, write_iso_time64_micros,
+    write_iso_time64_nanos, write_iso_timestamp, write_rfc3339_timestamp,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata, YearMonthIntervalField};
@@ -89,6 +91,8 @@ pub struct FormatOptions<'a> {
     timezone: Option<&'a str>,
     /// Optional Arrow field supplying type metadata such as Spark interval subrange qualifiers
     field: Option<&'a Field>,
+    /// Outer encoded wrapper field (`RunEndEncoded`) retaining metadata when inner `values` field has none
+    fallback_field: Option<&'a Field>,
 }
 
 impl Default for FormatOptions<'_> {
@@ -110,6 +114,7 @@ impl<'a> FormatOptions<'a> {
             duration_format: DurationFormat::Spark,
             timezone: None,
             field: None,
+            fallback_field: None,
         }
     }
 
@@ -181,7 +186,32 @@ impl<'a> FormatOptions<'a> {
 
     /// Associates an Arrow [`Field`] so interval subrange metadata is honored during formatting
     pub const fn with_field(self, field: Option<&'a Field>) -> Self {
-        Self { field, ..self }
+        Self {
+            field,
+            fallback_field: None,
+            ..self
+        }
+    }
+
+    const fn with_encoded_values_field(self, field: Option<&'a Field>) -> Self {
+        let fallback_field = match self.field {
+            Some(f) => Some(f),
+            None => self.fallback_field,
+        };
+        Self {
+            field,
+            fallback_field,
+            ..self
+        }
+    }
+
+    fn effective_interval_metadata(&self) -> Option<SparkIntervalMetadata> {
+        self.field
+            .and_then(|f| field_spark_interval_metadata(f).ok().flatten())
+            .or_else(|| {
+                self.fallback_field
+                    .and_then(|f| field_spark_interval_metadata(f).ok().flatten())
+            })
     }
 }
 
@@ -450,6 +480,131 @@ fn array_format_variant<'a>(
     }))
 }
 
+const VARIANT_CE_1970_DAYS: i32 = 719_163;
+
+fn format_variant_offset(offset_secs: i32) -> String {
+    let sign = if offset_secs < 0 { '-' } else { '+' };
+    let mag = offset_secs.unsigned_abs();
+    let hh = mag / 3_600;
+    let mm = (mag % 3_600) / 60;
+    let ss = mag % 60;
+    if ss == 0 {
+        format!("{sign}{hh:02}:{mm:02}")
+    } else {
+        format!("{sign}{hh:02}:{mm:02}:{ss:02}")
+    }
+}
+
+fn write_variant_timestamp_json(
+    ticks: i64,
+    unit: TimeUnit,
+    timezone: &SparkTimeZone,
+    out: &mut Vec<u8>,
+) -> Result<(), ArrowError> {
+    let (civil, offset_secs) = timezone
+        .utc_to_local_civil_and_offset(ticks, unit)
+        .map_err(|e| ArrowError::CastError(e.to_string()))?;
+    let mut formatted = String::with_capacity(35);
+    write_iso_civil_datetime(&mut formatted, &civil, ' ')
+        .map_err(|e| ArrowError::CastError(e.to_string()))?;
+    formatted.push_str(&format_variant_offset(offset_secs));
+    std::io::Write::write_fmt(out, format_args!(r#""{formatted}""#))
+        .map_err(|e| ArrowError::CastError(e.to_string()))
+}
+
+fn write_variant_json_float(
+    out: &mut Vec<u8>,
+    value: String,
+    finite: bool,
+) -> Result<(), ArrowError> {
+    if finite {
+        out.extend_from_slice(value.as_bytes());
+        Ok(())
+    } else {
+        Variant::String(&value).to_json(out)
+    }
+}
+
+// [CREDIT]: https://github.com/apache/spark/blob/32f7299601108917fb01920a54e084595b7b3bf8/common/variant/src/main/java/org/apache/spark/types/variant/Variant.java#L266-L346
+pub fn write_spark_variant_json(
+    value: Variant,
+    timezone: &SparkTimeZone,
+    out: &mut Vec<u8>,
+) -> Result<(), ArrowError> {
+    match value {
+        Variant::Object(object) => {
+            out.push(b'{');
+            for (i, field) in object.iter_try().enumerate() {
+                let (key, child) = field?;
+                if i > 0 {
+                    out.push(b',');
+                }
+                Variant::String(key).to_json(out)?;
+                out.push(b':');
+                write_spark_variant_json(child, timezone, out)?;
+            }
+            out.push(b'}');
+        }
+        Variant::List(list) => {
+            out.push(b'[');
+            for (i, child) in list.iter_try().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_spark_variant_json(child?, timezone, out)?;
+            }
+            out.push(b']');
+        }
+        Variant::Date(d) => {
+            let days = d.num_days_from_ce() - VARIANT_CE_1970_DAYS;
+            let s = format_iso_date32(days).map_err(|e| ArrowError::CastError(e.to_string()))?;
+            std::io::Write::write_fmt(out, format_args!(r#""{s}""#))
+                .map_err(|e| ArrowError::CastError(e.to_string()))?;
+        }
+        Variant::TimestampMicros(ts) => {
+            write_variant_timestamp_json(
+                ts.timestamp_micros(),
+                TimeUnit::Microsecond,
+                timezone,
+                out,
+            )?;
+        }
+        Variant::TimestampNanos(ts) => {
+            if let Some(ns) = ts.timestamp_nanos_opt() {
+                write_variant_timestamp_json(ns, TimeUnit::Nanosecond, timezone, out)?;
+            } else {
+                write_variant_timestamp_json(
+                    ts.timestamp_micros(),
+                    TimeUnit::Microsecond,
+                    timezone,
+                    out,
+                )?;
+            }
+        }
+        Variant::TimestampNtzMicros(ts) => {
+            let s =
+                format_iso_timestamp(ts.and_utc().timestamp_micros(), TimeUnit::Microsecond, None)
+                    .map_err(|e| ArrowError::CastError(e.to_string()))?;
+            std::io::Write::write_fmt(out, format_args!(r#""{s}""#))
+                .map_err(|e| ArrowError::CastError(e.to_string()))?;
+        }
+        Variant::TimestampNtzNanos(ts) => {
+            let s = if let Some(ns) = ts.and_utc().timestamp_nanos_opt() {
+                format_iso_timestamp(ns, TimeUnit::Nanosecond, None)
+            } else {
+                format_iso_timestamp(ts.and_utc().timestamp_micros(), TimeUnit::Microsecond, None)
+            }
+            .map_err(|e| ArrowError::CastError(e.to_string()))?;
+            std::io::Write::write_fmt(out, format_args!(r#""{s}""#))
+                .map_err(|e| ArrowError::CastError(e.to_string()))?;
+        }
+        Variant::Double(v) => write_variant_json_float(out, spark_f64_to_string(v), v.is_finite())?,
+        Variant::Float(v) => write_variant_json_float(out, spark_f32_to_string(v), v.is_finite())?,
+        v => v.to_json(out)?,
+    }
+    Ok(())
+}
+
 struct VariantFormat<'a> {
     array: VariantArray,
     null: &'a str,
@@ -464,11 +619,13 @@ impl DisplayIndex for VariantFormat<'_> {
             return Ok(());
         }
 
-        // Try to parse and convert the variant to JSON
-        // If it fails (invalid variant data), return an error that will be caught upstream
+        // Spark `VariantVal.toString()` formats in `ZoneOffset.UTC` via `Variant.toJson(UTC)`.
         let variant = self.array.value(idx);
-        let json_str = variant.to_json_string()?;
-        write!(f, "{}", json_str)?;
+        let mut json_buf = Vec::with_capacity(64);
+        write_spark_variant_json(variant, &SparkTimeZone::FixedOffset(0), &mut json_buf)?;
+        let json_str = std::str::from_utf8(&json_buf)
+            .map_err(|e| ArrowError::CastError(format!("invalid UTF-8 in variant JSON: {e}")))?;
+        f.write_str(json_str)?;
         Ok(())
     }
 }
@@ -783,10 +940,7 @@ impl<'a> DisplayIndexState<'a> for &'a PrimitiveArray<DurationMicrosecondType> {
     );
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let qualifier = match options
-            .field
-            .and_then(|f| field_spark_interval_metadata(f).ok().flatten())
-        {
+        let qualifier = match options.effective_interval_metadata() {
             Some(SparkIntervalMetadata::DayTime {
                 start_field,
                 end_field,
@@ -813,10 +967,7 @@ impl<'a> DisplayIndexState<'a> for &'a PrimitiveArray<IntervalYearMonthType> {
     type State = Option<(YearMonthIntervalField, YearMonthIntervalField)>;
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let qualifier = match options
-            .field
-            .and_then(|f| field_spark_interval_metadata(f).ok().flatten())
-        {
+        let qualifier = match options.effective_interval_metadata() {
             Some(SparkIntervalMetadata::YearMonth {
                 start_field,
                 end_field,
@@ -913,7 +1064,7 @@ impl<'a, K: RunEndIndexType> DisplayIndexState<'a> for &'a RunArray<K> {
         };
         make_formatter(
             self.values().as_ref(),
-            &options.clone().with_field(val_field),
+            &options.clone().with_encoded_values_field(val_field),
         )
     }
 

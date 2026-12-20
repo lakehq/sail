@@ -39,9 +39,7 @@ use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::{
-    TimestampUnitDownscale, cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
-};
+use sail_function::scalar::datetime::timestamp_cast::TimestampUnitDownscale;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from::MapFromEntries;
 use sail_function::scalar::math::unhex::UnHex;
@@ -1584,40 +1582,14 @@ impl PlanResolver<'_> {
                 .call(vec![value])
             }
             (DataType::Timestamp(from_unit, None), DataType::Timestamp(to_unit, Some(_))) => {
-                let ltz = cast_timestamp_ntz_to_ltz(value, zone, false);
-                if from_unit == to_unit {
-                    ltz
-                } else if matches!(
-                    (from_unit, to_unit),
-                    (TimeUnit::Nanosecond, _)
-                        | (
-                            TimeUnit::Microsecond,
-                            TimeUnit::Millisecond | TimeUnit::Second
-                        )
-                        | (TimeUnit::Millisecond, TimeUnit::Second)
-                ) {
-                    ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, true)).call(vec![ltz])
-                } else {
-                    cast(ltz, DataType::Timestamp(*to_unit, Some(Arc::from("UTC"))))
-                }
+                sail_logical_plan::session_timestamp::cast_timestamp_tz_and_unit(
+                    value, *from_unit, *to_unit, true, zone, false,
+                )
             }
             (DataType::Timestamp(from_unit, Some(_)), DataType::Timestamp(to_unit, None)) => {
-                let ntz = cast_timestamp_ltz_to_ntz(value, zone, false);
-                if from_unit == to_unit {
-                    ntz
-                } else if matches!(
-                    (from_unit, to_unit),
-                    (TimeUnit::Nanosecond, _)
-                        | (
-                            TimeUnit::Microsecond,
-                            TimeUnit::Millisecond | TimeUnit::Second
-                        )
-                        | (TimeUnit::Millisecond, TimeUnit::Second)
-                ) {
-                    ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, false)).call(vec![ntz])
-                } else {
-                    cast(ntz, DataType::Timestamp(*to_unit, None))
-                }
+                sail_logical_plan::session_timestamp::cast_timestamp_tz_and_unit(
+                    value, *from_unit, *to_unit, false, zone, false,
+                )
             }
             (DataType::Timestamp(from_unit, Some(_)), _) if to.is_numeric() => {
                 // Spark casts the instant to epoch seconds, rounding down for integer targets.

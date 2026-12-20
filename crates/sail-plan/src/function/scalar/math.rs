@@ -54,7 +54,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
     add_interval_in_session_timezone, is_interval, session_timestamp_interval_arithmetic,
-    session_timestamp_subtraction, with_timestamp_ntz_coercion,
+    with_timestamp_ntz_coercion,
 };
 
 fn unwrap_encoded_expr(expr: Expr, outer: &DataType, raw: &DataType) -> Expr {
@@ -147,22 +147,7 @@ fn timestamp_operand_to_wall_micros(
             *unit,
             tz.is_some(),
         ),
-        DataType::Date32 | DataType::Date64 => {
-            let udf = Timestamp::try_new(
-                Some(Arc::clone(session_timezone)),
-                ansi_mode && !is_try,
-                is_try,
-            )?
-            .with_is_ltz(target_is_ltz)
-            .with_target_unit(TimeUnit::Microsecond)
-            .with_null_on_overflow(is_try);
-            (
-                ScalarUDF::from(udf).call(vec![expr]),
-                TimeUnit::Microsecond,
-                target_is_ltz,
-            )
-        }
-        s if s.is_string() => {
+        d if matches!(d, DataType::Date32 | DataType::Date64) || d.is_string() => {
             let udf = Timestamp::try_new(
                 Some(Arc::clone(session_timezone)),
                 ansi_mode && !is_try,
@@ -232,7 +217,6 @@ fn resolve_temporal_add_sub(
     is_try: bool,
     context: &FunctionContextInput<'_>,
 ) -> PlanResult<Option<Expr>> {
-    let _ = session_timestamp_subtraction;
     let (Ok((_, left_field)), Ok((_, right_field))) = (
         left.to_field(context.schema),
         right.to_field(context.schema),

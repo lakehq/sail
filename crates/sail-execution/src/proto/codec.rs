@@ -49,6 +49,9 @@ use datafusion::physical_expr::equivalence::{EquivalenceClass, EquivalenceGroup}
 use datafusion::physical_expr::expressions::{Column, LambdaExpr, LambdaVariable};
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
+use datafusion::physical_expr::window::{
+    AggregateWindowExpr, PlainAggregateWindowExpr, SlidingAggregateWindowExpr, WindowExpr,
+};
 use datafusion::physical_expr::{
     AcrossPartitions, ConstExpr, EquivalenceProperties, LexOrdering, LexRequirement, Partitioning,
     PhysicalExpr, PhysicalSortExpr,
@@ -69,6 +72,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
 use datafusion::physical_plan::sorts::partial_sort::PartialSortExec;
 use datafusion::physical_plan::sorts::partitioned_topk::{PartitionedTopKExec, WindowFnKind};
+use datafusion::physical_plan::windows::WindowAggExec;
 use datafusion::physical_plan::work_table::WorkTableExec;
 use datafusion::physical_plan::{ExecutionPlan, PlanProperties};
 use datafusion_proto::generated::datafusion_common as gen_datafusion_common;
@@ -368,6 +372,7 @@ use sail_physical_plan::streaming::filter::StreamFilterExec;
 use sail_physical_plan::streaming::limit::StreamLimitExec;
 use sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec;
 use sail_physical_plan::tail::TailExec;
+use sail_physical_plan::window_range::SparkTimestampRangeWindowExec;
 use sail_python_udf::config::PySparkUdfConfig;
 use sail_python_udf::udf::pyspark_batch_collector::PySparkBatchCollectorUDF;
 use sail_python_udf::udf::pyspark_cogroup_map_udf::PySparkCoGroupMapUDF;
@@ -397,6 +402,7 @@ use crate::plan::r#gen::{
     ZOrderKeyExprNode,
 };
 use crate::plan::{StageInputExec, r#gen};
+use crate::proto::codec_datetime;
 use crate::proto::converter::MAX_EMPTY_GROUPING_SETS;
 use crate::proto::decode::{
     try_decode_field_ref, try_decode_message, try_decode_physical_expr_with_converter,
@@ -411,7 +417,6 @@ use crate::proto::encode::{
 };
 #[cfg(test)]
 use crate::proto::encode::{try_encode_physical_expr, try_encode_physical_plan};
-use crate::proto::{codec_datetime_m3, codec_datetime_m4, codec_datetime_m5};
 
 pub struct RemoteExecutionCodec;
 
@@ -2956,6 +2961,86 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 config.constraints = Constraints::default();
                 Ok(Arc::new(DataSourceExec::new(Arc::new(config))))
             }
+            NodeKind::SparkTimestampRangeWindow(r#gen::SparkTimestampRangeWindowExecNode {
+                window_plan,
+                can_repartition,
+                filters,
+            }) => {
+                let [input] = inputs else {
+                    return plan_err!(
+                        "SparkTimestampRangeWindowExec requires exactly one input, got {}",
+                        inputs.len()
+                    );
+                };
+                let carrier = try_decode_physical_plan_with_converter(
+                    ctx,
+                    self,
+                    proto_converter,
+                    &window_plan,
+                )?;
+                let window_agg = carrier.downcast_ref::<WindowAggExec>().ok_or_else(|| {
+                    plan_datafusion_err!(
+                        "SparkTimestampRangeWindowExecNode payload is not a WindowAggExec"
+                    )
+                })?;
+                if !filters.is_empty() && filters.len() != window_agg.window_expr().len() {
+                    return plan_err!(
+                        "SparkTimestampRangeWindowExec filter count {} does not match window expression count {}",
+                        filters.len(),
+                        window_agg.window_expr().len()
+                    );
+                }
+                let input_schema = input.schema();
+                let window_expr = window_agg
+                    .window_expr()
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, expr)| -> Result<Arc<dyn WindowExpr>> {
+                        let Some(filter_bytes) =
+                            filters.get(idx).and_then(|f| f.expr.as_deref())
+                        else {
+                            return Ok(Arc::clone(expr));
+                        };
+                        let filter_expr = try_decode_physical_expr_with_converter(
+                            ctx,
+                            self,
+                            proto_converter,
+                            filter_bytes,
+                            input_schema.as_ref(),
+                        )?;
+                        if let Some(plain) =
+                            expr.as_any().downcast_ref::<PlainAggregateWindowExpr>()
+                        {
+                            return Ok(Arc::new(PlainAggregateWindowExpr::new(
+                                Arc::new(plain.get_aggregate_expr().clone()),
+                                plain.partition_by(),
+                                plain.order_by(),
+                                Arc::clone(plain.get_window_frame()),
+                                Some(filter_expr),
+                            )));
+                        }
+                        if let Some(sliding) =
+                            expr.as_any().downcast_ref::<SlidingAggregateWindowExpr>()
+                        {
+                            return Ok(Arc::new(SlidingAggregateWindowExpr::new(
+                                Arc::new(sliding.get_aggregate_expr().clone()),
+                                sliding.partition_by(),
+                                sliding.order_by(),
+                                Arc::clone(sliding.get_window_frame()),
+                                Some(filter_expr),
+                            )));
+                        }
+                        plan_err!(
+                            "SparkTimestampRangeWindowExec received a FILTER predicate for a non-aggregate window expression"
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Arc::new(SparkTimestampRangeWindowExec::try_new(
+                    window_expr,
+                    Arc::clone(input),
+                    can_repartition,
+                )?))
+            }
             _ => plan_err!("unsupported physical plan node: {node_kind:?}"),
         }
     }
@@ -4632,6 +4717,41 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 preconditions,
                 plan,
             })
+        } else if let Some(window_range) = node.downcast_ref::<SparkTimestampRangeWindowExec>() {
+            let carrier = Arc::new(WindowAggExec::try_new(
+                window_range.window_expr().to_vec(),
+                Arc::new(EmptyExec::new(window_range.input().schema())),
+                window_range.can_repartition(),
+            )?) as Arc<dyn ExecutionPlan>;
+            let window_plan =
+                try_encode_physical_plan_with_converter(self, proto_converter, carrier)?;
+            let filters = window_range
+                .window_expr()
+                .iter()
+                .map(|expr| {
+                    let filter = expr
+                        .as_any()
+                        .downcast_ref::<PlainAggregateWindowExpr>()
+                        .and_then(AggregateWindowExpr::filter_expr)
+                        .or_else(|| {
+                            expr.as_any()
+                                .downcast_ref::<SlidingAggregateWindowExpr>()
+                                .and_then(AggregateWindowExpr::filter_expr)
+                        });
+                    Ok(r#gen::SparkTimestampRangeWindowFilter {
+                        expr: filter
+                            .map(|f| {
+                                try_encode_physical_expr_with_converter(self, proto_converter, f)
+                            })
+                            .transpose()?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            NodeKind::SparkTimestampRangeWindow(r#gen::SparkTimestampRangeWindowExecNode {
+                window_plan,
+                can_repartition: window_range.can_repartition(),
+                filters,
+            })
         } else {
             return plan_err!("unsupported physical plan node: {node:?}");
         };
@@ -4669,13 +4789,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             Some(x) => x,
             None => return plan_err!("ExtendedScalarUdf: no UDF found for {name}"),
         };
-        if let Some(udf) = codec_datetime_m3::try_decode_udf(self, &udf_kind)? {
-            return Ok(udf);
-        }
-        if let Some(udf) = codec_datetime_m4::try_decode_udf(&udf_kind)? {
-            return Ok(udf);
-        }
-        if let Some(udf) = codec_datetime_m5::try_decode_udf(&udf_kind)? {
+        if let Some(udf) = codec_datetime::try_decode_udf(self, &udf_kind)? {
             return Ok(udf);
         }
         match udf_kind {
@@ -4683,10 +4797,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 if let Some(kind) = sail_function::scalar::jev::JevKind::from_name(name) {
                     return Ok(Arc::new(kind.udf()));
                 }
-                if let Some(udf) = codec_datetime_m4::try_decode_standard_udf(name) {
-                    return Ok(udf);
-                }
-                if let Some(udf) = codec_datetime_m5::try_decode_standard_udf(name) {
+                if let Some(udf) = codec_datetime::try_decode_standard_udf(name) {
                     return Ok(udf);
                 }
             }
@@ -5553,15 +5664,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<JsonLength>()
             || node_inner.is::<JsonObjectKeys>()
             || node_inner.is::<JsonTuple>()
-            || codec_datetime_m4::is_standard_udf(node_inner)
-            || codec_datetime_m5::is_standard_udf(node_inner)
+            || codec_datetime::is_standard_udf(node_inner)
         {
             UdfKind::Standard(r#gen::StandardUdf {})
-        } else if let Some(udf_kind) = codec_datetime_m3::try_encode_udf(self, node_inner)? {
-            udf_kind
-        } else if let Some(udf_kind) = codec_datetime_m4::try_encode_udf(node_inner) {
-            udf_kind
-        } else if let Some(udf_kind) = codec_datetime_m5::try_encode_udf(node_inner) {
+        } else if let Some(udf_kind) = codec_datetime::try_encode_udf(self, node_inner)? {
             udf_kind
         } else if let Some(func) = node_inner.downcast_ref::<map_from::MapFromArrays>() {
             UdfKind::SparkMapFromArrays(r#gen::SparkMapFromArraysUdf {

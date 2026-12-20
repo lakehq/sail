@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileComment: Credit: https://github.com/datafusion-contrib/datafusion-variant/blob/51e0d4be62d7675e9b7b56ed1c0b0a10ae4a28d7/src/variant_get.rs
 
-use std::io::Write;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,14 +20,15 @@ use datafusion_expr::{
 };
 use parquet_variant::{Variant, VariantPath, VariantPathElement};
 use parquet_variant_compute::{GetOptions, VariantArray, VariantType, variant_get};
-use parquet_variant_json::VariantToJson;
 use sail_common::datetime::format_iso::{
-    format_iso_date32, format_iso_time64_nanos, format_iso_timestamp, write_iso_civil_datetime,
+    format_iso_date32, format_iso_time64_nanos, format_iso_timestamp,
 };
 use sail_common::datetime::parse::{parse_date_string, parse_time_nanoseconds};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
+use sail_common_datafusion::display::{
+    spark_f32_to_string, spark_f64_to_string, write_spark_variant_json,
+};
 use sail_common_datafusion::variant::{VARIANT_VALUE_FIELD_NAME, variant_metadata_field};
 
 use crate::error::{generic_exec_err, invalid_arg_count_exec_err, unsupported_data_type_exec_err};
@@ -114,119 +114,13 @@ fn return_field_for_variant_get(
     Ok(variant_output_field(name))
 }
 
-fn format_variant_offset(offset_secs: i32) -> String {
-    let sign = if offset_secs < 0 { '-' } else { '+' };
-    let mag = offset_secs.unsigned_abs();
-    let hh = mag / 3_600;
-    let mm = (mag % 3_600) / 60;
-    let ss = mag % 60;
-    if ss == 0 {
-        format!("{sign}{hh:02}:{mm:02}")
-    } else {
-        format!("{sign}{hh:02}:{mm:02}:{ss:02}")
-    }
-}
-
-fn write_variant_timestamp_json(
-    ticks: i64,
-    unit: TimeUnit,
-    timezone: &SparkTimeZone,
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    let (civil, offset_secs) = timezone
-        .utc_to_local_civil_and_offset(ticks, unit)
-        .map_err(|e| exec_datafusion_err!("{e}"))?;
-    let mut formatted = String::with_capacity(35);
-    write_iso_civil_datetime(&mut formatted, &civil, ' ')
-        .map_err(|e| exec_datafusion_err!("{e}"))?;
-    formatted.push_str(&format_variant_offset(offset_secs));
-    write!(out, r#""{formatted}""#).map_err(|e| exec_datafusion_err!("{e}"))
-}
-
-// [CREDIT]: https://github.com/apache/spark/blob/32f7299601108917fb01920a54e084595b7b3bf8/common/variant/src/main/java/org/apache/spark/types/variant/Variant.java#L266-L346
+#[inline]
 pub(super) fn write_variant_json(
     value: Variant,
     timezone: &SparkTimeZone,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    match value {
-        Variant::Object(object) => {
-            out.push(b'{');
-            for (i, field) in object.iter_try().enumerate() {
-                let (key, child) = field?;
-                if i > 0 {
-                    out.push(b',');
-                }
-                Variant::String(key).to_json(out)?;
-                out.push(b':');
-                write_variant_json(child, timezone, out)?;
-            }
-            out.push(b'}');
-        }
-        Variant::List(list) => {
-            out.push(b'[');
-            for (i, child) in list.iter_try().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                write_variant_json(child?, timezone, out)?;
-            }
-            out.push(b']');
-        }
-        Variant::Date(d) => {
-            let days = d.num_days_from_ce() - CE_1970_DAYS;
-            let s = format_iso_date32(days).map_err(|e| exec_datafusion_err!("{e}"))?;
-            write!(out, r#""{s}""#)?;
-        }
-        Variant::TimestampMicros(ts) => {
-            write_variant_timestamp_json(
-                ts.timestamp_micros(),
-                TimeUnit::Microsecond,
-                timezone,
-                out,
-            )?;
-        }
-        Variant::TimestampNanos(ts) => {
-            if let Some(ns) = ts.timestamp_nanos_opt() {
-                write_variant_timestamp_json(ns, TimeUnit::Nanosecond, timezone, out)?;
-            } else {
-                write_variant_timestamp_json(
-                    ts.timestamp_micros(),
-                    TimeUnit::Microsecond,
-                    timezone,
-                    out,
-                )?;
-            }
-        }
-        Variant::TimestampNtzMicros(ts) => {
-            let s =
-                format_iso_timestamp(ts.and_utc().timestamp_micros(), TimeUnit::Microsecond, None)
-                    .map_err(|e| exec_datafusion_err!("{e}"))?;
-            write!(out, r#""{s}""#)?;
-        }
-        Variant::TimestampNtzNanos(ts) => {
-            let s = if let Some(ns) = ts.and_utc().timestamp_nanos_opt() {
-                format_iso_timestamp(ns, TimeUnit::Nanosecond, None)
-            } else {
-                format_iso_timestamp(ts.and_utc().timestamp_micros(), TimeUnit::Microsecond, None)
-            }
-            .map_err(|e| exec_datafusion_err!("{e}"))?;
-            write!(out, r#""{s}""#)?;
-        }
-        Variant::Double(v) => write_json_float(out, spark_f64_to_string(v), v.is_finite())?,
-        Variant::Float(v) => write_json_float(out, spark_f32_to_string(v), v.is_finite())?,
-        v => v.to_json(out)?,
-    }
-    Ok(())
-}
-
-fn write_json_float(out: &mut Vec<u8>, value: String, finite: bool) -> Result<()> {
-    if finite {
-        out.extend_from_slice(value.as_bytes());
-    } else {
-        Variant::String(&value).to_json(out)?;
-    }
-    Ok(())
+    write_spark_variant_json(value, timezone, out).map_err(Into::into)
 }
 
 fn variant_strings(

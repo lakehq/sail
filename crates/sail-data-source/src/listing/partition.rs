@@ -6,7 +6,7 @@ use std::fmt::Write;
 use std::num::NonZeroU8;
 use std::sync::{Arc, LazyLock};
 
-use arrow::datatypes::{Date32Type, Decimal128Type, Decimal256Type, DecimalType, i256};
+use arrow::datatypes::{Decimal128Type, Decimal256Type, DecimalType, i256};
 use arrow_schema::{DataType, Field, FieldRef, IntervalUnit, Schema, SchemaRef, TimeUnit};
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
 use chrono::NaiveDate;
@@ -19,7 +19,7 @@ use icu_properties::CodePointMapData;
 use icu_properties::props::GeneralCategory;
 use object_store::path::Path;
 use regex::Regex;
-use sail_common::datetime::parse::parse_time_nanoseconds;
+use sail_common::datetime::parse::{parse_date_string, parse_time_nanoseconds};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec;
 use sail_common::utils::hive_partition::{DEFAULT_PARTITION_NAME, unescape_path_name};
@@ -31,7 +31,6 @@ use sail_function::scalar::conversion::cast_string_to_int32::parse_spark_legacy_
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::TimestampParser;
 use sail_sql_analyzer::literal::interval::{IntervalValue, parse_interval_with_qualifier};
-use sail_sql_analyzer::parser::parse_date;
 
 use crate::url::{ListingReadPath, resolve_base_directory_url};
 
@@ -974,15 +973,8 @@ fn parse_text_partition_value(
             }
         }
         DataType::Date32 | DataType::Date64 => {
-            let invalid = || plan_datafusion_err!("invalid date partition value: {value}");
-            let mut date = parse_date(value).map_err(|_| invalid())?;
-            // Validate the month and day within a Gregorian 400-year cycle to cover
-            // the entire Date32 range, including years outside chrono's date range.
-            let era = i64::from(date.year.div_euclid(400));
-            date.year = date.year.rem_euclid(400);
-            let day = NaiveDate::try_from(date).map_err(|_| invalid())?;
-            let days = era * 146_097 + i64::from(Date32Type::from_naive_date(day));
-            let days = i32::try_from(days).map_err(|_| invalid())?;
+            let days = parse_date_string(value)
+                .ok_or_else(|| plan_datafusion_err!("invalid date partition value: {value}"))?;
             ScalarValue::Date32(Some(days)).cast_to(ty)
         }
         DataType::Boolean => boolean_option("boolean partition value", Some(value), false)

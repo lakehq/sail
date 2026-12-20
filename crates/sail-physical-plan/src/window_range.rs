@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
-
-// [CREDIT]: https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/windows/window_agg_exec.rs
-// [CREDIT]: https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/window/standard.rs
-// [CREDIT]: https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/window/aggregate.rs
-// [CREDIT]: https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/window/sliding_aggregate.rs
-// [CREDIT]: https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr/src/window_state.rs
+// SPDX-FileNotice: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements. See the NOTICE file distributed with this work for additional information regarding copyright ownership.
+// SPDX-FileComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/windows/window_agg_exec.rs
+// SPDX-FileComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/windows/bounded_window_agg_exec.rs
+// SPDX-FileComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/window/window_expr.rs
+// SPDX-FileComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/window/standard.rs
+// SPDX-FileComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/window/aggregate.rs
+// SPDX-FileComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-expr/src/window/sliding_aggregate.rs
+// SPDX-FileAttributionText: Notice: https://github.com/apache/datafusion/blob/56.0.0/NOTICE.txt
 
 //! Spark-compatible physical execution operator for temporal (`TIMESTAMP_LTZ`, `TIMESTAMP_NTZ`,
 //! `Date32`, `Date64`) `RANGE` window frames with finite offset bounds across all Spark time zones
 //! (including IANA DST transitions, sub-minute fixed offsets, OpenJDK `SystemV/*DT` zones, and
 //! wide proleptic Gregorian years).
 
+use std::cmp::Ordering;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray};
-use datafusion::arrow::compute::{concat, concat_batches};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
+use datafusion::arrow::compute::{concat, concat_batches, filter as arrow_filter};
 use datafusion::arrow::datatypes::{
     DataType, Date32Type, Date64Type, SchemaRef, TimeUnit, TimestampMicrosecondType,
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
@@ -26,10 +29,9 @@ use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::utils::{evaluate_partition_ranges, transpose};
-use datafusion::config::ConfigOptions;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::window::window_expr::AggregateWindowExpr;
 use datafusion::physical_expr::window::{
     PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr, WindowExpr,
 };
@@ -38,19 +40,18 @@ use datafusion::physical_expr::{
 };
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::stream::EmptyRecordBatchStream;
-use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
+use datafusion::physical_plan::windows::WindowAggExec;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, InputDistributionRequirements, PlanProperties,
-    RecordBatchStream,
+    DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, InputDistributionRequirements,
+    PlanProperties, RecordBatchStream,
 };
 use datafusion_common::{
     Result, ScalarValue, Statistics, exec_datafusion_err, exec_err, internal_datafusion_err,
     internal_err,
 };
-use datafusion_expr::{ScalarUDF, WindowFrame, WindowFrameBound, WindowFrameUnits};
+use datafusion_expr::{WindowFrame, WindowFrameBound, WindowFrameUnits};
 use futures::{Stream, StreamExt, ready};
 use sail_common::datetime::calendar::{
     MICROS_PER_DAY, MILLIS_PER_DAY, MILLIS_PER_SECOND, NANOS_PER_DAY, NANOS_PER_MICRO,
@@ -82,84 +83,8 @@ pub fn frame_has_finite_range_offset(frame: &WindowFrame) -> bool {
             || bound_has_finite_offset(&frame.end_bound))
 }
 
-/// Traces `expr` directly or through CSE-hoisted `Column` references across pass-through unary
-/// operators (`SortExec`, chained window operators, `RepartitionExec`, etc.) into a child
-/// `ProjectionExec` to recover a [`TimestampRangeOrder`] marker's optional pinned timezone.
-pub fn resolve_range_order_marker_through_plan(
-    expr: &Arc<dyn PhysicalExpr>,
-    input: &Arc<dyn ExecutionPlan>,
-) -> Option<Option<Arc<str>>> {
-    if let Some(sfe) = expr.downcast_ref::<ScalarFunctionExpr>()
-        && let Some(marker) = sfe.fun().inner().downcast_ref::<TimestampRangeOrder>()
-    {
-        return Some(marker.timezone_arc().cloned());
-    }
-    let col = expr.downcast_ref::<Column>()?;
-    let col_idx = col.index();
-    if let Some(proj) = input.downcast_ref::<ProjectionExec>() {
-        let proj_expr = proj.expr().get(col_idx)?;
-        return resolve_range_order_marker_through_plan(&proj_expr.expr, proj.input());
-    }
-    if let Some(w) = input.downcast_ref::<WindowAggExec>() {
-        if col_idx < w.input().schema().fields().len() {
-            return resolve_range_order_marker_through_plan(expr, w.input());
-        }
-        return None;
-    }
-    if let Some(w) = input.downcast_ref::<BoundedWindowAggExec>() {
-        if col_idx < w.input().schema().fields().len() {
-            return resolve_range_order_marker_through_plan(expr, w.input());
-        }
-        return None;
-    }
-    if let Some(w) = input.downcast_ref::<SparkTimestampRangeWindowExec>() {
-        if col_idx < w.input().schema().fields().len() {
-            return w
-                .hoisted_timezone
-                .clone()
-                .or_else(|| resolve_range_order_marker_through_plan(expr, w.input()));
-        }
-        return None;
-    }
-    if let [child] = input.children().as_slice() {
-        let in_schema = input.schema();
-        let ch_schema = child.schema();
-        if in_schema.fields().len() == ch_schema.fields().len()
-            && let (Some(in_f), Some(ch_f)) = (
-                in_schema.fields().get(col_idx),
-                ch_schema.fields().get(col_idx),
-            )
-            && in_f.name() == ch_f.name()
-            && in_f.data_type() == ch_f.data_type()
-        {
-            return resolve_range_order_marker_through_plan(expr, child);
-        }
-    }
-    None
-}
-
-fn resolve_window_exprs_range_order_timezone(
-    window_expr: &[Arc<dyn WindowExpr>],
-    input: &Arc<dyn ExecutionPlan>,
-) -> Option<Option<Arc<str>>> {
-    window_expr.iter().find_map(|w| {
-        let first_sort = w.order_by().first()?;
-        resolve_range_order_marker_through_plan(&first_sort.expr, input)
-    })
-}
-
-/// Returns `true` when any [`WindowExpr`] in `window_expr` carries a [`TimestampRangeOrder`]
-/// marker in `order_by()[0].expr`.
-pub fn window_exprs_have_timestamp_range_order(window_expr: &[Arc<dyn WindowExpr>]) -> bool {
-    window_expr.iter().any(|w| {
-        w.order_by()
-            .first()
-            .is_some_and(|s| is_timestamp_range_order_physical_expr(&s.expr))
-    })
-}
-
 /// Returns `true` when `window_expr` requires [`SparkTimestampRangeWindowExec`] (either via a
-/// direct or CSE-hoisted [`TimestampRangeOrder`] marker, or a finite-offset `RANGE` frame over a
+/// [`TimestampRangeOrder`] marker on `order_by()[0].expr` or a finite-offset `RANGE` frame over a
 /// temporal `ORDER BY` expression).
 pub fn window_exprs_need_timestamp_range_exec(
     window_expr: &[Arc<dyn WindowExpr>],
@@ -170,7 +95,7 @@ pub fn window_exprs_need_timestamp_range_exec(
         let Some(first_sort) = w.order_by().first() else {
             return false;
         };
-        if resolve_range_order_marker_through_plan(&first_sort.expr, input).is_some() {
+        if is_timestamp_range_order_physical_expr(&first_sort.expr) {
             return true;
         }
         frame_has_finite_range_offset(w.get_window_frame())
@@ -189,21 +114,12 @@ pub fn window_exprs_need_timestamp_range_exec(
 
 fn extract_range_order_timezone(
     expr: &Arc<dyn PhysicalExpr>,
-    hoisted_timezone: Option<&Option<Arc<str>>>,
     fallback_tz: SparkTimeZone,
 ) -> Result<Option<SparkTimeZone>> {
     if let Some(sfe) = expr.downcast_ref::<ScalarFunctionExpr>()
         && let Some(marker) = sfe.fun().inner().downcast_ref::<TimestampRangeOrder>()
     {
         return match marker.timezone() {
-            Some(tz_id) => SparkTimeZone::parse(tz_id)
-                .map(Some)
-                .map_err(|e| exec_datafusion_err!("{e}")),
-            None => Ok(None),
-        };
-    }
-    if let Some(tz_opt) = hoisted_timezone {
-        return match tz_opt.as_deref() {
             Some(tz_id) => SparkTimeZone::parse(tz_id)
                 .map(Some)
                 .map_err(|e| exec_datafusion_err!("{e}")),
@@ -309,29 +225,103 @@ fn extract_signed_range_delta(bound: &ScalarValue, sign: i128) -> Result<SignedR
     }
 }
 
+/// Converts `i128` local microseconds across the full wide Arrow `Timestamp(Second)` domain
+/// (`±292B` years) to `i128` UTC microseconds without narrowing through `i64` milliseconds.
+///
+/// Outside `i64` microseconds (`|year| > 290,000`), proleptic Gregorian 400-year era folding
+/// (`146,097` days = `20,871 * 7` days) shifts `year` into `2400..=2799` (post-2099) or
+/// `1200..=1599` (pre-1800) while preserving leap-year parity, `(month, day, time)`, March-1
+/// weekday, spring-forward gap resolution, and `preferred_offset` overlap disambiguation.
+fn wide_local_to_utc_micros_i128(
+    eff_tz: &SparkTimeZone,
+    year: i64,
+    local_micros: i128,
+    preferred_offset: Option<i32>,
+) -> Option<i128> {
+    if i64::try_from(local_micros).is_ok() {
+        return eff_tz
+            .local_to_utc_micros_i128_with_options(local_micros, preferred_offset, false)
+            .map(i128::from);
+    }
+    let anchor_year: i128 = if year >= 2100 { 2400 } else { 1200 };
+    let delta_eras = (i128::from(year) - anchor_year).div_euclid(400);
+    let delta_micros = delta_eras.checked_mul(146_097 * i128::from(MICROS_PER_DAY))?;
+    let rep_local_micros = local_micros.checked_sub(delta_micros)?;
+    let rep_utc_us =
+        eff_tz.local_to_utc_micros_i128_with_options(rep_local_micros, preferred_offset, false)?;
+    i128::from(rep_utc_us).checked_add(delta_micros)
+}
+
 fn add_timestamp_delta_ticks(
     eff_tz: &SparkTimeZone,
     ticks: i64,
     unit: TimeUnit,
     delta: SignedRangeDelta,
 ) -> Result<i64> {
-    if let Ok(months_i32) = i32::try_from(delta.months) {
+    if let Ok(months_i32) = i32::try_from(delta.months)
+        && matches!(unit, TimeUnit::Microsecond | TimeUnit::Nanosecond)
+    {
         return eff_tz
             .add_interval_ticks(ticks, unit, months_i32, delta.days, delta.nanos)
             .ok_or_else(datetime_overflow_err);
     }
+    if let Ok(months_i32) = i32::try_from(delta.months)
+        && delta.months == 0
+        && delta.days == 0
+    {
+        return eff_tz
+            .add_interval_ticks(ticks, unit, months_i32, 0, delta.nanos)
+            .ok_or_else(datetime_overflow_err);
+    }
 
-    // Fallback when `delta.months == -(i32::MIN as i64) == 2_147_483_648` (only reachable on
-    // wide `Timestamp(Second | Millisecond)` without overflowing `i64`).
-    let (civil, prev_offset_secs) = eff_tz
+    // Wide `i128` calendar + timezone path covering both `delta.months == -(i32::MIN as i64)`
+    // (`2_147_483_648`) and wide `Timestamp(Second | Millisecond)` up to `±292B` years.
+    let (mut civil, mut prev_offset_secs) = eff_tz
         .utc_to_local_civil_and_offset(ticks, unit)
         .map_err(|_| datetime_overflow_err())?;
-    let (ny0, nm0, nd0) = add_months_civil(civil.year, civil.month, civil.day, delta.months)
-        .ok_or_else(datetime_overflow_err)?;
-    let base_days = days_from_civil_i128(ny0, nm0, nd0)
-        .and_then(|d| d.checked_add(i128::from(delta.days)))
-        .ok_or_else(datetime_overflow_err)?;
-    let (ny, nm, nd) = civil_from_days_i128(base_days).ok_or_else(datetime_overflow_err)?;
+    if delta.months != 0 {
+        let (my, mm, md) = add_months_civil(civil.year, civil.month, civil.day, delta.months)
+            .ok_or_else(datetime_overflow_err)?;
+        if delta.days != 0 {
+            let mid_micros_of_sec = civil.nanosecond / 1_000;
+            let mid_sub_micro_ns = civil.nanosecond % 1_000;
+            if let Some(mid_local_micros) = civil_to_micros_i128(
+                my,
+                mm,
+                md,
+                civil.hour,
+                civil.minute,
+                civil.second,
+                mid_micros_of_sec,
+            ) && let Some(mid_utc_micros) =
+                wide_local_to_utc_micros_i128(eff_tz, my, mid_local_micros, Some(prev_offset_secs))
+                && let Ok(mid_utc_i64) = i64::try_from(mid_utc_micros)
+                && let Ok((mut mid_civil, mid_offset_secs)) =
+                    eff_tz.utc_to_local_civil_and_offset(mid_utc_i64, TimeUnit::Microsecond)
+            {
+                mid_civil.nanosecond =
+                    mid_civil.nanosecond - (mid_civil.nanosecond % 1_000) + mid_sub_micro_ns;
+                civil = mid_civil;
+                prev_offset_secs = mid_offset_secs;
+            } else {
+                civil.year = my;
+                civil.month = mm;
+                civil.day = md;
+            }
+        } else {
+            civil.year = my;
+            civil.month = mm;
+            civil.day = md;
+        }
+    }
+    let (ny, nm, nd) = if delta.days != 0 {
+        let base_days = days_from_civil_i128(civil.year, civil.month, civil.day)
+            .and_then(|d| d.checked_add(i128::from(delta.days)))
+            .ok_or_else(datetime_overflow_err)?;
+        civil_from_days_i128(base_days).ok_or_else(datetime_overflow_err)?
+    } else {
+        (civil.year, civil.month, civil.day)
+    };
     let micros_of_sec = civil.nanosecond / 1_000;
     let sub_micro_ns = i128::from(civil.nanosecond % 1_000);
     let new_local_micros = civil_to_micros_i128(
@@ -344,26 +334,20 @@ fn add_timestamp_delta_ticks(
         micros_of_sec,
     )
     .ok_or_else(datetime_overflow_err)?;
-    let new_utc_nanos = match unit {
-        TimeUnit::Second | TimeUnit::Millisecond if i64::try_from(new_local_micros).is_err() => {
-            let local_ms = i64::try_from(new_local_micros.div_euclid(1_000))
-                .map_err(|_| datetime_overflow_err())?;
-            let utc_ms = eff_tz
-                .local_to_utc_ticks(local_ms, TimeUnit::Millisecond)
-                .ok_or_else(datetime_overflow_err)?;
-            i128::from(utc_ms) * 1_000_000 + sub_micro_ns
+    let utc_us = match unit {
+        TimeUnit::Second | TimeUnit::Millisecond => {
+            wide_local_to_utc_micros_i128(eff_tz, ny, new_local_micros, Some(prev_offset_secs))
+                .ok_or_else(datetime_overflow_err)?
         }
-        _ => {
-            let utc_us = eff_tz
-                .local_to_utc_micros_i128_with_options(
-                    new_local_micros,
-                    Some(prev_offset_secs),
-                    false,
-                )
-                .ok_or_else(datetime_overflow_err)?;
-            i128::from(utc_us) * i128::from(NANOS_PER_MICRO) + sub_micro_ns
-        }
+        TimeUnit::Microsecond | TimeUnit::Nanosecond => eff_tz
+            .local_to_utc_micros_i128_with_options(new_local_micros, Some(prev_offset_secs), false)
+            .map(i128::from)
+            .ok_or_else(datetime_overflow_err)?,
     };
+    let new_utc_nanos = utc_us
+        .checked_mul(i128::from(NANOS_PER_MICRO))
+        .and_then(|ns| ns.checked_add(sub_micro_ns))
+        .ok_or_else(datetime_overflow_err)?;
     let total_nanos = new_utc_nanos
         .checked_add(delta.nanos)
         .ok_or_else(datetime_overflow_err)?;
@@ -461,7 +445,57 @@ fn compile_end_bound(bound: &WindowFrameBound, is_descending: bool) -> Result<Co
     }
 }
 
-fn compute_monotone_ranges<T: Copy + Ord>(
+/// Hint-narrowed partition-point finder over a sorted `non_null` slice where `pred` is
+/// monotonically `true, ..., true, false, ..., false`.
+///
+/// Costs $O(1)$ comparisons when the bound stays stationary or advances by a small step, uses
+/// exponential galloping + `partition_point` ($O(\log \Delta)$) on large jumps, and falls back to
+/// `partition_point` over `..hint - 1` ($O(\log \text{hint})$) whenever calendar month-end
+/// clamping or a DST transition makes the shifted target move backward relative to `hint`.
+#[inline]
+fn find_partition_point_with_hint<T: Copy>(
+    non_null: &[T],
+    hint: usize,
+    pred: impl Fn(T) -> bool,
+) -> usize {
+    if let Some(prev_idx) = hint.checked_sub(1)
+        && let Some(&prev_val) = non_null.get(prev_idx)
+        && !pred(prev_val)
+    {
+        return non_null
+            .get(..prev_idx)
+            .map_or(0, |prefix| prefix.partition_point(|&v| pred(v)));
+    }
+    let Some(&cur_val) = non_null.get(hint) else {
+        return non_null.len();
+    };
+    if !pred(cur_val) {
+        return hint;
+    }
+    let mut low_true = hint;
+    let mut step = 1usize;
+    loop {
+        let probe = low_true.saturating_add(step);
+        let Some(&probe_val) = non_null.get(probe) else {
+            let search_start = low_true + 1;
+            return search_start
+                + non_null
+                    .get(search_start..)
+                    .map_or(0, |tail| tail.partition_point(|&v| pred(v)));
+        };
+        if !pred(probe_val) {
+            let search_start = low_true + 1;
+            return search_start
+                + non_null
+                    .get(search_start..probe)
+                    .map_or(0, |mid| mid.partition_point(|&v| pred(v)));
+        }
+        low_true = probe;
+        step = step.saturating_mul(2);
+    }
+}
+
+fn compute_temporal_ranges<T: Copy + Ord>(
     values: &[T],
     order_array: &dyn Array,
     is_descending: bool,
@@ -482,8 +516,12 @@ fn compute_monotone_ranges<T: Copy + Ord>(
         ((n - null_count)..n, 0..(n - null_count))
     };
 
-    let mut non_null_start_cursor = non_null_range.start;
-    let mut non_null_end_cursor = non_null_range.start;
+    let non_null_slice = values
+        .get(non_null_range.clone())
+        .ok_or_else(|| internal_datafusion_err!("RANGE window non-null slice out of bounds"))?;
+    let lo = non_null_range.start;
+    let mut start_hint = 0usize;
+    let mut end_hint = 0usize;
     let mut ranges = Vec::with_capacity(n);
 
     for idx in 0..n {
@@ -507,82 +545,50 @@ fn compute_monotone_ranges<T: Copy + Ord>(
         let cur_start = match start_bound {
             CompiledBound::Unbounded => 0,
             CompiledBound::CurrentRow => {
-                while non_null_start_cursor < non_null_range.end {
-                    let Some(&cand) = values.get(non_null_start_cursor) else {
-                        break;
-                    };
-                    let before = if is_descending {
+                start_hint = find_partition_point_with_hint(non_null_slice, start_hint, |cand| {
+                    if is_descending {
                         cand > cur_val
                     } else {
                         cand < cur_val
-                    };
-                    if before {
-                        non_null_start_cursor += 1;
-                    } else {
-                        break;
                     }
-                }
-                non_null_start_cursor
+                });
+                lo + start_hint
             }
             CompiledBound::Offset(delta) => {
                 let target = apply_delta(cur_val, delta)?;
-                while non_null_start_cursor < non_null_range.end {
-                    let Some(&cand) = values.get(non_null_start_cursor) else {
-                        break;
-                    };
-                    let before = if is_descending {
+                start_hint = find_partition_point_with_hint(non_null_slice, start_hint, |cand| {
+                    if is_descending {
                         cand > target
                     } else {
                         cand < target
-                    };
-                    if before {
-                        non_null_start_cursor += 1;
-                    } else {
-                        break;
                     }
-                }
-                non_null_start_cursor
+                });
+                lo + start_hint
             }
         };
 
         let cur_end = match end_bound {
             CompiledBound::Unbounded => n,
             CompiledBound::CurrentRow => {
-                while non_null_end_cursor < non_null_range.end {
-                    let Some(&cand) = values.get(non_null_end_cursor) else {
-                        break;
-                    };
-                    let within = if is_descending {
+                end_hint = find_partition_point_with_hint(non_null_slice, end_hint, |cand| {
+                    if is_descending {
                         cand >= cur_val
                     } else {
                         cand <= cur_val
-                    };
-                    if within {
-                        non_null_end_cursor += 1;
-                    } else {
-                        break;
                     }
-                }
-                non_null_end_cursor
+                });
+                lo + end_hint
             }
             CompiledBound::Offset(delta) => {
                 let target = apply_delta(cur_val, delta)?;
-                while non_null_end_cursor < non_null_range.end {
-                    let Some(&cand) = values.get(non_null_end_cursor) else {
-                        break;
-                    };
-                    let within = if is_descending {
+                end_hint = find_partition_point_with_hint(non_null_slice, end_hint, |cand| {
+                    if is_descending {
                         cand >= target
                     } else {
                         cand <= target
-                    };
-                    if within {
-                        non_null_end_cursor += 1;
-                    } else {
-                        break;
                     }
-                }
-                non_null_end_cursor
+                });
+                lo + end_hint
             }
         };
 
@@ -596,14 +602,12 @@ fn calculate_temporal_range_frames(
     window_expr: &Arc<dyn WindowExpr>,
     partition_batch: &RecordBatch,
     frame: &WindowFrame,
-    hoisted_timezone: Option<&Option<Arc<str>>>,
     fallback_tz: SparkTimeZone,
 ) -> Result<Option<Vec<Range<usize>>>> {
     let [order_sort] = window_expr.order_by() else {
         return Ok(None);
     };
-    let tz_from_marker =
-        extract_range_order_timezone(&order_sort.expr, hoisted_timezone, fallback_tz)?;
+    let tz_from_marker = extract_range_order_timezone(&order_sort.expr, fallback_tz)?;
     let sort_col = order_sort.evaluate_to_sort_column(partition_batch)?;
     let leaf_dt = unwrap_dictionary_and_ree(sort_col.values.data_type()).clone();
     let order_array = if &leaf_dt != sort_col.values.data_type() {
@@ -648,7 +652,7 @@ fn calculate_temporal_range_frames(
                     })?
                     .values(),
             };
-            compute_monotone_ranges(
+            compute_temporal_ranges(
                 values,
                 order_array.as_ref(),
                 is_descending,
@@ -663,7 +667,7 @@ fn calculate_temporal_range_frames(
             let arr = order_array
                 .as_primitive_opt::<Date32Type>()
                 .ok_or_else(|| internal_datafusion_err!("expected Date32 array"))?;
-            compute_monotone_ranges(
+            compute_temporal_ranges(
                 arr.values(),
                 order_array.as_ref(),
                 is_descending,
@@ -678,7 +682,7 @@ fn calculate_temporal_range_frames(
             let arr = order_array
                 .as_primitive_opt::<Date64Type>()
                 .ok_or_else(|| internal_datafusion_err!("expected Date64 array"))?;
-            compute_monotone_ranges(
+            compute_temporal_ranges(
                 arr.values(),
                 order_array.as_ref(),
                 is_descending,
@@ -693,14 +697,39 @@ fn calculate_temporal_range_frames(
     }
 }
 
+fn slice_and_filter_values(
+    values: &[ArrayRef],
+    filter_mask: Option<&BooleanArray>,
+    start: usize,
+    len: usize,
+) -> Result<Vec<ArrayRef>> {
+    match filter_mask {
+        None => Ok(values.iter().map(|v| v.slice(start, len)).collect()),
+        Some(mask) => {
+            let slice_mask = mask.slice(start, len);
+            values
+                .iter()
+                .map(|v| {
+                    let sliced = v.slice(start, len);
+                    Ok(arrow_filter(sliced.as_ref(), &slice_mask)?)
+                })
+                .collect()
+        }
+    }
+}
+
 fn evaluate_aggregate_over_ranges(
     aggregate: &AggregateFunctionExpr,
     values: &[ArrayRef],
     ranges: &[Range<usize>],
+    filter_mask: Option<&BooleanArray>,
 ) -> Result<ArrayRef> {
     let n = ranges.len();
     let default_val = || aggregate.default_value(aggregate.field().data_type());
-    let is_expanding = ranges.iter().all(|r| r.start == 0);
+    let is_expanding = ranges.iter().all(|r| r.start == 0)
+        && ranges
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if a.end <= b.end));
 
     let mut results = Vec::with_capacity(n);
     let mut last_eval: Option<(Range<usize>, ScalarValue)> = None;
@@ -721,7 +750,7 @@ fn evaluate_aggregate_over_ranges(
             }
             if cur_range.end > last_end {
                 let len = cur_range.end - last_end;
-                let slice: Vec<ArrayRef> = values.iter().map(|v| v.slice(last_end, len)).collect();
+                let slice = slice_and_filter_values(values, filter_mask, last_end, len)?;
                 accumulator.update_batch(&slice)?;
                 last_end = cur_range.end;
             }
@@ -738,15 +767,17 @@ fn evaluate_aggregate_over_ranges(
         let mut last_range = 0..0;
         for cur_range in ranges {
             if cur_range.start == cur_range.end {
-                let retract_len = last_range.end - last_range.start;
-                if retract_len > 0 {
-                    let retract: Vec<ArrayRef> = values
-                        .iter()
-                        .map(|v| v.slice(last_range.start, retract_len))
-                        .collect();
+                if last_range.end > last_range.start {
+                    let retract_len = last_range.end - last_range.start;
+                    let retract = slice_and_filter_values(
+                        values,
+                        filter_mask,
+                        last_range.start,
+                        retract_len,
+                    )?;
                     accumulator.retract_batch(&retract)?;
                 }
-                last_range = cur_range.clone();
+                last_range = 0..0;
                 last_eval = None;
                 results.push(default_val()?);
                 continue;
@@ -758,40 +789,52 @@ fn evaluate_aggregate_over_ranges(
                 continue;
             }
 
-            if cur_range.start >= last_range.end {
-                // Disjoint jump: retract old active frame without touching skipped gap rows.
+            if last_range.start == last_range.end {
+                let update_len = cur_range.end - cur_range.start;
+                let update =
+                    slice_and_filter_values(values, filter_mask, cur_range.start, update_len)?;
+                accumulator.update_batch(&update)?;
+            } else if cur_range.start >= last_range.end || cur_range.end <= last_range.start {
+                // Disjoint jump forward or backward: retract old active frame, then add new frame.
                 let retract_len = last_range.end - last_range.start;
-                if retract_len > 0 {
-                    let retract: Vec<ArrayRef> = values
-                        .iter()
-                        .map(|v| v.slice(last_range.start, retract_len))
-                        .collect();
+                let retract =
+                    slice_and_filter_values(values, filter_mask, last_range.start, retract_len)?;
+                accumulator.retract_batch(&retract)?;
+
+                let update_len = cur_range.end - cur_range.start;
+                let update =
+                    slice_and_filter_values(values, filter_mask, cur_range.start, update_len)?;
+                accumulator.update_batch(&update)?;
+            } else {
+                // Overlapping frames (`cur_range.start < last_range.end` and
+                // `last_range.start < cur_range.end`): retract exiting subsets first, then add
+                // entering subsets across all 4 directional transitions.
+                if cur_range.start.cmp(&last_range.start) == Ordering::Greater {
+                    let retract_len = cur_range.start - last_range.start;
+                    let retract = slice_and_filter_values(
+                        values,
+                        filter_mask,
+                        last_range.start,
+                        retract_len,
+                    )?;
                     accumulator.retract_batch(&retract)?;
                 }
-                let update_len = cur_range.end - cur_range.start;
-                if update_len > 0 {
-                    let update: Vec<ArrayRef> = values
-                        .iter()
-                        .map(|v| v.slice(cur_range.start, update_len))
-                        .collect();
+                if cur_range.end.cmp(&last_range.end) == Ordering::Less {
+                    let retract_len = last_range.end - cur_range.end;
+                    let retract =
+                        slice_and_filter_values(values, filter_mask, cur_range.end, retract_len)?;
+                    accumulator.retract_batch(&retract)?;
+                }
+                if cur_range.start.cmp(&last_range.start) == Ordering::Less {
+                    let update_len = last_range.start - cur_range.start;
+                    let update =
+                        slice_and_filter_values(values, filter_mask, cur_range.start, update_len)?;
                     accumulator.update_batch(&update)?;
                 }
-            } else {
-                // Overlapping window: retract exiting prefix first, then add entering suffix.
-                let retract_len = cur_range.start - last_range.start;
-                if retract_len > 0 {
-                    let retract: Vec<ArrayRef> = values
-                        .iter()
-                        .map(|v| v.slice(last_range.start, retract_len))
-                        .collect();
-                    accumulator.retract_batch(&retract)?;
-                }
-                let update_len = cur_range.end - last_range.end;
-                if update_len > 0 {
-                    let update: Vec<ArrayRef> = values
-                        .iter()
-                        .map(|v| v.slice(last_range.end, update_len))
-                        .collect();
+                if cur_range.end.cmp(&last_range.end) == Ordering::Greater {
+                    let update_len = cur_range.end - last_range.end;
+                    let update =
+                        slice_and_filter_values(values, filter_mask, last_range.end, update_len)?;
                     accumulator.update_batch(&update)?;
                 }
             }
@@ -820,10 +863,7 @@ fn evaluate_aggregate_over_ranges(
         }
         let mut acc = aggregate.create_accumulator()?;
         let len = cur_range.end - cur_range.start;
-        let slice: Vec<ArrayRef> = values
-            .iter()
-            .map(|v| v.slice(cur_range.start, len))
-            .collect();
+        let slice = slice_and_filter_values(values, filter_mask, cur_range.start, len)?;
         acc.update_batch(&slice)?;
         let val = acc.evaluate()?;
         last_eval = Some((cur_range.clone(), val.clone()));
@@ -832,23 +872,35 @@ fn evaluate_aggregate_over_ranges(
     ScalarValue::iter_to_array(results)
 }
 
+fn extract_aggregate_and_filter(
+    window_expr: &Arc<dyn WindowExpr>,
+) -> Option<(&AggregateFunctionExpr, Option<&Arc<dyn PhysicalExpr>>)> {
+    if let Some(plain) = window_expr
+        .as_any()
+        .downcast_ref::<PlainAggregateWindowExpr>()
+    {
+        return Some((plain.get_aggregate_expr(), plain.filter_expr()));
+    }
+    if let Some(sliding) = window_expr
+        .as_any()
+        .downcast_ref::<SlidingAggregateWindowExpr>()
+    {
+        return Some((sliding.get_aggregate_expr(), sliding.filter_expr()));
+    }
+    None
+}
+
 fn evaluate_single_window_expr(
     window_expr: &Arc<dyn WindowExpr>,
     partition_batch: &RecordBatch,
-    hoisted_timezone: Option<&Option<Arc<str>>>,
     fallback_tz: SparkTimeZone,
 ) -> Result<ArrayRef> {
     let frame = window_expr.get_window_frame();
     if !frame_has_finite_range_offset(frame) {
         return window_expr.evaluate(partition_batch);
     }
-    let Some(ranges) = calculate_temporal_range_frames(
-        window_expr,
-        partition_batch,
-        frame,
-        hoisted_timezone,
-        fallback_tz,
-    )?
+    let Some(ranges) =
+        calculate_temporal_range_frames(window_expr, partition_batch, frame, fallback_tz)?
     else {
         return window_expr.evaluate(partition_batch);
     };
@@ -867,79 +919,28 @@ fn evaluate_single_window_expr(
         return std_expr.evaluate(partition_batch);
     }
 
-    let aggregate = window_expr
-        .as_any()
-        .downcast_ref::<PlainAggregateWindowExpr>()
-        .map(PlainAggregateWindowExpr::get_aggregate_expr)
-        .or_else(|| {
-            window_expr
-                .as_any()
-                .downcast_ref::<SlidingAggregateWindowExpr>()
-                .map(SlidingAggregateWindowExpr::get_aggregate_expr)
-        });
-
-    if let Some(aggregate) = aggregate {
+    if let Some((aggregate, filter_expr)) = extract_aggregate_and_filter(window_expr) {
         let values = window_expr.evaluate_args(partition_batch)?;
-        return evaluate_aggregate_over_ranges(aggregate, &values, &ranges);
+        let filter_mask_arr = match filter_expr {
+            Some(expr) => Some(
+                expr.evaluate(partition_batch)?
+                    .into_array(partition_batch.num_rows())?,
+            ),
+            None => None,
+        };
+        let filter_mask = match filter_mask_arr.as_deref() {
+            Some(arr) => Some(arr.as_boolean_opt().ok_or_else(|| {
+                internal_datafusion_err!(
+                    "Expected BooleanArray for window aggregate FILTER predicate, got {:?}",
+                    arr.data_type()
+                )
+            })?),
+            None => None,
+        };
+        return evaluate_aggregate_over_ranges(aggregate, &values, &ranges, filter_mask);
     }
 
     window_expr.evaluate(partition_batch)
-}
-
-fn rebuild_window_expr_with_marker(
-    window_expr: &Arc<dyn WindowExpr>,
-    tz_opt: &Option<Arc<str>>,
-    input_schema: &SchemaRef,
-) -> Result<Arc<dyn WindowExpr>> {
-    let Some(first_sort) = window_expr.order_by().first() else {
-        return Ok(Arc::clone(window_expr));
-    };
-    if is_timestamp_range_order_physical_expr(&first_sort.expr) {
-        return Ok(Arc::clone(window_expr));
-    }
-    let wrapped_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
-        Arc::new(ScalarUDF::from(TimestampRangeOrder::new(tz_opt.clone()))),
-        vec![Arc::clone(&first_sort.expr)],
-        input_schema.as_ref(),
-        Arc::new(ConfigOptions::default()),
-    )?);
-    let mut new_order_by = window_expr.order_by().to_vec();
-    if let Some(slot) = new_order_by.first_mut() {
-        slot.expr = wrapped_expr;
-    }
-    if let Some(std_expr) = window_expr.as_any().downcast_ref::<StandardWindowExpr>() {
-        return Ok(Arc::new(StandardWindowExpr::new(
-            Arc::clone(std_expr.get_standard_func_expr()),
-            std_expr.partition_by(),
-            &new_order_by,
-            Arc::clone(std_expr.get_window_frame()),
-        )));
-    }
-    if let Some(plain) = window_expr
-        .as_any()
-        .downcast_ref::<PlainAggregateWindowExpr>()
-    {
-        return Ok(Arc::new(PlainAggregateWindowExpr::new(
-            Arc::new(plain.get_aggregate_expr().clone()),
-            plain.partition_by(),
-            &new_order_by,
-            Arc::clone(plain.get_window_frame()),
-            None,
-        )));
-    }
-    if let Some(sliding) = window_expr
-        .as_any()
-        .downcast_ref::<SlidingAggregateWindowExpr>()
-    {
-        return Ok(Arc::new(SlidingAggregateWindowExpr::new(
-            Arc::new(sliding.get_aggregate_expr().clone()),
-            sliding.partition_by(),
-            &new_order_by,
-            Arc::clone(sliding.get_window_frame()),
-            None,
-        )));
-    }
-    Ok(Arc::clone(window_expr))
 }
 
 /// Physical execution plan for temporal `RANGE` window frames with finite offset bounds.
@@ -947,7 +948,6 @@ fn rebuild_window_expr_with_marker(
 pub struct SparkTimestampRangeWindowExec {
     inner: Arc<WindowAggExec>,
     can_repartition: bool,
-    hoisted_timezone: Option<Option<Arc<str>>>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -957,61 +957,20 @@ impl SparkTimestampRangeWindowExec {
         input: Arc<dyn ExecutionPlan>,
         can_repartition: bool,
     ) -> Result<Self> {
-        let hoisted_timezone = resolve_window_exprs_range_order_timezone(&window_expr, &input);
-        Self::try_new_with_hoisted_timezone(window_expr, input, can_repartition, hoisted_timezone)
-    }
-
-    fn try_new_with_hoisted_timezone(
-        window_expr: Vec<Arc<dyn WindowExpr>>,
-        input: Arc<dyn ExecutionPlan>,
-        can_repartition: bool,
-        hoisted_timezone: Option<Option<Arc<str>>>,
-    ) -> Result<Self> {
         let inner = WindowAggExec::try_new(window_expr, input, can_repartition)?;
         Ok(Self {
             inner: Arc::new(inner),
             can_repartition,
-            hoisted_timezone,
             metrics: ExecutionPlanMetricsSet::new(),
         })
-    }
-
-    pub fn from_window_agg(inner: Arc<WindowAggExec>) -> Self {
-        let can_repartition = !inner.partition_keys().is_empty();
-        let hoisted_timezone =
-            resolve_window_exprs_range_order_timezone(inner.window_expr(), inner.input());
-        Self {
-            inner,
-            can_repartition,
-            hoisted_timezone,
-            metrics: ExecutionPlanMetricsSet::new(),
-        }
     }
 
     pub fn inner(&self) -> &Arc<WindowAggExec> {
         &self.inner
     }
 
-    /// Returns a [`WindowAggExec`] for distributed protobuf encoding with [`TimestampRangeOrder`]
-    /// re-attached when `CommonSubexprEliminate` hoisted the marker below a shuffle boundary.
-    pub fn inner_for_proto(&self) -> Result<Arc<WindowAggExec>> {
-        let Some(ref tz_opt) = self.hoisted_timezone else {
-            return Ok(Arc::clone(&self.inner));
-        };
-        if window_exprs_have_timestamp_range_order(self.window_expr()) {
-            return Ok(Arc::clone(&self.inner));
-        }
-        let input_schema = self.input().schema();
-        let wrapped = self
-            .window_expr()
-            .iter()
-            .map(|w| rebuild_window_expr_with_marker(w, tz_opt, &input_schema))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Arc::new(WindowAggExec::try_new(
-            wrapped,
-            Arc::clone(self.input()),
-            self.can_repartition,
-        )?))
+    pub fn can_repartition(&self) -> bool {
+        self.can_repartition
     }
 
     pub fn window_expr(&self) -> &[Arc<dyn WindowExpr>] {
@@ -1084,7 +1043,18 @@ impl ExecutionPlan for SparkTimestampRangeWindowExec {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        self.inner.apply_expressions(f)
+        let tn = self.inner.apply_expressions(f)?;
+        if tn == TreeNodeRecursion::Stop {
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        for w in self.window_expr() {
+            if let Some((_, Some(filter))) = extract_aggregate_and_filter(w)
+                && f(filter)? == TreeNodeRecursion::Stop
+            {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -1097,6 +1067,10 @@ impl ExecutionPlan for SparkTimestampRangeWindowExec {
 
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
         self.inner.required_input_ordering()
+    }
+
+    fn required_input_distribution(&self) -> Vec<Distribution> {
+        self.input_distribution_requirements().into_per_child()
     }
 
     fn input_distribution_requirements(&self) -> InputDistributionRequirements {
@@ -1113,14 +1087,10 @@ impl ExecutionPlan for SparkTimestampRangeWindowExec {
                 v.len()
             )
         })?;
-        let hoisted_timezone =
-            resolve_window_exprs_range_order_timezone(self.inner.window_expr(), &child)
-                .or_else(|| self.hoisted_timezone.clone());
-        Ok(Arc::new(Self::try_new_with_hoisted_timezone(
+        Ok(Arc::new(Self::try_new(
             self.inner.window_expr().to_vec(),
             child,
             self.can_repartition,
-            hoisted_timezone,
         )?))
     }
 
@@ -1137,7 +1107,6 @@ impl ExecutionPlan for SparkTimestampRangeWindowExec {
             input,
             BaselineMetrics::new(&self.metrics, partition),
             self.inner.partition_by_sort_keys()?,
-            self.hoisted_timezone.clone(),
             fallback_tz,
         )?);
         Ok(stream)
@@ -1172,7 +1141,6 @@ struct SparkTimestampRangeWindowStream {
     window_expr: Vec<Arc<dyn WindowExpr>>,
     partition_by_sort_keys: Vec<PhysicalSortExpr>,
     baseline_metrics: BaselineMetrics,
-    hoisted_timezone: Option<Option<Arc<str>>>,
     fallback_tz: SparkTimeZone,
 }
 
@@ -1183,7 +1151,6 @@ impl SparkTimestampRangeWindowStream {
         input: SendableRecordBatchStream,
         baseline_metrics: BaselineMetrics,
         partition_by_sort_keys: Vec<PhysicalSortExpr>,
-        hoisted_timezone: Option<Option<Arc<str>>>,
         fallback_tz: SparkTimeZone,
     ) -> Result<Self> {
         let expected_partition_cols = window_expr.first().map_or(0, |w| w.partition_by().len());
@@ -1201,7 +1168,6 @@ impl SparkTimestampRangeWindowStream {
             window_expr,
             partition_by_sort_keys,
             baseline_metrics,
-            hoisted_timezone,
             fallback_tz,
         })
     }
@@ -1229,14 +1195,7 @@ impl SparkTimestampRangeWindowStream {
             let cols = self
                 .window_expr
                 .iter()
-                .map(|expr| {
-                    evaluate_single_window_expr(
-                        expr,
-                        &partition_slice,
-                        self.hoisted_timezone.as_ref(),
-                        self.fallback_tz,
-                    )
-                })
+                .map(|expr| evaluate_single_window_expr(expr, &partition_slice, self.fallback_tz))
                 .collect::<Result<Vec<_>>>()?;
             partition_results.push(cols);
         }

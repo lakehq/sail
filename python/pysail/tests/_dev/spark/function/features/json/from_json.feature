@@ -577,19 +577,19 @@ Feature: from_json function parses JSON strings into structured types
     # `DATE64` is an Arrow type name, and Spark caps DECIMAL precision at 38. Both are rejected
     # by Spark's DDL parser with `[PARSE_SYNTAX_ERROR]`, so these are Sail schema extensions.
     @sail-only
-    Scenario Outline: Unsupported scalar type, Sail-only schema type: <case>
+    Scenario Outline: Sail-only schema type: <case>
       When query
         """
         SELECT from_json(<args>) AS result
         """
       Then query result
-        | result |
-        | {NULL} |
+        | result   |
+        | <result> |
 
       Examples:
-        | case                                                              | args                             |
-        | Parse JSON to DATE64 field returns null                           | '{"d":"2024-01-15"}', 'd DATE64' |
-        | Parse JSON to DECIMAL with precision greater than 38 returns null | '{"v":3.14}', 'v DECIMAL(40,2)'  |
+        | case                                                              | args                             | result       |
+        | Parse JSON to DATE64 field                                        | '{"d":"2024-01-15"}', 'd DATE64' | {2024-01-15} |
+        | Parse JSON to DECIMAL with precision greater than 38 returns null | '{"v":3.14}', 'v DECIMAL(40,2)'  | {NULL}       |
 
     # Spark parses TIME fields in `from_json`: the `spark.sql.timeType.enabled` gate lives in
     # `TimeExpression`, not in the type itself, so no configuration is needed here.

@@ -2,13 +2,9 @@
 
 use arrow::datatypes::TimeUnit;
 
-pub const SECONDS_PER_MINUTE: i64 = 60;
-pub const SECONDS_PER_HOUR: i64 = 3_600;
 pub const SECONDS_PER_DAY: i64 = 86_400;
 
 pub const MILLIS_PER_SECOND: i64 = 1_000;
-pub const MILLIS_PER_MINUTE: i64 = 60_000;
-pub const MILLIS_PER_HOUR: i64 = 3_600_000;
 pub const MILLIS_PER_DAY: i64 = 86_400_000;
 
 pub const MICROS_PER_MILLI: i64 = 1_000;
@@ -20,8 +16,6 @@ pub const MICROS_PER_DAY: i64 = 86_400_000_000;
 pub const NANOS_PER_MICRO: i64 = 1_000;
 pub const NANOS_PER_MILLI: i64 = 1_000_000;
 pub const NANOS_PER_SECOND: i64 = 1_000_000_000;
-pub const NANOS_PER_MINUTE: i64 = 60_000_000_000;
-pub const NANOS_PER_HOUR: i64 = 3_600_000_000_000;
 pub const NANOS_PER_DAY: i64 = 86_400_000_000_000;
 
 /// Decomposed wide proleptic Gregorian wall-clock date-time.

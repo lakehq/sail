@@ -9,9 +9,11 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext, TableKind};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSourceAlterTableOperation;
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
 use crate::datasource::type_converter::arrow_field_to_iceberg;
@@ -66,7 +68,8 @@ pub(crate) async fn alter_catalog_table(
         PreviousMetadataFile::CatalogLocation(&previous),
         metadata.last_updated_ms,
     )?;
-    apply_catalog_operation(&table_url, &mut metadata, operation)?;
+    let session_tz = session_spark_time_zone(ctx.session_config().options());
+    apply_catalog_operation(&table_url, &mut metadata, operation, &session_tz)?;
     let use_iceberg_display = manager
         .has_lakehouse_capability(
             context.catalog_table(),
@@ -145,11 +148,12 @@ fn apply_catalog_operation(
     table_url: &url::Url,
     metadata: &mut TableMetadata,
     operation: &LakeSourceAlterTableOperation,
+    session_tz: &SparkTimeZone,
 ) -> Result<()> {
     // Check the refreshed root before UNSET can remove the custom path.
     let had_custom_path = metadata.properties.contains_key("write.metadata.path");
     validate_catalog_write_location(table_url, metadata)?;
-    apply_operation(metadata, operation)?;
+    apply_operation_with_timezone(metadata, operation, session_tz)?;
     if !had_custom_path && metadata.properties.contains_key("write.metadata.path") {
         validate_catalog_write_location(table_url, metadata)?;
     }
@@ -272,6 +276,14 @@ fn catalog_alter_options(
 pub(crate) fn apply_operation(
     metadata: &mut TableMetadata,
     operation: &LakeSourceAlterTableOperation,
+) -> Result<()> {
+    apply_operation_with_timezone(metadata, operation, &SparkTimeZone::FixedOffset(0))
+}
+
+pub(crate) fn apply_operation_with_timezone(
+    metadata: &mut TableMetadata,
+    operation: &LakeSourceAlterTableOperation,
+    session_tz: &SparkTimeZone,
 ) -> Result<()> {
     match operation {
         LakeSourceAlterTableOperation::AlterSnapshotReference { .. } => {
@@ -401,7 +413,7 @@ pub(crate) fn apply_operation(
             update_column(metadata, column_path, false, |field| {
                 field.write_default = default
                     .as_deref()
-                    .map(|default| parse_default(default, field))
+                    .map(|default| parse_default(default, field, session_tz))
                     .transpose()?;
                 Ok(())
             })
@@ -579,8 +591,12 @@ fn update_column(
     Ok(())
 }
 
-fn parse_default(expression: &str, field: &NestedField) -> Result<Literal> {
-    let literal = Literal::try_from_str(expression, &field.field_type)
+fn parse_default(
+    expression: &str,
+    field: &NestedField,
+    session_tz: &SparkTimeZone,
+) -> Result<Literal> {
+    let literal = Literal::try_from_str_with_timezone(expression, &field.field_type, session_tz)
         .map_err(DataFusionError::Plan)?
         .unwrap_or(Literal::Null);
     if field.required && matches!(literal, Literal::Null) {

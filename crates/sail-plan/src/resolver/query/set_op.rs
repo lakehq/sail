@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::optimizer::AnalyzerRule;
@@ -21,13 +21,11 @@ use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_c
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::{
-    TimestampUnitDownscale, cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
-};
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from::MapFromEntries;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_optimizer::type_coercion::TypeCoercion;
+use sail_logical_plan::session_timestamp::cast_timestamp_tz_and_unit;
 
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
@@ -520,42 +518,24 @@ impl PlanResolver<'_> {
             )
             .call(vec![value.clone()]),
             (DataType::Timestamp(from_unit, None), DataType::Timestamp(to_unit, Some(_))) => {
-                let ltz =
-                    cast_timestamp_ntz_to_ltz(value.clone(), &self.config.session_timezone, false);
-                if from_unit == to_unit {
-                    ltz
-                } else if matches!(
-                    (from_unit, to_unit),
-                    (TimeUnit::Nanosecond, _)
-                        | (
-                            TimeUnit::Microsecond,
-                            TimeUnit::Millisecond | TimeUnit::Second
-                        )
-                        | (TimeUnit::Millisecond, TimeUnit::Second)
-                ) {
-                    ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, true)).call(vec![ltz])
-                } else {
-                    cast(ltz, DataType::Timestamp(*to_unit, Some(Arc::from("UTC"))))
-                }
+                cast_timestamp_tz_and_unit(
+                    value.clone(),
+                    *from_unit,
+                    *to_unit,
+                    true,
+                    &self.config.session_timezone,
+                    false,
+                )
             }
             (DataType::Timestamp(from_unit, Some(_)), DataType::Timestamp(to_unit, None)) => {
-                let ntz =
-                    cast_timestamp_ltz_to_ntz(value.clone(), &self.config.session_timezone, false);
-                if from_unit == to_unit {
-                    ntz
-                } else if matches!(
-                    (from_unit, to_unit),
-                    (TimeUnit::Nanosecond, _)
-                        | (
-                            TimeUnit::Microsecond,
-                            TimeUnit::Millisecond | TimeUnit::Second
-                        )
-                        | (TimeUnit::Millisecond, TimeUnit::Second)
-                ) {
-                    ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, false)).call(vec![ntz])
-                } else {
-                    cast(ntz, DataType::Timestamp(*to_unit, None))
-                }
+                cast_timestamp_tz_and_unit(
+                    value.clone(),
+                    *from_unit,
+                    *to_unit,
+                    false,
+                    &self.config.session_timezone,
+                    false,
+                )
             }
             (
                 DataType::Date32

@@ -97,27 +97,14 @@ impl ScalarUDFImpl for SchemaOfXml {
         validation::validate_literal_args(self.name(), &args.args)?;
         let case_sensitive = self.case_sensitive;
         let timestamp_ntz = self.timestamp_ntz;
-        let session_timezone = Arc::clone(&self.session_timezone);
         make_scalar_function(
-            move |inner_args| {
-                schema_of_xml(
-                    inner_args,
-                    case_sensitive,
-                    timestamp_ntz,
-                    session_timezone.as_ref(),
-                )
-            },
+            move |inner_args| schema_of_xml(inner_args, case_sensitive, timestamp_ntz),
             vec![Hint::AcceptsSingular, Hint::AcceptsSingular],
         )(&args.args)
     }
 }
 
-fn schema_of_xml(
-    args: &[ArrayRef],
-    case_sensitive: bool,
-    timestamp_ntz: bool,
-    session_timezone: &str,
-) -> Result<ArrayRef> {
+fn schema_of_xml(args: &[ArrayRef], case_sensitive: bool, timestamp_ntz: bool) -> Result<ArrayRef> {
     validation::validate_args_len("schema_of_xml", args)?;
     let Some(first_arg) = args.first() else {
         return plan_err!("For function `schema_of_xml`, the xml must not be null");
@@ -126,8 +113,7 @@ fn schema_of_xml(
     let Some(xml_str) = rows.value_at(0) else {
         return plan_err!("For function `schema_of_xml`, the xml must not be null");
     };
-    let options =
-        XmlInferenceOptions::new(args.get(1), case_sensitive, timestamp_ntz, session_timezone)?;
+    let options = XmlInferenceOptions::new(args.get(1), case_sensitive, timestamp_ntz)?;
     let inferred = match options.infer_xml(xml_str) {
         Ok(inferred) => inferred,
         Err(error) if options.fail_fast => {
@@ -165,12 +151,7 @@ struct XmlInferenceOptions {
 use super::reader::{XmlResult, attribute_value, local_name, reference_value, validate_name};
 
 impl XmlInferenceOptions {
-    fn new(
-        arg: Option<&ArrayRef>,
-        case_sensitive: bool,
-        timestamp_ntz: bool,
-        session_timezone: &str,
-    ) -> Result<Self> {
+    fn new(arg: Option<&ArrayRef>, case_sensitive: bool, timestamp_ntz: bool) -> Result<Self> {
         let mut options = BTreeMap::new();
         if let Some(arg) = arg {
             let unpacked = unpack_if_encoded(arg)?;
@@ -238,10 +219,12 @@ impl XmlInferenceOptions {
             None if prefer_date => Some(DateTimeFormat::for_parsing(DATE_FORMAT_DEFAULT)?),
             None => None,
         };
-        let tz_str = options
-            .get("timezone")
-            .map_or(session_timezone, String::as_str);
-        let timezone = SparkTimeZone::parse(tz_str).map_err(|e| exec_datafusion_err!("{e}"))?;
+        let timezone = match options.get("timezone") {
+            Some(tz_str) => {
+                SparkTimeZone::parse(tz_str).map_err(|e| exec_datafusion_err!("{e}"))?
+            }
+            None => SparkTimeZone::FixedOffset(0),
+        };
         Ok(Self {
             case_sensitive,
             timestamp_ntz,

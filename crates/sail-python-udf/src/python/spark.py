@@ -7,11 +7,13 @@ import datetime
 import decimal
 import functools
 import itertools
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyspark
@@ -616,15 +618,36 @@ _ITER_OUTPUT_PANDAS_EVAL_TYPES = {
 def _convert_fallback_scalar(val: Any, spark_type: DataType, fallback_tz: str) -> Any:
     if val is None or val is pd.NaT:
         return val
+    if isinstance(val, np.datetime64) and np.isnat(val):
+        return val
     if isinstance(spark_type, TimestampType):
         if isinstance(val, datetime.datetime) and val.tzinfo is None:
             arr = pa.array([val], type=pa.timestamp("us"))
             utc_val = local_to_utc_array(arr, fallback_tz)[0].as_py()
             return pd.Timestamp(utc_val) if isinstance(val, pd.Timestamp) else utc_val
+        if isinstance(val, np.datetime64):
+            arr = pa.array([val]).cast(pa.timestamp("us"))
+            return local_to_utc_array(arr, fallback_tz)[0].as_py()
+        if isinstance(val, str):
+            ts = pd.Timestamp(val)
+            if ts is not pd.NaT and ts.tzinfo is None:
+                arr = pa.array([ts.to_pydatetime()], type=pa.timestamp("us"))
+                return pd.Timestamp(local_to_utc_array(arr, fallback_tz)[0].as_py())
         return val
-    if isinstance(spark_type, ArrayType) and isinstance(val, (list, tuple)):
-        items = [_convert_fallback_scalar(x, spark_type.elementType, fallback_tz) for x in val]
-        return tuple(items) if isinstance(val, tuple) else items
+    if isinstance(spark_type, ArrayType):
+        if isinstance(val, np.ndarray):
+            if (
+                val.ndim == 1
+                and isinstance(spark_type.elementType, TimestampType)
+                and np.issubdtype(val.dtype, np.datetime64)
+            ):
+                arr = pa.array(val).cast(pa.timestamp("us"))
+                return local_to_utc_array(arr, fallback_tz).to_pylist()
+            return [_convert_fallback_scalar(x, spark_type.elementType, fallback_tz) for x in val.tolist()]
+        if isinstance(val, Iterable) and not isinstance(val, (str, bytes, bytearray, dict)):
+            items = [_convert_fallback_scalar(x, spark_type.elementType, fallback_tz) for x in val]
+            return tuple(items) if isinstance(val, tuple) else items
+        return val
     if isinstance(spark_type, MapType) and isinstance(val, dict):
         return {
             _convert_fallback_scalar(k, spark_type.keyType, fallback_tz): _convert_fallback_scalar(
@@ -719,6 +742,8 @@ def _convert_fallback_item(
     assign_by_name: bool,
 ) -> Any:
     if val is None or val is pd.NaT:
+        return val
+    if isinstance(val, np.datetime64) and np.isnat(val):
         return val
     if isinstance(val, pd.DataFrame):
         return _convert_fallback_dataframe(val, spark_type, fallback_tz, assign_by_name=assign_by_name)

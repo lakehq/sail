@@ -4,10 +4,11 @@ use std::ops::{Div, Mul};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
-use datafusion_common::DFSchemaRef;
-use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
+use datafusion_common::{DFSchemaRef, ScalarValue};
+use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
 use sail_common::spec;
 use sail_common::utils::datetime::time_unit_to_multiplier;
+use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
@@ -24,15 +25,16 @@ use sail_function::scalar::datetime::interval::{
 use sail_function::scalar::datetime::time::{Time, time_precision_for_data_type};
 use sail_function::scalar::datetime::timestamp::{NumericTimestampMode, Timestamp};
 use sail_function::scalar::datetime::timestamp_cast::{
-    ContainerTemporalCast, TimestampUnitDownscale, cast_timestamp_ltz_to_ntz,
-    cast_timestamp_ntz_to_ltz,
+    ContainerTemporalCast, TimestampUnitDownscale,
 };
 use sail_function::scalar::datetime::timestamp_numeric::{
     TimeToNumeric, TimeToTimestamp, TimestampToNumeric,
 };
+use sail_function::scalar::string::btrim::BTrimFunc;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::scalar::variant::variant_get::VariantGet;
+use sail_logical_plan::session_timestamp::cast_timestamp_tz_and_unit;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -102,7 +104,52 @@ fn cast_mismatch_err(from: &DataType, to: &DataType) -> PlanError {
     ))
 }
 
-fn validate_explicit_cast_types(from: &DataType, to: &DataType) -> PlanResult<()> {
+pub(crate) fn spark_trim_control_and_whitespace(expr: expr::Expr) -> expr::Expr {
+    let mut trim_chars =
+        String::with_capacity(SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS.len() + 1);
+    trim_chars.push_str(SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS);
+    if !trim_chars.contains('\x7f') {
+        trim_chars.push('\x7f');
+    }
+    ScalarUDF::from(BTrimFunc::new()).call(vec![expr, lit(trim_chars)])
+}
+
+/// Lowers a string expression to `Int64` using Spark's legacy non-ANSI `UTF8String.toLong` rules:
+/// trims ASCII whitespace/control characters (`<= 0x20` and `0x7f`) and truncates digit-only
+/// fractional parts (`' 100.9 ' -> 100`, `'.' -> 0`), returning `NULL` on malformed strings or
+/// `i64` overflow.
+pub(crate) fn spark_legacy_string_to_int64_expr(str_expr: expr::Expr) -> PlanResult<expr::Expr> {
+    let trimmed = spark_trim_control_and_whitespace(str_expr);
+    let has_dot = datafusion::functions::expr_fn::strpos(trimmed.clone(), lit(".")).gt(lit(0_i32));
+    let valid_decimal = datafusion::functions::regexp::expr_fn::regexp_like(
+        trimmed.clone(),
+        lit(r"^[+-]?([0-9]+\.[0-9]*|\.[0-9]+|\.)$"),
+        None,
+    );
+    let int_part =
+        datafusion::functions::expr_fn::split_part(trimmed.clone(), lit("."), lit(1_i64));
+    let decimal_i64 = when(
+        int_part
+            .clone()
+            .eq(lit(""))
+            .or(int_part.clone().eq(lit("+")))
+            .or(int_part.clone().eq(lit("-"))),
+        lit(0_i64),
+    )
+    .otherwise(try_cast(int_part, DataType::Int64))?;
+    Ok(when(
+        has_dot,
+        when(valid_decimal, decimal_i64).otherwise(lit(ScalarValue::Int64(None)))?,
+    )
+    .otherwise(try_cast(trimmed, DataType::Int64))?)
+}
+
+fn validate_explicit_cast_types(
+    from: &DataType,
+    to: &DataType,
+    ansi_mode: bool,
+    is_try: bool,
+) -> PlanResult<()> {
     let from = unwrap_dictionary_and_ree(from);
     let to = unwrap_dictionary_and_ree(to);
     if from == to || matches!(from, DataType::Null) || to.is_string() {
@@ -112,7 +159,7 @@ fn validate_explicit_cast_types(from: &DataType, to: &DataType) -> PlanResult<()
     match (from, to) {
         (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => {
             for (s, t) in sf.iter().zip(tf.iter()) {
-                validate_explicit_cast_types(s.data_type(), t.data_type())?;
+                validate_explicit_cast_types(s.data_type(), t.data_type(), ansi_mode, is_try)?;
             }
             return Ok(());
         }
@@ -128,19 +175,21 @@ fn validate_explicit_cast_types(from: &DataType, to: &DataType) -> PlanResult<()
             | DataType::ListView(t)
             | DataType::LargeListView(t),
         ) => {
-            return validate_explicit_cast_types(s.data_type(), t.data_type());
+            return validate_explicit_cast_types(s.data_type(), t.data_type(), ansi_mode, is_try);
         }
         (DataType::Map(se, _), DataType::Map(te, _)) => {
-            return validate_explicit_cast_types(se.data_type(), te.data_type());
+            return validate_explicit_cast_types(se.data_type(), te.data_type(), ansi_mode, is_try);
         }
         (DataType::Union(sf, sm), DataType::Union(tf, tm)) if sm == tm && sf.len() == tf.len() => {
             for ((_, s), (_, t)) in sf.iter().zip(tf.iter()) {
-                validate_explicit_cast_types(s.data_type(), t.data_type())?;
+                validate_explicit_cast_types(s.data_type(), t.data_type(), ansi_mode, is_try)?;
             }
             return Ok(());
         }
         _ => {}
     }
+
+    let allow_legacy_bool = !ansi_mode || is_try;
 
     // TIMESTAMP_NTZ rejections (`Numeric <-> TIMESTAMP_NTZ`, etc.)
     if matches!(to, DataType::Timestamp(_, None))
@@ -166,21 +215,19 @@ fn validate_explicit_cast_types(from: &DataType, to: &DataType) -> PlanResult<()
         return Err(cast_mismatch_err(from, to));
     }
 
-    // TIMESTAMP_LTZ rejections
+    // TIMESTAMP_LTZ rejections (`Boolean <-> TIMESTAMP_LTZ` is allowed when `!ansi_mode || is_try`)
     if matches!(to, DataType::Timestamp(_, Some(_)))
-        && (matches!(
-            from,
-            DataType::Boolean | DataType::Interval(_) | DataType::Duration(_)
-        ) || is_binary_like(from)
+        && ((matches!(from, DataType::Boolean) && !allow_legacy_bool)
+            || matches!(from, DataType::Interval(_) | DataType::Duration(_))
+            || is_binary_like(from)
             || is_structural_container(from))
     {
         return Err(cast_mismatch_err(from, to));
     }
     if matches!(from, DataType::Timestamp(_, Some(_)))
-        && (matches!(
-            to,
-            DataType::Boolean | DataType::Interval(_) | DataType::Duration(_)
-        ) || is_binary_like(to)
+        && ((matches!(to, DataType::Boolean) && !allow_legacy_bool)
+            || matches!(to, DataType::Interval(_) | DataType::Duration(_))
+            || is_binary_like(to)
             || is_structural_container(to))
     {
         return Err(cast_mismatch_err(from, to));
@@ -208,7 +255,7 @@ fn validate_explicit_cast_types(from: &DataType, to: &DataType) -> PlanResult<()
     }
 
     // DATE rejections: preserve Sail's `Int8/16/32 | UInt8/16 -> Date32` and `Date32 -> Int32/Int64`
-    // explicit-cast supersets while rejecting other `DATE <-> Numeric` / `Boolean` / `TIME` pairs.
+    // explicit-cast supersets, plus `DATE -> BOOLEAN` (`NULL`) when `!ansi_mode || is_try`.
     if matches!(to, DataType::Date32 | DataType::Date64) {
         let allowed_to_date = from.is_string()
             || matches!(
@@ -232,8 +279,9 @@ fn validate_explicit_cast_types(from: &DataType, to: &DataType) -> PlanResult<()
         let allowed_from_date = matches!(
             to,
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
-        ) || (matches!(from, DataType::Date32)
-            && matches!(to, DataType::Int32 | DataType::Int64));
+        ) || (matches!(to, DataType::Boolean) && allow_legacy_bool)
+            || (matches!(from, DataType::Date32)
+                && matches!(to, DataType::Int32 | DataType::Int64));
         if !allowed_from_date {
             return Err(cast_mismatch_err(from, to));
         }
@@ -294,6 +342,11 @@ fn leaf_requires_sail_temporal_cast(src: &DataType, tgt: &DataType) -> bool {
             | DataType::Interval(_)
             | DataType::Duration(_),
         ) if s.is_string() => true,
+        (DataType::Boolean, DataType::Timestamp(_, Some(_))) => true,
+        (
+            DataType::Timestamp(_, Some(_)) | DataType::Date32 | DataType::Date64,
+            DataType::Boolean,
+        ) => true,
         _ => false,
     }
 }
@@ -547,7 +600,7 @@ impl PlanResolver<'_> {
         let expr_is_variant = is_variant_storage_field(expr_field.as_ref());
 
         if !expr_is_variant {
-            validate_explicit_cast_types(&expr_type, &cast_to_type)?;
+            validate_explicit_cast_types(&expr_type, &cast_to_type, self.config.ansi_mode, is_try)?;
         }
 
         let raw_from = unwrap_dictionary_and_ree(&expr_type).clone();
@@ -642,17 +695,14 @@ impl PlanResolver<'_> {
                             )
                             .call(vec![expr])
                         } else {
-                            let ltz = cast_timestamp_ntz_to_ltz(
+                            cast_timestamp_tz_and_unit(
                                 expr,
+                                *u1,
+                                *u2,
+                                true,
                                 &self.config.session_timezone,
                                 is_try,
-                            );
-                            if u1 == u2 {
-                                ltz
-                            } else {
-                                ScalarUDF::from(TimestampUnitDownscale::new(*u2, true))
-                                    .call(vec![ltz])
-                            }
+                            )
                         }
                     }
                     (true, false) => {
@@ -669,17 +719,14 @@ impl PlanResolver<'_> {
                             )
                             .call(vec![expr])
                         } else {
-                            let local = cast_timestamp_ltz_to_ntz(
+                            cast_timestamp_tz_and_unit(
                                 expr,
+                                *u1,
+                                *u2,
+                                false,
                                 &self.config.session_timezone,
                                 is_try,
-                            );
-                            if u1 == u2 {
-                                local
-                            } else {
-                                ScalarUDF::from(TimestampUnitDownscale::new(*u2, false))
-                                    .call(vec![local])
-                            }
+                            )
                         }
                     }
                     (true, true) => {
@@ -775,6 +822,52 @@ impl PlanResolver<'_> {
                 } else {
                     d32
                 };
+                wrap_encoded_target(converted, &raw_to, &cast_to_type, is_try)
+            }
+            (DataType::Boolean, DataType::Timestamp(to_unit, Some(_)), is_try)
+                if !self.config.ansi_mode || is_try =>
+            {
+                let unpacked = if raw_from == expr_type {
+                    expr
+                } else {
+                    cast(expr, DataType::Boolean)
+                };
+                // Per `Cast.scala:886-887` (`if (b) 1L else 0L`), `true` maps to `1` microsecond
+                // after the UTC epoch (`1970-01-01 00:00:00.000001Z`), `false` to `0`.
+                let micros = cast(
+                    cast(unpacked, DataType::Int64),
+                    DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+                );
+                let converted = match to_unit {
+                    TimeUnit::Microsecond => micros,
+                    TimeUnit::Nanosecond => cast(
+                        micros,
+                        DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
+                    ),
+                    TimeUnit::Second | TimeUnit::Millisecond => {
+                        ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, true))
+                            .call(vec![micros])
+                    }
+                };
+                wrap_encoded_target(converted, &raw_to, &cast_to_type, is_try)
+            }
+            (DataType::Timestamp(_, Some(_)), DataType::Boolean, is_try)
+                if !self.config.ansi_mode || is_try =>
+            {
+                let unpacked = if raw_from == expr_type {
+                    expr
+                } else {
+                    cast(expr, raw_from.clone())
+                };
+                let converted = cast(unpacked, DataType::Int64).not_eq(lit(0_i64));
+                wrap_encoded_target(converted, &raw_to, &cast_to_type, is_try)
+            }
+            (DataType::Date32 | DataType::Date64, DataType::Boolean, is_try)
+                if !self.config.ansi_mode || is_try =>
+            {
+                // Per `Cast.scala:856-857`, casting `DATE` to `BOOLEAN` returns `Boolean` `NULL`.
+                let null_bool = lit(ScalarValue::Boolean(None));
+                let converted = when(expr.is_null(), null_bool.clone()).otherwise(null_bool)?;
                 wrap_encoded_target(converted, &raw_to, &cast_to_type, is_try)
             }
             (from, DataType::Timestamp(to_unit, Some(_)), is_try)

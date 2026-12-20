@@ -25,17 +25,19 @@ use datafusion_expr::{
     Volatility,
 };
 use datafusion_functions::utils::make_scalar_function;
-use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::value::RawValue;
 
 use crate::scalar::datetime::convert_tz::unpack_if_encoded;
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 use crate::scalar::datetime::utils::structured::{
-    DATE_FORMAT_DEFAULT, WRITE_TIMESTAMP_LTZ_DEFAULT, WRITE_TIMESTAMP_NTZ_DEFAULT,
-    extract_map_row0_entries, format_structured_date32, format_structured_date64,
-    format_structured_time32, format_structured_time64, format_structured_timestamp,
-    is_logical_null,
+    DATE_FORMAT_DEFAULT, StructuredDateFormat, StructuredTimestampNtzFormat,
+    WRITE_TIMESTAMP_LTZ_DEFAULT, WRITE_TIMESTAMP_NTZ_DEFAULT, extract_map_row0_entries,
+    format_structured_date32_checked, format_structured_date64_checked,
+    format_structured_interval_or_duration, format_structured_time32, format_structured_time64,
+    format_structured_timestamp_ltz_with_span, format_structured_timestamp_ntz, is_logical_null,
+    short_circuit_empty_or_null_first_arg,
 };
 use crate::utils::nested::opt_downcast_arg;
 
@@ -61,8 +63,8 @@ struct ToJsonOptions {
     timezone_id: Arc<str>,
     timezone: SparkTimeZone,
     timestamp_format: DateTimeFormat,
-    timestamp_ntz_format: DateTimeFormat,
-    date_format: DateTimeFormat,
+    timestamp_ntz_format: StructuredTimestampNtzFormat,
+    date_format: StructuredDateFormat,
     time_format: Option<DateTimeFormat>,
     sort_keys: bool,
 }
@@ -81,8 +83,10 @@ impl ToJsonOptions {
             timezone_id: Arc::clone(session_timezone),
             timezone,
             timestamp_format: DateTimeFormat::for_formatting(WRITE_TIMESTAMP_LTZ_DEFAULT)?,
-            timestamp_ntz_format: DateTimeFormat::for_formatting(WRITE_TIMESTAMP_NTZ_DEFAULT)?,
-            date_format: DateTimeFormat::for_formatting(DATE_FORMAT_DEFAULT)?,
+            timestamp_ntz_format: StructuredTimestampNtzFormat::for_formatting(
+                WRITE_TIMESTAMP_NTZ_DEFAULT,
+            )?,
+            date_format: StructuredDateFormat::for_formatting(DATE_FORMAT_DEFAULT)?,
             time_format: None,
             sort_keys: false,
         })
@@ -111,10 +115,10 @@ impl ToJsonOptions {
         let timestamp_format = DateTimeFormat::for_formatting(
             find(Self::TIMESTAMP_FORMAT_OPTION).unwrap_or(WRITE_TIMESTAMP_LTZ_DEFAULT),
         )?;
-        let timestamp_ntz_format = DateTimeFormat::for_formatting(
+        let timestamp_ntz_format = StructuredTimestampNtzFormat::for_formatting(
             find(Self::TIMESTAMP_NTZ_FORMAT_OPTION).unwrap_or(WRITE_TIMESTAMP_NTZ_DEFAULT),
         )?;
-        let date_format = DateTimeFormat::for_formatting(
+        let date_format = StructuredDateFormat::for_formatting(
             find(Self::DATE_FORMAT_OPTION).unwrap_or(DATE_FORMAT_DEFAULT),
         )?;
         let time_format = find(Self::TIME_FORMAT_OPTION)
@@ -185,21 +189,45 @@ impl ScalarUDFImpl for ToJson {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        if let Some(field) = args.arg_fields.first() {
-            let unwrapped_field = unwrap_encoded_field(field);
-            if matches!(unwrapped_field.data_type(), DataType::Struct(_))
-                && crate::scalar::variant::utils::helper::try_field_as_variant_array(
-                    &unwrapped_field,
-                )
+        if !(1..=2).contains(&args.args.len()) {
+            return Err(datafusion_common::DataFusionError::Plan(
+                "to_json requires 1 or 2 arguments".to_string(),
+            ));
+        }
+        if let Some(opts_field) = args.arg_fields.get(1) {
+            let unwrapped_opts = unwrap_encoded_field(opts_field);
+            if !matches!(
+                unwrapped_opts.data_type(),
+                DataType::Map(_, _) | DataType::Null
+            ) {
+                return Err(datafusion_common::DataFusionError::Plan(
+                    "[INVALID_OPTIONS.NON_MAP_FUNCTION] Invalid options: Must use the `map()` function for options.".to_string(),
+                ));
+            }
+        }
+        if let Some(out) = short_circuit_empty_or_null_first_arg(
+            &args.args,
+            args.number_rows,
+            args.return_field.data_type(),
+        )? {
+            return Ok(out);
+        }
+        let unwrapped_top_field = args.arg_fields.first().map(|f| unwrap_encoded_field(f));
+        if let Some(unwrapped_field) = unwrapped_top_field.as_ref()
+            && matches!(unwrapped_field.data_type(), DataType::Struct(_))
+            && crate::scalar::variant::utils::helper::try_field_as_variant_array(unwrapped_field)
                 .is_ok()
-                && let Some(first_arg) = args.args.first()
-            {
-                let options = if let Some(opts_arg) = args.args.get(1) {
-                    let opts_array = match opts_arg {
-                        ColumnarValue::Array(arr) => Arc::clone(arr),
-                        ColumnarValue::Scalar(s) => s.to_array_of_size(1)?,
-                    };
-                    let unpacked_opts = unpack_if_encoded(&opts_array)?;
+            && let Some(first_arg) = args.args.first()
+        {
+            let options = if let Some(opts_arg) = args.args.get(1) {
+                let opts_array = match opts_arg {
+                    ColumnarValue::Array(arr) => Arc::clone(arr),
+                    ColumnarValue::Scalar(s) => s.to_array_of_size(1)?,
+                };
+                let unpacked_opts = unpack_if_encoded(&opts_array)?;
+                if unpacked_opts.data_type().is_null() {
+                    ToJsonOptions::try_default(&self.session_timezone)?
+                } else {
                     let map_array =
                         opt_downcast_arg!(&unpacked_opts, MapArray).ok_or_else(|| {
                             datafusion_common::DataFusionError::Plan(
@@ -207,40 +235,40 @@ impl ScalarUDFImpl for ToJson {
                             )
                         })?;
                     ToJsonOptions::from_map(map_array, &self.session_timezone)?
-                } else {
-                    ToJsonOptions::try_default(&self.session_timezone)?
-                };
-                let unpacked_first = match first_arg {
-                    ColumnarValue::Array(arr) => ColumnarValue::Array(unpack_if_encoded(arr)?),
-                    ColumnarValue::Scalar(s)
-                        if matches!(
-                            s.data_type(),
-                            DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
-                        ) =>
-                    {
-                        let unpacked = unpack_if_encoded(&s.to_array_of_size(1)?)?;
-                        ColumnarValue::Scalar(ScalarValue::try_from_array(&unpacked, 0)?)
-                    }
-                    ColumnarValue::Scalar(s) => ColumnarValue::Scalar(s.clone()),
-                };
-                let result = crate::scalar::variant::variant_to_json::variant_to_json_columnar(
-                    &unpacked_first,
-                    &options.timezone,
-                )?;
-                return match result {
-                    ColumnarValue::Scalar(ScalarValue::Utf8View(v)) => {
-                        Ok(ColumnarValue::Scalar(ScalarValue::Utf8(v)))
-                    }
-                    ColumnarValue::Array(arr) => Ok(ColumnarValue::Array(arrow::compute::cast(
-                        &arr,
-                        &DataType::Utf8,
-                    )?)),
-                    other => Ok(other),
-                };
-            }
+                }
+            } else {
+                ToJsonOptions::try_default(&self.session_timezone)?
+            };
+            let unpacked_first = match first_arg {
+                ColumnarValue::Array(arr) => ColumnarValue::Array(unpack_if_encoded(arr)?),
+                ColumnarValue::Scalar(s)
+                    if matches!(
+                        s.data_type(),
+                        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+                    ) =>
+                {
+                    let unpacked = unpack_if_encoded(&s.to_array_of_size(1)?)?;
+                    ColumnarValue::Scalar(ScalarValue::try_from_array(&unpacked, 0)?)
+                }
+                ColumnarValue::Scalar(s) => ColumnarValue::Scalar(s.clone()),
+            };
+            let result = crate::scalar::variant::variant_to_json::variant_to_json_columnar(
+                &unpacked_first,
+                &options.timezone,
+            )?;
+            return match result {
+                ColumnarValue::Scalar(ScalarValue::Utf8View(v)) => {
+                    Ok(ColumnarValue::Scalar(ScalarValue::Utf8(v)))
+                }
+                ColumnarValue::Array(arr) => Ok(ColumnarValue::Array(arrow::compute::cast(
+                    &arr,
+                    &DataType::Utf8,
+                )?)),
+                other => Ok(other),
+            };
         }
         make_scalar_function(
-            |arrays| to_json_inner(arrays, &self.session_timezone),
+            |arrays| to_json_inner(arrays, unwrapped_top_field.as_ref(), &self.session_timezone),
             vec![],
         )(&args.args)
     }
@@ -266,7 +294,11 @@ fn unwrap_encoded_field(field: &Field) -> Field {
     Field::new(field.name(), current_dt.clone(), field.is_nullable()).with_metadata(metadata)
 }
 
-fn to_json_inner(args: &[ArrayRef], session_timezone: &Arc<str>) -> Result<ArrayRef> {
+fn to_json_inner(
+    args: &[ArrayRef],
+    top_field: Option<&Field>,
+    session_timezone: &Arc<str>,
+) -> Result<ArrayRef> {
     let Some(first_arg) = args.first() else {
         return Err(datafusion_common::DataFusionError::Plan(
             "to_json requires 1 or 2 arguments".to_string(),
@@ -280,28 +312,37 @@ fn to_json_inner(args: &[ArrayRef], session_timezone: &Arc<str>) -> Result<Array
 
     let options = if let Some(opts_array) = args.get(1) {
         let unpacked_opts = unpack_if_encoded(opts_array)?;
-        let map_array = opt_downcast_arg!(&unpacked_opts, MapArray).ok_or_else(|| {
-            datafusion_common::DataFusionError::Plan(
-                "[INVALID_OPTIONS.NON_MAP_FUNCTION] Invalid options: Must use the `map()` function for options.".to_string(),
-            )
-        })?;
-        ToJsonOptions::from_map(map_array, session_timezone)?
+        if unpacked_opts.data_type().is_null() {
+            ToJsonOptions::try_default(session_timezone)?
+        } else {
+            let map_array = opt_downcast_arg!(&unpacked_opts, MapArray).ok_or_else(|| {
+                datafusion_common::DataFusionError::Plan(
+                    "[INVALID_OPTIONS.NON_MAP_FUNCTION] Invalid options: Must use the `map()` function for options.".to_string(),
+                )
+            })?;
+            ToJsonOptions::from_map(map_array, session_timezone)?
+        }
     } else {
         ToJsonOptions::try_default(session_timezone)?
     };
 
     let unpacked_first = unpack_if_encoded(first_arg)?;
-    array_to_json_strings(&unpacked_first, &options)
+    array_to_json_strings(&unpacked_first, top_field, &options)
 }
 
-fn array_to_json_strings(array: &ArrayRef, options: &ToJsonOptions) -> Result<ArrayRef> {
+fn array_to_json_strings(
+    array: &ArrayRef,
+    field: Option<&Field>,
+    options: &ToJsonOptions,
+) -> Result<ArrayRef> {
     let mut builder = StringBuilder::with_capacity(array.len(), array.get_buffer_memory_size());
+    let mut cached_span: Option<UtcSpan> = None;
 
     for i in 0..array.len() {
         if is_logical_null(array.as_ref(), i) {
             builder.append_null();
         } else {
-            let json_value = array_value_to_json(array, i, options)?;
+            let json_value = array_value_to_json(array, i, field, options, &mut cached_span)?;
             let json_string = serde_json::to_string(&json_value)
                 .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
             builder.append_value(&json_string);
@@ -374,20 +415,34 @@ impl Serialize for JsonValue {
 fn array_value_to_json(
     array: &ArrayRef,
     index: usize,
+    field: Option<&Field>,
     options: &ToJsonOptions,
+    cached_span: &mut Option<UtcSpan>,
 ) -> Result<JsonValue> {
     if is_logical_null(array.as_ref(), index) {
         return Ok(JsonValue::Null);
     }
 
     match array.data_type() {
-        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _) => {
+        DataType::Dictionary(_, _) => {
             let sliced = array.slice(index, 1);
             let unpacked = unpack_if_encoded(&sliced)?;
             if is_logical_null(unpacked.as_ref(), 0) {
                 Ok(JsonValue::Null)
             } else {
-                array_value_to_json(&unpacked, 0, options)
+                array_value_to_json(&unpacked, 0, field, options, cached_span)
+            }
+        }
+        DataType::RunEndEncoded(_, values_field) => {
+            let sliced = array.slice(index, 1);
+            let unpacked = unpack_if_encoded(&sliced)?;
+            if is_logical_null(unpacked.as_ref(), 0) {
+                Ok(JsonValue::Null)
+            } else {
+                let next_field = field
+                    .filter(|f| !f.metadata().is_empty())
+                    .or(Some(values_field.as_ref()));
+                array_value_to_json(&unpacked, 0, next_field, options, cached_span)
             }
         }
         DataType::Null => Ok(JsonValue::Null),
@@ -468,7 +523,7 @@ fn array_value_to_json(
                         "Failed to downcast to Date32Array".to_string(),
                     )
                 })?;
-            Ok(JsonValue::String(format_structured_date32(
+            Ok(JsonValue::String(format_structured_date32_checked(
                 arr.value(index),
                 &options.date_format,
             )?))
@@ -482,7 +537,7 @@ fn array_value_to_json(
                         "Failed to downcast to Date64Array".to_string(),
                     )
                 })?;
-            Ok(JsonValue::String(format_structured_date64(
+            Ok(JsonValue::String(format_structured_date64_checked(
                 arr.value(index),
                 &options.date_format,
             )?))
@@ -580,25 +635,23 @@ fn array_value_to_json(
                     .ok_or_else(|| exec_datafusion_err!("Expected TimestampNanosecondArray"))?
                     .value(index),
             };
-            let is_ltz = tz.is_some();
-            let formatted = format_structured_timestamp(
-                value,
-                *unit,
-                is_ltz,
-                if is_ltz {
-                    &options.timestamp_format
-                } else {
-                    &options.timestamp_ntz_format
-                },
-                options.timezone,
-                options.timezone_id.as_ref(),
-            )?;
+            let formatted = if tz.is_some() {
+                format_structured_timestamp_ltz_with_span(
+                    value,
+                    *unit,
+                    &options.timestamp_format,
+                    options.timezone,
+                    options.timezone_id.as_ref(),
+                    cached_span,
+                )?
+            } else {
+                format_structured_timestamp_ntz(value, *unit, &options.timestamp_ntz_format)?
+            };
             Ok(JsonValue::String(formatted))
         }
-        DataType::Duration(_) | DataType::Interval(_) => {
-            let scalar = ScalarValue::try_from_array(array, index)?;
-            Ok(JsonValue::String(scalar.to_string()))
-        }
+        DataType::Duration(_) | DataType::Interval(_) => Ok(JsonValue::String(
+            format_structured_interval_or_duration(array.as_ref(), index, field)?,
+        )),
         DataType::Struct(_) => {
             let struct_array = array
                 .as_any()
@@ -608,7 +661,7 @@ fn array_value_to_json(
                         "Failed to downcast to StructArray".to_string(),
                     )
                 })?;
-            struct_to_json(struct_array, index, options)
+            struct_to_json(struct_array, index, options, cached_span)
         }
         DataType::Binary => {
             downcast_and_convert!(array, index, BinaryArray, |v: &[u8]| JsonValue::String(
@@ -630,31 +683,37 @@ fn array_value_to_json(
                 JsonValue::String(BASE64_STANDARD.encode(v))
             })
         }
-        DataType::List(_) => {
+        DataType::List(elem_field) => {
             let list_array = array.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
                 datafusion_common::DataFusionError::Internal(
                     "Failed to downcast to ListArray".to_string(),
                 )
             })?;
-            list_to_json(list_array, index, options)
+            list_to_json(
+                list_array,
+                index,
+                Some(elem_field.as_ref()),
+                options,
+                cached_span,
+            )
         }
-        DataType::ListView(_) => {
+        DataType::ListView(elem_field) => {
             let values = array
                 .as_any()
                 .downcast_ref::<ListViewArray>()
                 .ok_or_else(|| exec_datafusion_err!("Failed to downcast to ListViewArray"))?
                 .value(index);
-            array_elements_to_json(&values, options)
+            array_elements_to_json(&values, Some(elem_field.as_ref()), options, cached_span)
         }
-        DataType::LargeListView(_) => {
+        DataType::LargeListView(elem_field) => {
             let values = array
                 .as_any()
                 .downcast_ref::<LargeListViewArray>()
                 .ok_or_else(|| exec_datafusion_err!("Failed to downcast to LargeListViewArray"))?
                 .value(index);
-            array_elements_to_json(&values, options)
+            array_elements_to_json(&values, Some(elem_field.as_ref()), options, cached_span)
         }
-        DataType::FixedSizeList(_, _) => {
+        DataType::FixedSizeList(elem_field, _) => {
             let values = array
                 .as_any()
                 .downcast_ref::<datafusion::arrow::array::FixedSizeListArray>()
@@ -664,9 +723,9 @@ fn array_value_to_json(
                     )
                 })?
                 .value(index);
-            array_elements_to_json(&values, options)
+            array_elements_to_json(&values, Some(elem_field.as_ref()), options, cached_span)
         }
-        DataType::LargeList(_) => {
+        DataType::LargeList(elem_field) => {
             let list_array = array
                 .as_any()
                 .downcast_ref::<LargeListArray>()
@@ -675,7 +734,12 @@ fn array_value_to_json(
                         "Failed to downcast to LargeListArray".to_string(),
                     )
                 })?;
-            array_elements_to_json(&list_array.value(index), options)
+            array_elements_to_json(
+                &list_array.value(index),
+                Some(elem_field.as_ref()),
+                options,
+                cached_span,
+            )
         }
         DataType::Map(_, _) => {
             let map_array = array.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
@@ -683,7 +747,7 @@ fn array_value_to_json(
                     "Failed to downcast to MapArray".to_string(),
                 )
             })?;
-            map_to_json(map_array, index, options)
+            map_to_json(map_array, index, options, cached_span)
         }
         dt => Err(datafusion_common::DataFusionError::NotImplemented(format!(
             "to_json does not support data type: {:?}",
@@ -696,6 +760,7 @@ fn struct_to_json(
     struct_array: &StructArray,
     row_index: usize,
     options: &ToJsonOptions,
+    cached_span: &mut Option<UtcSpan>,
 ) -> Result<JsonValue> {
     let fields = struct_array.fields();
     let columns = struct_array.columns();
@@ -722,7 +787,13 @@ fn struct_to_json(
             return exec_err!("struct field index out of bounds");
         };
         if !is_logical_null(column.as_ref(), row_index) {
-            let value = array_value_to_json(column, row_index, options)?;
+            let value = array_value_to_json(
+                column,
+                row_index,
+                Some(field.as_ref()),
+                options,
+                cached_span,
+            )?;
             map.insert(field.name().clone(), value);
         }
     }
@@ -730,10 +801,21 @@ fn struct_to_json(
     Ok(JsonValue::Object(map))
 }
 
-fn array_elements_to_json(values: &ArrayRef, options: &ToJsonOptions) -> Result<JsonValue> {
+fn array_elements_to_json(
+    values: &ArrayRef,
+    element_field: Option<&Field>,
+    options: &ToJsonOptions,
+    cached_span: &mut Option<UtcSpan>,
+) -> Result<JsonValue> {
     let mut json_values = Vec::with_capacity(values.len());
     for i in 0..values.len() {
-        json_values.push(array_value_to_json(values, i, options)?);
+        json_values.push(array_value_to_json(
+            values,
+            i,
+            element_field,
+            options,
+            cached_span,
+        )?);
     }
     Ok(JsonValue::Array(json_values))
 }
@@ -741,12 +823,24 @@ fn array_elements_to_json(values: &ArrayRef, options: &ToJsonOptions) -> Result<
 fn list_to_json(
     list_array: &ListArray,
     index: usize,
+    element_field: Option<&Field>,
     options: &ToJsonOptions,
+    cached_span: &mut Option<UtcSpan>,
 ) -> Result<JsonValue> {
-    array_elements_to_json(&list_array.value(index), options)
+    array_elements_to_json(
+        &list_array.value(index),
+        element_field,
+        options,
+        cached_span,
+    )
 }
 
-fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> Result<JsonValue> {
+fn map_to_json(
+    map_array: &MapArray,
+    index: usize,
+    options: &ToJsonOptions,
+    cached_span: &mut Option<UtcSpan>,
+) -> Result<JsonValue> {
     let entries = map_array.value(index);
     let struct_array = entries
         .as_any()
@@ -757,32 +851,62 @@ fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> R
             )
         })?;
 
+    let fields = struct_array.fields();
+    let key_field = fields.first().map(Arc::as_ref);
+    let val_field = fields.get(1).map(Arc::as_ref);
     let keys = struct_array.column(0);
     let values = struct_array.column(1);
 
     let mut map = JsonObject::new();
     if options.sort_keys {
         let mut entries = (0..keys.len())
-            .map(|index| Ok((map_key_to_string(keys, index, options)?, index)))
+            .map(|index| {
+                Ok((
+                    map_key_to_string(keys, index, key_field, options, cached_span)?,
+                    index,
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
         entries.sort_by(|(left, _), (right, _)| compare_spark_json_keys(left, right));
         for (key, index) in entries {
-            insert_json_map_value(&mut map, key, values, index, options)?;
+            insert_json_map_value(
+                &mut map,
+                key,
+                values,
+                index,
+                val_field,
+                options,
+                cached_span,
+            )?;
         }
     } else {
         for index in 0..keys.len() {
-            let key = map_key_to_string(keys, index, options)?;
-            insert_json_map_value(&mut map, key, values, index, options)?;
+            let key = map_key_to_string(keys, index, key_field, options, cached_span)?;
+            insert_json_map_value(
+                &mut map,
+                key,
+                values,
+                index,
+                val_field,
+                options,
+                cached_span,
+            )?;
         }
     }
 
     Ok(JsonValue::Object(map))
 }
 
-fn map_key_to_string(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<String> {
+fn map_key_to_string(
+    array: &ArrayRef,
+    index: usize,
+    field: Option<&Field>,
+    options: &ToJsonOptions,
+    cached_span: &mut Option<UtcSpan>,
+) -> Result<String> {
     // For map keys, Spark serializes structs as arrays of values (without field names)
     // e.g., named_struct('a', 1) becomes [1] instead of {"a":1}
-    match map_key_to_json(array, index, options)? {
+    match map_key_to_json(array, index, field, options, cached_span)? {
         JsonValue::String(value) => Ok(value),
         value => serde_json::to_string(&value)
             .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error))),
@@ -794,9 +918,11 @@ fn insert_json_map_value(
     key: String,
     values: &ArrayRef,
     index: usize,
+    field: Option<&Field>,
     options: &ToJsonOptions,
+    cached_span: &mut Option<UtcSpan>,
 ) -> Result<()> {
-    let value = array_value_to_json(values, index, options)?;
+    let value = array_value_to_json(values, index, field, options, cached_span)?;
     map.insert(key, value);
     Ok(())
 }
@@ -808,17 +934,30 @@ fn compare_spark_json_keys(left: &str, right: &str) -> Ordering {
 
 /// Converts a map key to JSON. For struct keys, Spark serializes them as arrays
 /// of values (without field names) rather than as objects.
-fn map_key_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<JsonValue> {
+fn map_key_to_json(
+    array: &ArrayRef,
+    index: usize,
+    field: Option<&Field>,
+    options: &ToJsonOptions,
+    cached_span: &mut Option<UtcSpan>,
+) -> Result<JsonValue> {
     if is_logical_null(array.as_ref(), index) {
         return Ok(JsonValue::Null);
     }
 
-    if matches!(
-        array.data_type(),
-        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
-    ) {
-        let unpacked = unpack_if_encoded(&array.slice(index, 1))?;
-        return map_key_to_json(&unpacked, 0, options);
+    match array.data_type() {
+        DataType::Dictionary(_, _) => {
+            let unpacked = unpack_if_encoded(&array.slice(index, 1))?;
+            return map_key_to_json(&unpacked, 0, field, options, cached_span);
+        }
+        DataType::RunEndEncoded(_, values_field) => {
+            let unpacked = unpack_if_encoded(&array.slice(index, 1))?;
+            let next_field = field
+                .filter(|f| !f.metadata().is_empty())
+                .or(Some(values_field.as_ref()));
+            return map_key_to_json(&unpacked, 0, next_field, options, cached_span);
+        }
+        _ => {}
     }
 
     // For struct keys, serialize as array of values (Spark behavior)
@@ -831,11 +970,11 @@ fn map_key_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> R
                     "Failed to downcast to StructArray".to_string(),
                 )
             })?;
-        return struct_to_values_array(struct_array, index, options);
+        return struct_to_values_array(struct_array, index, options, cached_span);
     }
 
     // For other types, use normal conversion
-    array_value_to_json(array, index, options)
+    array_value_to_json(array, index, field, options, cached_span)
 }
 
 /// Converts a struct to a JSON array of its values (without field names).
@@ -844,12 +983,14 @@ fn struct_to_values_array(
     struct_array: &StructArray,
     index: usize,
     options: &ToJsonOptions,
+    cached_span: &mut Option<UtcSpan>,
 ) -> Result<JsonValue> {
+    let fields = struct_array.fields();
     let columns = struct_array.columns();
     let mut json_values = Vec::with_capacity(columns.len());
 
-    for column in columns.iter() {
-        let value = array_value_to_json(column, index, options)?;
+    for (field, column) in fields.iter().zip(columns.iter()) {
+        let value = array_value_to_json(column, index, Some(field.as_ref()), options, cached_span)?;
         json_values.push(value);
     }
 
@@ -1012,7 +1153,7 @@ mod tests {
             None,
         )?;
 
-        let default_json = struct_to_json(&outer, 0, &ToJsonOptions::default())?;
+        let default_json = struct_to_json(&outer, 0, &ToJsonOptions::default(), &mut None)?;
         assert_eq!(
             json_string(&default_json)?,
             r#"{"zeta":[{"zeta_inner":"z","alpha_inner":"a"}],"alpha":"a","mid":"m"}"#
@@ -1025,6 +1166,7 @@ mod tests {
                 sort_keys: true,
                 ..ToJsonOptions::default()
             },
+            &mut None,
         )?;
         assert_eq!(
             json_string(&sorted_json)?,
@@ -1051,7 +1193,7 @@ mod tests {
             vec![0, 2],
         )?;
 
-        let default_json = map_to_json(&outer, 0, &ToJsonOptions::default())?;
+        let default_json = map_to_json(&outer, 0, &ToJsonOptions::default(), &mut None)?;
         assert_eq!(
             json_string(&default_json)?,
             r#"{"zeta":{"zeta_inner":"z","alpha_inner":"a"},"alpha":{"zeta_inner":"Z","alpha_inner":"A"}}"#
@@ -1066,6 +1208,7 @@ mod tests {
             &outer,
             0,
             &ToJsonOptions::from_map(&option_map, &Arc::from("UTC"))?,
+            &mut None,
         )?;
         assert_eq!(
             json_string(&sorted_json)?,
@@ -1145,7 +1288,7 @@ mod tests {
             r#"{"d":0.00}"#,
         ];
         for (i, exp) in expected.iter().enumerate() {
-            let val = struct_to_json(&struct_arr, i, &ToJsonOptions::default())?;
+            let val = struct_to_json(&struct_arr, i, &ToJsonOptions::default(), &mut None)?;
             assert_eq!(json_string(&val)?, *exp);
         }
 
@@ -1170,11 +1313,21 @@ mod tests {
             None,
         )?;
         assert_eq!(
-            json_string(&struct_to_json(&wide_struct, 0, &ToJsonOptions::default())?)?,
+            json_string(&struct_to_json(
+                &wide_struct,
+                0,
+                &ToJsonOptions::default(),
+                &mut None
+            )?)?,
             r#"{"d":12.500000000,"e":1.00}"#
         );
         assert_eq!(
-            json_string(&struct_to_json(&wide_struct, 1, &ToJsonOptions::default())?)?,
+            json_string(&struct_to_json(
+                &wide_struct,
+                1,
+                &ToJsonOptions::default(),
+                &mut None
+            )?)?,
             r#"{"d":12345678901234567890.123456789,"e":-0.50}"#
         );
 
@@ -1188,7 +1341,12 @@ mod tests {
             vec![0, 1],
         )?;
         assert_eq!(
-            json_string(&map_to_json(&map_arr, 0, &ToJsonOptions::default())?)?,
+            json_string(&map_to_json(
+                &map_arr,
+                0,
+                &ToJsonOptions::default(),
+                &mut None
+            )?)?,
             r#"{"-0.50":12.500000000}"#
         );
 
@@ -1204,7 +1362,7 @@ mod tests {
         )?;
         let sci_expected = [r#"{"d":0E-9}"#, r#"{"d":1E-9}"#, r#"{"d":-1.23E-7}"#];
         for (i, exp) in sci_expected.iter().enumerate() {
-            let val = struct_to_json(&sci_struct, i, &ToJsonOptions::default())?;
+            let val = struct_to_json(&sci_struct, i, &ToJsonOptions::default(), &mut None)?;
             assert_eq!(json_string(&val)?, *exp);
         }
         Ok(())

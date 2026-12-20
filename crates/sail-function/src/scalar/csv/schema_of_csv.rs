@@ -95,13 +95,10 @@ impl ScalarUDFImpl for SchemaOfCsv {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         validation::validate_literal_args(self.name(), &args.args)?;
-        let session_timezone = Arc::clone(&self.session_timezone);
         let timestamp_ntz = self.timestamp_ntz;
         let hints = vec![Hint::AcceptsSingular, Hint::AcceptsSingular];
         make_scalar_function(
-            move |inner_args| {
-                schema_of_csv_inner(inner_args, session_timezone.as_ref(), timestamp_ntz)
-            },
+            move |inner_args| schema_of_csv_inner(inner_args, timestamp_ntz),
             hints,
         )(&args.args)
     }
@@ -119,21 +116,19 @@ struct SchemaOfCsvOptions {
 }
 
 impl SchemaOfCsvOptions {
-    fn try_default(session_timezone: &str, timestamp_ntz: bool) -> Result<Self> {
-        let timezone =
-            SparkTimeZone::parse(session_timezone).map_err(|e| exec_datafusion_err!("{e}"))?;
+    fn try_default(timestamp_ntz: bool) -> Result<Self> {
         Ok(Self {
             sep: ",".to_string(),
             prefer_date: true,
             timestamp_format: None,
             timestamp_ntz_format: None,
             date_format: Some(DateTimeFormat::for_parsing(DATE_FORMAT_DEFAULT)?),
-            timezone,
+            timezone: SparkTimeZone::FixedOffset(0),
             timestamp_ntz,
         })
     }
 
-    fn from_map(map_array: &MapArray, session_timezone: &str, timestamp_ntz: bool) -> Result<Self> {
+    fn from_map(map_array: &MapArray, timestamp_ntz: bool) -> Result<Self> {
         reject_null_entries(map_array, CsvFunction::SchemaOf)?;
         validate_options(map_array, CsvFunction::SchemaOf)?;
 
@@ -153,8 +148,12 @@ impl SchemaOfCsvOptions {
             None if prefer_date => Some(DateTimeFormat::for_parsing(DATE_FORMAT_DEFAULT)?),
             None => None,
         };
-        let tz_str = find_option(map_array, "timeZone").unwrap_or(session_timezone);
-        let timezone = SparkTimeZone::parse(tz_str).map_err(|e| exec_datafusion_err!("{e}"))?;
+        let timezone = match find_option(map_array, "timeZone") {
+            Some(tz_str) => {
+                SparkTimeZone::parse(tz_str).map_err(|e| exec_datafusion_err!("{e}"))?
+            }
+            None => SparkTimeZone::FixedOffset(0),
+        };
 
         Ok(Self {
             sep,
@@ -168,11 +167,7 @@ impl SchemaOfCsvOptions {
     }
 }
 
-fn schema_of_csv_inner(
-    args: &[ArrayRef],
-    session_timezone: &str,
-    timestamp_ntz: bool,
-) -> Result<ArrayRef> {
+fn schema_of_csv_inner(args: &[ArrayRef], timestamp_ntz: bool) -> Result<ArrayRef> {
     validation::validate_args_len(SchemaOfCsv::SCHEMA_OF_CSV_NAME, args)?;
     let Some(first_arg) = args.first() else {
         return Err(DataFusionError::Execution(
@@ -182,13 +177,9 @@ fn schema_of_csv_inner(
     let rows = StringColumnAccessor::try_from_array(first_arg.as_ref())?;
     let options = if let Some(arg) = args.get(1) {
         let unpacked = unpack_if_encoded(arg)?;
-        SchemaOfCsvOptions::from_map(
-            downcast_arg!(&unpacked, MapArray),
-            session_timezone,
-            timestamp_ntz,
-        )?
+        SchemaOfCsvOptions::from_map(downcast_arg!(&unpacked, MapArray), timestamp_ntz)?
     } else {
-        SchemaOfCsvOptions::try_default(session_timezone, timestamp_ntz)?
+        SchemaOfCsvOptions::try_default(timestamp_ntz)?
     };
     if rows.len() == 0 {
         return Err(DataFusionError::Execution(

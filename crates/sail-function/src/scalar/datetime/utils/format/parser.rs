@@ -98,6 +98,11 @@ fn parse_items(
                     "[INVALID_DATETIME_PATTERN] invalid datetime pattern: unexpected ']'"
                 );
             }
+            '#' | '{' | '}' => {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN.ILLEGAL_CHARACTER] invalid datetime pattern: reserved character '{ch}'"
+                );
+            }
             ch if ch.is_ascii_alphabetic() => {
                 let symbol = ch;
                 let token_start = *position;

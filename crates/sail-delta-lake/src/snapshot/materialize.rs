@@ -45,6 +45,49 @@ impl DeltaSnapshot {
     pub(super) fn build_empty_files_batch(&self) -> DeltaResult<RecordBatch> {
         self.build_files_batch_from_adds(&[])
     }
+
+    pub(super) fn reparse_files_batch_partitions(
+        &self,
+        base: &RecordBatch,
+        session_tz: &SparkTimeZone,
+    ) -> DeltaResult<RecordBatch> {
+        let partition_columns = self.metadata().partition_columns();
+        if partition_columns.is_empty() {
+            return Ok(base.clone());
+        }
+        let table_schema = self.metadata().parse_schema()?;
+        let Some(partition_schema) = partition_struct_type(&table_schema, partition_columns)?
+        else {
+            return Ok(base.clone());
+        };
+        let mode = self.effective_column_mapping_mode();
+        let partition_array = parse_partition_values_array_with_timezone(
+            base,
+            &partition_schema,
+            "partitionValues",
+            mode,
+            session_tz,
+        )?;
+        let mut fields = base.schema().fields().to_vec();
+        let mut columns = base.columns().to_vec();
+        if let Some(idx) = fields
+            .iter()
+            .position(|f| f.name() == FIELD_NAME_PARTITION_VALUES_PARSED)
+            && let (Some(field_slot), Some(column_slot)) =
+                (fields.get_mut(idx), columns.get_mut(idx))
+        {
+            *field_slot = Arc::new(Field::new(
+                FIELD_NAME_PARTITION_VALUES_PARSED,
+                partition_array.data_type().to_owned(),
+                false,
+            ));
+            *column_slot = Arc::new(partition_array);
+        }
+        Ok(RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(fields)),
+            columns,
+        )?)
+    }
 }
 
 fn snapshot_add_fields() -> DeltaResult<Vec<Arc<Field>>> {
@@ -177,6 +220,7 @@ fn parse_scan_row_columns(
     )?)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_partition_values_array(
     batch: &RecordBatch,
     partition_schema: &StructType,

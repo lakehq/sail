@@ -2,6 +2,10 @@
 
 use lazy_static::lazy_static;
 use regex::Regex;
+use sail_common::datetime::calendar::{
+    MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MILLI as MICROS_PER_MILLISECOND, MICROS_PER_MINUTE,
+    MICROS_PER_SECOND,
+};
 use sail_common::spec;
 use sail_sql_parser::ast::expression::{
     AtomExpr, Expr, IntervalExpr, IntervalLiteral, IntervalQualifier, IntervalTailUnit,
@@ -110,12 +114,6 @@ impl From<IntervalValue> for spec::Literal {
         }
     }
 }
-
-const MICROS_PER_MILLISECOND: i64 = 1_000;
-const MICROS_PER_SECOND: i64 = 1_000_000;
-const MICROS_PER_MINUTE: i64 = 60 * MICROS_PER_SECOND;
-const MICROS_PER_HOUR: i64 = 60 * MICROS_PER_MINUTE;
-const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
 
 fn arithmetic_exception(input: &str) -> SqlError {
     SqlError::invalid(format!(

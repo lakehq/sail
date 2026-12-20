@@ -20,7 +20,7 @@ use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, inte
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::session::time_zone::session_ansi_mode;
 
@@ -650,7 +650,8 @@ where
     T: ArrowPrimitiveType<Native = i64>,
 {
     let preserve_sub_micro = unit == TimeUnit::Nanosecond;
-    let apply_one = |ticks: i64, raw_step: ParsedIntervalStep| -> Result<Option<i64>> {
+    let mut cached_span: Option<UtcSpan> = None;
+    let mut apply_one = |ticks: i64, raw_step: ParsedIntervalStep| -> Result<Option<i64>> {
         let Some(step) = (if negate {
             raw_step.negated()
         } else {
@@ -663,12 +664,13 @@ where
                 "[DATETIME_OVERFLOW] Overflow negating interval in TIMESTAMP arithmetic"
             );
         };
-        match effective_tz.add_interval_ticks(
+        match effective_tz.add_interval_ticks_with_span(
             ticks,
             unit,
             step.months,
             step.days,
             step.sub_day_nanos,
+            &mut cached_span,
         ) {
             Some(res) => Ok(Some(res)),
             None if null_on_error => Ok(None),
@@ -841,9 +843,11 @@ where
     }
 
     let utc_tz = SparkTimeZone::FixedOffset(0);
+    let mut cached_calendar_span: Option<UtcSpan> = None;
     let apply_unit_qty = |ticks: i64,
                           add_unit: TimestampAddUnit,
-                          quantity: i64|
+                          quantity: i64,
+                          cached_span: &mut Option<UtcSpan>|
      -> Result<Option<i64>> {
         let Some(raw_step) = add_unit.step_for_quantity(quantity, ts_unit) else {
             if null_on_error {
@@ -865,12 +869,19 @@ where
                 "[DATETIME_OVERFLOW] Datetime operation overflow: add {quantity} {add_unit:?} to timestamp; long overflow."
             );
         };
-        let tz = if add_unit.is_physical_elapsed() {
-            &utc_tz
+        let res = if add_unit.is_physical_elapsed() {
+            utc_tz.add_interval_ticks(ticks, ts_unit, step.months, step.days, step.sub_day_nanos)
         } else {
-            calendar_tz
+            calendar_tz.add_interval_ticks_with_span(
+                ticks,
+                ts_unit,
+                step.months,
+                step.days,
+                step.sub_day_nanos,
+                cached_span,
+            )
         };
-        match tz.add_interval_ticks(ticks, ts_unit, step.months, step.days, step.sub_day_nanos) {
+        match res {
             Some(res) => Ok(Some(res)),
             None if null_on_error => Ok(None),
             None => exec_err!(
@@ -915,7 +926,12 @@ where
                 }
                 let parsed_unit = TimestampAddUnit::parse(unit_str)?;
                 let mut b = PrimitiveBuilder::<T>::with_capacity(1);
-                b.append_option(apply_unit_qty(ts_prim.value(0), parsed_unit, qty_val)?);
+                b.append_option(apply_unit_qty(
+                    ts_prim.value(0),
+                    parsed_unit,
+                    qty_val,
+                    &mut cached_calendar_span,
+                )?);
                 let built = finish_with_tz(b.finish(), ts_unit, out_tz);
                 return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
                     built.as_ref(),
@@ -947,11 +963,7 @@ where
                         "[DATETIME_OVERFLOW] Datetime operation overflow: add {qty_val} {unit_str} to timestamp; long overflow."
                     );
                 };
-                let tz = if parsed_unit.is_physical_elapsed() {
-                    &utc_tz
-                } else {
-                    calendar_tz
-                };
+                let is_physical = parsed_unit.is_physical_elapsed();
                 let ts_arr = unpack_if_encoded(ts_raw)?;
                 let ts_prim = ts_arr
                     .as_primitive_opt::<T>()
@@ -961,13 +973,25 @@ where
                     if ts_prim.is_null(i) {
                         b.append_null();
                     } else {
-                        match tz.add_interval_ticks(
-                            ts_prim.value(i),
-                            ts_unit,
-                            step.months,
-                            step.days,
-                            step.sub_day_nanos,
-                        ) {
+                        let added = if is_physical {
+                            utc_tz.add_interval_ticks(
+                                ts_prim.value(i),
+                                ts_unit,
+                                step.months,
+                                step.days,
+                                step.sub_day_nanos,
+                            )
+                        } else {
+                            calendar_tz.add_interval_ticks_with_span(
+                                ts_prim.value(i),
+                                ts_unit,
+                                step.months,
+                                step.days,
+                                step.sub_day_nanos,
+                                &mut cached_calendar_span,
+                            )
+                        };
+                        match added {
                             Some(res) => b.append_value(res),
                             None if null_on_error => b.append_null(),
                             None => {
@@ -1030,6 +1054,7 @@ where
             ts_prim.value(i),
             add_unit,
             qty_arr.value(i),
+            &mut cached_calendar_span,
         )?);
     }
 

@@ -89,6 +89,17 @@ impl SailFlightSqlService {
             .await
             .map_err(|e| Status::internal(format!("session error: {e}")))?;
 
+        let resets_timezone = matches!(
+            &plan,
+            spec::Plan::Command(cmd)
+                if matches!(
+                    &cmd.node,
+                    spec::CommandNode::ResetVariable { variable: None }
+                        | spec::CommandNode::ResetVariable { variable: Some(v) }
+                            if v.eq_ignore_ascii_case("datafusion.execution")
+                                || v.eq_ignore_ascii_case("datafusion")
+                )
+        );
         if let spec::Plan::Command(cmd) = &plan {
             match &cmd.node {
                 spec::CommandNode::SetVariable { variable, value }
@@ -195,7 +206,9 @@ impl SailFlightSqlService {
                     let state = state_ref.read();
                     let options = state.config().options();
                     let current_ansi = options.execution.enable_ansi_mode;
-                    if spark_session_ansi_mode(options) != Some(current_ansi) {
+                    if resets_timezone {
+                        Some(("UTC".to_string(), current_ansi))
+                    } else if spark_session_ansi_mode(options) != Some(current_ansi) {
                         Some((
                             session_time_zone(options).unwrap_or("UTC").to_string(),
                             current_ansi,

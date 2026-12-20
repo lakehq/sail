@@ -138,6 +138,7 @@ impl Datum {
 fn sail_literal_from_str(
     value: &str,
     data_type: &crate::spec::types::Type,
+    default_tz: &sail_common::datetime::timezone::SparkTimeZone,
 ) -> Result<sail_spec::Literal, String> {
     use std::borrow::Cow;
 
@@ -222,7 +223,11 @@ fn sail_literal_from_str(
             Cow::Borrowed(value)
         }
     }
-    fn parse_timestamp_components(value: &str, is_ltz: bool) -> Result<(i128, u32), String> {
+    fn parse_timestamp_components(
+        value: &str,
+        is_ltz: bool,
+        default_tz: &SparkTimeZone,
+    ) -> Result<(i128, u32), String> {
         let invalid = || format!("invalid timestamp: {value}");
         let (parsed, sub_micro_nanos) = parse_timestamp_string_nanos(value).ok_or_else(invalid)?;
         if parsed.just_time || sub_micro_nanos >= 1_000 {
@@ -249,21 +254,16 @@ fn sail_literal_from_str(
             .ok_or_else(invalid)?;
 
         let micros_i128 = if is_ltz {
-            match parsed.timezone.as_deref() {
-                Some(tz) => {
-                    let trimmed = tz.trim();
-                    if trimmed.is_empty() {
-                        local_micros
-                    } else {
-                        let zone = SparkTimeZone::parse_embedded(trimmed).map_err(parse_error)?;
-                        let utc_us = zone
-                            .local_to_utc_micros_i128(local_micros)
-                            .ok_or_else(|| "timestamp out of range".to_string())?;
-                        i128::from(utc_us)
-                    }
+            let zone = match parsed.timezone.as_deref().map(str::trim) {
+                Some(trimmed) if !trimmed.is_empty() => {
+                    SparkTimeZone::parse_embedded(trimmed).map_err(parse_error)?
                 }
-                None => local_micros,
-            }
+                _ => *default_tz,
+            };
+            let utc_us = zone
+                .local_to_utc_micros_i128(local_micros)
+                .ok_or_else(|| "timestamp out of range".to_string())?;
+            i128::from(utc_us)
         } else {
             if let Some(tz) = parsed.timezone.as_deref() {
                 let trimmed = tz.trim();
@@ -315,7 +315,7 @@ fn sail_literal_from_str(
             })
         }
         Type::Primitive(PrimitiveType::Timestamp) => {
-            let (micros, _) = parse_timestamp_components(value, false)?;
+            let (micros, _) = parse_timestamp_components(value, false, default_tz)?;
             let microseconds = i64::try_from(micros)
                 .map_err(|_| "timestamp microseconds out of range".to_string())?;
             Ok(sail_spec::Literal::TimestampMicrosecond {
@@ -324,7 +324,7 @@ fn sail_literal_from_str(
             })
         }
         Type::Primitive(PrimitiveType::Timestamptz) => {
-            let (micros, _) = parse_timestamp_components(value, true)?;
+            let (micros, _) = parse_timestamp_components(value, true, default_tz)?;
             let microseconds = i64::try_from(micros)
                 .map_err(|_| "timestamp microseconds out of range".to_string())?;
             Ok(sail_spec::Literal::TimestampMicrosecond {
@@ -333,7 +333,7 @@ fn sail_literal_from_str(
             })
         }
         Type::Primitive(PrimitiveType::TimestampNs) => {
-            let (micros, sub_micro_nanos) = parse_timestamp_components(value, false)?;
+            let (micros, sub_micro_nanos) = parse_timestamp_components(value, false, default_tz)?;
             let nanoseconds = micros
                 .checked_mul(1_000)
                 .and_then(|v| v.checked_add(i128::from(sub_micro_nanos)))
@@ -345,7 +345,7 @@ fn sail_literal_from_str(
             })
         }
         Type::Primitive(PrimitiveType::TimestamptzNs) => {
-            let (micros, sub_micro_nanos) = parse_timestamp_components(value, true)?;
+            let (micros, sub_micro_nanos) = parse_timestamp_components(value, true, default_tz)?;
             let nanoseconds = micros
                 .checked_mul(1_000)
                 .and_then(|v| v.checked_add(i128::from(sub_micro_nanos)))
@@ -430,7 +430,19 @@ impl Literal {
         value: &str,
         data_type: &crate::spec::types::Type,
     ) -> Result<Option<Self>, String> {
-        let literal = sail_literal_from_str(value, data_type)?;
+        Self::try_from_str_with_timezone(
+            value,
+            data_type,
+            &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
+        )
+    }
+
+    pub fn try_from_str_with_timezone(
+        value: &str,
+        data_type: &crate::spec::types::Type,
+        default_tz: &sail_common::datetime::timezone::SparkTimeZone,
+    ) -> Result<Option<Self>, String> {
+        let literal = sail_literal_from_str(value, data_type, default_tz)?;
         Self::try_from_sail_literal(literal, data_type)
     }
 

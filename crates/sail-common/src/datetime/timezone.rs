@@ -732,10 +732,62 @@ impl SparkTimeZone {
         }
     }
 
-    /// Returns the UTC offset in seconds at `utc_micros`.
+    /// Returns the UTC offset in seconds at `utc_micros` using a single TZDB lookup (without
+    /// probing neighbor bracket boundaries). Callers amortizing across batches should use
+    /// [`Self::utc_span_at_micros`] with a cached [`UtcSpan`].
     #[inline]
     pub fn offset_secs_at_utc_micros(&self, utc_micros: i64) -> i32 {
-        self.utc_span_at_micros(utc_micros).offset_secs
+        match *self {
+            Self::FixedOffset(secs) => secs,
+            Self::Iana(tz)
+                if (UTC_1800_01_01_MICROS..UTC_2100_01_01_MICROS).contains(&utc_micros) =>
+            {
+                tz_offset_at_utc_secs(tz, utc_micros.div_euclid(MICROS_PER_SECOND))
+                    .fix()
+                    .local_minus_utc()
+            }
+            _ => self.offset_secs_at_utc_secs_i128(
+                i128::from(utc_micros.div_euclid(MICROS_PER_SECOND)),
+                None,
+            ),
+        }
+    }
+
+    /// Resolves the `chrono_tz::TzOffset` for an IANA timezone at `utc_ticks` in `unit`,
+    /// clamping pre-1800 LMT and folding post-2099 recurring-DST years through the verified
+    /// representative calendar year table.
+    pub fn iana_tz_offset_at_utc_ticks(
+        &self,
+        utc_ticks: i64,
+        unit: TimeUnit,
+    ) -> Option<chrono_tz::TzOffset> {
+        let Self::Iana(tz) = *self else {
+            return None;
+        };
+        let utc_secs = match unit {
+            TimeUnit::Second => i128::from(utc_ticks),
+            TimeUnit::Millisecond => i128::from(utc_ticks.div_euclid(MILLIS_PER_SECOND)),
+            TimeUnit::Microsecond => i128::from(utc_ticks.div_euclid(MICROS_PER_SECOND)),
+            TimeUnit::Nanosecond => i128::from(utc_ticks.div_euclid(NANOS_PER_SECOND)),
+        };
+        if utc_secs < i128::from(UTC_1800_01_01_SECS) {
+            return Some(tz_offset_at_utc_secs(tz, UTC_1800_01_01_SECS));
+        }
+        if utc_secs >= i128::from(UTC_2100_01_01_SECS) {
+            let profile = zone_profile(tz);
+            if !profile.has_recurring_dst_after_2099 {
+                return Some(tz_offset_at_utc_secs(tz, UTC_2100_01_01_SECS));
+            }
+            let utc_days = utc_secs.div_euclid(86_400);
+            if let Some((year, _, _)) = civil_from_days_i128(utc_days)
+                && let Some((_, delta_days)) = rep_year_and_day_delta_for_year(year)
+                && let Ok(folded_secs) = i64::try_from(utc_secs - delta_days * 86_400)
+            {
+                return Some(tz_offset_at_utc_secs(tz, folded_secs));
+            }
+            return Some(tz_offset_at_utc_secs(tz, UTC_2100_01_01_SECS));
+        }
+        Some(tz_offset_at_utc_secs(tz, utc_secs as i64))
     }
 
     /// Resolves `offset_secs` for arbitrary `i128` UTC seconds (including wide `Timestamp(Second | Millisecond)`
@@ -807,6 +859,40 @@ impl SparkTimeZone {
         }
     }
 
+    /// Returns the UTC offset in seconds at `utc_ticks` in `unit`, consulting and updating
+    /// `cached_span` whenever `utc_ticks` fits in `i64` UTC microseconds.
+    #[inline]
+    pub fn offset_secs_at_utc_ticks_with_span(
+        &self,
+        utc_ticks: i64,
+        unit: TimeUnit,
+        cached_span: &mut Option<UtcSpan>,
+    ) -> i32 {
+        let maybe_us = match unit {
+            TimeUnit::Microsecond => Some(utc_ticks),
+            TimeUnit::Nanosecond => Some(utc_ticks.div_euclid(NANOS_PER_MICRO)),
+            TimeUnit::Millisecond => utc_ticks.checked_mul(MICROS_PER_MILLI),
+            TimeUnit::Second => utc_ticks.checked_mul(MICROS_PER_SECOND),
+        };
+        if let Some(us) = maybe_us {
+            if let Some(span) = *cached_span
+                && span.contains(us)
+            {
+                return span.offset_secs;
+            }
+            let span = self.utc_span_at_micros(us);
+            *cached_span = Some(span);
+            span.offset_secs
+        } else {
+            let utc_secs = match unit {
+                TimeUnit::Second => i128::from(utc_ticks),
+                TimeUnit::Millisecond => i128::from(utc_ticks.div_euclid(MILLIS_PER_SECOND)),
+                TimeUnit::Microsecond | TimeUnit::Nanosecond => 0,
+            };
+            self.offset_secs_at_utc_secs_i128(utc_secs, None)
+        }
+    }
+
     /// Converts UTC `ticks` in `unit` to `(WideCivilDateTime, offset_secs)` in `i128` without
     /// ever overflowing `i64` near `i64::MIN` / `i64::MAX`.
     #[inline]
@@ -816,6 +902,27 @@ impl SparkTimeZone {
         unit: TimeUnit,
     ) -> CommonResult<(WideCivilDateTime, i32)> {
         let offset_secs = self.offset_secs_at_utc_ticks(utc_ticks, unit);
+        Self::local_civil_from_utc_ticks_and_offset(utc_ticks, unit, offset_secs)
+    }
+
+    /// Batch-amortized variant of [`Self::utc_to_local_civil_and_offset`] reusing `cached_span`.
+    #[inline]
+    pub fn utc_to_local_civil_and_offset_with_span(
+        &self,
+        utc_ticks: i64,
+        unit: TimeUnit,
+        cached_span: &mut Option<UtcSpan>,
+    ) -> CommonResult<(WideCivilDateTime, i32)> {
+        let offset_secs = self.offset_secs_at_utc_ticks_with_span(utc_ticks, unit, cached_span);
+        Self::local_civil_from_utc_ticks_and_offset(utc_ticks, unit, offset_secs)
+    }
+
+    #[inline]
+    fn local_civil_from_utc_ticks_and_offset(
+        utc_ticks: i64,
+        unit: TimeUnit,
+        offset_secs: i32,
+    ) -> CommonResult<(WideCivilDateTime, i32)> {
         let offset_ticks = match unit {
             TimeUnit::Second => i128::from(offset_secs),
             TimeUnit::Millisecond => i128::from(offset_secs) * i128::from(MILLIS_PER_SECOND),
@@ -862,30 +969,28 @@ impl SparkTimeZone {
         utc_ticks.checked_add(offset_ticks)
     }
 
-    /// Converts `i128` local microseconds to UTC `i64` microseconds (`None` on `i64` overflow),
-    /// resolving spring-forward gaps via `GapInfo::new` and fall-back overlaps via
-    /// `preferred_offset` (or `Ambiguous::earliest` when `None`).
-    pub fn local_to_utc_micros_i128_with_options(
+    /// Converts `i128` local microseconds across the full wide Arrow `Timestamp(Second)` domain
+    /// (`±292B` years) to `i128` UTC microseconds without narrowing to `i64`, resolving
+    /// spring-forward gaps via `GapInfo::new` and fall-back overlaps via `preferred_offset`
+    /// (or `Ambiguous::earliest` when `None`).
+    pub fn local_to_utc_micros_wide_i128(
         &self,
         local_micros: i128,
         preferred_offset: Option<i32>,
         at_start_of_day: bool,
-    ) -> Option<i64> {
+    ) -> Option<i128> {
         match *self {
             Self::FixedOffset(secs) => {
-                i64::try_from(local_micros - i128::from(secs) * i128::from(MICROS_PER_SECOND)).ok()
+                local_micros.checked_sub(i128::from(secs) * i128::from(MICROS_PER_SECOND))
             }
             Self::SystemV(std_secs) => {
                 let local_secs = local_micros.div_euclid(i128::from(MICROS_PER_SECOND));
                 let offset_secs = systemv_local_offset_secs(std_secs, local_secs, preferred_offset);
-                i64::try_from(
-                    local_micros - i128::from(offset_secs) * i128::from(MICROS_PER_SECOND),
-                )
-                .ok()
+                local_micros.checked_sub(i128::from(offset_secs) * i128::from(MICROS_PER_SECOND))
             }
             Self::Iana(tz) => {
                 let profile = zone_profile(tz);
-                Self::iana_local_to_utc_micros_i128(
+                Self::iana_local_to_utc_micros_wide_i128(
                     tz,
                     &profile,
                     local_micros,
@@ -896,28 +1001,42 @@ impl SparkTimeZone {
         }
     }
 
-    fn iana_local_to_utc_micros_i128(
+    /// Converts `i128` local microseconds to UTC `i64` microseconds (`None` on `i64` overflow),
+    /// resolving spring-forward gaps via `GapInfo::new` and fall-back overlaps via
+    /// `preferred_offset` (or `Ambiguous::earliest` when `None`).
+    #[inline]
+    pub fn local_to_utc_micros_i128_with_options(
+        &self,
+        local_micros: i128,
+        preferred_offset: Option<i32>,
+        at_start_of_day: bool,
+    ) -> Option<i64> {
+        let utc =
+            self.local_to_utc_micros_wide_i128(local_micros, preferred_offset, at_start_of_day)?;
+        i64::try_from(utc).ok()
+    }
+
+    fn iana_local_to_utc_micros_wide_i128(
         tz: chrono_tz::Tz,
         profile: &ZoneProfile,
         local_micros: i128,
         preferred_offset: Option<i32>,
         at_start_of_day: bool,
-    ) -> Option<i64> {
+    ) -> Option<i128> {
         let local_secs = local_micros.div_euclid(i128::from(MICROS_PER_SECOND));
         let sub_sec_micros = local_micros.rem_euclid(i128::from(MICROS_PER_SECOND)) as u32;
         let local_day = local_secs.div_euclid(86_400);
         let (year, _, _) = civil_from_days_i128(local_day)?;
 
         if year < 1800 {
-            let utc =
-                local_micros - i128::from(profile.lmt_offset_secs) * i128::from(MICROS_PER_SECOND);
-            return i64::try_from(utc).ok();
+            return local_micros
+                .checked_sub(i128::from(profile.lmt_offset_secs) * i128::from(MICROS_PER_SECOND));
         }
         if year >= 2100 {
             if !profile.has_recurring_dst_after_2099 {
-                let utc = local_micros
-                    - i128::from(profile.final_offset_secs) * i128::from(MICROS_PER_SECOND);
-                return i64::try_from(utc).ok();
+                return local_micros.checked_sub(
+                    i128::from(profile.final_offset_secs) * i128::from(MICROS_PER_SECOND),
+                );
             }
             let (_, delta_days) = rep_year_and_day_delta_for_year(year)?;
             let folded_secs = i64::try_from(local_secs - delta_days * 86_400).ok()?;
@@ -928,9 +1047,9 @@ impl SparkTimeZone {
                 preferred_offset,
                 at_start_of_day,
             )?;
-            let unfolded_utc =
-                i128::from(folded_utc_micros) + delta_days * i128::from(MICROS_PER_DAY);
-            return i64::try_from(unfolded_utc).ok();
+            return delta_days
+                .checked_mul(i128::from(MICROS_PER_DAY))?
+                .checked_add(i128::from(folded_utc_micros));
         }
 
         let local_secs_i64 = i64::try_from(local_secs).ok()?;
@@ -941,6 +1060,7 @@ impl SparkTimeZone {
             preferred_offset,
             at_start_of_day,
         )
+        .map(i128::from)
     }
 
     /// Converts `i128` local microseconds to UTC `i64` microseconds (`ZonedDateTime.of` rules).
@@ -995,45 +1115,17 @@ impl SparkTimeZone {
 
     /// Wide `Timestamp(Second | Millisecond)` (`|year| > 294,247`) `i128` local-to-UTC fallback.
     fn wide_local_to_utc_ticks_slow(&self, local_ticks: i64, unit: TimeUnit) -> Option<i64> {
-        let (local_secs, sub_ms) = match unit {
-            TimeUnit::Second => (i128::from(local_ticks), 0i64),
-            TimeUnit::Millisecond => (
-                i128::from(local_ticks.div_euclid(MILLIS_PER_SECOND)),
-                local_ticks.rem_euclid(MILLIS_PER_SECOND),
-            ),
-            TimeUnit::Microsecond | TimeUnit::Nanosecond => return None,
-        };
-        let offset_secs = match *self {
-            Self::FixedOffset(secs) => secs,
-            Self::SystemV(std_secs) => systemv_local_offset_secs(std_secs, local_secs, None),
-            Self::Iana(tz) => {
-                let profile = zone_profile(tz);
-                let local_day = local_secs.div_euclid(86_400);
-                let (year, _, _) = civil_from_days_i128(local_day)?;
-                if year < 1800 {
-                    profile.lmt_offset_secs
-                } else if !profile.has_recurring_dst_after_2099 {
-                    profile.final_offset_secs
-                } else {
-                    let (_, delta_days) = rep_year_and_day_delta_for_year(year)?;
-                    let folded_secs = i64::try_from(local_secs - delta_days * 86_400).ok()?;
-                    let folded_utc_us = resolve_iana_naive_to_utc_micros(
-                        tz,
-                        folded_secs,
-                        (sub_ms * 1_000) as u32,
-                        None,
-                        false,
-                    )?;
-                    let folded_utc_secs = folded_utc_us.div_euclid(MICROS_PER_SECOND);
-                    i32::try_from(folded_secs - folded_utc_secs).ok()?
-                }
-            }
-        };
-        let utc_secs = local_secs - i128::from(offset_secs);
         match unit {
-            TimeUnit::Second => i64::try_from(utc_secs).ok(),
+            TimeUnit::Second => {
+                let local_us =
+                    i128::from(local_ticks).checked_mul(i128::from(MICROS_PER_SECOND))?;
+                let utc_us = self.local_to_utc_micros_wide_i128(local_us, None, false)?;
+                i64::try_from(utc_us.div_euclid(i128::from(MICROS_PER_SECOND))).ok()
+            }
             TimeUnit::Millisecond => {
-                i64::try_from(utc_secs * i128::from(MILLIS_PER_SECOND) + i128::from(sub_ms)).ok()
+                let local_us = i128::from(local_ticks).checked_mul(i128::from(MICROS_PER_MILLI))?;
+                let utc_us = self.local_to_utc_micros_wide_i128(local_us, None, false)?;
+                i64::try_from(utc_us.div_euclid(i128::from(MICROS_PER_MILLI))).ok()
             }
             TimeUnit::Microsecond | TimeUnit::Nanosecond => None,
         }
@@ -1150,6 +1242,27 @@ impl SparkTimeZone {
     #[inline]
     pub fn utc_ticks_to_days(&self, utc_ticks: i64, unit: TimeUnit) -> Option<i32> {
         let offset_secs = self.offset_secs_at_utc_ticks(utc_ticks, unit);
+        Self::local_days_from_utc_ticks_and_offset(utc_ticks, unit, offset_secs)
+    }
+
+    /// Batch-amortized variant of [`Self::utc_ticks_to_days`] reusing `cached_span`.
+    #[inline]
+    pub fn utc_ticks_to_days_with_span(
+        &self,
+        utc_ticks: i64,
+        unit: TimeUnit,
+        cached_span: &mut Option<UtcSpan>,
+    ) -> Option<i32> {
+        let offset_secs = self.offset_secs_at_utc_ticks_with_span(utc_ticks, unit, cached_span);
+        Self::local_days_from_utc_ticks_and_offset(utc_ticks, unit, offset_secs)
+    }
+
+    #[inline]
+    fn local_days_from_utc_ticks_and_offset(
+        utc_ticks: i64,
+        unit: TimeUnit,
+        offset_secs: i32,
+    ) -> Option<i32> {
         let local_days_i128 = match unit {
             TimeUnit::Second => (i128::from(utc_ticks) + i128::from(offset_secs))
                 .div_euclid(i128::from(SECONDS_PER_DAY)),
@@ -1177,6 +1290,7 @@ impl SparkTimeZone {
     /// calendar `months` (end-of-month clamped) then calendar `days` in `self`'s local wall-clock
     /// (preserving `preferred_offset` across overlap-to-overlap moves), followed by physical
     /// elapsed `sub_day_nanos`.
+    #[inline]
     pub fn add_interval_ticks(
         &self,
         utc_ticks: i64,
@@ -1184,6 +1298,29 @@ impl SparkTimeZone {
         months: i32,
         days: i64,
         sub_day_nanos: i128,
+    ) -> Option<i64> {
+        let mut no_cache = None;
+        self.add_interval_ticks_with_span(
+            utc_ticks,
+            unit,
+            months,
+            days,
+            sub_day_nanos,
+            &mut no_cache,
+        )
+    }
+
+    /// Batch-amortized variant of [`Self::add_interval_ticks`] reusing `cached_span` (including an
+    /// $O(1)$ same-[`UtcSpan`] fast path when `months == 0` and both `u_us` and `u_us + days * 86_400_000_000`
+    /// belong to the same constant-offset span).
+    pub fn add_interval_ticks_with_span(
+        &self,
+        utc_ticks: i64,
+        unit: TimeUnit,
+        months: i32,
+        days: i64,
+        sub_day_nanos: i128,
+        cached_span: &mut Option<UtcSpan>,
     ) -> Option<i64> {
         let base_utc_nanos_or_ticks = if months == 0 && days == 0 {
             match unit {
@@ -1194,9 +1331,36 @@ impl SparkTimeZone {
                 TimeUnit::Microsecond => i128::from(utc_ticks) * i128::from(NANOS_PER_MICRO),
                 TimeUnit::Nanosecond => i128::from(utc_ticks),
             }
+        } else if let Some(fast_nanos) = (months == 0).then_some(()).and_then(|()| {
+            let (u_us, sub_micro_ns) = match unit {
+                TimeUnit::Microsecond => (utc_ticks, 0_i128),
+                TimeUnit::Nanosecond => (
+                    utc_ticks.div_euclid(NANOS_PER_MICRO),
+                    i128::from(utc_ticks.rem_euclid(NANOS_PER_MICRO)),
+                ),
+                TimeUnit::Millisecond => (utc_ticks.checked_mul(MICROS_PER_MILLI)?, 0_i128),
+                TimeUnit::Second => (utc_ticks.checked_mul(MICROS_PER_SECOND)?, 0_i128),
+            };
+            let span = match *cached_span {
+                Some(s) if s.contains(u_us) => s,
+                _ => {
+                    let s = self.utc_span_at_micros(u_us);
+                    *cached_span = Some(s);
+                    s
+                }
+            };
+            let cand_us = i64::try_from(
+                i128::from(u_us).checked_add(i128::from(days) * i128::from(MICROS_PER_DAY))?,
+            )
+            .ok()?;
+            span.contains(cand_us)
+                .then(|| i128::from(cand_us) * i128::from(NANOS_PER_MICRO) + sub_micro_ns)
+        }) {
+            fast_nanos
         } else {
-            let (mut civil, mut prev_offset_secs) =
-                self.utc_to_local_civil_and_offset(utc_ticks, unit).ok()?;
+            let (mut civil, mut prev_offset_secs) = self
+                .utc_to_local_civil_and_offset_with_span(utc_ticks, unit, cached_span)
+                .ok()?;
             if months != 0 {
                 let (my, mm, md) =
                     add_months_civil(civil.year, civil.month, civil.day, i64::from(months))?;
@@ -1211,12 +1375,17 @@ impl SparkTimeZone {
                         civil.minute,
                         civil.second,
                         mid_micros_of_sec,
-                    ) && let Some(mid_utc_micros) = self.local_to_utc_micros_i128_with_options(
+                    ) && let Some(mid_utc_micros) = self.local_to_utc_micros_wide_i128(
                         mid_local_micros,
                         Some(prev_offset_secs),
                         false,
-                    ) && let Ok((mut mid_civil, mid_offset_secs)) =
-                        self.utc_to_local_civil_and_offset(mid_utc_micros, TimeUnit::Microsecond)
+                    ) && let Ok(mid_utc_i64) = i64::try_from(mid_utc_micros)
+                        && let Ok((mut mid_civil, mid_offset_secs)) = self
+                            .utc_to_local_civil_and_offset_with_span(
+                                mid_utc_i64,
+                                TimeUnit::Microsecond,
+                                cached_span,
+                            )
                     {
                         mid_civil.nanosecond = mid_civil.nanosecond
                             - (mid_civil.nanosecond % 1_000)
@@ -1253,22 +1422,18 @@ impl SparkTimeZone {
                 micros_of_sec,
             )?;
 
-            if matches!(unit, TimeUnit::Second | TimeUnit::Millisecond)
-                && i64::try_from(new_local_micros).is_err()
-            {
-                let local_ms = new_local_micros.div_euclid(1_000);
-                let local_ms_i64 = i64::try_from(local_ms).ok()?;
-                let utc_ms =
-                    self.wide_local_to_utc_ticks_slow(local_ms_i64, TimeUnit::Millisecond)?;
-                i128::from(utc_ms) * 1_000_000 + sub_micro_ns
+            let new_utc_micros = if matches!(unit, TimeUnit::Second | TimeUnit::Millisecond) {
+                self.local_to_utc_micros_wide_i128(new_local_micros, Some(prev_offset_secs), false)?
             } else {
-                let new_utc_micros = self.local_to_utc_micros_i128_with_options(
+                i128::from(self.local_to_utc_micros_i128_with_options(
                     new_local_micros,
                     Some(prev_offset_secs),
                     false,
-                )?;
-                i128::from(new_utc_micros) * i128::from(NANOS_PER_MICRO) + sub_micro_ns
-            }
+                )?)
+            };
+            new_utc_micros
+                .checked_mul(i128::from(NANOS_PER_MICRO))?
+                .checked_add(sub_micro_ns)?
         };
 
         let total_utc_nanos = base_utc_nanos_or_ticks.checked_add(sub_day_nanos)?;

@@ -23,6 +23,7 @@ use crate::listing::source::{
 use crate::listing::utils::{
     NanosecondTimestamps, infer_listing_compression, try_merge_normalized,
 };
+use crate::options::ParseMode;
 use crate::options::r#gen::JsonReadOptions;
 
 #[derive(Debug, Clone)]
@@ -156,7 +157,7 @@ impl ReadFormat for JsonReadFormat {
                 timestamp_format: self.options.timestamp_format.as_deref(),
                 timestamp_ntz_format: self.options.timestamp_ntz_format.as_deref(),
                 time_format: self.options.time_format.as_deref(),
-                is_try: true,
+                is_try: self.options.mode == ParseMode::Permissive,
                 encoding: TextTemporalPhysicalEncoding::Json,
             },
         )

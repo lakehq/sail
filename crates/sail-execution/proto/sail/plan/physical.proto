@@ -101,7 +101,22 @@ message ExtendedPhysicalPlanNode {
     StagedFileWriteExecNode staged_file_write = 84;
     AvroSinkExecNode avro_sink = 85;
     IcebergStatisticsExecNode iceberg_statistics = 86;
+    SparkTimestampRangeWindowExecNode spark_timestamp_range_window = 87;
   }
+}
+
+message SparkTimestampRangeWindowFilter {
+  optional bytes expr = 1;
+}
+
+// The child plan is passed as the single extension input. `window_plan` carries
+// the `WindowAggExec` window expressions over an empty schema stub, and `filters`
+// preserves optional `FILTER (WHERE ...)` predicates omitted by DataFusion's
+// `PhysicalWindowExprNode`.
+message SparkTimestampRangeWindowExecNode {
+  bytes window_plan = 1;
+  bool can_repartition = 2;
+  repeated SparkTimestampRangeWindowFilter filters = 3;
 }
 
 // The child is the native aggregate. Its flattened group masks lose the number of empty sets.

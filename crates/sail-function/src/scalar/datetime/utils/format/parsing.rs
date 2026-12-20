@@ -12,7 +12,7 @@ use sail_common::datetime::timezone::SparkTimeZone;
 use super::locale::LocaleData;
 use super::pattern::{
     DateTimeField, DateTimeFieldSpec, DateTimeFormat, DateTimeItem, FieldStyle, FractionField,
-    FractionSpec, SignStyle, ZoneField, ZoneSpec,
+    FractionSpec, SignStyle, ZoneField, ZoneSpec, ZoneStyle,
 };
 
 /// Wide proleptic Gregorian parse result supporting `±5.88M` years, nanosecond fractions,
@@ -82,31 +82,19 @@ impl WideParsedDateTime {
                 })?
         } else {
             let zone = self.timezone.as_ref().unwrap_or(default_zone);
-            if let Some(utc_us) = zone.local_to_utc_micros_i128_with_options(
-                local_micros,
-                self.preferred_offset_secs,
-                false,
-            ) {
-                i128::from(utc_us)
-            } else if matches!(unit, TimeUnit::Second | TimeUnit::Millisecond) {
-                let off_secs = match zone.fixed_offset_secs() {
-                    Some(s) => s,
-                    None => {
-                        let clamped =
-                            local_micros.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-                        zone.offset_secs_at_utc_micros(clamped)
-                    }
-                };
-                local_micros
-                    .checked_sub(i128::from(off_secs) * i128::from(MICROS_PER_SECOND))
-                    .ok_or_else(|| {
-                        exec_datafusion_err!("[DATETIME_OVERFLOW] timestamp offset overflow")
-                    })?
-            } else {
+            let wide_utc = zone
+                .local_to_utc_micros_wide_i128(local_micros, self.preferred_offset_secs, false)
+                .ok_or_else(|| {
+                    exec_datafusion_err!("[DATETIME_OVERFLOW] parsed timestamp out of range")
+                })?;
+            if matches!(unit, TimeUnit::Microsecond | TimeUnit::Nanosecond)
+                && i64::try_from(wide_utc).is_err()
+            {
                 return Err(exec_datafusion_err!(
                     "[DATETIME_OVERFLOW] parsed timestamp overflows i64 microseconds"
                 ));
             }
+            wide_utc
         };
 
         let ticks_i128 = match unit {
@@ -751,7 +739,7 @@ fn parse_iso_offset(value: &str, position: usize, count: usize) -> Result<(usize
     offset_secs_from_components(sign, hours, minutes, seconds).map(|secs| (next, secs))
 }
 
-fn parse_localized_offset(value: &str, position: usize) -> Result<(usize, i32)> {
+fn parse_localized_offset(value: &str, position: usize, style: ZoneStyle) -> Result<(usize, i32)> {
     let Some(next) = consume_ignore_case(value, position, "GMT") else {
         return Err(exec_datafusion_err!(
             "expected localized offset at byte offset {position}"
@@ -761,6 +749,19 @@ fn parse_localized_offset(value: &str, position: usize) -> Result<(usize, i32)> 
         return Ok((next, 0));
     }
     let sign = parse_offset_sign(value, next)?;
+    if style == ZoneStyle::Full {
+        // Full localized offset ('OOOO' / 'ZZZZ'): strictly `GMT±HH:MM[:SS]`.
+        let (pos_h, hours) = parse_number(value, next + 1, (2, 2), 0)?;
+        let pos_colon = consume_literal(value, pos_h, ":")?;
+        let (mut pos, minutes) = parse_number(value, pos_colon, (2, 2), 0)?;
+        let mut seconds = 0u64;
+        if value.as_bytes().get(pos) == Some(&b':') {
+            (pos, seconds) = parse_number(value, pos + 1, (2, 2), 0)?;
+        }
+        return offset_secs_from_components(sign, hours, minutes, seconds).map(|secs| (pos, secs));
+    }
+
+    // Short localized offset ('O'): `GMT±H[:MM[:SS]]` or `GMT±HH[:MM[:SS]]` (colon required before minutes/seconds).
     let (mut pos, hours) = parse_number(value, next + 1, (1, 2), 0)?;
     let mut minutes = 0u64;
     let mut seconds = 0u64;
@@ -769,26 +770,16 @@ fn parse_localized_offset(value: &str, position: usize) -> Result<(usize, i32)> 
         if value.as_bytes().get(pos) == Some(&b':') {
             (pos, seconds) = parse_number(value, pos + 1, (2, 2), 0)?;
         }
-    } else if matches!(value.as_bytes().get(pos), Some(b'0'..=b'9')) {
-        (pos, minutes) = parse_number(value, pos, (2, 2), 0)?;
-        if matches!(value.as_bytes().get(pos), Some(b'0'..=b'9')) {
-            (pos, seconds) = parse_number(value, pos, (2, 2), 0)?;
-        }
     }
     offset_secs_from_components(sign, hours, minutes, seconds).map(|secs| (pos, secs))
 }
 
 fn parse_rfc822_offset(value: &str, position: usize) -> Result<(usize, i32)> {
+    // OpenJDK `OffsetIdPrinterParser("+HHMM", "+0000")` ('Z', 'ZZ', 'ZZZ'): strictly `±HHMM` (4 digits).
     let sign = parse_offset_sign(value, position)?;
     let (next_h, hours) = parse_number(value, position + 1, (2, 2), 0)?;
-    let (mut next, minutes) = parse_number(value, next_h, (2, 2), 0)?;
-    let mut seconds = 0u64;
-    if matches!(value.as_bytes().get(next), Some(b'0'..=b'9'))
-        && matches!(value.as_bytes().get(next + 1), Some(b'0'..=b'9'))
-    {
-        (next, seconds) = parse_number(value, next, (2, 2), 0)?;
-    }
-    offset_secs_from_components(sign, hours, minutes, seconds).map(|secs| (next, secs))
+    let (next, minutes) = parse_number(value, next_h, (2, 2), 0)?;
+    offset_secs_from_components(sign, hours, minutes, 0).map(|secs| (next, secs))
 }
 
 fn parse_offset_sign(value: &str, position: usize) -> Result<i32> {
@@ -1783,18 +1774,6 @@ fn parse_fraction_spec(
             state.set_nanosecond(nanos)?;
             Ok(next)
         }
-        FractionField::NanoOfDay => {
-            let (next, nanos) = parse_number(value, position, (1, 14), 0)?;
-            state.nano_of_day = Some(nanos);
-            Ok(next)
-        }
-        FractionField::MilliOfDay => {
-            let (next, millis) = parse_number(value, position, (1, 8), 0)?;
-            let millis_u32 = u32::try_from(millis)
-                .map_err(|_| exec_datafusion_err!("MilliOfDay overflow: {millis}"))?;
-            state.milli_of_day = Some(millis_u32);
-            Ok(next)
-        }
     }
 }
 
@@ -1816,7 +1795,7 @@ fn parse_zone_spec(
             Ok(next)
         }
         ZoneField::LocalizedOffset => {
-            let (next, secs) = parse_localized_offset(value, position)?;
+            let (next, secs) = parse_localized_offset(value, position, spec.style)?;
             state.set_offset_secs(secs)?;
             Ok(next)
         }

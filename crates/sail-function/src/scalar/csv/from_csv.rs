@@ -26,8 +26,9 @@ use crate::scalar::datetime::interval::{
 use crate::scalar::datetime::utils::exec::{StringColumnAccessor, scalar_string_value};
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 use crate::scalar::datetime::utils::structured::{
-    date32_to_date64_millis, parse_structured_date32, parse_structured_time_nanos,
-    parse_structured_timestamp, scale_time_nanos_to_unit,
+    date32_to_date64_millis, is_columnar_all_logical_null, parse_structured_date32,
+    parse_structured_time_nanos, parse_structured_timestamp, scale_time_nanos_to_unit,
+    short_circuit_empty_or_null_first_arg,
 };
 use crate::utils::nested::downcast_arg;
 
@@ -214,9 +215,46 @@ impl ScalarUDFImpl for FromCSV {
 
     /// Executes the function with given arguments and produces the resulting array
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ScalarFunctionArgs {
+            args,
+            number_rows,
+            return_field,
+            ..
+        } = args;
+        if !(2..=3).contains(&args.len()) {
+            return exec_err!(
+                "`{}` function requires 2 or 3 arguments, got {}",
+                Self::FROM_CSV_NAME,
+                args.len()
+            );
+        }
+        if number_rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(
+                return_field.data_type(),
+            )));
+        }
+        if let Some(csv_arg) = args.first()
+            && is_columnar_all_logical_null(csv_arg, number_rows)
+        {
+            if let Some(opts_arg) = args.get(2) {
+                let opts_arr = match opts_arg {
+                    ColumnarValue::Array(arr) => Arc::clone(arr),
+                    ColumnarValue::Scalar(s) => s.to_array_of_size(1)?,
+                };
+                let unpacked_opts = unpack_if_encoded(&opts_arr)?;
+                if !unpacked_opts.data_type().is_null() {
+                    let map = downcast_arg!(&unpacked_opts, MapArray);
+                    reject_null_entries(map, CsvFunction::From)?;
+                }
+            }
+            if let Some(out) =
+                short_circuit_empty_or_null_first_arg(&args, number_rows, return_field.data_type())?
+            {
+                return Ok(out);
+            }
+        }
         let session_timezone = self.session_timezone.to_string();
         let timestamp_ntz = self.timestamp_ntz;
-        let ScalarFunctionArgs { args, .. } = args;
         make_scalar_function(
             move |inner_args| {
                 spark_from_csv_inner_with_tz(inner_args, session_timezone.as_str(), timestamp_ntz)
@@ -436,13 +474,28 @@ fn parse_csv_line_to_scalar_values(
                         parse_csv_interval(value, field.data_type(), *qualifier, options.fail_fast)
                     }
                     DataType::Timestamp(_, _) => {
-                        parse_timestamp(field.data_type(), value, options, effective_tz)
+                        match parse_timestamp(field.data_type(), value, options, effective_tz) {
+                            Err(_) if !options.fail_fast => {
+                                ScalarValue::try_new_null(field.data_type())
+                            }
+                            res => res,
+                        }
                     }
                     DataType::Date32 | DataType::Date64 => {
-                        parse_date(field.data_type(), value, options, effective_tz)
+                        match parse_date(field.data_type(), value, options, effective_tz) {
+                            Err(_) if !options.fail_fast => {
+                                ScalarValue::try_new_null(field.data_type())
+                            }
+                            res => res,
+                        }
                     }
                     DataType::Time32(_) | DataType::Time64(_) => {
-                        parse_time(field.data_type(), value, options)
+                        match parse_time(field.data_type(), value, options) {
+                            Err(_) if !options.fail_fast => {
+                                ScalarValue::try_new_null(field.data_type())
+                            }
+                            res => res,
+                        }
                     }
                     _ => ScalarValue::try_from_string(value.to_string(), field.data_type()),
                 }

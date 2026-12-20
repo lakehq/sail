@@ -2,9 +2,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use datafusion::arrow::array::{Array, MapArray, UnionArray};
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion_common::{Result, exec_datafusion_err};
+use datafusion::arrow::array::{Array, MapArray, UnionArray, new_empty_array, new_null_array};
+use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err};
+use datafusion_expr::ColumnarValue;
 use sail_common::datetime::calendar::{
     MILLIS_PER_DAY, MILLIS_PER_SECOND, NANOS_PER_SECOND, days_from_civil_i128, days_in_month,
 };
@@ -15,8 +16,9 @@ use sail_common::datetime::format_iso::{
 use sail_common::datetime::parse::{
     parse_date_string, parse_time_nanoseconds, parse_timestamp_string_nanos,
 };
-use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common::spec::{SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
+use sail_common_datafusion::display::{ArrayFormatter, FormatOptions};
 
 use crate::scalar::datetime::utils::exec::{
     DictKeyView, ReeIndexView, StringColumnAccessor, local_date_for_utc_micros,
@@ -74,6 +76,52 @@ pub(crate) fn is_logical_null(array: &dyn Array, index: usize) -> bool {
                 })
         }
         _ => false,
+    }
+}
+
+/// Returns `true` when `col` is logically `NULL` across all `number_rows` rows, covering
+/// `DataType::Null`, `Dictionary` value-nulls, `RunEndEncoded` run-value nulls, `Union` child
+/// nulls, and `NULL` scalars without allocating a `NullBuffer`.
+pub(crate) fn is_columnar_all_logical_null(col: &ColumnarValue, number_rows: usize) -> bool {
+    if number_rows == 0 {
+        return true;
+    }
+    match col {
+        ColumnarValue::Scalar(s) => s.is_null(),
+        ColumnarValue::Array(a) => {
+            a.is_empty() || (0..a.len()).all(|i| is_logical_null(a.as_ref(), i))
+        }
+    }
+}
+
+/// Short-circuits `number_rows == 0` to an empty array of `return_type`, and all-logical-`NULL`
+/// `args[0]` to a `NULL` scalar (when all arguments are scalars) or `new_null_array(return_type, number_rows)`.
+pub(crate) fn short_circuit_empty_or_null_first_arg(
+    args: &[ColumnarValue],
+    number_rows: usize,
+    return_type: &DataType,
+) -> Result<Option<ColumnarValue>> {
+    if number_rows == 0 {
+        return Ok(Some(ColumnarValue::Array(new_empty_array(return_type))));
+    }
+    let Some(first_arg) = args.first() else {
+        return Ok(None);
+    };
+    if !is_columnar_all_logical_null(first_arg, number_rows) {
+        return Ok(None);
+    }
+    let all_scalar = args
+        .iter()
+        .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
+    if all_scalar {
+        Ok(Some(ColumnarValue::Scalar(ScalarValue::try_new_null(
+            return_type,
+        )?)))
+    } else {
+        Ok(Some(ColumnarValue::Array(new_null_array(
+            return_type,
+            number_rows,
+        ))))
     }
 }
 
@@ -296,31 +344,111 @@ pub(crate) fn scale_time_nanos_to_unit(nanos: i64, unit: TimeUnit) -> Result<i64
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct StructuredDateFormat {
+    format: DateTimeFormat,
+    is_date_only: bool,
+    pattern: Box<str>,
+}
+
+impl StructuredDateFormat {
+    pub(crate) fn for_formatting(pattern: &str) -> Result<Self> {
+        let format = DateTimeFormat::for_formatting(pattern)?;
+        let is_date_only = !format.has_time_or_zone_fields();
+        Ok(Self {
+            format,
+            is_date_only,
+            pattern: pattern.into(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct StructuredTimestampNtzFormat {
+    format: DateTimeFormat,
+    is_zoneless: bool,
+    pattern: Box<str>,
+}
+
+impl StructuredTimestampNtzFormat {
+    pub(crate) fn for_formatting(pattern: &str) -> Result<Self> {
+        let format = DateTimeFormat::for_formatting(pattern)?;
+        let is_zoneless = !format.has_zone_fields();
+        Ok(Self {
+            format,
+            is_zoneless,
+            pattern: pattern.into(),
+        })
+    }
+}
+
 #[inline]
-pub(crate) fn format_structured_timestamp(
+pub(crate) fn format_structured_timestamp_ltz_with_span(
     ticks: i64,
     unit: TimeUnit,
-    is_ltz: bool,
     format: &DateTimeFormat,
     zone: SparkTimeZone,
     raw_tz_id: &str,
+    cached_span: &mut Option<UtcSpan>,
 ) -> Result<String> {
-    let input = if is_ltz {
-        WideDateTimeFormatInput::from_utc_ticks(ticks, unit, zone, raw_tz_id)?
-    } else {
-        WideDateTimeFormatInput::from_ntz_ticks(ticks, unit)?
-    };
+    let input = WideDateTimeFormatInput::from_utc_ticks_with_span(
+        ticks,
+        unit,
+        zone,
+        raw_tz_id,
+        cached_span,
+    )?;
     format.format_wide(input)
 }
 
 #[inline]
-pub(crate) fn format_structured_date32(days: i32, format: &DateTimeFormat) -> Result<String> {
-    format.format_wide(WideDateTimeFormatInput::from_date32(days)?)
+pub(crate) fn format_structured_timestamp_ntz(
+    ticks: i64,
+    unit: TimeUnit,
+    format: &StructuredTimestampNtzFormat,
+) -> Result<String> {
+    if !format.is_zoneless {
+        format.format.validate_timestamp_ntz(&format.pattern)?;
+    }
+    let input = WideDateTimeFormatInput::from_ntz_ticks(ticks, unit)?;
+    format.format.format_wide(input)
 }
 
 #[inline]
-pub(crate) fn format_structured_date64(millis: i64, format: &DateTimeFormat) -> Result<String> {
-    format.format_wide(WideDateTimeFormatInput::from_date64(millis)?)
+pub(crate) fn format_structured_date32_checked(
+    days: i32,
+    format: &StructuredDateFormat,
+) -> Result<String> {
+    if !format.is_date_only {
+        format.format.validate_date_only(&format.pattern)?;
+    }
+    format
+        .format
+        .format_wide(WideDateTimeFormatInput::from_date32(days)?)
+}
+
+#[inline]
+pub(crate) fn format_structured_date64_checked(
+    millis: i64,
+    format: &StructuredDateFormat,
+) -> Result<String> {
+    if !format.is_date_only {
+        format.format.validate_date_only(&format.pattern)?;
+    }
+    format
+        .format
+        .format_wide(WideDateTimeFormatInput::from_date64(millis)?)
+}
+
+pub(crate) fn format_structured_interval_or_duration(
+    array: &dyn Array,
+    index: usize,
+    field: Option<&Field>,
+) -> Result<String> {
+    let sliced = array.slice(index, 1);
+    let options = FormatOptions::default().with_field(field);
+    let formatter = ArrayFormatter::try_new(sliced.as_ref(), &options)?;
+    Ok(formatter.value(0).try_to_string()?)
 }
 
 pub(crate) fn format_structured_time32(

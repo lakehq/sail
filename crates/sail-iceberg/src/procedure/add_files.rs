@@ -466,6 +466,9 @@ impl AddFiles {
         if !catalog_source && !spec.is_unpartitioned() && candidates.is_empty() {
             return plan_err!("Cannot find any matching partitions in table");
         }
+        let session_tz = sail_common_datafusion::session::time_zone::session_spark_time_zone(
+            ctx.session_config().options(),
+        );
         let expected = migration.then(|| Arc::new(ImportSchema::new(schema)));
         let files = futures::stream::iter(
             candidates
@@ -491,8 +494,12 @@ impl AddFiles {
                                         value.clone(),
                                     ))));
                                 }
-                                Literal::try_from_str(value, &field.field_type)
-                                    .map_err(DataFusionError::Plan)
+                                Literal::try_from_str_with_timezone(
+                                    value,
+                                    &field.field_type,
+                                    &session_tz,
+                                )
+                                .map_err(DataFusionError::Plan)
                             })
                             .collect::<Result<Vec<_>>>()?;
                         let (file_format, record_count) = match import_record_count(

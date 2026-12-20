@@ -4,13 +4,14 @@
 // SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use chrono::Utc;
 use datafusion::arrow::array::{ArrayRef, StructArray};
 use datafusion::arrow::datatypes::{
-    Field, FieldRef, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+    DataType as ArrowDataType, Field, FieldRef, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
 use datafusion::arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
@@ -18,6 +19,7 @@ use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::ObjectStoreExt;
 use once_cell::sync::OnceCell;
+use sail_common::datetime::timezone::SparkTimeZone;
 use url::Url;
 
 use crate::checkpoint::{
@@ -888,6 +890,30 @@ impl DeltaSnapshot {
                 self.build_empty_files_batch()
             }
         })
+    }
+
+    fn has_ltz_timestamp_partition_column(&self) -> bool {
+        self.metadata().partition_columns().iter().any(|name| {
+            self.schema().field_with_name(name).is_ok_and(|field| {
+                matches!(field.data_type(), ArrowDataType::Timestamp(_, Some(_)))
+            })
+        })
+    }
+
+    pub fn files_batch_with_timezone(
+        &self,
+        session_tz: &SparkTimeZone,
+    ) -> DeltaResult<Cow<'_, RecordBatch>> {
+        let base = self.files_batch()?;
+        if *session_tz == SparkTimeZone::FixedOffset(0)
+            || base.num_rows() == 0
+            || !self.has_ltz_timestamp_partition_column()
+        {
+            return Ok(Cow::Borrowed(base));
+        }
+        Ok(Cow::Owned(
+            self.reparse_files_batch_partitions(base, session_tz)?,
+        ))
     }
 
     pub fn pruning_stats(&self) -> DeltaResult<SnapshotPruningStats<'_>> {

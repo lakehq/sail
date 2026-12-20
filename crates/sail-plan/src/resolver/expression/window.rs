@@ -361,6 +361,25 @@ impl PlanResolver<'_> {
             WindowFrameType::Row => WindowFrameUnits::Rows,
             WindowFrameType::Range => WindowFrameUnits::Range,
         };
+        if matches!(lower, spec::WindowFrameBoundary::UnboundedFollowing)
+            || matches!(upper, spec::WindowFrameBoundary::UnboundedPreceding)
+        {
+            return Err(PlanError::invalid(
+                "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND] Window frame bounds are invalid: UNBOUNDED FOLLOWING cannot be the lower bound and UNBOUNDED PRECEDING cannot be the upper bound.",
+            ));
+        }
+        let lower_is_special = matches!(
+            lower,
+            spec::WindowFrameBoundary::UnboundedPreceding
+                | spec::WindowFrameBoundary::UnboundedFollowing
+                | spec::WindowFrameBoundary::CurrentRow
+        );
+        let upper_is_special = matches!(
+            upper,
+            spec::WindowFrameBoundary::UnboundedPreceding
+                | spec::WindowFrameBoundary::UnboundedFollowing
+                | spec::WindowFrameBoundary::CurrentRow
+        );
         let (start, end) = match units {
             WindowFrameUnits::Rows | WindowFrameUnits::Groups => (
                 self.resolve_window_boundary_offset(lower, schema, state)
@@ -368,12 +387,18 @@ impl PlanResolver<'_> {
                 self.resolve_window_boundary_offset(upper, schema, state)
                     .await?,
             ),
-            WindowFrameUnits::Range => (
-                self.resolve_window_boundary_value(lower, order_by, schema, state)
-                    .await?,
-                self.resolve_window_boundary_value(upper, order_by, schema, state)
-                    .await?,
-            ),
+            WindowFrameUnits::Range => {
+                let start = self
+                    .resolve_window_boundary_value(lower, order_by, schema, state)
+                    .await?;
+                let end = self
+                    .resolve_window_boundary_value(upper, order_by, schema, state)
+                    .await?;
+                if !lower_is_special && !upper_is_special {
+                    validate_range_frame_bound_order(&start, &end)?;
+                }
+                (start, end)
+            }
         };
         Ok(WindowFrame::new_bounds(units, start, end))
     }
@@ -585,6 +610,88 @@ fn negate_window_bound_scalar(value: ScalarValue) -> PlanResult<ScalarValue> {
     }
 }
 
+/// Enforces Spark `SpecifiedWindowFrame.checkInputDataTypes` (`windowExpressions.scala:237-254`)
+/// on two finite `RANGE` value bounds (`lower <= upper`).
+fn validate_range_frame_bound_order(
+    start: &WindowFrameBound,
+    end: &WindowFrameBound,
+) -> PlanResult<()> {
+    let signed_bound =
+        |b: &WindowFrameBound| -> Option<(DataType, Option<i128>, Option<ScalarValue>)> {
+            match b {
+                WindowFrameBound::CurrentRow => None,
+                WindowFrameBound::Preceding(v) if v.is_null() => None,
+                WindowFrameBound::Following(v) if v.is_null() => None,
+                WindowFrameBound::Preceding(v) => Some(signed_range_scalar(v, true)),
+                WindowFrameBound::Following(v) => Some(signed_range_scalar(v, false)),
+            }
+        };
+    let (Some((dt_l, ticks_l, sv_l)), Some((dt_u, ticks_u, sv_u))) =
+        (signed_bound(start), signed_bound(end))
+    else {
+        return Ok(());
+    };
+    if dt_l != dt_u {
+        return Err(PlanError::invalid(format!(
+            "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_DIFF_TYPES] The lower bound ({dt_l}) and upper bound ({dt_u}) of a RANGE window frame must be of the same data type."
+        )));
+    }
+    let is_greater = match (ticks_l, ticks_u) {
+        (Some(l), Some(u)) => l > u,
+        _ => match (sv_l, sv_u) {
+            (Some(l), Some(u)) => l.partial_cmp(&u) == Some(Ordering::Greater),
+            _ => false,
+        },
+    };
+    if is_greater {
+        return Err(PlanError::invalid(
+            "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_WRONG_COMPARISON] The lower bound of a window frame must be less than or equal to the upper bound.",
+        ));
+    }
+    Ok(())
+}
+
+fn signed_range_scalar(
+    value: &ScalarValue,
+    negate: bool,
+) -> (DataType, Option<i128>, Option<ScalarValue>) {
+    let sign = |x: i128| if negate { -x } else { x };
+    let dt = value.data_type();
+    match value {
+        ScalarValue::DurationSecond(Some(v))
+        | ScalarValue::DurationMillisecond(Some(v))
+        | ScalarValue::DurationMicrosecond(Some(v))
+        | ScalarValue::DurationNanosecond(Some(v))
+        | ScalarValue::Int64(Some(v)) => (dt, Some(sign(i128::from(*v))), None),
+        ScalarValue::IntervalYearMonth(Some(m)) | ScalarValue::Int32(Some(m)) => {
+            (dt, Some(sign(i128::from(*m))), None)
+        }
+        ScalarValue::Int16(Some(v)) => (dt, Some(sign(i128::from(*v))), None),
+        ScalarValue::Int8(Some(v)) => (dt, Some(sign(i128::from(*v))), None),
+        ScalarValue::UInt8(Some(v)) => (dt, Some(sign(i128::from(*v))), None),
+        ScalarValue::UInt16(Some(v)) => (dt, Some(sign(i128::from(*v))), None),
+        ScalarValue::UInt32(Some(v)) => (dt, Some(sign(i128::from(*v))), None),
+        ScalarValue::UInt64(Some(v)) => (dt, Some(sign(i128::from(*v))), None),
+        ScalarValue::IntervalDayTime(Some(iv)) if iv.milliseconds == 0 => {
+            (dt, Some(sign(i128::from(iv.days))), None)
+        }
+        // Pure day-only offsets produced by `DATE` + `INT` / `INTERVAL DAY` are comparable;
+        // multi-unit `CalendarIntervalType` is unorderable in Spark (`windowExpressions.scala:280`).
+        ScalarValue::IntervalMonthDayNano(Some(mdn)) if mdn.months == 0 && mdn.nanoseconds == 0 => {
+            (dt, Some(sign(i128::from(mdn.days))), None)
+        }
+        ScalarValue::IntervalMonthDayNano(_) => (dt, None, None),
+        other => {
+            let signed = if negate {
+                negate_window_bound_scalar(other.clone()).ok()
+            } else {
+                Some(other.clone())
+            };
+            (dt, None, signed)
+        }
+    }
+}
+
 /// Returns the offset of a RANGE frame ordered by a temporal or interval key, enforcing Spark's
 /// `RANGE_FRAME_INVALID_TYPE` checks across `DATE`, `TIMESTAMP`, `TIME`, and other types.
 fn date_frame_offset(
@@ -592,10 +699,9 @@ fn date_frame_offset(
     interval: Option<spec::SparkIntervalMetadata>,
     order_by_type: &DataType,
 ) -> PlanResult<ScalarValue> {
-    const MICROS_PER_DAY: i64 = 86_400_000_000;
-    const MILLIS_PER_DAY: i64 = 86_400_000;
-    const SECONDS_PER_DAY: i64 = 86_400;
-    const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+    use sail_common::datetime::calendar::{
+        MICROS_PER_DAY, MILLIS_PER_DAY, NANOS_PER_DAY, SECONDS_PER_DAY,
+    };
     match (order_by_type, value) {
         (
             DataType::Date32 | DataType::Date64,

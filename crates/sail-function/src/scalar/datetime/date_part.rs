@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, Decimal128Builder, Int8Builder, Int32Builder, PrimitiveArray,
-    new_empty_array, new_null_array,
+    Array, ArrayRef, AsArray, Decimal128Builder, Float64Builder, Int8Builder, Int32Builder,
+    PrimitiveArray, new_empty_array, new_null_array,
 };
 use arrow::datatypes::{
     DataType, Date32Type, Date64Type, DurationMicrosecondType, DurationMillisecondType,
@@ -30,6 +31,7 @@ use datafusion_functions::datetime::date_part::DatePartFunc;
 use sail_common::datetime::calendar::{
     civil_from_days_wide, day_of_year, days_from_civil, iso_weekday_zero_monday,
 };
+use sail_common::datetime::parse::parse_date_string;
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata, YearMonthIntervalField};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
@@ -38,7 +40,10 @@ use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
 use crate::scalar::datetime::convert_tz::is_offset_stable_36h;
 use crate::scalar::datetime::date_trunc::unpack_if_encoded;
-use crate::scalar::datetime::utils::exec::{is_empty_or_any_all_null, scalar_string_value};
+use crate::scalar::datetime::timestamp::parse_unformatted_string_to_unit;
+use crate::scalar::datetime::utils::exec::{
+    StringColumnAccessor, StringMetadataCache, is_empty_or_any_all_null, scalar_string_value,
+};
 
 const MAX_DEC18: i128 = 999_999_999_999_999_999;
 const MAX_DEC21: i128 = 999_999_999_999_999_999_999;
@@ -428,6 +433,27 @@ fn extract_datetime_int32_part(local_days: i64, subday_sec: i64, part: ExtractPa
     i32::try_from(val).map_err(|_| {
         exec_datafusion_err!("[DATETIME_OVERFLOW] date_part value {val} overflows Int32")
     })
+}
+
+fn extract_dynamic_calendar_part_f64(
+    local_days: i64,
+    subday_sec: i64,
+    part: ExtractPart,
+) -> Result<f64> {
+    let val = extract_datetime_int32_part(local_days, subday_sec, part)?;
+    Ok(match part {
+        // Spark `DOW` / `DAYOFWEEK` uses `1 = Sunday .. 7 = Saturday`.
+        ExtractPart::DowZeroSun => f64::from(val + 1),
+        _ => f64::from(val),
+    })
+}
+
+fn system_now_utc_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_micros()).ok())
+        .unwrap_or(0)
 }
 
 impl DatePart {
@@ -1368,6 +1394,677 @@ impl DatePart {
             Ok(ColumnarValue::Array(out_arr))
         }
     }
+
+    fn validate_and_parse_dynamic_part(
+        &self,
+        raw_part: &str,
+        temporal_field: &Field,
+    ) -> Result<ExtractPart> {
+        let Some(part) = ExtractPart::parse(raw_part) else {
+            return exec_err!(
+                "[INVALID_EXTRACT_FIELD_TYPE] Unsupported extract field '{raw_part}'"
+            );
+        };
+        let leaf_dt = unwrap_dictionary_and_ree(temporal_field.data_type());
+        match leaf_dt {
+            DataType::Null | DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
+                Ok(part)
+            }
+            dt if dt.is_string() => Ok(part),
+            DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
+            | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => match part {
+                ExtractPart::Hour | ExtractPart::Minute | ExtractPart::Second => Ok(part),
+                ExtractPart::Epoch if !self.integer_seconds => Ok(part),
+                _ => exec_err!(
+                    "[INVALID_EXTRACT_FIELD_TYPE] Cannot extract field '{raw_part}' from TIME type {leaf_dt}"
+                ),
+            },
+            DataType::Interval(IntervalUnit::YearMonth) => {
+                let (start_f, end_f) = match self.resolve_interval_metadata(temporal_field)? {
+                    Some(SparkIntervalMetadata::YearMonth {
+                        start_field,
+                        end_field,
+                    }) => (start_field, end_field),
+                    _ => (YearMonthIntervalField::Year, YearMonthIntervalField::Month),
+                };
+                match part {
+                    ExtractPart::Year
+                        if start_f <= YearMonthIntervalField::Year
+                            && YearMonthIntervalField::Year <= end_f =>
+                    {
+                        Ok(part)
+                    }
+                    ExtractPart::Month
+                        if start_f <= YearMonthIntervalField::Month
+                            && YearMonthIntervalField::Month <= end_f =>
+                    {
+                        Ok(part)
+                    }
+                    _ => exec_err!(
+                        "[INVALID_EXTRACT_FIELD_TYPE] Cannot extract field '{raw_part}' from year-month interval ({start_f:?} TO {end_f:?})"
+                    ),
+                }
+            }
+            DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime) => {
+                let (start_f, end_f) = match self.resolve_interval_metadata(temporal_field)? {
+                    Some(SparkIntervalMetadata::DayTime {
+                        start_field,
+                        end_field,
+                    }) => (start_field, end_field),
+                    _ => (DayTimeIntervalField::Day, DayTimeIntervalField::Second),
+                };
+                let ok = match part {
+                    ExtractPart::Day => {
+                        start_f <= DayTimeIntervalField::Day && DayTimeIntervalField::Day <= end_f
+                    }
+                    ExtractPart::Hour => {
+                        start_f <= DayTimeIntervalField::Hour && DayTimeIntervalField::Hour <= end_f
+                    }
+                    ExtractPart::Minute => {
+                        start_f <= DayTimeIntervalField::Minute
+                            && DayTimeIntervalField::Minute <= end_f
+                    }
+                    ExtractPart::Second => {
+                        start_f <= DayTimeIntervalField::Second
+                            && DayTimeIntervalField::Second <= end_f
+                    }
+                    _ => false,
+                };
+                if ok {
+                    Ok(part)
+                } else {
+                    exec_err!(
+                        "[INVALID_EXTRACT_FIELD_TYPE] Cannot extract field '{raw_part}' from day-time interval ({start_f:?} TO {end_f:?})"
+                    )
+                }
+            }
+            DataType::Interval(IntervalUnit::MonthDayNano) => match part {
+                ExtractPart::Year
+                | ExtractPart::Month
+                | ExtractPart::Day
+                | ExtractPart::Hour
+                | ExtractPart::Minute
+                | ExtractPart::Second => Ok(part),
+                _ => exec_err!(
+                    "[INVALID_EXTRACT_FIELD_TYPE] Cannot extract field '{raw_part}' from CalendarInterval"
+                ),
+            },
+            other => exec_err!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `date_part` unsupported source type {other}"
+            ),
+        }
+    }
+
+    fn invoke_dynamic_float64(
+        &self,
+        first: &ColumnarValue,
+        second: &ColumnarValue,
+        temporal_field: &Field,
+        config: &ConfigOptions,
+        number_rows: usize,
+    ) -> Result<ColumnarValue> {
+        let out_dt = DataType::Float64;
+        let both_scalar = matches!(
+            (first, second),
+            (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
+        );
+        let rows = if both_scalar { 1 } else { number_rows };
+        if rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(&out_dt)));
+        }
+        if is_empty_or_any_all_null(rows, &[first, second]) {
+            return if both_scalar {
+                Ok(ColumnarValue::Scalar(ScalarValue::Float64(None)))
+            } else {
+                Ok(ColumnarValue::Array(new_null_array(&out_dt, rows)))
+            };
+        }
+
+        let part_acc = StringColumnAccessor::try_from_columnar(first, rows)?;
+        let mut part_cache = StringMetadataCache::<ExtractPart>::new(&part_acc);
+        let is_scalar_val = matches!(second, ColumnarValue::Scalar(_));
+        let val_rows = if is_scalar_val { 1 } else { rows };
+        let arr = unpack_if_encoded(&second.to_array(val_rows)?)?;
+        let mut b = Float64Builder::with_capacity(rows);
+
+        match arr.data_type() {
+            DataType::Null => {
+                for _ in 0..rows {
+                    b.append_null();
+                }
+            }
+            DataType::Date32 => {
+                let a = arr
+                    .as_primitive_opt::<Date32Type>()
+                    .ok_or_else(|| exec_datafusion_err!("expected Date32"))?;
+                let spark_tz = self.resolve_spark_tz(config)?;
+                for i in 0..rows {
+                    let v_idx = if is_scalar_val { 0 } else { i };
+                    if a.is_null(v_idx) || part_acc.value_at(i).is_none() {
+                        b.append_null();
+                        continue;
+                    }
+                    let Some(&part) = part_cache.get_or_try_parse(&part_acc, i, |raw| {
+                        self.validate_and_parse_dynamic_part(raw, temporal_field)
+                    })?
+                    else {
+                        b.append_null();
+                        continue;
+                    };
+                    let d = a.value(v_idx);
+                    let val = match part {
+                        ExtractPart::Epoch => {
+                            if let Some(us) = spark_tz.days_to_utc_micros(d) {
+                                (us as f64) / 1_000_000.0
+                            } else {
+                                f64::from(d) * 86_400.0
+                            }
+                        }
+                        ExtractPart::Hour | ExtractPart::Minute | ExtractPart::Second => {
+                            if let Some(utc_us) = spark_tz.days_to_utc_micros(d) {
+                                let off = spark_tz
+                                    .offset_secs_at_utc_ticks(utc_us, TimeUnit::Microsecond);
+                                let local_us = i128::from(utc_us) + i128::from(off) * 1_000_000;
+                                let subday_us = local_us.rem_euclid(86_400_000_000);
+                                match part {
+                                    ExtractPart::Hour => (subday_us / 3_600_000_000) as f64,
+                                    ExtractPart::Minute => ((subday_us / 60_000_000) % 60) as f64,
+                                    ExtractPart::Second if self.integer_seconds => {
+                                        ((subday_us / 1_000_000) % 60) as f64
+                                    }
+                                    ExtractPart::Second => {
+                                        (subday_us.rem_euclid(60_000_000) as f64) / 1_000_000.0
+                                    }
+                                    _ => 0.0,
+                                }
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => extract_dynamic_calendar_part_f64(i64::from(d), 0, part)?,
+                    };
+                    b.append_value(val);
+                }
+            }
+            DataType::Date64 => {
+                let a = arr
+                    .as_primitive_opt::<Date64Type>()
+                    .ok_or_else(|| exec_datafusion_err!("expected Date64"))?;
+                let spark_tz = self.resolve_spark_tz(config)?;
+                for i in 0..rows {
+                    let v_idx = if is_scalar_val { 0 } else { i };
+                    if a.is_null(v_idx) || part_acc.value_at(i).is_none() {
+                        b.append_null();
+                        continue;
+                    }
+                    let Some(&part) = part_cache.get_or_try_parse(&part_acc, i, |raw| {
+                        self.validate_and_parse_dynamic_part(raw, temporal_field)
+                    })?
+                    else {
+                        b.append_null();
+                        continue;
+                    };
+                    let ms = a.value(v_idx);
+                    let days = ms.div_euclid(86_400_000);
+                    let subday_ms = ms.rem_euclid(86_400_000);
+                    let val = match part {
+                        ExtractPart::Epoch => {
+                            if subday_ms == 0
+                                && let Ok(d32) = i32::try_from(days)
+                                && let Some(us) = spark_tz.days_to_utc_micros(d32)
+                            {
+                                (us as f64) / 1_000_000.0
+                            } else {
+                                (ms as f64) / 1_000.0
+                            }
+                        }
+                        ExtractPart::Second if !self.integer_seconds => {
+                            (ms.rem_euclid(60_000) as f64) / 1_000.0
+                        }
+                        _ => extract_dynamic_calendar_part_f64(days, subday_ms / 1_000, part)?,
+                    };
+                    b.append_value(val);
+                }
+            }
+            DataType::Timestamp(unit, tz_opt) => {
+                let spark_tz = if tz_opt.is_some() {
+                    Some(self.resolve_spark_tz(config)?)
+                } else {
+                    None
+                };
+                let mut cached_span: Option<UtcSpan> = None;
+                let mut eval_ts_row = |ticks: i64, part: ExtractPart| -> Result<f64> {
+                    if part == ExtractPart::Epoch {
+                        return Ok(match unit {
+                            TimeUnit::Second => ticks as f64,
+                            TimeUnit::Millisecond => (ticks as f64) / 1_000.0,
+                            TimeUnit::Microsecond => (ticks as f64) / 1_000_000.0,
+                            TimeUnit::Nanosecond => (ticks as f64) / 1_000_000_000.0,
+                        });
+                    }
+                    let off_secs = match spark_tz.as_ref() {
+                        None => 0,
+                        Some(tz) => {
+                            let u_us_opt = match unit {
+                                TimeUnit::Microsecond => Some(ticks),
+                                TimeUnit::Nanosecond => Some(ticks.div_euclid(1_000)),
+                                TimeUnit::Millisecond => ticks.checked_mul(1_000),
+                                TimeUnit::Second => ticks.checked_mul(1_000_000),
+                            };
+                            if let Some(u_us) = u_us_opt {
+                                let span = match cached_span {
+                                    Some(s) if s.contains(u_us) => s,
+                                    _ => {
+                                        let s = tz.utc_span_at_micros(u_us);
+                                        cached_span = Some(s);
+                                        s
+                                    }
+                                };
+                                span.offset_secs
+                            } else {
+                                tz.offset_secs_at_utc_ticks(ticks, *unit)
+                            }
+                        }
+                    };
+                    let off = i128::from(off_secs);
+                    if part == ExtractPart::Second && !self.integer_seconds {
+                        return Ok(match unit {
+                            TimeUnit::Second => (i128::from(ticks) + off).rem_euclid(60) as f64,
+                            TimeUnit::Millisecond => {
+                                ((i128::from(ticks) + off * 1_000).rem_euclid(60_000) as f64)
+                                    / 1_000.0
+                            }
+                            TimeUnit::Microsecond => {
+                                ((i128::from(ticks) + off * 1_000_000).rem_euclid(60_000_000)
+                                    as f64)
+                                    / 1_000_000.0
+                            }
+                            TimeUnit::Nanosecond => {
+                                ((i128::from(ticks) + off * 1_000_000_000)
+                                    .rem_euclid(60_000_000_000)
+                                    as f64)
+                                    / 1_000_000_000.0
+                            }
+                        });
+                    }
+                    let (local_days_i128, subday_sec_i128) = match unit {
+                        TimeUnit::Second => {
+                            let ls = i128::from(ticks) + off;
+                            (ls.div_euclid(86_400), ls.rem_euclid(86_400))
+                        }
+                        TimeUnit::Millisecond => {
+                            let lms = i128::from(ticks) + off * 1_000;
+                            (
+                                lms.div_euclid(86_400_000),
+                                lms.rem_euclid(86_400_000) / 1_000,
+                            )
+                        }
+                        TimeUnit::Microsecond => {
+                            let lus = i128::from(ticks) + off * 1_000_000;
+                            (
+                                lus.div_euclid(86_400_000_000),
+                                lus.rem_euclid(86_400_000_000) / 1_000_000,
+                            )
+                        }
+                        TimeUnit::Nanosecond => {
+                            let lns = i128::from(ticks) + off * 1_000_000_000;
+                            (
+                                lns.div_euclid(86_400_000_000_000),
+                                lns.rem_euclid(86_400_000_000_000) / 1_000_000_000,
+                            )
+                        }
+                    };
+                    let local_days = i64::try_from(local_days_i128).map_err(|_| {
+                        exec_datafusion_err!("[DATETIME_OVERFLOW] timestamp day out of range")
+                    })?;
+                    extract_dynamic_calendar_part_f64(local_days, subday_sec_i128 as i64, part)
+                };
+
+                macro_rules! loop_ts_dyn {
+                    ($ty:ty) => {{
+                        let a: &PrimitiveArray<$ty> = arr
+                            .as_primitive_opt()
+                            .ok_or_else(|| exec_datafusion_err!("expected Timestamp array"))?;
+                        for i in 0..rows {
+                            let v_idx = if is_scalar_val { 0 } else { i };
+                            if a.is_null(v_idx) || part_acc.value_at(i).is_none() {
+                                b.append_null();
+                                continue;
+                            }
+                            let Some(&part) = part_cache.get_or_try_parse(&part_acc, i, |raw| {
+                                self.validate_and_parse_dynamic_part(raw, temporal_field)
+                            })?
+                            else {
+                                b.append_null();
+                                continue;
+                            };
+                            b.append_value(eval_ts_row(a.value(v_idx), part)?);
+                        }
+                    }};
+                }
+                match unit {
+                    TimeUnit::Second => loop_ts_dyn!(TimestampSecondType),
+                    TimeUnit::Millisecond => loop_ts_dyn!(TimestampMillisecondType),
+                    TimeUnit::Microsecond => loop_ts_dyn!(TimestampMicrosecondType),
+                    TimeUnit::Nanosecond => loop_ts_dyn!(TimestampNanosecondType),
+                }
+            }
+            DataType::Time32(unit @ (TimeUnit::Second | TimeUnit::Millisecond))
+            | DataType::Time64(unit @ (TimeUnit::Microsecond | TimeUnit::Nanosecond)) => {
+                let eval_time_ticks =
+                    |ticks_i128: i128, tps: i128, part: ExtractPart| -> Result<f64> {
+                        match part {
+                            ExtractPart::Epoch => Ok((ticks_i128 as f64) / (tps as f64)),
+                            ExtractPart::Second if !self.integer_seconds => {
+                                let rem = ticks_i128.rem_euclid(60 * tps);
+                                Ok((rem as f64) / (tps as f64))
+                            }
+                            _ => {
+                                let sec = (ticks_i128.div_euclid(tps)) as i64;
+                                extract_dynamic_calendar_part_f64(0, sec, part)
+                            }
+                        }
+                    };
+                macro_rules! loop_time_dyn {
+                    ($ty:ty, $tps:expr) => {{
+                        let a = arr
+                            .as_primitive_opt::<$ty>()
+                            .ok_or_else(|| exec_datafusion_err!("expected TIME array"))?;
+                        for i in 0..rows {
+                            let v_idx = if is_scalar_val { 0 } else { i };
+                            if a.is_null(v_idx) || part_acc.value_at(i).is_none() {
+                                b.append_null();
+                                continue;
+                            }
+                            let Some(&part) = part_cache.get_or_try_parse(&part_acc, i, |raw| {
+                                self.validate_and_parse_dynamic_part(raw, temporal_field)
+                            })?
+                            else {
+                                b.append_null();
+                                continue;
+                            };
+                            b.append_value(eval_time_ticks(
+                                i128::from(a.value(v_idx)),
+                                $tps,
+                                part,
+                            )?);
+                        }
+                    }};
+                }
+                match (arr.data_type(), unit) {
+                    (DataType::Time32(_), TimeUnit::Second) => {
+                        loop_time_dyn!(Time32SecondType, 1_i128)
+                    }
+                    (DataType::Time32(_), TimeUnit::Millisecond) => {
+                        loop_time_dyn!(Time32MillisecondType, 1_000_i128)
+                    }
+                    (DataType::Time64(_), TimeUnit::Microsecond) => {
+                        loop_time_dyn!(Time64MicrosecondType, 1_000_000_i128)
+                    }
+                    (DataType::Time64(_), TimeUnit::Nanosecond) => {
+                        loop_time_dyn!(Time64NanosecondType, 1_000_000_000_i128)
+                    }
+                    other => return exec_err!("unsupported TIME type {other:?}"),
+                }
+            }
+            DataType::Interval(IntervalUnit::YearMonth) => {
+                let a = arr
+                    .as_primitive_opt::<IntervalYearMonthType>()
+                    .ok_or_else(|| exec_datafusion_err!("expected Interval(YearMonth)"))?;
+                for i in 0..rows {
+                    let v_idx = if is_scalar_val { 0 } else { i };
+                    if a.is_null(v_idx) || part_acc.value_at(i).is_none() {
+                        b.append_null();
+                        continue;
+                    }
+                    let Some(&part) = part_cache.get_or_try_parse(&part_acc, i, |raw| {
+                        self.validate_and_parse_dynamic_part(raw, temporal_field)
+                    })?
+                    else {
+                        b.append_null();
+                        continue;
+                    };
+                    let months = a.value(v_idx);
+                    let val = match part {
+                        ExtractPart::Year => f64::from(months / 12),
+                        ExtractPart::Month => f64::from(months % 12),
+                        _ => return exec_err!("unsupported field {part:?} on YearMonth interval"),
+                    };
+                    b.append_value(val);
+                }
+            }
+            DataType::Duration(unit) => {
+                let (ticks_per_day, ticks_per_hour, ticks_per_min, ticks_per_sec) = match unit {
+                    TimeUnit::Second => (86_400_i64, 3_600_i64, 60_i64, 1_i64),
+                    TimeUnit::Millisecond => (86_400_000, 3_600_000, 60_000, 1_000),
+                    TimeUnit::Microsecond => (86_400_000_000, 3_600_000_000, 60_000_000, 1_000_000),
+                    TimeUnit::Nanosecond => (
+                        86_400_000_000_000,
+                        3_600_000_000_000,
+                        60_000_000_000,
+                        1_000_000_000,
+                    ),
+                };
+                macro_rules! loop_dur_dyn {
+                    ($ty:ty) => {{
+                        let a = arr
+                            .as_primitive_opt::<$ty>()
+                            .ok_or_else(|| exec_datafusion_err!("expected Duration array"))?;
+                        for i in 0..rows {
+                            let v_idx = if is_scalar_val { 0 } else { i };
+                            if a.is_null(v_idx) || part_acc.value_at(i).is_none() {
+                                b.append_null();
+                                continue;
+                            }
+                            let Some(&part) = part_cache.get_or_try_parse(&part_acc, i, |raw| {
+                                self.validate_and_parse_dynamic_part(raw, temporal_field)
+                            })?
+                            else {
+                                b.append_null();
+                                continue;
+                            };
+                            let v = a.value(v_idx);
+                            let val = match part {
+                                ExtractPart::Day => {
+                                    let days = i32::try_from(v / ticks_per_day)
+                                        .map_err(|_| interval_overflow_err("DAY"))?;
+                                    f64::from(days)
+                                }
+                                ExtractPart::Hour => {
+                                    f64::from(((v % ticks_per_day) / ticks_per_hour) as i32)
+                                }
+                                ExtractPart::Minute => {
+                                    f64::from(((v % ticks_per_hour) / ticks_per_min) as i32)
+                                }
+                                ExtractPart::Second if self.integer_seconds => {
+                                    f64::from(((v % ticks_per_min) / ticks_per_sec) as i32)
+                                }
+                                ExtractPart::Second => {
+                                    ((v % ticks_per_min) as f64) / (ticks_per_sec as f64)
+                                }
+                                _ => {
+                                    return exec_err!(
+                                        "unsupported field {part:?} on Duration({unit:?})"
+                                    );
+                                }
+                            };
+                            b.append_value(val);
+                        }
+                    }};
+                }
+                match unit {
+                    TimeUnit::Second => loop_dur_dyn!(DurationSecondType),
+                    TimeUnit::Millisecond => loop_dur_dyn!(DurationMillisecondType),
+                    TimeUnit::Microsecond => loop_dur_dyn!(DurationMicrosecondType),
+                    TimeUnit::Nanosecond => loop_dur_dyn!(DurationNanosecondType),
+                }
+            }
+            DataType::Interval(IntervalUnit::DayTime) => {
+                let a = arr
+                    .as_primitive_opt::<IntervalDayTimeType>()
+                    .ok_or_else(|| exec_datafusion_err!("expected Interval(DayTime)"))?;
+                for i in 0..rows {
+                    let v_idx = if is_scalar_val { 0 } else { i };
+                    if a.is_null(v_idx) || part_acc.value_at(i).is_none() {
+                        b.append_null();
+                        continue;
+                    }
+                    let Some(&part) = part_cache.get_or_try_parse(&part_acc, i, |raw| {
+                        self.validate_and_parse_dynamic_part(raw, temporal_field)
+                    })?
+                    else {
+                        b.append_null();
+                        continue;
+                    };
+                    let v = a.value(v_idx);
+                    let val = match part {
+                        ExtractPart::Day => {
+                            let days = v
+                                .days
+                                .checked_add(v.milliseconds / 86_400_000)
+                                .ok_or_else(|| interval_overflow_err("DAY"))?;
+                            f64::from(days)
+                        }
+                        ExtractPart::Hour => f64::from((v.milliseconds % 86_400_000) / 3_600_000),
+                        ExtractPart::Minute => f64::from((v.milliseconds % 3_600_000) / 60_000),
+                        ExtractPart::Second if self.integer_seconds => {
+                            f64::from((v.milliseconds % 60_000) / 1_000)
+                        }
+                        ExtractPart::Second => f64::from(v.milliseconds % 60_000) / 1_000.0,
+                        _ => return exec_err!("unsupported field {part:?} on Interval(DayTime)"),
+                    };
+                    b.append_value(val);
+                }
+            }
+            DataType::Interval(IntervalUnit::MonthDayNano) => {
+                let a = arr
+                    .as_primitive_opt::<IntervalMonthDayNanoType>()
+                    .ok_or_else(|| exec_datafusion_err!("expected Interval(MonthDayNano)"))?;
+                for i in 0..rows {
+                    let v_idx = if is_scalar_val { 0 } else { i };
+                    if a.is_null(v_idx) || part_acc.value_at(i).is_none() {
+                        b.append_null();
+                        continue;
+                    }
+                    let Some(&part) = part_cache.get_or_try_parse(&part_acc, i, |raw| {
+                        self.validate_and_parse_dynamic_part(raw, temporal_field)
+                    })?
+                    else {
+                        b.append_null();
+                        continue;
+                    };
+                    let v = a.value(v_idx);
+                    let val = match part {
+                        ExtractPart::Year => f64::from(v.months / 12),
+                        ExtractPart::Month => f64::from(v.months % 12),
+                        ExtractPart::Day => {
+                            let days_in_ns = (v.nanoseconds / 86_400_000_000_000) as i32;
+                            let days = v
+                                .days
+                                .checked_add(days_in_ns)
+                                .ok_or_else(|| interval_overflow_err("DAY"))?;
+                            f64::from(days)
+                        }
+                        ExtractPart::Hour => f64::from(
+                            ((v.nanoseconds % 86_400_000_000_000) / 3_600_000_000_000) as i32,
+                        ),
+                        ExtractPart::Minute => {
+                            f64::from(((v.nanoseconds % 3_600_000_000_000) / 60_000_000_000) as i32)
+                        }
+                        ExtractPart::Second if self.integer_seconds => {
+                            f64::from(((v.nanoseconds % 60_000_000_000) / 1_000_000_000) as i32)
+                        }
+                        ExtractPart::Second => {
+                            (((v.nanoseconds % 60_000_000_000) / 1_000) as f64) / 1_000_000.0
+                        }
+                        _ => return exec_err!("unsupported field {part:?} on CalendarInterval"),
+                    };
+                    b.append_value(val);
+                }
+            }
+            dt if dt.is_string() => {
+                let str_acc = StringColumnAccessor::try_from_array(&arr)?;
+                let spark_tz = self.resolve_spark_tz(config)?;
+                let now_utc_micros = system_now_utc_micros();
+                for i in 0..rows {
+                    let v_idx = if is_scalar_val { 0 } else { i };
+                    let Some(s) = str_acc.value_at(v_idx) else {
+                        b.append_null();
+                        continue;
+                    };
+                    if part_acc.value_at(i).is_none() {
+                        b.append_null();
+                        continue;
+                    }
+                    let Some(&part) = part_cache.get_or_try_parse(&part_acc, i, |raw| {
+                        self.validate_and_parse_dynamic_part(raw, temporal_field)
+                    })?
+                    else {
+                        b.append_null();
+                        continue;
+                    };
+                    let val = match part {
+                        ExtractPart::Hour
+                        | ExtractPart::Minute
+                        | ExtractPart::Second
+                        | ExtractPart::Epoch => {
+                            let utc_us = parse_unformatted_string_to_unit(
+                                s,
+                                true,
+                                &spark_tz,
+                                TimeUnit::Microsecond,
+                                None,
+                                now_utc_micros,
+                                false,
+                            )?;
+                            if part == ExtractPart::Epoch {
+                                (utc_us as f64) / 1_000_000.0
+                            } else {
+                                let off = spark_tz
+                                    .offset_secs_at_utc_ticks(utc_us, TimeUnit::Microsecond);
+                                let local_us = i128::from(utc_us) + i128::from(off) * 1_000_000;
+                                let subday_us = local_us.rem_euclid(86_400_000_000);
+                                match part {
+                                    ExtractPart::Hour => (subday_us / 3_600_000_000) as f64,
+                                    ExtractPart::Minute => ((subday_us / 60_000_000) % 60) as f64,
+                                    ExtractPart::Second if self.integer_seconds => {
+                                        ((subday_us / 1_000_000) % 60) as f64
+                                    }
+                                    ExtractPart::Second => {
+                                        (subday_us.rem_euclid(60_000_000) as f64) / 1_000_000.0
+                                    }
+                                    _ => 0.0,
+                                }
+                            }
+                        }
+                        _ => {
+                            let Some(days) = parse_date_string(s) else {
+                                let sql_val = s.replace('\\', "\\\\").replace('\'', "\\'");
+                                return exec_err!(
+                                    "[CAST_INVALID_INPUT] The value '{sql_val}' of the type \"STRING\" cannot be cast to \"DATE\" because it is malformed."
+                                );
+                            };
+                            extract_dynamic_calendar_part_f64(i64::from(days), 0, part)?
+                        }
+                    };
+                    b.append_value(val);
+                }
+            }
+            other => {
+                return exec_err!("Spark `date_part` unsupported source type {other}");
+            }
+        }
+
+        let built: ArrayRef = Arc::new(b.finish());
+        if both_scalar {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                built.as_ref(),
+                0,
+            )?))
+        } else {
+            Ok(ColumnarValue::Array(built))
+        }
+    }
 }
 
 impl ScalarUDFImpl for DatePart {
@@ -1401,6 +2098,7 @@ impl ScalarUDFImpl for DatePart {
             | DataType::Duration(_)
             | DataType::Interval(_)
             | DataType::Null => val_dt.clone(),
+            dt if dt.is_string() => val_dt.clone(),
             _ => {
                 return plan_err!(
                     "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `date_part` source must be DATE, TIMESTAMP, TIME, or INTERVAL, got {val_dt}"
@@ -1419,10 +2117,11 @@ impl ScalarUDFImpl for DatePart {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let [field_opt, _] = take_function_args(self.name(), args.scalar_arguments)?;
         let [part_field, temporal_field] = take_function_args(self.name(), args.arg_fields)?;
-        let temporal_nullable = temporal_field.is_nullable()
+        let leaf_dt = unwrap_dictionary_and_ree(temporal_field.data_type());
+        let input_nullable = temporal_field.is_nullable()
             || temporal_field.data_type().is_null()
-            || unpacked_values_nullable(temporal_field.data_type())
-            || part_field.is_nullable()
+            || unpacked_values_nullable(temporal_field.data_type());
+        let part_nullable = part_field.is_nullable()
             || part_field.data_type().is_null()
             || unpacked_values_nullable(part_field.data_type());
 
@@ -1436,14 +2135,32 @@ impl ScalarUDFImpl for DatePart {
             }
             if let Some(raw_part) = scalar_string_value(sv)? {
                 let dt = self.return_type_for_part(raw_part, temporal_field.as_ref())?;
-                return Ok(Arc::new(Field::new(self.name(), dt, temporal_nullable)));
+                return Ok(Arc::new(Field::new(self.name(), dt, input_nullable)));
             }
         }
 
-        let field = self.inner.return_field_from_args(args)?;
-        Ok(Arc::new(
-            field.as_ref().clone().with_nullable(temporal_nullable),
-        ))
+        match leaf_dt {
+            DataType::Null
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+            | DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
+            | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
+            | DataType::Duration(_)
+            | DataType::Interval(_) => {}
+            dt if dt.is_string() => {}
+            other => {
+                return plan_err!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `date_part` unsupported source type {other}"
+                );
+            }
+        }
+        let out_dt = DataType::Float64;
+        Ok(Arc::new(Field::new(
+            self.name(),
+            out_dt,
+            input_nullable || part_nullable,
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -1453,62 +2170,62 @@ impl ScalarUDFImpl for DatePart {
                 args.args.len()
             );
         };
+        let [_, temporal_field] = args.arg_fields.as_slice() else {
+            return exec_err!(
+                "Spark `date_part` requires 2 argument fields, got {}",
+                args.arg_fields.len()
+            );
+        };
 
-        if let ColumnarValue::Scalar(sv) = first {
-            if sv.is_null() {
-                let ret_dt = args.return_field.data_type().clone();
-                return if matches!(second, ColumnarValue::Scalar(_)) {
-                    Ok(ColumnarValue::Scalar(ScalarValue::try_from(&ret_dt)?))
-                } else if args.number_rows == 0 {
-                    Ok(ColumnarValue::Array(new_empty_array(&ret_dt)))
-                } else {
-                    Ok(ColumnarValue::Array(new_null_array(
-                        &ret_dt,
+        if matches!(args.return_field.data_type(), DataType::Float64) {
+            return self.invoke_dynamic_float64(
+                first,
+                second,
+                temporal_field.as_ref(),
+                &args.config_options,
+                args.number_rows,
+            );
+        }
+
+        if let ColumnarValue::Scalar(sv) = first
+            && let Some(raw_part) = scalar_string_value(sv)?
+        {
+            let Some(part) = ExtractPart::parse(raw_part) else {
+                return exec_err!(
+                    "[INVALID_EXTRACT_FIELD_TYPE] Unsupported extract field '{raw_part}'"
+                );
+            };
+            match part {
+                ExtractPart::Epoch if !self.integer_seconds => {
+                    let (p, s) = epoch_decimal_type(&second.data_type());
+                    return self.invoke_epoch(second, p, s, &args.config_options, args.number_rows);
+                }
+                ExtractPart::Second if !self.integer_seconds => {
+                    let (p, s) = seconds_decimal_type(&second.data_type());
+                    return self.invoke_decimal_seconds(
+                        second,
+                        p,
+                        s,
+                        &args.config_options,
                         args.number_rows,
-                    )))
-                };
-            }
-            if let Some(raw_part) = scalar_string_value(sv)? {
-                let Some(part) = ExtractPart::parse(raw_part) else {
-                    return exec_err!(
-                        "[INVALID_EXTRACT_FIELD_TYPE] Unsupported extract field '{raw_part}'"
                     );
-                };
-                match part {
-                    ExtractPart::Epoch if !self.integer_seconds => {
-                        let (p, s) = epoch_decimal_type(&second.data_type());
-                        return self.invoke_epoch(
-                            second,
-                            p,
-                            s,
-                            &args.config_options,
-                            args.number_rows,
-                        );
-                    }
-                    ExtractPart::Second if !self.integer_seconds => {
-                        let (p, s) = seconds_decimal_type(&second.data_type());
-                        return self.invoke_decimal_seconds(
-                            second,
-                            p,
-                            s,
-                            &args.config_options,
-                            args.number_rows,
-                        );
-                    }
-                    _ => {
-                        return self.invoke_integer_or_tinyint_part(
-                            part,
-                            second,
-                            args.return_field.data_type(),
-                            &args.config_options,
-                            args.number_rows,
-                        );
-                    }
+                }
+                _ => {
+                    return self.invoke_integer_or_tinyint_part(
+                        part,
+                        second,
+                        args.return_field.data_type(),
+                        &args.config_options,
+                        args.number_rows,
+                    );
                 }
             }
         }
 
-        self.inner.invoke_with_args(args)
+        exec_err!(
+            "Spark `date_part` expected Float64 return type for dynamic field, got {}",
+            args.return_field.data_type()
+        )
     }
 
     fn preimage(

@@ -9,8 +9,10 @@ use chrono::Utc;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::catalog::Session;
 use datafusion::common::{Result, internal_err, plan_err};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
 use super::{optimize, optional_bool, optional_string, vacuum};
 use crate::deletion_vector::resolve_dv_absolute_path;
@@ -217,6 +219,7 @@ struct Downgrade {
     snapshot: Arc<DeltaSnapshot>,
     log: LogStoreRef,
     user_metadata: Option<String>,
+    session_timezone: SparkTimeZone,
 }
 
 impl Downgrade {
@@ -231,6 +234,7 @@ impl Downgrade {
         CommitBuilder::from(
             crate::transaction::CommitProperties::default()
                 .with_user_metadata(self.user_metadata.clone())
+                .with_session_timezone(self.session_timezone)
                 .without_checkpoint()
                 .with_max_retries(0),
         )
@@ -565,6 +569,7 @@ pub(super) async fn execute(
         snapshot,
         log,
         user_metadata,
+        session_timezone: session_spark_time_zone(session.config_options()),
     };
     async {
         let changed = downgrade.prepare(&drop, actions).await?;

@@ -28,6 +28,9 @@ use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
     FunctionContextInput, ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput,
 };
+use crate::resolver::expression::cast::{
+    spark_legacy_string_to_int64_expr, spark_trim_control_and_whitespace,
+};
 
 fn is_numeric_or_decimal(dt: &DataType) -> bool {
     dt.is_numeric()
@@ -322,9 +325,8 @@ fn timestamp_with_try(
     let is_ltz = !timestamp_ntz;
     let fn_name = match (is_try, timestamp_ntz) {
         (false, false) => "to_timestamp",
-        (true, false) => "try_to_timestamp",
         (false, true) => "to_timestamp_ntz",
-        (true, true) => "try_to_timestamp_ntz",
+        (true, _) => "try_to_timestamp",
     };
     let ansi_mode = input.function_context.plan_config.ansi_mode;
     let session_timezone = Arc::clone(&input.function_context.plan_config.session_timezone);
@@ -462,7 +464,18 @@ fn from_unixtime(input: ScalarFunctionInput) -> PlanResult<Expr> {
         let raw = unwrap_dictionary_and_ree(dt);
         if raw.is_null() {
             sec
-        } else if is_numeric_or_decimal(raw) || raw.is_string() {
+        } else if raw.is_string() {
+            let unpacked = if dt == raw {
+                sec
+            } else {
+                cast(sec, DataType::Utf8)
+            };
+            if ansi_mode {
+                cast(spark_trim_control_and_whitespace(unpacked), DataType::Int64)
+            } else {
+                spark_legacy_string_to_int64_expr(unpacked)?
+            }
+        } else if is_numeric_or_decimal(raw) {
             let unpacked = if dt == raw {
                 sec
             } else {

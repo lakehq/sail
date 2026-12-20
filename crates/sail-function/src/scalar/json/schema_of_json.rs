@@ -96,13 +96,10 @@ impl ScalarUDFImpl for SchemaOfJson {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         validation::validate_literal_args(self.name(), &args.args)?;
-        let session_timezone = Arc::clone(&self.session_timezone);
         let timestamp_ntz = self.timestamp_ntz;
         let hints = vec![Hint::AcceptsSingular, Hint::AcceptsSingular];
         make_scalar_function(
-            move |inner_args| {
-                schema_of_json_inner(inner_args, session_timezone.as_ref(), timestamp_ntz)
-            },
+            move |inner_args| schema_of_json_inner(inner_args, timestamp_ntz),
             hints,
         )(&args.args)
     }
@@ -112,11 +109,7 @@ impl ScalarUDFImpl for SchemaOfJson {
     }
 }
 
-fn schema_of_json_inner(
-    args: &[ArrayRef],
-    session_timezone: &str,
-    timestamp_ntz: bool,
-) -> Result<ArrayRef> {
+fn schema_of_json_inner(args: &[ArrayRef], timestamp_ntz: bool) -> Result<ArrayRef> {
     validation::validate_args_len(SchemaOfJson::SCHEMA_OF_JSON_NAME, args)?;
     let Some(first_arg) = args.first() else {
         return Err(DataFusionError::Execution(
@@ -127,9 +120,9 @@ fn schema_of_json_inner(
     let options = if let Some(arg) = args.get(1) {
         let unpacked = unpack_if_encoded(arg)?;
         let map_array = downcast_arg!(&unpacked, MapArray);
-        SchemaOfJsonOptions::from_map(map_array, session_timezone, timestamp_ntz)?
+        SchemaOfJsonOptions::from_map(map_array, timestamp_ntz)?
     } else {
-        SchemaOfJsonOptions::try_default(session_timezone, timestamp_ntz)?
+        SchemaOfJsonOptions::try_default(timestamp_ntz)
     };
     let type_ddl = if rows.len() == 0 {
         return Err(DataFusionError::Execution(
@@ -612,10 +605,8 @@ struct SchemaOfJsonOptions {
 }
 
 impl SchemaOfJsonOptions {
-    fn try_default(session_timezone: &str, timestamp_ntz: bool) -> Result<Self> {
-        let timezone =
-            SparkTimeZone::parse(session_timezone).map_err(|e| exec_datafusion_err!("{e}"))?;
-        Ok(SchemaOfJsonOptions {
+    fn try_default(timestamp_ntz: bool) -> Self {
+        SchemaOfJsonOptions {
             mode: ModeOptions::default(),
             allow_unquoted_field_names: false,
             allow_single_quotes: true,
@@ -626,13 +617,13 @@ impl SchemaOfJsonOptions {
             infer_timestamp: false,
             timestamp_format: None,
             timestamp_ntz_format: None,
-            timezone,
+            timezone: SparkTimeZone::FixedOffset(0),
             timestamp_ntz,
-        })
+        }
     }
 
-    fn from_map(map_array: &MapArray, session_timezone: &str, timestamp_ntz: bool) -> Result<Self> {
-        let mut self_opts = Self::try_default(session_timezone, timestamp_ntz)?;
+    fn from_map(map_array: &MapArray, timestamp_ntz: bool) -> Result<Self> {
+        let mut self_opts = Self::try_default(timestamp_ntz);
         let Some(entries) = extract_map_row0_entries(map_array)? else {
             return plan_err!("schema_of_json options must not be null");
         };

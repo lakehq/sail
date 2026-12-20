@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion_expr::expr::Expr;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, lit};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::field_spark_interval_metadata_raw;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::date_arithmetic::{DayName, MonthName, WeekOfYear};
 use sail_function::scalar::datetime::date_part::DatePart;
@@ -17,6 +18,7 @@ use sail_function::scalar::datetime::time_trunc::TimeTrunc;
 use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::datetime::trunc_date::TruncDate;
 use sail_function::scalar::datetime::year::Year;
+use sail_function::scalar::variant::variant_get::VariantGet;
 use sail_python_udf::udf::expr_contains_python_udf;
 
 use super::{calendar_date_argument, session_timestamp};
@@ -114,6 +116,8 @@ fn date_part_argument(
         session_timestamp(value, context)?
     } else if part.is_some() && raw.is_string() {
         calendar_date_argument(value, context)?
+    } else if part.is_none() && raw.is_string() {
+        session_timestamp(value, context)?
     } else {
         value
     };
@@ -193,21 +197,58 @@ fn date_trunc(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let (part, timestamp) = input.arguments.two()?;
     let context = &input.function_context;
     let session_tz = Arc::clone(&context.plan_config.session_timezone);
-    let dt = timestamp.get_type(context.schema)?;
-    let raw = unwrap_dictionary_and_ree(&dt);
-    let timestamp = match raw {
-        // Preserve all 4 `TimeUnit`s (`Second | Millisecond | Microsecond | Nanosecond`) so wide
-        // `Timestamp(Second | Millisecond)` beyond `±294,247` years never overflows `Microsecond`.
-        DataType::Timestamp(_, Some(_)) => timestamp,
-        DataType::Timestamp(_, None) => {
-            let unpacked = if &dt == raw {
-                timestamp
-            } else {
-                cast(timestamp, raw.clone())
-            };
-            cast_timestamp_ntz_to_ltz(unpacked, &session_tz, false)
+    let (_, part_field) = part.to_field(context.schema)?;
+    let part = if is_variant_storage_field(part_field.as_ref()) {
+        ScalarUDF::from(VariantGet::new(false, Arc::clone(&session_tz))).call(vec![
+            part,
+            lit("$"),
+            lit("string"),
+        ])
+    } else {
+        let part_dt = part_field.data_type();
+        let part_raw = unwrap_dictionary_and_ree(part_dt);
+        if !part_raw.is_string() && !part_raw.is_null() {
+            return Err(PlanError::AnalysisError(format!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `date_trunc` due to data type mismatch: parameter 1 requires the \"STRING\" type, however got \"{part_dt}\"."
+            )));
         }
-        _ => session_timestamp(timestamp, context)?,
+        part
+    };
+
+    let (_, ts_field) = timestamp.to_field(context.schema)?;
+    let timestamp = if is_variant_storage_field(ts_field.as_ref()) {
+        ScalarUDF::from(VariantGet::new(false, Arc::clone(&session_tz))).call(vec![
+            timestamp,
+            lit("$"),
+            lit("timestamp"),
+        ])
+    } else {
+        let dt = ts_field.data_type();
+        let raw = unwrap_dictionary_and_ree(dt);
+        match raw {
+            // Preserve all 4 `TimeUnit`s (`Second | Millisecond | Microsecond | Nanosecond`) so wide
+            // `Timestamp(Second | Millisecond)` beyond `±294,247` years never overflows `Microsecond`.
+            DataType::Timestamp(_, Some(_)) => timestamp,
+            DataType::Timestamp(_, None) => {
+                let unpacked = if dt == raw {
+                    timestamp
+                } else {
+                    cast(timestamp, raw.clone())
+                };
+                cast_timestamp_ntz_to_ltz(unpacked, &session_tz, false)
+            }
+            DataType::Date32 | DataType::Date64 => session_timestamp(timestamp, context)?,
+            DataType::Null => cast(
+                timestamp,
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+            ),
+            ty if ty.is_string() => session_timestamp(timestamp, context)?,
+            _ => {
+                return Err(PlanError::AnalysisError(format!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `date_trunc` due to data type mismatch: parameter 2 requires the \"TIMESTAMP\" type, however got \"{dt}\"."
+                )));
+            }
+        }
     };
     Ok(
         ScalarUDF::from(DateTrunc::new().with_timezone(Some(session_tz)))

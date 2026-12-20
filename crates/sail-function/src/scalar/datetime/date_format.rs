@@ -17,7 +17,7 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use sail_common::datetime::calendar::{MILLIS_PER_SECOND, NANOS_PER_SECOND};
-use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -160,6 +160,7 @@ impl ScalarUDFImpl for DateFormat {
             DataType::Timestamp(unit, Some(_)) => {
                 let zone =
                     SparkTimeZone::parse(raw_tz_id).map_err(|e| exec_datafusion_err!("{e}"))?;
+                let mut cached_span: Option<UtcSpan> = None;
                 match unit {
                     TimeUnit::Second => {
                         let arr = val_array
@@ -172,11 +173,12 @@ impl ScalarUDFImpl for DateFormat {
                             &mut builder,
                             DateTimeFormat::for_formatting,
                             |ticks| {
-                                WideDateTimeFormatInput::from_utc_ticks(
+                                WideDateTimeFormatInput::from_utc_ticks_with_span(
                                     ticks,
                                     TimeUnit::Second,
                                     zone,
                                     raw_tz_id,
+                                    &mut cached_span,
                                 )
                             },
                         )?;
@@ -194,11 +196,12 @@ impl ScalarUDFImpl for DateFormat {
                             &mut builder,
                             DateTimeFormat::for_formatting,
                             |ticks| {
-                                WideDateTimeFormatInput::from_utc_ticks(
+                                WideDateTimeFormatInput::from_utc_ticks_with_span(
                                     ticks,
                                     TimeUnit::Millisecond,
                                     zone,
                                     raw_tz_id,
+                                    &mut cached_span,
                                 )
                             },
                         )?;
@@ -216,11 +219,12 @@ impl ScalarUDFImpl for DateFormat {
                             &mut builder,
                             DateTimeFormat::for_formatting,
                             |ticks| {
-                                WideDateTimeFormatInput::from_utc_ticks(
+                                WideDateTimeFormatInput::from_utc_ticks_with_span(
                                     ticks,
                                     TimeUnit::Microsecond,
                                     zone,
                                     raw_tz_id,
+                                    &mut cached_span,
                                 )
                             },
                         )?;
@@ -238,11 +242,12 @@ impl ScalarUDFImpl for DateFormat {
                             &mut builder,
                             DateTimeFormat::for_formatting,
                             |ticks| {
-                                WideDateTimeFormatInput::from_utc_ticks(
+                                WideDateTimeFormatInput::from_utc_ticks_with_span(
                                     ticks,
                                     TimeUnit::Nanosecond,
                                     zone,
                                     raw_tz_id,
+                                    &mut cached_span,
                                 )
                             },
                         )?;

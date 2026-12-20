@@ -4,8 +4,7 @@
 
 use std::borrow::Cow;
 
-use crate::datetime::calendar::{date32_from_civil, days_from_civil};
-use crate::datetime::timezone::SparkTimeZone;
+use crate::datetime::calendar::date32_from_civil;
 
 /// The parsed pieces of a Spark ISO timestamp string: nine integer segments
 /// (`year, month, day, hour, minute, second, microseconds`, and two spare zone
@@ -409,30 +408,4 @@ pub fn extract_trailing_tz(value: &str) -> Option<(&str, &str)> {
     }
     let tz = rest.get(blank_len..)?;
     Some((word, tz))
-}
-
-/// Returns whether `value` parses as a valid Spark timestamp string (including date, time,
-/// and any embedded timezone suffix).
-pub fn is_timestamp_string(value: &str) -> bool {
-    let Some((parsed, _)) = parse_timestamp_string_nanos(value) else {
-        return false;
-    };
-    if let Some(tz) = parsed.timezone.as_deref()
-        && SparkTimeZone::parse_embedded(tz).is_err()
-    {
-        return false;
-    }
-    let [year, raw_month, raw_day, hour, minute, second, ..] = parsed.segments;
-    if !parsed.just_time {
-        let Ok(month) = u8::try_from(raw_month) else {
-            return false;
-        };
-        let Ok(day) = u8::try_from(raw_day) else {
-            return false;
-        };
-        if days_from_civil(year, month, day).is_none() {
-            return false;
-        }
-    }
-    (0..24).contains(&hour) && (0..60).contains(&minute) && (0..60).contains(&second)
 }

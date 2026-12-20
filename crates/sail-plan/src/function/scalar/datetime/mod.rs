@@ -8,11 +8,9 @@ use datafusion_expr::{ExprSchemable, ScalarUDF, cast};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::{
-    TimestampUnitDownscale, cast_timestamp_ntz_to_ltz,
-};
+use sail_logical_plan::session_timestamp::{cast_timestamp_tz_and_unit, rescale_timestamp_expr};
 
-use crate::error::PlanResult;
+use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction};
 
 mod arithmetic_window;
@@ -39,20 +37,19 @@ pub(super) fn session_timestamp(value: Expr, context: &FunctionContextInput) -> 
             } else {
                 cast(value, raw.clone())
             };
-            match unit {
-                TimeUnit::Microsecond => Ok(cast(
+            if *unit == TimeUnit::Microsecond {
+                Ok(cast(
                     unpacked,
                     DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-                )),
-                TimeUnit::Second | TimeUnit::Millisecond => Ok(cast(
+                ))
+            } else {
+                Ok(rescale_timestamp_expr(
                     unpacked,
-                    DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-                )),
-                TimeUnit::Nanosecond => Ok(ScalarUDF::from(TimestampUnitDownscale::new(
+                    *unit,
                     TimeUnit::Microsecond,
                     true,
+                    false,
                 ))
-                .call(vec![unpacked])),
             }
         }
         DataType::Timestamp(unit, None) => {
@@ -61,32 +58,30 @@ pub(super) fn session_timestamp(value: Expr, context: &FunctionContextInput) -> 
             } else {
                 cast(value, raw.clone())
             };
-            let ltz = cast_timestamp_ntz_to_ltz(unpacked, zone, false);
-            match unit {
-                TimeUnit::Microsecond => Ok(ltz),
-                TimeUnit::Second | TimeUnit::Millisecond => Ok(cast(
-                    ltz,
-                    DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-                )),
-                TimeUnit::Nanosecond => Ok(ScalarUDF::from(TimestampUnitDownscale::new(
-                    TimeUnit::Microsecond,
-                    true,
-                ))
-                .call(vec![ltz])),
-            }
+            Ok(cast_timestamp_tz_and_unit(
+                unpacked,
+                *unit,
+                TimeUnit::Microsecond,
+                true,
+                zone,
+                false,
+            ))
         }
         DataType::Date32 | DataType::Date64 => Ok(ScalarUDF::from(
             Timestamp::try_new(Some(Arc::clone(zone)), ansi_mode, false)?.with_is_ltz(true),
         )
         .call(vec![value])),
+        DataType::Null => Ok(cast(
+            value,
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+        )),
         ty if ty.is_string() => Ok(ScalarUDF::from(
             Timestamp::try_new(Some(Arc::clone(zone)), ansi_mode, false)?.with_is_ltz(true),
         )
         .call(vec![value])),
-        _ => Ok(cast(
-            value,
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-        )),
+        _ => Err(PlanError::AnalysisError(format!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] expected TIMESTAMP, DATE, or STRING input, got {dt}"
+        ))),
     }
 }
 

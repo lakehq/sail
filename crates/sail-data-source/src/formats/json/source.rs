@@ -37,7 +37,9 @@ use tokio_stream::wrappers::ReceiverStream;
 
 pub(crate) const SAIL_JSON_TEMPORAL_METADATA_KEY: &str = "sail.json.temporal";
 pub(crate) const SAIL_JSON_TEMPORAL_LTZ: &str = "ltz";
+pub(crate) const SAIL_JSON_TEMPORAL_LTZ_STRICT: &str = "ltz_strict";
 pub(crate) const SAIL_JSON_TEMPORAL_STRING: &str = "str";
+pub(crate) const SAIL_JSON_TEMPORAL_STRING_STRICT: &str = "str_strict";
 
 pub(crate) fn json_temporal_ltz_fields() -> Fields {
     Fields::from(vec![
@@ -51,11 +53,13 @@ pub(crate) fn json_temporal_ltz_data_type() -> DataType {
 }
 
 pub(crate) fn is_json_temporal_ltz_field(field: &Field) -> bool {
-    field
-        .metadata()
-        .get(SAIL_JSON_TEMPORAL_METADATA_KEY)
-        .map(String::as_str)
-        == Some(SAIL_JSON_TEMPORAL_LTZ)
+    matches!(
+        field
+            .metadata()
+            .get(SAIL_JSON_TEMPORAL_METADATA_KEY)
+            .map(String::as_str),
+        Some(SAIL_JSON_TEMPORAL_LTZ | SAIL_JSON_TEMPORAL_LTZ_STRICT)
+    )
 }
 
 #[derive(Debug)]
@@ -75,8 +79,18 @@ impl DecoderFactory for SailJsonDecoderFactory {
         {
             Some(SAIL_JSON_TEMPORAL_LTZ) => Ok(Some(Box::new(JsonTimestampLtzDecoder {
                 fields: json_temporal_ltz_fields(),
+                strict: false,
             }))),
-            Some(SAIL_JSON_TEMPORAL_STRING) => Ok(Some(Box::new(JsonPermissiveStringDecoder))),
+            Some(SAIL_JSON_TEMPORAL_LTZ_STRICT) => Ok(Some(Box::new(JsonTimestampLtzDecoder {
+                fields: json_temporal_ltz_fields(),
+                strict: true,
+            }))),
+            Some(SAIL_JSON_TEMPORAL_STRING) => {
+                Ok(Some(Box::new(JsonTemporalStringDecoder { strict: false })))
+            }
+            Some(SAIL_JSON_TEMPORAL_STRING_STRICT) => {
+                Ok(Some(Box::new(JsonTemporalStringDecoder { strict: true })))
+            }
             _ => Ok(None),
         }
     }
@@ -84,11 +98,15 @@ impl DecoderFactory for SailJsonDecoderFactory {
 
 /// Decodes Spark JSON `DATE`, `TIMESTAMP_NTZ`, and `TIME` fields as `Utf8`:
 /// - Non-empty JSON strings are passed through to Sail's temporal UDFs.
-/// - Empty JSON strings `""`, `null`, and any non-string JSON token decode to `NULL`
-///   (matching Spark 4.3 `JacksonParser` `PERMISSIVE` mode).
-struct JsonPermissiveStringDecoder;
+/// - `null` (and absent object fields) decode to `NULL`.
+/// - Empty JSON strings `""` and non-string JSON tokens decode to `NULL` in `PERMISSIVE` mode
+///   (`strict == false`) and return a JSON parse error in `FAILFAST` / `DROPMALFORMED` mode
+///   (`strict == true`), matching Spark 4.3 `JacksonParser`.
+struct JsonTemporalStringDecoder {
+    strict: bool,
+}
 
-impl ArrayDecoder for JsonPermissiveStringDecoder {
+impl ArrayDecoder for JsonTemporalStringDecoder {
     fn decode(
         &mut self,
         tape: &Tape<'_>,
@@ -97,14 +115,19 @@ impl ArrayDecoder for JsonPermissiveStringDecoder {
         let mut builder = StringBuilder::with_capacity(pos.len(), pos.len().saturating_mul(16));
         for &p in pos {
             match tape.get(p) {
+                TapeElement::Null => builder.append_null(),
                 TapeElement::String(idx) => {
                     let s = tape.get_string(idx);
                     if s.is_empty() {
+                        if self.strict {
+                            return Err(tape.error(p, "non-empty temporal string"));
+                        }
                         builder.append_null();
                     } else {
                         builder.append_value(s);
                     }
                 }
+                _ if self.strict => return Err(tape.error(p, "string")),
                 _ => builder.append_null(),
             }
         }
@@ -116,10 +139,13 @@ impl ArrayDecoder for JsonPermissiveStringDecoder {
 /// - Non-empty JSON strings populate `s` (for parsing with `timestampFormat` + `timeZone`).
 /// - Integer JSON numbers (`VALUE_NUMBER_INT` fitting in `i64`) populate `epoch_s` (epoch seconds,
 ///   matching Spark 4.3 `JacksonParser.scala:380-381`).
-/// - Float JSON tokens (`1.5`, `1.0`, `1e6`), empty strings `""`, `null`, booleans, arrays, and
-///   objects decode to `NULL` (matching Spark 4.3 `JacksonParser` `PERMISSIVE` mode).
+/// - `null` (and absent object fields) decode to `NULL`.
+/// - Float JSON tokens (`1.5`, `1.0`, `1e6`), out-of-range integers, empty strings `""`,
+///   booleans, arrays, and objects decode to `NULL` in `PERMISSIVE` mode (`strict == false`) and
+///   return a JSON parse error in `FAILFAST` / `DROPMALFORMED` mode (`strict == true`).
 struct JsonTimestampLtzDecoder {
     fields: Fields,
+    strict: bool,
 }
 
 impl ArrayDecoder for JsonTimestampLtzDecoder {
@@ -135,9 +161,17 @@ impl ArrayDecoder for JsonTimestampLtzDecoder {
 
         for &p in pos {
             match tape.get(p) {
+                TapeElement::Null => {
+                    s_builder.append_null();
+                    epoch_builder.append_null();
+                    nulls.append_null();
+                }
                 TapeElement::String(idx) => {
                     let s = tape.get_string(idx);
                     if s.is_empty() {
+                        if self.strict {
+                            return Err(tape.error(p, "non-empty timestamp string"));
+                        }
                         s_builder.append_null();
                         epoch_builder.append_null();
                         nulls.append_null();
@@ -153,6 +187,8 @@ impl ArrayDecoder for JsonTimestampLtzDecoder {
                         s_builder.append_null();
                         epoch_builder.append_value(epoch_s);
                         nulls.append_non_null();
+                    } else if self.strict {
+                        return Err(tape.error(p, "timestamp string or 64-bit integer"));
                     } else {
                         s_builder.append_null();
                         epoch_builder.append_null();
@@ -171,12 +207,18 @@ impl ArrayDecoder for JsonTimestampLtzDecoder {
                         epoch_builder.append_value(v);
                         nulls.append_non_null();
                     }
+                    _ if self.strict => {
+                        return Err(tape.error(p, "timestamp string or 64-bit integer"));
+                    }
                     _ => {
                         s_builder.append_null();
                         epoch_builder.append_null();
                         nulls.append_null();
                     }
                 },
+                _ if self.strict => {
+                    return Err(tape.error(p, "timestamp string or 64-bit integer"));
+                }
                 _ => {
                     s_builder.append_null();
                     epoch_builder.append_null();

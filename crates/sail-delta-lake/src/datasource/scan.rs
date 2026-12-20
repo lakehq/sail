@@ -485,7 +485,7 @@ pub async fn build_file_scan_config(
         TableStatsMode::Snapshot => {
             let snapshot_schema = Arc::new(snapshot.schema().clone());
             snapshot
-                .datafusion_table_statistics_for_adds(files)
+                .datafusion_table_statistics_for_adds_with_timezone(files, &session_tz)
                 .map(|stats| {
                     map_statistics_to_schema_with_name_mapping(
                         &stats,

@@ -323,6 +323,17 @@ impl PlanResolver<'_> {
             && let [field] = fields.as_ref()
         {
             field.name().to_string()
+        } else if matches!(canonical_function_name.as_str(), "+" | "-")
+            && let [lhs_arg, rhs_arg] = arguments.as_slice()
+            && let [lhs_name, rhs_name] = argument_display_names.as_slice()
+            && let (Ok(lhs_dt), Ok(rhs_dt)) = (lhs_arg.get_type(schema), rhs_arg.get_type(schema))
+            && is_datetime_interval_add_sub(
+                canonical_function_name.as_str(),
+                sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&lhs_dt),
+                sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&rhs_dt),
+            )
+        {
+            format!("{lhs_name} {canonical_function_name} {rhs_name}")
         } else {
             service.plan_formatter().function_to_string(
                 &function_name,
@@ -556,4 +567,15 @@ impl PlanResolver<'_> {
         }
         arguments
     }
+}
+
+fn is_datetime_interval_add_sub(op: &str, lhs: &DataType, rhs: &DataType) -> bool {
+    let is_dt = |dt: &DataType| {
+        matches!(
+            dt,
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+        )
+    };
+    let is_iv = |dt: &DataType| matches!(dt, DataType::Duration(_) | DataType::Interval(_));
+    (is_dt(lhs) && is_iv(rhs)) || (op == "+" && is_iv(lhs) && is_dt(rhs))
 }

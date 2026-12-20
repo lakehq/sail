@@ -3,7 +3,7 @@
 use std::sync::{Arc, LazyLock};
 
 use datafusion_common::arrow::compute::can_cast_types;
-use datafusion_common::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use datafusion_common::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue, plan_err};
 use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable};
@@ -24,15 +24,13 @@ use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::array::array_zip_with::ArrayZipWith;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::{
-    TimestampUnitDownscale, cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
-};
 use sail_function::scalar::map::map_filter::MapFilter;
 use sail_function::scalar::map::map_zip_with::MapZipWith;
 use sail_function::scalar::map::transform_keys::TransformKeys;
 use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::map::utils::map_type_from_key_value_types;
 use sail_logical_optimizer::type_coercion::TypeCoercionRewriter;
+use sail_logical_plan::session_timestamp::cast_timestamp_tz_and_unit;
 
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
@@ -699,40 +697,24 @@ fn rewrite_map_zip_with_temporal_key(
         )
         .call(vec![key_unpacked]),
         (DataType::Timestamp(from_unit, None), DataType::Timestamp(to_unit, Some(_))) => {
-            let ltz = cast_timestamp_ntz_to_ltz(key_unpacked, session_timezone, false);
-            if from_unit == to_unit {
-                ltz
-            } else if matches!(
-                (from_unit, to_unit),
-                (TimeUnit::Nanosecond, _)
-                    | (
-                        TimeUnit::Microsecond,
-                        TimeUnit::Millisecond | TimeUnit::Second
-                    )
-                    | (TimeUnit::Millisecond, TimeUnit::Second)
-            ) {
-                ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, true)).call(vec![ltz])
-            } else {
-                cast(ltz, target_key_type.clone())
-            }
+            cast_timestamp_tz_and_unit(
+                key_unpacked,
+                *from_unit,
+                *to_unit,
+                true,
+                session_timezone,
+                false,
+            )
         }
         (DataType::Timestamp(from_unit, Some(_)), DataType::Timestamp(to_unit, None)) => {
-            let ntz = cast_timestamp_ltz_to_ntz(key_unpacked, session_timezone, false);
-            if from_unit == to_unit {
-                ntz
-            } else if matches!(
-                (from_unit, to_unit),
-                (TimeUnit::Nanosecond, _)
-                    | (
-                        TimeUnit::Microsecond,
-                        TimeUnit::Millisecond | TimeUnit::Second
-                    )
-                    | (TimeUnit::Millisecond, TimeUnit::Second)
-            ) {
-                ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, false)).call(vec![ntz])
-            } else {
-                cast(ntz, target_key_type.clone())
-            }
+            cast_timestamp_tz_and_unit(
+                key_unpacked,
+                *from_unit,
+                *to_unit,
+                false,
+                session_timezone,
+                false,
+            )
         }
         (
             DataType::Date32

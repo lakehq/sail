@@ -4,13 +4,13 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Date64Builder, FixedSizeListArray,
-    GenericListArray, GenericListViewArray, MapArray, OffsetSizeTrait, PrimitiveArray,
-    PrimitiveBuilder, StructArray, TimestampMicrosecondBuilder, TimestampMillisecondBuilder,
-    TimestampNanosecondBuilder, TimestampSecondBuilder, UnionArray, make_array, new_empty_array,
-    new_null_array,
+    Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, BooleanBuilder, Date64Builder,
+    FixedSizeListArray, GenericListArray, GenericListViewArray, MapArray, OffsetSizeTrait,
+    PrimitiveArray, PrimitiveBuilder, StructArray, TimestampMicrosecondBuilder,
+    TimestampMillisecondBuilder, TimestampNanosecondBuilder, TimestampSecondBuilder, UnionArray,
+    make_array, new_empty_array, new_null_array,
 };
-use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
     DataType, Date32Type, Field, FieldRef, IntervalUnit, Time32MillisecondType, Time32SecondType,
@@ -803,159 +803,18 @@ fn convert_container_or_leaf(
                 struct_arr.nulls().cloned(),
             )?)
         }
-        (DataType::List(src_item), DataType::List(tgt_item)) => {
-            let list_arr = array
-                .as_list_opt::<i32>()
-                .ok_or_else(|| exec_datafusion_err!("expected ListArray"))?;
-            let child_vis = visible_ranges_from_offsets(
-                visible,
-                list_arr,
-                list_arr.offsets(),
-                list_arr.values().len(),
-            );
-            convert_list_like_to_list::<i32>(
-                list_arr.values(),
-                src_item,
-                tgt_item,
-                list_arr.offsets().clone(),
-                list_arr.nulls().cloned(),
-                &child_vis,
-                ctx,
-            )?
-        }
-        (DataType::LargeList(src_item), DataType::LargeList(tgt_item)) => {
-            let list_arr = array
-                .as_list_opt::<i64>()
-                .ok_or_else(|| exec_datafusion_err!("expected LargeListArray"))?;
-            let child_vis = visible_ranges_from_offsets(
-                visible,
-                list_arr,
-                list_arr.offsets(),
-                list_arr.values().len(),
-            );
-            convert_list_like_to_list::<i64>(
-                list_arr.values(),
-                src_item,
-                tgt_item,
-                list_arr.offsets().clone(),
-                list_arr.nulls().cloned(),
-                &child_vis,
-                ctx,
-            )?
-        }
-        (DataType::List(src_item), DataType::LargeList(tgt_item)) => {
-            let list_arr = array
-                .as_list_opt::<i32>()
-                .ok_or_else(|| exec_datafusion_err!("expected ListArray"))?;
-            let child_vis = visible_ranges_from_offsets(
-                visible,
-                list_arr,
-                list_arr.offsets(),
-                list_arr.values().len(),
-            );
-            let wide_offsets: Vec<i64> = list_arr.offsets().iter().map(|o| i64::from(*o)).collect();
-            convert_list_like_to_list::<i64>(
-                list_arr.values(),
-                src_item,
-                tgt_item,
-                OffsetBuffer::new(ScalarBuffer::from(wide_offsets)),
-                list_arr.nulls().cloned(),
-                &child_vis,
-                ctx,
-            )?
-        }
-        (DataType::FixedSizeList(src_item, src_sz), DataType::FixedSizeList(tgt_item, tgt_sz))
-            if src_sz == tgt_sz =>
-        {
-            let fsl = array
-                .as_fixed_size_list_opt()
-                .ok_or_else(|| exec_datafusion_err!("expected FixedSizeListArray"))?;
-            let size = usize::try_from(*src_sz)
-                .map_err(|_| exec_datafusion_err!("negative FixedSizeList length: {src_sz}"))?;
-            let mut child_vis = vec![false; fsl.values().len()];
-            for (i, &vis) in visible.iter().enumerate() {
-                if vis && fsl.is_valid(i) {
-                    let start = i.saturating_mul(size);
-                    let end = start.saturating_add(size);
-                    if let Some(slice) = child_vis.get_mut(start..end) {
-                        slice.fill(true);
-                    }
-                }
-            }
-            let converted_vals =
-                convert_container_or_leaf(fsl.values(), src_item, tgt_item, &child_vis, ctx)?;
-            Arc::new(FixedSizeListArray::try_new(
-                Arc::clone(tgt_item),
-                *tgt_sz,
-                converted_vals,
-                fsl.nulls().cloned(),
-            )?)
-        }
-        (DataType::FixedSizeList(src_item, src_sz), DataType::List(tgt_item)) => {
-            let fsl = array
-                .as_fixed_size_list_opt()
-                .ok_or_else(|| exec_datafusion_err!("expected FixedSizeListArray"))?;
-            let size = usize::try_from(*src_sz)
-                .map_err(|_| exec_datafusion_err!("negative FixedSizeList length: {src_sz}"))?;
-            let mut child_vis = vec![false; fsl.values().len()];
-            let mut offsets = Vec::with_capacity(fsl.len() + 1);
-            offsets.push(0_i32);
-            let mut acc = 0_i32;
-            for (i, &vis) in visible.iter().enumerate() {
-                if vis && fsl.is_valid(i) {
-                    let start = i.saturating_mul(size);
-                    let end = start.saturating_add(size);
-                    if let Some(slice) = child_vis.get_mut(start..end) {
-                        slice.fill(true);
-                    }
-                }
-                acc = acc
-                    .checked_add(*src_sz)
-                    .ok_or_else(|| exec_datafusion_err!("FixedSizeList -> List offset overflow"))?;
-                offsets.push(acc);
-            }
-            convert_list_like_to_list::<i32>(
-                fsl.values(),
-                src_item,
-                tgt_item,
-                OffsetBuffer::new(ScalarBuffer::from(offsets)),
-                fsl.nulls().cloned(),
-                &child_vis,
-                ctx,
-            )?
-        }
-        (DataType::ListView(src_item), DataType::ListView(tgt_item)) => {
-            let lv = array
-                .as_list_view_opt::<i32>()
-                .ok_or_else(|| exec_datafusion_err!("expected ListViewArray"))?;
-            convert_list_view::<i32>(lv, src_item, tgt_item, visible, ctx)?
-        }
-        (DataType::LargeListView(src_item), DataType::LargeListView(tgt_item)) => {
-            let lv = array
-                .as_list_view_opt::<i64>()
-                .ok_or_else(|| exec_datafusion_err!("expected LargeListViewArray"))?;
-            convert_list_view::<i64>(lv, src_item, tgt_item, visible, ctx)?
-        }
-        (DataType::ListView(_), DataType::List(_)) => {
-            let intermediate_item = match src_dt {
-                DataType::ListView(f) => Arc::clone(f),
-                _ => return internal_err!("expected ListView"),
-            };
-            let list_src_dt = DataType::List(intermediate_item);
-            let as_list = arrow::compute::cast(array.as_ref(), &list_src_dt)?;
-            let src_f = source_field.clone().with_data_type(list_src_dt);
-            convert_container_or_leaf(&as_list, &src_f, target_field, visible, ctx)?
-        }
-        (DataType::LargeListView(_), DataType::LargeList(_) | DataType::List(_)) => {
-            let intermediate_item = match src_dt {
-                DataType::LargeListView(f) => Arc::clone(f),
-                _ => return internal_err!("expected LargeListView"),
-            };
-            let list_src_dt = DataType::LargeList(intermediate_item);
-            let as_list = arrow::compute::cast(array.as_ref(), &list_src_dt)?;
-            let src_f = source_field.clone().with_data_type(list_src_dt);
-            convert_container_or_leaf(&as_list, &src_f, target_field, visible, ctx)?
-        }
+        (
+            DataType::List(src_item)
+            | DataType::LargeList(src_item)
+            | DataType::FixedSizeList(src_item, _)
+            | DataType::ListView(src_item)
+            | DataType::LargeListView(src_item),
+            DataType::List(tgt_item)
+            | DataType::LargeList(tgt_item)
+            | DataType::FixedSizeList(tgt_item, _)
+            | DataType::ListView(tgt_item)
+            | DataType::LargeListView(tgt_item),
+        ) => convert_list_family(array, src_dt, src_item, tgt_dt, tgt_item, visible, ctx)?,
         (DataType::Map(src_entries, _), DataType::Map(tgt_entries, tgt_sorted)) => {
             let map_arr = array
                 .as_map_opt()
@@ -1048,6 +907,154 @@ fn convert_container_or_leaf(
     };
 
     ensure_non_nullable_target_respected(&out, target_field, visible)
+}
+
+fn convert_list_family(
+    array: &ArrayRef,
+    src_dt: &DataType,
+    src_item: &FieldRef,
+    tgt_dt: &DataType,
+    tgt_item: &FieldRef,
+    visible: &[bool],
+    ctx: &ContainerCastContext,
+) -> Result<ArrayRef> {
+    // Step 1: Convert the child element values array once with `child_vis` parent-null masking
+    // into `tgt_item`, preserving the source's outer list representation.
+    let same_shell: ArrayRef = match src_dt {
+        DataType::List(_) => {
+            let list_arr = array
+                .as_list_opt::<i32>()
+                .ok_or_else(|| exec_datafusion_err!("expected ListArray"))?;
+            let child_vis = visible_ranges_from_offsets(
+                visible,
+                list_arr,
+                list_arr.offsets(),
+                list_arr.values().len(),
+            );
+            convert_list_like_to_list::<i32>(
+                list_arr.values(),
+                src_item,
+                tgt_item,
+                list_arr.offsets().clone(),
+                list_arr.nulls().cloned(),
+                &child_vis,
+                ctx,
+            )?
+        }
+        DataType::LargeList(_) => {
+            let list_arr = array
+                .as_list_opt::<i64>()
+                .ok_or_else(|| exec_datafusion_err!("expected LargeListArray"))?;
+            let child_vis = visible_ranges_from_offsets(
+                visible,
+                list_arr,
+                list_arr.offsets(),
+                list_arr.values().len(),
+            );
+            convert_list_like_to_list::<i64>(
+                list_arr.values(),
+                src_item,
+                tgt_item,
+                list_arr.offsets().clone(),
+                list_arr.nulls().cloned(),
+                &child_vis,
+                ctx,
+            )?
+        }
+        DataType::FixedSizeList(_, src_sz) => {
+            let fsl = array
+                .as_fixed_size_list_opt()
+                .ok_or_else(|| exec_datafusion_err!("expected FixedSizeListArray"))?;
+            let size = usize::try_from(*src_sz)
+                .map_err(|_| exec_datafusion_err!("negative FixedSizeList length: {src_sz}"))?;
+            let mut child_vis = vec![false; fsl.values().len()];
+            for (i, &vis) in visible.iter().enumerate() {
+                if vis && fsl.is_valid(i) {
+                    let start = i.saturating_mul(size);
+                    let end = start.saturating_add(size);
+                    if let Some(slice) = child_vis.get_mut(start..end) {
+                        slice.fill(true);
+                    }
+                }
+            }
+            let converted_vals =
+                convert_container_or_leaf(fsl.values(), src_item, tgt_item, &child_vis, ctx)?;
+            Arc::new(FixedSizeListArray::try_new_with_length(
+                Arc::clone(tgt_item),
+                *src_sz,
+                converted_vals,
+                fsl.nulls().cloned(),
+                fsl.len(),
+            )?)
+        }
+        DataType::ListView(_) => {
+            let lv = array
+                .as_list_view_opt::<i32>()
+                .ok_or_else(|| exec_datafusion_err!("expected ListViewArray"))?;
+            convert_list_view::<i32>(lv, src_item, tgt_item, visible, ctx)?
+        }
+        DataType::LargeListView(_) => {
+            let lv = array
+                .as_list_view_opt::<i64>()
+                .ok_or_else(|| exec_datafusion_err!("expected LargeListViewArray"))?;
+            convert_list_view::<i64>(lv, src_item, tgt_item, visible, ctx)?
+        }
+        _ => return internal_err!("expected list-family source type, got {src_dt}"),
+    };
+
+    // Step 2: Convert only the outer list container shell when `same_shell` differs from `tgt_dt`;
+    // child values already have type `tgt_item` so Arrow never casts temporal leaf values.
+    if same_shell.data_type() == tgt_dt {
+        return Ok(same_shell);
+    }
+
+    let cast_opts = CastOptions {
+        safe: ctx.null_on_error(),
+        ..Default::default()
+    };
+
+    let same_shell =
+        if matches!(tgt_dt, DataType::FixedSizeList(_, _)) && !visible.iter().all(|v| *v) {
+            let hidden = BooleanArray::from(visible.iter().map(|v| !*v).collect::<Vec<_>>());
+            arrow::compute::nullif(same_shell.as_ref(), &hidden)?
+        } else {
+            same_shell
+        };
+
+    if let DataType::FixedSizeList(_, tgt_sz) = tgt_dt
+        && !tgt_item.is_nullable()
+        && !matches!(src_dt, DataType::FixedSizeList(_, _))
+    {
+        let nullable_item = Arc::new(tgt_item.as_ref().clone().with_nullable(true));
+        let nullable_tgt_dt = DataType::FixedSizeList(nullable_item, *tgt_sz);
+        let casted = cast_with_options(same_shell.as_ref(), &nullable_tgt_dt, &cast_opts)?;
+        let fsl = casted
+            .as_fixed_size_list_opt()
+            .ok_or_else(|| exec_datafusion_err!("expected FixedSizeListArray"))?;
+        let size = usize::try_from(*tgt_sz)
+            .map_err(|_| exec_datafusion_err!("negative FixedSizeList length: {tgt_sz}"))?;
+        let mut fsl_child_vis = vec![false; fsl.values().len()];
+        for (i, &vis) in visible.iter().enumerate() {
+            if vis && fsl.is_valid(i) {
+                let start = i.saturating_mul(size);
+                let end = start.saturating_add(size);
+                if let Some(slice) = fsl_child_vis.get_mut(start..end) {
+                    slice.fill(true);
+                }
+            }
+        }
+        let clean_vals =
+            ensure_non_nullable_target_respected(fsl.values(), tgt_item, &fsl_child_vis)?;
+        return Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+            Arc::clone(tgt_item),
+            *tgt_sz,
+            clean_vals,
+            fsl.nulls().cloned(),
+            fsl.len(),
+        )?));
+    }
+
+    Ok(cast_with_options(same_shell.as_ref(), tgt_dt, &cast_opts)?)
 }
 
 fn convert_list_view<O: OffsetSizeTrait>(
@@ -1236,6 +1243,94 @@ fn convert_time_leaf_to_timestamp(
     })
 }
 
+fn convert_boolean_leaf_to_timestamp_ltz(
+    array: &ArrayRef,
+    target_unit: TimeUnit,
+) -> Result<ArrayRef> {
+    let b_arr = array
+        .as_boolean_opt()
+        .ok_or_else(|| exec_datafusion_err!("expected BooleanArray"))?;
+    // Spark 4.3 `Cast.scala:885-886, 1992-1993`: `if (b) 1L else 0L` microseconds UTC.
+    let true_tick: i64 = match target_unit {
+        TimeUnit::Second | TimeUnit::Millisecond => 0,
+        TimeUnit::Microsecond => 1,
+        TimeUnit::Nanosecond => 1_000,
+    };
+    let utc: Option<Arc<str>> = Some(Arc::from("UTC"));
+    let len = b_arr.len();
+    Ok(match target_unit {
+        TimeUnit::Second => {
+            let mut b = TimestampSecondBuilder::with_capacity(len);
+            for i in 0..len {
+                if b_arr.is_null(i) {
+                    b.append_null();
+                } else {
+                    b.append_value(if b_arr.value(i) { true_tick } else { 0 });
+                }
+            }
+            Arc::new(b.finish().with_timezone_opt(utc))
+        }
+        TimeUnit::Millisecond => {
+            let mut b = TimestampMillisecondBuilder::with_capacity(len);
+            for i in 0..len {
+                if b_arr.is_null(i) {
+                    b.append_null();
+                } else {
+                    b.append_value(if b_arr.value(i) { true_tick } else { 0 });
+                }
+            }
+            Arc::new(b.finish().with_timezone_opt(utc))
+        }
+        TimeUnit::Microsecond => {
+            let mut b = TimestampMicrosecondBuilder::with_capacity(len);
+            for i in 0..len {
+                if b_arr.is_null(i) {
+                    b.append_null();
+                } else {
+                    b.append_value(if b_arr.value(i) { true_tick } else { 0 });
+                }
+            }
+            Arc::new(b.finish().with_timezone_opt(utc))
+        }
+        TimeUnit::Nanosecond => {
+            let mut b = TimestampNanosecondBuilder::with_capacity(len);
+            for i in 0..len {
+                if b_arr.is_null(i) {
+                    b.append_null();
+                } else {
+                    b.append_value(if b_arr.value(i) { true_tick } else { 0 });
+                }
+            }
+            Arc::new(b.finish().with_timezone_opt(utc))
+        }
+    })
+}
+
+fn convert_timestamp_ltz_leaf_to_boolean(array: &ArrayRef, unit: TimeUnit) -> Result<ArrayRef> {
+    macro_rules! ts_to_bool {
+        ($ty:ty) => {{
+            let a = array
+                .as_primitive_opt::<$ty>()
+                .ok_or_else(|| exec_datafusion_err!("expected Timestamp array"))?;
+            let mut b = BooleanBuilder::with_capacity(a.len());
+            for i in 0..a.len() {
+                if a.is_null(i) {
+                    b.append_null();
+                } else {
+                    b.append_value(a.value(i) != 0);
+                }
+            }
+            Ok(Arc::new(b.finish()) as ArrayRef)
+        }};
+    }
+    match unit {
+        TimeUnit::Second => ts_to_bool!(TimestampSecondType),
+        TimeUnit::Millisecond => ts_to_bool!(TimestampMillisecondType),
+        TimeUnit::Microsecond => ts_to_bool!(TimestampMicrosecondType),
+        TimeUnit::Nanosecond => ts_to_bool!(TimestampNanosecondType),
+    }
+}
+
 fn is_decimal_data_type(dt: &DataType) -> bool {
     matches!(
         dt,
@@ -1348,6 +1443,14 @@ fn convert_leaf(
         }
         DataType::Timestamp(target_unit, target_tz) => {
             let is_ltz = target_tz.is_some();
+            if matches!(src_dt, DataType::Boolean) {
+                if !is_ltz || (ctx.ansi_mode && !ctx.is_try) {
+                    return exec_err!(
+                        "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast {src_dt} to {tgt_dt}"
+                    );
+                }
+                return convert_boolean_leaf_to_timestamp_ltz(array, *target_unit);
+            }
             if matches!(src_dt, DataType::Time32(_) | DataType::Time64(_)) {
                 return convert_time_leaf_to_timestamp(array, *target_unit, is_ltz, ctx);
             }
@@ -1482,6 +1585,32 @@ fn convert_leaf(
                 tgt_dt,
                 Some(ctx.timezone_arc.as_ref()),
             ),
+        },
+        DataType::Boolean => match src_dt {
+            DataType::Timestamp(unit, Some(_)) if !ctx.ansi_mode || ctx.is_try => {
+                convert_timestamp_ltz_leaf_to_boolean(array, *unit)
+            }
+            DataType::Date32 | DataType::Date64 if !ctx.ansi_mode || ctx.is_try => {
+                // Spark 4.3 `Cast.scala:855-857`: "Hive would return null when cast from date to boolean".
+                Ok(new_null_array(&DataType::Boolean, array.len()))
+            }
+            DataType::Timestamp(_, _)
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Duration(_)
+            | DataType::Interval(_) => exec_err!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast {src_dt} to {tgt_dt}"
+            ),
+            _ => Ok(cast_with_options(
+                array.as_ref(),
+                tgt_dt,
+                &CastOptions {
+                    safe: ctx.null_on_error(),
+                    ..Default::default()
+                },
+            )?),
         },
         _ if tgt_dt.is_numeric() || is_decimal_data_type(tgt_dt) => match src_dt {
             DataType::Timestamp(_, Some(_)) => {

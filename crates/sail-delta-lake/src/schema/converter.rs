@@ -4,16 +4,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, StructArray,
-    new_null_array,
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, OffsetSizeTrait,
+    PrimitiveArray, StructArray, new_null_array,
 };
-use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::buffer::{NullBuffer, NullBufferBuilder, OffsetBuffer};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
-    DataType as ArrowDataType, Field, Fields, Schema as ArrowSchema, SchemaRef,
+    ArrowTimestampType, DataType as ArrowDataType, Field, Fields, Schema as ArrowSchema, SchemaRef,
+    TimeUnit, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType,
 };
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion_common::{DataFusionError, Result, exec_err};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::array::record_batch::cast_array_recursively;
 use sail_common_datafusion::schema_evolution::{
     StructFieldMatching, cast_array_with_schema_evolution_relaxed_tz,
@@ -265,18 +269,34 @@ pub fn restore_logical_record_batch(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn adapt_array_to_physical_field(
     source: &ArrayRef,
     logical_field: &Field,
     physical_field: &Field,
 ) -> Result<ArrayRef> {
-    adapt_array_to_physical_field_inner(source, logical_field, physical_field, None)
+    adapt_array_to_physical_field_with_timezone(
+        source,
+        logical_field,
+        physical_field,
+        &SparkTimeZone::FixedOffset(0),
+    )
+}
+
+pub(crate) fn adapt_array_to_physical_field_with_timezone(
+    source: &ArrayRef,
+    logical_field: &Field,
+    physical_field: &Field,
+    spark_timezone: &SparkTimeZone,
+) -> Result<ArrayRef> {
+    adapt_array_to_physical_field_inner(source, logical_field, physical_field, spark_timezone, None)
 }
 
 fn adapt_array_to_physical_field_inner(
     source: &ArrayRef,
     logical_field: &Field,
     physical_field: &Field,
+    spark_timezone: &SparkTimeZone,
     parent_nulls: Option<&NullBuffer>,
 ) -> Result<ArrayRef> {
     if !physical_field.is_nullable()
@@ -327,12 +347,16 @@ fn adapt_array_to_physical_field_inner(
                             .map(|idx| source_struct.column(idx))
                     });
                     match matched {
-                        Some(source) => adapt_array_to_physical_field_inner(
-                            source,
-                            logical.as_ref(),
-                            physical.as_ref(),
-                            source_struct.nulls(),
-                        ),
+                        Some(source) => {
+                            let combined = NullBuffer::union(parent_nulls, source_struct.nulls());
+                            adapt_array_to_physical_field_inner(
+                                source,
+                                logical.as_ref(),
+                                physical.as_ref(),
+                                spark_timezone,
+                                combined.as_ref(),
+                            )
+                        }
                         None if physical.is_nullable()
                             || source_struct
                                 .nulls()
@@ -357,11 +381,18 @@ fn adapt_array_to_physical_field_inner(
             let Some(source_list) = source.as_any().downcast_ref::<ListArray>() else {
                 return exec_err!("expected list array for field '{}'", logical_field.name());
             };
-            let values =
-                adapt_array_to_physical_field_inner(source_list.values(), logical, physical, None)?;
+            let (offsets, values) =
+                visible_offset_slice(source_list.offsets(), source_list.values());
+            let values = adapt_array_to_physical_field_inner(
+                &values,
+                logical,
+                physical,
+                spark_timezone,
+                None,
+            )?;
             Ok(Arc::new(ListArray::new(
                 Arc::clone(physical),
-                source_list.offsets().clone(),
+                offsets,
                 values,
                 source_list.nulls().cloned(),
             )))
@@ -373,11 +404,18 @@ fn adapt_array_to_physical_field_inner(
                     logical_field.name()
                 );
             };
-            let values =
-                adapt_array_to_physical_field_inner(source_list.values(), logical, physical, None)?;
+            let (offsets, values) =
+                visible_offset_slice(source_list.offsets(), source_list.values());
+            let values = adapt_array_to_physical_field_inner(
+                &values,
+                logical,
+                physical,
+                spark_timezone,
+                None,
+            )?;
             Ok(Arc::new(LargeListArray::new(
                 Arc::clone(physical),
-                source_list.offsets().clone(),
+                offsets,
                 values,
                 source_list.nulls().cloned(),
             )))
@@ -400,8 +438,16 @@ fn adapt_array_to_physical_field_inner(
                     physical_len
                 );
             }
-            let values =
-                adapt_array_to_physical_field_inner(source_list.values(), logical, physical, None)?;
+            let combined_list_nulls = NullBuffer::union(parent_nulls, source_list.nulls());
+            let child_parent_nulls =
+                expand_fixed_size_list_nulls(combined_list_nulls.as_ref(), *physical_len);
+            let values = adapt_array_to_physical_field_inner(
+                source_list.values(),
+                logical,
+                physical,
+                spark_timezone,
+                child_parent_nulls.as_ref(),
+            )?;
             Ok(Arc::new(FixedSizeListArray::new(
                 Arc::clone(physical),
                 *physical_len,
@@ -458,6 +504,7 @@ fn adapt_array_to_physical_field_inner(
                         source,
                         logical.as_ref(),
                         physical.as_ref(),
+                        spark_timezone,
                         source_map.entries().nulls(),
                     )
                 })
@@ -471,7 +518,416 @@ fn adapt_array_to_physical_field_inner(
                 *sorted,
             )?))
         }
-        _ => cast_array_recursively(source, physical_field.data_type()),
+        _ => cast_array_for_delta_write_inner(
+            source,
+            physical_field.data_type(),
+            spark_timezone,
+            parent_nulls,
+        ),
+    }
+}
+
+pub(crate) fn cast_array_for_delta_write(
+    source: &ArrayRef,
+    target_type: &ArrowDataType,
+    spark_timezone: &SparkTimeZone,
+) -> Result<ArrayRef> {
+    cast_array_for_delta_write_inner(source, target_type, spark_timezone, None)
+}
+
+fn visible_offset_slice<O: OffsetSizeTrait>(
+    offsets: &OffsetBuffer<O>,
+    child: &ArrayRef,
+) -> (OffsetBuffer<O>, ArrayRef) {
+    let first = offsets.first();
+    if first.as_usize() == 0 && offsets.last().as_usize() == child.len() {
+        (offsets.clone(), Arc::clone(child))
+    } else {
+        (
+            offsets.clone().subtract(first),
+            child.slice(first.as_usize(), (offsets.last() - first).as_usize()),
+        )
+    }
+}
+
+fn expand_fixed_size_list_nulls(
+    parent_nulls: Option<&NullBuffer>,
+    value_length: i32,
+) -> Option<NullBuffer> {
+    let nulls = parent_nulls?;
+    if nulls.null_count() == 0 {
+        return None;
+    }
+    let width = usize::try_from(value_length).ok()?;
+    let mut builder = NullBufferBuilder::new(nulls.len().saturating_mul(width));
+    for valid in nulls.iter() {
+        if valid {
+            builder.append_n_non_nulls(width);
+        } else {
+            builder.append_n_nulls(width);
+        }
+    }
+    builder.finish()
+}
+
+fn cast_array_for_delta_write_inner(
+    source: &ArrayRef,
+    target_type: &ArrowDataType,
+    spark_timezone: &SparkTimeZone,
+    parent_nulls: Option<&NullBuffer>,
+) -> Result<ArrayRef> {
+    if source.data_type() == target_type {
+        return Ok(Arc::clone(source));
+    }
+    if source.data_type() == &ArrowDataType::Null
+        || (!source.is_empty() && source.null_count() == source.len())
+    {
+        return Ok(new_null_array(target_type, source.len()));
+    }
+
+    match (source.data_type(), target_type) {
+        (ArrowDataType::Dictionary(_, source_value), _)
+            if !matches!(target_type, ArrowDataType::Dictionary(_, _)) =>
+        {
+            let unpacked = cast(source, source_value.as_ref())?;
+            cast_array_for_delta_write_inner(&unpacked, target_type, spark_timezone, parent_nulls)
+        }
+        (
+            ArrowDataType::Timestamp(unit_from, Some(_)),
+            ArrowDataType::Timestamp(unit_to, Some(target_tz)),
+        ) => {
+            let relabelled =
+                reinterpret_timestamp_timezone(source, *unit_from, Some(Arc::clone(target_tz)))?;
+            if unit_from == unit_to {
+                Ok(relabelled)
+            } else {
+                cast_array_recursively(&relabelled, target_type)
+            }
+        }
+        (
+            ArrowDataType::Timestamp(unit_from, None),
+            ArrowDataType::Timestamp(unit_to, Some(target_tz)),
+        ) => {
+            let localized = convert_timestamp_array_timezone(
+                source,
+                *unit_from,
+                Some(Arc::clone(target_tz)),
+                spark_timezone,
+                true,
+                parent_nulls,
+            )?;
+            if unit_from == unit_to {
+                Ok(localized)
+            } else {
+                cast_array_recursively(&localized, target_type)
+            }
+        }
+        (ArrowDataType::Timestamp(unit_from, Some(_)), ArrowDataType::Timestamp(unit_to, None)) => {
+            let wall_clock = convert_timestamp_array_timezone(
+                source,
+                *unit_from,
+                None,
+                spark_timezone,
+                false,
+                parent_nulls,
+            )?;
+            if unit_from == unit_to {
+                Ok(wall_clock)
+            } else {
+                cast_array_recursively(&wall_clock, target_type)
+            }
+        }
+        (ArrowDataType::Struct(_), ArrowDataType::Struct(target_fields)) => {
+            let struct_array = source
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("Failed to downcast array to StructArray".to_string())
+                })?;
+            let combined_nulls = NullBuffer::union(parent_nulls, struct_array.nulls());
+            let mut new_children = Vec::with_capacity(target_fields.len());
+            for target_field in target_fields.iter() {
+                let child = struct_array
+                    .column_by_name(target_field.name())
+                    .or_else(|| {
+                        struct_array
+                            .fields()
+                            .iter()
+                            .position(|f| {
+                                sail_common::utils::string::spark_case_insensitive_name_eq(
+                                    f.name(),
+                                    target_field.name(),
+                                )
+                            })
+                            .map(|idx| struct_array.column(idx))
+                    });
+                if let Some(child) = child {
+                    new_children.push(cast_array_for_delta_write_inner(
+                        child,
+                        target_field.data_type(),
+                        spark_timezone,
+                        combined_nulls.as_ref(),
+                    )?);
+                } else if target_field.is_nullable() {
+                    new_children.push(new_null_array(target_field.data_type(), struct_array.len()));
+                } else {
+                    return Err(DataFusionError::Plan(format!(
+                        "Missing required field '{}' in nested struct",
+                        target_field.name()
+                    )));
+                }
+            }
+            Ok(Arc::new(StructArray::try_new_with_length(
+                target_fields.clone(),
+                new_children,
+                struct_array.nulls().cloned(),
+                struct_array.len(),
+            )?))
+        }
+        (ArrowDataType::List(_), ArrowDataType::List(target_field)) => {
+            let list_array = source.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
+                DataFusionError::Internal("Failed to downcast array to ListArray".to_string())
+            })?;
+            let (offsets, values) = visible_offset_slice(list_array.offsets(), list_array.values());
+            let values = cast_array_for_delta_write_inner(
+                &values,
+                target_field.data_type(),
+                spark_timezone,
+                None,
+            )?;
+            Ok(Arc::new(ListArray::try_new(
+                Arc::clone(target_field),
+                offsets,
+                values,
+                list_array.nulls().cloned(),
+            )?))
+        }
+        (ArrowDataType::LargeList(_), ArrowDataType::LargeList(target_field)) => {
+            let list_array = source
+                .as_any()
+                .downcast_ref::<LargeListArray>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "Failed to downcast array to LargeListArray".to_string(),
+                    )
+                })?;
+            let (offsets, values) = visible_offset_slice(list_array.offsets(), list_array.values());
+            let values = cast_array_for_delta_write_inner(
+                &values,
+                target_field.data_type(),
+                spark_timezone,
+                None,
+            )?;
+            Ok(Arc::new(LargeListArray::try_new(
+                Arc::clone(target_field),
+                offsets,
+                values,
+                list_array.nulls().cloned(),
+            )?))
+        }
+        (
+            ArrowDataType::FixedSizeList(_, src_len),
+            ArrowDataType::FixedSizeList(target_field, target_len),
+        ) if src_len == target_len => {
+            let list_array = source
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "Failed to downcast array to FixedSizeListArray".to_string(),
+                    )
+                })?;
+            let combined_list_nulls = NullBuffer::union(parent_nulls, list_array.nulls());
+            let child_parent_nulls =
+                expand_fixed_size_list_nulls(combined_list_nulls.as_ref(), *target_len);
+            let values = cast_array_for_delta_write_inner(
+                list_array.values(),
+                target_field.data_type(),
+                spark_timezone,
+                child_parent_nulls.as_ref(),
+            )?;
+            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+                Arc::clone(target_field),
+                *target_len,
+                values,
+                list_array.nulls().cloned(),
+                list_array.len(),
+            )?))
+        }
+        (
+            ArrowDataType::List(src_elem)
+            | ArrowDataType::LargeList(src_elem)
+            | ArrowDataType::FixedSizeList(src_elem, _),
+            ArrowDataType::List(_) | ArrowDataType::LargeList(_),
+        ) => {
+            // Convert list container layout first while keeping element type intact, then
+            // recursively adapt element values with `spark_timezone`.
+            let intermediate_elem = Arc::new(src_elem.as_ref().clone());
+            let container_target = match target_type {
+                ArrowDataType::List(_) => ArrowDataType::List(intermediate_elem),
+                ArrowDataType::LargeList(_) => ArrowDataType::LargeList(intermediate_elem),
+                _ => return cast_array_recursively(source, target_type),
+            };
+            let reboxed = cast(source, &container_target)?;
+            cast_array_for_delta_write_inner(&reboxed, target_type, spark_timezone, parent_nulls)
+        }
+        (ArrowDataType::Map(_, _), ArrowDataType::Map(target_field, sorted)) => {
+            let map_array = source.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
+                DataFusionError::Internal("Failed to downcast array to MapArray".to_string())
+            })?;
+            let ArrowDataType::Struct(target_entries) = target_field.data_type() else {
+                return exec_err!("Map target entries must be a struct");
+            };
+            let entries_ref: ArrayRef = Arc::new(map_array.entries().clone());
+            let (offsets, sliced_entries) = visible_offset_slice(map_array.offsets(), &entries_ref);
+            let sliced_struct = sliced_entries
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("Map entries must be StructArray".to_string())
+                })?;
+            let ([target_key, target_val], [source_key, source_val]) =
+                (target_entries.as_ref(), sliced_struct.columns())
+            else {
+                return exec_err!("Map entries must contain exactly key and value columns");
+            };
+            let entry_nulls = sliced_struct.nulls();
+            let adapted_key = cast_array_for_delta_write_inner(
+                source_key,
+                target_key.data_type(),
+                spark_timezone,
+                entry_nulls,
+            )?;
+            let adapted_value = cast_array_for_delta_write_inner(
+                source_val,
+                target_val.data_type(),
+                spark_timezone,
+                entry_nulls,
+            )?;
+            let struct_entries = StructArray::try_new_with_length(
+                target_entries.clone(),
+                vec![adapted_key, adapted_value],
+                entry_nulls.cloned(),
+                sliced_struct.len(),
+            )?;
+            Ok(Arc::new(MapArray::try_new(
+                Arc::clone(target_field),
+                offsets,
+                struct_entries,
+                map_array.nulls().cloned(),
+                *sorted,
+            )?))
+        }
+        _ => cast_array_recursively(source, target_type),
+    }
+}
+
+fn reinterpret_timestamp_timezone(
+    array: &ArrayRef,
+    unit: TimeUnit,
+    target_tz: Option<Arc<str>>,
+) -> Result<ArrayRef> {
+    fn adjust<T: ArrowTimestampType>(
+        array: &ArrayRef,
+        target_tz: Option<Arc<str>>,
+    ) -> Result<ArrayRef> {
+        let ts_array = array
+            .as_any()
+            .downcast_ref::<PrimitiveArray<T>>()
+            .ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "Failed to downcast timestamp array for timezone rewrite: {:?}",
+                    array.data_type()
+                ))
+            })?;
+        Ok(Arc::new(ts_array.clone().with_timezone_opt(target_tz)))
+    }
+
+    match unit {
+        TimeUnit::Second => adjust::<TimestampSecondType>(array, target_tz),
+        TimeUnit::Millisecond => adjust::<TimestampMillisecondType>(array, target_tz),
+        TimeUnit::Microsecond => adjust::<TimestampMicrosecondType>(array, target_tz),
+        TimeUnit::Nanosecond => adjust::<TimestampNanosecondType>(array, target_tz),
+    }
+}
+
+fn convert_timestamp_array_timezone(
+    array: &ArrayRef,
+    unit: TimeUnit,
+    target_tz: Option<Arc<str>>,
+    spark_timezone: &SparkTimeZone,
+    local_to_utc: bool,
+    parent_nulls: Option<&NullBuffer>,
+) -> Result<ArrayRef> {
+    fn convert<T: ArrowTimestampType>(
+        array: &ArrayRef,
+        target_tz: Option<Arc<str>>,
+        spark_timezone: &SparkTimeZone,
+        local_to_utc: bool,
+        parent_nulls: Option<&NullBuffer>,
+    ) -> Result<ArrayRef> {
+        let ts_array = array
+            .as_any()
+            .downcast_ref::<PrimitiveArray<T>>()
+            .ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "Failed to downcast timestamp array for timezone conversion: {:?}",
+                    array.data_type()
+                ))
+            })?;
+        let masked_storage;
+        let effective: &PrimitiveArray<T> = if parent_nulls.is_some_and(|n| n.null_count() > 0) {
+            masked_storage = PrimitiveArray::<T>::new(
+                ts_array.values().clone(),
+                NullBuffer::union(parent_nulls, ts_array.nulls()),
+            );
+            &masked_storage
+        } else {
+            ts_array
+        };
+        let converted = if local_to_utc {
+            spark_timezone.local_to_utc_ticks_array(effective, false)
+        } else {
+            spark_timezone.utc_to_local_ticks_array(effective, false)
+        }
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+        let restored = if effective.nulls() != ts_array.nulls() {
+            PrimitiveArray::<T>::new(converted.values().clone(), ts_array.nulls().cloned())
+        } else {
+            converted
+        };
+        Ok(Arc::new(restored.with_timezone_opt(target_tz)))
+    }
+
+    match unit {
+        TimeUnit::Second => convert::<TimestampSecondType>(
+            array,
+            target_tz,
+            spark_timezone,
+            local_to_utc,
+            parent_nulls,
+        ),
+        TimeUnit::Millisecond => convert::<TimestampMillisecondType>(
+            array,
+            target_tz,
+            spark_timezone,
+            local_to_utc,
+            parent_nulls,
+        ),
+        TimeUnit::Microsecond => convert::<TimestampMicrosecondType>(
+            array,
+            target_tz,
+            spark_timezone,
+            local_to_utc,
+            parent_nulls,
+        ),
+        TimeUnit::Nanosecond => convert::<TimestampNanosecondType>(
+            array,
+            target_tz,
+            spark_timezone,
+            local_to_utc,
+            parent_nulls,
+        ),
     }
 }
 

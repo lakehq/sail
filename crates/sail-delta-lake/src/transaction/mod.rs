@@ -16,15 +16,17 @@ use datafusion::prelude::SessionConfig;
 use futures::future::BoxFuture;
 use log::*;
 use object_store::{Error as ObjectStoreError, ObjectStoreExt, PutMode, PutOptions};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::checkpoint::{
-    create_checkpoint_for, create_log_compaction_for, should_create_compaction,
+    create_checkpoint_for_with_timezone, create_log_compaction_for, should_create_compaction,
 };
-use crate::delta_log::cleanup::cleanup_expired_delta_log_files;
+use crate::delta_log::cleanup::cleanup_expired_delta_log_files_with_timezone;
 use crate::delta_log::{CommitOrBytes, LogStoreRef, ObjectStoreRef, resolve_version_timestamp};
 use crate::options::session_user_metadata;
 use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig};
@@ -1396,6 +1398,7 @@ pub struct PostCommitHookProperties {
     create_checkpoint: bool,
     /// Override the EnableExpiredLogCleanUp setting, if None config setting is used
     cleanup_expired_logs: Option<bool>,
+    session_timezone: SparkTimeZone,
 }
 
 pub(crate) const IDENTITY_COMMITINFO_TAG: &str = "delta.identity.schemaUpdate";
@@ -1413,6 +1416,7 @@ pub struct CommitProperties {
     max_retries: usize,
     create_checkpoint: bool,
     cleanup_expired_logs: Option<bool>,
+    session_timezone: SparkTimeZone,
 }
 
 impl Default for CommitProperties {
@@ -1427,6 +1431,7 @@ impl Default for CommitProperties {
             max_retries: DEFAULT_RETRIES,
             create_checkpoint: true,
             cleanup_expired_logs: None,
+            session_timezone: SparkTimeZone::FixedOffset(0),
         }
     }
 }
@@ -1434,7 +1439,18 @@ impl Default for CommitProperties {
 impl CommitProperties {
     /// Captures current session metadata for this commit and its retries.
     pub(crate) fn from_session_config(config: &SessionConfig) -> datafusion_common::Result<Self> {
-        Ok(Self::default().with_user_metadata(session_user_metadata(config)?))
+        Ok(Self::default()
+            .with_user_metadata(session_user_metadata(config)?)
+            .with_session_timezone(session_spark_time_zone(config.options())))
+    }
+
+    pub(crate) fn with_session_timezone(mut self, session_timezone: SparkTimeZone) -> Self {
+        self.session_timezone = session_timezone;
+        self
+    }
+
+    pub(crate) fn session_timezone(&self) -> SparkTimeZone {
+        self.session_timezone
     }
 
     /// Attach operation metrics that will be merged into the Delta log `commitInfo` action
@@ -1543,6 +1559,7 @@ impl From<CommitProperties> for CommitBuilder {
             post_commit_hook: Some(PostCommitHookProperties {
                 create_checkpoint: value.create_checkpoint,
                 cleanup_expired_logs: value.cleanup_expired_logs,
+                session_timezone: value.session_timezone,
             }),
             app_transaction: value.app_transaction,
             user_metadata: value.user_metadata,
@@ -1976,6 +1993,10 @@ impl std::future::IntoFuture for PreparedCommit {
                                 .post_commit
                                 .map(|v| v.cleanup_expired_logs)
                                 .unwrap_or_default(),
+                            session_timezone: this
+                                .post_commit
+                                .map(|v| v.session_timezone)
+                                .unwrap_or(SparkTimeZone::FixedOffset(0)),
                             log_store: this.log_store,
                             table_data: read_snapshot,
                             custom_execute_handler: this.post_commit_hook_handler,
@@ -2239,6 +2260,7 @@ pub struct PostCommit {
     pub data: CommitData,
     create_checkpoint: bool,
     cleanup_expired_logs: Option<bool>,
+    session_timezone: SparkTimeZone,
     log_store: LogStoreRef,
     table_data: Option<Arc<DeltaSnapshot>>,
     custom_execute_handler: Option<Arc<dyn CustomExecuteHandler>>,
@@ -3215,10 +3237,11 @@ impl std::future::IntoFuture for PostCommit {
             let mut checkpoint_created = false;
             if will_create_checkpoint {
                 info!("Creating checkpoint for version {}", this.version);
-                match create_checkpoint_for(
+                match create_checkpoint_for_with_timezone(
                     this.version,
                     this.log_store.as_ref(),
                     post_commit_operation_id,
+                    this.session_timezone,
                 )
                 .await
                 {
@@ -3244,11 +3267,12 @@ impl std::future::IntoFuture for PostCommit {
                 let cutoff_timestamp = (Utc::now().timestamp_millis() - retention_millis)
                     .div_euclid(24 * 60 * 60 * 1000)
                     * (24 * 60 * 60 * 1000);
-                match cleanup_expired_delta_log_files(
+                match cleanup_expired_delta_log_files_with_timezone(
                     s.as_ref(),
                     this.log_store.as_ref(),
                     cutoff_timestamp,
                     Some(post_commit_operation_id),
+                    this.session_timezone,
                 )
                 .await
                 {
@@ -5784,6 +5808,7 @@ mod tests {
             },
             create_checkpoint: false,
             cleanup_expired_logs: Some(false),
+            session_timezone: SparkTimeZone::FixedOffset(0),
             log_store,
             table_data: None,
             custom_execute_handler: None,

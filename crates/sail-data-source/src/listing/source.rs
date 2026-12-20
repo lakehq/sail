@@ -59,8 +59,9 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::formats::json::source::{
-    SAIL_JSON_TEMPORAL_LTZ, SAIL_JSON_TEMPORAL_METADATA_KEY, SAIL_JSON_TEMPORAL_STRING,
-    is_json_temporal_ltz_field, json_temporal_ltz_data_type,
+    SAIL_JSON_TEMPORAL_LTZ, SAIL_JSON_TEMPORAL_LTZ_STRICT, SAIL_JSON_TEMPORAL_METADATA_KEY,
+    SAIL_JSON_TEMPORAL_STRING, SAIL_JSON_TEMPORAL_STRING_STRICT, is_json_temporal_ltz_field,
+    json_temporal_ltz_data_type,
 };
 use crate::listing::catalog_commit::validate_format_partition_options;
 use crate::listing::commit::FileWriteOverwriteMode;
@@ -553,6 +554,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         })?;
         let (fields, file_schema) =
             get_partition_columns_and_file_schema(&schema, info.partition_by)?;
+        let partition_time_zone = read_option(&info.options, "timeZone").map(str::to_owned);
         let mut read_format = T::read(ctx, info.options)?;
         let sampling =
             read_format.configure_schema_inference(ctx, false, info.read_case_sensitive)?;
@@ -589,7 +591,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             read_format: Arc::new(read_format),
             path_glob_filter,
             partition_directories_only: false,
-            partition_time_zone: None,
+            partition_time_zone,
             compression: CompressionTypeVariant::UNCOMPRESSED,
         })?
         .with_registered_read(RegisteredReadOptions {
@@ -981,10 +983,12 @@ fn rewrite_text_temporal_field(
         match leaf_dt {
             DataType::Timestamp(_, Some(_)) => {
                 let mut metadata = field.metadata().clone();
-                metadata.insert(
-                    SAIL_JSON_TEMPORAL_METADATA_KEY.to_string(),
-                    SAIL_JSON_TEMPORAL_LTZ.to_string(),
-                );
+                let tag = if is_try {
+                    SAIL_JSON_TEMPORAL_LTZ
+                } else {
+                    SAIL_JSON_TEMPORAL_LTZ_STRICT
+                };
+                metadata.insert(SAIL_JSON_TEMPORAL_METADATA_KEY.to_string(), tag.to_string());
                 return Arc::new(
                     Field::new(
                         field.name(),
@@ -1000,10 +1004,12 @@ fn rewrite_text_temporal_field(
             | DataType::Time32(_)
             | DataType::Time64(_) => {
                 let mut metadata = field.metadata().clone();
-                metadata.insert(
-                    SAIL_JSON_TEMPORAL_METADATA_KEY.to_string(),
-                    SAIL_JSON_TEMPORAL_STRING.to_string(),
-                );
+                let tag = if is_try {
+                    SAIL_JSON_TEMPORAL_STRING
+                } else {
+                    SAIL_JSON_TEMPORAL_STRING_STRICT
+                };
+                metadata.insert(SAIL_JSON_TEMPORAL_METADATA_KEY.to_string(), tag.to_string());
                 return Arc::new(
                     Field::new(field.name(), DataType::Utf8, field.is_nullable() || is_try)
                         .with_metadata(metadata),

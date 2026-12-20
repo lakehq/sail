@@ -49,6 +49,50 @@ fn unit_rank(unit: TimeUnit) -> u8 {
     }
 }
 
+/// Rescales a timestamp expression from `from_unit` to `to_unit`, using
+/// [`TimestampUnitDownscale`] (Euclidean floor division) when narrowing precision and Arrow
+/// `Cast` / `TryCast` when widening precision.
+pub fn rescale_timestamp_expr(
+    expr: Expr,
+    from_unit: TimeUnit,
+    to_unit: TimeUnit,
+    target_is_ltz: bool,
+    is_try: bool,
+) -> Expr {
+    if from_unit == to_unit {
+        return expr;
+    }
+    if unit_rank(from_unit) > unit_rank(to_unit) {
+        ScalarUDF::from(TimestampUnitDownscale::new(to_unit, target_is_ltz)).call(vec![expr])
+    } else {
+        let target_dt = DataType::Timestamp(to_unit, target_is_ltz.then(|| Arc::from("UTC")));
+        if is_try {
+            Expr::TryCast(TryCast::new(Box::new(expr), target_dt))
+        } else {
+            cast(expr, target_dt)
+        }
+    }
+}
+
+/// Converts a timestamp expression across `TIMESTAMP_NTZ <-> TIMESTAMP_LTZ` in `session_timezone`
+/// and rescales from `from_unit` to `to_unit`.
+pub fn cast_timestamp_tz_and_unit<S: AsRef<str>>(
+    expr: Expr,
+    from_unit: TimeUnit,
+    to_unit: TimeUnit,
+    target_is_ltz: bool,
+    session_timezone: S,
+    is_try: bool,
+) -> Expr {
+    let converted = if target_is_ltz {
+        let tz: Arc<str> = Arc::from(session_timezone.as_ref());
+        cast_timestamp_ntz_to_ltz(expr, &tz, is_try)
+    } else {
+        cast_timestamp_ltz_to_ntz(expr, session_timezone.as_ref(), is_try)
+    };
+    rescale_timestamp_expr(converted, from_unit, to_unit, target_is_ltz, is_try)
+}
+
 /// Returns `true` when `dt` is or recursively contains a temporal, duration, or interval type
 /// across all 10 Arrow container/encoding variants.
 pub fn contains_temporal_or_interval_type(dt: &DataType) -> bool {
@@ -135,7 +179,16 @@ fn leaf_cast_requires_sail_temporal(src_leaf: &DataType, tgt_leaf: &DataType) ->
         ) => true,
         (
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _),
+            DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+            | DataType::Interval(_)
+            | DataType::Duration(_),
+        ) => true,
+        (DataType::Boolean, DataType::Timestamp(_, Some(_))) => true,
+        (
+            DataType::Timestamp(_, Some(_)) | DataType::Date32 | DataType::Date64,
+            DataType::Boolean,
         ) => true,
         _ => false,
     }
@@ -760,38 +813,24 @@ impl<'a> SessionTimestampRewriter<'a> {
                     }
                 }
                 (false, true) => {
-                    let converted = cast_timestamp_ntz_to_ltz(value, &self.session_tz_arc, is_try);
-                    let rescaled = if u1 == u2 {
-                        converted
-                    } else if unit_rank(*u1) > unit_rank(*u2) {
-                        ScalarUDF::from(TimestampUnitDownscale::new(*u2, true))
-                            .call(vec![converted])
-                    } else {
-                        let target_dt = DataType::Timestamp(*u2, Some(Arc::from("UTC")));
-                        if is_try {
-                            Expr::TryCast(TryCast::new(Box::new(converted), target_dt))
-                        } else {
-                            cast(converted, target_dt)
-                        }
-                    };
-                    return Ok(Transformed::yes(rescaled));
+                    return Ok(Transformed::yes(cast_timestamp_tz_and_unit(
+                        value,
+                        *u1,
+                        *u2,
+                        true,
+                        &self.session_tz_arc,
+                        is_try,
+                    )));
                 }
                 (true, false) => {
-                    let converted = cast_timestamp_ltz_to_ntz(value, self.session_timezone, is_try);
-                    let rescaled = if u1 == u2 {
-                        converted
-                    } else if unit_rank(*u1) > unit_rank(*u2) {
-                        ScalarUDF::from(TimestampUnitDownscale::new(*u2, false))
-                            .call(vec![converted])
-                    } else {
-                        let target_dt = DataType::Timestamp(*u2, None);
-                        if is_try {
-                            Expr::TryCast(TryCast::new(Box::new(converted), target_dt))
-                        } else {
-                            cast(converted, target_dt)
-                        }
-                    };
-                    return Ok(Transformed::yes(rescaled));
+                    return Ok(Transformed::yes(cast_timestamp_tz_and_unit(
+                        value,
+                        *u1,
+                        *u2,
+                        false,
+                        self.session_timezone,
+                        is_try,
+                    )));
                 }
             }
         }

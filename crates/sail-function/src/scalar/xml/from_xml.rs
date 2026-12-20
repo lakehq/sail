@@ -9,7 +9,7 @@ use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::kernels::cast_utils::parse_decimal;
 use datafusion::arrow::datatypes::*;
 use datafusion_common::{
-    DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
+    DataFusionError, Result, exec_datafusion_err, exec_err, internal_err, plan_err,
 };
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
@@ -23,14 +23,12 @@ use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use super::reader;
 use crate::scalar::datetime::convert_tz::unpack_if_encoded;
-use crate::scalar::datetime::utils::exec::{
-    StringColumnAccessor, is_empty_or_any_all_null, scalar_string_value,
-};
+use crate::scalar::datetime::utils::exec::{StringColumnAccessor, scalar_string_value};
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 use crate::scalar::datetime::utils::structured::{
     DATE_FORMAT_DEFAULT, date32_to_date64_millis, extract_map_row0_entries,
     parse_structured_date32, parse_structured_time_nanos, parse_structured_timestamp,
-    scale_time_nanos_to_unit,
+    scale_time_nanos_to_unit, short_circuit_empty_or_null_first_arg,
 };
 use crate::utils::nested::downcast_arg;
 
@@ -293,39 +291,17 @@ impl ScalarUDFImpl for FromXml {
             return_field,
             ..
         } = args;
-        let (Some(xml_arg), Some(_schema_arg)) = (args.first(), args.get(1)) else {
-            return exec_err!(
-                "`{}` requires 2 or 3 arguments, got {}",
-                Self::FROM_XML_NAME,
-                args.len()
-            );
-        };
-        if args.len() > 3 {
+        if !(2..=3).contains(&args.len()) {
             return exec_err!(
                 "`{}` requires 2 or 3 arguments, got {}",
                 Self::FROM_XML_NAME,
                 args.len()
             );
         }
-        if number_rows == 0 {
-            return Ok(ColumnarValue::Array(new_empty_array(
-                return_field.data_type(),
-            )));
-        }
-        if is_empty_or_any_all_null(number_rows, &[xml_arg]) {
-            let all_scalar = args
-                .iter()
-                .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
-            return if all_scalar {
-                Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(
-                    return_field.data_type(),
-                )?))
-            } else {
-                Ok(ColumnarValue::Array(new_null_array(
-                    return_field.data_type(),
-                    number_rows,
-                )))
-            };
+        if let Some(out) =
+            short_circuit_empty_or_null_first_arg(&args, number_rows, return_field.data_type())?
+        {
+            return Ok(out);
         }
         let session_timezone = self.session_timezone.to_string();
         let timestamp_ntz = self.timestamp_ntz;
@@ -850,7 +826,11 @@ fn read_xml_element<'a>(
         XmlFieldBuilder::List { .. } | XmlFieldBuilder::Unsupported { .. } => {
             Ok(XmlFieldValue::Null)
         }
-        _ => scalar_element_text(xot, node).map(|text| XmlFieldValue::Text(Cow::Borrowed(text))),
+        _ => scalar_element_text(xot, node).map(|opt| {
+            opt.map_or(XmlFieldValue::Null, |text| {
+                XmlFieldValue::Text(Cow::Borrowed(text))
+            })
+        }),
     }
 }
 
@@ -1016,6 +996,7 @@ fn append_text(
                 Some(&options.timezone),
             ) {
                 Ok(days) => b.append_value(days),
+                Err(e) if options.mode == ParseMode::FailFast => return Err(e),
                 Err(_) => b.append_null(),
             }
         }
@@ -1028,27 +1009,34 @@ fn append_text(
             .and_then(date32_to_date64_millis)
             {
                 Ok(millis) => b.append_value(millis),
+                Err(e) if options.mode == ParseMode::FailFast => return Err(e),
                 Err(_) => b.append_null(),
             }
         }
         XmlFieldBuilder::Time32Second(b) => {
-            match parse_structured_time_nanos(raw, options.time_format.as_ref())
+            let parsed = parse_structured_time_nanos(raw, options.time_format.as_ref())
                 .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Second))
-                .ok()
-                .and_then(|s| i32::try_from(s).ok())
-            {
-                Some(v) => b.append_value(v),
-                None => b.append_null(),
+                .and_then(|s| {
+                    i32::try_from(s)
+                        .map_err(|_| exec_datafusion_err!("Time32(Second) overflow: {s}"))
+                });
+            match parsed {
+                Ok(v) => b.append_value(v),
+                Err(e) if options.mode == ParseMode::FailFast => return Err(e),
+                Err(_) => b.append_null(),
             }
         }
         XmlFieldBuilder::Time32Millisecond(b) => {
-            match parse_structured_time_nanos(raw, options.time_format.as_ref())
+            let parsed = parse_structured_time_nanos(raw, options.time_format.as_ref())
                 .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Millisecond))
-                .ok()
-                .and_then(|ms| i32::try_from(ms).ok())
-            {
-                Some(v) => b.append_value(v),
-                None => b.append_null(),
+                .and_then(|ms| {
+                    i32::try_from(ms)
+                        .map_err(|_| exec_datafusion_err!("Time32(Millisecond) overflow: {ms}"))
+                });
+            match parsed {
+                Ok(v) => b.append_value(v),
+                Err(e) if options.mode == ParseMode::FailFast => return Err(e),
+                Err(_) => b.append_null(),
             }
         }
         XmlFieldBuilder::Time64Microsecond(b) => {
@@ -1056,12 +1044,14 @@ fn append_text(
                 .and_then(|ns| scale_time_nanos_to_unit(ns, TimeUnit::Microsecond))
             {
                 Ok(us) => b.append_value(us),
+                Err(e) if options.mode == ParseMode::FailFast => return Err(e),
                 Err(_) => b.append_null(),
             }
         }
         XmlFieldBuilder::Time64Nanosecond(b) => {
             match parse_structured_time_nanos(raw, options.time_format.as_ref()) {
                 Ok(ns) => b.append_value(ns),
+                Err(e) if options.mode == ParseMode::FailFast => return Err(e),
                 Err(_) => b.append_null(),
             }
         }
@@ -1074,6 +1064,7 @@ fn append_text(
             match parse_structured_timestamp(raw, TimeUnit::Second, *has_tz, fmt, &options.timezone)
             {
                 Ok(secs) => b.append_value(secs),
+                Err(e) if options.mode == ParseMode::FailFast => return Err(e),
                 Err(_) => b.append_null(),
             }
         }
@@ -1091,6 +1082,7 @@ fn append_text(
                 &options.timezone,
             ) {
                 Ok(millis) => b.append_value(millis),
+                Err(e) if options.mode == ParseMode::FailFast => return Err(e),
                 Err(_) => b.append_null(),
             }
         }
@@ -1108,6 +1100,7 @@ fn append_text(
                 &options.timezone,
             ) {
                 Ok(micros) => b.append_value(micros),
+                Err(e) if options.mode == ParseMode::FailFast => return Err(e),
                 Err(_) => b.append_null(),
             }
         }
@@ -1125,6 +1118,7 @@ fn append_text(
                 &options.timezone,
             ) {
                 Ok(nanos) => b.append_value(nanos),
+                Err(e) if options.mode == ParseMode::FailFast => return Err(e),
                 Err(_) => b.append_null(),
             }
         }
@@ -1161,7 +1155,7 @@ fn is_xml_whitespace(text: &str) -> bool {
     text.trim_matches([' ', '\t', '\n', '\r']).is_empty()
 }
 
-fn scalar_element_text(xot: &xot::Xot, node: xot::Node) -> Result<&str> {
+fn scalar_element_text(xot: &xot::Xot, node: xot::Node) -> Result<Option<&str>> {
     let mut value = None;
     for child in xot.children(node) {
         match xot.value(child) {
@@ -1177,7 +1171,7 @@ fn scalar_element_text(xot: &xot::Xot, node: xot::Node) -> Result<&str> {
             _ => {}
         }
     }
-    Ok(value.unwrap_or_default())
+    Ok(value)
 }
 
 fn find_attribute<'a>(

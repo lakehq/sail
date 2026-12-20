@@ -21,9 +21,6 @@ use sail_sql_parser::token::{Punctuation, Token};
 
 use crate::error::{SqlError, SqlResult};
 use crate::expression::{from_ast_expression, from_ast_order_by};
-use crate::literal::datetime::{
-    DateValue, TimeValue, TimestampValue, parse_date_value, parse_time_value, parse_timestamp_value,
-};
 use crate::literal::interval::{IntervalValue, parse_unqualified_interval_string};
 
 fn map_parser_input<'a, C>(
@@ -169,18 +166,6 @@ pub(crate) fn parse_interval_literal(s: &str) -> SqlResult<IntervalLiteral> {
 
 pub fn parse_interval(s: &str) -> SqlResult<IntervalValue> {
     parse_unqualified_interval_string(s, false)
-}
-
-pub fn parse_date(s: &str) -> SqlResult<DateValue> {
-    parse_date_value(s)
-}
-
-pub fn parse_timestamp(s: &str) -> SqlResult<TimestampValue<'_>> {
-    parse_timestamp_value(s)
-}
-
-pub fn parse_time(s: &str) -> SqlResult<TimeValue> {
-    parse_time_value(s)
 }
 
 #[cfg(test)]

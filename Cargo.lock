@@ -7989,7 +7989,6 @@ dependencies = [
 name = "sail-sql-analyzer"
 version = "0.8.0"
 dependencies = [
- "chrono",
  "chumsky 0.14.2",
  "either",
  "lazy_static",

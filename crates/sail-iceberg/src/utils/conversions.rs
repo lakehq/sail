@@ -312,24 +312,22 @@ fn timestamp_literal(
         }
         _ => return Err(incompatible_literal_type(scalar, iceberg_type)),
     };
-    if timezone.is_some_and(|timezone| {
-        !["UTC", "+00:00", "Etc/UTC", "Z"]
-            .iter()
-            .any(|alias| alias.eq_ignore_ascii_case(timezone.trim()))
-    }) {
-        return Err(format!(
-            "Arrow timestamp timezone {timezone:?} is incompatible with Iceberg type {iceberg_type}"
-        ));
-    }
-    let target_unit = match iceberg_type {
-        Type::Primitive(PrimitiveType::Timestamp | PrimitiveType::Timestamptz) => {
-            TimeUnit::Microsecond
-        }
-        Type::Primitive(PrimitiveType::TimestampNs | PrimitiveType::TimestamptzNs) => {
-            TimeUnit::Nanosecond
-        }
+    let (expects_timezone, target_unit) = match iceberg_type {
+        Type::Primitive(PrimitiveType::Timestamp) => (false, TimeUnit::Microsecond),
+        Type::Primitive(PrimitiveType::Timestamptz) => (true, TimeUnit::Microsecond),
+        Type::Primitive(PrimitiveType::TimestampNs) => (false, TimeUnit::Nanosecond),
+        Type::Primitive(PrimitiveType::TimestamptzNs) => (true, TimeUnit::Nanosecond),
         _ => return Err(incompatible_literal_type(scalar, iceberg_type)),
     };
+    match (timezone, expects_timezone) {
+        (Some(tz), true) if !tz.trim().is_empty() => {}
+        (None, false) => {}
+        _ => {
+            return Err(format!(
+                "Arrow timestamp timezone {timezone:?} is incompatible with Iceberg type {iceberg_type}"
+            ));
+        }
+    }
     convert_temporal_unit(value, source_unit, target_unit, iceberg_type).map(PrimitiveLiteral::Long)
 }
 

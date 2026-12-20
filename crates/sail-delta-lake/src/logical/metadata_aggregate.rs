@@ -210,14 +210,17 @@ fn rewrite_exact_ungrouped_aggregate(
     let Some(indices) = metadata_file_indices(scan, source, session)? else {
         return Ok(None);
     };
-    let Ok(files) = source.snapshot().files_batch() else {
+    let session_tz = sail_common_datafusion::session::time_zone::session_spark_time_zone(
+        session.config_options(),
+    );
+    let Ok(files) = source.snapshot().files_batch_with_timezone(&session_tz) else {
         return Ok(None);
     };
     let selected = if indices.len() == files.num_rows() {
-        files.clone()
+        files.into_owned()
     } else {
         let indices = UInt64Array::from_iter_values(indices.into_iter().map(|index| index as u64));
-        take_record_batch(files, &indices)?
+        take_record_batch(files.as_ref(), &indices)?
     };
     let snapshot_stats = SnapshotPruningStats::try_new(&selected, source.snapshot())?;
     rewrite_aggregate(aggregate, &snapshot_stats)
