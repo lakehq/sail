@@ -478,6 +478,8 @@ message XpathTypedUdf {
 
 message SparkToJsonUdf {
   string session_timezone = 1;
+  // Applies to `SparkToJson` only (`None` for `VariantToJson`; defaults to true when unset).
+  optional bool ignore_null_fields = 2;
 }
 
 message SparkToXmlUdf {
