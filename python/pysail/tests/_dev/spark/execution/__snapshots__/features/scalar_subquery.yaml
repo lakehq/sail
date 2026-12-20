@@ -100,6 +100,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -303,6 +306,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -425,6 +431,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -888,6 +897,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -1047,6 +1059,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -1523,6 +1538,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -1682,6 +1700,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -2174,6 +2195,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -2424,6 +2448,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -2552,6 +2579,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -3109,6 +3139,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -3295,6 +3328,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -3840,6 +3876,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -3961,6 +4000,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -4352,6 +4394,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -4486,6 +4531,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -4908,6 +4956,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -5036,6 +5087,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -5521,6 +5575,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -5649,6 +5706,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -6135,6 +6195,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -6257,6 +6320,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -6663,6 +6729,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -6785,6 +6854,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -7246,6 +7318,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -7382,6 +7457,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -7830,6 +7908,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -7966,6 +8047,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -8425,6 +8509,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -8547,6 +8634,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -8982,6 +9072,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -9104,6 +9197,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -9555,6 +9651,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -9678,6 +9777,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -10129,6 +10231,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -10272,6 +10377,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -10771,6 +10879,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -10916,6 +11027,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -11375,6 +11489,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -11499,6 +11616,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -11954,6 +12074,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -12076,6 +12199,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -12482,6 +12608,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -12604,6 +12733,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -13010,6 +13142,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -13133,6 +13268,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -13557,6 +13695,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -13680,6 +13821,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
@@ -14130,6 +14274,9 @@ data:
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after normalize_scalar_subquery_domain:
     SAME TEXT AS ABOVE
 
@@ -14253,6 +14400,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after normalize_scalar_subquery_domain:
