@@ -11977,10 +11977,7 @@ mod tests {
         ));
         let right_lambda = lambda(["__map_zip_right"], col("right"));
         let logical = Expr::HigherOrderFunction(HigherOrderFunction::new(
-            Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(
-                false,
-                Arc::from("America/Los_Angeles"),
-            ))),
+            Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(false))),
             vec![
                 col("left"),
                 right_lambda,
@@ -12005,10 +12002,6 @@ mod tests {
             return plan_err!("decoded UDF is not map_zip_with");
         };
         assert!(!decoded_map_zip_with.ansi_mode());
-        assert_eq!(
-            decoded_map_zip_with.session_timezone(),
-            "America/Los_Angeles"
-        );
         assert_same_result(
             &physical,
             &decoded,
@@ -12231,10 +12224,7 @@ mod tests {
             else_expr: Some(Box::new(v2)),
         });
         let logical = Expr::HigherOrderFunction(HigherOrderFunction::new(
-            Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(
-                true,
-                Arc::from("UTC"),
-            ))),
+            Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(true))),
             vec![col("left"), col("right"), lambda(["k", "v1", "v2"], body)],
         ));
         let physical = create_physical_expr(

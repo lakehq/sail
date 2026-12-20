@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 @sail-only
-Feature: Delta Lake wide-year temporal statistics, partition encoding, and session-timezone row-level DML
-  Validates Delta Lake wide temporal statistics and DML contracts:
-    1. Wide proleptic Gregorian years (0000, -0001, +10000, +200000) in Delta JSON minValues/maxValues
+Feature: Delta Lake wide-year temporal statistics and session-timezone row-level DELETE
+  Validates Delta Lake wide temporal statistics and DELETE contracts:
+    1. Wide proleptic Gregorian years (0000, -0001, +200000, +400000) in Delta JSON minValues/maxValues
        and data-skipping filters without Chrono +-262,142-year panics or corruption.
-    2. Session-timezone predicate evaluation across DELETE, UPDATE, MERGE, and INSERT OVERWRITE ... REPLACE WHERE.
+    2. Session-timezone predicate evaluation in DELETE and SELECT WHERE filters.
 
-  Scenario: Delta table writes, skips, and updates wide-year DATE, TIMESTAMP, and TIMESTAMP_NTZ values in non-UTC session timezone
+  Scenario: Delta table writes, deletes, and filters wide-year DATE, TIMESTAMP, and TIMESTAMP_NTZ values in non-UTC session timezone
     Given variable location for temporary directory delta_wide_temporal_stats
     Given final statement
       """

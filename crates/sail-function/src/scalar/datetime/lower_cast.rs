@@ -8,13 +8,14 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{DFSchema, Result, ScalarValue};
+use datafusion_common::{DFSchema, Result, ScalarValue, internal_err};
 use datafusion_expr::expr::{Cast, ScalarFunction, TryCast};
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Operator, ScalarUDF, ScalarUDFImpl, cast, lit, when,
 };
-use sail_common::datetime::calendar::{MILLIS_PER_DAY, unit_rank};
+use sail_common::datetime::calendar::{MILLIS_PER_DAY, ticks_per_second, unit_rank};
 use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata};
 use sail_common_datafusion::array::record_batch::normalize_field_timestamps_to_utc;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::field_spark_interval_metadata;
@@ -573,76 +574,112 @@ fn lower_temporal_cast_transformed(
         }
     }
 
-    // 9. Non-ANSI Boolean <-> Timestamp(LTZ) and Date -> Boolean (matching container cast lowering)
-    if !ansi_mode && !is_try {
-        match (source_leaf, target_type) {
-            (DataType::Boolean, DataType::Timestamp(to_unit, Some(_))) => {
-                let unpacked = if source_leaf == source_type {
-                    expr
-                } else {
-                    cast(expr, DataType::Boolean)
-                };
-                let micros = cast(
-                    cast(unpacked, DataType::Int64),
-                    DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-                );
-                let converted = match to_unit {
-                    TimeUnit::Microsecond => micros,
-                    TimeUnit::Nanosecond => cast(
-                        micros,
-                        DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
-                    ),
-                    TimeUnit::Second | TimeUnit::Millisecond => {
-                        ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, true))
-                            .call(vec![micros])
-                    }
-                };
-                return Ok(Transformed::yes(converted));
-            }
-            (DataType::Timestamp(_, Some(_)), DataType::Boolean) => {
-                let unpacked = if source_leaf == source_type {
-                    expr
-                } else {
-                    cast(expr, source_leaf.clone())
-                };
-                return Ok(Transformed::yes(
-                    cast(unpacked, DataType::Int64).not_eq(lit(0_i64)),
-                ));
-            }
-            (DataType::Date32 | DataType::Date64, DataType::Boolean) => {
-                let null_bool = lit(ScalarValue::Boolean(None));
-                return Ok(Transformed::yes(
-                    when(expr.is_null(), null_bool.clone()).otherwise(null_bool)?,
-                ));
-            }
-            _ => {}
-        }
+    // 9. Non-ANSI Boolean <-> Timestamp(LTZ) and Date -> Boolean
+    if !ansi_mode
+        && !is_try
+        && matches!(
+            (source_leaf, target_type),
+            (DataType::Boolean, DataType::Timestamp(_, Some(_)))
+                | (
+                    DataType::Timestamp(_, Some(_)) | DataType::Date32 | DataType::Date64,
+                    DataType::Boolean
+                )
+        )
+    {
+        return match lower_legacy_boolean_temporal_cast(
+            expr,
+            source_type,
+            target_type,
+            is_try,
+            session_tz,
+        )? {
+            Some(lowered) => Ok(Transformed::yes(lowered)),
+            None => internal_err!(
+                "expected legacy boolean temporal cast lowering for {source_type} -> {target_type}"
+            ),
+        };
     }
 
     Ok(Transformed::no(expr))
 }
 
-/// Lowers a single temporal/interval `Cast` or `TryCast` to its Spark-compatible Sail UDF,
-/// returning `Ok(Some(lowered))` if rewritten or `Ok(None)` if Arrow `Cast` suffices.
-pub fn lower_temporal_cast(
+/// Returns the tick multiplier/divisor for a `Duration` field's Spark `DayTimeIntervalType`
+/// `endField`, matching Spark `IntervalUtils.scala:921-937` (`DAY` -> `86_400`, `HOUR` ->
+/// `3_600`, `MINUTE` -> `60`, `SECOND` / unqualified -> `1`, scaled by the Arrow `TimeUnit`).
+pub fn day_time_end_field_multiplier(field: &Field) -> i64 {
+    let base = match unwrap_dictionary_and_ree(field.data_type()) {
+        DataType::Duration(unit) => ticks_per_second(*unit),
+        _ => 1_000_000,
+    };
+    match field_spark_interval_metadata(field).ok().flatten() {
+        Some(SparkIntervalMetadata::DayTime { end_field, .. }) => match end_field {
+            DayTimeIntervalField::Day => base * 86_400,
+            DayTimeIntervalField::Hour => base * 3_600,
+            DayTimeIntervalField::Minute => base * 60,
+            DayTimeIntervalField::Second => base,
+        },
+        _ => base,
+    }
+}
+
+/// Lowers legacy (non-ANSI, non-`TRY_CAST`) `Boolean <-> Timestamp(LTZ)` and `Date -> Boolean`
+/// casts shared between `sail-plan` (`cast.rs`) and `lower_cast.rs`.
+pub fn lower_legacy_boolean_temporal_cast(
     expr: Expr,
-    source_type: &DataType,
-    target_type: &DataType,
+    from: &DataType,
+    to: &DataType,
     is_try: bool,
-    session_tz: &str,
-    ansi_mode: bool,
-    target_field: Option<&Field>,
+    _session_tz: &str,
 ) -> Result<Option<Expr>> {
-    let result = lower_temporal_cast_transformed(
-        expr,
-        source_type,
-        target_type,
-        is_try,
-        session_tz,
-        ansi_mode,
-        target_field,
-    )?;
-    Ok(result.transformed.then_some(result.data))
+    if is_try {
+        return Ok(None);
+    }
+    let source_leaf = unwrap_dictionary_and_ree(from);
+    let target_leaf = unwrap_dictionary_and_ree(to);
+    let converted = match (source_leaf, target_leaf) {
+        (DataType::Boolean, DataType::Timestamp(to_unit, Some(_))) => {
+            let unpacked = if source_leaf == from {
+                expr
+            } else {
+                cast(expr, DataType::Boolean)
+            };
+            // Per `Cast.scala:886-887` (`if (b) 1L else 0L`), `true` maps to `1` microsecond
+            // after the UTC epoch (`1970-01-01 00:00:00.000001Z`), `false` to `0`.
+            let micros = cast(
+                cast(unpacked, DataType::Int64),
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+            );
+            match to_unit {
+                TimeUnit::Microsecond => micros,
+                TimeUnit::Nanosecond => cast(
+                    micros,
+                    DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
+                ),
+                TimeUnit::Second | TimeUnit::Millisecond => {
+                    ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, true)).call(vec![micros])
+                }
+            }
+        }
+        (DataType::Timestamp(_, Some(_)), DataType::Boolean) => {
+            let unpacked = if source_leaf == from {
+                expr
+            } else {
+                cast(expr, source_leaf.clone())
+            };
+            cast(unpacked, DataType::Int64).not_eq(lit(0_i64))
+        }
+        (DataType::Date32 | DataType::Date64, DataType::Boolean) => {
+            // Per `Cast.scala:856-857`, casting `DATE` to `BOOLEAN` returns `Boolean` `NULL`.
+            let null_bool = lit(ScalarValue::Boolean(None));
+            when(expr.is_null(), null_bool.clone()).otherwise(null_bool)?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(if target_leaf == to {
+        converted
+    } else {
+        cast(converted, to.clone())
+    }))
 }
 
 fn is_comparison(op: Operator) -> bool {

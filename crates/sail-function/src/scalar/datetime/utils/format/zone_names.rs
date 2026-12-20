@@ -8,24 +8,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arrow::datatypes::TimeUnit;
-use chrono::{DateTime, TimeZone};
-use chrono_tz::{OffsetComponents, TZ_VARIANTS, Tz};
-use sail_common::datetime::calendar::{
-    SECONDS_PER_DAY, civil_from_days_i128, days_from_civil, is_leap_year, iso_weekday_zero_monday,
-    ticks_per_second,
-};
+use chrono_tz::{TZ_VARIANTS, Tz};
+use sail_common::datetime::calendar::ticks_per_second;
 use sail_common::datetime::timezone::SparkTimeZone;
 
 use super::parsing::consume_ignore_case;
 use super::pattern::ZoneStyle;
-
-const UTC_1800_01_01_SECS: i64 = -5_364_662_400;
-const UTC_2100_01_01_SECS: i64 = 4_102_444_800;
-const EIRE_NEGATIVE_DST_START_SECS: i64 = -37_238_400;
-const MOROCCO_NEGATIVE_DST_START_SECS: i64 = 1_540_692_000;
-const NAMIBIA_NEGATIVE_DST_START_SECS: i64 = 637_977_600;
-const REP_NON_LEAP_YEAR: [i64; 7] = [2091, 2097, 2098, 2099, 2094, 2095, 2090];
-const REP_LEAP_YEAR: [i64; 7] = [2080, 2092, 2076, 2088, 2072, 2084, 2096];
 
 /// OpenJDK 17 (`Locale.US`) CLDR `'z'` parse-target overrides where `ZoneTextPrinterParser`
 /// resolves a short abbreviation to a different canonical zone than its formatting rule order.
@@ -403,67 +391,6 @@ fn lowercase_ascii_stack<'a, const N: usize>(s: &str, buf: &'a mut [u8; N]) -> O
         .and_then(|sl| std::str::from_utf8(sl).ok())
 }
 
-fn fold_post_2099_utc_secs(utc_secs: i128) -> Option<i64> {
-    let days = utc_secs.div_euclid(i128::from(SECONDS_PER_DAY));
-    let tod = utc_secs.rem_euclid(i128::from(SECONDS_PER_DAY)) as i64;
-    let (year, month, day) = civil_from_days_i128(days)?;
-    let jan1_days = days_from_civil(year, 1, 1)?;
-    let dow = usize::from(iso_weekday_zero_monday(jan1_days));
-    let rep_year = if is_leap_year(year) {
-        REP_LEAP_YEAR.get(dow).copied()?
-    } else {
-        REP_NON_LEAP_YEAR.get(dow).copied()?
-    };
-    let rep_days = days_from_civil(rep_year, month, day)?;
-    rep_days.checked_mul(SECONDS_PER_DAY)?.checked_add(tod)
-}
-
-/// Evaluates whether OpenJDK 17 (`ZoneRules.isDaylightSavings`) considers `iana` to be in daylight
-/// saving time at `(utc_ticks, unit)`.
-///
-/// `chrono-tz` compiles vanguard tzdata where 3 rules (`Eire`, `Morocco`, `Namibia`) encode
-/// negative DST (`SAVE = -1:00`), whereas OpenJDK 17 uses rearguard positive DST. For all other
-/// zones `dst_offset() > 0` matches `ZoneRules.isDaylightSavings` directly (including historical
-/// anomalies such as `Europe/London` 1968-1971 year-round `+01:00` standard time and 1942 double
-/// summer time, as well as `America/Scoresbysund`'s 2024 standard-offset shift).
-fn iana_is_dst(iana: Tz, utc_ticks: i64, unit: TimeUnit) -> bool {
-    let tps = i128::from(ticks_per_second(unit));
-    let utc_secs = i128::from(utc_ticks).div_euclid(tps);
-    if utc_secs < i128::from(UTC_1800_01_01_SECS) {
-        return false;
-    }
-    let frame_secs = if utc_secs >= i128::from(UTC_2100_01_01_SECS) {
-        match fold_post_2099_utc_secs(utc_secs) {
-            Some(s) => s,
-            None => return false,
-        }
-    } else {
-        match i64::try_from(utc_secs) {
-            Ok(s) => s,
-            Err(_) => return false,
-        }
-    };
-    let Some(dt) = DateTime::from_timestamp(frame_secs, 0) else {
-        return false;
-    };
-    let dst_secs = iana
-        .offset_from_utc_datetime(&dt.naive_utc())
-        .dst_offset()
-        .num_seconds();
-    if dst_secs > 0 {
-        return true;
-    }
-    if dst_secs < 0 {
-        return false;
-    }
-    match iana.name() {
-        "Europe/Dublin" | "Eire" => frame_secs >= EIRE_NEGATIVE_DST_START_SECS,
-        "Africa/Casablanca" | "Africa/El_Aaiun" => frame_secs >= MOROCCO_NEGATIVE_DST_START_SECS,
-        "Africa/Windhoek" => frame_secs >= NAMIBIA_NEGATIVE_DST_START_SECS,
-        _ => false,
-    }
-}
-
 #[inline]
 fn select_rule_text(rule: &ZoneRule, is_dst: bool, full: bool) -> &'static str {
     if is_dst && let Some((dst_s, dst_f, _)) = rule.dst {
@@ -523,7 +450,10 @@ pub(super) fn format_zone_name(
         SparkTimeZone::Iana(iana) => {
             let name = iana.name();
             if let Some(rule) = index.by_zone.get(name).and_then(|&i| index.rules.get(i)) {
-                let is_dst = rule.dst.is_some() && iana_is_dst(iana, utc_ticks, unit);
+                let is_dst = rule.dst.is_some()
+                    && zone.is_daylight_savings_at_utc_secs(
+                        utc_ticks.div_euclid(ticks_per_second(unit)),
+                    );
                 return Some(Cow::Borrowed(select_rule_text(rule, is_dst, full)));
             }
             if !full

@@ -318,7 +318,7 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
             })
             .max();
         if let Some(precision) = widest
-            && precision != target_default_precision
+            && precision < target_default_precision
         {
             metadata.insert(
                 SAIL_TIME_PRECISION_METADATA_KEY.to_string(),

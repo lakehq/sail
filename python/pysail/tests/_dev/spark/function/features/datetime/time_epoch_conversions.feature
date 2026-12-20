@@ -90,6 +90,20 @@ Feature: Epoch timestamp/date/time conversions and non-null current temporal fun
         | 00:00:00 | 00:00:14.123456 | 00:00:14.123456789 | 23:59:59.999 | 23:59:59.999999 | 52200.123457 | 52200123 | 52200123456 |
 
     @spark-4.1
+    Scenario: time_from_seconds coerces with TIME literals and preserves time(6) across interval arithmetic
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          time_from_seconds(1) = TIME '00:00:01' AS eq_time,
+          CAST(time_from_seconds(1) + INTERVAL '1' SECOND AS STRING) AS added_str,
+          typeof(time_from_seconds(1) + INTERVAL '1' SECOND) AS added_type
+        """
+      Then query result
+        | eq_time | added_str | added_type |
+        | true    | 00:00:02  | time(6)    |
+
+    @spark-4.1
     Scenario Outline: time_from_* raises DATETIME_FIELD_OUT_OF_BOUNDS even when ANSI is false: <case>
       Given config spark.sql.timeType.enabled = true
       Given config spark.sql.ansi.enabled = false

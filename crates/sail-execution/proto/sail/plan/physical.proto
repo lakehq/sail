@@ -274,7 +274,6 @@ message CoalesceLazyUdf {
 
 message SparkMapZipWithUdf {
   bool ansi_mode = 1;
-  string session_timezone = 2;
 }
 
 message SparkArrayZipWithUdf {}

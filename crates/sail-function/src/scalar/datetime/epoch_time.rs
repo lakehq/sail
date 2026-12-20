@@ -338,6 +338,9 @@ impl ScalarUDFImpl for FromUnixTime {
         } else {
             cast_arg_to_int64(sec_arg, false, rows, self.name())?
         };
+        if sec_prim.null_count() == sec_prim.len() {
+            return wrap_columnar_output(new_null_array(&DataType::Utf8, rows), all_scalars);
+        }
 
         let spark_tz = resolve_required_spark_tz(self.parsed_tz, &self.session_timezone)?;
         let raw_tz = self.session_timezone.as_ref();

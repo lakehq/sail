@@ -30,7 +30,10 @@ use sail_common::spec::{
     DayTimeIntervalField, SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata,
 };
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::metadata::field_spark_interval_metadata;
+use sail_common_datafusion::metadata::{
+    SAIL_TIME_PRECISION_METADATA_KEY, field_spark_interval_metadata,
+    field_time_precision_metadata_raw,
+};
 
 use crate::error::{unsupported_data_type_exec_err, unsupported_data_types_exec_err};
 use crate::scalar::datetime::time::{time_data_type_for_precision, time_precision_for_data_type};
@@ -580,6 +583,14 @@ pub struct IntervalMathUdf {
     signature: Signature,
 }
 
+fn time_precision_for_field(field: &Field) -> u8 {
+    field_time_precision_metadata_raw(field)
+        .and_then(|raw| raw.parse::<u8>().ok())
+        .filter(|&p| p <= 9)
+        .or_else(|| time_precision_for_data_type(unwrap_dictionary_and_ree(field.data_type())))
+        .unwrap_or(6)
+}
+
 impl IntervalMathUdf {
     pub fn new(
         op: IntervalMathOp,
@@ -618,8 +629,7 @@ impl IntervalMathUdf {
     }
 
     fn time_add_precision(&self, time_f: &Field, iv_f: &Field) -> Result<u8> {
-        let time_p = time_precision_for_data_type(unwrap_dictionary_and_ree(time_f.data_type()))
-            .unwrap_or(6);
+        let time_p = time_precision_for_field(time_f);
         let iv_meta = match field_spark_interval_metadata(iv_f)? {
             Some(m) => Some(m),
             None => self
@@ -779,11 +789,16 @@ impl ScalarUDFImpl for IntervalMathUdf {
                 } else {
                     (rf.as_ref(), lf.as_ref())
                 };
-                Ok(Arc::new(Field::new(
-                    self.name(),
-                    time_data_type_for_precision(self.time_add_precision(tf, ivf)?),
-                    true,
-                )))
+                let precision = self.time_add_precision(tf, ivf)?;
+                let out_dt = time_data_type_for_precision(precision);
+                let mut field = Field::new(self.name(), out_dt.clone(), true);
+                if time_precision_for_data_type(&out_dt) != Some(precision) {
+                    field = field.with_metadata(HashMap::from([(
+                        SAIL_TIME_PRECISION_METADATA_KEY.to_string(),
+                        precision.to_string(),
+                    )]));
+                }
+                Ok(Arc::new(field))
             }
             IntervalMathOp::SubtractDates => field_with_iv_meta(
                 self.name(),
@@ -818,7 +833,7 @@ impl ScalarUDFImpl for IntervalMathUdf {
         let [left, right] = take_function_args(self.name(), &args.args)?;
         match self.op {
             IntervalMathOp::TimeAdd | IntervalMathOp::TimeSub => {
-                let p = time_precision_for_data_type(args.return_field.data_type()).unwrap_or(6);
+                let p = time_precision_for_field(args.return_field.as_ref());
                 self.eval_time_add(left, right, self.op == IntervalMathOp::TimeSub, p)
             }
             IntervalMathOp::SubtractDates => self.eval_subtract_dates(left, right),
@@ -880,6 +895,12 @@ impl IntervalMathUdf {
             }
             results.push(Some(sum as i64));
         }
+        let p = target_p.min(9);
+        let trunc_factor = (!matches!(p, 0 | 3 | 6 | 9)).then(|| 10_i64.pow(9 - u32::from(p)));
+        let trunc = |ns: i64| match trunc_factor {
+            Some(factor) => (ns / factor) * factor,
+            None => ns,
+        };
         let out: ArrayRef = match target_p {
             0 => {
                 let mut b = Time32SecondBuilder::with_capacity(len);
@@ -892,19 +913,21 @@ impl IntervalMathUdf {
                 let mut b = Time32MillisecondBuilder::with_capacity(len);
                 results
                     .into_iter()
-                    .for_each(|v| b.append_option(v.map(|ns| (ns / 1_000_000) as i32)));
+                    .for_each(|v| b.append_option(v.map(|ns| (trunc(ns) / 1_000_000) as i32)));
                 Arc::new(b.finish())
             }
             4..=6 => {
                 let mut b = Time64MicrosecondBuilder::with_capacity(len);
                 results
                     .into_iter()
-                    .for_each(|v| b.append_option(v.map(|ns| ns / 1_000)));
+                    .for_each(|v| b.append_option(v.map(|ns| trunc(ns) / 1_000)));
                 Arc::new(b.finish())
             }
             _ => {
                 let mut b = Time64NanosecondBuilder::with_capacity(len);
-                results.into_iter().for_each(|v| b.append_option(v));
+                results
+                    .into_iter()
+                    .for_each(|v| b.append_option(v.map(trunc)));
                 Arc::new(b.finish())
             }
         };

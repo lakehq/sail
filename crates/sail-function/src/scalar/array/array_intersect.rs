@@ -20,7 +20,9 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use sail_common_datafusion::metadata::coerced_type_field;
-use sail_common_datafusion::type_coercion::binary_type_coercion::tightest_common_type;
+use sail_common_datafusion::type_coercion::binary_type_coercion::{
+    cast_forces_nullable, tightest_common_type,
+};
 
 use crate::scalar::utils::make_scalar_function;
 
@@ -150,9 +152,16 @@ impl ScalarUDFImpl for ArrayIntersect {
                                 f2.data_type()
                             ))
                         })?;
+                    let n1 = f1.is_nullable() || cast_forces_nullable(f1.data_type(), &common);
+                    let n2 = f2.is_nullable() || cast_forces_nullable(f2.data_type(), &common);
                     (
-                        Arc::new(f1.as_ref().clone().with_data_type(common.clone())),
-                        Arc::new(f2.as_ref().clone().with_data_type(common)),
+                        Arc::new(
+                            f1.as_ref()
+                                .clone()
+                                .with_data_type(common.clone())
+                                .with_nullable(n1),
+                        ),
+                        Arc::new(f2.as_ref().clone().with_data_type(common).with_nullable(n2)),
                     )
                 };
                 if is_large {
@@ -177,7 +186,9 @@ fn intersect_element_field(field1: &FieldRef, field2: &FieldRef) -> Result<Field
             .unwrap_or_else(|| field1.data_type().clone());
         (field1.name(), common)
     };
-    let contains_null = field1.is_nullable() && field2.is_nullable();
+    let n1 = field1.is_nullable() || cast_forces_nullable(field1.data_type(), &data_type);
+    let n2 = field2.is_nullable() || cast_forces_nullable(field2.data_type(), &data_type);
+    let contains_null = n1 && n2;
     let target = Field::new(name, data_type, contains_null);
     coerced_type_field(&target, &[field1.as_ref(), field2.as_ref()])
 }

@@ -110,13 +110,9 @@ pub(crate) fn get_lambda_parameters(
     function_name: &str,
     fields: &[ValueOrLambda<FieldRef, Option<FieldRef>>],
     ansi_mode: bool,
-    session_timezone: &str,
 ) -> PlanResult<Vec<Vec<FieldRef>>> {
     let normalized_function_name = function_name.trim().to_lowercase();
-    let map_zip_with_udf = Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(
-        ansi_mode,
-        Arc::from(session_timezone),
-    )));
+    let map_zip_with_udf = Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(ansi_mode)));
     let udf: &Arc<HigherOrderUDF> = match normalized_function_name.as_str() {
         "aggregate" | "reduce" => &SPARK_ARRAY_AGGREGATE_UDF,
         "filter" => &SPARK_ARRAY_FILTER_UDF,
@@ -702,7 +698,7 @@ fn map_zip_with(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         right = cast_map_temporal_key(right, &right_type, &target_key_type);
     }
     let right = lambda_with_fresh_parameter(right, "__map_zip_right")?;
-    let udf = MapZipWith::new(plan_config.ansi_mode, Arc::from("UTC"));
+    let udf = MapZipWith::new(plan_config.ansi_mode);
     Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
         Arc::new(HigherOrderUDF::new_from_impl(udf)),
         vec![left, right, function],

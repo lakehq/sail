@@ -237,11 +237,11 @@ impl ScalarUDFImpl for MakeTimestamp {
             }
             [y_arg, m_arg, d_arg, h_arg, min_arg, sec_arg, rest @ ..] if rest.len() <= 1 => {
                 let fail_on_error = self.ansi_mode && !self.is_try;
-                let years = cast_arg_to_int32(y_arg, fail_on_error, eval_rows, self.name())?;
-                let months = cast_arg_to_int32(m_arg, fail_on_error, eval_rows, self.name())?;
-                let days = cast_arg_to_int32(d_arg, fail_on_error, eval_rows, self.name())?;
-                let hours = cast_arg_to_int32(h_arg, fail_on_error, eval_rows, self.name())?;
-                let mins = cast_arg_to_int32(min_arg, fail_on_error, eval_rows, self.name())?;
+                let years = cast_arg_to_int32(y_arg, self.ansi_mode, eval_rows, self.name())?;
+                let months = cast_arg_to_int32(m_arg, self.ansi_mode, eval_rows, self.name())?;
+                let days = cast_arg_to_int32(d_arg, self.ansi_mode, eval_rows, self.name())?;
+                let hours = cast_arg_to_int32(h_arg, self.ansi_mode, eval_rows, self.name())?;
+                let mins = cast_arg_to_int32(min_arg, self.ansi_mode, eval_rows, self.name())?;
                 let secs =
                     to_decimal128_sec_col(sec_arg, SECONDS_PRECISION, eval_rows, self.name())?;
                 let tz_acc = rest

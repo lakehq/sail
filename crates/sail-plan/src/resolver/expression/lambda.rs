@@ -83,8 +83,7 @@ impl PlanResolver<'_> {
             })
             .collect::<PlanResult<Vec<_>>>()?;
         let mut lambda_params =
-            get_lambda_parameters(function_name, &fields, self.config.ansi_mode, "UTC")?
-                .into_iter();
+            get_lambda_parameters(function_name, &fields, self.config.ansi_mode)?.into_iter();
 
         let mut names: Vec<String> = Vec::with_capacity(slots.len());
         let mut exprs: Vec<expr::Expr> = Vec::with_capacity(slots.len());

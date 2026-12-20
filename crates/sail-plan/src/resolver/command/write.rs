@@ -1524,7 +1524,11 @@ impl PlanResolver<'_> {
                                     stage_options.location = None;
                                 }
                                 let staged = match manager
-                                    .stage_table_replacement(&catalog_table, stage_options)
+                                    .stage_table_replacement_in_time_zone(
+                                        &catalog_table,
+                                        stage_options,
+                                        self.config.spark_timezone,
+                                    )
                                     .await
                                 {
                                     Ok(Some(staged)) => Some(staged),

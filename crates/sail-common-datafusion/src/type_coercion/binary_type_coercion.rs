@@ -978,29 +978,10 @@ pub fn tightest_common_type(lhs_type: &DataType, rhs_type: &DataType) -> Option<
     if lhs_type.equals_datatype(rhs_type) {
         return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
     }
-    let is_datetime_or_interval = |dt: &DataType| {
-        matches!(
-            dt,
-            DataType::Date32
-                | DataType::Date64
-                | DataType::Time32(_)
-                | DataType::Time64(_)
-                | DataType::Timestamp(_, _)
-                | DataType::Interval(_)
-                | DataType::Duration(_)
-        )
-    };
-    let datetime_coercion = |l: &DataType, r: &DataType| {
-        if is_datetime_or_interval(l) && is_datetime_or_interval(r) {
-            temporal_coercion_nonstrict_timezone(l, r)
-        } else {
-            None
-        }
-    };
     binary_numeric_coercion(lhs_type, rhs_type)
         .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, tightest_common_type))
         .or_else(|| ree_coercion(lhs_type, rhs_type, true, tightest_common_type))
-        .or_else(|| datetime_coercion(lhs_type, rhs_type))
+        .or_else(|| tightest_temporal_coercion(lhs_type, rhs_type))
         .or_else(|| string_coercion(lhs_type, rhs_type))
         .or_else(|| list_coercion(lhs_type, rhs_type, tightest_common_type))
         .or_else(|| null_coercion(lhs_type, rhs_type))
@@ -1008,6 +989,34 @@ pub fn tightest_common_type(lhs_type: &DataType, rhs_type: &DataType) -> Option<
         .or_else(|| struct_coercion(lhs_type, rhs_type, tightest_common_type))
         .or_else(|| map_coercion(lhs_type, rhs_type, tightest_common_type))
         .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
+}
+
+fn tightest_temporal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    use arrow::datatypes::DataType::*;
+    match (lhs_type, rhs_type) {
+        (Date32, Date64) | (Date64, Date32) => Some(Date64),
+        (Timestamp(lhs_unit, lhs_tz), Timestamp(rhs_unit, rhs_tz)) => {
+            let tz = match (lhs_tz, rhs_tz) {
+                (Some(_), _) | (_, Some(_)) => Some(Arc::from("UTC")),
+                (None, None) => None,
+            };
+            Some(Timestamp(timeunit_coercion(lhs_unit, rhs_unit), tz))
+        }
+        (Timestamp(unit, tz), Date32 | Date64) | (Date32 | Date64, Timestamp(unit, tz)) => {
+            Some(Timestamp(
+                timeunit_coercion(&TimeUnit::Microsecond, unit),
+                tz.as_ref().map(|_| Arc::from("UTC")),
+            ))
+        }
+        (Time32(_) | Time64(_), Time32(_) | Time64(_)) => time_coercion(lhs_type, rhs_type),
+        (Duration(lhs_unit), Duration(rhs_unit)) => {
+            Some(Duration(timeunit_coercion(lhs_unit, rhs_unit)))
+        }
+        (Interval(lhs_unit), Interval(rhs_unit)) if lhs_unit == rhs_unit => {
+            Some(Interval(*lhs_unit))
+        }
+        _ => None,
+    }
 }
 
 /// Spark set operations unify numeric/string pairs numerically in ANSI mode and
@@ -2338,6 +2347,26 @@ fn temporal_math_coercion(
     }
 }
 
+fn time_type_for_unit(unit: TimeUnit) -> DataType {
+    match unit {
+        TimeUnit::Second | TimeUnit::Millisecond => DataType::Time32(unit),
+        TimeUnit::Microsecond | TimeUnit::Nanosecond => DataType::Time64(unit),
+    }
+}
+
+fn time_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    use arrow::datatypes::DataType::{Time32, Time64};
+
+    match (lhs_type, rhs_type) {
+        (Time32(lhs_unit) | Time64(lhs_unit), Time32(rhs_unit) | Time64(rhs_unit))
+            if is_time_with_valid_unit(lhs_type) && is_time_with_valid_unit(rhs_type) =>
+        {
+            Some(time_type_for_unit(timeunit_coercion(lhs_unit, rhs_unit)))
+        }
+        _ => None,
+    }
+}
+
 fn temporal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::*;
     use arrow::datatypes::IntervalUnit::*;
@@ -2350,6 +2379,7 @@ fn temporal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataTyp
         (Date64, Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64)
         | (Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64, Date64) => Some(Date64),
         (Date64, Date32) | (Date32, Date64) => Some(Date64),
+        (Time32(_) | Time64(_), Time32(_) | Time64(_)) => time_coercion(lhs_type, rhs_type),
         (Date32, Time32(_)) | (Time32(_), Date32) => Some(Timestamp(Nanosecond, None)),
         (Date32, Time64(_)) | (Time64(_), Date32) => Some(Timestamp(Nanosecond, None)),
         (Date64, Time32(_)) | (Time32(_), Date64) => Some(Timestamp(Nanosecond, None)),

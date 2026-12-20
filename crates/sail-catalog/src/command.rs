@@ -1333,34 +1333,39 @@ impl CatalogCommand {
                                 .alter_table_with_schema(&table, catalog_options, schema)
                                 .await?;
                         } else {
-                            manager.alter_table(&table, catalog_options).await?;
+                            manager
+                                .alter_table_in_time_zone(&table, catalog_options, session_tz)
+                                .await?;
                         }
                         if let Some(partition_by) = result.partition_by {
                             manager
-                                .alter_table(
+                                .alter_table_in_time_zone(
                                     &table,
                                     AlterTableOptions::SetPartitioning { partition_by },
+                                    session_tz,
                                 )
                                 .await?;
                         }
                         if !result.properties.is_empty() {
                             manager
-                                .alter_table(
+                                .alter_table_in_time_zone(
                                     &table,
                                     AlterTableOptions::SetTableProperties {
                                         properties: result.properties,
                                     },
+                                    session_tz,
                                 )
                                 .await?;
                         }
                         if !result.removed_properties.is_empty() {
                             manager
-                                .alter_table(
+                                .alter_table_in_time_zone(
                                     &table,
                                     AlterTableOptions::UnsetTableProperties {
                                         keys: result.removed_properties,
                                         if_exists: true,
                                     },
+                                    session_tz,
                                 )
                                 .await?;
                         }

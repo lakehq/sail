@@ -3,7 +3,23 @@
 //! Re-exports of [`crate::datetime`] utilities.
 
 pub use crate::datetime::calendar::{
-    MAX_TIME_ZONE_OFFSET_MICROS, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE,
-    MICROS_PER_SECOND, time_unit_to_multiplier,
+    MAX_TIME_ZONE_OFFSET_MICROS, MICROS_PER_HOUR, MICROS_PER_SECOND,
 };
 pub use crate::datetime::{get_system_timezone, is_fixed_zero_offset_timezone};
+
+// Convert an epoch day in the timestamp range to its proleptic Gregorian date.
+// Retained verbatim for Lean formal verification (`hax.toml`: `sail_common::utils::datetime::civil_from_days`).
+pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = shifted_month + if shifted_month < 10 { 3 } else { -9 };
+    year += if month <= 2 { 1 } else { 0 };
+    (year, month as u32, day as u32)
+}

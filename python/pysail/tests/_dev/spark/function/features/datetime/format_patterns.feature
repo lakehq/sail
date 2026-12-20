@@ -163,7 +163,7 @@ Feature: DateTimeFormatter pattern engine, to_char/to_varchar, parse functions, 
         | 2024-01-15 | 1970-01-01 00:00:00 |
 
     @sail-only
-    Scenario: Format pattern compilation is skipped on runtime NULL data and 0-row batches
+    Scenario: Format pattern compilation is skipped on runtime NULL data
       When query
         """
         SELECT
@@ -183,6 +183,31 @@ Feature: DateTimeFormatter pattern engine, to_char/to_varchar, parse functions, 
       Then query result
         | r1   | r2   | r3   | r4   | r5   |
         | NULL | NULL | NULL | NULL | NULL |
+
+    @sail-only
+    Scenario: Format pattern compilation is skipped on 0-row batches
+      When query
+        """
+        SELECT
+          to_timestamp(CAST(id AS STRING), 'invalid_pattern_#') AS r1,
+          to_date(CAST(id AS STRING), 'invalid_pattern_#') AS r2,
+          date_format(timestamp_micros(id), 'invalid_pattern_#') AS r3,
+          unix_timestamp(CAST(id AS STRING), 'invalid_pattern_#') AS r4,
+          from_unixtime(id, 'invalid_pattern_#') AS r5
+        FROM range(0)
+        """
+      Then query result
+        | r1 | r2 | r3 | r4 | r5 |
+
+    Scenario: from_unixtime returns NULL without validating format when string seconds fail legacy cast
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT from_unixtime('abc', 'INVALID') AS r
+        """
+      Then query result
+        | r    |
+        | NULL |
 
     @sail-only
     Scenario: Two-argument typed to_timestamp_ntz, to_timestamp_ltz, and to_date preserve uncorrupted wall-clock values

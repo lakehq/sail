@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::{DFSchemaRef, ScalarValue};
-use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
+use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
 use sail_common::datetime::calendar::time_unit_to_multiplier;
 use sail_common::spec;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
@@ -18,10 +18,11 @@ use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::interval::YearMonthIntervalMonths;
-use sail_function::scalar::datetime::timestamp::{NumericTimestampMode, Timestamp};
-use sail_function::scalar::datetime::timestamp_cast::{
-    ContainerTemporalCast, TimestampUnitDownscale,
+use sail_function::scalar::datetime::lower_cast::{
+    day_time_end_field_multiplier, lower_legacy_boolean_temporal_cast,
 };
+use sail_function::scalar::datetime::timestamp::{NumericTimestampMode, Timestamp};
+use sail_function::scalar::datetime::timestamp_cast::ContainerTemporalCast;
 use sail_function::scalar::datetime::timestamp_numeric::{TimeToNumeric, TimestampToNumeric};
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
@@ -210,7 +211,7 @@ fn validate_explicit_cast_types(
 }
 
 /// Returns `true` for SQL-only temporal leaf casts intentionally skipped by
-/// `lower_cast::lower_temporal_cast` (so internal raw physical tick casts stay intact).
+/// `lower_cast::rewrite_session_timestamp_node` (so internal raw physical tick casts stay intact).
 fn leaf_requires_sql_only_temporal_cast(src: &DataType, tgt: &DataType) -> bool {
     if src == tgt || matches!(src, DataType::Null) {
         return false;
@@ -220,6 +221,10 @@ fn leaf_requires_sql_only_temporal_cast(src: &DataType, tgt: &DataType) -> bool 
         (DataType::Timestamp(_, Some(_)), t) if t.is_numeric() => true,
         (DataType::Time32(_) | DataType::Time64(_), DataType::Timestamp(_, _)) => true,
         (DataType::Time32(_) | DataType::Time64(_), t) if t.is_integer() || t.is_decimal() => true,
+        (s, DataType::Duration(_)) if s.is_numeric() => true,
+        (DataType::Duration(_), t) if t.is_numeric() => true,
+        (s, DataType::Interval(IntervalUnit::YearMonth)) if s.is_integer() => true,
+        (DataType::Interval(IntervalUnit::YearMonth), t) if t.is_integer() => true,
         _ => false,
     }
 }
@@ -547,51 +552,19 @@ impl PlanResolver<'_> {
                 ))
                 .call(vec![expr])
             }
-            (DataType::Boolean, DataType::Timestamp(to_unit, Some(_)), false)
+            (DataType::Boolean, DataType::Timestamp(_, Some(_)), false)
+            | (DataType::Timestamp(_, Some(_)), DataType::Boolean, false)
+            | (DataType::Date32 | DataType::Date64, DataType::Boolean, false)
                 if !self.config.ansi_mode =>
             {
-                let unpacked = if raw_from == expr_type {
-                    expr
-                } else {
-                    cast(expr, DataType::Boolean)
-                };
-                // Per `Cast.scala:886-887` (`if (b) 1L else 0L`), `true` maps to `1` microsecond
-                // after the UTC epoch (`1970-01-01 00:00:00.000001Z`), `false` to `0`.
-                let micros = cast(
-                    cast(unpacked, DataType::Int64),
-                    DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-                );
-                let converted = match to_unit {
-                    TimeUnit::Microsecond => micros,
-                    TimeUnit::Nanosecond => cast(
-                        micros,
-                        DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
-                    ),
-                    TimeUnit::Second | TimeUnit::Millisecond => {
-                        ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, true))
-                            .call(vec![micros])
-                    }
-                };
-                wrap_encoded_target(converted, &raw_to, &cast_to_type, false)
-            }
-            (DataType::Timestamp(_, Some(_)), DataType::Boolean, false)
-                if !self.config.ansi_mode =>
-            {
-                let unpacked = if raw_from == expr_type {
-                    expr
-                } else {
-                    cast(expr, raw_from.clone())
-                };
-                let converted = cast(unpacked, DataType::Int64).not_eq(lit(0_i64));
-                wrap_encoded_target(converted, &raw_to, &cast_to_type, false)
-            }
-            (DataType::Date32 | DataType::Date64, DataType::Boolean, false)
-                if !self.config.ansi_mode =>
-            {
-                // Per `Cast.scala:856-857`, casting `DATE` to `BOOLEAN` returns `Boolean` `NULL`.
-                let null_bool = lit(ScalarValue::Boolean(None));
-                let converted = when(expr.is_null(), null_bool.clone()).otherwise(null_bool)?;
-                wrap_encoded_target(converted, &raw_to, &cast_to_type, false)
+                lower_legacy_boolean_temporal_cast(
+                    expr,
+                    &expr_type,
+                    &cast_to_type,
+                    false,
+                    &self.config.session_timezone,
+                )?
+                .ok_or_else(|| cast_mismatch_err(&raw_from, &raw_to))?
             }
             (from, DataType::Timestamp(to_unit, Some(_)), is_try) if from.is_numeric() => {
                 let numeric_mode = if is_try {
@@ -689,12 +662,55 @@ impl PlanResolver<'_> {
                 }
             }
             (DataType::Duration(time_unit), to, is_try) if to.is_numeric() => {
-                let seconds = cast(cast(expr, DataType::Int64), DataType::Float64)
-                    .div(lit(time_unit_to_multiplier(time_unit) as f64));
-                if is_try {
-                    try_cast(seconds, cast_to_type.clone())
+                let mut duration_field =
+                    expr_field.as_ref().clone().with_data_type(raw_from.clone());
+                if !duration_field
+                    .metadata()
+                    .contains_key(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                    && let Some(meta) = spark_interval_metadata_for_expression(&expr, schema)?
+                {
+                    let mut metadata = duration_field.metadata().clone();
+                    metadata.insert(
+                        spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                        meta.to_json()?,
+                    );
+                    duration_field = duration_field.with_metadata(metadata);
+                }
+                let base = time_unit_to_multiplier(time_unit);
+                let mul = day_time_end_field_multiplier(&duration_field);
+                let unpacked = if raw_from == expr_type {
+                    expr
                 } else {
-                    cast(seconds, cast_to_type.clone())
+                    cast(expr, raw_from.clone())
+                };
+                let raw_ticks = cast(unpacked, DataType::Int64);
+                let value = if to.is_integer() {
+                    if mul == 1 {
+                        raw_ticks
+                    } else {
+                        raw_ticks.div(lit(mul))
+                    }
+                } else if to.is_decimal() {
+                    if mul > base {
+                        raw_ticks.div(lit(mul))
+                    } else {
+                        match time_unit {
+                            TimeUnit::Second => raw_ticks,
+                            TimeUnit::Millisecond => cast(raw_ticks, DataType::Decimal128(20, 0))
+                                .mul(lit(ScalarValue::Decimal128(Some(1), 4, 3))),
+                            TimeUnit::Microsecond => cast(raw_ticks, DataType::Decimal128(20, 0))
+                                .mul(lit(ScalarValue::Decimal128(Some(1), 7, 6))),
+                            TimeUnit::Nanosecond => cast(raw_ticks, DataType::Decimal128(20, 0))
+                                .mul(lit(ScalarValue::Decimal128(Some(1), 10, 9))),
+                        }
+                    }
+                } else {
+                    cast(raw_ticks, DataType::Float64).div(lit(mul as f64))
+                };
+                if is_try {
+                    try_cast(value, cast_to_type.clone())
+                } else {
+                    cast(value, cast_to_type.clone())
                 }
             }
             (DataType::Interval(IntervalUnit::YearMonth), to, is_try) if to.is_integer() => {

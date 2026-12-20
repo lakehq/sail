@@ -12,6 +12,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     LakeSourceConvertToDeltaInfo, LakeSourceCreateTableColumn,
 };
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
 use crate::command::ConvertTarget;
 use crate::error::{CatalogError, CatalogResult};
@@ -246,12 +247,13 @@ pub(crate) async fn convert_to_delta(
             };
             let mut access_cleanups = TableAccessCleanupGuard::default();
             let Some(mut staged) = manager
-                .stage_table_replacement(
+                .stage_table_replacement_in_time_zone(
                     &name,
                     StageTableOptions::DeltaConvert {
                         definition: stage_options,
                         source: Box::new(status.kind.clone()),
                     },
+                    session_spark_time_zone(ctx.session_config().options()),
                 )
                 .await?
             else {

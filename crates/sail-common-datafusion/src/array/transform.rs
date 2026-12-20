@@ -605,7 +605,87 @@ pub fn map_arrow_array_with_nulls<F>(
 where
     F: Fn(&ArrayRef, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
 {
-    if let Some(mapped) = leaf_fn(array, target_field, inherited_nulls)? {
+    map_arrow_array_impl(
+        array,
+        None,
+        target_field,
+        inherited_nulls,
+        options,
+        &|arr, _, tf, nulls| leaf_fn(arr, tf, nulls),
+    )
+}
+
+/// Recursively transforms `array` from `source_field` to `target_field` across all 10 Arrow
+/// container and encoding types, threading both the matching source field (preserving outer
+/// metadata across `Dictionary` and `RunEndEncoded` wrappers) and target field to `leaf_fn`.
+pub fn map_arrow_array_with_fields<F>(
+    array: &ArrayRef,
+    source_field: &Field,
+    target_field: &Field,
+    inherited_nulls: Option<&NullBuffer>,
+    options: &MapArrayOptions,
+    leaf_fn: &F,
+) -> Result<ArrayRef>
+where
+    F: Fn(&ArrayRef, &Field, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
+{
+    map_arrow_array_impl(
+        array,
+        Some(source_field),
+        target_field,
+        inherited_nulls,
+        options,
+        &|arr, sf, tf, nulls| match sf {
+            Some(src) => leaf_fn(arr, src, tf, nulls),
+            None => {
+                let fallback = Field::new("", arr.data_type().clone(), true);
+                leaf_fn(arr, &fallback, tf, nulls)
+            }
+        },
+    )
+}
+
+fn source_list_elem(source_field: Option<&Field>) -> Option<&Field> {
+    match source_field?.data_type() {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f) => Some(f.as_ref()),
+        _ => None,
+    }
+}
+
+fn source_dict_value_field(source_field: Option<&Field>, fallback_dt: &DataType) -> Option<Field> {
+    let sf = source_field?;
+    let val_dt = match sf.data_type() {
+        DataType::Dictionary(_, v) => v.as_ref(),
+        _ => fallback_dt,
+    };
+    Some(Field::new("value", val_dt.clone(), sf.is_nullable()).with_metadata(sf.metadata().clone()))
+}
+
+fn merge_outer_field_metadata(outer: &Field, inner: &Field) -> Option<Field> {
+    if outer.metadata().is_empty() {
+        return None;
+    }
+    let mut meta = inner.metadata().clone();
+    meta.extend(outer.metadata().iter().map(|(k, v)| (k.clone(), v.clone())));
+    Some(inner.clone().with_metadata(meta))
+}
+
+fn map_arrow_array_impl<F>(
+    array: &ArrayRef,
+    source_field: Option<&Field>,
+    target_field: &Field,
+    inherited_nulls: Option<&NullBuffer>,
+    options: &MapArrayOptions,
+    leaf_fn: &F,
+) -> Result<ArrayRef>
+where
+    F: Fn(&ArrayRef, Option<&Field>, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
+{
+    if let Some(mapped) = leaf_fn(array, source_field, target_field, inherited_nulls)? {
         return Ok(mapped);
     }
 
@@ -628,12 +708,18 @@ where
                 )));
             }
             let child_nulls = NullBuffer::union(inherited_nulls, s.nulls());
+            let source_fields = source_field.and_then(|sf| match sf.data_type() {
+                DataType::Struct(fields) => Some(fields),
+                _ => None,
+            });
             let children = s
                 .columns()
                 .iter()
                 .zip(target_fields.iter())
-                .map(|(c, tf)| {
-                    map_arrow_array_with_nulls(c, tf, child_nulls.as_ref(), options, leaf_fn)
+                .enumerate()
+                .map(|(i, (c, tf))| {
+                    let sf = source_fields.and_then(|fields| fields.get(i).map(Arc::as_ref));
+                    map_arrow_array_impl(c, sf, tf, child_nulls.as_ref(), options, leaf_fn)
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(Arc::new(StructArray::try_new_with_length(
@@ -643,23 +729,55 @@ where
                 s.len(),
             )?))
         }
-        (DataType::List(_), DataType::List(tf)) => {
-            map_generic_list::<i32, _>(array, tf, inherited_nulls, options, leaf_fn)
-        }
-        (DataType::LargeList(_), DataType::LargeList(tf)) => {
-            map_generic_list::<i64, _>(array, tf, inherited_nulls, options, leaf_fn)
-        }
-        (DataType::ListView(_), DataType::List(tf)) => {
-            map_list_view_to_list::<i32, _>(array, tf, inherited_nulls, options, leaf_fn)
-        }
-        (DataType::LargeListView(_), DataType::LargeList(tf)) => {
-            map_list_view_to_list::<i64, _>(array, tf, inherited_nulls, options, leaf_fn)
-        }
-        (DataType::ListView(_), DataType::ListView(tf)) => {
-            map_generic_list_view::<i32, _>(array, tf, inherited_nulls, options, leaf_fn)
-        }
+        (DataType::List(_), DataType::List(tf)) => map_generic_list::<i32, _>(
+            array,
+            source_list_elem(source_field),
+            tf,
+            inherited_nulls,
+            options,
+            leaf_fn,
+        ),
+        (DataType::LargeList(_), DataType::LargeList(tf)) => map_generic_list::<i64, _>(
+            array,
+            source_list_elem(source_field),
+            tf,
+            inherited_nulls,
+            options,
+            leaf_fn,
+        ),
+        (DataType::ListView(_), DataType::List(tf)) => map_list_view_to_list::<i32, _>(
+            array,
+            source_list_elem(source_field),
+            tf,
+            inherited_nulls,
+            options,
+            leaf_fn,
+        ),
+        (DataType::LargeListView(_), DataType::LargeList(tf)) => map_list_view_to_list::<i64, _>(
+            array,
+            source_list_elem(source_field),
+            tf,
+            inherited_nulls,
+            options,
+            leaf_fn,
+        ),
+        (DataType::ListView(_), DataType::ListView(tf)) => map_generic_list_view::<i32, _>(
+            array,
+            source_list_elem(source_field),
+            tf,
+            inherited_nulls,
+            options,
+            leaf_fn,
+        ),
         (DataType::LargeListView(_), DataType::LargeListView(tf)) => {
-            map_generic_list_view::<i64, _>(array, tf, inherited_nulls, options, leaf_fn)
+            map_generic_list_view::<i64, _>(
+                array,
+                source_list_elem(source_field),
+                tf,
+                inherited_nulls,
+                options,
+                leaf_fn,
+            )
         }
         (DataType::FixedSizeList(_, src_sz), DataType::FixedSizeList(tf, dst_sz))
             if src_sz == dst_sz =>
@@ -687,8 +805,14 @@ where
                 .as_ref()
                 .filter(|n| options.mask_inactive_slots && n.null_count() > 0)
                 .map(|n| n.expand(elem_len));
-            let values =
-                map_arrow_array_with_nulls(fsl.values(), tf, expanded.as_ref(), options, leaf_fn)?;
+            let values = map_arrow_array_impl(
+                fsl.values(),
+                source_list_elem(source_field),
+                tf,
+                expanded.as_ref(),
+                options,
+                leaf_fn,
+            )?;
             Ok(Arc::new(FixedSizeListArray::try_new_with_length(
                 Arc::clone(tf),
                 *dst_sz,
@@ -697,25 +821,46 @@ where
                 fsl.len(),
             )?))
         }
-        (DataType::Map(_, _), DataType::Map(target_entries, sorted)) => map_map_array(
-            array,
-            target_entries,
-            *sorted,
-            inherited_nulls,
-            options,
-            leaf_fn,
-        ),
+        (DataType::Map(_, _), DataType::Map(target_entries, sorted)) => {
+            let source_entries = source_field.and_then(|sf| match sf.data_type() {
+                DataType::Map(entries, _) => Some(entries.as_ref()),
+                _ => None,
+            });
+            map_map_array(
+                array,
+                source_entries,
+                target_entries,
+                *sorted,
+                inherited_nulls,
+                options,
+                leaf_fn,
+            )
+        }
         (DataType::Union(sf, sm), DataType::Union(tf, tm))
             if sm == tm
                 && sf.len() == tf.len()
                 && sf.iter().zip(tf.iter()).all(|((l, _), (r, _))| l == r) =>
         {
-            map_union_array(array, *sm, tf, inherited_nulls, options, leaf_fn)
+            let source_union_fields = source_field.and_then(|f| match f.data_type() {
+                DataType::Union(fields, _) => Some(fields),
+                _ => None,
+            });
+            map_union_array(
+                array,
+                *sm,
+                source_union_fields,
+                tf,
+                inherited_nulls,
+                options,
+                leaf_fn,
+            )
         }
-        (DataType::Dictionary(sk, _), DataType::Dictionary(dk, dv)) if sk == dk => {
+        (DataType::Dictionary(sk, sv), DataType::Dictionary(dk, dv)) if sk == dk => {
             downcast_dictionary_array! {
                 array => {
-                    let val_target = Field::new("value", dv.as_ref().clone(), true);
+                    let val_target = Field::new("value", dv.as_ref().clone(), true)
+                        .with_metadata(target_field.metadata().clone());
+                    let val_source = source_dict_value_field(source_field, sv.as_ref());
                     let active_vals = if options.mask_inactive_slots
                         && !array.values().is_empty()
                         && (options.mask_same_type || array.values().data_type() != dv.as_ref())
@@ -735,8 +880,9 @@ where
                     } else {
                         None
                     };
-                    let values = map_arrow_array_with_nulls(
+                    let values = map_arrow_array_impl(
                         array.values(),
+                        val_source.as_ref(),
                         &val_target,
                         active_vals.as_ref(),
                         options,
@@ -747,14 +893,15 @@ where
                 other => Err(DataFusionError::Internal(format!("Not a DictionaryArray: {other}"))),
             }
         }
-        (DataType::Dictionary(_, _), _) => {
+        (DataType::Dictionary(_, sv), _) => {
             downcast_dictionary_array! {
                 array => {
+                    let val_source = source_dict_value_field(source_field, sv.as_ref());
                     if options.mask_inactive_slots || array.len() <= array.values().len() {
                         let unpacked = take(array.values().as_ref(), array.keys(), None)?;
-                        map_arrow_array_with_nulls(&unpacked, target_field, inherited_nulls, options, leaf_fn)
+                        map_arrow_array_impl(&unpacked, val_source.as_ref(), target_field, inherited_nulls, options, leaf_fn)
                     } else {
-                        let values = map_arrow_array_with_nulls(array.values(), target_field, None, options, leaf_fn)?;
+                        let values = map_arrow_array_impl(array.values(), val_source.as_ref(), target_field, None, options, leaf_fn)?;
                         Ok(take(values.as_ref(), array.keys(), None)?)
                     }
                 }
@@ -774,6 +921,7 @@ where
                 ($k:ty) => {
                     map_run_array::<$k, _>(
                         array,
+                        source_field,
                         target_field,
                         preserve_values,
                         inherited_nulls,
@@ -885,13 +1033,14 @@ fn compact_offset_children<O: OffsetSizeTrait>(
 
 fn map_generic_list<O: OffsetSizeTrait, F>(
     array: &ArrayRef,
+    source_elem: Option<&Field>,
     target_elem: &FieldRef,
     inherited_nulls: Option<&NullBuffer>,
     options: &MapArrayOptions,
     leaf_fn: &F,
 ) -> Result<ArrayRef>
 where
-    F: Fn(&ArrayRef, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
+    F: Fn(&ArrayRef, Option<&Field>, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
 {
     let list = array
         .as_any()
@@ -908,8 +1057,14 @@ where
         options.mask_inactive_slots
             && (options.mask_same_type || list.values().data_type() != target_elem.data_type()),
     )?;
-    let converted =
-        map_arrow_array_with_nulls(&active_values, target_elem, None, options, leaf_fn)?;
+    let converted = map_arrow_array_impl(
+        &active_values,
+        source_elem,
+        target_elem,
+        None,
+        options,
+        leaf_fn,
+    )?;
     Ok(Arc::new(GenericListArray::<O>::try_new(
         Arc::clone(target_elem),
         offsets,
@@ -920,13 +1075,14 @@ where
 
 fn map_list_view_to_list<O: OffsetSizeTrait, F>(
     array: &ArrayRef,
+    source_elem: Option<&Field>,
     target_elem: &FieldRef,
     inherited_nulls: Option<&NullBuffer>,
     options: &MapArrayOptions,
     leaf_fn: &F,
 ) -> Result<ArrayRef>
 where
-    F: Fn(&ArrayRef, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
+    F: Fn(&ArrayRef, Option<&Field>, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
 {
     let lv = array
         .as_any()
@@ -973,7 +1129,8 @@ where
     }
     let idx_arr = PrimitiveArray::<Int64Type>::from(gather_indices);
     let gathered = take(lv.values().as_ref(), &idx_arr, None)?;
-    let converted = map_arrow_array_with_nulls(&gathered, target_elem, None, options, leaf_fn)?;
+    let converted =
+        map_arrow_array_impl(&gathered, source_elem, target_elem, None, options, leaf_fn)?;
     Ok(Arc::new(GenericListArray::<O>::try_new(
         Arc::clone(target_elem),
         new_offsets,
@@ -984,13 +1141,14 @@ where
 
 fn map_generic_list_view<O: OffsetSizeTrait, F>(
     array: &ArrayRef,
+    source_elem: Option<&Field>,
     target_elem: &FieldRef,
     inherited_nulls: Option<&NullBuffer>,
     options: &MapArrayOptions,
     leaf_fn: &F,
 ) -> Result<ArrayRef>
 where
-    F: Fn(&ArrayRef, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
+    F: Fn(&ArrayRef, Option<&Field>, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
 {
     let lv = array
         .as_any()
@@ -1062,8 +1220,9 @@ where
         None
     };
 
-    let converted = map_arrow_array_with_nulls(
+    let converted = map_arrow_array_impl(
         &sliced_values,
+        source_elem,
         target_elem,
         active_mask.as_ref(),
         options,
@@ -1080,6 +1239,7 @@ where
 
 fn map_map_array<F>(
     array: &ArrayRef,
+    source_entries: Option<&Field>,
     target_entries: &FieldRef,
     target_sorted: bool,
     inherited_nulls: Option<&NullBuffer>,
@@ -1087,7 +1247,7 @@ fn map_map_array<F>(
     leaf_fn: &F,
 ) -> Result<ArrayRef>
 where
-    F: Fn(&ArrayRef, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
+    F: Fn(&ArrayRef, Option<&Field>, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
 {
     let map = array
         .as_map_opt()
@@ -1102,8 +1262,14 @@ where
         options.mask_inactive_slots
             && (options.mask_same_type || entries_arr.data_type() != target_entries.data_type()),
     )?;
-    let converted =
-        map_arrow_array_with_nulls(&active_entries, target_entries, None, options, leaf_fn)?;
+    let converted = map_arrow_array_impl(
+        &active_entries,
+        source_entries,
+        target_entries,
+        None,
+        options,
+        leaf_fn,
+    )?;
     let struct_entries = converted
         .as_struct_opt()
         .ok_or_else(|| {
@@ -1122,13 +1288,14 @@ where
 fn map_union_array<F>(
     array: &ArrayRef,
     mode: UnionMode,
+    source_fields: Option<&UnionFields>,
     target_fields: &UnionFields,
     inherited_nulls: Option<&NullBuffer>,
     options: &MapArrayOptions,
     leaf_fn: &F,
 ) -> Result<ArrayRef>
 where
-    F: Fn(&ArrayRef, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
+    F: Fn(&ArrayRef, Option<&Field>, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
 {
     let u = array
         .as_any()
@@ -1137,6 +1304,11 @@ where
     let mut children = Vec::with_capacity(target_fields.len());
     for (type_id, tf) in target_fields.iter() {
         let child = u.child(type_id);
+        let src_child = source_fields.and_then(|fields| {
+            fields
+                .iter()
+                .find_map(|(sid, sf)| (sid == type_id).then_some(sf.as_ref()))
+        });
         let child_mask = if options.mask_inactive_slots
             && !child.is_empty()
             && (options.mask_same_type || child.data_type() != tf.data_type())
@@ -1166,8 +1338,9 @@ where
         } else {
             None
         };
-        children.push(map_arrow_array_with_nulls(
+        children.push(map_arrow_array_impl(
             child,
+            src_child,
             tf,
             child_mask.as_ref(),
             options,
@@ -1184,6 +1357,7 @@ where
 
 fn map_run_array<K: RunEndIndexType, F>(
     array: &ArrayRef,
+    source_field: Option<&Field>,
     target_field: &Field,
     preserve_values: Option<&FieldRef>,
     inherited_nulls: Option<&NullBuffer>,
@@ -1192,7 +1366,7 @@ fn map_run_array<K: RunEndIndexType, F>(
 ) -> Result<ArrayRef>
 where
     K::Native: Into<i64>,
-    F: Fn(&ArrayRef, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
+    F: Fn(&ArrayRef, Option<&Field>, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
 {
     let run_array = array
         .as_any()
@@ -1254,9 +1428,28 @@ where
     let active_runs = active_runs_vec
         .map(NullBuffer::from)
         .filter(|m| m.null_count() > 0);
-    let val_target: &Field = preserve_values.map_or(target_field, |f| f.as_ref());
-    let converted = map_arrow_array_with_nulls(
+    let inner_sv = source_field
+        .and_then(|sf| match sf.data_type() {
+            DataType::RunEndEncoded(_, v) => Some(v.as_ref()),
+            _ => None,
+        })
+        .or_else(|| match array.data_type() {
+            DataType::RunEndEncoded(_, v) => Some(v.as_ref()),
+            _ => None,
+        });
+    let owned_source = source_field
+        .zip(inner_sv)
+        .and_then(|(sf, v)| merge_outer_field_metadata(sf, v));
+    let val_source = source_field.and_then(|_| owned_source.as_ref().or(inner_sv));
+    let owned_target =
+        preserve_values.and_then(|dst_v| merge_outer_field_metadata(target_field, dst_v.as_ref()));
+    let val_target: &Field = match preserve_values {
+        Some(dst_v) => owned_target.as_ref().unwrap_or(dst_v.as_ref()),
+        None => target_field,
+    };
+    let converted = map_arrow_array_impl(
         &active_values,
+        val_source,
         val_target,
         active_runs.as_ref(),
         options,

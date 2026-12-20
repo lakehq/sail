@@ -244,6 +244,25 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
         """
       Then query error (?i)CAST_INVALID_INPUT
 
+    Scenario: Day-time interval to numeric and container decimal to interval casts preserve unit and precision
+      When query
+        """
+        SELECT
+          CAST(INTERVAL '2' DAY AS BIGINT) AS day_i64,
+          CAST(INTERVAL '3' HOUR AS BIGINT) AS hour_i64,
+          CAST(INTERVAL '2' DAY AS DECIMAL(10, 2)) AS day_dec,
+          CAST(INTERVAL '1 02:03:04.5' DAY TO SECOND AS DECIMAL(12, 3)) AS sec_dec,
+          CAST(named_struct('d', INTERVAL '2' DAY) AS STRUCT<d: BIGINT>).d AS struct_day_i64,
+          CAST(
+            TIMESTAMP_NTZ '2024-01-01 00:00:00'
+            + CAST(named_struct('d', CAST(1.15 AS DECIMAL(10, 2))) AS STRUCT<d: INTERVAL DAY>).d
+            AS STRING
+          ) AS struct_dec_day_exact
+        """
+      Then query result
+        | day_i64 | hour_i64 | day_dec | sec_dec   | struct_day_i64 | struct_dec_day_exact |
+        | 2       | 3        | 2.00    | 93784.500 | 2              | 2024-01-02 03:36:00  |
+
     Scenario: Temporal cast and expression schema nullability matches Spark
       Given config spark.sql.session.timeZone = UTC
       When query
@@ -253,7 +272,8 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
           CAST(DATE '2024-01-15' AS TIMESTAMP_NTZ) AS date_to_ntz,
           make_date('2024', 2.0, 29BD) AS md_coerced,
           add_months(DATE '2024-01-31', '1') AS add_m,
-          size(sequence(TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-03 00:00:00', INTERVAL 1 DAY)) AS seq_sz
+          sequence(TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-03 00:00:00', INTERVAL 1 DAY) AS seq_ts,
+          TIMESTAMP_NTZ 'today' AS ntz_today
         """
       Then query schema
         """
@@ -262,7 +282,9 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
          |-- date_to_ntz: timestamp_ntz (nullable = true)
          |-- md_coerced: date (nullable = true)
          |-- add_m: date (nullable = true)
-         |-- seq_sz: integer (nullable = false)
+         |-- seq_ts: array (nullable = false)
+         |    |-- element: timestamp (containsNull = false)
+         |-- ntz_today: timestamp_ntz (nullable = false)
         """
 
     @spark-4.1

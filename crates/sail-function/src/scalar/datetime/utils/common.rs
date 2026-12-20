@@ -392,71 +392,140 @@ impl DateCol {
     }
 }
 
-pub(crate) fn cast_arg_to_int32(
+trait IntArgType: ArrowPrimitiveType {
+    const SQL_TYPE: &'static str;
+    const ARG_NAME: &'static str;
+    fn scalar_fast(col: &ColumnarValue) -> Option<Self::Native>;
+    fn parse_ansi(s: &str) -> Option<Self::Native>;
+    fn parse_legacy(s: &str) -> Option<Self::Native>;
+}
+
+impl IntArgType for Int32Type {
+    const SQL_TYPE: &'static str = "INT";
+    const ARG_NAME: &'static str = "delta";
+
+    #[inline]
+    fn scalar_fast(col: &ColumnarValue) -> Option<i32> {
+        match col {
+            ColumnarValue::Scalar(ScalarValue::Int32(Some(v))) => Some(*v),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn parse_ansi(s: &str) -> Option<i32> {
+        s.parse::<i32>().ok()
+    }
+
+    #[inline]
+    fn parse_legacy(s: &str) -> Option<i32> {
+        parse_spark_legacy_string_to_i64(s).and_then(|v| i32::try_from(v).ok())
+    }
+}
+
+impl IntArgType for Int64Type {
+    const SQL_TYPE: &'static str = "BIGINT";
+    const ARG_NAME: &'static str = "quantity";
+
+    #[inline]
+    fn scalar_fast(col: &ColumnarValue) -> Option<i64> {
+        match col {
+            ColumnarValue::Scalar(ScalarValue::Int64(Some(v))) => Some(*v),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn parse_ansi(s: &str) -> Option<i64> {
+        s.parse::<i64>().ok()
+    }
+
+    #[inline]
+    fn parse_legacy(s: &str) -> Option<i64> {
+        parse_spark_legacy_string_to_i64(s)
+    }
+}
+
+fn cast_arg_to_int<T: IntArgType>(
     col: &ColumnarValue,
     ansi_mode: bool,
     rows: usize,
     fn_name: &str,
-) -> Result<Int32Array> {
-    if let ColumnarValue::Scalar(ScalarValue::Int32(Some(v))) = col {
-        return Ok(Int32Array::from_value(*v, rows));
+) -> Result<PrimitiveArray<T>> {
+    if let Some(v) = T::scalar_fast(col) {
+        return Ok(PrimitiveArray::<T>::from_value(v, rows));
     }
     if let ColumnarValue::Scalar(s) = col
         && s.is_null()
     {
-        return Ok(Int32Array::new_null(rows));
+        return Ok(PrimitiveArray::<T>::new_null(rows));
     }
     if unwrap_dictionary_and_ree(&col.data_type()).is_string() {
         let acc = StringArgAccessor::try_from_columnar(col, rows)?;
-        let mut b = PrimitiveBuilder::<Int32Type>::with_capacity(rows);
+        let mut b = PrimitiveBuilder::<T>::with_capacity(rows);
         for i in 0..rows {
             let Some(s) = acc.value_at(i) else {
                 b.append_null();
                 continue;
             };
             if ansi_mode {
-                let v = s
-                    .trim_matches(|c: char| c <= ' ' || c == '\x7f')
-                    .parse::<i32>()
-                    .map_err(|_| {
+                let v = T::parse_ansi(s.trim_matches(|c: char| c <= ' ' || c == '\x7f'))
+                    .ok_or_else(|| {
                         exec_datafusion_err!(
-                            "[CAST_INVALID_INPUT] The value '{s}' of the type \"STRING\" cannot be cast to \"INT\" because it is malformed."
+                            "[CAST_INVALID_INPUT] The value '{s}' of the type \"STRING\" cannot be cast to \"{}\" because it is malformed.",
+                            T::SQL_TYPE
                         )
                     })?;
                 b.append_value(v);
             } else {
-                b.append_option(
-                    parse_spark_legacy_string_to_i64(s).and_then(|v| i32::try_from(v).ok()),
-                );
+                b.append_option(T::parse_legacy(s));
             }
         }
         return Ok(b.finish());
     }
     let unpacked = unpack_array_if_encoded(&col.to_array(rows)?)?;
     if unpacked.data_type() == &DataType::Null {
-        return Ok(Int32Array::new_null(rows));
+        return Ok(PrimitiveArray::<T>::new_null(rows));
     }
-    if unpacked.data_type() == &DataType::Int32 {
-        return to_primitive_array::<Int32Type>(&unpacked, "delta", fn_name);
+    if unpacked.data_type() == &T::DATA_TYPE {
+        return to_primitive_array::<T>(&unpacked, T::ARG_NAME, fn_name);
     }
     if !unpacked.data_type().is_numeric() {
-        return exec_err!("Unsupported INT parameter type: {}", unpacked.data_type());
+        return exec_err!(
+            "Unsupported {} parameter type: {}",
+            T::SQL_TYPE,
+            unpacked.data_type()
+        );
     }
     let casted = cast_with_options(
         unpacked.as_ref(),
-        &DataType::Int32,
+        &T::DATA_TYPE,
         &CastOptions {
             safe: !ansi_mode,
             ..Default::default()
         },
     )
     .map_err(|e| {
-        exec_datafusion_err!(
-            "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION] Cannot cast {} to INT: {e}",
-            unpacked.data_type()
-        )
+        if T::DATA_TYPE == DataType::Int64 && matches!(unpacked.data_type(), DataType::UInt64) {
+            exec_datafusion_err!("[CAST_OVERFLOW] Cannot cast UINT64 to BIGINT: {e}")
+        } else {
+            exec_datafusion_err!(
+                "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION] Cannot cast {} to {}: {e}",
+                unpacked.data_type(),
+                T::SQL_TYPE
+            )
+        }
     })?;
-    to_primitive_array::<Int32Type>(&casted, "delta", fn_name)
+    to_primitive_array::<T>(&casted, T::ARG_NAME, fn_name)
+}
+
+pub(crate) fn cast_arg_to_int32(
+    col: &ColumnarValue,
+    ansi_mode: bool,
+    rows: usize,
+    fn_name: &str,
+) -> Result<Int32Array> {
+    cast_arg_to_int::<Int32Type>(col, ansi_mode, rows, fn_name)
 }
 
 pub(crate) fn cast_arg_to_int64(
@@ -465,70 +534,7 @@ pub(crate) fn cast_arg_to_int64(
     rows: usize,
     fn_name: &str,
 ) -> Result<Int64Array> {
-    if let ColumnarValue::Scalar(ScalarValue::Int64(Some(v))) = col {
-        return Ok(Int64Array::from_value(*v, rows));
-    }
-    if let ColumnarValue::Scalar(s) = col
-        && s.is_null()
-    {
-        return Ok(Int64Array::new_null(rows));
-    }
-    if unwrap_dictionary_and_ree(&col.data_type()).is_string() {
-        let acc = StringArgAccessor::try_from_columnar(col, rows)?;
-        let mut b = PrimitiveBuilder::<Int64Type>::with_capacity(rows);
-        for i in 0..rows {
-            let Some(s) = acc.value_at(i) else {
-                b.append_null();
-                continue;
-            };
-            if ansi_mode {
-                let v = s
-                    .trim_matches(|c: char| c <= ' ' || c == '\x7f')
-                    .parse::<i64>()
-                    .map_err(|_| {
-                        exec_datafusion_err!(
-                            "[CAST_INVALID_INPUT] The value '{s}' of the type \"STRING\" cannot be cast to \"BIGINT\" because it is malformed."
-                        )
-                    })?;
-                b.append_value(v);
-            } else {
-                b.append_option(parse_spark_legacy_string_to_i64(s));
-            }
-        }
-        return Ok(b.finish());
-    }
-    let unpacked = unpack_array_if_encoded(&col.to_array(rows)?)?;
-    if unpacked.data_type() == &DataType::Null {
-        return Ok(Int64Array::new_null(rows));
-    }
-    if unpacked.data_type() == &DataType::Int64 {
-        return to_primitive_array::<Int64Type>(&unpacked, "quantity", fn_name);
-    }
-    if !unpacked.data_type().is_numeric() {
-        return exec_err!(
-            "Unsupported BIGINT parameter type: {}",
-            unpacked.data_type()
-        );
-    }
-    let casted = cast_with_options(
-        unpacked.as_ref(),
-        &DataType::Int64,
-        &CastOptions {
-            safe: !ansi_mode,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| {
-        if matches!(unpacked.data_type(), DataType::UInt64) {
-            exec_datafusion_err!("[CAST_OVERFLOW] Cannot cast UINT64 to BIGINT: {e}")
-        } else {
-            exec_datafusion_err!(
-                "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION] Cannot cast {} to BIGINT: {e}",
-                unpacked.data_type()
-            )
-        }
-    })?;
-    to_primitive_array::<Int64Type>(&casted, "quantity", fn_name)
+    cast_arg_to_int::<Int64Type>(col, ansi_mode, rows, fn_name)
 }
 
 #[inline]

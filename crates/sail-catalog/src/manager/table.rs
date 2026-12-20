@@ -212,17 +212,6 @@ impl CatalogManager {
         provider.create_table(&database, &table, options).await
     }
 
-    pub async fn create_table_with_credentials<T: AsRef<str>>(
-        &self,
-        table: &[T],
-        options: CreateTableOptions,
-    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
-        let (provider, database, table) = self.resolve_object(table)?;
-        provider
-            .create_table_with_credentials(&database, &table, options)
-            .await
-    }
-
     pub async fn create_table_with_credentials_in_time_zone<T: AsRef<str>>(
         &self,
         table: &[T],

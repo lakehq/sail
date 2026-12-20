@@ -453,11 +453,24 @@ impl ScalarUDFImpl for Timestamp {
             f.is_nullable() || unpacked_values_nullable(f.data_type()) || f.data_type().is_null()
         };
         let nullable = match args.arg_fields {
-            [arg1] => self.typed_1arg_nullable(
-                unwrap_dictionary_and_ree(arg1.data_type()),
-                field_null(arg1),
-                self.force_nullable,
-            ),
+            [arg1] => {
+                if !self.is_try
+                    && !self.null_on_overflow
+                    && !self.force_nullable
+                    && !field_null(arg1)
+                    && let [Some(sv)] = args.scalar_arguments
+                    && let Ok(Some(s)) = scalar_str_ref(sv)
+                    && parse_special_datetime(s).is_some()
+                {
+                    false
+                } else {
+                    self.typed_1arg_nullable(
+                        unwrap_dictionary_and_ree(arg1.data_type()),
+                        field_null(arg1),
+                        self.force_nullable,
+                    )
+                }
+            }
             [arg1, fmt] => {
                 let dt = unwrap_dictionary_and_ree(arg1.data_type());
                 let (a_null, f_null) = (field_null(arg1), field_null(fmt));

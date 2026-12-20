@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use arrow::array::{Array, PrimitiveArray};
 use arrow::datatypes::{ArrowTimestampType, TimeUnit};
 use chrono::{DateTime, LocalResult, Offset, TimeZone};
-use chrono_tz::{GapInfo, OffsetName};
+use chrono_tz::{GapInfo, OffsetComponents, OffsetName};
 
 use crate::datetime::calendar::{
     MICROS_PER_DAY, MICROS_PER_MILLI, MICROS_PER_SECOND, MILLIS_PER_DAY, NANOS_PER_MICRO,
@@ -31,6 +31,9 @@ const UTC_1800_01_01_MICROS: i64 = UTC_1800_01_01_SECS * MICROS_PER_SECOND;
 const UTC_2099_01_01_SECS: i64 = 4_070_908_800;
 const UTC_2100_01_01_SECS: i64 = 4_102_444_800;
 const UTC_2100_01_01_MICROS: i64 = UTC_2100_01_01_SECS * MICROS_PER_SECOND;
+const EIRE_NEGATIVE_DST_START_SECS: i64 = -37_242_000;
+const MOROCCO_NEGATIVE_DST_START_SECS: i64 = 1_540_692_000;
+const NAMIBIA_NEGATIVE_DST_START_SECS: i64 = 637_970_400;
 const PROBE_STRIDE_SECS: i64 = 6 * SECONDS_PER_DAY;
 
 // Exact 14 Gregorian calendar representative years in 2072..=2099 indexed by Jan-1 weekday (Mon=0..Sun=6).
@@ -329,6 +332,23 @@ fn fold_post_2099_secs(secs: i128) -> Option<(i64, i128, i64)> {
         delta_days,
         year,
     ))
+}
+
+#[inline]
+fn iana_frame_secs(tz: chrono_tz::Tz, utc_secs: i128) -> i64 {
+    if utc_secs < i128::from(UTC_1800_01_01_SECS) {
+        UTC_1800_01_01_SECS
+    } else if utc_secs >= i128::from(UTC_2100_01_01_SECS) {
+        if iana_spans(tz).has_recurring_dst_after_2099
+            && let Some((folded, _, _)) = fold_post_2099_secs(utc_secs)
+        {
+            folded
+        } else {
+            UTC_2100_01_01_SECS
+        }
+    } else {
+        utc_secs as i64
+    }
 }
 
 #[inline]
@@ -646,23 +666,55 @@ impl SparkTimeZone {
         let Self::Iana(tz) = *self else {
             return None;
         };
-        let utc_secs = ticks_to_secs_i128(utc_ticks, unit);
-        let frame_secs = if utc_secs < i128::from(UTC_1800_01_01_SECS) {
-            UTC_1800_01_01_SECS
-        } else if utc_secs >= i128::from(UTC_2100_01_01_SECS) {
-            if iana_spans(tz).has_recurring_dst_after_2099
-                && let Some((folded, _, _)) = fold_post_2099_secs(utc_secs)
-            {
-                folded
-            } else {
-                UTC_2100_01_01_SECS
-            }
-        } else {
-            utc_secs as i64
-        };
+        let frame_secs = iana_frame_secs(tz, ticks_to_secs_i128(utc_ticks, unit));
         tz_offset_at_utc_secs(tz, frame_secs)
             .abbreviation()
             .map(str::to_string)
+    }
+
+    /// Evaluates whether OpenJDK 17 (`ZoneRules.isDaylightSavings`) considers this time zone to
+    /// be in daylight saving time at `utc_secs`.
+    ///
+    /// `chrono-tz` compiles vanguard tzdata where 3 rules (`Eire`, `Morocco`, `Namibia`) encode
+    /// negative DST (`SAVE = -1:00`), whereas OpenJDK 17 uses rearguard positive DST.
+    #[inline]
+    pub fn is_daylight_savings_at_utc_secs(&self, utc_secs: i64) -> bool {
+        match *self {
+            Self::FixedOffset(_) => false,
+            Self::SystemV(std_secs) => {
+                systemv_offset_and_bounds(std_secs, i128::from(utc_secs)).0 != std_secs
+            }
+            Self::Iana(tz) => {
+                if utc_secs < UTC_1800_01_01_SECS {
+                    return false;
+                }
+                let frame_secs = iana_frame_secs(tz, i128::from(utc_secs));
+                let dst_secs = tz_offset_at_utc_secs(tz, frame_secs)
+                    .dst_offset()
+                    .num_seconds();
+                if dst_secs > 0 {
+                    return true;
+                }
+                if dst_secs < 0 {
+                    return false;
+                }
+                match tz.name() {
+                    "Europe/Dublin" | "Eire" => frame_secs >= EIRE_NEGATIVE_DST_START_SECS,
+                    "Africa/Casablanca" | "Africa/El_Aaiun" => {
+                        frame_secs >= MOROCCO_NEGATIVE_DST_START_SECS
+                    }
+                    "Africa/Windhoek" => frame_secs >= NAMIBIA_NEGATIVE_DST_START_SECS,
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    /// Evaluates whether OpenJDK 17 (`ZoneRules.isDaylightSavings`) considers this time zone to
+    /// be in daylight saving time at `(utc_ticks, unit)`.
+    #[inline]
+    pub fn is_daylight_savings_at_utc_ticks(&self, utc_ticks: i64, unit: TimeUnit) -> bool {
+        self.is_daylight_savings_at_utc_secs(utc_ticks.div_euclid(ticks_per_second(unit)))
     }
 
     fn offset_secs_at_utc_secs_i128(&self, utc_secs: i128) -> i32 {

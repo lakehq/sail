@@ -10,6 +10,7 @@ use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{CloneMetrics, LakeSourceCloneOptions};
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
 use crate::command::CloneTarget;
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -168,7 +169,7 @@ pub(crate) async fn clone_table(
             };
             let inferred_location = location.is_none();
             let Some(mut staged) = manager
-                .stage_table_replacement(
+                .stage_table_replacement_in_time_zone(
                     &name,
                     StageTableOptions::ShallowClone {
                         default_location,
@@ -180,6 +181,7 @@ pub(crate) async fn clone_table(
                         },
                         is_external,
                     },
+                    session_spark_time_zone(ctx.session_config().options()),
                 )
                 .await?
             else {

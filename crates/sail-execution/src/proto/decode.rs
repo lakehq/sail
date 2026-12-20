@@ -291,12 +291,8 @@ pub(super) fn try_decode_higher_order_udf(
         HigherOrderUdfKind::ZipWith(r#gen::SparkArrayZipWithUdf {}) => {
             Arc::new(HigherOrderUDF::new_from_impl(ArrayZipWith::new()))
         }
-        HigherOrderUdfKind::MapZipWith(r#gen::SparkMapZipWithUdf {
-            ansi_mode,
-            session_timezone,
-        }) => Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(
-            ansi_mode,
-            Arc::from(session_timezone),
-        ))),
+        HigherOrderUdfKind::MapZipWith(r#gen::SparkMapZipWithUdf { ansi_mode }) => {
+            Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(ansi_mode)))
+        }
     })
 }

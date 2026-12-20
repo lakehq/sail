@@ -29,30 +29,24 @@ use crate::scalar::utils::lambda::{evaluate_lambda_rows, scatter_active_rows};
 pub struct MapZipWith {
     signature: HigherOrderSignature,
     ansi_mode: bool,
-    session_timezone: Arc<str>,
 }
 
 impl Default for MapZipWith {
     fn default() -> Self {
-        Self::new(true, Arc::from("UTC"))
+        Self::new(true)
     }
 }
 
 impl MapZipWith {
-    pub fn new(ansi_mode: bool, session_timezone: Arc<str>) -> Self {
+    pub fn new(ansi_mode: bool) -> Self {
         Self {
             signature: HigherOrderSignature::variadic_any(Volatility::Immutable),
             ansi_mode,
-            session_timezone,
         }
     }
 
     pub fn ansi_mode(&self) -> bool {
         self.ansi_mode
-    }
-
-    pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
     }
 
     fn zip_lambda_params(&self, left: &FieldRef, right: &FieldRef) -> Result<Vec<FieldRef>> {
@@ -579,12 +573,10 @@ mod tests {
             ValueOrLambda::Lambda(Arc::new(Field::new("", DataType::Int32, true))),
         ];
         let scalar_arguments = [None, None, None];
-        let result = MapZipWith::new(false, Arc::from("UTC")).return_field_from_args(
-            HigherOrderReturnFieldArgs {
-                arg_fields: &fields,
-                scalar_arguments: &scalar_arguments,
-            },
-        )?;
+        let result = MapZipWith::new(false).return_field_from_args(HigherOrderReturnFieldArgs {
+            arg_fields: &fields,
+            scalar_arguments: &scalar_arguments,
+        })?;
         let DataType::Map(_, sorted) = result.data_type() else {
             return exec_err!("map_zip_with return type is not a map");
         };

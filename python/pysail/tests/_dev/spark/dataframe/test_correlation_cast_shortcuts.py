@@ -14,15 +14,18 @@ def _optimized_plan(spark, query):
     return plan.split("== Optimized Logical Plan ==", 1)[1].split("== Physical Plan ==", 1)[0]
 
 
+_COMPUTED_CAST_PATTERN = re.compile(
+    r"(?:CAST|spark_container_temporal_cast|to_timestamp_ntz|to_timestamp|try_to_timestamp)"
+    r"\((.*?)\) AS __sail_correlation_key_\d+"
+)
+
+
 def _computed_correlation_cast(plan):
     casts = (
         match.group(1)
         for line in plan.splitlines()
         if line.lstrip().startswith("Projection:")
-        for match in re.finditer(
-            r"(?:CAST|spark_container_temporal_cast)\((.*?)\) AS __sail_correlation_key_\d+",
-            line,
-        )
+        for match in _COMPUTED_CAST_PATTERN.finditer(line)
     )
     # Restoring a grouped private key is not a cast of each original input row.
     return any("__sail_correlation_key_" not in expression for expression in casts)
@@ -203,7 +206,16 @@ def test_additional_casts_preserve_values_and_key_strategy(spark, source, target
     if not is_jvm_spark():
         plan = _optimized_plan(spark, query)
         assert _computed_correlation_cast(plan) is computed
-        assert "CAST(" in plan or "spark_container_temporal_cast(" in plan
+        assert any(
+            token in plan
+            for token in (
+                "CAST(",
+                "spark_container_temporal_cast(",
+                "to_timestamp_ntz(",
+                "to_timestamp(",
+                "try_to_timestamp(",
+            )
+        )
 
 
 @pytest.mark.parametrize(
