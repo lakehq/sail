@@ -98,11 +98,8 @@
   scopes:
     - read
   origins:
-    - type: option
-      keys:
-        - timestamp_as_of
-        - timestampAsOf
-      parser: crate::options::parse_timestamp_as_of
+    # timestamp_as_of / timestampAsOf are parsed with the session time zone in
+    # IcebergReadOptions::resolve_option_layers_with_timezone.
     - type: option
       keys: [as-of-timestamp]
       parser: crate::options::parsers::parse_optional_i64

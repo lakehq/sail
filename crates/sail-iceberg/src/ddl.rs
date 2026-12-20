@@ -153,7 +153,7 @@ fn apply_catalog_operation(
     // Check the refreshed root before UNSET can remove the custom path.
     let had_custom_path = metadata.properties.contains_key("write.metadata.path");
     validate_catalog_write_location(table_url, metadata)?;
-    apply_operation_with_timezone(metadata, operation, session_tz)?;
+    apply_operation(metadata, operation, session_tz)?;
     if !had_custom_path && metadata.properties.contains_key("write.metadata.path") {
         validate_catalog_write_location(table_url, metadata)?;
     }
@@ -274,13 +274,6 @@ fn catalog_alter_options(
 }
 
 pub(crate) fn apply_operation(
-    metadata: &mut TableMetadata,
-    operation: &LakeSourceAlterTableOperation,
-) -> Result<()> {
-    apply_operation_with_timezone(metadata, operation, &SparkTimeZone::FixedOffset(0))
-}
-
-pub(crate) fn apply_operation_with_timezone(
     metadata: &mut TableMetadata,
     operation: &LakeSourceAlterTableOperation,
     session_tz: &SparkTimeZone,
@@ -437,13 +430,14 @@ pub(crate) fn apply_operation_with_timezone(
 pub fn catalog_alter_updates(
     metadata: &TableMetadata,
     operation: &LakeSourceAlterTableOperation,
+    session_tz: &SparkTimeZone,
 ) -> Result<(
     Vec<crate::spec::TableRequirement>,
     Vec<crate::spec::catalog::TableUpdate>,
 )> {
     use crate::spec::catalog::{TableRequirement, TableUpdate};
     let mut updated = metadata.clone();
-    apply_operation(&mut updated, operation)?;
+    apply_operation(&mut updated, operation, session_tz)?;
     let mut requirements = Vec::new();
     if let Some(uuid) = metadata.table_uuid {
         requirements.push(TableRequirement::UuidMatch { uuid });
@@ -596,7 +590,7 @@ fn parse_default(
     field: &NestedField,
     session_tz: &SparkTimeZone,
 ) -> Result<Literal> {
-    let literal = Literal::try_from_str_with_timezone(expression, &field.field_type, session_tz)
+    let literal = Literal::try_from_str(expression, &field.field_type, session_tz)
         .map_err(DataFusionError::Plan)?
         .unwrap_or(Literal::Null);
     if field.required && matches!(literal, Literal::Null) {
@@ -1183,7 +1177,8 @@ mod tests {
                 };
                 let options = catalog_alter_options(&operation)?;
                 let operation = LakeSourceAlterTableOperation::from(&options[0]);
-                let result = apply_operation(&mut metadata, &operation);
+                let result =
+                    apply_operation(&mut metadata, &operation, &SparkTimeZone::FixedOffset(0));
                 if source_uuid == target_uuid {
                     result?;
                     let schema = metadata.current_schema().ok_or("missing schema")?;

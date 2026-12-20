@@ -16,7 +16,6 @@ use sail_catalog::lakehouse::{
     DeltaCommitOutcome, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
 };
 use sail_catalog::manager::CatalogManager;
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogCommit, DeltaCatalogCommitInfo, DeltaCommitActions, DeltaDomainMetadataInfo,
@@ -26,7 +25,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::utils::retry::jittered_retry_delay;
 use uuid::Uuid;
 
-use crate::checkpoint::create_checkpoint_for_with_timezone;
+use crate::checkpoint::create_checkpoint_for;
 use crate::delta_log::{LogStoreRef, ObjectStoreRef};
 use crate::lake_source::{delta_metadata_info, delta_protocol_info};
 use crate::session_extension::{
@@ -500,7 +499,6 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                             log_store,
                             staged.version,
                             post_commit_checkpoint_interval(&reference, staged.metadata.as_ref()),
-                            properties.session_timezone(),
                         )
                         .await;
                     }
@@ -1075,23 +1073,11 @@ fn post_commit_checkpoint_interval(
 /// and the commits before it are published in `_delta_log`. A failure to write the checkpoint
 /// does not fail the commit, since the log can always be replayed without it. Returns whether
 /// the checkpoint is written.
-async fn checkpoint_published_commit(
-    log_store: &LogStoreRef,
-    version: i64,
-    interval: i64,
-    session_timezone: SparkTimeZone,
-) -> bool {
+async fn checkpoint_published_commit(log_store: &LogStoreRef, version: i64, interval: i64) -> bool {
     if !should_create_checkpoint(version, interval) {
         return false;
     }
-    match create_checkpoint_for_with_timezone(
-        version,
-        log_store.as_ref(),
-        Uuid::new_v4(),
-        session_timezone,
-    )
-    .await
-    {
+    match create_checkpoint_for(version, log_store.as_ref(), Uuid::new_v4()).await {
         Ok(()) => true,
         Err(error) => {
             warn!(

@@ -7277,7 +7277,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
- "chrono-tz",
  "datafusion",
  "datafusion-common",
  "datafusion-datasource",

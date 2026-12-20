@@ -13,7 +13,7 @@ use sail_common::spec;
 use sail_common::utils::datetime::get_system_timezone;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::config::{InitialConfigOptions, builtin_config_entries};
-use sail_common_datafusion::session::time_zone::set_spark_session_time_zone_and_ansi_mode;
+use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
 use sail_plan::resolver::PlanResolver;
 use sail_sql_analyzer::parser::parse_native_config_value;
 
@@ -100,7 +100,7 @@ pub(crate) async fn handle_sql_config(
             };
             handle_config_unset(ctx, keys)?;
             // Bare RESET on a session where the time zone key was not yet stored still seeds the
-            // system time zone and syncs `(session_timezone, ansi_mode)`.
+            // system time zone.
             if variable.is_none()
                 && spark
                     .get_config_if_set(SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE)?
@@ -113,8 +113,6 @@ pub(crate) async fn handle_sql_config(
                         value: Some(get_system_timezone()?),
                     }],
                 )?;
-            } else if variable.is_none() {
-                sync_session_timezone(ctx, &spark)?;
             }
             if variable.is_none() {
                 // Only reset native settings changed by SQL, preserving Sail's other defaults.
@@ -478,11 +476,9 @@ fn sync_session_timezone(ctx: &SessionContext, spark: &SparkSession) -> SparkRes
     let state = ctx.state_ref();
     let mut state = state.write();
     let config = spark.plan_config()?;
-    set_spark_session_time_zone_and_ansi_mode(
-        state.config_mut().options_mut(),
-        &config.session_timezone,
-        config.ansi_mode,
-    )?;
+    let options = state.config_mut().options_mut();
+    options.execution.enable_ansi_mode = config.ansi_mode;
+    set_spark_session_time_zone(options, &config.session_timezone)?;
     update_config_dependent_functions(&mut state)
 }
 

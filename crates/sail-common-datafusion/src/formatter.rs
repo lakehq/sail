@@ -2,15 +2,7 @@
 
 use std::fmt::{Display, Formatter, Write};
 
-use chrono::format::{Item, Numeric, Pad};
-use chrono::{DateTime, Timelike, Utc};
-use datafusion::arrow::array::timezone::Tz;
-use datafusion::arrow::datatypes::{IntervalDayTime, IntervalMonthDayNano, TimeUnit};
-use sail_common::datetime::format_iso::{
-    write_iso_date32, write_iso_date64, write_iso_time32_millis, write_iso_time32_seconds,
-    write_iso_time64_micros, write_iso_time64_nanos, write_iso_timestamp,
-};
-use sail_common::datetime::timezone::SparkTimeZone;
+use datafusion::arrow::datatypes::{IntervalDayTime, IntervalMonthDayNano};
 use sail_common::spec::{DayTimeIntervalField, YearMonthIntervalField};
 
 pub struct BinaryFormatter<'a>(pub &'a [u8]);
@@ -50,129 +42,6 @@ impl<const N: usize> Display for FractionFormatter<N> {
         } else {
             Ok(())
         }
-    }
-}
-
-const DATETIME_FORMAT_ITEMS: &[Item<'static>] = &[
-    Item::Numeric(Numeric::Year, Pad::Zero),
-    Item::Literal("-"),
-    Item::Numeric(Numeric::Month, Pad::Zero),
-    Item::Literal("-"),
-    Item::Numeric(Numeric::Day, Pad::Zero),
-    Item::Literal(" "),
-    Item::Numeric(Numeric::Hour, Pad::Zero),
-    Item::Literal(":"),
-    Item::Numeric(Numeric::Minute, Pad::Zero),
-    Item::Literal(":"),
-    Item::Numeric(Numeric::Second, Pad::Zero),
-];
-
-pub struct TimestampFormatter<'a>(pub &'a DateTime<Utc>, pub Option<&'a Tz>);
-
-impl Display for TimestampFormatter<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let &Self(datetime, tz) = self;
-        let datetime = if let Some(tz) = tz {
-            datetime.with_timezone(tz).naive_local()
-        } else {
-            datetime.naive_utc()
-        };
-        let value = datetime.format_with_items(DATETIME_FORMAT_ITEMS.iter());
-        let fraction = FractionFormatter::<9>(datetime.nanosecond());
-        write!(f, "{value}{fraction}")
-    }
-}
-
-fn format_timestamp_with_arrow_tz(
-    f: &mut Formatter<'_>,
-    ticks: i64,
-    unit: TimeUnit,
-    tz: Option<&Tz>,
-) -> std::fmt::Result {
-    let spark_tz = match tz {
-        Some(t) => Some(SparkTimeZone::parse(&t.to_string()).map_err(|_| std::fmt::Error)?),
-        None => None,
-    };
-    write_iso_timestamp(f, ticks, unit, spark_tz.as_ref()).map_err(|_| std::fmt::Error)
-}
-
-pub struct TimestampSecondFormatter<'a>(pub i64, pub Option<&'a Tz>);
-
-impl Display for TimestampSecondFormatter<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        format_timestamp_with_arrow_tz(f, self.0, TimeUnit::Second, self.1)
-    }
-}
-
-pub struct TimestampMillisecondFormatter<'a>(pub i64, pub Option<&'a Tz>);
-
-impl Display for TimestampMillisecondFormatter<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        format_timestamp_with_arrow_tz(f, self.0, TimeUnit::Millisecond, self.1)
-    }
-}
-
-pub struct TimestampMicrosecondFormatter<'a>(pub i64, pub Option<&'a Tz>);
-
-impl Display for TimestampMicrosecondFormatter<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        format_timestamp_with_arrow_tz(f, self.0, TimeUnit::Microsecond, self.1)
-    }
-}
-
-pub struct TimestampNanosecondFormatter<'a>(pub i64, pub Option<&'a Tz>);
-
-impl Display for TimestampNanosecondFormatter<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        format_timestamp_with_arrow_tz(f, self.0, TimeUnit::Nanosecond, self.1)
-    }
-}
-
-pub struct Date32Formatter(pub i32);
-
-impl Display for Date32Formatter {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write_iso_date32(f, self.0).map_err(|_| std::fmt::Error)
-    }
-}
-
-pub struct Date64Formatter(pub i64);
-
-impl Display for Date64Formatter {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write_iso_date64(f, self.0).map_err(|_| std::fmt::Error)
-    }
-}
-
-pub struct Time32SecondFormatter(pub i32);
-
-impl Display for Time32SecondFormatter {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write_iso_time32_seconds(f, self.0).map_err(|_| std::fmt::Error)
-    }
-}
-
-pub struct Time32MillisecondFormatter(pub i32);
-
-impl Display for Time32MillisecondFormatter {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write_iso_time32_millis(f, self.0).map_err(|_| std::fmt::Error)
-    }
-}
-
-pub struct Time64MicrosecondFormatter(pub i64);
-
-impl Display for Time64MicrosecondFormatter {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write_iso_time64_micros(f, self.0).map_err(|_| std::fmt::Error)
-    }
-}
-
-pub struct Time64NanosecondFormatter(pub i64);
-
-impl Display for Time64NanosecondFormatter {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write_iso_time64_nanos(f, self.0).map_err(|_| std::fmt::Error)
     }
 }
 

@@ -436,9 +436,12 @@ impl<'a> SnapshotPruningStats<'a> {
         };
         let mut max_value = match &max_value {
             Precision::Exact(value) if value.is_null() => Precision::Absent,
-            Precision::Exact(ScalarValue::TimestampNanosecond(a, b)) => Precision::Exact(
-                ScalarValue::TimestampMicrosecond(a.map(|v| v.div_euclid(1_000)), b.clone()),
-            ),
+            Precision::Exact(ScalarValue::TimestampNanosecond(a, b)) => {
+                Precision::Exact(ScalarValue::TimestampMicrosecond(
+                    a.map(|v| v.div_euclid(1_000) + i64::from(v.rem_euclid(1_000) != 0)),
+                    b.clone(),
+                ))
+            }
             _ => max_value,
         };
 

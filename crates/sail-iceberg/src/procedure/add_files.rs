@@ -494,12 +494,8 @@ impl AddFiles {
                                         value.clone(),
                                     ))));
                                 }
-                                Literal::try_from_str_with_timezone(
-                                    value,
-                                    &field.field_type,
-                                    &session_tz,
-                                )
-                                .map_err(DataFusionError::Plan)
+                                Literal::try_from_str(value, &field.field_type, &session_tz)
+                                    .map_err(DataFusionError::Plan)
                             })
                             .collect::<Result<Vec<_>>>()?;
                         let (file_format, record_count) = match import_record_count(

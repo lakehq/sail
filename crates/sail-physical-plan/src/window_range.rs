@@ -32,9 +32,8 @@ use datafusion_expr::{
     Volatility, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowUDF, WindowUDFImpl,
 };
 use sail_common::datetime::calendar::{
-    MICROS_PER_DAY, MILLIS_PER_DAY, MILLIS_PER_SECOND, NANOS_PER_DAY, NANOS_PER_MICRO,
-    NANOS_PER_SECOND, add_months_civil, civil_from_days_i128, civil_from_days_wide,
-    civil_to_micros_i128, date32_add_days, date32_add_months, days_from_civil_i128,
+    IntervalDelta, MILLIS_PER_DAY, NANOS_PER_DAY, add_months_civil, civil_from_days,
+    date32_add_days, date32_add_months, days_from_civil_i128,
 };
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
@@ -350,218 +349,63 @@ fn datetime_overflow_err() -> datafusion_common::DataFusionError {
     )
 }
 
-/// Signed calendar/physical interval offset `(months, days, nanos)` widened before negation so
-/// `i32::MIN` and `i64::MIN` bounds never overflow during sign flipping.
-#[derive(Clone, Copy, Debug)]
-struct SignedRangeDelta {
-    months: i64,
-    days: i64,
-    nanos: i128,
-}
-
-fn extract_signed_range_delta(bound: &ScalarValue, sign: i128) -> Result<SignedRangeDelta> {
+fn extract_signed_range_delta(bound: &ScalarValue, sign: i128) -> Result<IntervalDelta> {
     let sign_i64 = i64::try_from(sign).map_err(|_| datetime_overflow_err())?;
-    match bound {
-        ScalarValue::IntervalYearMonth(Some(m)) => Ok(SignedRangeDelta {
-            months: i64::from(*m) * sign_i64,
-            days: 0,
-            nanos: 0,
-        }),
-        ScalarValue::IntervalMonthDayNano(Some(mdn)) => Ok(SignedRangeDelta {
-            months: i64::from(mdn.months) * sign_i64,
-            days: i64::from(mdn.days) * sign_i64,
-            nanos: i128::from(mdn.nanoseconds) * sign,
-        }),
-        ScalarValue::IntervalDayTime(Some(dt)) => {
-            let signed_days = i128::from(dt.days) * sign;
-            let signed_ms = i128::from(dt.milliseconds) * sign;
-            let extra_days = signed_ms / i128::from(MILLIS_PER_DAY);
-            let rem_ms = signed_ms % i128::from(MILLIS_PER_DAY);
-            let days =
-                i64::try_from(signed_days + extra_days).map_err(|_| datetime_overflow_err())?;
-            Ok(SignedRangeDelta {
-                months: 0,
-                days,
-                nanos: rem_ms * 1_000_000,
-            })
+    let delta = match bound {
+        ScalarValue::IntervalYearMonth(Some(m)) => {
+            Some(IntervalDelta::new(i64::from(*m) * sign_i64, 0, 0))
         }
+        ScalarValue::IntervalMonthDayNano(Some(mdn)) => {
+            IntervalDelta::from_month_day_nano(*mdn, sign)
+        }
+        ScalarValue::IntervalDayTime(Some(dt)) => IntervalDelta::from_day_time(*dt, sign),
         ScalarValue::DurationSecond(Some(s)) => {
-            let total_secs = i128::from(*s) * sign;
-            let days = i64::try_from(total_secs / 86_400).map_err(|_| datetime_overflow_err())?;
-            let rem_secs = total_secs % 86_400;
-            Ok(SignedRangeDelta {
-                months: 0,
-                days,
-                nanos: rem_secs * i128::from(NANOS_PER_SECOND),
-            })
+            IntervalDelta::from_duration(*s, TimeUnit::Second, sign)
         }
         ScalarValue::DurationMillisecond(Some(ms)) => {
-            let total_ms = i128::from(*ms) * sign;
-            let days = i64::try_from(total_ms / i128::from(MILLIS_PER_DAY))
-                .map_err(|_| datetime_overflow_err())?;
-            let rem_ms = total_ms % i128::from(MILLIS_PER_DAY);
-            Ok(SignedRangeDelta {
-                months: 0,
-                days,
-                nanos: rem_ms * 1_000_000,
-            })
+            IntervalDelta::from_duration(*ms, TimeUnit::Millisecond, sign)
         }
         ScalarValue::DurationMicrosecond(Some(us)) => {
-            let total_us = i128::from(*us) * sign;
-            let days = i64::try_from(total_us / i128::from(MICROS_PER_DAY))
-                .map_err(|_| datetime_overflow_err())?;
-            let rem_us = total_us % i128::from(MICROS_PER_DAY);
-            Ok(SignedRangeDelta {
-                months: 0,
-                days,
-                nanos: rem_us * i128::from(NANOS_PER_MICRO),
-            })
+            IntervalDelta::from_duration(*us, TimeUnit::Microsecond, sign)
         }
         ScalarValue::DurationNanosecond(Some(ns)) => {
-            let total_ns = i128::from(*ns) * sign;
-            let total_us = total_ns / 1_000;
-            let sub_micro_ns = total_ns % 1_000;
-            let days = i64::try_from(total_us / i128::from(MICROS_PER_DAY))
-                .map_err(|_| datetime_overflow_err())?;
-            let rem_us = total_us % i128::from(MICROS_PER_DAY);
-            Ok(SignedRangeDelta {
-                months: 0,
-                days,
-                nanos: rem_us * i128::from(NANOS_PER_MICRO) + sub_micro_ns,
-            })
+            IntervalDelta::from_duration(*ns, TimeUnit::Nanosecond, sign)
         }
-        ScalarValue::Int32(Some(d)) => Ok(SignedRangeDelta {
-            months: 0,
-            days: i64::from(*d) * sign_i64,
-            nanos: 0,
-        }),
-        other => exec_err!(
-            "Unsupported RANGE window frame offset scalar in spark_temporal_range: {other:?}"
-        ),
-    }
+        ScalarValue::Int32(Some(d)) => Some(IntervalDelta::new(0, i64::from(*d) * sign_i64, 0)),
+        other => {
+            return exec_err!(
+                "Unsupported RANGE window frame offset scalar in spark_temporal_range: {other:?}"
+            );
+        }
+    };
+    delta.ok_or_else(datetime_overflow_err)
 }
 
 fn add_timestamp_delta_ticks(
     eff_tz: &SparkTimeZone,
     ticks: i64,
     unit: TimeUnit,
-    delta: SignedRangeDelta,
+    delta: IntervalDelta,
     cached_span: &mut Option<UtcSpan>,
 ) -> Result<i64> {
-    if let Ok(months_i32) = i32::try_from(delta.months) {
-        return eff_tz
-            .add_interval_ticks_with_span(
-                ticks,
-                unit,
-                months_i32,
-                delta.days,
-                delta.nanos,
-                cached_span,
-            )
-            .ok_or_else(datetime_overflow_err);
-    }
-    add_timestamp_wide_months_ticks(eff_tz, ticks, unit, delta, cached_span)
+    eff_tz
+        .add_interval_ticks_with_span(
+            ticks,
+            unit,
+            delta.months,
+            delta.days,
+            delta.sub_day_nanos,
+            cached_span,
+        )
+        .ok_or_else(datetime_overflow_err)
 }
 
-/// Fallback for the single out-of-`i32` month delta `-(i32::MIN as i64)` (`2_147_483_648`).
-fn add_timestamp_wide_months_ticks(
-    eff_tz: &SparkTimeZone,
-    ticks: i64,
-    unit: TimeUnit,
-    delta: SignedRangeDelta,
-    cached_span: &mut Option<UtcSpan>,
-) -> Result<i64> {
-    let (mut civil, mut prev_offset_secs) = eff_tz
-        .utc_to_local_civil_and_offset_with_span(ticks, unit, cached_span)
-        .map_err(|_| datetime_overflow_err())?;
-    let (my, mm, md) = add_months_civil(civil.year, civil.month, civil.day, delta.months)
-        .ok_or_else(datetime_overflow_err)?;
-    if delta.days != 0 {
-        let mid_micros_of_sec = civil.nanosecond / 1_000;
-        let mid_sub_micro_ns = civil.nanosecond % 1_000;
-        if let Some(mid_local_micros) = civil_to_micros_i128(
-            my,
-            mm,
-            md,
-            civil.hour,
-            civil.minute,
-            civil.second,
-            mid_micros_of_sec,
-        ) && let Some(mid_utc_micros) =
-            eff_tz.local_to_utc_micros_wide_i128(mid_local_micros, Some(prev_offset_secs), false)
-            && let Ok(mid_utc_i64) = i64::try_from(mid_utc_micros)
-            && let Ok((mut mid_civil, mid_offset_secs)) = eff_tz
-                .utc_to_local_civil_and_offset_with_span(
-                    mid_utc_i64,
-                    TimeUnit::Microsecond,
-                    cached_span,
-                )
-        {
-            mid_civil.nanosecond =
-                mid_civil.nanosecond - (mid_civil.nanosecond % 1_000) + mid_sub_micro_ns;
-            civil = mid_civil;
-            prev_offset_secs = mid_offset_secs;
-        } else {
-            civil.year = my;
-            civil.month = mm;
-            civil.day = md;
-        }
-    } else {
-        civil.year = my;
-        civil.month = mm;
-        civil.day = md;
-    }
-    let (ny, nm, nd) = if delta.days != 0 {
-        let base_days = days_from_civil_i128(civil.year, civil.month, civil.day)
-            .and_then(|d| d.checked_add(i128::from(delta.days)))
-            .ok_or_else(datetime_overflow_err)?;
-        civil_from_days_i128(base_days).ok_or_else(datetime_overflow_err)?
-    } else {
-        (civil.year, civil.month, civil.day)
-    };
-    let micros_of_sec = civil.nanosecond / 1_000;
-    let sub_micro_ns = i128::from(civil.nanosecond % 1_000);
-    let new_local_micros = civil_to_micros_i128(
-        ny,
-        nm,
-        nd,
-        civil.hour,
-        civil.minute,
-        civil.second,
-        micros_of_sec,
-    )
-    .ok_or_else(datetime_overflow_err)?;
-    let utc_us = match unit {
-        TimeUnit::Second | TimeUnit::Millisecond => eff_tz
-            .local_to_utc_micros_wide_i128(new_local_micros, Some(prev_offset_secs), false)
-            .ok_or_else(datetime_overflow_err)?,
-        TimeUnit::Microsecond | TimeUnit::Nanosecond => eff_tz
-            .local_to_utc_micros_i128_with_options(new_local_micros, Some(prev_offset_secs), false)
-            .map(i128::from)
-            .ok_or_else(datetime_overflow_err)?,
-    };
-    let total_nanos = utc_us
-        .checked_mul(i128::from(NANOS_PER_MICRO))
-        .and_then(|ns| ns.checked_add(sub_micro_ns))
-        .and_then(|ns| ns.checked_add(delta.nanos))
-        .ok_or_else(datetime_overflow_err)?;
-    let scaled = match unit {
-        TimeUnit::Second => total_nanos.div_euclid(i128::from(NANOS_PER_SECOND)),
-        TimeUnit::Millisecond => {
-            total_nanos.div_euclid(i128::from(NANOS_PER_SECOND / MILLIS_PER_SECOND))
-        }
-        TimeUnit::Microsecond => total_nanos.div_euclid(i128::from(NANOS_PER_MICRO)),
-        TimeUnit::Nanosecond => total_nanos,
-    };
-    i64::try_from(scaled).map_err(|_| datetime_overflow_err())
-}
-
-fn add_date32_delta(days: i32, delta: SignedRangeDelta) -> Result<i32> {
+fn add_date32_delta(days: i32, delta: IntervalDelta) -> Result<i32> {
     let mut d = days;
     if delta.months != 0 {
         d = date32_add_months(d, delta.months).ok_or_else(datetime_overflow_err)?;
     }
-    let extra_days = i64::try_from(delta.nanos / i128::from(NANOS_PER_DAY))
+    let extra_days = i64::try_from(delta.sub_day_nanos / i128::from(NANOS_PER_DAY))
         .map_err(|_| datetime_overflow_err())?;
     let total_days = delta
         .days
@@ -573,11 +417,11 @@ fn add_date32_delta(days: i32, delta: SignedRangeDelta) -> Result<i32> {
     Ok(d)
 }
 
-fn add_date64_delta(ms: i64, delta: SignedRangeDelta) -> Result<i64> {
+fn add_date64_delta(ms: i64, delta: IntervalDelta) -> Result<i64> {
     let base_days = ms.div_euclid(MILLIS_PER_DAY);
     let sub_day_ms = ms.rem_euclid(MILLIS_PER_DAY);
     let days_after_months = if delta.months != 0 {
-        let (y, m, d) = civil_from_days_wide(base_days).ok_or_else(datetime_overflow_err)?;
+        let (y, m, d) = civil_from_days(base_days);
         let (ny, nm, nd) =
             add_months_civil(y, m, d, delta.months).ok_or_else(datetime_overflow_err)?;
         days_from_civil_i128(ny, nm, nd).ok_or_else(datetime_overflow_err)?
@@ -586,7 +430,7 @@ fn add_date64_delta(ms: i64, delta: SignedRangeDelta) -> Result<i64> {
     };
     let delta_ms = i128::from(delta.days)
         .checked_mul(i128::from(MILLIS_PER_DAY))
-        .and_then(|d| d.checked_add(delta.nanos / 1_000_000))
+        .and_then(|d| d.checked_add(delta.sub_day_nanos / 1_000_000))
         .ok_or_else(datetime_overflow_err)?;
     let total_ms = days_after_months
         .checked_mul(i128::from(MILLIS_PER_DAY))
@@ -600,7 +444,7 @@ fn add_date64_delta(ms: i64, delta: SignedRangeDelta) -> Result<i64> {
 enum CompiledBound {
     Unbounded,
     CurrentRow,
-    Offset(SignedRangeDelta),
+    Offset(IntervalDelta),
 }
 
 fn compile_bound(
@@ -690,7 +534,7 @@ fn compute_temporal_ranges<T: Copy + Ord>(
     sort_options: SortOptions,
     start_bound: CompiledBound,
     end_bound: CompiledBound,
-    mut apply_delta: impl FnMut(T, SignedRangeDelta) -> Result<T>,
+    mut apply_delta: impl FnMut(T, IntervalDelta) -> Result<T>,
 ) -> Result<Vec<Range<usize>>> {
     let n = values.len();
     let null_count = order_array.null_count();

@@ -4,7 +4,7 @@
 use std::fmt::{Display, Formatter, Write};
 use std::ops::Range;
 
-use chrono::{Datelike, Duration, NaiveDate, TimeZone};
+use chrono::{Datelike, Duration};
 use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, DataType, Date32Type, Date64Type, Decimal32Type,
@@ -18,17 +18,15 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::temporal_conversions::{
-    as_datetime, date32_to_datetime, date64_to_datetime, duration_ns_to_duration,
-    duration_us_to_duration, time32ms_to_time, time32s_to_time, time64ns_to_time, time64us_to_time,
-    try_duration_ms_to_duration, try_duration_s_to_duration,
+    duration_ns_to_duration, duration_us_to_duration, try_duration_ms_to_duration,
+    try_duration_s_to_duration,
 };
 use parquet_variant::Variant;
 use parquet_variant_compute::VariantArray;
 use parquet_variant_json::VariantToJson;
 use sail_common::datetime::format_iso::{
     format_iso_date32, format_iso_timestamp, write_iso_civil_datetime, write_iso_date32,
-    write_iso_date64, write_iso_time32_millis, write_iso_time32_seconds, write_iso_time64_micros,
-    write_iso_time64_nanos, write_iso_timestamp, write_rfc3339_timestamp,
+    write_iso_date64, write_iso_offset, write_iso_time, write_iso_timestamp,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata, YearMonthIntervalField};
@@ -44,11 +42,7 @@ use crate::variant::is_marked_variant_storage_type;
 
 /// Format for displaying datetime values
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub enum TimeFormat<'a> {
-    /// RFC 3339 format
-    Rfc3339,
-    /// Custom format specified by the format string
-    Custom(&'a str),
+pub enum TimeFormat {
     /// Spark format
     Spark,
 }
@@ -64,10 +58,6 @@ pub enum DurationFormat {
 }
 
 /// Options for formatting arrays
-///
-/// By default, nulls are formatted as `""` and temporal types formatted
-/// according to RFC3339
-///
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FormatOptions<'a> {
     /// If set to `true` any formatting errors will be written to the output
@@ -75,16 +65,6 @@ pub struct FormatOptions<'a> {
     safe: bool,
     /// Format string for nulls
     null: &'a str,
-    /// Date format for date arrays
-    date_format: TimeFormat<'a>,
-    /// Format for DateTime arrays
-    datetime_format: TimeFormat<'a>,
-    /// Timestamp format for timestamp arrays
-    timestamp_format: TimeFormat<'a>,
-    /// Timestamp format for timestamp with timezone arrays
-    timestamp_tz_format: TimeFormat<'a>,
-    /// Time format for time arrays
-    time_format: TimeFormat<'a>,
     /// Duration format
     duration_format: DurationFormat,
     /// Time zone for timestamp with timezone arrays, instead of the array's own time zone
@@ -106,11 +86,6 @@ impl<'a> FormatOptions<'a> {
         Self {
             safe: true,
             null: "NULL",
-            date_format: TimeFormat::Spark,
-            datetime_format: TimeFormat::Spark,
-            timestamp_format: TimeFormat::Spark,
-            timestamp_tz_format: TimeFormat::Spark,
-            time_format: TimeFormat::Spark,
             duration_format: DurationFormat::Spark,
             timezone: None,
             field: None,
@@ -128,46 +103,6 @@ impl<'a> FormatOptions<'a> {
     /// Overrides the string used to represent a null
     pub const fn with_null(self, null: &'a str) -> Self {
         Self { null, ..self }
-    }
-
-    /// Overrides the format used for [`DataType::Date32`] columns
-    pub const fn with_date_format(self, date_format: TimeFormat<'a>) -> Self {
-        Self {
-            date_format,
-            ..self
-        }
-    }
-
-    /// Overrides the format used for [`DataType::Date64`] columns
-    pub const fn with_datetime_format(self, datetime_format: TimeFormat<'a>) -> Self {
-        Self {
-            datetime_format,
-            ..self
-        }
-    }
-
-    /// Overrides the format used for [`DataType::Timestamp`] columns without a timezone
-    pub const fn with_timestamp_format(self, timestamp_format: TimeFormat<'a>) -> Self {
-        Self {
-            timestamp_format,
-            ..self
-        }
-    }
-
-    /// Overrides the format used for [`DataType::Timestamp`] columns with a timezone
-    pub const fn with_timestamp_tz_format(self, timestamp_tz_format: TimeFormat<'a>) -> Self {
-        Self {
-            timestamp_tz_format,
-            ..self
-        }
-    }
-
-    /// Overrides the format used for [`DataType::Time32`] and [`DataType::Time64`] columns
-    pub const fn with_time_format(self, time_format: TimeFormat<'a>) -> Self {
-        Self {
-            time_format,
-            ..self
-        }
     }
 
     /// Overrides the format used for duration columns
@@ -363,8 +298,18 @@ fn make_formatter<'a>(
         }
         DataType::List(_) => array_format(as_generic_list_array::<i32>(array), options),
         DataType::LargeList(_) => array_format(as_generic_list_array::<i64>(array), options),
-        DataType::ListView(_) => array_format(array.as_list_view::<i32>(), options),
-        DataType::LargeListView(_) => array_format(array.as_list_view::<i64>(), options),
+        DataType::ListView(_) => {
+            let a = array.as_list_view_opt::<i32>().ok_or_else(|| {
+                ArrowError::CastError("expected ListViewArray in make_formatter".to_string())
+            })?;
+            array_format(a, options)
+        }
+        DataType::LargeListView(_) => {
+            let a = array.as_list_view_opt::<i64>().ok_or_else(|| {
+                ArrowError::CastError("expected LargeListViewArray in make_formatter".to_string())
+            })?;
+            array_format(a, options)
+        }
         DataType::FixedSizeList(_, _) => {
             let a = array.as_any().downcast_ref::<FixedSizeListArray>().ok_or_else(|| {
                 ArrowError::CastError(
@@ -377,9 +322,6 @@ fn make_formatter<'a>(
             let struct_array = as_struct_array(array);
 
             // Check if this is a Variant using Spark's Arrow child-field marker.
-            // TODO: Ideally we would check ARROW:extension:name metadata on the parent Field,
-            // but make_formatter only receives an &dyn Array (no parent field metadata).
-            // Plumbing field metadata through the formatter API is a larger refactor.
             let is_variant = is_marked_variant_storage_type(struct_array.data_type())
                 && VariantArray::try_new(struct_array).is_ok();
 
@@ -482,19 +424,6 @@ fn array_format_variant<'a>(
 
 const VARIANT_CE_1970_DAYS: i32 = 719_163;
 
-fn format_variant_offset(offset_secs: i32) -> String {
-    let sign = if offset_secs < 0 { '-' } else { '+' };
-    let mag = offset_secs.unsigned_abs();
-    let hh = mag / 3_600;
-    let mm = (mag % 3_600) / 60;
-    let ss = mag % 60;
-    if ss == 0 {
-        format!("{sign}{hh:02}:{mm:02}")
-    } else {
-        format!("{sign}{hh:02}:{mm:02}:{ss:02}")
-    }
-}
-
 fn write_variant_timestamp_json(
     ticks: i64,
     unit: TimeUnit,
@@ -507,7 +436,8 @@ fn write_variant_timestamp_json(
     let mut formatted = String::with_capacity(35);
     write_iso_civil_datetime(&mut formatted, &civil, ' ')
         .map_err(|e| ArrowError::CastError(e.to_string()))?;
-    formatted.push_str(&format_variant_offset(offset_secs));
+    write_iso_offset(&mut formatted, offset_secs, false)
+        .map_err(|e| ArrowError::CastError(e.to_string()))?;
     std::io::Write::write_fmt(out, format_args!(r#""{formatted}""#))
         .map_err(|e| ArrowError::CastError(e.to_string()))
 }
@@ -732,60 +662,27 @@ macro_rules! decimal_display {
 
 decimal_display!(Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type);
 
-macro_rules! try_convert {
-    ($value:expr_2021, $f:expr_2021, $t:expr_2021 $(,)?) => {
-        $f($value).ok_or_else(|| {
-            ArrowError::CastError(format!(concat!("invalid ", $t, " value: {}"), $value))
-        })
-    };
-}
-
 macro_rules! timestamp_display {
     ($t:ty, $unit:expr_2021 $(,)?) => {
         impl<'a> DisplayIndexState<'a> for &'a PrimitiveArray<$t> {
-            type State = (Option<SparkTimeZone>, TimeFormat<'a>);
+            type State = Option<SparkTimeZone>;
 
             fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
                 match self.data_type() {
-                    DataType::Timestamp(_, Some(tz)) => Ok((
-                        Some(
-                            SparkTimeZone::parse(options.timezone.unwrap_or(tz))
-                                .map_err(|e| ArrowError::CastError(e.to_string()))?,
-                        ),
-                        options.timestamp_tz_format,
+                    DataType::Timestamp(_, Some(tz)) => Ok(Some(
+                        SparkTimeZone::parse(options.timezone.unwrap_or(tz))
+                            .map_err(|e| ArrowError::CastError(e.to_string()))?,
                     )),
-                    DataType::Timestamp(_, None) => Ok((None, options.timestamp_format)),
+                    DataType::Timestamp(_, None) => Ok(None),
                     dt => Err(ArrowError::CastError(format!(
                         "expected timestamp data type, got {dt}"
                     ))),
                 }
             }
 
-            fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
-                let value = self.value(idx);
-
-                match s {
-                    (tz, TimeFormat::Rfc3339) => {
-                        write_rfc3339_timestamp(f, value, $unit, tz.as_ref()).map_err(|e| {
-                            FormatError::Arrow(ArrowError::CastError(e.to_string()))
-                        })?;
-                    }
-                    (Some(tz), TimeFormat::Custom(s)) => {
-                        let naive = try_convert!(value, as_datetime::<$t>, "timestamp")?;
-                        let date = tz.from_utc_datetime(&naive);
-                        write!(f, "{}", date.format(s))?
-                    }
-                    (None, TimeFormat::Custom(s)) => {
-                        let naive = try_convert!(value, as_datetime::<$t>, "timestamp")?;
-                        write!(f, "{}", naive.format(s))?
-                    }
-                    (tz, TimeFormat::Spark) => {
-                        write_iso_timestamp(f, value, $unit, tz.as_ref()).map_err(|e| {
-                            FormatError::Arrow(ArrowError::CastError(e.to_string()))
-                        })?;
-                    }
-                }
-                Ok(())
+            fn write(&self, tz: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
+                write_iso_timestamp(f, self.value(idx), $unit, tz.as_ref())
+                    .map_err(|e| FormatError::Arrow(ArrowError::CastError(e.to_string())))
             }
         }
     };
@@ -796,74 +693,35 @@ timestamp_display!(TimestampMillisecondType, TimeUnit::Millisecond);
 timestamp_display!(TimestampMicrosecondType, TimeUnit::Microsecond);
 timestamp_display!(TimestampNanosecondType, TimeUnit::Nanosecond);
 
-macro_rules! temporal_display {
-    ($t:ty, $format:ident, $converter:ident, $iso_writer:ident $(,)?) => {
-        impl<'a> DisplayIndexState<'a> for &'a PrimitiveArray<$t> {
-            type State = TimeFormat<'a>;
+impl DisplayIndex for &PrimitiveArray<Date32Type> {
+    fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
+        write_iso_date32(f, self.value(idx))
+            .map_err(|e| FormatError::Arrow(ArrowError::CastError(e.to_string())))
+    }
+}
 
-            fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-                Ok(options.$format)
-            }
+impl DisplayIndex for &PrimitiveArray<Date64Type> {
+    fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
+        write_iso_date64(f, self.value(idx))
+            .map_err(|e| FormatError::Arrow(ArrowError::CastError(e.to_string())))
+    }
+}
 
-            fn write(&self, fmt: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
-                let value = self.value(idx);
-                match fmt {
-                    TimeFormat::Rfc3339 => {
-                        let naive = try_convert!(value, $converter, "temporal")?;
-                        write!(f, "{naive:?}")?
-                    }
-                    TimeFormat::Custom(s) => {
-                        let naive = try_convert!(value, $converter, "temporal")?;
-                        write!(f, "{}", naive.format(s))?
-                    }
-                    TimeFormat::Spark => {
-                        $iso_writer(f, value).map_err(|e| {
-                            FormatError::Arrow(ArrowError::CastError(e.to_string()))
-                        })?;
-                    }
-                }
-                Ok(())
+macro_rules! time_display {
+    ($t:ty, $unit:expr_2021 $(,)?) => {
+        impl DisplayIndex for &PrimitiveArray<$t> {
+            fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
+                write_iso_time(f, i64::from(self.value(idx)), $unit)
+                    .map_err(|e| FormatError::Arrow(ArrowError::CastError(e.to_string())))
             }
         }
     };
 }
 
-#[inline]
-fn date32_to_date(value: i32) -> Option<NaiveDate> {
-    Some(date32_to_datetime(value)?.date())
-}
-
-temporal_display!(Date32Type, date_format, date32_to_date, write_iso_date32);
-temporal_display!(
-    Date64Type,
-    datetime_format,
-    date64_to_datetime,
-    write_iso_date64,
-);
-temporal_display!(
-    Time32SecondType,
-    time_format,
-    time32s_to_time,
-    write_iso_time32_seconds,
-);
-temporal_display!(
-    Time32MillisecondType,
-    time_format,
-    time32ms_to_time,
-    write_iso_time32_millis,
-);
-temporal_display!(
-    Time64MicrosecondType,
-    time_format,
-    time64us_to_time,
-    write_iso_time64_micros,
-);
-temporal_display!(
-    Time64NanosecondType,
-    time_format,
-    time64ns_to_time,
-    write_iso_time64_nanos,
-);
+time_display!(Time32SecondType, TimeUnit::Second);
+time_display!(Time32MillisecondType, TimeUnit::Millisecond);
+time_display!(Time64MicrosecondType, TimeUnit::Microsecond);
+time_display!(Time64NanosecondType, TimeUnit::Nanosecond);
 
 macro_rules! duration_display {
     ($t:ty, $converter:ident, $formatter:ident $(,)?) => {
@@ -1353,12 +1211,12 @@ mod tests {
 
     /// Test to verify options can be constant. See #4580
     const TEST_CONST_OPTIONS: FormatOptions<'static> = FormatOptions::new()
-        .with_date_format(TimeFormat::Custom("foo"))
-        .with_timestamp_format(TimeFormat::Custom("404"));
+        .with_null("NULL")
+        .with_duration_format(DurationFormat::Spark);
 
     #[test]
     fn test_const_options() {
-        assert_eq!(TEST_CONST_OPTIONS.date_format, TimeFormat::Custom("foo"));
+        assert_eq!(TEST_CONST_OPTIONS.null, "NULL");
     }
 
     #[test]

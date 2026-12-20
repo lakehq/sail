@@ -11,7 +11,6 @@ use fastrace::collector::SpanContext;
 use fastrace::future::FutureExt;
 use futures::stream::{self, BoxStream, StreamExt};
 use log::debug;
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::{JobService, QueryCancellation};
@@ -129,21 +128,6 @@ impl Stream for ExecutePlanResponseStream {
     }
 }
 
-fn outbound_tz_from_timezone_id(tz_id: &str) -> Arc<str> {
-    SparkTimeZone::parse(tz_id)
-        .ok()
-        .and_then(|tz| {
-            tz.pyarrow_tz_label(tz_id)
-                .map(|label| Arc::from(label.as_ref()))
-        })
-        .unwrap_or_else(|| Arc::from("UTC"))
-}
-
-fn snapshot_outbound_tz(spark: &SparkSession) -> SparkResult<Arc<str>> {
-    let plan_config = spark.plan_config()?;
-    Ok(outbound_tz_from_timezone_id(&plan_config.session_timezone))
-}
-
 async fn handle_execute_plan(
     ctx: &SessionContext,
     plan: spec::Plan,
@@ -154,19 +138,12 @@ async fn handle_execute_plan(
     let spark = ctx.extension::<SparkSession>()?;
     let service = ctx.extension::<JobService>()?;
     let operation_id = metadata.operation_id.clone();
-    let (plan, outbound_tz) = if let Some(batch) = handle_sql_config(ctx, &plan).await? {
-        let outbound_tz = snapshot_outbound_tz(&spark)?;
-        (
-            ctx.read_batch(batch)?.create_physical_plan().await?,
-            outbound_tz,
-        )
+    let plan = if let Some(batch) = handle_sql_config(ctx, &plan).await? {
+        ctx.read_batch(batch)?.create_physical_plan().await?
     } else {
-        let plan_config = spark.plan_config()?;
-        let outbound_tz = outbound_tz_from_timezone_id(&plan_config.session_timezone);
-        (
-            resolve_and_execute_plan(ctx, plan_config, plan).await?.0,
-            outbound_tz,
-        )
+        resolve_and_execute_plan(ctx, spark.plan_config()?, plan)
+            .await?
+            .0
     };
     let stream = {
         let span = Span::enter_with_parent("JobRunner::execute", &span);
@@ -178,7 +155,6 @@ async fn handle_execute_plan(
         stream,
         spark.options().execution_heartbeat_interval,
         mode,
-        outbound_tz,
         ctx.runtime_handle(),
     );
     let rx = executor.start()?;
@@ -283,7 +259,6 @@ pub(crate) async fn handle_execute_sql_command(
     match plan {
         spec::Plan::Command(command) => {
             let omit_schema = sail_sql_analyzer::statement::omit_schema_on_empty_result(&command);
-            let outbound_tz = snapshot_outbound_tz(&spark)?;
             let mode = ExecutorMode::command_with_completion(move |schema, data| {
                 let mut data = concat_batches(&schema, data.iter())?;
                 if omit_schema && data.num_rows() == 0 {
@@ -292,7 +267,7 @@ pub(crate) async fn handle_execute_sql_command(
                 let relation = Relation {
                     common: None,
                     rel_type: Some(relation::RelType::LocalRelation(LocalRelation {
-                        data: Some(to_arrow_batch(&data, &outbound_tz)?.data),
+                        data: Some(to_arrow_batch(&data)?.data),
                         schema: None,
                     })),
                 };

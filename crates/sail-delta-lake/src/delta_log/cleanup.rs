@@ -7,7 +7,6 @@ use chrono::Utc;
 use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
-use sail_common::datetime::timezone::SparkTimeZone;
 use uuid::Uuid;
 
 use super::{
@@ -17,7 +16,7 @@ use super::{
     read_last_checkpoint_hint_from_store, resolve_version_timestamp, v2_checkpoint_path_from_hint,
 };
 use crate::checkpoint::{
-    inspect_checkpoint_main_file, write_classic_checkpoint_from_v2_checkpoint_with_timezone,
+    inspect_checkpoint_main_file, write_classic_checkpoint_from_v2_checkpoint,
 };
 use crate::delta_log::LogStore;
 use crate::snapshot::DeltaSnapshot;
@@ -120,29 +119,11 @@ impl RetentionCleanupBoundary {
     }
 }
 
-#[cfg(test)]
 pub(crate) async fn cleanup_expired_delta_log_files(
     table_state: &DeltaSnapshot,
     log_store: &dyn LogStore,
     cutoff_timestamp: i64,
     operation_id: Option<Uuid>,
-) -> DeltaResult<usize> {
-    cleanup_expired_delta_log_files_with_timezone(
-        table_state,
-        log_store,
-        cutoff_timestamp,
-        operation_id,
-        SparkTimeZone::FixedOffset(0),
-    )
-    .await
-}
-
-pub(crate) async fn cleanup_expired_delta_log_files_with_timezone(
-    table_state: &DeltaSnapshot,
-    log_store: &dyn LogStore,
-    cutoff_timestamp: i64,
-    operation_id: Option<Uuid>,
-    session_timezone: SparkTimeZone,
 ) -> DeltaResult<usize> {
     let latest_version = table_state.version();
     let object_store = log_store.object_store(operation_id);
@@ -171,12 +152,7 @@ pub(crate) async fn cleanup_expired_delta_log_files_with_timezone(
 
     // Before deleting any log files, ensure a classic checkpoint exists at the retention
     // boundary version when the table uses V2 (UUID-named) checkpoints.
-    ensure_v2_compat_classic_checkpoint(
-        object_store.clone(),
-        retention_checkpoint_version,
-        session_timezone,
-    )
-    .await?;
+    ensure_v2_compat_classic_checkpoint(object_store.clone(), retention_checkpoint_version).await?;
 
     // Validate every checkpoint that will remain after cleanup and collect its sidecar references
     // before deleting any log file. A damaged retained checkpoint must fail closed while the
@@ -202,7 +178,6 @@ pub(crate) async fn cleanup_expired_delta_log_files_with_timezone(
 async fn ensure_v2_compat_classic_checkpoint(
     object_store: Arc<dyn ObjectStore>,
     version: i64,
-    session_timezone: SparkTimeZone,
 ) -> DeltaResult<()> {
     // Check whether a classic checkpoint already exists at this version.
     let classic_path = checkpoint_path(version);
@@ -219,13 +194,7 @@ async fn ensure_v2_compat_classic_checkpoint(
                 "V2 checkpoint named by _last_checkpoint is not readable at {hinted_path}: {error}"
             ))
         })?;
-        write_classic_checkpoint_from_v2_checkpoint_with_timezone(
-            object_store,
-            version,
-            checkpoint_meta,
-            session_timezone,
-        )
-        .await?;
+        write_classic_checkpoint_from_v2_checkpoint(object_store, version, checkpoint_meta).await?;
         debug!("Wrote V2 compat classic checkpoint at {}", classic_path);
         return Ok(());
     }
@@ -250,13 +219,7 @@ async fn ensure_v2_compat_classic_checkpoint(
         return Ok(());
     };
 
-    write_classic_checkpoint_from_v2_checkpoint_with_timezone(
-        object_store,
-        version,
-        uuid_meta,
-        session_timezone,
-    )
-    .await?;
+    write_classic_checkpoint_from_v2_checkpoint(object_store, version, uuid_meta).await?;
     debug!("Wrote V2 compat classic checkpoint at {}", classic_path);
 
     Ok(())

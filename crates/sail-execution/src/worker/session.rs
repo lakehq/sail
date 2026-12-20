@@ -22,7 +22,8 @@ use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::session::config::builtin_config_entries;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_common_datafusion::session::time_zone::{
-    insert_spark_session_time_zone, spark_session_ansi_mode, spark_session_time_zone,
+    insert_spark_session_time_zone, query_start_utc_micros, set_query_start_utc_micros,
+    spark_session_time_zone,
 };
 use sail_object_store::{
     DynamicObjectStoreRegistry, FailedNotIssuedRoute, SessionStorageCredentialFetch, StorageRoutes,
@@ -120,7 +121,7 @@ impl JobSession {
             parquet,
             spark_time_zone: spark_session_time_zone(options).map(ToString::to_string),
             unset_options,
-            spark_ansi_mode: spark_session_ansi_mode(options),
+            query_start_utc_micros: query_start_utc_micros(options),
         })
     }
 
@@ -137,10 +138,10 @@ impl JobSession {
                 .map_err(|e| e.context(format!("cannot apply session option {key}")))?;
         }
         if let Some(time_zone) = &self.spark_time_zone {
-            let ansi_mode = self
-                .spark_ansi_mode
-                .unwrap_or(options.execution.enable_ansi_mode);
-            insert_spark_session_time_zone(&mut options, time_zone, ansi_mode)?;
+            insert_spark_session_time_zone(&mut options, time_zone)?;
+        }
+        if let Some(utc_micros) = self.query_start_utc_micros {
+            set_query_start_utc_micros(&mut options, utc_micros);
         }
         for key in &self.unset_options {
             ClearableFormatOption::parse(key)?.clear(&mut options);
@@ -963,7 +964,7 @@ mod tests {
         );
 
         let mut ext_only = ConfigOptions::default();
-        insert_spark_session_time_zone(&mut ext_only, "+05:30:15", false)?;
+        insert_spark_session_time_zone(&mut ext_only, "+05:30:15")?;
         assert_eq!(ext_only.execution.time_zone, None);
         let (_, ext_only_options) = round_trip(&ext_only)?;
         assert_eq!(

@@ -19,7 +19,7 @@ use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
 use parquet_variant::{ObjectBuilder, VariantBuilder};
-use sail_common::datetime::format_iso::format_iso_date32;
+use sail_common::datetime::format_iso::format_iso_date32_infallible;
 
 use crate::conversion::ScalarExt;
 use crate::conversion::scalar::{
@@ -687,7 +687,13 @@ impl StatsScalar {
                         DeltaTableError::generic(format!("Timestamp statistic overflow: {v}"))
                     })?,
                     TimeUnit::MICROS => v,
-                    TimeUnit::NANOS => v.div_euclid(1_000),
+                    TimeUnit::NANOS => {
+                        if use_min {
+                            v.div_euclid(1_000)
+                        } else {
+                            v.div_euclid(1_000) + i64::from(v.rem_euclid(1_000) != 0)
+                        }
+                    }
                 };
                 if timestamp_type.is_adjusted_to_u_t_c {
                     Ok(Self::Timestamp(micros))
@@ -863,12 +869,7 @@ impl TryFrom<StatsScalar> for StatValue {
                         })
                 }
             }
-            StatsScalar::Date(days) => {
-                let formatted = format_iso_date32(days).map_err(|e| {
-                    DeltaTableError::generic(format!("Date statistic out of range ({days}): {e}"))
-                })?;
-                Self::String(formatted)
-            }
+            StatsScalar::Date(days) => Self::String(format_iso_date32_infallible(days)),
             StatsScalar::Timestamp(micros) => {
                 Self::String(format_stats_timestamp_micros(micros, true)?)
             }

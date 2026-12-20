@@ -5,14 +5,13 @@ use std::fmt::{self, Write};
 use arrow::datatypes::TimeUnit;
 
 use crate::datetime::calendar::{
-    MILLIS_PER_DAY, NANOS_PER_DAY, NANOS_PER_MICRO, NANOS_PER_MILLI, SECONDS_PER_DAY,
-    WideCivilDateTime, civil_from_days_wide, split_ticks_to_civil,
+    MILLIS_PER_DAY, NANOS_PER_SECOND, WideCivilDateTime, civil_from_days, split_ticks_to_civil,
+    ticks_per_day, ticks_per_second,
 };
 use crate::datetime::timezone::SparkTimeZone;
 use crate::error::{CommonError, CommonResult};
 
-/// Writes a proleptic Gregorian ISO-8601 date (`uuuu-MM-dd` with `SignStyle::EXCEEDS_PAD` width 4)
-/// directly into `w` with zero heap allocations.
+/// Writes a proleptic Gregorian ISO-8601 date (`uuuu-MM-dd` with `SignStyle::EXCEEDS_PAD` width 4).
 #[inline]
 pub fn write_iso_date(w: &mut (impl Write + ?Sized), year: i64, month: u8, day: u8) -> fmt::Result {
     if year >= 10_000 {
@@ -26,24 +25,23 @@ pub fn write_iso_date(w: &mut (impl Write + ?Sized), year: i64, month: u8, day: 
     }
 }
 
-/// Writes minimal trailing-zero-stripped fractional seconds (`""` when `nanos == 0`,
-/// else `".fff..."` up to 9 digits) directly into `w` with zero heap allocations.
+/// Writes minimal trailing-zero-stripped fractional seconds (`""` or `".fff..."` up to 9 digits).
 #[inline]
 pub fn write_iso_fraction(w: &mut (impl Write + ?Sized), nanos: u32) -> fmt::Result {
-    if nanos == 0 {
+    let mut v = nanos % 1_000_000_000;
+    if v == 0 {
         return Ok(());
     }
     let mut buf = [b'0'; 9];
-    let mut v = nanos;
     for slot in buf.iter_mut().rev() {
         *slot = b'0' + (v % 10) as u8;
         v /= 10;
     }
-    let trimmed_len = buf
+    let trimmed = buf
         .iter()
         .rposition(|&b| b != b'0')
         .map_or(0, |last| last + 1);
-    if let Some(slice) = buf.get(..trimmed_len)
+    if let Some(slice) = buf.get(..trimmed)
         && let Ok(s) = core::str::from_utf8(slice)
     {
         w.write_char('.')?;
@@ -52,7 +50,6 @@ pub fn write_iso_fraction(w: &mut (impl Write + ?Sized), nanos: u32) -> fmt::Res
     Ok(())
 }
 
-/// Writes `HH:mm:ss[.fffffffff]` from validated `(hour, minute, second, nanosecond)`.
 #[inline]
 pub fn write_iso_wall_time(
     w: &mut (impl Write + ?Sized),
@@ -65,7 +62,6 @@ pub fn write_iso_wall_time(
     write_iso_fraction(w, nanosecond)
 }
 
-/// Writes a `WideCivilDateTime` in Spark ISO format (`uuuu-MM-dd HH:mm:ss[.fffffffff]`).
 #[inline]
 pub fn write_iso_civil_datetime(
     w: &mut (impl Write + ?Sized),
@@ -77,140 +73,86 @@ pub fn write_iso_civil_datetime(
     write_iso_wall_time(w, dt.hour, dt.minute, dt.second, dt.nanosecond)
 }
 
-/// Writes an Arrow `Date32` (`days` since `1970-01-01`) into `w` across the full `i32` range.
+/// Writes a signed ISO-8601 offset (`Z` or `+00:00`, `±HH:MM`, or `±HH:MM:SS`).
 #[inline]
-pub fn write_iso_date32(w: &mut (impl Write + ?Sized), days: i32) -> CommonResult<()> {
-    let (y, m, d) = civil_from_days_wide(i64::from(days))
-        .ok_or_else(|| CommonError::invalid(format!("Failed to convert {days} to Date32")))?;
-    write_iso_date(w, y, m, d).map_err(|e| CommonError::internal(e.to_string()))
+pub fn write_iso_offset(
+    w: &mut (impl Write + ?Sized),
+    offset_secs: i32,
+    zero_as_z: bool,
+) -> fmt::Result {
+    if offset_secs == 0 && zero_as_z {
+        return w.write_char('Z');
+    }
+    let sign = if offset_secs < 0 { '-' } else { '+' };
+    let mag = offset_secs.unsigned_abs();
+    let (hh, mm, ss) = (mag / 3_600, (mag % 3_600) / 60, mag % 60);
+    if ss == 0 {
+        write!(w, "{sign}{hh:02}:{mm:02}")
+    } else {
+        write!(w, "{sign}{hh:02}:{mm:02}:{ss:02}")
+    }
 }
 
-/// Formats an Arrow `Date32` as a `String`.
-pub fn format_iso_date32(days: i32) -> CommonResult<String> {
+#[inline]
+pub fn format_iso_date32_infallible(days: i32) -> String {
     let mut out = String::with_capacity(12);
-    write_iso_date32(&mut out, days)?;
-    Ok(out)
+    let (y, m, d) = civil_from_days(i64::from(days));
+    let _ = write_iso_date(&mut out, y, m, d);
+    out
 }
 
-/// Writes an Arrow `Date64` (`millis` since `1970-01-01`) as date-only `uuuu-MM-dd` using
-/// Euclidean floor division (`millis.div_euclid(86_400_000)`).
 #[inline]
-pub fn write_iso_date64(w: &mut (impl Write + ?Sized), millis: i64) -> CommonResult<()> {
-    let days = millis.div_euclid(MILLIS_PER_DAY);
-    let (y, m, d) = civil_from_days_wide(days)
-        .ok_or_else(|| CommonError::invalid(format!("Failed to convert {millis} to Date64")))?;
-    write_iso_date(w, y, m, d).map_err(|e| CommonError::internal(e.to_string()))
-}
-
-/// Formats an Arrow `Date64` as a `String`.
-pub fn format_iso_date64(millis: i64) -> CommonResult<String> {
+pub fn format_iso_date64_infallible(millis: i64) -> String {
     let mut out = String::with_capacity(12);
-    write_iso_date64(&mut out, millis)?;
-    Ok(out)
+    let (y, m, d) = civil_from_days(millis.div_euclid(MILLIS_PER_DAY));
+    let _ = write_iso_date(&mut out, y, m, d);
+    out
 }
 
-/// Writes an Arrow `Time32(Second)` value into `w`, rejecting values outside `[0, 86_400)`.
+/// Writes an Arrow `Time32`/`Time64` value in `unit`, rejecting values outside `[0, 1 day)`.
 #[inline]
-pub fn write_iso_time32_seconds(w: &mut (impl Write + ?Sized), seconds: i32) -> CommonResult<()> {
-    if !(0..SECONDS_PER_DAY as i32).contains(&seconds) {
+pub fn write_iso_time(
+    w: &mut (impl Write + ?Sized),
+    ticks: i64,
+    unit: TimeUnit,
+) -> CommonResult<()> {
+    if !(0..ticks_per_day(unit)).contains(&ticks) {
+        let label = match unit {
+            TimeUnit::Second => "Time32(Second)",
+            TimeUnit::Millisecond => "Time32(Millisecond)",
+            TimeUnit::Microsecond => "Time64(Microsecond)",
+            TimeUnit::Nanosecond => "Time64(Nanosecond)",
+        };
         return Err(CommonError::invalid(format!(
-            "Failed to convert {seconds} to temporal for Time32(Second)"
+            "Failed to convert {ticks} to temporal for {label}"
         )));
     }
-    let hour = (seconds / 3_600) as u8;
-    let minute = ((seconds % 3_600) / 60) as u8;
-    let second = (seconds % 60) as u8;
-    write_iso_wall_time(w, hour, minute, second, 0)
-        .map_err(|e| CommonError::internal(e.to_string()))
+    let tps = ticks_per_second(unit);
+    let secs = ticks / tps;
+    let nanos = ((ticks % tps) * (NANOS_PER_SECOND / tps)) as u32;
+    write_iso_wall_time(
+        w,
+        (secs / 3_600) as u8,
+        ((secs % 3_600) / 60) as u8,
+        (secs % 60) as u8,
+        nanos,
+    )
+    .map_err(|e| CommonError::internal(e.to_string()))
 }
 
-/// Formats an Arrow `Time32(Second)` as a `String`.
-pub fn format_iso_time32_seconds(seconds: i32) -> CommonResult<String> {
-    let mut out = String::with_capacity(8);
-    write_iso_time32_seconds(&mut out, seconds)?;
-    Ok(out)
-}
-
-/// Writes an Arrow `Time32(Millisecond)` value into `w`, rejecting values outside `[0, 86_400_000)`.
-#[inline]
-pub fn write_iso_time32_millis(w: &mut (impl Write + ?Sized), millis: i32) -> CommonResult<()> {
-    if !(0..MILLIS_PER_DAY as i32).contains(&millis) {
-        return Err(CommonError::invalid(format!(
-            "Failed to convert {millis} to temporal for Time32(Millisecond)"
-        )));
-    }
-    let secs = millis / 1_000;
-    let nanos = ((millis % 1_000) as u32) * (NANOS_PER_MILLI as u32);
-    let hour = (secs / 3_600) as u8;
-    let minute = ((secs % 3_600) / 60) as u8;
-    let second = (secs % 60) as u8;
-    write_iso_wall_time(w, hour, minute, second, nanos)
-        .map_err(|e| CommonError::internal(e.to_string()))
-}
-
-/// Formats an Arrow `Time32(Millisecond)` as a `String`.
-pub fn format_iso_time32_millis(millis: i32) -> CommonResult<String> {
-    let mut out = String::with_capacity(12);
-    write_iso_time32_millis(&mut out, millis)?;
-    Ok(out)
-}
-
-/// Writes an Arrow `Time64(Microsecond)` value into `w`, rejecting values outside `[0, 86_400_000_000)`.
-#[inline]
-pub fn write_iso_time64_micros(w: &mut (impl Write + ?Sized), micros: i64) -> CommonResult<()> {
-    if !(0..86_400_000_000).contains(&micros) {
-        return Err(CommonError::invalid(format!(
-            "Failed to convert {micros} to temporal for Time64(Microsecond)"
-        )));
-    }
-    let secs = micros / 1_000_000;
-    let nanos = ((micros % 1_000_000) as u32) * (NANOS_PER_MICRO as u32);
-    let hour = (secs / 3_600) as u8;
-    let minute = ((secs % 3_600) / 60) as u8;
-    let second = (secs % 60) as u8;
-    write_iso_wall_time(w, hour, minute, second, nanos)
-        .map_err(|e| CommonError::internal(e.to_string()))
-}
-
-/// Formats an Arrow `Time64(Microsecond)` as a `String`.
-pub fn format_iso_time64_micros(micros: i64) -> CommonResult<String> {
-    let mut out = String::with_capacity(15);
-    write_iso_time64_micros(&mut out, micros)?;
-    Ok(out)
-}
-
-/// Writes an Arrow `Time64(Nanosecond)` value into `w`, rejecting values outside `[0, 86_400_000_000_000)`.
-#[inline]
-pub fn write_iso_time64_nanos(w: &mut (impl Write + ?Sized), nanos: i64) -> CommonResult<()> {
-    if !(0..NANOS_PER_DAY).contains(&nanos) {
-        return Err(CommonError::invalid(format!(
-            "Failed to convert {nanos} to temporal for Time64(Nanosecond)"
-        )));
-    }
-    let secs = nanos / 1_000_000_000;
-    let sub_nanos = (nanos % 1_000_000_000) as u32;
-    let hour = (secs / 3_600) as u8;
-    let minute = ((secs % 3_600) / 60) as u8;
-    let second = (secs % 60) as u8;
-    write_iso_wall_time(w, hour, minute, second, sub_nanos)
-        .map_err(|e| CommonError::internal(e.to_string()))
-}
-
-/// Formats an Arrow `Time64(Nanosecond)` as a `String`.
-pub fn format_iso_time64_nanos(nanos: i64) -> CommonResult<String> {
+pub fn format_iso_time(ticks: i64, unit: TimeUnit) -> CommonResult<String> {
     let mut out = String::with_capacity(18);
-    write_iso_time64_nanos(&mut out, nanos)?;
+    write_iso_time(&mut out, ticks, unit)?;
     Ok(out)
 }
 
-/// Writes a Spark ISO timestamp (`uuuu-MM-dd HH:mm:ss[.fffffffff]`) across the full `i64` range
-/// for any `TimeUnit` and optional `SparkTimeZone` (`None` for `TIMESTAMP_NTZ`).
 #[inline]
-pub fn write_iso_timestamp(
+pub fn write_iso_timestamp_wide(
     w: &mut (impl Write + ?Sized),
     ticks: i64,
     unit: TimeUnit,
     tz: Option<&SparkTimeZone>,
+    sep: char,
 ) -> CommonResult<()> {
     let civil = match tz {
         Some(zone) => zone.utc_to_local_civil(ticks, unit)?,
@@ -218,10 +160,19 @@ pub fn write_iso_timestamp(
             CommonError::invalid(format!("Failed to convert {ticks} to timestamp ({unit:?})"))
         })?,
     };
-    write_iso_civil_datetime(w, &civil, ' ').map_err(|e| CommonError::internal(e.to_string()))
+    write_iso_civil_datetime(w, &civil, sep).map_err(|e| CommonError::internal(e.to_string()))
 }
 
-/// Formats a Spark ISO timestamp (`uuuu-MM-dd HH:mm:ss[.fffffffff]`) as a `String`.
+#[inline]
+pub fn write_iso_timestamp(
+    w: &mut (impl Write + ?Sized),
+    ticks: i64,
+    unit: TimeUnit,
+    tz: Option<&SparkTimeZone>,
+) -> CommonResult<()> {
+    write_iso_timestamp_wide(w, ticks, unit, tz, ' ')
+}
+
 pub fn format_iso_timestamp(
     ticks: i64,
     unit: TimeUnit,
@@ -232,46 +183,66 @@ pub fn format_iso_timestamp(
     Ok(out)
 }
 
-/// Writes a signed offset suffix (`Z`, `±HH:MM`, or `±HH:MM:SS`) per ISO-8601 / Spark `XXXXX`.
+// --- Transitional thin wrappers retained for Phases 3–4 callers ---
+
 #[inline]
-pub fn write_iso_offset_xxxxx(w: &mut (impl Write + ?Sized), offset_secs: i32) -> fmt::Result {
-    if offset_secs == 0 {
-        return w.write_char('Z');
-    }
-    let sign = if offset_secs < 0 { '-' } else { '+' };
-    let mag = offset_secs.unsigned_abs();
-    let hh = mag / 3_600;
-    let mm = (mag % 3_600) / 60;
-    let ss = mag % 60;
-    if ss == 0 {
-        write!(w, "{sign}{hh:02}:{mm:02}")
-    } else {
-        write!(w, "{sign}{hh:02}:{mm:02}:{ss:02}")
-    }
+pub fn write_iso_date32(w: &mut (impl Write + ?Sized), days: i32) -> CommonResult<()> {
+    let (y, m, d) = civil_from_days(i64::from(days));
+    write_iso_date(w, y, m, d).map_err(|e| CommonError::internal(e.to_string()))
 }
 
-/// Writes an RFC-3339 / ISO-8601 `T`-separated timestamp (`uuuu-MM-ddTHH:mm:ss[.fffffffff][offset]`)
-/// across the full `i64` range.
 #[inline]
-pub fn write_rfc3339_timestamp(
-    w: &mut (impl Write + ?Sized),
-    ticks: i64,
-    unit: TimeUnit,
-    tz: Option<&SparkTimeZone>,
-) -> CommonResult<()> {
-    match tz {
-        Some(zone) => {
-            let (civil, offset_secs) = zone.utc_to_local_civil_and_offset(ticks, unit)?;
-            write_iso_civil_datetime(w, &civil, 'T')
-                .and_then(|()| write_iso_offset_xxxxx(w, offset_secs))
-                .map_err(|e| CommonError::internal(e.to_string()))
-        }
-        None => {
-            let civil = split_ticks_to_civil(ticks, unit).ok_or_else(|| {
-                CommonError::invalid(format!("Failed to convert {ticks} to timestamp ({unit:?})"))
-            })?;
-            write_iso_civil_datetime(w, &civil, 'T')
-                .map_err(|e| CommonError::internal(e.to_string()))
-        }
-    }
+pub fn format_iso_date32(days: i32) -> CommonResult<String> {
+    Ok(format_iso_date32_infallible(days))
+}
+
+#[inline]
+pub fn write_iso_date64(w: &mut (impl Write + ?Sized), millis: i64) -> CommonResult<()> {
+    let (y, m, d) = civil_from_days(millis.div_euclid(MILLIS_PER_DAY));
+    write_iso_date(w, y, m, d).map_err(|e| CommonError::internal(e.to_string()))
+}
+
+#[inline]
+pub fn format_iso_date64(millis: i64) -> CommonResult<String> {
+    Ok(format_iso_date64_infallible(millis))
+}
+
+#[inline]
+pub fn write_iso_time32_seconds(w: &mut (impl Write + ?Sized), seconds: i32) -> CommonResult<()> {
+    write_iso_time(w, i64::from(seconds), TimeUnit::Second)
+}
+
+#[inline]
+pub fn format_iso_time32_seconds(seconds: i32) -> CommonResult<String> {
+    format_iso_time(i64::from(seconds), TimeUnit::Second)
+}
+
+#[inline]
+pub fn write_iso_time32_millis(w: &mut (impl Write + ?Sized), millis: i32) -> CommonResult<()> {
+    write_iso_time(w, i64::from(millis), TimeUnit::Millisecond)
+}
+
+#[inline]
+pub fn format_iso_time32_millis(millis: i32) -> CommonResult<String> {
+    format_iso_time(i64::from(millis), TimeUnit::Millisecond)
+}
+
+#[inline]
+pub fn write_iso_time64_micros(w: &mut (impl Write + ?Sized), micros: i64) -> CommonResult<()> {
+    write_iso_time(w, micros, TimeUnit::Microsecond)
+}
+
+#[inline]
+pub fn format_iso_time64_micros(micros: i64) -> CommonResult<String> {
+    format_iso_time(micros, TimeUnit::Microsecond)
+}
+
+#[inline]
+pub fn write_iso_time64_nanos(w: &mut (impl Write + ?Sized), nanos: i64) -> CommonResult<()> {
+    write_iso_time(w, nanos, TimeUnit::Nanosecond)
+}
+
+#[inline]
+pub fn format_iso_time64_nanos(nanos: i64) -> CommonResult<String> {
+    format_iso_time(nanos, TimeUnit::Nanosecond)
 }

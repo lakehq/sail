@@ -36,13 +36,12 @@ use sail_common_datafusion::schema_evolution::{
 use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
 
 use crate::conversion::ScalarConverter;
-use crate::datasource::actions::partitioned_file_from_action_with_timezone;
 use crate::datasource::deletion_vector::{DeltaFileDeletionVector, DeltaParquetSource};
 use crate::datasource::file_metadata::{metadata_field, metadata_value};
 use crate::datasource::pruning::{
     arrow_type_contains_timestamp, canonicalize_float_nan_scalar, widen_timestamp_max_scalar,
 };
-use crate::datasource::{DeltaScanConfig, create_object_store_url};
+use crate::datasource::{DeltaScanConfig, create_object_store_url, partitioned_file_from_action};
 use crate::delta_log::LogStoreRef;
 use crate::schema::arrow_field_physical_name;
 use crate::spec::utils::decode_path;
@@ -293,12 +292,12 @@ pub async fn build_file_scan_config(
     let object_store_url = create_object_store_url(&log_store.config().location)?;
     for action in files.iter() {
         let location = rewrite_data_file_location(&log_store.config().location, &action.path)?;
-        let mut part = partitioned_file_from_action_with_timezone(
+        let mut part = partitioned_file_from_action(
             action,
             location,
             &partition_columns_mapped,
             &complete_schema,
-            &session_tz,
+            session_tz,
         )?;
         let action_stats = stats_for_add(action, &file_schema)?;
         if let Some(stats) = action_stats {
@@ -485,7 +484,7 @@ pub async fn build_file_scan_config(
         TableStatsMode::Snapshot => {
             let snapshot_schema = Arc::new(snapshot.schema().clone());
             snapshot
-                .datafusion_table_statistics_for_adds_with_timezone(files, &session_tz)
+                .datafusion_table_statistics_for_adds(files, session_tz)
                 .map(|stats| {
                     map_statistics_to_schema_with_name_mapping(
                         &stats,

@@ -46,10 +46,7 @@ use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::physical_plan::{
     DeltaWriteContext, ExecCommitMeta, delta_action_schema, encode_actions,
 };
-use crate::schema::{
-    adapt_array_to_physical_field_with_timezone, cast_array_for_delta_write,
-    effective_column_mapping_mode,
-};
+use crate::schema::{adapt_array_to_physical_field, effective_column_mapping_mode};
 use crate::spec::{
     Action, ColumnMappingMode, DeltaOperation, ExistingClusteringContext, Protocol, StructType,
     TableFeature, TableProperties, effective_clustering_columns_for_write,
@@ -787,8 +784,7 @@ impl DeltaWriterExec {
             .with_compression(options.compression.into_parquet_compression())
             .with_max_records_per_file(options.max_records_per_file)
             .with_materialized_partition_columns(materialize_partitions)
-            .with_selected_stats_columns(selected_stats_columns)
-            .with_session_timezone(spark_timezone);
+            .with_selected_stats_columns(selected_stats_columns);
 
             let writer_path = object_store::path::Path::from_url_path(table_url.path())?;
             let change_layout = FileLayout {
@@ -919,7 +915,7 @@ impl DeltaWriterExec {
                             &change_data_schema(&data_schema),
                             logical_cdc_schema.as_ref(),
                             kernel_mode,
-                            &spark_timezone,
+                            spark_timezone,
                         )?;
                         change_writer
                             .write(&change)
@@ -967,7 +963,7 @@ impl DeltaWriterExec {
                     &writer_schema,
                     logical_writer_schema.as_ref(),
                     kernel_mode,
-                    &spark_timezone,
+                    spark_timezone,
                 )?;
 
                 writer
@@ -1325,7 +1321,7 @@ impl DeltaWriterExec {
         final_schema: &SchemaRef,
         logical_schema: Option<&SchemaRef>,
         column_mapping_mode: ColumnMappingMode,
-        spark_timezone: &sail_common::datetime::timezone::SparkTimeZone,
+        spark_timezone: sail_common::datetime::timezone::SparkTimeZone,
     ) -> Result<RecordBatch> {
         let batch_schema = batch.schema();
         if column_mapping_mode != ColumnMappingMode::None {
@@ -1389,7 +1385,7 @@ impl DeltaWriterExec {
                         && let Some(logical_field) = logical_field
                         && matching_nested_types(logical_field.data_type(), final_field.data_type())
                     {
-                        adapted_columns.push(adapt_array_to_physical_field_with_timezone(
+                        adapted_columns.push(adapt_array_to_physical_field(
                             batch_column,
                             logical_field,
                             final_field,
@@ -1398,9 +1394,10 @@ impl DeltaWriterExec {
                     } else if batch_column.data_type() == final_field.data_type() {
                         adapted_columns.push(batch_column.clone());
                     } else {
-                        adapted_columns.push(cast_array_for_delta_write(
+                        adapted_columns.push(adapt_array_to_physical_field(
                             batch_column,
-                            final_field.data_type(),
+                            final_field,
+                            final_field,
                             spark_timezone,
                         )?);
                     }
@@ -1596,7 +1593,7 @@ mod tests {
             &final_schema,
             Some(&logical_schema),
             ColumnMappingMode::Name,
-            &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
+            sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
         )?;
         let details = adapted
             .column(0)

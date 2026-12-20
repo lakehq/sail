@@ -4,11 +4,15 @@
 
 use std::borrow::Cow;
 
-use crate::datetime::calendar::date32_from_civil;
+use arrow::datatypes::TimeUnit;
 
-/// The parsed pieces of a Spark ISO timestamp string: nine integer segments
-/// (`year, month, day, hour, minute, second, microseconds`, and two spare zone
-/// segments), an optional zero-copy timezone suffix, and whether only a time was given.
+use crate::datetime::calendar::{
+    MICROS_PER_MILLI, MICROS_PER_SECOND, NANOS_PER_MICRO, civil_from_days, civil_to_micros_i128,
+    date32_from_civil, ticks_per_day, ticks_per_second,
+};
+use crate::datetime::system_now_utc_micros;
+use crate::datetime::timezone::SparkTimeZone;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedTimestamp<'a> {
     pub segments: [i64; 9],
@@ -16,86 +20,79 @@ pub struct ParsedTimestamp<'a> {
     pub just_time: bool,
 }
 
-/// Errors returned when parsing a typed SQL `TIME '...'` literal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeParseError {
-    /// Fractional seconds contain more than 9 digits (`[INVALID_TIME_LITERAL_PRECISION]`).
     InvalidPrecision(usize),
-    /// String is not a valid Spark time representation.
     InvalidSyntax,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TimestampParseError {
+    InvalidSyntax,
+    InvalidTimeZone(String),
+    Overflow,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimestampParseOptions {
+    pub allow_tz_for_ntz: bool,
+    pub just_time_date_days: Option<i32>,
+    pub now_utc_micros: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SpecialDatetimeKind {
+    Epoch,
+    Now,
+    Today,
+    Tomorrow,
+    Yesterday,
 }
 
 #[inline]
 fn is_valid_timestamp_digits(segment: usize, digits: usize) -> bool {
-    const MAX_DIGITS_YEAR: usize = 6;
     segment == 6
-        || (segment == 0 && (4..=MAX_DIGITS_YEAR).contains(&digits))
+        || (segment == 0 && (4..=6).contains(&digits))
         || (segment == 7 && digits <= 2)
         || (segment != 0 && segment != 6 && segment != 7 && (1..=2).contains(&digits))
 }
 
 #[inline]
 fn is_valid_date_digits(segment: usize, digits: usize) -> bool {
-    const MAX_DIGITS_YEAR: usize = 7;
-    (segment == 0 && (4..=MAX_DIGITS_YEAR).contains(&digits))
-        || (segment != 0 && (1..=2).contains(&digits))
+    (segment == 0 && (4..=7).contains(&digits)) || (segment != 0 && (1..=2).contains(&digits))
 }
 
 #[inline]
-fn is_whitespace_or_iso_control(value: u8) -> bool {
-    value <= b' ' || value == 0x7f
+fn trim_spark_bounds(bytes: &[u8]) -> Option<(usize, usize)> {
+    let is_ws = |b: u8| b <= b' ' || b == 0x7f;
+    let start = bytes.iter().position(|&b| !is_ws(b))?;
+    let end = bytes.iter().rposition(|&b| !is_ws(b))? + 1;
+    (start < end).then_some((start, end))
 }
 
-/// Counts decimal digits immediately following the first `.` in `value` (`0` if none),
-/// matching `SparkDateTimeUtils.fractionalSecondsDigits`.
+/// Counts decimal digits immediately following the first `.` in `value`.
 #[inline]
 pub fn fractional_seconds_digits(value: &str) -> usize {
-    let Some(dot) = value.find('.') else {
-        return 0;
-    };
-    let Some(after) = value.as_bytes().get(dot + 1..) else {
-        return 0;
-    };
-    after.iter().take_while(|b| b.is_ascii_digit()).count()
+    value
+        .find('.')
+        .and_then(|dot| value.as_bytes().get(dot + 1..))
+        .map_or(0, |after| {
+            after.iter().take_while(|b| b.is_ascii_digit()).count()
+        })
 }
 
 /// Splits a Spark timestamp string into numeric/timezone components (`segments[6]` in microseconds)
-/// plus the 3-digit sub-microsecond nanosecond remainder (`0..=999` from fractional digits 7–9;
-/// digits beyond the 9th are dropped per `SparkDateTimeUtils.parseTimestampString`).
+/// plus the 3-digit sub-microsecond nanosecond remainder (`0..=999`).
 pub fn parse_timestamp_string_nanos(value: &str) -> Option<(ParsedTimestamp<'_>, u32)> {
     let bytes = value.as_bytes();
+    let (start, end) = trim_spark_bounds(bytes)?;
+
     let mut segments: [i64; 9] = [1, 1, 1, 0, 0, 0, 0, 0, 0];
-    let mut segment = 0usize;
-    let mut current_value = 0i64;
-    let mut current_digits = 0usize;
-
-    let mut start = 0usize;
-    while let Some(&b) = bytes.get(start) {
-        if !is_whitespace_or_iso_control(b) {
-            break;
-        }
-        start += 1;
-    }
-    let mut end = bytes.len();
-    while end > start {
-        let Some(&b) = bytes.get(end - 1) else {
-            break;
-        };
-        if !is_whitespace_or_iso_control(b) {
-            break;
-        }
-        end -= 1;
-    }
-    if start == end {
-        return None;
-    }
-
-    let mut fractional_digits = 0usize;
-    let mut nanos_within_micro = 0u32;
-    let mut just_time = false;
-    let mut timezone = None;
-    let mut year_sign = None;
+    let (mut segment, mut current_value, mut current_digits) = (0usize, 0i64, 0usize);
+    let (mut fractional_digits, mut nanos_within_micro) = (0usize, 0u32);
+    let (mut just_time, mut timezone, mut year_sign) = (false, None, None);
     let mut position = start;
+
     if let Some(&first) = bytes.get(position)
         && (first == b'-' || first == b'+')
     {
@@ -103,15 +100,27 @@ pub fn parse_timestamp_string_nanos(value: &str) -> Option<(ParsedTimestamp<'_>,
         position += 1;
     }
 
+    let commit =
+        |segs: &mut [i64; 9], target: usize, digits: &mut usize, val: &mut i64| -> Option<()> {
+            if !is_valid_timestamp_digits(target, *digits) {
+                return None;
+            }
+            *segs.get_mut(target)? = *val;
+            *val = 0;
+            *digits = 0;
+            Some(())
+        };
+
     while position < end {
         let &byte = bytes.get(position)?;
         if byte.is_ascii_digit() {
-            let parsed = i64::from(byte - b'0');
             if segment == 6 {
                 fractional_digits += 1;
             }
             if segment != 6 || current_digits < 6 {
-                current_value = current_value.checked_mul(10)?.checked_add(parsed)?;
+                current_value = current_value
+                    .checked_mul(10)?
+                    .checked_add(i64::from(byte - b'0'))?;
             } else if current_digits < 9 {
                 nanos_within_micro = nanos_within_micro * 10 + u32::from(byte - b'0');
             }
@@ -119,126 +128,65 @@ pub fn parse_timestamp_string_nanos(value: &str) -> Option<(ParsedTimestamp<'_>,
         } else if position == 0 && byte == b'T' {
             just_time = true;
             segment += 3;
-        } else if segment < 2 {
-            if byte == b'-' {
-                if !is_valid_timestamp_digits(segment, current_digits) {
-                    return None;
-                }
-                if let Some(slot) = segments.get_mut(segment) {
-                    *slot = current_value;
-                }
-                current_value = 0;
-                current_digits = 0;
-                segment += 1;
-            } else if segment == 0 && byte == b':' && year_sign.is_none() {
-                just_time = true;
-                if !is_valid_timestamp_digits(3, current_digits) {
-                    return None;
-                }
-                if let Some(slot) = segments.get_mut(3) {
-                    *slot = current_value;
-                }
-                current_value = 0;
-                current_digits = 0;
-                segment = 4;
-            } else {
-                return None;
-            }
-        } else if segment == 2 {
-            if byte == b' ' || byte == b'T' {
-                if !is_valid_timestamp_digits(segment, current_digits) {
-                    return None;
-                }
-                if let Some(slot) = segments.get_mut(2) {
-                    *slot = current_value;
-                }
-                current_value = 0;
-                current_digits = 0;
-                segment += 1;
-            } else {
-                return None;
-            }
-        } else if segment == 3 || segment == 4 {
-            if byte == b':' {
-                if !is_valid_timestamp_digits(segment, current_digits) {
-                    return None;
-                }
-                if let Some(slot) = segments.get_mut(segment) {
-                    *slot = current_value;
-                }
-                current_value = 0;
-                current_digits = 0;
-                segment += 1;
-            } else {
-                return None;
-            }
-        } else if segment == 5 || segment == 6 {
-            if byte == b'.' && segment == 5 {
-                if !is_valid_timestamp_digits(segment, current_digits) {
-                    return None;
-                }
-                if let Some(slot) = segments.get_mut(5) {
-                    *slot = current_value;
-                }
-                current_value = 0;
-                current_digits = 0;
-                segment += 1;
-            } else {
-                if !is_valid_timestamp_digits(segment, current_digits) {
-                    return None;
-                }
-                if let Some(slot) = segments.get_mut(segment) {
-                    *slot = current_value;
-                }
-                current_value = 0;
-                current_digits = 0;
-                segment += 1;
-                timezone = Some(Cow::Borrowed(value.get(position..end)?));
-                position = end - 1;
-            }
-            if segment == 6 && byte != b'.' {
-                segment += 1;
-            }
-        } else if segment < segments.len() && (byte == b':' || byte == b' ') {
-            if !is_valid_timestamp_digits(segment, current_digits) {
-                return None;
-            }
-            if let Some(slot) = segments.get_mut(segment) {
-                *slot = current_value;
-            }
-            current_value = 0;
-            current_digits = 0;
+        } else if segment < 2 && byte == b'-' {
+            commit(
+                &mut segments,
+                segment,
+                &mut current_digits,
+                &mut current_value,
+            )?;
             segment += 1;
+        } else if segment == 0 && byte == b':' && year_sign.is_none() {
+            just_time = true;
+            commit(&mut segments, 3, &mut current_digits, &mut current_value)?;
+            segment = 4;
+        } else if (segment == 2 && (byte == b' ' || byte == b'T'))
+            || ((segment == 3 || segment == 4) && byte == b':')
+        {
+            commit(
+                &mut segments,
+                segment,
+                &mut current_digits,
+                &mut current_value,
+            )?;
+            segment += 1;
+        } else if segment == 5 || segment == 6 {
+            commit(
+                &mut segments,
+                segment,
+                &mut current_digits,
+                &mut current_value,
+            )?;
+            if byte == b'.' && segment == 5 {
+                segment = 6;
+            } else {
+                segment = 7;
+                timezone = Some(Cow::Borrowed(value.get(position..end)?));
+                break;
+            }
         } else {
             return None;
         }
         position += 1;
     }
 
-    if segment >= segments.len() || !is_valid_timestamp_digits(segment, current_digits) {
-        return None;
-    }
-    if let Some(slot) = segments.get_mut(segment) {
-        *slot = current_value;
-    }
+    commit(
+        &mut segments,
+        segment,
+        &mut current_digits,
+        &mut current_value,
+    )?;
 
-    let mut micro_digits = fractional_digits;
-    while micro_digits < 6 {
-        if let Some(slot) = segments.get_mut(6) {
-            *slot = slot.checked_mul(10)?;
-        }
-        micro_digits += 1;
+    for _ in fractional_digits..6 {
+        let slot = segments.get_mut(6)?;
+        *slot = slot.checked_mul(10)?;
     }
-
-    let mut sub_micro_digits = fractional_digits.min(9).saturating_sub(6);
-    while sub_micro_digits < 3 {
+    for _ in fractional_digits.min(9).saturating_sub(6)..3 {
         nanos_within_micro *= 10;
-        sub_micro_digits += 1;
     }
+    let year_slot = segments.get_mut(0)?;
+    *year_slot = year_slot.checked_mul(year_sign.unwrap_or(1))?;
 
-    if let Some(slot) = segments.get_mut(0) {
-        *slot = slot.checked_mul(year_sign.unwrap_or(1))?;
-    }
     Some((
         ParsedTimestamp {
             segments,
@@ -249,41 +197,101 @@ pub fn parse_timestamp_string_nanos(value: &str) -> Option<(ParsedTimestamp<'_>,
     ))
 }
 
-/// Splits a Spark timestamp string into numeric and timezone components (`segments[6]` in microseconds).
 pub fn parse_timestamp_string(value: &str) -> Option<ParsedTimestamp<'_>> {
     parse_timestamp_string_nanos(value).map(|(parsed, _)| parsed)
 }
 
-/// Parses a Spark ISO date string into Arrow `Date32` epoch days (`maxDigitsYear = 7`),
-/// matching `SparkDateTimeUtils.stringToDate`.
-pub fn parse_date_string(value: &str) -> Option<i32> {
-    let bytes = value.as_bytes();
-    let mut start = 0usize;
-    while let Some(&b) = bytes.get(start) {
-        if !is_whitespace_or_iso_control(b) {
-            break;
-        }
-        start += 1;
-    }
-    let mut end = bytes.len();
-    while end > start {
-        let Some(&b) = bytes.get(end - 1) else {
-            break;
-        };
-        if !is_whitespace_or_iso_control(b) {
-            break;
-        }
-        end -= 1;
-    }
-    if start == end {
-        return None;
+/// Parses a Spark ISO timestamp string directly into `i64` ticks in `unit` (`is_ltz == true` for
+/// `TIMESTAMP`, `false` for `TIMESTAMP_NTZ`).
+pub fn parse_iso_timestamp_ticks(
+    value: &str,
+    unit: TimeUnit,
+    is_ltz: bool,
+    default_tz: &SparkTimeZone,
+    opts: TimestampParseOptions,
+) -> Result<i64, TimestampParseError> {
+    let (parsed, sub_micro_nanos) =
+        parse_timestamp_string_nanos(value).ok_or(TimestampParseError::InvalidSyntax)?;
+    let [
+        mut year,
+        mut month,
+        mut day,
+        hour,
+        minute,
+        second,
+        micros,
+        _,
+        _,
+    ] = parsed.segments;
+    if !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..60).contains(&second)
+        || !(0..1_000_000).contains(&micros)
+    {
+        return Err(TimestampParseError::InvalidSyntax);
     }
 
+    let effective_tz = match parsed.timezone.as_deref() {
+        Some(raw_tz) => {
+            if !is_ltz && !opts.allow_tz_for_ntz {
+                return Err(TimestampParseError::InvalidSyntax);
+            }
+            SparkTimeZone::parse_embedded(raw_tz)
+                .map_err(|_| TimestampParseError::InvalidTimeZone(raw_tz.to_string()))?
+        }
+        None => *default_tz,
+    };
+
+    if parsed.just_time {
+        let days = match opts.just_time_date_days {
+            Some(d) => d,
+            None => effective_tz
+                .current_date_days(opts.now_utc_micros.unwrap_or_else(system_now_utc_micros))
+                .ok_or(TimestampParseError::Overflow)?,
+        };
+        let (y, m, d) = civil_from_days(i64::from(days));
+        (year, month, day) = (y, i64::from(m), i64::from(d));
+    }
+
+    let local_micros = civil_to_micros_i128(
+        year,
+        u8::try_from(month).map_err(|_| TimestampParseError::InvalidSyntax)?,
+        u8::try_from(day).map_err(|_| TimestampParseError::InvalidSyntax)?,
+        hour as u8,
+        minute as u8,
+        second as u8,
+        micros as u32,
+    )
+    .ok_or(TimestampParseError::InvalidSyntax)?;
+
+    let utc_micros = if is_ltz {
+        effective_tz
+            .local_to_utc_micros_wide_i128(local_micros, None, false)
+            .ok_or(TimestampParseError::Overflow)?
+    } else {
+        local_micros
+    };
+
+    let ticks = match unit {
+        TimeUnit::Second => utc_micros.div_euclid(i128::from(MICROS_PER_SECOND)),
+        TimeUnit::Millisecond => utc_micros.div_euclid(i128::from(MICROS_PER_MILLI)),
+        TimeUnit::Microsecond => utc_micros,
+        TimeUnit::Nanosecond => utc_micros
+            .checked_mul(i128::from(NANOS_PER_MICRO))
+            .and_then(|ns| ns.checked_add(i128::from(sub_micro_nanos)))
+            .ok_or(TimestampParseError::Overflow)?,
+    };
+    i64::try_from(ticks).map_err(|_| TimestampParseError::Overflow)
+}
+
+/// Parses a Spark ISO date string into Arrow `Date32` epoch days (`maxDigitsYear = 7`).
+pub fn parse_date_string(value: &str) -> Option<i32> {
+    let bytes = value.as_bytes();
+    let (start, end) = trim_spark_bounds(bytes)?;
+
     let mut segments: [i64; 3] = [1, 1, 1];
-    let mut sign = 1i64;
-    let mut segment = 0usize;
-    let mut current_value = 0i64;
-    let mut current_digits = 0usize;
+    let (mut sign, mut segment, mut current_value, mut current_digits) =
+        (1i64, 0usize, 0i64, 0usize);
     let mut pos = start;
 
     if let Some(&first) = bytes.get(pos)
@@ -302,11 +310,8 @@ pub fn parse_date_string(value: &str) -> Option<i32> {
             if !is_valid_date_digits(segment, current_digits) {
                 return None;
             }
-            if let Some(slot) = segments.get_mut(segment) {
-                *slot = current_value;
-            }
-            current_value = 0;
-            current_digits = 0;
+            *segments.get_mut(segment)? = current_value;
+            (current_value, current_digits) = (0, 0);
             segment += 1;
         } else if b.is_ascii_digit() {
             current_value = current_value
@@ -319,33 +324,25 @@ pub fn parse_date_string(value: &str) -> Option<i32> {
         pos += 1;
     }
 
-    if !is_valid_date_digits(segment, current_digits) {
+    if !is_valid_date_digits(segment, current_digits) || (segment < 2 && pos < end) {
         return None;
     }
-    // For `yyyy` and `yyyy-[m]m` forms, the entire trimmed input must be consumed.
-    if segment < 2 && pos < end {
-        return None;
-    }
-    if let Some(slot) = segments.get_mut(segment) {
-        *slot = current_value;
-    }
-
+    *segments.get_mut(segment)? = current_value;
     let [raw_year, raw_month, raw_day] = segments;
-    let year = sign.checked_mul(raw_year)?;
-    let month = u8::try_from(raw_month).ok()?;
-    let day = u8::try_from(raw_day).ok()?;
-    date32_from_civil(year, month, day)
+    date32_from_civil(
+        sign.checked_mul(raw_year)?,
+        u8::try_from(raw_month).ok()?,
+        u8::try_from(raw_day).ok()?,
+    )
 }
 
-/// Parses a Spark `TIME` string into nanoseconds since midnight (`0..86_400_000_000_000`),
-/// matching `SparkDateTimeUtils.stringToTime`.
+/// Parses a Spark `TIME` string into nanoseconds since midnight (`0..86_400_000_000_000`).
 pub fn parse_time_nanoseconds(value: &str) -> Option<i64> {
     let trimmed = value.trim_end_matches(' ');
-    let char_count = trimmed.chars().count();
-    let (clock, pm) = if char_count > 2 {
+    let (clock, pm) = if trimmed.chars().count() > 2 {
         match trimmed.split_at_checked(trimmed.len().saturating_sub(2)) {
-            Some((clock, suffix)) if suffix.eq_ignore_ascii_case("AM") => (clock, Some(false)),
-            Some((clock, suffix)) if suffix.eq_ignore_ascii_case("PM") => (clock, Some(true)),
+            Some((c, s)) if s.eq_ignore_ascii_case("AM") => (c, Some(false)),
+            Some((c, s)) if s.eq_ignore_ascii_case("PM") => (c, Some(true)),
             _ => (trimmed, None),
         }
     } else {
@@ -366,12 +363,13 @@ pub fn parse_time_nanoseconds(value: &str) -> Option<i64> {
         None if (0..24).contains(&hour) => hour,
         _ => return None,
     };
-    let seconds = (hour * 60 + minute) * 60 + second;
-    Some(seconds * 1_000_000_000 + micros * 1_000 + i64::from(sub_micro_nanos))
+    Some(
+        ((hour * 60 + minute) * 60 + second) * 1_000_000_000
+            + micros * 1_000
+            + i64::from(sub_micro_nanos),
+    )
 }
 
-/// Parses a typed SQL `TIME '...'` literal into `(nanoseconds_since_midnight, fractional_digits)`,
-/// distinguishing `> 9` fractional digits (`TimeParseError::InvalidPrecision`) from syntax/range errors.
 pub fn parse_time_string_with_precision(value: &str) -> Result<(i64, u8), TimeParseError> {
     let frac_digits = fractional_seconds_digits(value);
     if frac_digits > 9 {
@@ -381,31 +379,101 @@ pub fn parse_time_string_with_precision(value: &str) -> Result<(i64, u8), TimePa
     Ok((nanos, frac_digits as u8))
 }
 
-/// Splits a trimmed special-datetime candidate (`epoch`, `now`, `today`, `tomorrow`, `yesterday`)
-/// into `(word, trailing_timezone)` per Spark `DateTimeUtils.extractSpecialValue`.
+/// Splits a trimmed special-datetime candidate into `(word, trailing_timezone)` per Spark
+/// `DateTimeUtils.extractSpecialValue` (`"""(\p{Alpha}+)\p{Blank}*(.*)""".r`).
 pub fn extract_trailing_tz(value: &str) -> Option<(&str, &str)> {
     let trimmed = value.trim_matches(|c: char| c <= ' ');
-    if trimmed.len() < 3 {
-        return None;
-    }
     let bytes = trimmed.as_bytes();
-    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+    if trimmed.len() < 3 || !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
         return None;
     }
     let word_len = bytes.iter().take_while(|b| b.is_ascii_alphabetic()).count();
-    let word = trimmed.get(..word_len)?;
-    let rest = trimmed.get(word_len..)?;
-    if rest.is_empty() {
-        return Some((word, ""));
-    }
-    let blank_len = rest
-        .as_bytes()
-        .iter()
-        .take_while(|&&b| b == b' ' || b == b'\t')
-        .count();
-    if blank_len == 0 {
+    let (word, rest) = (trimmed.get(..word_len)?, trimmed.get(word_len..)?);
+    if rest.bytes().any(|b| b == b'\n' || b == b'\r') {
         return None;
     }
-    let tz = rest.get(blank_len..)?;
-    Some((word, tz))
+    Some((word, rest.trim_start_matches([' ', '\t'])))
+}
+
+/// Parses Spark special datetime shorthands (`epoch`, `now`, `today`, `tomorrow`, `yesterday`).
+pub fn parse_special_datetime(value: &str) -> Option<SpecialDatetimeKind> {
+    let (word, tz) = extract_trailing_tz(value)?;
+    let kind = if word.eq_ignore_ascii_case("epoch") {
+        SpecialDatetimeKind::Epoch
+    } else if word.eq_ignore_ascii_case("now") {
+        if !tz.is_empty() {
+            return None;
+        }
+        SpecialDatetimeKind::Now
+    } else if word.eq_ignore_ascii_case("today") {
+        SpecialDatetimeKind::Today
+    } else if word.eq_ignore_ascii_case("tomorrow") {
+        SpecialDatetimeKind::Tomorrow
+    } else if word.eq_ignore_ascii_case("yesterday") {
+        SpecialDatetimeKind::Yesterday
+    } else {
+        return None;
+    };
+    if !tz.is_empty() && SparkTimeZone::parse(tz).is_err() {
+        return None;
+    }
+    Some(kind)
+}
+
+pub fn evaluate_special_date(
+    value: &str,
+    zone: &SparkTimeZone,
+    now_utc_micros: i64,
+) -> Option<i32> {
+    match parse_special_datetime(value)? {
+        SpecialDatetimeKind::Epoch => Some(0),
+        SpecialDatetimeKind::Now | SpecialDatetimeKind::Today => {
+            zone.current_date_days(now_utc_micros)
+        }
+        SpecialDatetimeKind::Tomorrow => zone.current_date_days(now_utc_micros)?.checked_add(1),
+        SpecialDatetimeKind::Yesterday => zone.current_date_days(now_utc_micros)?.checked_sub(1),
+    }
+}
+
+pub fn evaluate_special_timestamp(
+    value: &str,
+    zone: &SparkTimeZone,
+    now_utc_micros: i64,
+    is_ltz: bool,
+    unit: TimeUnit,
+) -> Option<i64> {
+    let utc_micros = match parse_special_datetime(value)? {
+        SpecialDatetimeKind::Epoch => 0,
+        SpecialDatetimeKind::Now => {
+            if is_ltz {
+                now_utc_micros
+            } else {
+                zone.utc_to_local_micros(now_utc_micros)?
+            }
+        }
+        kind @ (SpecialDatetimeKind::Today
+        | SpecialDatetimeKind::Tomorrow
+        | SpecialDatetimeKind::Yesterday) => {
+            let base = zone.current_date_days(now_utc_micros)?;
+            let days = match kind {
+                SpecialDatetimeKind::Today => base,
+                SpecialDatetimeKind::Tomorrow => base.checked_add(1)?,
+                SpecialDatetimeKind::Yesterday => base.checked_sub(1)?,
+                _ => base,
+            };
+            return if is_ltz {
+                zone.days_to_utc_ticks(days, unit)
+            } else {
+                i64::from(days).checked_mul(ticks_per_day(unit))
+            };
+        }
+    };
+    let tps = ticks_per_second(unit);
+    if tps < MICROS_PER_SECOND {
+        Some(utc_micros.div_euclid(MICROS_PER_SECOND / tps))
+    } else if tps == MICROS_PER_SECOND {
+        Some(utc_micros)
+    } else {
+        utc_micros.checked_mul(tps / MICROS_PER_SECOND)
+    }
 }

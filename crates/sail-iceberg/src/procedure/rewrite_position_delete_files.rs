@@ -15,6 +15,8 @@ use datafusion::common::{
 };
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::logical_expr::simplify::SimplifyContextBuilder;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
@@ -773,12 +775,13 @@ pub(super) async fn plan_predicate(
         DataFusionError::Plan("Iceberg table metadata is missing the current schema".to_string())
     })?;
     let df_schema = Arc::new(DFSchema::try_from(predicate.schema)?);
-    let simplified =
-        sail_logical_plan::session_timestamp::coerce_and_simplify_with_session_timezone(
-            predicate.expr,
-            &df_schema,
-            session,
-        )?;
+    let context = SimplifyContextBuilder::default()
+        .with_schema(Arc::clone(&df_schema))
+        .with_config_options(Arc::new(session.config_options().clone()))
+        .with_query_execution_start_time(session.execution_props().query_execution_start_time)
+        .build();
+    let simplifier = ExprSimplifier::new(context).with_max_cycles(10);
+    let simplified = simplifier.simplify(simplifier.coerce(predicate.expr, &df_schema)?)?;
     let converted = Predicate::new(current_schema, &simplified);
     if !converted.supported() {
         return plan_err!(

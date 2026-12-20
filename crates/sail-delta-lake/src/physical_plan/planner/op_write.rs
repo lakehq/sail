@@ -158,18 +158,11 @@ async fn build_overwrite_if_plan(
         .input_schema()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let partition_columns = snapshot_state.metadata().partition_columns().clone();
-    let table_df_schema = Arc::new(
-        table_schema
-            .clone()
-            .to_dfschema()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?,
-    );
-    let (_, condition_expr) =
-        sail_logical_plan::session_timestamp::coerce_and_rewrite_with_session_timezone(
-            condition.expr,
-            &table_df_schema,
-            ctx.session(),
-        )?;
+    let table_df_schema = table_schema
+        .clone()
+        .to_dfschema()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let condition_expr = condition.expr.clone();
     let partition_only = !predicate_requires_stats(&condition_expr, &partition_columns);
     if !ctx.options().data_change && !partition_only {
         return datafusion::common::plan_err!(

@@ -188,8 +188,7 @@ pub(super) async fn execute(
             ("numFilesToDelete".to_string(), json!(count)),
             ("sizeOfDataToDelete".to_string(), json!(bytes)),
         ]);
-        let properties = CommitProperties::from_session_config(context.session_config())?
-            .with_operation_metrics(start_metrics);
+        let properties = CommitProperties::default().with_operation_metrics(start_metrics);
         let operation = DeltaOperation::VacuumStart {
             retention_check_enabled: safety,
             specified_retention_millis: specified,
@@ -266,8 +265,7 @@ pub(super) async fn execute(
                 json!(directories.len() + 1),
             ),
         ]);
-        let properties = CommitProperties::from_session_config(context.session_config())?
-            .with_operation_metrics(end_metrics);
+        let properties = CommitProperties::default().with_operation_metrics(end_metrics);
         let operation = DeltaOperation::VacuumEnd {};
         if let Some((managed, lakehouse)) = catalog {
             managed

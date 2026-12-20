@@ -174,8 +174,9 @@ impl SparkRuntimeConfig {
         }
         // Spark rejects a value that is not a boolean instead of storing it. The check belongs here
         // rather than at the point of use, so that a rejected value leaves both the session
-        // configuration and the mirrored DataFusion Parquet option as they were.
-        if key == SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING
+        // configuration and the mirrored DataFusion option as they were.
+        if (key == SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING
+            || key == SparkConfigKey::SPARK_SQL_ANSI_ENABLED)
             && value.trim().to_lowercase().parse::<bool>().is_err()
         {
             return Err(SparkError::invalid(format!(
@@ -499,9 +500,7 @@ impl TryFrom<&SparkRuntimeConfig> for PySparkUdfConfig {
             .get_option(SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE)
             .map(|x| x.to_string())
         {
-            output = output
-                .with_session_timezone(&value)
-                .map_err(|e| SparkError::invalid(e.to_string()))?;
+            output = output.with_session_timezone(&value)?;
         }
 
         if let Some(value) = config

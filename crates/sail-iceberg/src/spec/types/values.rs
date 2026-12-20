@@ -140,13 +140,7 @@ fn sail_literal_from_str(
     data_type: &crate::spec::types::Type,
     default_tz: &sail_common::datetime::timezone::SparkTimeZone,
 ) -> Result<sail_spec::Literal, String> {
-    use std::borrow::Cow;
-
-    use sail_common::datetime::calendar::civil_to_micros_i128;
-    use sail_common::datetime::parse::{
-        parse_date_string, parse_time_nanoseconds, parse_timestamp_string_nanos,
-    };
-    use sail_common::datetime::timezone::SparkTimeZone;
+    use sail_common::datetime::parse::{parse_date_string, parse_time_nanoseconds};
     use sail_sql_analyzer::expression::from_ast_expression;
     use sail_sql_analyzer::literal::numeric::{
         parse_decimal_128_string, parse_f32_string, parse_f64_string, parse_i32_string,
@@ -203,105 +197,41 @@ fn sail_literal_from_str(
             value.parse::<bool>().map_err(parse_error)
         }
     }
-    fn normalize_signed_numeric(value: &str) -> Cow<'_, str> {
-        // SQL serialization may separate a unary sign from the numeric token.
-        if let Some(magnitude) = value.strip_prefix('+') {
-            let trimmed = magnitude.trim_start();
-            if trimmed.len() == magnitude.len() {
-                Cow::Borrowed(value)
-            } else {
-                Cow::Owned(format!("+{trimmed}"))
-            }
-        } else if let Some(magnitude) = value.strip_prefix('-') {
-            let trimmed = magnitude.trim_start();
-            if trimmed.len() == magnitude.len() {
-                Cow::Borrowed(value)
-            } else {
-                Cow::Owned(format!("-{trimmed}"))
-            }
-        } else {
-            Cow::Borrowed(value)
-        }
-    }
-    fn parse_timestamp_components(
-        value: &str,
-        is_ltz: bool,
-        default_tz: &SparkTimeZone,
-    ) -> Result<(i128, u32), String> {
-        let invalid = || format!("invalid timestamp: {value}");
-        let (parsed, sub_micro_nanos) = parse_timestamp_string_nanos(value).ok_or_else(invalid)?;
-        if parsed.just_time || sub_micro_nanos >= 1_000 {
-            return Err(invalid());
-        }
-        let [
-            year,
-            raw_month,
-            raw_day,
-            raw_hour,
-            raw_minute,
-            raw_second,
-            raw_micros,
-            _,
-            _,
-        ] = parsed.segments;
-        let month = u8::try_from(raw_month).map_err(|_| invalid())?;
-        let day = u8::try_from(raw_day).map_err(|_| invalid())?;
-        let hour = u8::try_from(raw_hour).map_err(|_| invalid())?;
-        let minute = u8::try_from(raw_minute).map_err(|_| invalid())?;
-        let second = u8::try_from(raw_second).map_err(|_| invalid())?;
-        let micros = u32::try_from(raw_micros).map_err(|_| invalid())?;
-        let local_micros = civil_to_micros_i128(year, month, day, hour, minute, second, micros)
-            .ok_or_else(invalid)?;
-
-        let micros_i128 = if is_ltz {
-            let zone = match parsed.timezone.as_deref().map(str::trim) {
-                Some(trimmed) if !trimmed.is_empty() => {
-                    SparkTimeZone::parse_embedded(trimmed).map_err(parse_error)?
-                }
-                _ => *default_tz,
-            };
-            let utc_us = zone
-                .local_to_utc_micros_i128(local_micros)
-                .ok_or_else(|| "timestamp out of range".to_string())?;
-            i128::from(utc_us)
-        } else {
-            if let Some(tz) = parsed.timezone.as_deref() {
-                let trimmed = tz.trim();
-                if !trimmed.is_empty() {
-                    SparkTimeZone::parse_embedded(trimmed).map_err(parse_error)?;
-                }
-            }
-            local_micros
-        };
-        Ok((micros_i128, sub_micro_nanos))
-    }
 
     match data_type {
-        Type::Primitive(PrimitiveType::Boolean) => {
-            let value = normalize_signed_numeric(value);
-            Ok(sail_spec::Literal::Boolean {
-                value: Some(parse_bool(&value)?),
-            })
-        }
-        Type::Primitive(PrimitiveType::Int) => {
-            let value = normalize_signed_numeric(value);
-            parse_i32_string(&value).map_err(parse_error)
-        }
-        Type::Primitive(PrimitiveType::Long) => {
-            let value = normalize_signed_numeric(value);
-            parse_i64_string(&value).map_err(parse_error)
-        }
-        Type::Primitive(PrimitiveType::Float) => {
-            let value = normalize_signed_numeric(value);
-            parse_f32_string(&value).map_err(parse_error)
-        }
-        Type::Primitive(PrimitiveType::Double) => {
-            let value = normalize_signed_numeric(value);
-            parse_f64_string(&value).map_err(parse_error)
-        }
-        Type::Primitive(PrimitiveType::Decimal { .. }) => {
-            let value = normalize_signed_numeric(value);
-            parse_decimal_128_string(&value).map_err(parse_error)
+        Type::Primitive(PrimitiveType::Boolean)
+        | Type::Primitive(PrimitiveType::Int)
+        | Type::Primitive(PrimitiveType::Long)
+        | Type::Primitive(PrimitiveType::Float)
+        | Type::Primitive(PrimitiveType::Double)
+        | Type::Primitive(PrimitiveType::Decimal { .. }) => {
+            // SQL serialization may separate a unary sign from the numeric token.
+            let signed_value = value
+                .strip_prefix(['+', '-'])
+                .map(|magnitude| format!("{}{}", &value[..1], magnitude.trim_start()));
+            let value = signed_value.as_deref().unwrap_or(value);
+            let literal = match data_type {
+                Type::Primitive(PrimitiveType::Boolean) => sail_spec::Literal::Boolean {
+                    value: Some(parse_bool(value)?),
+                },
+                Type::Primitive(PrimitiveType::Int) => {
+                    parse_i32_string(value).map_err(parse_error)?
+                }
+                Type::Primitive(PrimitiveType::Long) => {
+                    parse_i64_string(value).map_err(parse_error)?
+                }
+                Type::Primitive(PrimitiveType::Float) => {
+                    parse_f32_string(value).map_err(parse_error)?
+                }
+                Type::Primitive(PrimitiveType::Double) => {
+                    parse_f64_string(value).map_err(parse_error)?
+                }
+                Type::Primitive(PrimitiveType::Decimal { .. }) => {
+                    parse_decimal_128_string(value).map_err(parse_error)?
+                }
+                _ => unreachable!(),
+            };
+            Ok(literal)
         }
         Type::Primitive(PrimitiveType::Date) => {
             let days = parse_date_string(value).ok_or_else(|| format!("invalid date: {value}"))?;
@@ -314,47 +244,49 @@ fn sail_literal_from_str(
                 microseconds: Some(nanos / 1_000),
             })
         }
-        Type::Primitive(PrimitiveType::Timestamp) => {
-            let (micros, _) = parse_timestamp_components(value, false, default_tz)?;
-            let microseconds = i64::try_from(micros)
-                .map_err(|_| "timestamp microseconds out of range".to_string())?;
-            Ok(sail_spec::Literal::TimestampMicrosecond {
-                microseconds: Some(microseconds),
-                timestamp_type: sail_spec::TimestampType::WithoutTimeZone,
-            })
-        }
-        Type::Primitive(PrimitiveType::Timestamptz) => {
-            let (micros, _) = parse_timestamp_components(value, true, default_tz)?;
-            let microseconds = i64::try_from(micros)
-                .map_err(|_| "timestamp microseconds out of range".to_string())?;
-            Ok(sail_spec::Literal::TimestampMicrosecond {
-                microseconds: Some(microseconds),
-                timestamp_type: sail_spec::TimestampType::WithLocalTimeZone,
-            })
-        }
-        Type::Primitive(PrimitiveType::TimestampNs) => {
-            let (micros, sub_micro_nanos) = parse_timestamp_components(value, false, default_tz)?;
-            let nanoseconds = micros
-                .checked_mul(1_000)
-                .and_then(|v| v.checked_add(i128::from(sub_micro_nanos)))
-                .and_then(|v| i64::try_from(v).ok())
-                .ok_or_else(|| "timestamp nanoseconds out of range".to_string())?;
-            Ok(sail_spec::Literal::TimestampNanosecond {
-                nanoseconds: Some(nanoseconds),
-                timestamp_type: sail_spec::TimestampType::WithoutTimeZone,
-            })
-        }
-        Type::Primitive(PrimitiveType::TimestamptzNs) => {
-            let (micros, sub_micro_nanos) = parse_timestamp_components(value, true, default_tz)?;
-            let nanoseconds = micros
-                .checked_mul(1_000)
-                .and_then(|v| v.checked_add(i128::from(sub_micro_nanos)))
-                .and_then(|v| i64::try_from(v).ok())
-                .ok_or_else(|| "timestamp nanoseconds out of range".to_string())?;
-            Ok(sail_spec::Literal::TimestampNanosecond {
-                nanoseconds: Some(nanoseconds),
-                timestamp_type: sail_spec::TimestampType::WithLocalTimeZone,
-            })
+        Type::Primitive(
+            PrimitiveType::Timestamp
+            | PrimitiveType::Timestamptz
+            | PrimitiveType::TimestampNs
+            | PrimitiveType::TimestamptzNs,
+        ) => {
+            use datafusion::arrow::datatypes::TimeUnit;
+
+            let is_ltz = matches!(
+                data_type,
+                Type::Primitive(PrimitiveType::Timestamptz | PrimitiveType::TimestamptzNs)
+            );
+            let timestamp_type = if is_ltz {
+                sail_spec::TimestampType::WithLocalTimeZone
+            } else {
+                sail_spec::TimestampType::WithoutTimeZone
+            };
+            if matches!(
+                data_type,
+                Type::Primitive(PrimitiveType::Timestamp | PrimitiveType::Timestamptz)
+            ) {
+                let microseconds = crate::options::parse_timestamp_ticks_with_timezone(
+                    value,
+                    TimeUnit::Microsecond,
+                    is_ltz,
+                    default_tz,
+                )?;
+                Ok(sail_spec::Literal::TimestampMicrosecond {
+                    microseconds: Some(microseconds),
+                    timestamp_type,
+                })
+            } else {
+                let nanoseconds = crate::options::parse_timestamp_ticks_with_timezone(
+                    value,
+                    TimeUnit::Nanosecond,
+                    is_ltz,
+                    default_tz,
+                )?;
+                Ok(sail_spec::Literal::TimestampNanosecond {
+                    nanoseconds: Some(nanoseconds),
+                    timestamp_type,
+                })
+            }
         }
         Type::Primitive(PrimitiveType::String | PrimitiveType::Uuid) => {
             match parse_expression(value)
@@ -427,17 +359,6 @@ fn parse_uuid_to_u128(s: &str) -> Result<u128, String> {
 
 impl Literal {
     pub fn try_from_str(
-        value: &str,
-        data_type: &crate::spec::types::Type,
-    ) -> Result<Option<Self>, String> {
-        Self::try_from_str_with_timezone(
-            value,
-            data_type,
-            &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
-        )
-    }
-
-    pub fn try_from_str_with_timezone(
         value: &str,
         data_type: &crate::spec::types::Type,
         default_tz: &sail_common::datetime::timezone::SparkTimeZone,
@@ -1368,24 +1289,25 @@ mod tests {
     #[test]
     fn test_boolean_string_defaults_are_case_insensitive() {
         let data_type = Type::Primitive(PrimitiveType::Boolean);
+        let tz = sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0);
 
         assert_eq!(
-            Literal::try_from_str("TRUE", &data_type),
+            Literal::try_from_str("TRUE", &data_type, &tz),
             Ok(Some(Literal::Primitive(PrimitiveLiteral::Boolean(true))))
         );
         assert_eq!(
-            Literal::try_from_str("FALSE", &data_type),
+            Literal::try_from_str("FALSE", &data_type, &tz),
             Ok(Some(Literal::Primitive(PrimitiveLiteral::Boolean(false))))
         );
         assert_eq!(
-            Literal::try_from_str("TrUe", &data_type),
+            Literal::try_from_str("TrUe", &data_type, &tz),
             Ok(Some(Literal::Primitive(PrimitiveLiteral::Boolean(true))))
         );
         assert_eq!(
-            Literal::try_from_str(" true ", &data_type),
+            Literal::try_from_str(" true ", &data_type, &tz),
             Ok(Some(Literal::Primitive(PrimitiveLiteral::Boolean(true))))
         );
-        assert!(Literal::try_from_str("not_bool", &data_type).is_err());
+        assert!(Literal::try_from_str("not_bool", &data_type, &tz).is_err());
     }
 
     #[test]

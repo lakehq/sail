@@ -11,10 +11,8 @@ use object_store::ObjectMeta;
 use uuid::Uuid;
 
 use super::{Downgrade, DropFeature};
-use crate::checkpoint::{
-    create_checkpoint_for_with_timezone, read_checkpoint_rows_from_checkpoint_files,
-};
-use crate::delta_log::cleanup::cleanup_expired_delta_log_files_with_timezone;
+use crate::checkpoint::{create_checkpoint_for, read_checkpoint_rows_from_checkpoint_files};
+use crate::delta_log::cleanup::cleanup_expired_delta_log_files;
 use crate::delta_log::{
     complete_checkpoint_file_sets, get_actions, list_delta_log_entries_from,
     parse_commit_version_from_location,
@@ -29,13 +27,7 @@ const RETENTION: &str = "delta.dropFeatureTruncateHistory.retentionDuration";
 impl Downgrade {
     pub(super) async fn checkpoint(&self) -> Result<()> {
         let version = self.snapshot.version();
-        create_checkpoint_for_with_timezone(
-            version,
-            self.log.as_ref(),
-            Uuid::new_v4(),
-            self.session_timezone,
-        )
-        .await?;
+        create_checkpoint_for(version, self.log.as_ref(), Uuid::new_v4()).await?;
         let store = self.log.object_store(None);
         let entries = list_delta_log_entries_from(store.clone(), version).await?;
         let Some(files) = complete_checkpoint_file_sets(entries)
@@ -74,14 +66,7 @@ impl Downgrade {
         };
         let millis = i64::try_from(retention.as_millis()).map_err(DeltaError::generic_err)?;
         let cutoff = (Utc::now().timestamp_millis() - millis).div_euclid(60_000) * 60_000;
-        cleanup_expired_delta_log_files_with_timezone(
-            &self.snapshot,
-            self.log.as_ref(),
-            cutoff,
-            None,
-            self.session_timezone,
-        )
-        .await?;
+        cleanup_expired_delta_log_files(&self.snapshot, self.log.as_ref(), cutoff, None).await?;
         Ok(())
     }
 
@@ -495,7 +480,6 @@ mod tests {
             snapshot,
             log,
             user_metadata: None,
-            session_timezone: sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
         };
         assert!(
             !downgrade
@@ -546,7 +530,6 @@ mod tests {
             snapshot,
             log,
             user_metadata: None,
-            session_timezone: sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
         };
         assert!(
             downgrade
@@ -605,7 +588,6 @@ mod tests {
             snapshot,
             log,
             user_metadata: None,
-            session_timezone: sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
         };
         assert!(
             downgrade

@@ -506,20 +506,6 @@ impl ReadFormat for ParquetReadFormat {
                 let metadata = metadata_fetcher
                     .fetch_metadata(store, object, metadata_size_hint, None)
                     .await?;
-                // SPARK-40819: Parquet physical INT64 TIMESTAMP(NANOS) columns are rejected
-                // rather than silently truncated to microseconds (INT96 is handled separately).
-                if let Some(column) = metadata
-                    .file_metadata()
-                    .schema_descr()
-                    .columns()
-                    .iter()
-                    .find(|c| c.physical_type() == PhysicalType::INT64 && is_nanos_timestamp(c))
-                {
-                    return plan_err!(
-                        "Parquet Timestamp(Nanosecond) column '{}' is not supported",
-                        column.name()
-                    );
-                }
                 let schema = parquet_file_schema(
                     metadata.file_metadata(),
                     int96_type,

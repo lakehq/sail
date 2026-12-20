@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use datafusion::catalog::Session;
 use datafusion::common::{DFSchema, DFSchemaRef, Result, not_impl_err, plan_err};
+use datafusion::logical_expr::simplify::SimplifyContextBuilder;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion_expr::{Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 use educe::Educe;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -216,12 +218,13 @@ pub(super) async fn plan_rewrite_data_files(
     })?;
     let predicate = if let Some(predicate) = predicates.pop() {
         let df_schema = Arc::new(DFSchema::try_from(predicate.schema)?);
-        let simplified =
-            sail_logical_plan::session_timestamp::coerce_and_simplify_with_session_timezone(
-                predicate.expr,
-                &df_schema,
-                session,
-            )?;
+        let context = SimplifyContextBuilder::default()
+            .with_schema(Arc::clone(&df_schema))
+            .with_config_options(Arc::new(session.config_options().clone()))
+            .with_query_execution_start_time(session.execution_props().query_execution_start_time)
+            .build();
+        let simplifier = ExprSimplifier::new(context).with_max_cycles(10);
+        let simplified = simplifier.simplify(simplifier.coerce(predicate.expr, &df_schema)?)?;
         let converted = Predicate::new(current_schema, &simplified);
         if !converted.supported() {
             return plan_err!(

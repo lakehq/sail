@@ -2750,9 +2750,15 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .map_err(|error| CatalogError::External(error.to_string()))?;
         let metadata = sail_iceberg::spec::TableMetadata::from_json(&metadata)
             .map_err(|error| CatalogError::External(error.to_string()))?;
-        let (requirements, updates) =
-            sail_iceberg::ddl::catalog_alter_updates(&metadata, &(&options).into())
-                .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?;
+        // TODO: `CatalogProvider::alter_table` / `AlterTableOptions::AlterColumnDefault` do not
+        // yet carry the active Spark session time zone (or pre-resolved timestamp defaults), so
+        // REST catalog `ALTER COLUMN SET DEFAULT` for `TIMESTAMP` still falls back to UTC here.
+        let (requirements, updates) = sail_iceberg::ddl::catalog_alter_updates(
+            &metadata,
+            &(&options).into(),
+            &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
+        )
+        .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?;
         if updates.is_empty() {
             return Ok(());
         }
@@ -3666,9 +3672,17 @@ fn columns_to_nested_fields(
             .clone();
 
         // `default` is not supported until Iceberg V3.
+        // TODO: `CatalogProvider::{create_table, stage_table}` / `CreateTableColumnOptions` do not
+        // yet carry the active Spark session time zone (or pre-resolved timestamp defaults), so
+        // REST catalog `CREATE TABLE ... DEFAULT` for `TIMESTAMP` still falls back to UTC here.
         let default_literal = if let Some(default) = default {
             if format_version >= FormatVersion::V3 {
-                Some(Literal::try_from_str(default, &field_type)
+                Some(
+                    Literal::try_from_str(
+                        default,
+                        &field_type,
+                        &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
+                    )
                     .map_err(|e| {
                         CatalogError::InvalidArgument(format!(
                             "Failed to convert default value to Iceberg literal for column '{name}': {e}"

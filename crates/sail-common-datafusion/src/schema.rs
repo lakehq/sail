@@ -6,27 +6,19 @@ use std::sync::Arc;
 
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion::arrow::array::{
-    Array, ArrayData, ArrayRef, AsArray, FixedSizeListArray, GenericListArray,
-    GenericListViewArray, Int32Array, MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch,
-    RecordBatchOptions, RunArray, StructArray, UnionArray, downcast_dictionary_array, make_array,
-    new_empty_array,
+    Array, ArrayRef, AsArray, PrimitiveArray, RecordBatch, RecordBatchOptions,
 };
-use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{
-    DataType, Date32Type, Date64Type, DurationMicrosecondType, DurationMillisecondType,
-    DurationNanosecondType, DurationSecondType, Field, FieldRef, Fields, Int16Type, Int32Type,
-    Int64Type, IntervalDayTimeType, IntervalUnit, Metadata, RunEndIndexType, Schema,
-    Time32MillisecondType, Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType, UnionMode,
+    DataType, DurationMicrosecondType, Field, FieldRef, Fields, IntervalDayTimeType, IntervalUnit,
+    Metadata, Schema, TimeUnit,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion_common::{DataFusionError, Result};
 use sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY;
 
-use crate::array::record_batch::{
-    cast_array_positionally_recursively, cast_record_batch_positionally,
+use crate::array::transform::{
+    MapArrayOptions, can_relabel_zero_copy, map_arrow_array, mask_primitive_inactive_slots,
+    relabel_array,
 };
 use crate::data_type::unpacked_values_nullable;
 use crate::metadata::TYPE_METADATA_KEYS;
@@ -185,32 +177,7 @@ pub fn spark_arrow_schema(schema: &Schema) -> Schema {
 /// Metadata-only changes must also work for types such as Union that Arrow
 /// cannot cast to an otherwise identical type with different field metadata.
 pub fn spark_arrow_array(array: &ArrayRef) -> Result<ArrayRef> {
-    let data_type = spark_arrow_data_type(array.data_type());
-    if &data_type == array.data_type() {
-        return Ok(array.clone());
-    }
-    Ok(make_array(spark_arrow_array_data(
-        array.to_data(),
-        data_type,
-    )?))
-}
-
-fn spark_arrow_array_data(data: ArrayData, data_type: DataType) -> Result<ArrayData> {
-    if &data_type == data.data_type() {
-        return Ok(data);
-    }
-    let children = data
-        .child_data()
-        .iter()
-        .map(|child| {
-            spark_arrow_array_data(child.clone(), spark_arrow_data_type(child.data_type()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(data
-        .into_builder()
-        .data_type(data_type)
-        .child_data(children)
-        .build()?)
+    relabel_array(array, &spark_arrow_data_type(array.data_type()))
 }
 
 pub fn spark_arrow_record_batch(batch: &RecordBatch) -> Result<RecordBatch> {
@@ -228,59 +195,6 @@ pub fn spark_arrow_record_batch(batch: &RecordBatch) -> Result<RecordBatch> {
         columns,
         &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
     )?)
-}
-
-pub fn normalize_record_batch(
-    batch: &RecordBatch,
-    utf8_and_binary_to_large: bool,
-    large_to_utf8_and_binary: bool,
-) -> Result<RecordBatch> {
-    let schema = Arc::new(normalize_schema(
-        batch.schema().as_ref(),
-        utf8_and_binary_to_large,
-        large_to_utf8_and_binary,
-    ));
-    if schema.as_ref() == batch.schema().as_ref() {
-        Ok(batch.clone())
-    } else {
-        cast_record_batch_positionally(batch.clone(), schema)
-    }
-}
-
-pub fn normalize_array(
-    array: &ArrayRef,
-    utf8_and_binary_to_large: bool,
-    large_to_utf8_and_binary: bool,
-) -> Result<ArrayRef> {
-    cast_array_positionally_recursively(
-        array,
-        &normalize_data_type(
-            array.data_type(),
-            utf8_and_binary_to_large,
-            large_to_utf8_and_binary,
-        ),
-    )
-}
-
-pub fn normalize_schema(
-    schema: &Schema,
-    utf8_and_binary_to_large: bool,
-    large_to_utf8_and_binary: bool,
-) -> Schema {
-    Schema::new_with_metadata(
-        schema
-            .fields()
-            .iter()
-            .map(|field| {
-                normalize_field_with_options(
-                    field,
-                    utf8_and_binary_to_large,
-                    large_to_utf8_and_binary,
-                )
-            })
-            .collect::<Vec<_>>(),
-        schema.metadata().clone(),
-    )
 }
 
 fn merge_inner_ree_type_metadata(outer: &mut Field, data_type: &DataType) {
@@ -302,192 +216,29 @@ fn merge_inner_ree_type_metadata(outer: &mut Field, data_type: &DataType) {
     }
 }
 
-pub fn normalize_field_with_options(
-    field: &FieldRef,
-    utf8_and_binary_to_large: bool,
-    large_to_utf8_and_binary: bool,
-) -> FieldRef {
-    let nullable = field.is_nullable() || unpacked_values_nullable(field.data_type());
-    let mut out = field
-        .as_ref()
-        .clone()
-        .with_nullable(nullable)
-        .with_data_type(normalize_data_type(
-            field.data_type(),
-            utf8_and_binary_to_large,
-            large_to_utf8_and_binary,
-        ));
-    merge_inner_ree_type_metadata(&mut out, field.data_type());
-    Arc::new(out)
-}
-
-pub fn normalize_data_type(
-    data_type: &DataType,
-    utf8_and_binary_to_large: bool,
-    large_to_utf8_and_binary: bool,
-) -> DataType {
-    match data_type {
-        DataType::Binary | DataType::BinaryView if utf8_and_binary_to_large => {
-            DataType::LargeBinary
-        }
-        DataType::Utf8 | DataType::Utf8View if utf8_and_binary_to_large => DataType::LargeUtf8,
-        DataType::LargeBinary if large_to_utf8_and_binary => DataType::Binary,
-        DataType::LargeUtf8 if large_to_utf8_and_binary => DataType::Utf8,
-        DataType::BinaryView => DataType::Binary,
-        DataType::Utf8View => DataType::Utf8,
-        DataType::List(field) => DataType::List(normalize_field_with_options(
-            field,
-            utf8_and_binary_to_large,
-            large_to_utf8_and_binary,
-        )),
-        DataType::ListView(field) => DataType::List(normalize_field_with_options(
-            field,
-            utf8_and_binary_to_large,
-            large_to_utf8_and_binary,
-        )),
-        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(
-            normalize_field_with_options(field, utf8_and_binary_to_large, large_to_utf8_and_binary),
-            *size,
-        ),
-        DataType::LargeList(field) => DataType::LargeList(normalize_field_with_options(
-            field,
-            utf8_and_binary_to_large,
-            large_to_utf8_and_binary,
-        )),
-        DataType::LargeListView(field) => DataType::LargeList(normalize_field_with_options(
-            field,
-            utf8_and_binary_to_large,
-            large_to_utf8_and_binary,
-        )),
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|field| {
-                    normalize_field_with_options(
-                        field,
-                        utf8_and_binary_to_large,
-                        large_to_utf8_and_binary,
-                    )
-                })
-                .collect(),
-        ),
-        DataType::Dictionary(_, value) => {
-            normalize_data_type(value, utf8_and_binary_to_large, large_to_utf8_and_binary)
-        }
-        DataType::Map(entries, sorted) => {
-            let entries_type = match entries.data_type() {
-                DataType::Struct(fields) => DataType::Struct(
-                    fields
-                        .iter()
-                        .enumerate()
-                        .map(|(index, field)| {
-                            if index == 0 {
-                                // Arrow MapArray requires non-nullable keys (index 0).
-                                let mut key_field =
-                                    field.as_ref().clone().with_data_type(normalize_data_type(
-                                        field.data_type(),
-                                        utf8_and_binary_to_large,
-                                        large_to_utf8_and_binary,
-                                    ));
-                                merge_inner_ree_type_metadata(&mut key_field, field.data_type());
-                                Arc::new(key_field.with_nullable(false))
-                            } else {
-                                normalize_field_with_options(
-                                    field,
-                                    utf8_and_binary_to_large,
-                                    large_to_utf8_and_binary,
-                                )
-                            }
-                        })
-                        .collect(),
-                ),
-                other => {
-                    normalize_data_type(other, utf8_and_binary_to_large, large_to_utf8_and_binary)
-                }
-            };
-            DataType::Map(
-                Arc::new(
-                    entries
-                        .as_ref()
-                        .clone()
-                        .with_data_type(entries_type)
-                        .with_nullable(false),
-                ),
-                *sorted,
-            )
-        }
-        DataType::RunEndEncoded(_, values) => normalize_data_type(
-            values.data_type(),
-            utf8_and_binary_to_large,
-            large_to_utf8_and_binary,
-        ),
-        DataType::Union(fields, mode) => DataType::Union(
-            fields
-                .iter()
-                .map(|(id, field)| {
-                    (
-                        id,
-                        normalize_field_with_options(
-                            field,
-                            utf8_and_binary_to_large,
-                            large_to_utf8_and_binary,
-                        ),
-                    )
-                })
-                .collect(),
-            *mode,
-        ),
-        _ => data_type.clone(),
-    }
-}
-
-fn clear_field_metadata_recursively(field: &Field) -> Field {
-    let metadata = field
-        .metadata()
-        .iter()
-        .filter(|(key, _)| {
-            matches!(
-                key.as_str(),
-                EXTENSION_TYPE_NAME_KEY | EXTENSION_TYPE_METADATA_KEY
-            )
-        })
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect::<Metadata>();
-    let child = |f: &FieldRef| Arc::new(clear_field_metadata_recursively(f));
-    let data_type = match field.data_type() {
-        DataType::List(f) => DataType::List(child(f)),
-        DataType::LargeList(f) => DataType::LargeList(child(f)),
-        DataType::FixedSizeList(f, size) => DataType::FixedSizeList(child(f), *size),
-        DataType::ListView(f) => DataType::ListView(child(f)),
-        DataType::LargeListView(f) => DataType::LargeListView(child(f)),
-        DataType::Struct(fields) => DataType::Struct(fields.iter().map(child).collect()),
-        DataType::Map(entries, sorted) => DataType::Map(child(entries), *sorted),
-        DataType::RunEndEncoded(run_ends, values) => {
-            DataType::RunEndEncoded(child(run_ends), child(values))
-        }
-        DataType::Union(fields, mode) => {
-            DataType::Union(fields.iter().map(|(id, f)| (id, child(f))).collect(), *mode)
-        }
-        other => other.clone(),
-    };
-    field
-        .clone()
-        .with_data_type(data_type)
-        .with_metadata(metadata)
-}
-
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/bdd86f1da39949d09e915ca46c95f32a253689db/datafusion/datasource-parquet/src/file_format.rs#L247-L368
 /// Clears all metadata (Schema level and field level) on an iterator
-/// of Schemas, except for the extension type and Parquet nanosecond timestamp marker
-/// of the fields, which are part of the type identity of a field.
+/// of Schemas, except for the extension type of the fields, which is
+/// part of the type identity of a field.
 pub fn clear_metadata(schemas: impl IntoIterator<Item = Schema>) -> impl Iterator<Item = Schema> {
     schemas.into_iter().map(|schema| {
         let fields = schema
             .fields()
             .iter()
-            .map(|field| clear_field_metadata_recursively(field))
+            .map(|field| {
+                let metadata = field
+                    .metadata()
+                    .iter()
+                    .filter(|(key, _)| {
+                        key.as_str() == EXTENSION_TYPE_NAME_KEY
+                            || key.as_str() == EXTENSION_TYPE_METADATA_KEY
+                    })
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<Metadata>();
+                field.as_ref().clone().with_metadata(metadata)
+            })
             .collect::<Fields>();
         Schema::new(fields)
     })
@@ -508,6 +259,10 @@ impl PySparkWireOptions {
             utf8_and_binary_to_large: false,
             large_to_utf8_and_binary: false,
         }
+    }
+
+    pub fn connect_utc() -> Self {
+        Self::connect(Arc::from("UTC"))
     }
 
     pub fn python_udf(tz: Arc<str>, large_var_types: bool) -> Self {
@@ -558,31 +313,6 @@ pub fn data_type_matches_pyspark_wire(data_type: &DataType, options: &PySparkWir
             .iter()
             .all(|(_, f)| field_matches_pyspark_wire(f, options)),
         _ => true,
-    }
-}
-
-fn data_type_has_fallible_wire_conversion(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, _)
-        | DataType::Duration(TimeUnit::Second | TimeUnit::Millisecond)
-        | DataType::Interval(IntervalUnit::DayTime)
-        | DataType::Date64
-        | DataType::Time64(TimeUnit::Microsecond) => true,
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::ListView(f)
-        | DataType::LargeListView(f)
-        | DataType::Map(f, _) => data_type_has_fallible_wire_conversion(f.data_type()),
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|f| data_type_has_fallible_wire_conversion(f.data_type())),
-        DataType::Dictionary(_, v) => data_type_has_fallible_wire_conversion(v),
-        DataType::RunEndEncoded(_, v) => data_type_has_fallible_wire_conversion(v.data_type()),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, f)| data_type_has_fallible_wire_conversion(f.data_type())),
-        _ => false,
     }
 }
 
@@ -650,9 +380,7 @@ pub fn pyspark_wire_data_type(data_type: &DataType, options: &PySparkWireOptions
                         .enumerate()
                         .map(|(index, field)| {
                             if index == 0 {
-                                let mut key_field = pyspark_wire_field(field, options);
-                                key_field = key_field.with_nullable(false);
-                                Arc::new(key_field)
+                                Arc::new(pyspark_wire_field(field, options).with_nullable(false))
                             } else {
                                 Arc::new(pyspark_wire_field(field, options))
                             }
@@ -694,173 +422,6 @@ pub fn pyspark_wire_schema(schema: &Schema, options: &PySparkWireOptions) -> Sch
     )
 }
 
-fn expand_run_array_to_wire<R: RunEndIndexType>(
-    array: &ArrayRef,
-    target_field: &Field,
-    options: &PySparkWireOptions,
-) -> Result<ArrayRef>
-where
-    R::Native: Into<i64>,
-{
-    let run_array = array
-        .as_any()
-        .downcast_ref::<RunArray<R>>()
-        .ok_or_else(|| DataFusionError::Internal("Failed to downcast RunArray".to_string()))?;
-    let logical_len = run_array.len();
-    if logical_len == 0 {
-        return Ok(new_empty_array(target_field.data_type()));
-    }
-    let active_values = run_array.values_slice();
-    let converted_values = pyspark_wire_array_with_field(&active_values, target_field, options)?;
-    let start_phys = run_array.get_start_physical_index();
-    let end_phys = run_array.get_end_physical_index();
-    let offset = run_array.offset();
-    let run_ends = run_array.run_ends().values();
-    let mut indices = Vec::with_capacity(logical_len);
-    let mut prev_logical_end = 0usize;
-    for (rel_idx, phys_idx) in (start_phys..=end_phys).enumerate() {
-        let Some(&raw_end) = run_ends.get(phys_idx) else {
-            return Err(DataFusionError::Internal(
-                "RunArray physical index out of bounds".to_string(),
-            ));
-        };
-        let raw_end_usize = usize::try_from(raw_end.into()).unwrap_or(0);
-        let logical_end = raw_end_usize.saturating_sub(offset).min(logical_len);
-        let span = logical_end.saturating_sub(prev_logical_end);
-        let rel_i32 = i32::try_from(rel_idx).map_err(|_| {
-            DataFusionError::Execution("RunArray active runs exceed i32 indices".to_string())
-        })?;
-        indices.extend(std::iter::repeat_n(rel_i32, span));
-        prev_logical_end = logical_end;
-    }
-    let idx_array = Int32Array::from(indices);
-    Ok(take(converted_values.as_ref(), &idx_array, None)?)
-}
-
-fn convert_list_to_wire<O: OffsetSizeTrait>(
-    array: &ArrayRef,
-    target_elem: &FieldRef,
-    options: &PySparkWireOptions,
-) -> Result<ArrayRef> {
-    let list = array
-        .as_any()
-        .downcast_ref::<GenericListArray<O>>()
-        .ok_or_else(|| {
-            DataFusionError::Internal("Failed to downcast GenericListArray".to_string())
-        })?;
-    let offsets = list.offsets();
-    let has_non_empty_null_slice = list.null_count() > 0
-        && data_type_has_fallible_wire_conversion(&list.value_type())
-        && (0..list.len()).any(|i| {
-            list.is_null(i)
-                && offsets
-                    .get(i)
-                    .zip(offsets.get(i + 1))
-                    .is_some_and(|(&s, &e)| s < e)
-        });
-    let (active_values, rebased_offsets) = if list.is_empty() {
-        (
-            new_empty_array(&list.value_type()),
-            OffsetBuffer::new_empty(),
-        )
-    } else if has_non_empty_null_slice {
-        let mut lengths = Vec::with_capacity(list.len());
-        let mut gather_indices = Vec::<i64>::new();
-        for i in 0..list.len() {
-            if list.is_null(i) {
-                lengths.push(0usize);
-            } else {
-                let start = offsets.get(i).map_or(0, |o| o.as_usize());
-                let end = offsets.get(i + 1).map_or(start, |o| o.as_usize());
-                lengths.push(end.saturating_sub(start));
-                for j in start..end {
-                    gather_indices.push(j as i64);
-                }
-            }
-        }
-        let idx_arr = PrimitiveArray::<Int64Type>::from(gather_indices);
-        let gathered = take(list.values().as_ref(), &idx_arr, None)?;
-        (gathered, OffsetBuffer::from_lengths(lengths))
-    } else {
-        let first = offsets.first().as_usize();
-        let last = offsets.last().as_usize();
-        let len = last.saturating_sub(first);
-        let sliced = if first == 0 && len == list.values().len() {
-            Arc::clone(list.values())
-        } else {
-            list.values().slice(first, len)
-        };
-        let rebased = if first == 0 {
-            offsets.clone()
-        } else {
-            let first_o = O::from_usize(first).unwrap_or_else(O::zero);
-            let shifted: Vec<O> = offsets.iter().map(|&o| o - first_o).collect();
-            OffsetBuffer::new(ScalarBuffer::from(shifted))
-        };
-        (sliced, rebased)
-    };
-    let converted_values = pyspark_wire_array_with_field(&active_values, target_elem, options)?;
-    Ok(Arc::new(GenericListArray::<O>::try_new(
-        Arc::clone(target_elem),
-        rebased_offsets,
-        converted_values,
-        list.nulls().cloned(),
-    )?))
-}
-
-fn convert_list_view_to_wire<O: OffsetSizeTrait>(
-    array: &ArrayRef,
-    target_elem: &FieldRef,
-    options: &PySparkWireOptions,
-) -> Result<ArrayRef> {
-    let lv = array
-        .as_any()
-        .downcast_ref::<GenericListViewArray<O>>()
-        .ok_or_else(|| {
-            DataFusionError::Internal("Failed to downcast GenericListViewArray".to_string())
-        })?;
-    if lv.is_empty() {
-        return Ok(Arc::new(GenericListArray::<O>::try_new(
-            Arc::clone(target_elem),
-            OffsetBuffer::new_empty(),
-            new_empty_array(target_elem.data_type()),
-            None,
-        )?));
-    }
-    let mut lengths = Vec::with_capacity(lv.len());
-    let mut gather_indices = Vec::<i64>::new();
-    for i in 0..lv.len() {
-        if lv.is_null(i) {
-            lengths.push(0usize);
-        } else {
-            let off = lv.value_offset(i).as_usize();
-            let sz = lv.value_size(i).as_usize();
-            lengths.push(sz);
-            for j in off..off.saturating_add(sz) {
-                gather_indices.push(j as i64);
-            }
-        }
-    }
-    let idx_arr = PrimitiveArray::<Int64Type>::from(gather_indices);
-    let gathered = take(lv.values().as_ref(), &idx_arr, None)?;
-    let converted_values = pyspark_wire_array_with_field(&gathered, target_elem, options)?;
-    Ok(Arc::new(GenericListArray::<O>::try_new(
-        Arc::clone(target_elem),
-        OffsetBuffer::from_lengths(lengths),
-        converted_values,
-        lv.nulls().cloned(),
-    )?))
-}
-
-fn mask_array_nulls(array: &ArrayRef, parent_nulls: &NullBuffer) -> Result<ArrayRef> {
-    let combined = NullBuffer::union(Some(parent_nulls), array.nulls());
-    if combined.as_ref() == array.nulls() {
-        return Ok(Arc::clone(array));
-    }
-    let data = array.to_data().into_builder().nulls(combined).build()?;
-    Ok(make_array(data))
-}
-
 pub fn pyspark_wire_array(array: &ArrayRef, options: &PySparkWireOptions) -> Result<ArrayRef> {
     let stub_field = Field::new("item", array.data_type().clone(), true);
     let target_field = pyspark_wire_field(&stub_field, options);
@@ -870,239 +431,40 @@ pub fn pyspark_wire_array(array: &ArrayRef, options: &PySparkWireOptions) -> Res
 pub fn pyspark_wire_array_with_field(
     array: &ArrayRef,
     target_field: &Field,
-    options: &PySparkWireOptions,
+    _options: &PySparkWireOptions,
 ) -> Result<ArrayRef> {
-    pyspark_wire_array_inner(array, target_field, options, None)
-}
-
-fn pyspark_wire_array_inner(
-    array: &ArrayRef,
-    target_field: &Field,
-    options: &PySparkWireOptions,
-    inherited_nulls: Option<&NullBuffer>,
-) -> Result<ArrayRef> {
-    let masked_holder;
-    let array = if let Some(parent_nulls) = inherited_nulls
-        && parent_nulls.null_count() > 0
-        && !matches!(array.data_type(), DataType::Union(_, _))
-        && data_type_has_fallible_wire_conversion(array.data_type())
-    {
-        masked_holder = mask_array_nulls(array, parent_nulls)?;
-        &masked_holder
-    } else {
-        array
-    };
-
-    if array.data_type() == target_field.data_type()
-        && field_matches_pyspark_wire(target_field, options)
-        && data_type_matches_pyspark_wire(array.data_type(), options)
-    {
-        return spark_arrow_array(array);
+    if can_relabel_zero_copy(array.data_type(), target_field.data_type()) {
+        return relabel_array(array, target_field.data_type());
     }
-
-    match array.data_type() {
-        DataType::Dictionary(_, value_type) => {
-            let fallible = data_type_has_fallible_wire_conversion(value_type);
-            downcast_dictionary_array!(
-                array => {
-                    if array.len() <= array.values().len() || fallible {
-                        let unpacked = take(array.values().as_ref(), array.keys(), None)?;
-                        pyspark_wire_array_with_field(&unpacked, target_field, options)
-                    } else {
-                        let converted_values =
-                            pyspark_wire_array_with_field(array.values(), target_field, options)?;
-                        Ok(take(converted_values.as_ref(), array.keys(), None)?)
-                    }
-                }
-                other => Err(DataFusionError::Internal(format!(
-                    "Unsupported dictionary array type on wire: {other}"
-                ))),
-            )
-        }
-        DataType::RunEndEncoded(run_ends, _) => match run_ends.data_type() {
-            DataType::Int16 => expand_run_array_to_wire::<Int16Type>(array, target_field, options),
-            DataType::Int32 => expand_run_array_to_wire::<Int32Type>(array, target_field, options),
-            DataType::Int64 => expand_run_array_to_wire::<Int64Type>(array, target_field, options),
-            other => Err(DataFusionError::Internal(format!(
-                "Unsupported RunEndEncoded index type on wire: {other}"
-            ))),
-        },
-        DataType::Float16 => Ok(cast(array, &DataType::Float32)?),
-        DataType::Utf8View
-        | DataType::BinaryView
-        | DataType::Utf8
-        | DataType::LargeUtf8
-        | DataType::Binary
-        | DataType::LargeBinary => Ok(cast(array, target_field.data_type())?),
-        DataType::Date64 => {
-            let prim = array.as_primitive_opt::<Date64Type>().ok_or_else(|| {
-                DataFusionError::Internal("Failed to downcast Date64Array".to_string())
-            })?;
-            let out: PrimitiveArray<Date32Type> = prim.try_unary(|ms| {
-                i32::try_from(ms.div_euclid(86_400_000)).map_err(|_| {
-                    ArrowError::ArithmeticOverflow(format!(
-                        "[DATETIME_OVERFLOW] Date64 value {ms} overflows Date32"
-                    ))
-                })
-            })?;
-            Ok(Arc::new(out))
-        }
-        DataType::Time32(TimeUnit::Second) => {
-            let prim = array
-                .as_primitive_opt::<Time32SecondType>()
-                .ok_or_else(|| {
-                    DataFusionError::Internal("Failed to downcast Time32SecondArray".to_string())
-                })?;
-            Ok(Arc::new(prim.unary::<_, Time64NanosecondType>(|s| {
-                i64::from(s) * 1_000_000_000
-            })))
-        }
-        DataType::Time32(TimeUnit::Millisecond) => {
-            let prim = array
-                .as_primitive_opt::<Time32MillisecondType>()
-                .ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "Failed to downcast Time32MillisecondArray".to_string(),
-                    )
-                })?;
-            Ok(Arc::new(prim.unary::<_, Time64NanosecondType>(|ms| {
-                i64::from(ms) * 1_000_000
-            })))
-        }
-        DataType::Time64(TimeUnit::Microsecond) => {
-            let prim = array
-                .as_primitive_opt::<Time64MicrosecondType>()
-                .ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "Failed to downcast Time64MicrosecondArray".to_string(),
-                    )
-                })?;
-            let out: PrimitiveArray<Time64NanosecondType> = prim.try_unary(|us| {
-                us.checked_mul(1_000).ok_or_else(|| {
-                    ArrowError::ArithmeticOverflow(format!(
-                        "[DATETIME_OVERFLOW] Time64(Microsecond) value {us} overflows Time64(Nanosecond)"
-                    ))
-                })
-            })?;
-            Ok(Arc::new(out))
-        }
-        DataType::Timestamp(unit, tz_opt) => {
-            let out_tz = tz_opt.as_ref().map(|_| Arc::clone(&options.tz));
-            match unit {
-                TimeUnit::Microsecond => {
-                    let prim = array
-                        .as_primitive_opt::<TimestampMicrosecondType>()
-                        .ok_or_else(|| {
-                            DataFusionError::Internal(
-                                "Failed to downcast TimestampMicrosecondArray".to_string(),
-                            )
-                        })?;
-                    Ok(Arc::new(prim.clone().with_timezone_opt(out_tz)))
-                }
-                TimeUnit::Second => {
-                    let prim =
-                        array
-                            .as_primitive_opt::<TimestampSecondType>()
-                            .ok_or_else(|| {
-                                DataFusionError::Internal(
-                                    "Failed to downcast TimestampSecondArray".to_string(),
-                                )
-                            })?;
-                    let out: PrimitiveArray<TimestampMicrosecondType> = prim.try_unary(|s| {
-                        s.checked_mul(1_000_000).ok_or_else(|| {
-                            ArrowError::ArithmeticOverflow(format!(
-                                "[DATETIME_OVERFLOW] Timestamp(Second) value {s} overflows Timestamp(Microsecond)"
-                            ))
-                        })
-                    })?;
-                    Ok(Arc::new(out.with_timezone_opt(out_tz)))
-                }
-                TimeUnit::Millisecond => {
-                    let prim = array
-                        .as_primitive_opt::<TimestampMillisecondType>()
-                        .ok_or_else(|| {
-                            DataFusionError::Internal(
-                                "Failed to downcast TimestampMillisecondArray".to_string(),
-                            )
-                        })?;
-                    let out: PrimitiveArray<TimestampMicrosecondType> = prim.try_unary(|ms| {
-                        ms.checked_mul(1_000).ok_or_else(|| {
-                            ArrowError::ArithmeticOverflow(format!(
-                                "[DATETIME_OVERFLOW] Timestamp(Millisecond) value {ms} overflows Timestamp(Microsecond)"
-                            ))
-                        })
-                    })?;
-                    Ok(Arc::new(out.with_timezone_opt(out_tz)))
-                }
-                TimeUnit::Nanosecond => {
-                    let prim = array
-                        .as_primitive_opt::<TimestampNanosecondType>()
-                        .ok_or_else(|| {
-                            DataFusionError::Internal(
-                                "Failed to downcast TimestampNanosecondArray".to_string(),
-                            )
-                        })?;
-                    let out = prim.unary::<_, TimestampMicrosecondType>(|ns| ns.div_euclid(1_000));
-                    Ok(Arc::new(out.with_timezone_opt(out_tz)))
-                }
+    let map_options = MapArrayOptions::strict_masked();
+    map_arrow_array(
+        array,
+        target_field,
+        &map_options,
+        &|arr, tf, active_mask| {
+            if can_relabel_zero_copy(arr.data_type(), tf.data_type()) {
+                return Ok(Some(relabel_array(arr, tf.data_type())?));
             }
-        }
-        DataType::Duration(unit) => match unit {
-            TimeUnit::Microsecond => Ok(Arc::clone(array)),
-            TimeUnit::Second => {
-                let prim = array
-                    .as_primitive_opt::<DurationSecondType>()
+            if matches!(arr.data_type(), DataType::Interval(IntervalUnit::DayTime))
+                && matches!(tf.data_type(), DataType::Duration(TimeUnit::Microsecond))
+            {
+                let masked_holder;
+                let leaf = if let Some(active) = active_mask
+                    && active.null_count() > 0
+                {
+                    masked_holder = mask_primitive_inactive_slots(arr, active)?;
+                    &masked_holder
+                } else {
+                    arr
+                };
+                let prim = leaf
+                    .as_primitive_opt::<IntervalDayTimeType>()
                     .ok_or_else(|| {
                         DataFusionError::Internal(
-                            "Failed to downcast DurationSecondArray".to_string(),
+                            "Failed to downcast IntervalDayTimeArray".to_string(),
                         )
                     })?;
-                let out: PrimitiveArray<DurationMicrosecondType> = prim.try_unary(|s| {
-                    s.checked_mul(1_000_000).ok_or_else(|| {
-                        ArrowError::ArithmeticOverflow(format!(
-                            "[INTERVAL_ARITHMETIC_OVERFLOW] Duration(Second) value {s} overflows Duration(Microsecond)"
-                        ))
-                    })
-                })?;
-                Ok(Arc::new(out))
-            }
-            TimeUnit::Millisecond => {
-                let prim = array
-                    .as_primitive_opt::<DurationMillisecondType>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "Failed to downcast DurationMillisecondArray".to_string(),
-                        )
-                    })?;
-                let out: PrimitiveArray<DurationMicrosecondType> = prim.try_unary(|ms| {
-                    ms.checked_mul(1_000).ok_or_else(|| {
-                        ArrowError::ArithmeticOverflow(format!(
-                            "[INTERVAL_ARITHMETIC_OVERFLOW] Duration(Millisecond) value {ms} overflows Duration(Microsecond)"
-                        ))
-                    })
-                })?;
-                Ok(Arc::new(out))
-            }
-            TimeUnit::Nanosecond => {
-                let prim = array
-                    .as_primitive_opt::<DurationNanosecondType>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "Failed to downcast DurationNanosecondArray".to_string(),
-                        )
-                    })?;
-                Ok(Arc::new(prim.unary::<_, DurationMicrosecondType>(|ns| {
-                    ns.div_euclid(1_000)
-                })))
-            }
-        },
-        DataType::Interval(IntervalUnit::DayTime) => {
-            let prim = array
-                .as_primitive_opt::<IntervalDayTimeType>()
-                .ok_or_else(|| {
-                    DataFusionError::Internal("Failed to downcast IntervalDayTimeArray".to_string())
-                })?;
-            let out: PrimitiveArray<DurationMicrosecondType> = prim.try_unary(|dt| {
+                let out: PrimitiveArray<DurationMicrosecondType> = prim.try_unary(|dt| {
                 i64::from(dt.days)
                     .checked_mul(86_400_000_000)
                     .and_then(|d| {
@@ -1117,267 +479,11 @@ fn pyspark_wire_array_inner(
                         )
                     })
             })?;
-            Ok(Arc::new(out))
-        }
-        DataType::List(_) => {
-            let DataType::List(target_elem) = target_field.data_type() else {
-                return Err(DataFusionError::Internal(format!(
-                    "Expected List target type, got {}",
-                    target_field.data_type()
-                )));
-            };
-            convert_list_to_wire::<i32>(array, target_elem, options)
-        }
-        DataType::LargeList(_) => {
-            let DataType::LargeList(target_elem) = target_field.data_type() else {
-                return Err(DataFusionError::Internal(format!(
-                    "Expected LargeList target type, got {}",
-                    target_field.data_type()
-                )));
-            };
-            convert_list_to_wire::<i64>(array, target_elem, options)
-        }
-        DataType::ListView(_) => {
-            let DataType::List(target_elem) = target_field.data_type() else {
-                return Err(DataFusionError::Internal(format!(
-                    "Expected List target type for ListView, got {}",
-                    target_field.data_type()
-                )));
-            };
-            convert_list_view_to_wire::<i32>(array, target_elem, options)
-        }
-        DataType::LargeListView(_) => {
-            let DataType::LargeList(target_elem) = target_field.data_type() else {
-                return Err(DataFusionError::Internal(format!(
-                    "Expected LargeList target type for LargeListView, got {}",
-                    target_field.data_type()
-                )));
-            };
-            convert_list_view_to_wire::<i64>(array, target_elem, options)
-        }
-        DataType::FixedSizeList(_, size) => {
-            let DataType::FixedSizeList(target_elem, _) = target_field.data_type() else {
-                return Err(DataFusionError::Internal(format!(
-                    "Expected FixedSizeList target type, got {}",
-                    target_field.data_type()
-                )));
-            };
-            let fsl = array
-                .as_any()
-                .downcast_ref::<FixedSizeListArray>()
-                .ok_or_else(|| {
-                    DataFusionError::Internal("Failed to downcast FixedSizeListArray".to_string())
-                })?;
-            if *size == 0 {
-                return Ok(Arc::new(FixedSizeListArray::try_new_with_length(
-                    Arc::clone(target_elem),
-                    0,
-                    new_empty_array(target_elem.data_type()),
-                    fsl.nulls().cloned(),
-                    fsl.len(),
-                )?));
+                return Ok(Some(Arc::new(out)));
             }
-            let expanded_nulls = if let Some(parent_nulls) = fsl.nulls()
-                && parent_nulls.null_count() > 0
-                && data_type_has_fallible_wire_conversion(fsl.values().data_type())
-            {
-                Some(parent_nulls.expand(*size as usize))
-            } else {
-                None
-            };
-            let converted_values = pyspark_wire_array_inner(
-                fsl.values(),
-                target_elem,
-                options,
-                expanded_nulls.as_ref(),
-            )?;
-            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
-                Arc::clone(target_elem),
-                *size,
-                converted_values,
-                fsl.nulls().cloned(),
-                fsl.len(),
-            )?))
-        }
-        DataType::Struct(_) => {
-            let DataType::Struct(target_fields) = target_field.data_type() else {
-                return Err(DataFusionError::Internal(format!(
-                    "Expected Struct target type, got {}",
-                    target_field.data_type()
-                )));
-            };
-            let s = array.as_struct_opt().ok_or_else(|| {
-                DataFusionError::Internal("Failed to downcast StructArray".to_string())
-            })?;
-            if target_fields.is_empty() {
-                return Ok(Arc::new(StructArray::new_empty_fields(
-                    s.len(),
-                    s.nulls().cloned(),
-                )));
-            }
-            let mut children = Vec::with_capacity(target_fields.len());
-            for (col, tf) in s.columns().iter().zip(target_fields.iter()) {
-                children.push(pyspark_wire_array_inner(col, tf, options, s.nulls())?);
-            }
-            Ok(Arc::new(StructArray::try_new(
-                target_fields.clone(),
-                children,
-                s.nulls().cloned(),
-            )?))
-        }
-        DataType::Map(_, _) => {
-            let DataType::Map(target_entries, target_sorted) = target_field.data_type() else {
-                return Err(DataFusionError::Internal(format!(
-                    "Expected Map target type, got {}",
-                    target_field.data_type()
-                )));
-            };
-            let DataType::Struct(target_kv_fields) = target_entries.data_type() else {
-                return Err(DataFusionError::Internal(
-                    "Expected Struct entries in Map target type".to_string(),
-                ));
-            };
-            let (Some(key_tf), Some(val_tf)) = (target_kv_fields.first(), target_kv_fields.get(1))
-            else {
-                return Err(DataFusionError::Internal(
-                    "Expected 2 entry fields in Map target type".to_string(),
-                ));
-            };
-            let map = array.as_map_opt().ok_or_else(|| {
-                DataFusionError::Internal("Failed to downcast MapArray".to_string())
-            })?;
-            let offsets = map.offsets();
-            let has_non_empty_null_slice = map.null_count() > 0
-                && (data_type_has_fallible_wire_conversion(map.key_type())
-                    || data_type_has_fallible_wire_conversion(map.value_type()))
-                && (0..map.len()).any(|i| {
-                    map.is_null(i)
-                        && offsets
-                            .get(i)
-                            .zip(offsets.get(i + 1))
-                            .is_some_and(|(&s, &e)| s < e)
-                });
-            let (active_keys, active_vals, rebased_offsets) = if map.is_empty() {
-                (
-                    new_empty_array(map.key_type()),
-                    new_empty_array(map.value_type()),
-                    OffsetBuffer::new_empty(),
-                )
-            } else if has_non_empty_null_slice {
-                let mut lengths = Vec::with_capacity(map.len());
-                let mut gather_indices = Vec::<i64>::new();
-                for i in 0..map.len() {
-                    if map.is_null(i) {
-                        lengths.push(0usize);
-                    } else {
-                        let start = offsets
-                            .get(i)
-                            .and_then(|&o| usize::try_from(o).ok())
-                            .unwrap_or(0);
-                        let end = offsets
-                            .get(i + 1)
-                            .and_then(|&o| usize::try_from(o).ok())
-                            .unwrap_or(start);
-                        lengths.push(end.saturating_sub(start));
-                        for j in start..end {
-                            gather_indices.push(j as i64);
-                        }
-                    }
-                }
-                let idx_arr = PrimitiveArray::<Int64Type>::from(gather_indices);
-                let keys = take(map.keys().as_ref(), &idx_arr, None)?;
-                let vals = take(map.values().as_ref(), &idx_arr, None)?;
-                (keys, vals, OffsetBuffer::from_lengths(lengths))
-            } else {
-                let first = usize::try_from(offsets.first()).unwrap_or(0);
-                let last = usize::try_from(offsets.last()).unwrap_or(0);
-                let len = last.saturating_sub(first);
-                let (keys, vals) = if first == 0 && len == map.entries().len() {
-                    (Arc::clone(map.keys()), Arc::clone(map.values()))
-                } else {
-                    (map.keys().slice(first, len), map.values().slice(first, len))
-                };
-                let rebased = if first == 0 {
-                    offsets.clone()
-                } else {
-                    let first_i32 = first as i32;
-                    let shifted: Vec<i32> = offsets.iter().map(|&o| o - first_i32).collect();
-                    OffsetBuffer::new(ScalarBuffer::from(shifted))
-                };
-                (keys, vals, rebased)
-            };
-            let converted_keys = pyspark_wire_array_with_field(&active_keys, key_tf, options)?;
-            let converted_vals = pyspark_wire_array_with_field(&active_vals, val_tf, options)?;
-            let entries_struct = StructArray::try_new(
-                target_kv_fields.clone(),
-                vec![converted_keys, converted_vals],
-                None,
-            )?;
-            Ok(Arc::new(MapArray::try_new(
-                Arc::clone(target_entries),
-                rebased_offsets,
-                entries_struct,
-                map.nulls().cloned(),
-                *target_sorted,
-            )?))
-        }
-        DataType::Union(_, union_mode) => {
-            let DataType::Union(target_fields, _) = target_field.data_type() else {
-                return Err(DataFusionError::Internal(format!(
-                    "Expected Union target type, got {}",
-                    target_field.data_type()
-                )));
-            };
-            let u = array.as_any().downcast_ref::<UnionArray>().ok_or_else(|| {
-                DataFusionError::Internal("Failed to downcast UnionArray".to_string())
-            })?;
-            let mut children = Vec::with_capacity(target_fields.len());
-            for (type_id, tf) in target_fields.iter() {
-                let child = u.child(type_id);
-                let child_mask = if !data_type_has_fallible_wire_conversion(child.data_type()) {
-                    None
-                } else {
-                    match union_mode {
-                        UnionMode::Sparse if !u.is_empty() => {
-                            Some(NullBuffer::from_iter((0..u.len()).map(|i| {
-                                u.type_id(i) == type_id
-                                    && inherited_nulls.is_none_or(|n| n.is_valid(i))
-                            })))
-                        }
-                        UnionMode::Dense
-                            if inherited_nulls.is_some_and(|n| n.null_count() > 0)
-                                && !child.is_empty() =>
-                        {
-                            let mut active = vec![false; child.len()];
-                            for i in 0..u.len() {
-                                if inherited_nulls.is_none_or(|n| n.is_valid(i))
-                                    && u.type_id(i) == type_id
-                                    && let Some(slot) = active.get_mut(u.value_offset(i))
-                                {
-                                    *slot = true;
-                                }
-                            }
-                            Some(NullBuffer::from(active))
-                        }
-                        _ => None,
-                    }
-                };
-                children.push(pyspark_wire_array_inner(
-                    child,
-                    tf,
-                    options,
-                    child_mask.as_ref(),
-                )?);
-            }
-            Ok(Arc::new(UnionArray::try_new(
-                target_fields.clone(),
-                u.type_ids().clone(),
-                u.offsets().cloned(),
-                children,
-            )?))
-        }
-        _ => spark_arrow_array(array),
-    }
+            Ok(None)
+        },
+    )
 }
 
 /// Converts `batch` into PySpark's Arrow IPC / PyArrow wire representation, returning
@@ -1509,7 +615,7 @@ fn widen_nested_type(data_type: &DataType, sources: &[&DataType]) -> DataType {
 mod tests {
     use arrow_schema::extension::Uuid;
     use datafusion::arrow::array::{
-        AsArray, FixedSizeBinaryBuilder, Int32Array, ListArray, StructArray, UnionArray,
+        ArrayData, AsArray, FixedSizeBinaryBuilder, Int32Array, ListArray, StructArray, UnionArray,
     };
     use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::arrow::datatypes::UnionMode;
@@ -1673,7 +779,8 @@ mod tests {
             )?);
             for array in [array.clone(), array.slice(1, 3), array.slice(4, 0)] {
                 let input_data = array.to_data();
-                let converted = spark_arrow_array(&normalize_array(&array, false, true)?)?;
+                let wire_opts = PySparkWireOptions::python_udf(Arc::from("UTC"), false);
+                let converted = pyspark_wire_array(&array, &wire_opts)?;
                 converted.to_data().validate_full()?;
                 assert_eq!(
                     converted.data_type(),
@@ -1691,8 +798,7 @@ mod tests {
                     true,
                 )]));
                 let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()])?;
-                let output =
-                    spark_arrow_record_batch(&normalize_record_batch(&batch, false, true)?)?;
+                let output = pyspark_wire_record_batch(&batch, &wire_opts)?.into_owned();
                 assert_eq!(output.schema().as_ref(), &spark_arrow_schema(&schema));
                 assert_eq!(output.column(0), &converted);
                 assert_same_storage(&input_data, &output.column(0).to_data());

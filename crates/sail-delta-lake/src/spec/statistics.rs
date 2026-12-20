@@ -10,9 +10,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, Date32Builder, Date64Builder, NullBufferBuilder, StringArray, StructArray,
-    TimestampMicrosecondBuilder, TimestampMillisecondBuilder, TimestampNanosecondBuilder,
-    TimestampSecondBuilder,
+    Array, ArrayRef, NullBufferBuilder, StringArray, StructArray, TimestampMicrosecondBuilder,
 };
 use datafusion::arrow::datatypes::{
     DataType as ArrowDataType, FieldRef, SchemaRef as ArrowSchemaRef, TimeUnit as ArrowTimeUnit,
@@ -23,7 +21,6 @@ use datafusion::arrow::json::reader::{
     ArrayDecoder, DecoderContext, DecoderFactory, Tape, TapeElement,
 };
 use datafusion::arrow::record_batch::RecordBatch;
-use sail_common::datetime::parse::parse_date_string;
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
@@ -900,94 +897,42 @@ impl DecoderFactory for DeltaStatsTemporalDecoderFactory {
         _is_nullable: bool,
     ) -> Result<Option<Box<dyn ArrayDecoder>>, ArrowError> {
         match field.data_type() {
-            ArrowDataType::Date32 => Ok(Some(Box::new(DeltaStatsDate32Decoder))),
-            ArrowDataType::Date64 => Ok(Some(Box::new(DeltaStatsDate64Decoder))),
-            ArrowDataType::Timestamp(unit, tz) => Ok(Some(Box::new(DeltaStatsTimestampDecoder {
-                unit: *unit,
-                timezone: tz.clone(),
-            }))),
+            ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, tz) => {
+                Ok(Some(Box::new(DeltaStatsTimestampDecoder {
+                    timezone: tz.clone(),
+                })))
+            }
             _ => Ok(None),
         }
     }
 }
 
-struct DeltaStatsDate32Decoder;
-
-impl ArrayDecoder for DeltaStatsDate32Decoder {
-    fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
-        let mut builder = Date32Builder::with_capacity(pos.len());
-        for &p in pos {
-            match tape.get(p) {
-                TapeElement::Null => builder.append_null(),
-                TapeElement::String(idx) => {
-                    let s = tape.get_string(idx);
-                    let days = parse_date_string(s).ok_or_else(|| {
-                        ArrowError::JsonError(format!("failed to parse \"{s}\" as Date32"))
-                    })?;
-                    builder.append_value(days);
-                }
-                _ => {
-                    return Err(ArrowError::JsonError(
-                        "expected string or null for Date32 statistic".to_string(),
-                    ));
-                }
-            }
-        }
-        Ok(Arc::new(builder.finish()))
-    }
-}
-
-struct DeltaStatsDate64Decoder;
-
-impl ArrayDecoder for DeltaStatsDate64Decoder {
-    fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
-        let mut builder = Date64Builder::with_capacity(pos.len());
-        for &p in pos {
-            match tape.get(p) {
-                TapeElement::Null => builder.append_null(),
-                TapeElement::String(idx) => {
-                    let s = tape.get_string(idx);
-                    let millis = parse_date_string(s)
-                        .and_then(|d| i64::from(d).checked_mul(86_400_000))
-                        .ok_or_else(|| {
-                            ArrowError::JsonError(format!("failed to parse \"{s}\" as Date64"))
-                        })?;
-                    builder.append_value(millis);
-                }
-                _ => {
-                    return Err(ArrowError::JsonError(
-                        "expected string or null for Date64 statistic".to_string(),
-                    ));
-                }
-            }
-        }
-        Ok(Arc::new(builder.finish()))
-    }
-}
-
 struct DeltaStatsTimestampDecoder {
-    unit: ArrowTimeUnit,
     timezone: Option<Arc<str>>,
 }
 
 impl ArrayDecoder for DeltaStatsTimestampDecoder {
     fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
         let is_ltz = self.timezone.is_some();
-        let default_tz = SparkTimeZone::FixedOffset(0);
-        let mut values = Vec::with_capacity(pos.len());
+        let mut builder = TimestampMicrosecondBuilder::with_capacity(pos.len());
         for &p in pos {
             match tape.get(p) {
-                TapeElement::Null => values.push(None),
+                TapeElement::Null => builder.append_null(),
                 TapeElement::String(idx) => {
                     let s = tape.get_string(idx);
-                    let ticks = parse_delta_timestamp_ticks(s, self.unit, is_ltz, &default_tz)
-                        .ok_or_else(|| {
-                            ArrowError::JsonError(format!(
-                                "failed to parse \"{s}\" as Timestamp({:?}, {:?})",
-                                self.unit, self.timezone
-                            ))
-                        })?;
-                    values.push(Some(ticks));
+                    let ticks = parse_delta_timestamp_ticks(
+                        s,
+                        ArrowTimeUnit::Microsecond,
+                        is_ltz,
+                        SparkTimeZone::FixedOffset(0),
+                    )
+                    .ok_or_else(|| {
+                        ArrowError::JsonError(format!(
+                            "failed to parse \"{s}\" as Timestamp(Microsecond, {:?})",
+                            self.timezone
+                        ))
+                    })?;
+                    builder.append_value(ticks);
                 }
                 _ => {
                     return Err(ArrowError::JsonError(
@@ -996,25 +941,9 @@ impl ArrayDecoder for DeltaStatsTimestampDecoder {
                 }
             }
         }
-
-        macro_rules! build_ts {
-            ($builder_ty:ty) => {{
-                let mut builder = <$builder_ty>::with_capacity(values.len());
-                for v in values {
-                    builder.append_option(v);
-                }
-                Ok(Arc::new(
-                    builder.finish().with_timezone_opt(self.timezone.clone()),
-                ))
-            }};
-        }
-
-        match self.unit {
-            ArrowTimeUnit::Second => build_ts!(TimestampSecondBuilder),
-            ArrowTimeUnit::Millisecond => build_ts!(TimestampMillisecondBuilder),
-            ArrowTimeUnit::Microsecond => build_ts!(TimestampMicrosecondBuilder),
-            ArrowTimeUnit::Nanosecond => build_ts!(TimestampNanosecondBuilder),
-        }
+        Ok(Arc::new(
+            builder.finish().with_timezone_opt(self.timezone.clone()),
+        ))
     }
 }
 

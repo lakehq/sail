@@ -49,47 +49,31 @@ pub(crate) fn create_object_store_url(location: &Url) -> DeltaResult<ObjectStore
 }
 
 impl DeltaSnapshot {
-    #[cfg(test)]
-    pub(crate) fn datafusion_table_statistics(&self) -> Option<Statistics> {
-        self.datafusion_table_statistics_with_timezone(&SparkTimeZone::FixedOffset(0))
-    }
-
-    pub(crate) fn datafusion_table_statistics_with_timezone(
+    pub(crate) fn datafusion_table_statistics(
         &self,
-        session_tz: &SparkTimeZone,
+        session_tz: SparkTimeZone,
     ) -> Option<Statistics> {
         if self.load_config().require_files {
-            self.datafusion_table_statistics_for_adds_with_timezone(self.adds(), session_tz)
+            self.datafusion_table_statistics_for_adds(self.adds(), session_tz)
         } else {
             self.validated_version_checksum().and_then(|checksum| {
-                self.datafusion_table_statistics_from_checksum_with_timezone(checksum, session_tz)
+                self.datafusion_table_statistics_from_checksum(checksum, session_tz)
             })
         }
     }
 
     /// A matching log header does not verify the active files. Even an empty checksum
     /// or one containing allFiles can only provide estimates until file replay.
-    #[cfg(test)]
     pub(crate) fn datafusion_table_statistics_from_checksum(
         &self,
         checksum: &VersionChecksum,
-    ) -> Option<Statistics> {
-        self.datafusion_table_statistics_from_checksum_with_timezone(
-            checksum,
-            &SparkTimeZone::FixedOffset(0),
-        )
-    }
-
-    pub(crate) fn datafusion_table_statistics_from_checksum_with_timezone(
-        &self,
-        checksum: &VersionChecksum,
-        session_tz: &SparkTimeZone,
+        session_tz: SparkTimeZone,
     ) -> Option<Statistics> {
         if !self.has_authoritative_header() {
             return None;
         }
         if let Some(all_files) = checksum.all_files.as_deref()
-            && let Ok(files) = self.build_files_batch_from_adds_with_timezone(all_files, session_tz)
+            && let Ok(files) = self.build_files_batch_from_adds(all_files, session_tz)
             && let Ok(pruning_stats) = SnapshotPruningStats::try_new(&files, self)
             && let Some(statistics) = pruning_stats.statistics()
         {
@@ -112,18 +96,10 @@ impl DeltaSnapshot {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn datafusion_table_statistics_for_adds(&self, adds: &[Add]) -> Option<Statistics> {
-        self.datafusion_table_statistics_for_adds_with_timezone(
-            adds,
-            &SparkTimeZone::FixedOffset(0),
-        )
-    }
-
-    pub(crate) fn datafusion_table_statistics_for_adds_with_timezone(
+    pub(crate) fn datafusion_table_statistics_for_adds(
         &self,
         adds: &[Add],
-        session_tz: &SparkTimeZone,
+        session_tz: SparkTimeZone,
     ) -> Option<Statistics> {
         if !self.load_config().require_files {
             return None;
@@ -134,9 +110,7 @@ impl DeltaSnapshot {
                 .ok()?
                 .statistics()
         } else {
-            let files = self
-                .build_files_batch_from_adds_with_timezone(adds, session_tz)
-                .ok()?;
+            let files = self.build_files_batch_from_adds(adds, session_tz).ok()?;
             SnapshotPruningStats::try_new(&files, self)
                 .ok()?
                 .statistics()

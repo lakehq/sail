@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::{
     Column as LogicalColumn, DataFusionError, Result, ScalarValue, ToDFSchema,
@@ -19,6 +19,7 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion_functions_nested::extract::array_element_udf;
 use datafusion_functions_nested::map_extract::map_extract_udf;
+use sail_common::datetime::calendar::unit_rank;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
@@ -354,15 +355,6 @@ pub fn build_standard_write_layers(
     ))
 }
 
-fn timestamp_unit_rank(unit: TimeUnit) -> u8 {
-    match unit {
-        TimeUnit::Second => 0,
-        TimeUnit::Millisecond => 1,
-        TimeUnit::Microsecond => 2,
-        TimeUnit::Nanosecond => 3,
-    }
-}
-
 pub(super) fn cast_expr_for_union(
     expr: Arc<dyn PhysicalExpr>,
     from_type: &DataType,
@@ -385,7 +377,7 @@ pub(super) fn cast_expr_for_union(
                 Arc::clone(config_options),
             )?);
             let mut out_type = DataType::Timestamp(*unit_from, Some(Arc::from("UTC")));
-            if timestamp_unit_rank(*unit_from) > timestamp_unit_rank(*unit_to) {
+            if unit_rank(*unit_from) > unit_rank(*unit_to) {
                 let step_schema = Schema::new(vec![Field::new("ts", out_type, true)]);
                 out = Arc::new(ScalarFunctionExpr::try_new(
                     Arc::new(ScalarUDF::from(TimestampUnitDownscale::new(*unit_to, true))),
@@ -394,7 +386,7 @@ pub(super) fn cast_expr_for_union(
                     Arc::clone(config_options),
                 )?);
                 out_type = DataType::Timestamp(*unit_to, Some(Arc::from("UTC")));
-            } else if timestamp_unit_rank(*unit_from) < timestamp_unit_rank(*unit_to) {
+            } else if unit_rank(*unit_from) < unit_rank(*unit_to) {
                 out_type = DataType::Timestamp(*unit_to, Some(Arc::clone(target_tz)));
                 out = Arc::new(CastExpr::new(out, out_type.clone(), None));
             }
@@ -411,7 +403,7 @@ pub(super) fn cast_expr_for_union(
                 input_schema,
                 Arc::clone(config_options),
             )?);
-            if timestamp_unit_rank(*unit_from) > timestamp_unit_rank(*unit_to) {
+            if unit_rank(*unit_from) > unit_rank(*unit_to) {
                 let step_schema = Schema::new(vec![Field::new(
                     "ts",
                     DataType::Timestamp(*unit_from, None),
@@ -425,7 +417,7 @@ pub(super) fn cast_expr_for_union(
                     &step_schema,
                     Arc::clone(config_options),
                 )?);
-            } else if timestamp_unit_rank(*unit_from) < timestamp_unit_rank(*unit_to) {
+            } else if unit_rank(*unit_from) < unit_rank(*unit_to) {
                 out = Arc::new(CastExpr::new(out, to_type.clone(), None));
             }
             Ok(out)
@@ -433,7 +425,7 @@ pub(super) fn cast_expr_for_union(
         (
             DataType::Timestamp(unit_from, Some(_)),
             DataType::Timestamp(unit_to, Some(target_tz)),
-        ) if timestamp_unit_rank(*unit_from) > timestamp_unit_rank(*unit_to) => {
+        ) if unit_rank(*unit_from) > unit_rank(*unit_to) => {
             let mut out: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
                 Arc::new(ScalarUDF::from(TimestampUnitDownscale::new(*unit_to, true))),
                 vec![expr],
@@ -446,7 +438,7 @@ pub(super) fn cast_expr_for_union(
             Ok(out)
         }
         (DataType::Timestamp(unit_from, None), DataType::Timestamp(unit_to, None))
-            if timestamp_unit_rank(*unit_from) > timestamp_unit_rank(*unit_to) =>
+            if unit_rank(*unit_from) > unit_rank(*unit_to) =>
         {
             Ok(Arc::new(ScalarFunctionExpr::try_new(
                 Arc::new(ScalarUDF::from(TimestampUnitDownscale::new(

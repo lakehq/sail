@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
 use datafusion::arrow::array::{ArrayRef, StructArray};
@@ -79,6 +79,7 @@ pub struct DeltaSnapshot {
     domain_metadata: Arc<HashMap<String, DomainMetadata>>,
     commit_timestamps: Arc<BTreeMap<i64, i64>>,
     files_batch: OnceCell<RecordBatch>,
+    has_zoneless_ltz_partition_values: OnceLock<bool>,
     version_checksum: OnceCell<Option<Arc<VersionChecksum>>>,
     /// Whether `adds` and `removes` were materialized from a full log replay.
     files_loaded: bool,
@@ -105,6 +106,10 @@ impl Clone for DeltaSnapshot {
         if let Some(batch) = self.files_batch.get() {
             let _ = files_batch.set(batch.clone());
         }
+        let has_zoneless_ltz_partition_values = OnceLock::new();
+        if let Some(&has_zoneless) = self.has_zoneless_ltz_partition_values.get() {
+            let _ = has_zoneless_ltz_partition_values.set(has_zoneless);
+        }
         let version_checksum = OnceCell::new();
         if let Some(checksum) = self.version_checksum.get() {
             let _ = version_checksum.set(checksum.clone());
@@ -123,6 +128,7 @@ impl Clone for DeltaSnapshot {
             domain_metadata: Arc::clone(&self.domain_metadata),
             commit_timestamps: Arc::clone(&self.commit_timestamps),
             files_batch,
+            has_zoneless_ltz_partition_values,
             version_checksum,
             files_loaded: self.files_loaded,
             authoritative_header: self.authoritative_header,
@@ -158,6 +164,7 @@ impl DeltaSnapshot {
             domain_metadata: Arc::new(domain_metadata),
             commit_timestamps: Arc::new(commit_timestamps),
             files_batch: OnceCell::new(),
+            has_zoneless_ltz_partition_values: OnceLock::new(),
             version_checksum: OnceCell::new(),
             files_loaded: false,
             authoritative_header: false,
@@ -333,6 +340,7 @@ impl DeltaSnapshot {
             domain_metadata: replayed.domain_metadata,
             commit_timestamps: replayed.commit_timestamps,
             files_batch: OnceCell::new(),
+            has_zoneless_ltz_partition_values: OnceLock::new(),
             version_checksum,
             files_loaded: false,
             authoritative_header,
@@ -373,6 +381,7 @@ impl DeltaSnapshot {
             ),
             commit_timestamps: Arc::new(commit_timestamps),
             files_batch: OnceCell::new(),
+            has_zoneless_ltz_partition_values: OnceLock::new(),
             version_checksum: OnceCell::new(),
             files_loaded: true,
             authoritative_header: true,
@@ -892,22 +901,44 @@ impl DeltaSnapshot {
         })
     }
 
-    fn has_ltz_timestamp_partition_column(&self) -> bool {
-        self.metadata().partition_columns().iter().any(|name| {
-            self.schema().field_with_name(name).is_ok_and(|field| {
-                matches!(field.data_type(), ArrowDataType::Timestamp(_, Some(_)))
+    fn has_zoneless_ltz_partition_values(&self) -> bool {
+        *self.has_zoneless_ltz_partition_values.get_or_init(|| {
+            let ltz_physical_names: Vec<String> = self
+                .physical_partition_columns()
+                .into_iter()
+                .filter(|col| {
+                    self.schema()
+                        .field_with_name(&col.logical_name)
+                        .is_ok_and(|field| {
+                            matches!(field.data_type(), ArrowDataType::Timestamp(_, Some(_)))
+                        })
+                })
+                .map(|col| col.physical_name)
+                .collect();
+            if ltz_physical_names.is_empty() {
+                return false;
+            }
+            self.adds.iter().any(|add| {
+                ltz_physical_names.iter().any(|phys| {
+                    add.partition_values
+                        .get(phys)
+                        .and_then(Option::as_deref)
+                        .is_some_and(
+                            crate::conversion::scalar::is_zoneless_timestamp_partition_value,
+                        )
+                })
             })
         })
     }
 
     pub fn files_batch_with_timezone(
         &self,
-        session_tz: &SparkTimeZone,
+        session_tz: SparkTimeZone,
     ) -> DeltaResult<Cow<'_, RecordBatch>> {
         let base = self.files_batch()?;
-        if *session_tz == SparkTimeZone::FixedOffset(0)
+        if session_tz.is_fixed_zero_offset()
             || base.num_rows() == 0
-            || !self.has_ltz_timestamp_partition_column()
+            || !self.has_zoneless_ltz_partition_values()
         {
             return Ok(Cow::Borrowed(base));
         }
@@ -1232,13 +1263,14 @@ fn map_read_protocol_error(err: TransactionError) -> DeltaTableError {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashMap};
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
     use datafusion::common::ScalarValue;
     use datafusion::common::stats::Precision;
     use object_store::ObjectStore;
     use object_store::memory::InMemory;
     use once_cell::sync::OnceCell;
+    use sail_common::datetime::timezone::SparkTimeZone;
     use url::Url;
 
     use super::DeltaSnapshot;
@@ -1310,6 +1342,7 @@ mod tests {
             ),
             commit_timestamps: Arc::new(BTreeMap::new()),
             files_batch: OnceCell::new(),
+            has_zoneless_ltz_partition_values: OnceLock::new(),
             version_checksum: OnceCell::new(),
             files_loaded: true,
             authoritative_header: true,
@@ -1595,25 +1628,14 @@ mod tests {
         );
 
         let statistics = snapshot
-            .datafusion_table_statistics_for_adds(&snapshot.adds()[1..])
+            .datafusion_table_statistics_for_adds(
+                &snapshot.adds()[1..],
+                SparkTimeZone::FixedOffset(0),
+            )
             .unwrap();
 
         assert_eq!(statistics.num_rows, Precision::Exact(3));
         assert_eq!(statistics.total_byte_size, Precision::Inexact(10));
-    }
-
-    impl DeltaSnapshot {
-        fn grouped_count_metadata(
-            &self,
-            group_columns: &[String],
-            max_metadata_groups: usize,
-        ) -> Option<super::metadata_aggregate::GroupedCountMetadata> {
-            self.grouped_count_metadata_with_timezone(
-                group_columns,
-                max_metadata_groups,
-                &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
-            )
-        }
     }
 
     #[test]
@@ -1670,7 +1692,7 @@ mod tests {
         );
 
         let metadata = snapshot
-            .grouped_count_metadata(&["provider".to_string()], 10)
+            .grouped_count_metadata(&["provider".to_string()], 10, SparkTimeZone::FixedOffset(0))
             .unwrap();
 
         assert_eq!(metadata.metadata_file_count, 4);
@@ -1687,7 +1709,9 @@ mod tests {
         assert_eq!(metadata.rows[1].group_values, vec![ScalarValue::Utf8(None)]);
         assert_eq!(metadata.rows[1].count, 4);
 
-        let count = snapshot.grouped_count_metadata(&[], 1).unwrap();
+        let count = snapshot
+            .grouped_count_metadata(&[], 1, SparkTimeZone::FixedOffset(0))
+            .unwrap();
         assert_eq!(count.rows[0].count, 27);
         assert!(count.rows[0].group_values.is_empty());
         assert!(count.residual_file_indices.is_empty());
@@ -1730,7 +1754,7 @@ mod tests {
         );
 
         let metadata = snapshot
-            .grouped_count_metadata(&["provider".to_string()], 10)
+            .grouped_count_metadata(&["provider".to_string()], 10, SparkTimeZone::FixedOffset(0))
             .unwrap();
 
         assert_eq!(metadata.residual_file_indices, Vec::<usize>::new());
@@ -2244,15 +2268,16 @@ mod tests {
 
         // ExactChecksum-only snapshots are never treated as authoritative for DataFusion
         // statistics.
-        assert!(header_snapshot.datafusion_table_statistics().is_none());
+        let utc = SparkTimeZone::FixedOffset(0);
+        assert!(header_snapshot.datafusion_table_statistics(utc).is_none());
         assert!(
             header_snapshot
-                .datafusion_table_statistics_from_checksum(&crc_with_files)
+                .datafusion_table_statistics_from_checksum(&crc_with_files, utc)
                 .is_none()
         );
         assert!(
             header_snapshot
-                .datafusion_table_statistics_from_checksum(&empty_crc)
+                .datafusion_table_statistics_from_checksum(&empty_crc, utc)
                 .is_none()
         );
 
@@ -2265,7 +2290,7 @@ mod tests {
         assert!(authoritative.has_authoritative_header());
         assert!(authoritative.version_checksum().is_none());
         assert!(authoritative.validated_version_checksum().is_none());
-        assert!(authoritative.datafusion_table_statistics().is_none());
+        assert!(authoritative.datafusion_table_statistics(utc).is_none());
         let loaded = authoritative
             .load_validated_checksum(log_store.as_ref())
             .await;
@@ -2274,20 +2299,20 @@ mod tests {
         assert_eq!(authoritative.num_files_if_known(), Some(2));
 
         // Non-empty CRC without allFiles reports byte size without fabricating row counts.
-        let crc_stats = authoritative.datafusion_table_statistics().unwrap();
+        let crc_stats = authoritative.datafusion_table_statistics(utc).unwrap();
         assert_eq!(crc_stats.num_rows, Precision::Absent);
         assert_eq!(crc_stats.total_byte_size, Precision::Inexact(20));
 
         // CRC with allFiles (Delta-Spark format) provides a logical row estimate.
         let all_files_stats = authoritative
-            .datafusion_table_statistics_from_checksum(&crc_with_files)
+            .datafusion_table_statistics_from_checksum(&crc_with_files, utc)
             .unwrap();
         assert_eq!(all_files_stats.num_rows, Precision::Inexact(13));
         assert_eq!(all_files_stats.total_byte_size, Precision::Inexact(20));
 
         // Matching headers alone cannot prove that a table is empty.
         let empty_stats = authoritative
-            .datafusion_table_statistics_from_checksum(&empty_crc)
+            .datafusion_table_statistics_from_checksum(&empty_crc, utc)
             .unwrap();
         assert_eq!(empty_stats.num_rows, Precision::Inexact(0));
         assert_eq!(empty_stats.total_byte_size, Precision::Inexact(0));
@@ -2321,10 +2346,10 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert!(fast_stale.datafusion_table_statistics().is_none());
+        assert!(fast_stale.datafusion_table_statistics(utc).is_none());
         assert!(
             fast_stale
-                .datafusion_table_statistics_from_checksum(&stale_empty_crc)
+                .datafusion_table_statistics_from_checksum(&stale_empty_crc, utc)
                 .is_none()
         );
 
@@ -2340,7 +2365,11 @@ mod tests {
                 .is_none()
         );
         assert!(authoritative_stale.validated_version_checksum().is_none());
-        assert!(authoritative_stale.datafusion_table_statistics().is_none());
+        assert!(
+            authoritative_stale
+                .datafusion_table_statistics(utc)
+                .is_none()
+        );
         assert_eq!(authoritative_stale.num_files_if_known(), None);
 
         // A genuinely empty table still provides estimates on a header-only load.
@@ -2377,7 +2406,9 @@ mod tests {
                 .await
                 .is_some()
         );
-        let authoritative_empty_stats = authoritative_empty.datafusion_table_statistics().unwrap();
+        let authoritative_empty_stats = authoritative_empty
+            .datafusion_table_statistics(utc)
+            .unwrap();
         assert_eq!(authoritative_empty_stats.num_rows, Precision::Inexact(0));
         assert_eq!(
             authoritative_empty_stats.total_byte_size,

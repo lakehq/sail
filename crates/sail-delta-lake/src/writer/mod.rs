@@ -36,7 +36,6 @@ use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
 use partitioning::partition_ranges;
 use rand::distr::{Alphanumeric, SampleString};
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::hive_partition::escape_path_name;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
 use stats::{FloatStatBounds, StatsSelection, create_add_with_float_bounds};
@@ -57,11 +56,11 @@ use crate::spec::{
 
 /// Trait for creating hive partition paths from partition values
 pub trait PartitionsExt {
-    fn hive_partition_segments_with_timezone(&self, session_tz: &SparkTimeZone) -> Vec<String>;
+    fn hive_partition_segments(&self) -> Vec<String>;
 }
 
 impl PartitionsExt for IndexMap<String, ScalarValue> {
-    fn hive_partition_segments_with_timezone(&self, session_tz: &SparkTimeZone) -> Vec<String> {
+    fn hive_partition_segments(&self) -> Vec<String> {
         if self.is_empty() {
             return vec![];
         }
@@ -69,7 +68,7 @@ impl PartitionsExt for IndexMap<String, ScalarValue> {
         self.iter()
             .map(|(k, v)| {
                 let key_str = escape_path_name(k);
-                let value_str = v.serialize_encoded_with_timezone(session_tz);
+                let value_str = v.serialize_encoded();
                 format!("{key_str}={value_str}")
             })
             .collect()
@@ -165,8 +164,6 @@ pub struct WriterConfig {
     pub stats_excluded_columns: HashSet<String>,
     /// Variant shredding behavior for data files written by this writer.
     pub variant_shredding: VariantShreddingConfig,
-    /// Session timezone used to format physical Hive directory segments for TIMESTAMP_LTZ partitions.
-    pub session_timezone: SparkTimeZone,
 }
 
 impl WriterConfig {
@@ -206,7 +203,6 @@ impl WriterConfig {
             selected_stats_columns: None,
             stats_excluded_columns,
             variant_shredding,
-            session_timezone: SparkTimeZone::FixedOffset(0),
         }
     }
 
@@ -257,11 +253,6 @@ impl WriterConfig {
 
     pub fn with_materialized_partition_columns(mut self, enabled: bool) -> Self {
         self.materialize_partition_columns = enabled;
-        self
-    }
-
-    pub fn with_session_timezone(mut self, session_timezone: SparkTimeZone) -> Self {
-        self.session_timezone = session_timezone;
         self
     }
 }
@@ -465,7 +456,6 @@ impl DeltaWriter {
             self.config.max_records_per_file,
             self.config.write_batch_size,
             self.config.variant_shredding.clone(),
-            &self.config.session_timezone,
         );
 
         let mut writer = PartitionWriter::try_with_config(
@@ -531,10 +521,9 @@ impl PartitionWriterConfig {
         max_records_per_file: Option<NonZeroU64>,
         write_batch_size: usize,
         variant_shredding: VariantShreddingConfig,
-        session_timezone: &SparkTimeZone,
     ) -> Self {
         let partition_segments = if layout.random_prefix.length == 0 {
-            partition_values.hive_partition_segments_with_timezone(session_timezone)
+            partition_values.hive_partition_segments()
         } else {
             vec![]
         };

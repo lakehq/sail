@@ -229,7 +229,7 @@ pub(crate) async fn plan(
     let session_tz = sail_common_datafusion::session::time_zone::session_spark_time_zone(
         session.config_options(),
     );
-    let candidates = select_files_with_timezone(&snapshot, filter.as_ref(), &session_tz)?;
+    let candidates = select_files(&snapshot, filter.as_ref(), session_tz)?;
     let considered = candidates.len();
     let candidates = if let Some(drop) = &drop {
         let candidates = drop
@@ -365,10 +365,10 @@ pub(crate) async fn plan(
                 };
                 if value.as_deref() == Some("") {
                     let field = snapshot.schema().field_with_name(&column.logical_name)?;
-                    if crate::conversion::parse_optional_partition_value_with_timezone(
+                    if crate::conversion::parse_optional_partition_value(
                         value.as_deref(),
                         field.data_type(),
-                        &session_tz,
+                        session_tz,
                     )?
                     .is_null()
                     {
@@ -416,6 +416,7 @@ pub(crate) async fn plan(
                         if crate::conversion::parse_optional_partition_value(
                             value.as_deref(),
                             field.data_type(),
+                            session_tz,
                         )?
                         .is_null()
                         {
@@ -935,10 +936,10 @@ fn positive_size(options: &BTreeMap<String, String>, key: &str, default: i64) ->
     Ok(size)
 }
 
-fn select_files_with_timezone(
+fn select_files(
     snapshot: &DeltaSnapshot,
     filter: Option<&DeltaMaintenancePredicate>,
-    session_tz: &sail_common::datetime::timezone::SparkTimeZone,
+    session_tz: sail_common::datetime::timezone::SparkTimeZone,
 ) -> Result<Vec<Add>> {
     let Some(filter) = filter else {
         return Ok(snapshot.adds().to_vec());
@@ -958,7 +959,7 @@ fn select_files_with_timezone(
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    let batch = partition_values_batch_with_timezone(snapshot, &filter.schema, session_tz)?;
+    let batch = partition_values_batch(snapshot, &filter.schema, session_tz)?;
     let expr = reassign_expr_columns(filter.expr.clone(), &batch.schema())?;
     let values = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
     let mask = values
@@ -974,10 +975,10 @@ fn select_files_with_timezone(
         .collect())
 }
 
-fn partition_values_batch_with_timezone(
+fn partition_values_batch(
     snapshot: &DeltaSnapshot,
     schema: &Schema,
-    session_tz: &sail_common::datetime::timezone::SparkTimeZone,
+    session_tz: sail_common::datetime::timezone::SparkTimeZone,
 ) -> Result<RecordBatch> {
     let schema = Arc::new(Schema::new(
         schema
@@ -1002,7 +1003,7 @@ fn partition_values_batch_with_timezone(
             .adds()
             .iter()
             .map(|add| {
-                crate::conversion::parse_optional_partition_value_with_timezone(
+                crate::conversion::parse_optional_partition_value(
                     add.partition_values
                         .get(physical)
                         .and_then(Option::as_deref),
@@ -1125,31 +1126,13 @@ mod tests {
         .await?)
     }
 
-    fn select_files(
-        snapshot: &DeltaSnapshot,
-        filter: Option<&DeltaMaintenancePredicate>,
-    ) -> Result<Vec<Add>> {
-        select_files_with_timezone(
-            snapshot,
-            filter,
-            &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
-        )
-    }
-
-    fn partition_values_batch(snapshot: &DeltaSnapshot, schema: &Schema) -> Result<RecordBatch> {
-        partition_values_batch_with_timezone(
-            snapshot,
-            schema,
-            &sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
-        )
-    }
-
     #[tokio::test]
     async fn predicate_batch_allocates_only_partition_columns() -> Result<()> {
+        let utc = sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0);
         let mut memory = None;
         for data_columns in [1, 32] {
             let snapshot = predicate_snapshot(data_columns, true, 2).await?;
-            let batch = partition_values_batch(&snapshot, snapshot.schema())?;
+            let batch = partition_values_batch(&snapshot, snapshot.schema(), utc)?;
             assert_eq!(batch.num_rows(), 2);
             assert_eq!(batch.num_columns(), 2);
             assert_eq!(batch.schema().field(0).name(), "p");
@@ -1188,7 +1171,7 @@ mod tests {
                     lit(1_i64),
                 )),
             };
-            let selected = select_files(&snapshot, Some(&filter))?;
+            let selected = select_files(&snapshot, Some(&filter), utc)?;
             assert_eq!(selected.len(), 1);
             assert_eq!(selected[0].path, "0.parquet");
         }
@@ -1197,9 +1180,10 @@ mod tests {
 
     #[tokio::test]
     async fn predicate_batch_preserves_zero_column_row_count() -> Result<()> {
+        let utc = sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0);
         for num_files in [0, 2] {
             let snapshot = predicate_snapshot(1, false, num_files).await?;
-            let batch = partition_values_batch(&snapshot, snapshot.schema())?;
+            let batch = partition_values_batch(&snapshot, snapshot.schema(), utc)?;
             assert_eq!(batch.num_columns(), 0);
             assert_eq!(batch.num_rows(), num_files);
             assert_eq!(batch.get_array_memory_size(), 0);
@@ -1208,7 +1192,7 @@ mod tests {
                     schema: Arc::new(snapshot.schema().clone()),
                     expr: lit(ScalarValue::Boolean(value)),
                 };
-                assert_eq!(select_files(&snapshot, Some(&filter))?.len(), expected);
+                assert_eq!(select_files(&snapshot, Some(&filter), utc)?.len(), expected);
             }
         }
         Ok(())
@@ -1216,6 +1200,7 @@ mod tests {
 
     #[tokio::test]
     async fn predicate_projection_preserves_validation() -> Result<()> {
+        let utc = sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0);
         let snapshot = predicate_snapshot(1, true, 2).await?;
         let mut filter = DeltaMaintenancePredicate {
             schema: Arc::new(snapshot.schema().clone()),
@@ -1226,7 +1211,7 @@ mod tests {
             )),
         };
         assert!(
-            matches!(select_files(&snapshot, Some(&filter)), Err(DataFusionError::Plan(message))
+            matches!(select_files(&snapshot, Some(&filter), utc), Err(DataFusionError::Plan(message))
             if message == "OPTIMIZE predicates may reference only partition columns")
         );
         filter.expr = lit(true);
@@ -1234,7 +1219,7 @@ mod tests {
         fields[0] = Arc::new(fields[0].as_ref().clone().with_nullable(true));
         filter.schema = Arc::new(Schema::new(fields));
         assert!(
-            matches!(select_files(&snapshot, Some(&filter)), Err(DataFusionError::Plan(message))
+            matches!(select_files(&snapshot, Some(&filter), utc), Err(DataFusionError::Plan(message))
             if message == "OPTIMIZE table schema changed after predicate planning")
         );
         Ok(())

@@ -13,7 +13,7 @@ use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::display::DefaultCatalogDisplay;
 use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::session::plan::PlanService;
-use sail_common_datafusion::session::time_zone::set_spark_session_time_zone_and_ansi_mode;
+use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
 use sail_plan::catalog::SparkCatalogObjectDisplay;
 use sail_plan::formatter::SparkPlanFormatter;
 use sail_session::session_factory::{
@@ -71,11 +71,9 @@ impl ServerSessionMutator for SparkSessionMutator {
             .plan_config()
             .map_err(|e| internal_datafusion_err!("{e}"))?;
         let mut config = config;
-        set_spark_session_time_zone_and_ansi_mode(
-            config.options_mut(),
-            &plan_config.session_timezone,
-            plan_config.ansi_mode,
-        )?;
+        let options = config.options_mut();
+        options.execution.enable_ansi_mode = plan_config.ansi_mode;
+        set_spark_session_time_zone(options, &plan_config.session_timezone)?;
         Ok(config
             .with_extension(Arc::new(plan_service))
             .with_extension(spark)

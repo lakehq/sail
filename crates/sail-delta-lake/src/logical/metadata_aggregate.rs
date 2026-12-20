@@ -213,7 +213,7 @@ fn rewrite_exact_ungrouped_aggregate(
     let session_tz = sail_common_datafusion::session::time_zone::session_spark_time_zone(
         session.config_options(),
     );
-    let Ok(files) = source.snapshot().files_batch_with_timezone(&session_tz) else {
+    let Ok(files) = source.snapshot().files_batch_with_timezone(session_tz) else {
         return Ok(None);
     };
     let selected = if indices.len() == files.num_rows() {
@@ -296,21 +296,21 @@ fn rewrite_metadata_grouping(
             session.config_options(),
         );
         let metadata = if indices.len() == source.snapshot().adds().len() {
-            source.snapshot().grouped_count_metadata_with_timezone(
+            source.snapshot().grouped_count_metadata(
                 &group_columns,
                 MAX_METADATA_GROUPS,
-                &session_tz,
+                session_tz,
             )
         } else {
             let adds = indices
                 .iter()
                 .map(|&index| source.snapshot().adds()[index].clone())
                 .collect::<Vec<_>>();
-            source.snapshot().summarize_metadata_files_with_timezone(
+            source.snapshot().summarize_metadata_files(
                 &adds,
                 &group_columns,
                 MAX_METADATA_GROUPS,
-                &session_tz,
+                session_tz,
             )
         };
         let Some(metadata) = metadata else {

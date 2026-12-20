@@ -15,11 +15,7 @@ pub fn monotonic_timestamp_ms() -> i64 {
 }
 
 fn next_monotonic_timestamp(now: i64, last: i64) -> i64 {
-    if now > last {
-        now
-    } else {
-        last.saturating_add(1)
-    }
+    if now > last { now } else { last + 1 }
 }
 
 #[cfg(test)]

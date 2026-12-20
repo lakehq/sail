@@ -1257,8 +1257,7 @@ pub(crate) async fn commit_empty_replacement(
                             "Failed to resolve Iceberg type for column '{name}'"
                         ))
                     })?;
-                let literal =
-                    Literal::try_from_str_with_timezone(default, field_type, &session_tz)
+                let literal = Literal::try_from_str(default, field_type, &session_tz)
                     .map_err(|error| {
                         DataFusionError::Plan(format!(
                             "Failed to convert default value to Iceberg literal for column '{name}': {error}"

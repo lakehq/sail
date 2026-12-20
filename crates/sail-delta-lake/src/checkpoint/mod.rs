@@ -24,7 +24,6 @@ use parquet::arrow::arrow_reader::{
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::{AsyncArrowWriter, ProjectionMask};
 use parquet::file::properties::WriterProperties;
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
 use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use serde_json::Deserializer as JsonDeserializer;
@@ -216,7 +215,6 @@ impl ReconciledCheckpointState {
     fn into_checkpoint_batch_iter(
         self,
         batch_size: usize,
-        session_timezone: SparkTimeZone,
     ) -> DeltaResult<(CheckpointBatchIter, i64)> {
         let protocol = self.protocol.ok_or_else(|| {
             DeltaTableError::generic("Cannot create checkpoint without protocol action")
@@ -232,12 +230,8 @@ impl ReconciledCheckpointState {
 
         let add_count = i64::try_from(self.adds.len())
             .map_err(|_| DeltaTableError::generic("add action count overflow"))?;
-        let augment = AddAugmentationConfig::from_table_state(
-            &protocol,
-            &metadata,
-            &self.domain_metadata,
-            session_timezone,
-        )?;
+        let augment =
+            AddAugmentationConfig::from_table_state(&protocol, &metadata, &self.domain_metadata)?;
 
         Ok((
             CheckpointBatchIter {
@@ -535,19 +529,13 @@ fn ensure_schema_supported_for_parquet(batch: &RecordBatch) -> DeltaResult<()> {
 struct CheckpointManager<'a> {
     log_store: &'a dyn LogStore,
     operation_id: Uuid,
-    session_timezone: SparkTimeZone,
 }
 
 impl<'a> CheckpointManager<'a> {
-    fn new(
-        log_store: &'a dyn LogStore,
-        operation_id: Uuid,
-        session_timezone: SparkTimeZone,
-    ) -> Self {
+    fn new(log_store: &'a dyn LogStore, operation_id: Uuid) -> Self {
         Self {
             log_store,
             operation_id,
-            session_timezone,
         }
     }
 
@@ -625,13 +613,7 @@ impl<'a> CheckpointManager<'a> {
         store: Arc<dyn ObjectStore>,
     ) -> DeltaResult<()> {
         let (file_meta, checkpoint_row_count, checkpoint_add_count) =
-            write_classic_checkpoint_file_with_timezone(
-                version,
-                state,
-                store.clone(),
-                self.session_timezone,
-            )
-            .await?;
+            write_classic_checkpoint_file(version, state, store.clone()).await?;
         let last_checkpoint_path = last_checkpoint_path();
         let hint = LastCheckpointHint {
             version,
@@ -664,12 +646,8 @@ impl<'a> CheckpointManager<'a> {
         let metadata = state.metadata.ok_or_else(|| {
             DeltaTableError::generic("Cannot create checkpoint without metadata action")
         })?;
-        let sidecar_augment = AddAugmentationConfig::from_table_state(
-            &protocol,
-            &metadata,
-            &state.domain_metadata,
-            self.session_timezone,
-        )?;
+        let sidecar_augment =
+            AddAugmentationConfig::from_table_state(&protocol, &metadata, &state.domain_metadata)?;
 
         // Step 1: Write add/remove actions into a sidecar file using batched writes.
         const SIDECAR_WRITE_BATCH_SIZE: usize = 16_384;
@@ -808,30 +786,14 @@ impl<'a> CheckpointManager<'a> {
     }
 }
 
-#[cfg(test)]
 pub(crate) async fn write_classic_checkpoint_file(
     version: i64,
     state: ReconciledCheckpointState,
     store: Arc<dyn ObjectStore>,
 ) -> DeltaResult<(ObjectMeta, i64, i64)> {
-    write_classic_checkpoint_file_with_timezone(
-        version,
-        state,
-        store,
-        SparkTimeZone::FixedOffset(0),
-    )
-    .await
-}
-
-pub(crate) async fn write_classic_checkpoint_file_with_timezone(
-    version: i64,
-    state: ReconciledCheckpointState,
-    store: Arc<dyn ObjectStore>,
-    session_timezone: SparkTimeZone,
-) -> DeltaResult<(ObjectMeta, i64, i64)> {
     const CHECKPOINT_WRITE_BATCH_SIZE: usize = 16_384;
     let (checkpoint_batches, checkpoint_add_count) =
-        state.into_checkpoint_batch_iter(CHECKPOINT_WRITE_BATCH_SIZE, session_timezone)?;
+        state.into_checkpoint_batch_iter(CHECKPOINT_WRITE_BATCH_SIZE)?;
     let cp_path = checkpoint_path(version);
     let Some((file_meta, checkpoint_row_count)) =
         write_checkpoint_batches(store, cp_path, checkpoint_batches).await?
@@ -841,19 +803,17 @@ pub(crate) async fn write_classic_checkpoint_file_with_timezone(
     Ok((file_meta, checkpoint_row_count, checkpoint_add_count))
 }
 
-pub(crate) async fn write_classic_checkpoint_from_v2_checkpoint_with_timezone(
+pub(crate) async fn write_classic_checkpoint_from_v2_checkpoint(
     store: Arc<dyn ObjectStore>,
     version: i64,
     checkpoint_meta: ObjectMeta,
-    session_timezone: SparkTimeZone,
 ) -> DeltaResult<()> {
     let rows = read_checkpoint_rows_from_checkpoint_file(store.clone(), checkpoint_meta).await?;
     let mut state = ReconciledCheckpointState::default();
     for row in rows {
         state.apply_checkpoint_row(row)?;
     }
-    let _ = write_classic_checkpoint_file_with_timezone(version, state, store, session_timezone)
-        .await?;
+    let _ = write_classic_checkpoint_file(version, state, store).await?;
     Ok(())
 }
 
@@ -1468,30 +1428,13 @@ fn build_replay_sequence<'a>(
     sequence
 }
 
-/// Creates a checkpoint for the given table version using UTC for legacy timezone-less partition values.
-#[cfg(test)]
+/// Creates a checkpoint for the given table version.
 pub(crate) async fn create_checkpoint_for(
     version: i64,
     log_store: &dyn LogStore,
     operation_id: Uuid,
 ) -> DeltaResult<()> {
-    create_checkpoint_for_with_timezone(
-        version,
-        log_store,
-        operation_id,
-        SparkTimeZone::FixedOffset(0),
-    )
-    .await
-}
-
-/// Creates a checkpoint for the given table version using the session timezone.
-pub(crate) async fn create_checkpoint_for_with_timezone(
-    version: i64,
-    log_store: &dyn LogStore,
-    operation_id: Uuid,
-    session_timezone: SparkTimeZone,
-) -> DeltaResult<()> {
-    CheckpointManager::new(log_store, operation_id, session_timezone)
+    CheckpointManager::new(log_store, operation_id)
         .create_checkpoint(version)
         .await
 }
@@ -1655,7 +1598,6 @@ mod tests {
     use object_store::path::Path;
     use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
     use parquet::arrow::AsyncArrowWriter;
-    use sail_common::datetime::timezone::SparkTimeZone;
     use url::Url;
     use uuid::Uuid;
 
@@ -1694,7 +1636,6 @@ mod tests {
             &Protocol::new(1, 2, None, None),
             &metadata,
             &HashMap::new(),
-            SparkTimeZone::FixedOffset(0),
         )?;
         encode_checkpoint_rows(rows, &augment)
     }
@@ -2379,13 +2320,9 @@ mod tests {
             )
             .await?;
 
-            CheckpointManager::new(
-                log_store.as_ref(),
-                Uuid::nil(),
-                SparkTimeZone::FixedOffset(0),
-            )
-            .create_checkpoint(0)
-            .await?;
+            CheckpointManager::new(log_store.as_ref(), Uuid::nil())
+                .create_checkpoint(0)
+                .await?;
 
             store
                 .head(&Path::from(
@@ -2941,13 +2878,9 @@ mod tests {
             default_row_commit_version: None,
         }));
 
-        CheckpointManager::new(
-            log_store.as_ref(),
-            Uuid::nil(),
-            SparkTimeZone::FixedOffset(0),
-        )
-        .write_v2_checkpoint(5, state, store.clone())
-        .await?;
+        CheckpointManager::new(log_store.as_ref(), Uuid::nil())
+            .write_v2_checkpoint(5, state, store.clone())
+            .await?;
 
         let hint_bytes = store.get(&last_checkpoint_path()).await?.bytes().await?;
         let hint: serde_json::Value = serde_json::from_slice(&hint_bytes)?;

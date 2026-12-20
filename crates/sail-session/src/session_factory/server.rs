@@ -251,6 +251,7 @@ impl ServerSessionFactory {
             .execution
             .use_row_number_estimates_to_optimize_partitioning;
         execution.listing_table_ignore_subdirectory = false;
+        execution.enable_ansi_mode = true;
         Ok(())
     }
 

@@ -182,30 +182,50 @@ def test_sail_non_spark_arrow_temporal_types_wire_normalization(spark, tmp_path:
             }
         )
         src = _write_arrow(tmp_path / "m2_arrow_src", table)
-        df = spark.read.format("arrow").load(str(src)).orderBy("id")
+        base_df = spark.read.format("arrow").load(str(src))
+        # Uncast nanosecond timestamps are rejected at Spark Connect schema conversion rather than silently truncated.
+        with pytest.raises(Exception, match="Nanosecond"):
+            _ = base_df.select("ts_ns").schema
+        with pytest.raises(Exception, match="Nanosecond"):
+            _ = base_df.select("ntz_ns").schema
+
+        df = base_df.select(
+            "id",
+            "ts_s",
+            "ts_ms",
+            F.col("ts_ns").cast("timestamp").alias("ts_ns_cast"),
+            F.col("ntz_ns").cast("timestamp_ntz").alias("ntz_ns_cast"),
+            "d64",
+            "dur_s",
+            "dur_ns",
+            "f16",
+            "dict_ts",
+            "ree_d64",
+        ).orderBy("id")
         raw_table = _raw_wire_table(df)
-        assert str(raw_table.schema.field("ts_s").type) == "timestamp[us, tz=America/Los_Angeles]"
-        assert str(raw_table.schema.field("ts_ns").type) == "timestamp[us, tz=America/Los_Angeles]"
-        assert str(raw_table.schema.field("ntz_ns").type) == "timestamp[us]"
+        assert str(raw_table.schema.field("ts_s").type) == "timestamp[us, tz=UTC]"
+        assert str(raw_table.schema.field("ts_ns_cast").type) == "timestamp[us, tz=UTC]"
+        assert str(raw_table.schema.field("ntz_ns_cast").type) == "timestamp[us]"
         assert str(raw_table.schema.field("d64").type) == "date32[day]"
         assert str(raw_table.schema.field("dur_s").type) == "duration[us]"
         assert str(raw_table.schema.field("dur_ns").type) == "duration[us]"
         assert str(raw_table.schema.field("f16").type) == "float"
-        assert str(raw_table.schema.field("dict_ts").type) == "timestamp[us, tz=America/Los_Angeles]"
+        assert str(raw_table.schema.field("dict_ts").type) == "timestamp[us, tz=UTC]"
         assert str(raw_table.schema.field("ree_d64").type) == "date32[day]"
-        # Euclidean div_euclid pre-1970: -1 ns -> -1 us (1969-12-31 23:59:59.999999), -1 ms Date64 -> 1969-12-31 (-1 day)
-        assert raw_table.column("ts_ns").cast(pa.int64()).to_pylist() == [-1, 1]
-        assert raw_table.column("ntz_ns").cast(pa.int64()).to_pylist() == [-1, 1]
+        # Euclidean div_euclid pre-1970 for epoch instants (-1 ns -> -1 us, -1 ms Date64 -> -1 day);
+        # signed Duration(Nanosecond) truncates toward zero (-1 ns -> 0 us, 1500 ns -> 1 us).
+        assert raw_table.column("ts_ns_cast").cast(pa.int64()).to_pylist() == [-1, 1]
+        assert raw_table.column("ntz_ns_cast").cast(pa.int64()).to_pylist() == [-1, 1]
         assert raw_table.column("d64").cast(pa.int32()).to_pylist() == [-1, 1]
         assert raw_table.column("dur_s").cast(pa.int64()).to_pylist() == [-1_000_000, 2_000_000]
-        assert raw_table.column("dur_ns").cast(pa.int64()).to_pylist() == [-1, 1]
+        assert raw_table.column("dur_ns").cast(pa.int64()).to_pylist() == [0, 1]
         assert raw_table.column("dict_ts").cast(pa.int64()).to_pylist() == [-1_000_000, 0]
         assert raw_table.column("ree_d64").cast(pa.int32()).to_pylist() == [-1, 1]
         if hasattr(df, "toArrow"):
             out = df.toArrow()
             assert str(out.schema.field("ts_s").type) == "timestamp[us, tz=UTC]"
-            assert str(out.schema.field("ts_ns").type) == "timestamp[us, tz=UTC]"
-            assert out.column("ts_ns").cast(pa.int64()).to_pylist() == [-1, 1]
+            assert str(out.schema.field("ts_ns_cast").type) == "timestamp[us, tz=UTC]"
+            assert out.column("ts_ns_cast").cast(pa.int64()).to_pylist() == [-1, 1]
     finally:
         spark.conf.set("spark.sql.session.timeZone", old_tz)
 

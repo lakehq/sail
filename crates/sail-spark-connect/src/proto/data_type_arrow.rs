@@ -199,9 +199,7 @@ impl TryFrom<adt::DataType> for DataType {
             adt::DataType::UInt64 | adt::DataType::Int64 => Kind::Long(sdt::Long::default()),
             adt::DataType::Float16 | adt::DataType::Float32 => Kind::Float(sdt::Float::default()),
             adt::DataType::Float64 => Kind::Double(sdt::Double::default()),
-            adt::DataType::Decimal32(precision, scale)
-            | adt::DataType::Decimal64(precision, scale)
-            | adt::DataType::Decimal128(precision, scale)
+            adt::DataType::Decimal128(precision, scale)
             | adt::DataType::Decimal256(precision, scale) => Kind::Decimal(sdt::Decimal {
                 scale: Some(scale as i32),
                 precision: Some(precision as i32),
@@ -215,19 +213,16 @@ impl TryFrom<adt::DataType> for DataType {
             }
             adt::DataType::Date32 | adt::DataType::Date64 => Kind::Date(sdt::Date::default()),
             adt::DataType::Timestamp(
-                adt::TimeUnit::Second
-                | adt::TimeUnit::Millisecond
-                | adt::TimeUnit::Microsecond
-                | adt::TimeUnit::Nanosecond,
+                adt::TimeUnit::Second | adt::TimeUnit::Millisecond | adt::TimeUnit::Microsecond,
                 None,
             ) => Kind::TimestampNtz(sdt::TimestampNtz::default()),
             adt::DataType::Timestamp(
-                adt::TimeUnit::Second
-                | adt::TimeUnit::Millisecond
-                | adt::TimeUnit::Microsecond
-                | adt::TimeUnit::Nanosecond,
+                adt::TimeUnit::Second | adt::TimeUnit::Millisecond | adt::TimeUnit::Microsecond,
                 Some(_),
             ) => Kind::Timestamp(sdt::Timestamp::default()),
+            adt::DataType::Timestamp(adt::TimeUnit::Nanosecond, _) => {
+                return Err(error(&data_type));
+            }
             adt::DataType::Time32(adt::TimeUnit::Second) => Kind::Time(sdt::Time {
                 precision: Some(0),
                 type_variation_reference: 0,
@@ -311,7 +306,9 @@ impl TryFrom<adt::DataType> for DataType {
                     .data_type
                     .ok_or_else(|| error(&data_type));
             }
-            adt::DataType::Union { .. } => return Err(error(&data_type)),
+            adt::DataType::Union { .. }
+            | adt::DataType::Decimal32(_, _)
+            | adt::DataType::Decimal64(_, _) => return Err(error(&data_type)),
         };
         Ok(DataType { kind: Some(kind) })
     }

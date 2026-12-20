@@ -200,17 +200,16 @@ impl Executor {
         stream: SendableRecordBatchStream,
         heartbeat_interval: Duration,
         mode: ExecutorMode,
-        outbound_tz: Arc<str>,
         runtime: RuntimeHandle,
     ) -> Self {
         let reattachable = metadata.reattachable;
         // Capture `initial_schema` before wire batch normalization so `Time32`/`Time64` precisions
-        // (`TIME(0|3|6|9)`) and Parquet nanosecond timestamp markers are preserved.
+        // (`TIME(0|3|6|9)`) are preserved.
         let initial_schema = matches!(mode, ExecutorMode::Query)
             .then(|| to_spark_schema(stream.schema()).map(Box::new));
         // Keep the batch stream and command completion on the compute runtime across reattachments.
         let output_stream = runtime.compute().spawn_stream(
-            Self::output_stream(stream, mode, reattachable, outbound_tz),
+            Self::output_stream(stream, mode, reattachable),
             SparkError::from,
         );
         let buffer = if metadata.reattachable {
@@ -250,7 +249,6 @@ impl Executor {
         mut stream: SendableRecordBatchStream,
         mode: ExecutorMode,
         reattachable: bool,
-        outbound_tz: Arc<str>,
     ) -> BoxStream<'static, SparkResult<Option<ExecutorOutput>>> {
         async_stream::try_stream! {
             let schema = stream.schema();
@@ -258,12 +256,12 @@ impl Executor {
                 ExecutorMode::Query => {
                     let mut empty = true;
                     while let Some(batch) = stream.next().await {
-                        let batch = to_arrow_batch(&batch?, &outbound_tz)?;
+                        let batch = to_arrow_batch(&batch?)?;
                         yield Some(ExecutorOutput::new(ExecutorBatch::ArrowBatch(batch)));
                         empty = false;
                     }
                     if empty {
-                        let batch = to_arrow_batch(&RecordBatch::new_empty(schema), &outbound_tz)?;
+                        let batch = to_arrow_batch(&RecordBatch::new_empty(schema))?;
                         yield Some(ExecutorOutput::new(ExecutorBatch::ArrowBatch(batch)));
                     }
                 }
@@ -449,13 +447,10 @@ impl Executor {
     }
 }
 
-pub(crate) fn to_arrow_batch(
-    batch: &RecordBatch,
-    outbound_tz: &Arc<str>,
-) -> SparkResult<ArrowBatch> {
+pub(crate) fn to_arrow_batch(batch: &RecordBatch) -> SparkResult<ArrowBatch> {
     let mut output = ArrowBatch::default();
     {
-        let wire_options = PySparkWireOptions::connect(Arc::clone(outbound_tz));
+        let wire_options = PySparkWireOptions::connect_utc();
         let wire_batch = pyspark_wire_record_batch(batch, &wire_options)?;
         let cursor = Cursor::new(&mut output.data);
         let schema = wire_batch.schema();
@@ -499,7 +494,6 @@ mod tests {
             Box::pin(input),
             Duration::from_millis(50),
             ExecutorMode::Query,
-            Arc::from("UTC"),
             RuntimeHandle::new(primary.handle().clone(), compute.handle().clone()),
         );
         let mut responses = executor.start()?;
@@ -544,7 +538,6 @@ mod tests {
                 Box::pin(input),
                 Duration::from_secs(5),
                 ExecutorMode::Query,
-                Arc::from("UTC"),
                 runtime.clone(),
             );
             let mut responses = executor.start()?;

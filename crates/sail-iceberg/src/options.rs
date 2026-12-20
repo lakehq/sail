@@ -2,10 +2,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use datafusion::arrow::datatypes::TimeUnit;
 use datafusion::catalog::Session;
 use datafusion::prelude::SessionConfig;
-use sail_common::datetime::calendar::civil_to_micros_i128;
-use sail_common::datetime::parse::parse_timestamp_string;
+use sail_common::datetime::parse::{
+    TimestampParseError, TimestampParseOptions, parse_iso_timestamp_ticks,
+};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::datasource::OptionLayer;
 use sail_common_datafusion::session::config::SessionConfigService;
@@ -108,41 +110,43 @@ pub(crate) fn session_snapshot_properties(
     Ok(properties)
 }
 
+/// Parses a Spark ISO timestamp string into `i64` ticks in `unit` using `default_tz` when
+/// `is_ltz` is `true` and no embedded timezone is present, rejecting time-only strings.
+pub(crate) fn parse_timestamp_ticks_with_timezone(
+    value: &str,
+    unit: TimeUnit,
+    is_ltz: bool,
+    default_tz: &SparkTimeZone,
+) -> Result<i64, String> {
+    let trimmed = value.trim_start_matches(|c: char| c <= ' ' || c == '\x7f');
+    if trimmed.starts_with('T') || trimmed.bytes().find(|b| !b.is_ascii_digit()) == Some(b':') {
+        return Err(format!("invalid timestamp: {value}"));
+    }
+    parse_iso_timestamp_ticks(
+        value,
+        unit,
+        is_ltz,
+        default_tz,
+        TimestampParseOptions {
+            allow_tz_for_ntz: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|err| match err {
+        TimestampParseError::InvalidSyntax => format!("invalid timestamp: {value}"),
+        TimestampParseError::InvalidTimeZone(tz) => format!("invalid timezone: {tz}"),
+        TimestampParseError::Overflow => "timestamp out of range".to_string(),
+    })
+}
+
 pub(crate) fn parse_timestamp_millis_with_timezone(
     value: &str,
     default_tz: &SparkTimeZone,
 ) -> Option<i64> {
-    let parsed = parse_timestamp_string(value)?;
-    if parsed.just_time {
-        return None;
-    }
-    let [
-        year,
-        raw_month,
-        raw_day,
-        raw_hour,
-        raw_minute,
-        raw_second,
-        raw_micros,
-        _,
-        _,
-    ] = parsed.segments;
-    let month = u8::try_from(raw_month).ok()?;
-    let day = u8::try_from(raw_day).ok()?;
-    let hour = u8::try_from(raw_hour).ok()?;
-    let minute = u8::try_from(raw_minute).ok()?;
-    let second = u8::try_from(raw_second).ok()?;
-    let micros = u32::try_from(raw_micros).ok()?;
-    let local_micros = civil_to_micros_i128(year, month, day, hour, minute, second, micros)?;
-    let zone = match parsed.timezone.as_deref().map(str::trim) {
-        Some(trimmed) if !trimmed.is_empty() => SparkTimeZone::parse_embedded(trimmed).ok()?,
-        _ => *default_tz,
-    };
-    let utc_micros = zone.local_to_utc_micros_i128(local_micros)?;
-    Some(utc_micros.div_euclid(1_000))
+    parse_timestamp_ticks_with_timezone(value, TimeUnit::Millisecond, true, default_tz).ok()
 }
 
-fn parse_timestamp_as_of_with_timezone(
+fn parse_timestamp_as_of(
     key: &str,
     value: &str,
     default_tz: &SparkTimeZone,
@@ -156,10 +160,6 @@ fn parse_timestamp_as_of_with_timezone(
                 "Invalid timestamp. Expected RFC3339 or 'yyyy-MM-dd HH:mm:ss.SSS'".to_string(),
             ),
         })
-}
-
-fn parse_timestamp_as_of(key: &str, value: &str) -> DataSourceResult<Option<i64>> {
-    parse_timestamp_as_of_with_timezone(key, value, &SparkTimeZone::FixedOffset(0))
 }
 
 pub mod r#gen {
@@ -184,27 +184,26 @@ impl r#gen::IcebergReadOptions {
     }
 
     pub(crate) fn resolve_option_layers_with_timezone(
-        mut options: Vec<OptionLayer>,
+        options: Vec<OptionLayer>,
         session_tz: &SparkTimeZone,
     ) -> DataSourceResult<Self> {
         validate_snapshot_selectors(&options)?;
-        for layer in &mut options {
-            if let OptionLayer::OptionList { items } = layer {
+        let mut partial = r#gen::IcebergReadPartialOptions::initialize();
+        for layer in options {
+            let mut timestamp_as_of = None;
+            if let OptionLayer::OptionList { items } = &layer {
                 for (key, value) in items {
-                    if (key.eq_ignore_ascii_case("timestamp_as_of")
-                        || key.eq_ignore_ascii_case("timestampAsOf"))
-                        && let Some(millis) =
-                            parse_timestamp_as_of_with_timezone(key, value, session_tz)?
+                    if key.eq_ignore_ascii_case("timestamp_as_of")
+                        || key.eq_ignore_ascii_case("timestampAsOf")
                     {
-                        *key = "as-of-timestamp".to_string();
-                        *value = millis.to_string();
+                        timestamp_as_of = Some(parse_timestamp_as_of(key, value, session_tz)?);
                     }
                 }
             }
-        }
-        let mut partial = r#gen::IcebergReadPartialOptions::initialize();
-        for layer in options {
             partial.merge(layer.build_partial_options()?);
+            if let Some(millis) = timestamp_as_of {
+                partial.timestamp_as_of = Some(millis);
+            }
         }
         partial.finalize()
     }

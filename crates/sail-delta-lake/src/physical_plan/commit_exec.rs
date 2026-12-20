@@ -604,10 +604,6 @@ impl ExecutionPlan for DeltaCommitExec {
         let output = self.output;
         let future = async move {
             let _elapsed_compute_timer = elapsed_compute.timer();
-            let session_timezone =
-                sail_common_datafusion::session::time_zone::session_spark_time_zone(
-                    context.session_config().options(),
-                );
             let storage_config = StorageConfig;
             let object_store = get_object_store_from_context(&context, &table_url)?;
 
@@ -984,20 +980,29 @@ impl ExecutionPlan for DeltaCommitExec {
                         Ok((column.physical_name, field.data_type().clone()))
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let session_tz =
+                    sail_common_datafusion::session::time_zone::session_spark_time_zone(
+                        context.session_config().options(),
+                    );
                 let partitions = final_actions
                     .iter()
                     .filter_map(|action| match action {
-                        CommitAction::Add(add) => {
-                            Some(extract_add_partition_key(add, &partition_fields))
-                        }
+                        CommitAction::Add(add) => Some(extract_add_partition_key(
+                            add,
+                            &partition_fields,
+                            session_tz,
+                        )),
                         _ => None,
                     })
                     .collect::<Result<std::collections::HashSet<_>>>()?;
                 let removed = snapshot.adds().iter().try_fold(
                     Vec::new(),
                     |mut removed, add| -> Result<_> {
-                        if partitions.contains(&extract_add_partition_key(add, &partition_fields)?)
-                        {
+                        if partitions.contains(&extract_add_partition_key(
+                            add,
+                            &partition_fields,
+                            session_tz,
+                        )?) {
                             removed.push(add.clone());
                         }
                         Ok(removed)
@@ -1015,7 +1020,10 @@ impl ExecutionPlan for DeltaCommitExec {
                     && !commit_context.reads_target_table
                     && !has_metadata_action
                 {
-                    explicit_read_scope = Some(CommitReadScope::PartitionKeys(partitions));
+                    explicit_read_scope = Some(CommitReadScope::PartitionKeys {
+                        keys: partitions,
+                        session_tz,
+                    });
                 }
             }
 
@@ -1107,8 +1115,7 @@ impl ExecutionPlan for DeltaCommitExec {
                             _ => {
                                 let bootstrap_commit = CommitBuilder::from(
                                     CommitProperties::default()
-                                        .with_user_metadata(user_metadata.clone())
-                                        .with_session_timezone(session_timezone),
+                                        .with_user_metadata(user_metadata.clone()),
                                 )
                                 .with_actions(bootstrap_actions)
                                 .build(None, log_store.clone(), operation)
@@ -1166,8 +1173,7 @@ impl ExecutionPlan for DeltaCommitExec {
                     CommitBuilder::from(
                         CommitProperties::default()
                             .with_operation_metrics(operation_metrics)
-                            .with_user_metadata(user_metadata)
-                            .with_session_timezone(session_timezone),
+                            .with_user_metadata(user_metadata),
                     )
                     .with_actions(final_actions)
                     .build(reference, log_store.clone(), operation)
@@ -1185,7 +1191,6 @@ impl ExecutionPlan for DeltaCommitExec {
                     let mut commit_properties = CommitProperties::default()
                         .with_operation_metrics(operation_metrics)
                         .with_user_metadata(user_metadata)
-                        .with_session_timezone(session_timezone)
                         .with_reads_target_table(commit_context.reads_target_table)
                         .with_read_scope(explicit_read_scope);
                     if identity_only_metadata_update {
@@ -1216,7 +1221,6 @@ impl ExecutionPlan for DeltaCommitExec {
                 let mut commit_properties = CommitProperties::default()
                     .with_operation_metrics(operation_metrics)
                     .with_user_metadata(user_metadata)
-                    .with_session_timezone(session_timezone)
                     .with_reads_target_table(commit_context.reads_target_table);
                 if identity_only_metadata_update {
                     commit_properties = commit_properties.with_tag(IDENTITY_COMMITINFO_TAG, "true");

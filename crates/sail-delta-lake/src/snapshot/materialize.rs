@@ -7,14 +7,14 @@ use datafusion::arrow::array::{
     Array, ArrayRef, MapArray, StringArray, StructArray, new_empty_array,
 };
 use datafusion::arrow::datatypes::{
-    Field, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+    DataType as ArrowDataType, Field, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::scalar::ScalarValue;
 use sail_common::datetime::timezone::SparkTimeZone;
 
 use super::DeltaSnapshot;
-use crate::conversion::parse_optional_partition_value_with_timezone;
+use crate::conversion::{ScalarConverter, parse_optional_partition_value};
 use crate::spec::fields::{
     FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_STATS, FIELD_NAME_STATS_PARSED,
 };
@@ -25,68 +25,100 @@ use crate::spec::{
 };
 
 impl DeltaSnapshot {
-    pub(crate) fn build_files_batch_from_adds(&self, adds: &[Add]) -> DeltaResult<RecordBatch> {
-        self.build_files_batch_from_adds_with_timezone(adds, &SparkTimeZone::FixedOffset(0))
-    }
-
-    pub(crate) fn build_files_batch_from_adds_with_timezone(
+    pub(crate) fn build_files_batch_from_adds(
         &self,
         adds: &[Add],
-        session_tz: &SparkTimeZone,
+        session_tz: SparkTimeZone,
     ) -> DeltaResult<RecordBatch> {
         let raw = encode_snapshot_add_rows(adds)?;
         parse_scan_row_columns(raw, self, session_tz)
     }
 
     pub(super) fn build_active_files_batch(&self) -> DeltaResult<RecordBatch> {
-        self.build_files_batch_from_adds(self.adds())
+        self.build_files_batch_from_adds(self.adds(), SparkTimeZone::FixedOffset(0))
     }
 
     pub(super) fn build_empty_files_batch(&self) -> DeltaResult<RecordBatch> {
-        self.build_files_batch_from_adds(&[])
+        self.build_files_batch_from_adds(&[], SparkTimeZone::FixedOffset(0))
     }
 
     pub(super) fn reparse_files_batch_partitions(
         &self,
         base: &RecordBatch,
-        session_tz: &SparkTimeZone,
+        session_tz: SparkTimeZone,
     ) -> DeltaResult<RecordBatch> {
-        let partition_columns = self.metadata().partition_columns();
-        if partition_columns.is_empty() {
-            return Ok(base.clone());
-        }
-        let table_schema = self.metadata().parse_schema()?;
-        let Some(partition_schema) = partition_struct_type(&table_schema, partition_columns)?
+        let Some(idx) = base
+            .schema()
+            .fields()
+            .iter()
+            .position(|f| f.name() == FIELD_NAME_PARTITION_VALUES_PARSED)
         else {
             return Ok(base.clone());
         };
-        let mode = self.effective_column_mapping_mode();
-        let partition_array = parse_partition_values_array_with_timezone(
-            base,
-            &partition_schema,
-            "partitionValues",
-            mode,
-            session_tz,
-        )?;
-        let mut fields = base.schema().fields().to_vec();
-        let mut columns = base.columns().to_vec();
-        if let Some(idx) = fields
+        let Some(existing_struct) = base
+            .columns()
+            .get(idx)
+            .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+        else {
+            return Ok(base.clone());
+        };
+        let ltz_indices: Vec<usize> = existing_struct
+            .fields()
             .iter()
-            .position(|f| f.name() == FIELD_NAME_PARTITION_VALUES_PARSED)
-            && let (Some(field_slot), Some(column_slot)) =
-                (fields.get_mut(idx), columns.get_mut(idx))
-        {
-            *field_slot = Arc::new(Field::new(
-                FIELD_NAME_PARTITION_VALUES_PARSED,
-                partition_array.data_type().to_owned(),
-                false,
-            ));
-            *column_slot = Arc::new(partition_array);
+            .enumerate()
+            .filter_map(|(i, f)| {
+                matches!(f.data_type(), ArrowDataType::Timestamp(_, Some(_))).then_some(i)
+            })
+            .collect();
+        if ltz_indices.is_empty() {
+            return Ok(base.clone());
         }
-        Ok(RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(fields)),
-            columns,
-        )?)
+        let partitions = map_array_from_path(base, "partitionValues")?;
+        let num_rows = partitions.len();
+        let mut raw_by_col: Vec<Vec<Option<String>>> =
+            vec![Vec::with_capacity(num_rows); ltz_indices.len()];
+        for row in 0..num_rows {
+            if partitions.is_null(row) {
+                for raw_col in &mut raw_by_col {
+                    raw_col.push(None);
+                }
+                continue;
+            }
+            let row_map = collect_partition_row(&partitions.value(row))?;
+            for (slot, &col_idx) in raw_by_col.iter_mut().zip(&ltz_indices) {
+                let value = existing_struct
+                    .fields()
+                    .get(col_idx)
+                    .and_then(|field| row_map.get(field.name()))
+                    .and_then(Clone::clone);
+                slot.push(value);
+            }
+        }
+        let mut new_children = existing_struct.columns().to_vec();
+        for (&col_idx, raw_values) in ltz_indices.iter().zip(&raw_by_col) {
+            let Some(field) = existing_struct.fields().get(col_idx) else {
+                continue;
+            };
+            let raw_refs: Vec<Option<&str>> = raw_values.iter().map(Option::as_deref).collect();
+            let reparsed =
+                ScalarConverter::string_values_to_array(&raw_refs, field.data_type(), session_tz)
+                    .map_err(|e| {
+                    DeltaTableError::generic(format!("partition value parse error: {e}"))
+                })?;
+            if let Some(child_slot) = new_children.get_mut(col_idx) {
+                *child_slot = reparsed;
+            }
+        }
+        let reparsed_struct = StructArray::try_new(
+            existing_struct.fields().clone(),
+            new_children,
+            existing_struct.nulls().cloned(),
+        )?;
+        let mut columns = base.columns().to_vec();
+        if let Some(column_slot) = columns.get_mut(idx) {
+            *column_slot = Arc::new(reparsed_struct);
+        }
+        Ok(RecordBatch::try_new(base.schema(), columns)?)
     }
 }
 
@@ -154,7 +186,7 @@ pub(crate) fn partition_struct_type(
 fn parse_scan_row_columns(
     raw: RecordBatch,
     snapshot: &DeltaSnapshot,
-    session_tz: &SparkTimeZone,
+    session_tz: SparkTimeZone,
 ) -> DeltaResult<RecordBatch> {
     let mut fields = raw.schema().fields().to_vec();
     let mut columns = raw.columns().to_vec();
@@ -199,7 +231,7 @@ fn parse_scan_row_columns(
     if let Some(table_schema) = table_schema.as_ref()
         && let Some(partition_schema) = partition_struct_type(table_schema, partition_columns)?
     {
-        let partition_array = parse_partition_values_array_with_timezone(
+        let partition_array = parse_partition_values_array(
             &raw,
             &partition_schema,
             "partitionValues",
@@ -220,28 +252,12 @@ fn parse_scan_row_columns(
     )?)
 }
 
-#[cfg(test)]
 pub(crate) fn parse_partition_values_array(
     batch: &RecordBatch,
     partition_schema: &StructType,
     path: &str,
     column_mapping_mode: ColumnMappingMode,
-) -> DeltaResult<StructArray> {
-    parse_partition_values_array_with_timezone(
-        batch,
-        partition_schema,
-        path,
-        column_mapping_mode,
-        &SparkTimeZone::FixedOffset(0),
-    )
-}
-
-pub(crate) fn parse_partition_values_array_with_timezone(
-    batch: &RecordBatch,
-    partition_schema: &StructType,
-    path: &str,
-    column_mapping_mode: ColumnMappingMode,
-    session_tz: &SparkTimeZone,
+    session_tz: SparkTimeZone,
 ) -> DeltaResult<StructArray> {
     let partitions = map_array_from_path(batch, path)?;
     let num_rows = partitions.len();
@@ -306,14 +322,9 @@ pub(crate) fn parse_partition_values_array_with_timezone(
             let scalar_values: Vec<ScalarValue> = raw_values
                 .iter()
                 .map(|value| {
-                    parse_optional_partition_value_with_timezone(
-                        value.as_deref(),
-                        arrow_dt,
-                        session_tz,
+                    parse_optional_partition_value(value.as_deref(), arrow_dt, session_tz).map_err(
+                        |e| DeltaTableError::generic(format!("partition value parse error: {e}")),
                     )
-                    .map_err(|e| {
-                        DeltaTableError::generic(format!("partition value parse error: {e}"))
-                    })
                 })
                 .collect::<DeltaResult<Vec<_>>>()?;
             let array = if scalar_values.is_empty() {
@@ -433,6 +444,7 @@ mod tests {
             &partition_schema,
             "partitionValues",
             ColumnMappingMode::Name,
+            sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
         )?;
         let source = parsed
             .column_by_name("col-source")

@@ -53,18 +53,11 @@ pub async fn build_delete_plan(
         .input_schema()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let partition_columns = snapshot_state.metadata().partition_columns().clone();
-    let table_df_schema = Arc::new(
-        table_schema
-            .clone()
-            .to_dfschema()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?,
-    );
-    let condition_expr =
-        sail_logical_plan::session_timestamp::coerce_and_simplify_with_session_timezone(
-            condition.expr.clone(),
-            &table_df_schema,
-            ctx.session(),
-        )?;
+    let table_df_schema = table_schema
+        .clone()
+        .to_dfschema()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let condition_expr = condition.expr.clone();
     // DELETE removes rows only when the predicate is true; false and null rows remain.
     let retention_condition = condition_expr.clone().is_not_true();
     let physical_retention_condition = ctx
@@ -303,18 +296,11 @@ pub async fn build_delete_plan_mor(
         .input_schema()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let partition_columns = snapshot_state.metadata().partition_columns().clone();
-    let table_df_schema = Arc::new(
-        table_schema
-            .clone()
-            .to_dfschema()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?,
-    );
-    let condition_expr =
-        sail_logical_plan::session_timestamp::coerce_and_simplify_with_session_timezone(
-            condition.expr.clone(),
-            &table_df_schema,
-            ctx.session(),
-        )?;
+    let table_df_schema = table_schema
+        .clone()
+        .to_dfschema()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let condition_expr = condition.expr.clone();
     let physical_condition = ctx
         .session()
         .create_physical_expr(condition_expr.clone(), &table_df_schema)?;

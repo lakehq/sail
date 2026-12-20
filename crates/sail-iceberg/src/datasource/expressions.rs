@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use datafusion::catalog::Session;
 use datafusion::common::{DFSchema, Result};
+use datafusion::logical_expr::simplify::SimplifyContextBuilder;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::PhysicalExpr;
 
 pub fn simplify_expr(
@@ -12,13 +14,11 @@ pub fn simplify_expr(
     df_schema: &DFSchema,
     expr: Expr,
 ) -> Result<Arc<dyn PhysicalExpr>> {
-    let df_schema_ref = Arc::new(df_schema.clone());
-    let simplified =
-        sail_logical_plan::session_timestamp::coerce_and_simplify_with_session_timezone(
-            expr,
-            &df_schema_ref,
-            session,
-        )?;
+    let simplify_context = SimplifyContextBuilder::default()
+        .with_schema(df_schema.clone().into())
+        .build();
+    let simplifier = ExprSimplifier::new(simplify_context).with_max_cycles(10);
+    let simplified = simplifier.simplify(expr)?;
     session.create_physical_expr(simplified, df_schema)
 }
 

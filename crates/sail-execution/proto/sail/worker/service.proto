@@ -113,8 +113,8 @@ message JobSession {
   optional string spark_time_zone = 3;
   // Non-Parquet DataFusion options whose defaults are set and that were unset on the driver.
   repeated string unset_options = 4;
-  // The Spark session ANSI mode captured alongside `spark_time_zone`, when set on the session.
-  optional bool spark_ansi_mode = 5;
+  // Driver-captured query execution start instant (UTC epoch microseconds), when set.
+  optional int64 query_start_utc_micros = 5;
 }
 
 message RunTaskBatchResponse {

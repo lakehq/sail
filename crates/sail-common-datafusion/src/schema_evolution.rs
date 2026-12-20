@@ -30,7 +30,7 @@ use datafusion::physical_plan::ColumnarValue;
 use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use parquet_variant_compute::{VariantArray, unshred_variant};
 
-use crate::array::record_batch::cast_array_recursively;
+use crate::array::transform::{cast_timestamp_relaxed_tz_euclid, cast_with_options_euclid};
 use crate::parquet_schema::{
     cast_parquet_integer, fixed_decimal_byte_width, fixed_decimal_bytes, is_parquet_integer_target,
     parquet_integer_cast_wraps, parquet_temporal_storage_cast, parquet_unscaled_integer,
@@ -2642,24 +2642,12 @@ fn cast_array_with_schema_evolution_inner(
     if matches!(
         cast_mode,
         SchemaEvolutionCastMode::RelaxedTimezone | SchemaEvolutionCastMode::Parquet
-    ) && let (DataType::Timestamp(source_unit, _), DataType::Timestamp(target_unit, _)) =
-        (source.data_type(), target_field.data_type())
-    {
+    ) && matches!(
+        (source.data_type(), target_field.data_type()),
+        (DataType::Timestamp(_, _), DataType::Timestamp(_, _))
+    ) {
         // Parquet timestamp readers preserve the stored epoch ticks across timezone families.
-        let source_without_timezone = DataType::Timestamp(*source_unit, None);
-        let source = cast_array_recursively(source, &source_without_timezone)?;
-        let target_without_timezone = DataType::Timestamp(*target_unit, None);
-        let scaled = if let Some(downscaled) =
-            crate::array::record_batch::downscale_temporal_or_duration_euclid(
-                &source,
-                &target_without_timezone,
-                cast_options.safe,
-            )? {
-            downscaled
-        } else {
-            cast_with_options(&source, &target_without_timezone, cast_options)?
-        };
-        return cast_array_recursively(&scaled, target_field.data_type());
+        return cast_timestamp_relaxed_tz_euclid(source, target_field.data_type(), cast_options);
     }
 
     let element_field = match source.data_type() {
@@ -2784,23 +2772,7 @@ fn cast_array_with_schema_evolution_inner(
             matching,
             cast_mode,
         ),
-        _ => {
-            if let Some(downscaled) =
-                crate::array::record_batch::downscale_temporal_or_duration_euclid(
-                    source,
-                    target_field.data_type(),
-                    cast_options.safe,
-                )?
-            {
-                Ok(downscaled)
-            } else {
-                Ok(cast_with_options(
-                    source,
-                    target_field.data_type(),
-                    cast_options,
-                )?)
-            }
-        }
+        _ => cast_with_options_euclid(source, target_field.data_type(), cast_options),
     }
 }
 

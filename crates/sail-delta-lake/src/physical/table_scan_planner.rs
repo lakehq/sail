@@ -45,15 +45,12 @@ impl ExtensionPlanner for DeltaPhysicalPlanner {
                 .predicate
                 .as_ref()
                 .map(|predicate| {
-                    let df_schema =
-                        datafusion_common::DFSchema::try_from(predicate.schema.clone())?;
                     Ok::<_, datafusion_common::DataFusionError>(
                         crate::procedure::DeltaMaintenancePredicate {
                             schema: predicate.schema.clone(),
-                            expr: crate::datasource::simplify_expr(
-                                session,
-                                &df_schema,
+                            expr: session.create_physical_expr(
                                 predicate.expr.clone(),
+                                &datafusion_common::DFSchema::try_from(predicate.schema.clone())?,
                             )?,
                         },
                     )
