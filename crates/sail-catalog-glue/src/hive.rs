@@ -655,6 +655,7 @@ fn validate_hive_options(options: CreateTableOptions) -> CatalogResult<Validated
         properties,
         is_external,
         is_write_precondition: _,
+        session_time_zone: _,
     } = options;
 
     // Extract just the column names for partitioning
@@ -872,6 +873,7 @@ mod tests {
             properties: vec![],
             is_external: true,
             is_write_precondition: false,
+            session_time_zone: None,
         };
         assert!(validate_hive_create_table_options(&base).is_err());
 

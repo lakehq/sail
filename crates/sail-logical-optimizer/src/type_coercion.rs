@@ -69,10 +69,12 @@ use datafusion_expr::{
     Union, ValueOrLambda, WindowFrame, WindowFrameBound, WindowFrameUnits, WriteOp, is_false,
     is_not_false, is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
 };
-use itertools::{Itertools as _, izip};
+use itertools::Itertools as _;
 use sail_common_datafusion::array::record_batch::normalize_field_timestamps_to_utc;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::metadata::coerce_nested_type;
+use sail_common_datafusion::metadata::{
+    SAIL_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, coerce_nested_type, coerced_type_field,
+};
 use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
     BinaryTypeCoercer, comparison_coercion_with_session_timezone, like_coercion, regex_coercion,
@@ -1424,7 +1426,16 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 )))
             }
             Expr::Cast(Cast { expr: inner, field }) => {
-                let (field, field_widened) = self.widen_nested_cast_field(&inner, field);
+                let (mut field, mut field_widened) = self.widen_nested_cast_field(&inner, field);
+                if field
+                    .metadata()
+                    .contains_key(SAIL_TIME_PRECISION_METADATA_KEY)
+                    && let Ok(inner_nullable) = inner.nullable(self.schema)
+                    && inner_nullable != field.is_nullable()
+                {
+                    field = Arc::new(field.as_ref().clone().with_nullable(inner_nullable));
+                    field_widened = true;
+                }
                 let cast_expr = Expr::Cast(Cast::new_from_field(inner, field));
                 let res = self.rewrite_temporal_node_transformed(cast_expr, self.schema)?;
                 Ok(Transformed::new_transformed(
@@ -1608,7 +1619,7 @@ fn coerce_union_with_config(
     union_plan: Union,
     config: Option<&ConfigOptions>,
 ) -> Result<LogicalPlan> {
-    let mut union_schema = Arc::new(coerce_union_schema_with_schema(
+    let mut union_schema = Arc::new(coerce_union_schema_with_names(
         &union_plan.inputs,
         &union_plan.schema,
     )?);
@@ -1981,12 +1992,22 @@ fn coerce_scalar_function_arguments_for_signature<F: UDFCoercionExt>(
     schema: &DFSchema,
     func: &F,
 ) -> Result<Vec<Expr>> {
-    let coerced_types = coerced_argument_types(&expressions, schema, func)?;
+    let current_fields = expressions
+        .iter()
+        .map(|e| e.to_field(schema).map(|(_, f)| f))
+        .collect::<Result<Vec<_>>>()?;
+    let coerced_types = fields_with_udf(&current_fields, func)?
+        .into_iter()
+        .map(|field| field.data_type().clone())
+        .collect::<Vec<_>>();
 
     expressions
         .into_iter()
+        .zip(current_fields)
         .zip(coerced_types)
-        .map(|(expr, data_type)| coerce_scalar_function_argument(expr, &data_type, schema))
+        .map(|((expr, current_field), data_type)| {
+            coerce_scalar_function_argument(expr, current_field.as_ref(), &data_type, schema)
+        })
         .collect()
 }
 
@@ -2019,8 +2040,52 @@ fn unwrap_encoded_scalar(mut value: ScalarValue) -> ScalarValue {
     }
 }
 
+/// Returns an explicit target [`FieldRef`] carrying `sail:time_precision` when widening a
+/// `Time32`/`Time64` expression to a finer `TimeUnit` would otherwise lose the source's narrower
+/// logical precision.
+pub fn time_cast_target_field(
+    source_field: &Field,
+    target_type: &DataType,
+) -> Result<Option<FieldRef>> {
+    if source_field.data_type() != target_type
+        && matches!(
+            unwrap_dictionary_and_ree(source_field.data_type()),
+            DataType::Time32(_) | DataType::Time64(_)
+        )
+        && matches!(
+            unwrap_dictionary_and_ree(target_type),
+            DataType::Time32(_) | DataType::Time64(_)
+        )
+    {
+        let coerced = coerced_type_field(
+            &Field::new("cast", target_type.clone(), source_field.is_nullable()),
+            &[source_field],
+        )?;
+        if coerced
+            .metadata()
+            .contains_key(SAIL_TIME_PRECISION_METADATA_KEY)
+        {
+            return Ok(Some(Arc::new(coerced)));
+        }
+    }
+    Ok(None)
+}
+
+fn cast_with_preserved_time_precision(
+    expr: Expr,
+    source_field: &Field,
+    target_type: &DataType,
+    schema: &DFSchema,
+) -> Result<Expr> {
+    if let Some(field) = time_cast_target_field(source_field, target_type)? {
+        return Ok(Expr::Cast(Cast::new_from_field(Box::new(expr), field)));
+    }
+    expr.cast_to(target_type, schema)
+}
+
 fn coerce_scalar_function_argument(
     expr: Expr,
+    current_field: &Field,
     data_type: &DataType,
     schema: &DFSchema,
 ) -> Result<Expr> {
@@ -2029,7 +2094,7 @@ fn coerce_scalar_function_argument(
     }
 
     let Expr::Literal(value, metadata) = expr else {
-        return expr.cast_to(data_type, schema);
+        return cast_with_preserved_time_precision(expr, current_field, data_type, schema);
     };
 
     let source_type = value.data_type();
@@ -2054,7 +2119,12 @@ fn coerce_scalar_function_argument(
     // A failed value cast remains an expression cast so execution produces the
     // same error as before. Since it is no longer a literal at the coerced type,
     // it is reported as `None` in `ReturnFieldArgs::scalar_arguments`.
-    Expr::Literal(value, metadata).cast_to(data_type, schema)
+    cast_with_preserved_time_precision(
+        Expr::Literal(value, metadata),
+        current_field,
+        data_type,
+        schema,
+    )
 }
 
 fn coerce_case_expression(
@@ -2287,53 +2357,57 @@ pub fn cast_nested_value(value: Expr, data_type: &DataType) -> Expr {
 /// - **Nullability**: Later inputs can add nullability but cannot remove it (logical OR)
 /// - **Metadata**: Later inputs take precedence for same keys (HashMap::extend semantics)
 pub fn coerce_union_schema(inputs: &[Arc<LogicalPlan>]) -> Result<DFSchema> {
-    coerce_union_schema_with_schema(&inputs[1..], inputs[0].schema())
+    let Some(first) = inputs.first() else {
+        return plan_err!("UNION requires at least one input");
+    };
+    coerce_union_schema_with_names(inputs, first.schema())
 }
 
-fn coerce_union_schema_with_schema(
+fn coerce_union_schema_with_names(
     inputs: &[Arc<LogicalPlan>],
-    base_schema: &DFSchemaRef,
+    name_schema: &DFSchemaRef,
 ) -> Result<DFSchema> {
-    let mut union_datatypes = base_schema
-        .fields()
-        .iter()
-        .map(|f| f.data_type().clone())
-        .collect::<Vec<_>>();
-    let mut union_nullabilities = base_schema
-        .fields()
-        .iter()
-        .map(|f| f.is_nullable())
-        .collect::<Vec<_>>();
-    let mut union_field_meta = base_schema
-        .fields()
-        .iter()
-        .map(|f| f.metadata().clone())
-        .collect::<Vec<_>>();
-
-    let mut metadata = base_schema.metadata().clone();
-
+    let Some((first_plan, rest_plans)) = inputs.split_first() else {
+        return Ok(name_schema.as_ref().clone());
+    };
+    let expected_cols = name_schema.fields().len();
     for (i, plan) in inputs.iter().enumerate() {
-        let plan_schema = plan.schema();
-        metadata.extend(plan_schema.metadata().clone());
-
-        if plan_schema.fields().len() != base_schema.fields().len() {
+        let plan_cols = plan.schema().fields().len();
+        if plan_cols != expected_cols {
             return plan_err!(
                 "Union schemas have different number of fields: \
                 query 1 has {} fields whereas query {} has {} fields",
-                base_schema.fields().len(),
+                expected_cols,
                 i + 1,
-                plan_schema.fields().len()
+                plan_cols
             );
         }
+    }
 
-        // coerce data type and nullability for each field
-        for (union_datatype, union_nullable, union_field_map, plan_field) in izip!(
-            union_datatypes.iter_mut(),
-            union_nullabilities.iter_mut(),
-            union_field_meta.iter_mut(),
-            plan_schema.fields().iter()
-        ) {
-            let coerced_type = type_union_coercion(union_datatype, plan_field.data_type())
+    let mut metadata = name_schema.metadata().clone();
+    for plan in inputs {
+        metadata.extend(plan.schema().metadata().clone());
+    }
+
+    let mut union_qualified_fields = Vec::with_capacity(expected_cols);
+    for (col_idx, name_field) in name_schema.fields().iter().enumerate() {
+        let first_field = first_plan
+            .schema()
+            .fields()
+            .get(col_idx)
+            .ok_or_else(|| internal_datafusion_err!("Union input missing column {col_idx}"))?;
+        let mut union_datatype = first_field.data_type().clone();
+        let mut union_nullable = first_field.is_nullable();
+        let mut union_field_map = first_field.metadata().clone();
+        let mut branch_fields = Vec::with_capacity(inputs.len());
+        branch_fields.push(first_field.as_ref());
+
+        for plan in rest_plans {
+            let plan_field =
+                plan.schema().fields().get(col_idx).ok_or_else(|| {
+                    internal_datafusion_err!("Union input missing column {col_idx}")
+                })?;
+            let coerced_type = type_union_coercion(&union_datatype, plan_field.data_type())
                 .ok_or_else(|| {
                     plan_datafusion_err!(
                         "Incompatible inputs for Union: Previous inputs were \
@@ -2343,24 +2417,29 @@ fn coerce_union_schema_with_schema(
                         plan_field.name()
                     )
                 })?;
-
-            *union_datatype = coerced_type;
-            *union_nullable = *union_nullable || plan_field.is_nullable();
+            union_datatype = coerced_type;
+            union_nullable = union_nullable || plan_field.is_nullable();
             union_field_map.extend(plan_field.metadata().clone());
+            branch_fields.push(plan_field.as_ref());
         }
+
+        let target = Field::new(name_field.name(), union_datatype, union_nullable);
+        let coerced = coerced_type_field(&target, &branch_fields)?;
+        for key in TYPE_METADATA_KEYS {
+            if let Some(value) = coerced.metadata().get(key) {
+                union_field_map.insert(key.to_string(), value.clone());
+            } else {
+                union_field_map.remove(key);
+            }
+        }
+        let mut field = Field::new(
+            name_field.name().clone(),
+            coerced.data_type().clone(),
+            union_nullable,
+        );
+        field.set_metadata(union_field_map);
+        union_qualified_fields.push((None, field.into()));
     }
-    let union_qualified_fields = izip!(
-        base_schema.fields(),
-        union_datatypes.into_iter(),
-        union_nullabilities,
-        union_field_meta.into_iter()
-    )
-    .map(|(field, datatype, nullable, metadata)| {
-        let mut field = Field::new(field.name().clone(), datatype, nullable);
-        field.set_metadata(metadata);
-        (None, field.into())
-    })
-    .collect::<Vec<_>>();
 
     DFSchema::new_with_metadata(union_qualified_fields, metadata)
 }

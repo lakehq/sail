@@ -592,24 +592,11 @@ pub fn map_arrow_array<F>(
 where
     F: Fn(&ArrayRef, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
 {
-    map_arrow_array_with_nulls(array, target_field, None, options, leaf_fn)
-}
-
-pub fn map_arrow_array_with_nulls<F>(
-    array: &ArrayRef,
-    target_field: &Field,
-    inherited_nulls: Option<&NullBuffer>,
-    options: &MapArrayOptions,
-    leaf_fn: &F,
-) -> Result<ArrayRef>
-where
-    F: Fn(&ArrayRef, &Field, Option<&NullBuffer>) -> Result<Option<ArrayRef>>,
-{
     map_arrow_array_impl(
         array,
         None,
         target_field,
-        inherited_nulls,
+        None,
         options,
         &|arr, _, tf, nulls| leaf_fn(arr, tf, nulls),
     )

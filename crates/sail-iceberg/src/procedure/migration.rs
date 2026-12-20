@@ -19,6 +19,7 @@ use sail_common_datafusion::catalog::{
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureCall;
+use sail_common_datafusion::session::time_zone::session_time_zone;
 
 use super::add_files::{AddFiles, ImportOutput, catalog_directory_url, supports_import_format};
 use super::arguments::{
@@ -221,6 +222,7 @@ pub(crate) async fn execute(
         properties,
         is_external: !migrate || *is_external,
         is_write_precondition: false,
+        session_time_zone: session_time_zone(ctx.session_config().options()).map(str::to_owned),
     };
     let backup = if migrate {
         let backup = optional_string(invocation, "backup_table_name")?

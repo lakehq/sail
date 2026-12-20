@@ -10,7 +10,6 @@ use datafusion::arrow::datatypes::SchemaRef;
 pub use namespace::*;
 pub use options::*;
 pub use runtime::*;
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 
@@ -151,19 +150,6 @@ pub trait CatalogProvider: Send + Sync {
             .map(|status| (status, TableStorageCredentialsUpdate::NotLoaded))
     }
 
-    /// Creates a table in the catalog using the active Spark session time zone
-    /// when interpreting session-local default literals (such as `TIMESTAMP` defaults).
-    async fn create_table_with_credentials_in_time_zone(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: CreateTableOptions,
-        _session_tz: SparkTimeZone,
-    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
-        self.create_table_with_credentials(database, table, options)
-            .await
-    }
-
     /// Publishes an Iceberg metadata pointer together with display metadata derived from
     /// committed Iceberg table metadata.
     async fn publish_iceberg_table(
@@ -230,18 +216,6 @@ pub trait CatalogProvider: Send + Sync {
     ) -> CatalogResult<Option<StagedTableReplacement>> {
         let _ = (database, table, options);
         Ok(None)
-    }
-
-    /// Stage a table replacement using the active Spark session time zone
-    /// when interpreting session-local default literals (such as `TIMESTAMP` defaults).
-    async fn stage_table_replacement_in_time_zone(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: StageTableOptions,
-        _session_tz: SparkTimeZone,
-    ) -> CatalogResult<Option<StagedTableReplacement>> {
-        self.stage_table_replacement(database, table, options).await
     }
 
     /// Reserve the staged identity, publish storage, and install prepared status without a
@@ -480,18 +454,6 @@ pub trait CatalogProvider: Send + Sync {
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()>;
-
-    /// Alters a table in the catalog using the active Spark session time zone
-    /// when interpreting session-local default literals (such as `TIMESTAMP` defaults).
-    async fn alter_table_in_time_zone(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: AlterTableOptions,
-        _session_tz: SparkTimeZone,
-    ) -> CatalogResult<()> {
-        self.alter_table(database, table, options).await
-    }
 
     /// Synchronizes a lakehouse alteration with its committed storage schema.
     /// Catalogs that cache columns should reconcile them before applying the options.

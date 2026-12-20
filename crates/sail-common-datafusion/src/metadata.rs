@@ -133,6 +133,44 @@ fn default_time_precision(data_type: &DataType) -> Option<u8> {
     }
 }
 
+fn field_time_precision(field: &Field) -> Option<u8> {
+    let default_p = default_time_precision(crate::data_type::unwrap_dictionary_and_ree(
+        field.data_type(),
+    ))?;
+    let p = field_time_precision_metadata_raw(field)
+        .and_then(|raw| raw.parse::<u8>().ok())
+        .filter(|&p| p <= default_p)
+        .unwrap_or(default_p);
+    Some(p)
+}
+
+/// Attaches [`SAIL_TIME_PRECISION_METADATA_KEY`] to `field` when `precision` is narrower
+/// than the Arrow `Time32`/`Time64` unit's default precision (`0`, `3`, `6`, or `9`), and
+/// removes any redundant or stale time precision metadata otherwise.
+pub fn field_with_time_precision(field: Field, precision: u8) -> Field {
+    match default_time_precision(crate::data_type::unwrap_dictionary_and_ree(
+        field.data_type(),
+    )) {
+        Some(default_p) if precision < default_p => {
+            let mut metadata = field.metadata().clone();
+            metadata.insert(
+                SAIL_TIME_PRECISION_METADATA_KEY.to_string(),
+                precision.to_string(),
+            );
+            field.with_metadata(metadata)
+        }
+        _ if field
+            .metadata()
+            .contains_key(SAIL_TIME_PRECISION_METADATA_KEY) =>
+        {
+            let mut metadata = field.metadata().clone();
+            metadata.remove(SAIL_TIME_PRECISION_METADATA_KEY);
+            field.with_metadata(metadata)
+        }
+        _ => field,
+    }
+}
+
 /// Returns the raw JSON value of [`SAIL_SPARK_INTERVAL_METADATA_KEY`] from `field`, falling back
 /// to the inner `values` field when `field.data_type()` wraps `RunEndEncoded`.
 pub fn field_spark_interval_metadata_raw(field: &Field) -> Option<&str> {
@@ -298,34 +336,18 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         }
     }
     metadata.remove(SAIL_TIME_PRECISION_METADATA_KEY);
-    if let Some(target_default_precision) = default_time_precision(
+    let widest_time_precision = if default_time_precision(
         crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
-    ) && sources
-        .iter()
-        .any(|field| field_time_precision_metadata_raw(field).is_some())
+    )
+    .is_some()
+        && !sources.is_empty()
     {
-        let widest = sources
-            .iter()
-            .filter_map(|field| {
-                let default_p = default_time_precision(
-                    crate::data_type::unwrap_dictionary_and_ree(field.data_type()),
-                )?;
-                let p = field_time_precision_metadata_raw(field)
-                    .and_then(|raw| raw.parse::<u8>().ok())
-                    .filter(|&p| p <= 9)
-                    .unwrap_or(default_p);
-                Some(p)
-            })
-            .max();
-        if let Some(precision) = widest
-            && precision < target_default_precision
-        {
-            metadata.insert(
-                SAIL_TIME_PRECISION_METADATA_KEY.to_string(),
-                precision.to_string(),
-            );
-        }
-    }
+        sources.iter().try_fold(0u8, |acc, field| {
+            field_time_precision(field).map(|p| acc.max(p))
+        })
+    } else {
+        None
+    };
     if metadata.get(EXTENSION_TYPE_NAME_KEY).map(String::as_str) == Some(UUID_EXTENSION_NAME)
         && (target.data_type() != &DataType::FixedSizeBinary(16)
             || sources.is_empty()
@@ -470,11 +492,15 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
             data_type => data_type.clone(),
         }
     };
-    Ok(FieldMetadata::from(metadata).add_to_field(Field::new(
+    let field = FieldMetadata::from(metadata).add_to_field(Field::new(
         target.name(),
         data_type,
         target.is_nullable(),
-    )))
+    ));
+    Ok(match widest_time_precision {
+        Some(precision) => field_with_time_precision(field, precision),
+        None => field,
+    })
 }
 
 /// Makes nested fields of `data_type` nullable if the corresponding fields of `source` are

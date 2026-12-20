@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
 use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
 
@@ -212,15 +211,14 @@ impl CatalogManager {
         provider.create_table(&database, &table, options).await
     }
 
-    pub async fn create_table_with_credentials_in_time_zone<T: AsRef<str>>(
+    pub async fn create_table_with_credentials<T: AsRef<str>>(
         &self,
         table: &[T],
         options: CreateTableOptions,
-        session_tz: SparkTimeZone,
     ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .create_table_with_credentials_in_time_zone(&database, &table, options, session_tz)
+            .create_table_with_credentials(&database, &table, options)
             .await
     }
 
@@ -276,18 +274,6 @@ impl CatalogManager {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .stage_table_replacement(&database, &table, options.into())
-            .await
-    }
-
-    pub async fn stage_table_replacement_in_time_zone<T: AsRef<str>>(
-        &self,
-        table: &[T],
-        options: impl Into<StageTableOptions>,
-        session_tz: SparkTimeZone,
-    ) -> CatalogResult<Option<StagedTableReplacement>> {
-        let (provider, database, table) = self.resolve_object(table)?;
-        provider
-            .stage_table_replacement_in_time_zone(&database, &table, options.into(), session_tz)
             .await
     }
 
@@ -533,18 +519,6 @@ impl CatalogManager {
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider.alter_table(&database, &table, options).await
-    }
-
-    pub async fn alter_table_in_time_zone<T: AsRef<str>>(
-        &self,
-        table: &[T],
-        options: AlterTableOptions,
-        session_tz: SparkTimeZone,
-    ) -> CatalogResult<()> {
-        let (provider, database, table) = self.resolve_object(table)?;
-        provider
-            .alter_table_in_time_zone(&database, &table, options, session_tz)
-            .await
     }
 
     pub async fn alter_table_with_schema<T: AsRef<str>>(

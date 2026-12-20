@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::optimizer::AnalyzerRule;
+use datafusion_common::arrow::datatypes::Field;
 use datafusion_common::{Column, JoinType, NullEquality, ScalarValue};
 use datafusion_expr::builder::project;
 use datafusion_expr::expr::WindowFunctionParams;
 use datafusion_expr::{
-    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, WindowFrame, WindowFunctionDefinition,
-    cast, expr,
+    Cast, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Union, WindowFrame,
+    WindowFunctionDefinition, cast, expr,
 };
 use sail_common::spec;
+use sail_common_datafusion::metadata::{
+    SAIL_TIME_PRECISION_METADATA_KEY, coerce_nested_type, coerced_type_field,
+};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
-use sail_logical_optimizer::type_coercion::TypeCoercion;
+use sail_logical_optimizer::type_coercion::{TypeCoercion, coerce_union_schema};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -189,12 +195,25 @@ impl PlanResolver<'_> {
                 for field in left.schema().fields() {
                     state.clear_field_plan_ids(field.name())?;
                 }
+                let inputs = vec![Arc::new(left), Arc::new(right)];
+                let union_plan = match coerce_union_schema(&inputs) {
+                    Ok(schema) => LogicalPlan::Union(Union {
+                        inputs,
+                        schema: Arc::new(schema),
+                    }),
+                    Err(_) => {
+                        let [left, right]: [Arc<LogicalPlan>; 2] = inputs
+                            .try_into()
+                            .map_err(|_| PlanError::internal("expected two union inputs"))?;
+                        LogicalPlanBuilder::new(Arc::unwrap_or_clone(left))
+                            .union(Arc::unwrap_or_clone(right))?
+                            .build()?
+                    }
+                };
                 if is_all {
-                    Ok(LogicalPlanBuilder::new(left).union(right)?.build()?)
+                    Ok(union_plan)
                 } else {
-                    Ok(LogicalPlanBuilder::new(left)
-                        .union_distinct(right)?
-                        .build()?)
+                    Ok(LogicalPlanBuilder::from(union_plan).distinct()?.build()?)
                 }
             }
             SetOpType::Except | SetOpType::Intersect => {
@@ -217,13 +236,13 @@ impl PlanResolver<'_> {
                     )));
                 }
 
-                let types = left
+                let fields = left
                     .schema()
                     .fields()
                     .iter()
                     .zip(right.schema().fields())
                     .map(|(left, right)| {
-                        set_operation_coercion(
+                        let data_type = set_operation_coercion(
                             left.data_type(),
                             right.data_type(),
                             self.config.ansi_mode,
@@ -234,7 +253,18 @@ impl PlanResolver<'_> {
                                 left.data_type(),
                                 right.data_type()
                             ))
-                        })
+                        })?;
+                        let data_type =
+                            coerce_nested_type(data_type, &[left.data_type(), right.data_type()])?;
+                        let target = Field::new(
+                            left.name(),
+                            data_type,
+                            left.is_nullable() || right.is_nullable(),
+                        );
+                        Ok(coerced_type_field(
+                            &target,
+                            &[left.as_ref(), right.as_ref()],
+                        )?)
                     })
                     .collect::<PlanResult<Vec<_>>>()?;
                 let coerce = |plan: LogicalPlan| -> PlanResult<LogicalPlan> {
@@ -242,15 +272,35 @@ impl PlanResolver<'_> {
                         .schema()
                         .columns()
                         .into_iter()
-                        .zip(&types)
-                        .map(|(column, data_type)| {
+                        .zip(&fields)
+                        .map(|(column, target_field)| {
                             let value = Expr::Column(column.clone());
-                            let source_type = value.get_type(plan.schema())?;
-                            let value = if source_type == *data_type {
-                                value
-                            } else {
-                                cast(value, data_type.clone())
-                            };
+                            let (_, source_field) = value.to_field(plan.schema())?;
+                            let data_type = target_field.data_type();
+                            let target_meta = target_field.metadata();
+                            let time_meta_differs = source_field
+                                .metadata()
+                                .get(SAIL_TIME_PRECISION_METADATA_KEY)
+                                != target_meta.get(SAIL_TIME_PRECISION_METADATA_KEY);
+                            let value =
+                                if source_field.data_type() == data_type && !time_meta_differs {
+                                    value
+                                } else if !time_meta_differs
+                                    && target_meta.is_empty()
+                                    && source_field.metadata().is_empty()
+                                {
+                                    cast(value, data_type.clone())
+                                } else {
+                                    let cast_field = Arc::new(
+                                        Field::new(
+                                            "cast",
+                                            data_type.clone(),
+                                            source_field.is_nullable(),
+                                        )
+                                        .with_metadata(target_meta.clone()),
+                                    );
+                                    Expr::Cast(Cast::new_from_field(Box::new(value), cast_field))
+                                };
                             Ok(value.alias_qualified(column.relation, column.name))
                         })
                         .collect::<PlanResult<Vec<_>>>()?;

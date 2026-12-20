@@ -252,6 +252,7 @@ async fn operation(f: &Fixture, writer: Writer, codec: &str) -> TestResult<Opera
                 properties: vec![],
                 is_external: true,
                 is_write_precondition: true,
+                session_time_zone: None,
             };
             provider
                 .create_table(&namespace, "t", options.clone())
@@ -820,6 +821,7 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
                 properties: vec![("metadata-location".into(), location(2)?)],
                 is_external: true,
                 is_write_precondition: false,
+                session_time_zone: None,
             },
         )
         .await?;

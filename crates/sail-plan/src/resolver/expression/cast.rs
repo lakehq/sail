@@ -10,6 +10,7 @@ use sail_common::datetime::calendar::time_unit_to_multiplier;
 use sail_common::spec;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::metadata::field_spark_interval_metadata_raw;
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
@@ -557,14 +558,8 @@ impl PlanResolver<'_> {
             | (DataType::Date32 | DataType::Date64, DataType::Boolean, false)
                 if !self.config.ansi_mode =>
             {
-                lower_legacy_boolean_temporal_cast(
-                    expr,
-                    &expr_type,
-                    &cast_to_type,
-                    false,
-                    &self.config.session_timezone,
-                )?
-                .ok_or_else(|| cast_mismatch_err(&raw_from, &raw_to))?
+                lower_legacy_boolean_temporal_cast(expr, &expr_type, &cast_to_type)?
+                    .ok_or_else(|| cast_mismatch_err(&raw_from, &raw_to))?
             }
             (from, DataType::Timestamp(to_unit, Some(_)), is_try) if from.is_numeric() => {
                 let numeric_mode = if is_try {
@@ -662,11 +657,8 @@ impl PlanResolver<'_> {
                 }
             }
             (DataType::Duration(time_unit), to, is_try) if to.is_numeric() => {
-                let mut duration_field =
-                    expr_field.as_ref().clone().with_data_type(raw_from.clone());
-                if !duration_field
-                    .metadata()
-                    .contains_key(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                let mut duration_field = expr_field.as_ref().clone();
+                if field_spark_interval_metadata_raw(&duration_field).is_none()
                     && let Some(meta) = spark_interval_metadata_for_expression(&expr, schema)?
                 {
                     let mut metadata = duration_field.metadata().clone();
@@ -714,10 +706,8 @@ impl PlanResolver<'_> {
                 }
             }
             (DataType::Interval(IntervalUnit::YearMonth), to, is_try) if to.is_integer() => {
-                let interval_metadata = expr_field
-                    .metadata()
-                    .get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
-                    .map(|value| spec::SparkIntervalMetadata::from_json(value))
+                let interval_metadata = field_spark_interval_metadata_raw(expr_field.as_ref())
+                    .map(spec::SparkIntervalMetadata::from_json)
                     .transpose()?;
                 let months = ScalarUDF::from(YearMonthIntervalMonths::new()).call(vec![expr]);
                 let value = if matches!(

@@ -19,6 +19,7 @@ use sail_common::datetime::calendar::{
 use sail_common::datetime::parse::parse_time_nanoseconds;
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::metadata::field_with_time_precision;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::utils::common::{
@@ -403,7 +404,13 @@ impl ScalarUDFImpl for Time {
         } else {
             true
         };
-        Ok(Arc::new(Field::new(self.name(), target_dt, nullable)))
+        let field = Field::new(self.name(), target_dt, nullable);
+        let field = if self.is_cast {
+            field_with_time_precision(field, self.precision)
+        } else {
+            field
+        };
+        Ok(Arc::new(field))
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {

@@ -678,7 +678,7 @@ impl SparkTimeZone {
     /// `chrono-tz` compiles vanguard tzdata where 3 rules (`Eire`, `Morocco`, `Namibia`) encode
     /// negative DST (`SAVE = -1:00`), whereas OpenJDK 17 uses rearguard positive DST.
     #[inline]
-    pub fn is_daylight_savings_at_utc_secs(&self, utc_secs: i64) -> bool {
+    fn is_daylight_savings_at_utc_secs(&self, utc_secs: i64) -> bool {
         match *self {
             Self::FixedOffset(_) => false,
             Self::SystemV(std_secs) => {

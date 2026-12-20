@@ -308,6 +308,7 @@ impl PlanResolver<'_> {
                 properties,
                 is_external,
                 is_write_precondition: false,
+                session_time_zone: Some(self.config.session_timezone.to_string()),
             },
         };
         self.resolve_catalog_command_with_reservation(command, location_reservation)
@@ -721,6 +722,7 @@ impl PlanResolver<'_> {
                 properties,
                 is_external,
                 is_write_precondition: false,
+                session_time_zone: Some(self.config.session_timezone.to_string()),
             },
         };
         self.resolve_catalog_command_with_reservation(command, location_reservation)
@@ -1299,6 +1301,7 @@ impl PlanResolver<'_> {
                 AlterTableOptions::AlterColumnDefault {
                     name: name.into(),
                     default,
+                    session_time_zone: Some(self.config.session_timezone.to_string()),
                 }
             }
             spec::AlterTableOperation::SyncIdentity { name } => AlterTableOptions::SyncIdentity {

@@ -3,12 +3,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
-use datafusion_common::{DFSchema, DFSchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::logical_plan::Values;
-use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast};
+use datafusion_expr::{
+    Cast, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast,
+};
 use sail_common::spec;
+use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_function::scalar::datetime::lower_cast::contains_temporal_or_interval_type;
 use sail_logical_optimizer::type_coercion::cast_nested_value;
@@ -257,39 +260,81 @@ impl PlanResolver<'_> {
         }
         let num_cols = first_row.len();
         for col_idx in 0..num_cols {
-            let mut col_types = Vec::with_capacity(values.len());
+            let mut col_fields: Vec<Arc<Field>> = Vec::with_capacity(values.len());
             let mut has_temporal = false;
-            let mut all_same = true;
+            let mut all_same_type = true;
+            let mut all_same_meta = true;
             for row in values.iter() {
                 let Some(expr) = row.get(col_idx) else {
                     continue;
                 };
-                let dt = expr.get_type(schema)?;
-                if let Some(first_dt) = col_types.first()
-                    && first_dt != &dt
-                {
-                    all_same = false;
-                }
-                has_temporal |= contains_temporal_or_interval_type(&dt);
-                col_types.push(dt);
-            }
-            if all_same || !has_temporal {
-                continue;
-            }
-            let Some(first_dt) = col_types.first().cloned() else {
-                continue;
-            };
-            let common = col_types.iter().skip(1).try_fold(first_dt, |acc, next| {
-                set_operation_coercion(&acc, next, self.config.ansi_mode)
-            });
-            if let Some(target_type) = common {
-                for (row, src_dt) in values.iter_mut().zip(col_types.iter()) {
-                    if src_dt != &target_type
-                        && let Some(cell) = row.get_mut(col_idx)
-                    {
-                        *cell = cast(cell.clone(), target_type.clone());
+                let (_, field) = expr.to_field(schema)?;
+                if let Some(first_field) = col_fields.first() {
+                    if first_field.data_type() != field.data_type() {
+                        all_same_type = false;
+                    }
+                    if first_field.metadata() != field.metadata() {
+                        all_same_meta = false;
                     }
                 }
+                has_temporal |= contains_temporal_or_interval_type(field.data_type());
+                col_fields.push(field);
+            }
+            if !has_temporal || (all_same_type && all_same_meta) {
+                continue;
+            }
+            let Some(first_dt) = col_fields.first().map(|field| field.data_type().clone()) else {
+                continue;
+            };
+            let common = if all_same_type {
+                Some(first_dt)
+            } else {
+                col_fields.iter().skip(1).try_fold(first_dt, |acc, next| {
+                    set_operation_coercion(&acc, next.data_type(), self.config.ansi_mode)
+                })
+            };
+            let Some(common_dt) = common else {
+                continue;
+            };
+            let source_types = col_fields
+                .iter()
+                .map(|field| field.data_type())
+                .collect::<Vec<_>>();
+            let common_dt = coerce_nested_type(common_dt, &source_types)?;
+            let source_fields = col_fields.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+            let unified_field =
+                coerced_type_field(&Field::new("cast", common_dt, true), &source_fields)?;
+            let target_dt = unified_field.data_type();
+            let target_meta = unified_field.metadata();
+            let meta_opt =
+                (!target_meta.is_empty()).then(|| FieldMetadata::from(target_meta.clone()));
+            for (row, src_field) in values.iter_mut().zip(col_fields.iter()) {
+                let Some(cell) = row.get_mut(col_idx) else {
+                    continue;
+                };
+                if src_field.data_type() == target_dt && src_field.metadata() == target_meta {
+                    continue;
+                }
+                let prev = std::mem::take(cell);
+                *cell = match prev {
+                    Expr::Literal(ScalarValue::Null, _) => {
+                        Expr::Literal(ScalarValue::Null, meta_opt.clone())
+                    }
+                    Expr::Literal(sv, _) if src_field.data_type() == target_dt => {
+                        Expr::Literal(sv, meta_opt.clone())
+                    }
+                    other => {
+                        if target_meta.is_empty() && src_field.metadata().is_empty() {
+                            cast(other, target_dt.clone())
+                        } else {
+                            let cast_field = Arc::new(
+                                Field::new("cast", target_dt.clone(), src_field.is_nullable())
+                                    .with_metadata(target_meta.clone()),
+                            );
+                            Expr::Cast(Cast::new_from_field(Box::new(other), cast_field))
+                        }
+                    }
+                };
             }
         }
         Ok(())

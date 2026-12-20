@@ -718,6 +718,7 @@ fn create_table_options(columns: &[&str]) -> CreateTableOptions {
         properties: vec![],
         is_external: false,
         is_write_precondition: false,
+        session_time_zone: None,
     }
 }
 

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::ops::Mul;
 use std::sync::Arc;
 
-use arrow::datatypes::TimeUnit;
+use arrow::datatypes::{DataType, TimeUnit};
 use datafusion_expr::expr::{self, FieldMetadata};
-use datafusion_expr::{ScalarUDF, lit};
+use datafusion_expr::{ScalarUDF, cast, lit};
+use sail_common::datetime::calendar::MICROS_PER_DAY;
 use sail_common::datetime::parse::{
     SpecialDatetimeKind, TimeParseError, TimestampParseError, TimestampParseOptions,
     parse_date_string, parse_iso_timestamp_ticks, parse_special_datetime,
@@ -167,26 +169,31 @@ impl PlanResolver<'_> {
                 SpecialDatetimeKind::Today
                 | SpecialDatetimeKind::Tomorrow
                 | SpecialDatetimeKind::Yesterday => {
-                    let arg = if is_ltz {
-                        let today = ScalarUDF::from(CurrentDate::new(Arc::clone(&tz))).call(vec![]);
-                        match kind {
-                            SpecialDatetimeKind::Tomorrow => {
-                                ScalarUDF::from(DateArithmetic::date_add_days(true))
-                                    .call(vec![today, lit(1_i32)])
-                            }
-                            SpecialDatetimeKind::Yesterday => {
-                                ScalarUDF::from(DateArithmetic::date_add_days(true))
-                                    .call(vec![today, lit(-1_i32)])
-                            }
-                            _ => today,
+                    let today = ScalarUDF::from(CurrentDate::new(Arc::clone(&tz))).call(vec![]);
+                    let date_expr = match kind {
+                        SpecialDatetimeKind::Tomorrow => {
+                            ScalarUDF::from(DateArithmetic::date_add_days(true))
+                                .call(vec![today, lit(1_i32)])
                         }
-                    } else {
-                        lit(value)
+                        SpecialDatetimeKind::Yesterday => {
+                            ScalarUDF::from(DateArithmetic::date_add_days(true))
+                                .call(vec![today, lit(-1_i32)])
+                        }
+                        _ => today,
                     };
-                    let expr = ScalarUDF::from(
-                        Timestamp::try_new(Some(tz), true, false)?.with_is_ltz(is_ltz),
-                    )
-                    .call(vec![arg]);
+                    let expr = if is_ltz {
+                        ScalarUDF::from(
+                            Timestamp::try_new(Some(tz), true, false)?.with_is_ltz(true),
+                        )
+                        .call(vec![date_expr])
+                    } else {
+                        // Typed `TIMESTAMP_NTZ 'today'/'tomorrow'/'yesterday'` literals are
+                        // non-nullable (Spark `AstBuilder.scala`), unlike `CAST(date AS TIMESTAMP_NTZ)`.
+                        cast(
+                            cast(date_expr, DataType::Int64).mul(lit(MICROS_PER_DAY)),
+                            DataType::Timestamp(TimeUnit::Microsecond, None),
+                        )
+                    };
                     Ok(NamedExpr::new(vec![display_name], expr))
                 }
             };

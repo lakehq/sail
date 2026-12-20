@@ -25,7 +25,7 @@ use sail_common_datafusion::lakesource::{
     LakeSourceCreateTableResult, LakeSourceMetadata, LakeSourcePostCommit, TableMetadataRequest,
 };
 use sail_common_datafusion::session::plan::PlanService;
-use sail_common_datafusion::session::time_zone::session_spark_time_zone;
+use sail_common_datafusion::session::time_zone::session_time_zone;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -495,8 +495,11 @@ impl CatalogCommand {
                 }
                 display.bools().to_record_batch(vec![true])?
             }
-            CatalogCommand::CreateTable { table, options } => {
-                let session_tz = session_spark_time_zone(ctx.session_config().options());
+            CatalogCommand::CreateTable { table, mut options } => {
+                if options.session_time_zone.is_none() {
+                    options.session_time_zone =
+                        session_time_zone(ctx.session_config().options()).map(str::to_owned);
+                }
                 let delta_create_or_replace = is_delta_ddl_create_or_replace(&options);
                 if delta_create_or_replace && manager.delta_table_path(&table).await?.is_some() {
                     // A path has no catalog entry to replace. Create or verify the log only.
@@ -606,7 +609,7 @@ impl CatalogCommand {
                         }
                     }
                     if let Some(mut staged) = manager
-                        .stage_table_replacement_in_time_zone(&table, stage_options, session_tz)
+                        .stage_table_replacement(&table, stage_options)
                         .await?
                         && !matches!(
                             staged.replacement.authority,
@@ -718,7 +721,7 @@ impl CatalogCommand {
                     (registered?, TableStorageCredentialsUpdate::NotLoaded)
                 } else {
                     manager
-                        .create_table_with_credentials_in_time_zone(&table, options, session_tz)
+                        .create_table_with_credentials(&table, options)
                         .await?
                 };
                 if let Some(post_commit) = post_commit {
@@ -1077,9 +1080,16 @@ impl CatalogCommand {
             CatalogCommand::AlterTable {
                 table,
                 if_exists,
-                options,
+                mut options,
             } => {
-                let session_tz = session_spark_time_zone(ctx.session_config().options());
+                if let AlterTableOptions::AlterColumnDefault {
+                    session_time_zone: tz,
+                    ..
+                } = &mut options
+                    && tz.is_none()
+                {
+                    *tz = session_time_zone(ctx.session_config().options()).map(str::to_owned);
+                }
                 if matches!(
                     options,
                     AlterTableOptions::SetTableProperties { .. }
@@ -1250,9 +1260,7 @@ impl CatalogCommand {
                         ));
                     }
                     if !is_lakehouse_format(&format) {
-                        manager
-                            .alter_table_in_time_zone(&table, options, session_tz)
-                            .await?;
+                        manager.alter_table(&table, options).await?;
                         // TODO: Evict credentials for the previous path after SET LOCATION
                         // so direct path reads cannot keep using them until the next table lookup.
                         return Ok(display.bools().to_record_batch(vec![true])?);
@@ -1287,9 +1295,7 @@ impl CatalogCommand {
                                 | sail_common_datafusion::catalog::CommitAuthority::VersionedCatalogCommit
                         )
                     {
-                        manager
-                            .alter_table_in_time_zone(&table, options, session_tz)
-                            .await?;
+                        manager.alter_table(&table, options).await?;
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
                     let lakehouse_table = if is_snapshot_ref {
@@ -1333,39 +1339,34 @@ impl CatalogCommand {
                                 .alter_table_with_schema(&table, catalog_options, schema)
                                 .await?;
                         } else {
-                            manager
-                                .alter_table_in_time_zone(&table, catalog_options, session_tz)
-                                .await?;
+                            manager.alter_table(&table, catalog_options).await?;
                         }
                         if let Some(partition_by) = result.partition_by {
                             manager
-                                .alter_table_in_time_zone(
+                                .alter_table(
                                     &table,
                                     AlterTableOptions::SetPartitioning { partition_by },
-                                    session_tz,
                                 )
                                 .await?;
                         }
                         if !result.properties.is_empty() {
                             manager
-                                .alter_table_in_time_zone(
+                                .alter_table(
                                     &table,
                                     AlterTableOptions::SetTableProperties {
                                         properties: result.properties,
                                     },
-                                    session_tz,
                                 )
                                 .await?;
                         }
                         if !result.removed_properties.is_empty() {
                             manager
-                                .alter_table_in_time_zone(
+                                .alter_table(
                                     &table,
                                     AlterTableOptions::UnsetTableProperties {
                                         keys: result.removed_properties,
                                         if_exists: true,
                                     },
-                                    session_tz,
                                 )
                                 .await?;
                         }
@@ -1373,9 +1374,7 @@ impl CatalogCommand {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 }
 
-                manager
-                    .alter_table_in_time_zone(&table, options, session_tz)
-                    .await?;
+                manager.alter_table(&table, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::ListColumns { table } => {

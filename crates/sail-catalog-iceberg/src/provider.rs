@@ -2211,22 +2211,6 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
-        self.create_table_with_credentials_in_time_zone(
-            database,
-            table,
-            options,
-            SparkTimeZone::FixedOffset(0),
-        )
-        .await
-    }
-
-    async fn create_table_with_credentials_in_time_zone(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: CreateTableOptions,
-        session_tz: SparkTimeZone,
-    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         let CreateTableOptions {
             columns,
             comment,
@@ -2241,7 +2225,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             properties,
             is_external: _,
             is_write_precondition,
+            session_time_zone,
         } = options;
+        let session_tz = parse_session_time_zone(session_time_zone.as_deref())?;
 
         if !format.eq_ignore_ascii_case("iceberg") {
             return Err(CatalogError::NotSupported(format!(
@@ -2396,22 +2382,6 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         table: &str,
         options: StageTableOptions,
     ) -> CatalogResult<Option<StagedTableReplacement>> {
-        self.stage_table_replacement_in_time_zone(
-            database,
-            table,
-            options,
-            SparkTimeZone::FixedOffset(0),
-        )
-        .await
-    }
-
-    async fn stage_table_replacement_in_time_zone(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: StageTableOptions,
-        session_tz: SparkTimeZone,
-    ) -> CatalogResult<Option<StagedTableReplacement>> {
         use sail_common_datafusion::catalog::{
             LakehouseOperation, ReplacementAuthority, TableReplacement,
         };
@@ -2420,6 +2390,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 "file-table migration or shallow clone in the Iceberg REST catalog".into(),
             ));
         };
+        let session_tz = parse_session_time_zone(options.session_time_zone.as_deref())?;
         if !options.format.eq_ignore_ascii_case("iceberg")
             || !(options.mode.is_replace()
                 || options.mode == sail_catalog::provider::CreateTableMode::Create)
@@ -2779,17 +2750,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        self.alter_table_in_time_zone(database, table, options, SparkTimeZone::FixedOffset(0))
-            .await
-    }
-
-    async fn alter_table_in_time_zone(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: AlterTableOptions,
-        session_tz: SparkTimeZone,
-    ) -> CatalogResult<()> {
+        let session_tz = match &options {
+            AlterTableOptions::AlterColumnDefault {
+                session_time_zone, ..
+            } => parse_session_time_zone(session_time_zone.as_deref())?,
+            _ => SparkTimeZone::FixedOffset(0),
+        };
         let result = self.load_table_result(database, table, None).await?;
         let metadata = serde_json::to_vec(result.metadata.as_ref())
             .map_err(|error| CatalogError::External(error.to_string()))?;
@@ -3677,6 +3643,15 @@ fn requested_iceberg_format_version(
     }
 }
 
+fn parse_session_time_zone(time_zone: Option<&str>) -> CatalogResult<SparkTimeZone> {
+    match time_zone {
+        Some(tz) => SparkTimeZone::parse(tz).map_err(|error| {
+            CatalogError::InvalidArgument(format!("Invalid session time zone '{tz}': {error}"))
+        }),
+        None => Ok(SparkTimeZone::FixedOffset(0)),
+    }
+}
+
 /// Converts table column options to Iceberg nested fields.
 ///
 /// Ensures all fields (top-level and nested) receive sequential, unique field
@@ -4263,6 +4238,7 @@ mod tests {
             properties: vec![],
             is_external: false,
             is_write_precondition: true,
+            session_time_zone: None,
         }
     }
 

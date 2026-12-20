@@ -769,6 +769,7 @@ impl CatalogProvider for UnityCatalogProvider {
             properties,
             is_external,
             is_write_precondition,
+            session_time_zone: _,
         } = options;
 
         let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;

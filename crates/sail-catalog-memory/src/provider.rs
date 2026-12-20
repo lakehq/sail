@@ -473,7 +473,7 @@ impl MemoryCatalogProvider {
                             name.join(".")
                         ))
                     }),
-                    AlterTableOptions::AlterColumnDefault { name, default } => {
+                    AlterTableOptions::AlterColumnDefault { name, default, .. } => {
                         alter_column_default(columns, &name, default).map_err(|e| {
                             CatalogError::InvalidArgument(format!(
                                 "failed to alter column default for '{}': {e}",
@@ -782,6 +782,7 @@ impl CatalogProvider for MemoryCatalogProvider {
             properties,
             is_external,
             is_write_precondition: _,
+            session_time_zone: _,
         } = options;
         validate_create_table_options(&format, &partition_by)?;
         let mut db = self.databases.get_mut(database).ok_or_else(|| {
@@ -1374,6 +1375,7 @@ mod tests {
             properties: vec![],
             is_external,
             is_write_precondition: false,
+            session_time_zone: None,
         }
     }
 

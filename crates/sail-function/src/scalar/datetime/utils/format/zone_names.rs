@@ -9,7 +9,6 @@ use std::sync::OnceLock;
 
 use arrow::datatypes::TimeUnit;
 use chrono_tz::{TZ_VARIANTS, Tz};
-use sail_common::datetime::calendar::ticks_per_second;
 use sail_common::datetime::timezone::SparkTimeZone;
 
 use super::parsing::consume_ignore_case;
@@ -450,10 +449,8 @@ pub(super) fn format_zone_name(
         SparkTimeZone::Iana(iana) => {
             let name = iana.name();
             if let Some(rule) = index.by_zone.get(name).and_then(|&i| index.rules.get(i)) {
-                let is_dst = rule.dst.is_some()
-                    && zone.is_daylight_savings_at_utc_secs(
-                        utc_ticks.div_euclid(ticks_per_second(unit)),
-                    );
+                let is_dst =
+                    rule.dst.is_some() && zone.is_daylight_savings_at_utc_ticks(utc_ticks, unit);
                 return Some(Cow::Borrowed(select_rule_text(rule, is_dst, full)));
             }
             if !full

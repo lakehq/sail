@@ -5,14 +5,21 @@ use std::sync::{Arc, LazyLock};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue};
-use datafusion_expr::expr::{BinaryExpr, HigherOrderFunction, InList, Lambda, LambdaVariable};
+use datafusion_expr::expr::{
+    BinaryExpr, FieldMetadata, HigherOrderFunction, InList, Lambda, LambdaVariable,
+};
 use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit};
 use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use sail_common::spec;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::metadata::{coerce_nested_type, field_spark_interval_metadata_raw};
-use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
+use sail_common_datafusion::metadata::{
+    SAIL_TIME_PRECISION_METADATA_KEY, coerce_nested_type, coerced_type_field,
+    field_spark_interval_metadata_raw,
+};
+use sail_common_datafusion::type_coercion::binary_type_coercion::{
+    comparison_coercion_with_session_timezone, try_type_union_resolution,
+};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
@@ -20,7 +27,7 @@ use sail_function::scalar::datetime::lower_cast::contains_temporal_or_interval_t
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_logical_optimizer::type_coercion::{
-    case_result_type, cast_case_result_value, cast_nested_value,
+    case_result_type, cast_case_result_value, cast_nested_value, time_cast_target_field,
 };
 
 use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal};
@@ -601,13 +608,40 @@ pub(super) fn coerce_conditional_values(
         expr::Expr::Case(case) => coerce_case_result_values(case, schema.as_ref()),
         // DataFusion simplifies its `coalesce` function to a CASE expression.
         expr::Expr::ScalarFunction(function) if function.name() == "coalesce" => {
-            Ok(cast_nested_coalesce_arguments(function, schema.as_ref()))
+            cast_nested_coalesce_arguments(function, schema.as_ref())
         }
         expr::Expr::ScalarFunction(function) if matches!(function.name(), "greatest" | "least") => {
-            Ok(cast_temporal_varargs(function, schema.as_ref()))
+            cast_temporal_varargs(function, schema.as_ref())
+        }
+        expr::Expr::ScalarFunction(function) if function.name() == "spark_array" => {
+            cast_mixed_time_array_arguments(function, schema.as_ref())
         }
         expression => Ok(expression),
     }
+}
+
+fn is_time_type(data_type: &DataType) -> bool {
+    matches!(
+        unwrap_dictionary_and_ree(data_type),
+        DataType::Time32(_) | DataType::Time64(_)
+    )
+}
+
+fn cast_with_preserved_time_precision(
+    expression: expr::Expr,
+    source_field: &Field,
+    target_type: &DataType,
+) -> DataFusionResult<expr::Expr> {
+    if source_field.data_type() == target_type {
+        return Ok(expression);
+    }
+    if let Some(field) = time_cast_target_field(source_field, target_type)? {
+        return Ok(expr::Expr::Cast(expr::Cast::new_from_field(
+            Box::new(expression),
+            field,
+        )));
+    }
+    Ok(cast(expression, target_type.clone()))
 }
 
 fn coerce_case_result_values(
@@ -615,52 +649,96 @@ fn coerce_case_result_values(
     schema: &DFSchema,
 ) -> DataFusionResult<expr::Expr> {
     // Leave values that are not typed yet, such as `grouping_id()`, to the analyzer.
-    let Ok(then_types) = case
+    let Ok(then_fields) = case
         .when_then_expr
         .iter()
-        .map(|(_, then)| then.get_type(schema))
+        .map(|(_, then)| then.to_field(schema).map(|(_, field)| field))
         .collect::<DataFusionResult<Vec<_>>>()
     else {
         return Ok(expr::Expr::Case(case));
     };
-    let Ok(else_type) = case
+    let Ok(else_field) = case
         .else_expr
         .as_ref()
-        .map(|value| value.get_type(schema))
+        .map(|value| value.to_field(schema).map(|(_, field)| field))
         .transpose()
     else {
         return Ok(expr::Expr::Case(case));
     };
+    let then_types = then_fields
+        .iter()
+        .map(|field| field.data_type().clone())
+        .collect::<Vec<_>>();
+    let else_type = else_field.as_ref().map(|field| field.data_type().clone());
     // The analyzer reports the error if there is no common type.
     let Some(common_type) = case_result_type(&then_types, else_type.as_ref()) else {
         return Ok(expr::Expr::Case(case));
     };
-    let coerce =
-        |value: Box<expr::Expr>, data_type: &DataType| -> DataFusionResult<Box<expr::Expr>> {
-            if data_type.is_null() {
-                // The analyzer casts NULL values, including parameters that are not bound yet.
-                Ok(value)
-            } else {
-                Ok(Box::new(cast_case_result_value(
-                    *value,
-                    data_type,
-                    &common_type,
-                    schema,
-                )?))
-            }
-        };
+    let coerce = |value: Box<expr::Expr>,
+                  source_field: &Field|
+     -> DataFusionResult<Box<expr::Expr>> {
+        let data_type = source_field.data_type();
+        if data_type.is_null() {
+            // The analyzer casts NULL values, including parameters that are not bound yet.
+            Ok(value)
+        } else if data_type != &common_type && is_time_type(data_type) && is_time_type(&common_type)
+        {
+            Ok(Box::new(cast_with_preserved_time_precision(
+                *value,
+                source_field,
+                &common_type,
+            )?))
+        } else {
+            Ok(Box::new(cast_case_result_value(
+                *value,
+                data_type,
+                &common_type,
+                schema,
+            )?))
+        }
+    };
     case.when_then_expr = case
         .when_then_expr
         .into_iter()
-        .zip(&then_types)
-        .map(|((when, then), data_type)| Ok((when, coerce(then, data_type)?)))
+        .zip(&then_fields)
+        .map(|((when, then), field)| Ok((when, coerce(then, field.as_ref())?)))
         .collect::<DataFusionResult<_>>()?;
     case.else_expr = case
         .else_expr
-        .zip(else_type.as_ref())
-        .map(|(value, data_type)| coerce(value, data_type))
+        .zip(else_field.as_ref())
+        .map(|(value, field)| coerce(value, field.as_ref()))
         .transpose()?;
-    Ok(expr::Expr::Case(case))
+
+    let case_expr = expr::Expr::Case(case);
+    // Upstream DataFusion's `Expr::Case::to_field` drops top-level field metadata.
+    // Preserve `sail:time_precision` when the unified TIME result precision is narrower
+    // than its Arrow `TimeUnit` default (e.g. `time(6)`, `time(7)`, `time(8)` on `Time64(ns)`).
+    if is_time_type(&common_type) {
+        let branch_fields = then_fields
+            .iter()
+            .chain(else_field.iter())
+            .map(AsRef::as_ref)
+            .collect::<Vec<_>>();
+        let (_, case_field) = case_expr.to_field(schema)?;
+        let unified = coerced_type_field(
+            &Field::new(
+                "cast",
+                case_field.data_type().clone(),
+                case_field.is_nullable(),
+            ),
+            &branch_fields,
+        )?;
+        if unified
+            .metadata()
+            .contains_key(SAIL_TIME_PRECISION_METADATA_KEY)
+        {
+            return Ok(expr::Expr::Cast(expr::Cast::new_from_field(
+                Box::new(case_expr),
+                Arc::new(unified),
+            )));
+        }
+    }
+    Ok(case_expr)
 }
 
 /// Casts the nested arguments of `coalesce` that already have the type that the analyzer
@@ -668,75 +746,166 @@ fn coerce_case_result_values(
 fn cast_nested_coalesce_arguments(
     mut function: expr::ScalarFunction,
     schema: &DFSchema,
-) -> expr::Expr {
-    let Ok(data_types) = function
+) -> DataFusionResult<expr::Expr> {
+    let Ok(arg_fields) = function
         .args
         .iter()
-        .map(|arg| arg.get_type(schema))
+        .map(|arg| arg.to_field(schema).map(|(_, field)| field))
         .collect::<DataFusionResult<Vec<_>>>()
     else {
-        return expr::Expr::ScalarFunction(function);
+        return Ok(expr::Expr::ScalarFunction(function));
     };
+    let data_types = arg_fields
+        .iter()
+        .map(|field| field.data_type().clone())
+        .collect::<Vec<_>>();
     let Ok(mut coerced_types) = try_type_union_resolution(&data_types) else {
-        return expr::Expr::ScalarFunction(function);
+        return Ok(expr::Expr::ScalarFunction(function));
     };
     if let Some(common) = coerced_types.first()
         && common.is_nested()
     {
         let sources = data_types.iter().collect::<Vec<_>>();
         let Ok(resolved) = coerce_nested_type(common.clone(), &sources) else {
-            return expr::Expr::ScalarFunction(function);
+            return Ok(expr::Expr::ScalarFunction(function));
         };
         coerced_types.fill(resolved);
     }
     function.args = function
         .args
         .into_iter()
-        .zip(data_types.iter().zip(&coerced_types))
-        .map(|(arg, (data_type, coerced_type))| {
+        .zip(arg_fields.iter().zip(&coerced_types))
+        .map(|(arg, (field, coerced_type))| {
+            let data_type = field.data_type();
             if data_type == coerced_type {
-                cast_nested_value(arg, data_type)
+                Ok(cast_nested_value(arg, data_type))
             } else if !data_type.is_null() && contains_temporal_or_interval_type(coerced_type) {
-                cast(arg, coerced_type.clone())
+                cast_with_preserved_time_precision(arg, field.as_ref(), coerced_type)
             } else {
-                arg
+                Ok(arg)
             }
         })
-        .collect();
-    expr::Expr::ScalarFunction(function)
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    Ok(expr::Expr::ScalarFunction(function))
 }
 
 /// Casts mixed temporal arguments of `greatest`/`least` to their common type so enclosing
 /// expressions (`typeof`, `CAST(... AS TIMESTAMP_NTZ)`, `hour`, etc.) observe the resolved
 /// common temporal type before analyzer `TypeCoercion` runs.
-fn cast_temporal_varargs(mut function: expr::ScalarFunction, schema: &DFSchema) -> expr::Expr {
-    let Ok(data_types) = function
+fn cast_temporal_varargs(
+    mut function: expr::ScalarFunction,
+    schema: &DFSchema,
+) -> DataFusionResult<expr::Expr> {
+    let Ok(arg_fields) = function
         .args
         .iter()
-        .map(|arg| arg.get_type(schema))
+        .map(|arg| arg.to_field(schema).map(|(_, field)| field))
         .collect::<DataFusionResult<Vec<_>>>()
     else {
-        return expr::Expr::ScalarFunction(function);
+        return Ok(expr::Expr::ScalarFunction(function));
     };
+    let data_types = arg_fields
+        .iter()
+        .map(|field| field.data_type().clone())
+        .collect::<Vec<_>>();
     if !data_types.iter().any(contains_temporal_or_interval_type) {
-        return expr::Expr::ScalarFunction(function);
+        return Ok(expr::Expr::ScalarFunction(function));
     }
     let Ok(coerced_types) = try_type_union_resolution(&data_types) else {
-        return expr::Expr::ScalarFunction(function);
+        return Ok(expr::Expr::ScalarFunction(function));
     };
     function.args = function
         .args
         .into_iter()
-        .zip(data_types.iter().zip(&coerced_types))
-        .map(|(arg, (data_type, coerced_type))| {
-            if data_type != coerced_type && !data_type.is_null() {
-                cast(arg, coerced_type.clone())
+        .zip(arg_fields.iter().zip(&coerced_types))
+        .map(|(arg, (field, coerced_type))| {
+            if field.data_type() != coerced_type && !field.data_type().is_null() {
+                cast_with_preserved_time_precision(arg, field.as_ref(), coerced_type)
             } else {
-                arg
+                Ok(arg)
             }
         })
-        .collect();
-    expr::Expr::ScalarFunction(function)
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    Ok(expr::Expr::ScalarFunction(function))
+}
+
+/// Pre-casts mixed-unit `TIME` (or untyped `NULL` + `TIME` with `sail:time_precision`)
+/// arguments of `spark_array` while preserving each operand's `sail:time_precision` metadata
+/// before DataFusion's `fields_with_udf` drops implicit precision when widening `Time32`/`Time64`
+/// or `Null` to a finer `TimeUnit`.
+fn cast_mixed_time_array_arguments(
+    mut function: expr::ScalarFunction,
+    schema: &DFSchema,
+) -> DataFusionResult<expr::Expr> {
+    let Ok(arg_fields) = function
+        .args
+        .iter()
+        .map(|arg| arg.to_field(schema).map(|(_, field)| field))
+        .collect::<DataFusionResult<Vec<_>>>()
+    else {
+        return Ok(expr::Expr::ScalarFunction(function));
+    };
+    if !arg_fields.iter().any(|f| is_time_type(f.data_type()))
+        || !arg_fields
+            .iter()
+            .all(|f| f.data_type().is_null() || is_time_type(f.data_type()))
+    {
+        return Ok(expr::Expr::ScalarFunction(function));
+    }
+    let data_types = arg_fields
+        .iter()
+        .map(|field| field.data_type().clone())
+        .collect::<Vec<_>>();
+    let Ok(coerced_types) = try_type_union_resolution(&data_types) else {
+        return Ok(expr::Expr::ScalarFunction(function));
+    };
+    let Some(common_type) = coerced_types.first() else {
+        return Ok(expr::Expr::ScalarFunction(function));
+    };
+    let source_fields = arg_fields.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+    let unified = coerced_type_field(
+        &Field::new("cast", common_type.clone(), true),
+        &source_fields,
+    )?;
+    let has_time_meta = unified
+        .metadata()
+        .contains_key(SAIL_TIME_PRECISION_METADATA_KEY);
+    let needs_cast = arg_fields.iter().zip(&coerced_types).any(|(f, ct)| {
+        if f.data_type().is_null() {
+            has_time_meta
+        } else {
+            f.data_type() != ct
+        }
+    });
+    if !needs_cast {
+        return Ok(expr::Expr::ScalarFunction(function));
+    }
+    function.args = function
+        .args
+        .into_iter()
+        .zip(arg_fields.iter().zip(&coerced_types))
+        .map(|(arg, (field, coerced_type))| {
+            if field.data_type().is_null() && has_time_meta {
+                if matches!(arg, expr::Expr::Literal(ScalarValue::Null, _)) {
+                    let meta = FieldMetadata::from(unified.metadata().clone());
+                    Ok(expr::Expr::Literal(
+                        ScalarValue::try_from(coerced_type)?,
+                        Some(meta),
+                    ))
+                } else {
+                    Ok(expr::Expr::Cast(expr::Cast::new_from_field(
+                        Box::new(arg),
+                        Arc::new(unified.clone()),
+                    )))
+                }
+            } else if field.data_type() != coerced_type && !field.data_type().is_null() {
+                cast_with_preserved_time_precision(arg, field.as_ref(), coerced_type)
+            } else {
+                Ok(arg)
+            }
+        })
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    Ok(expr::Expr::ScalarFunction(function))
 }
 
 /// Whether to compare FLOAT and integral operands as DOUBLE, like Spark ANSI. Integral
@@ -880,6 +1049,41 @@ fn cast_comparison_operand(expression: expr::Expr, from: &DataType, to: &DataTyp
     }
 }
 
+fn has_mixed_time_units(left: &DataType, right: &DataType) -> bool {
+    let left = unwrap_dictionary_and_ree(left);
+    let right = unwrap_dictionary_and_ree(right);
+    match (left, right) {
+        (
+            DataType::Time32(u1) | DataType::Time64(u1),
+            DataType::Time32(u2) | DataType::Time64(u2),
+        ) => u1 != u2,
+        (DataType::Struct(lf), DataType::Struct(rf)) if lf.len() == rf.len() => lf
+            .iter()
+            .zip(rf.iter())
+            .any(|(l, r)| has_mixed_time_units(l.data_type(), r.data_type())),
+        (
+            DataType::List(l)
+            | DataType::LargeList(l)
+            | DataType::FixedSizeList(l, _)
+            | DataType::ListView(l)
+            | DataType::LargeListView(l),
+            DataType::List(r)
+            | DataType::LargeList(r)
+            | DataType::FixedSizeList(r, _)
+            | DataType::ListView(r)
+            | DataType::LargeListView(r),
+        ) => has_mixed_time_units(l.data_type(), r.data_type()),
+        (DataType::Map(l, _), DataType::Map(r, _)) => {
+            has_mixed_time_units(l.data_type(), r.data_type())
+        }
+        (DataType::Union(lf, _), DataType::Union(rf, _)) if lf.len() == rf.len() => lf
+            .iter()
+            .zip(rf.iter())
+            .any(|((_, l), (_, r))| has_mixed_time_units(l.data_type(), r.data_type())),
+        _ => false,
+    }
+}
+
 fn coerce_comparison_pair(
     left: expr::Expr,
     right: expr::Expr,
@@ -887,13 +1091,13 @@ fn coerce_comparison_pair(
     schema: &DFSchemaRef,
     config: &PlanConfig,
 ) -> DataFusionResult<(expr::Expr, expr::Expr)> {
-    let ((left, _), (right, _)) = align_comparison_inputs(
+    let ((mut left, _), (mut right, _)) = align_comparison_inputs(
         vec![(left, schema.as_ref()), (right, schema.as_ref())],
         config.case_sensitive,
     )?
     .two()?;
-    let left_type = left.get_type(schema.as_ref())?;
-    let right_type = right.get_type(schema.as_ref())?;
+    let mut left_type = left.get_type(schema.as_ref())?;
+    let mut right_type = right.get_type(schema.as_ref())?;
 
     if config.ansi_mode
         && widens_float_comparison(&[(&left, &left_type), (&right, &right_type)])
@@ -901,10 +1105,27 @@ fn coerce_comparison_pair(
             &[left_type.clone(), right_type.clone()],
             config.case_sensitive,
         )
+        && let Ok((left_target, right_target)) = targets.two()
+    {
+        left = cast_comparison_operand(left, &left_type, &left_target);
+        right = cast_comparison_operand(right, &right_type, &right_target);
+        left_type = left_target;
+        right_type = right_target;
+    }
+
+    // Upstream DataFusion's `BinaryTypeCoercer` (invoked by `Projection::try_new` and
+    // `Filter::try_new` before Sail's analyzer `TypeCoercion` runs) does not coerce
+    // cross-unit `Time32`/`Time64` operands. Widen them here via Sail's comparison coercion.
+    if has_mixed_time_units(&left_type, &right_type)
+        && let Some(common_type) = comparison_coercion_with_session_timezone(
+            &left_type,
+            &right_type,
+            Some(config.session_timezone.as_ref()),
+        )
     {
         return Ok((
-            cast_comparison_operand(left, &left_type, &targets[0]),
-            cast_comparison_operand(right, &right_type, &targets[1]),
+            cast_comparison_operand(left, &left_type, &common_type),
+            cast_comparison_operand(right, &right_type, &common_type),
         ));
     }
 

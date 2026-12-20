@@ -3,6 +3,7 @@
 use arrow::datatypes::DataType;
 use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
+use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -101,7 +102,8 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     } = input;
     let (left, right) = arguments.two()?;
     let schema = function_context.schema;
-    let left_type = left.get_type(schema)?;
+    let (_, left_field) = left.to_field(schema)?;
+    let left_type = left_field.data_type().clone();
     // The first argument is evaluated twice, so a volatile one keeps the native function.
     // TODO: The native function returns the common type rather than the first argument's type.
     if left.is_volatile() {
@@ -111,9 +113,11 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     if right_type == left_type || right_type.is_null() {
         return Ok(expr_fn::nullif(left, right));
     }
+    let null_metadata = (!left_field.metadata().is_empty())
+        .then(|| FieldMetadata::from(left_field.metadata().clone()));
     Ok(when(
         left.clone().eq(right),
-        lit(ScalarValue::try_from(&left_type)?),
+        expr::Expr::Literal(ScalarValue::try_from(&left_type)?, null_metadata),
     )
     .otherwise(left)?)
 }

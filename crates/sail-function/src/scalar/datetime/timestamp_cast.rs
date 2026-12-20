@@ -34,7 +34,9 @@ use sail_common_datafusion::array::transform::{
     MapArrayOptions, cast_with_options_euclid, map_arrow_array_with_fields, relabel_array,
 };
 use sail_common_datafusion::data_type::unpacked_values_nullable;
-use sail_common_datafusion::metadata::field_spark_interval_metadata;
+use sail_common_datafusion::metadata::{
+    field_spark_interval_metadata, field_time_precision_metadata_raw,
+};
 use sail_common_datafusion::session::time_zone::{
     effective_query_start_utc_micros, session_time_zone,
 };
@@ -51,7 +53,9 @@ use crate::scalar::datetime::interval::{
     CalendarInterval, DayTimeInterval, YearMonthInterval, YearMonthIntervalMonths,
 };
 use crate::scalar::datetime::lower_cast::day_time_end_field_multiplier;
-use crate::scalar::datetime::time::{Time, time_precision_for_data_type};
+use crate::scalar::datetime::time::{
+    Time, time_data_type_for_precision, time_precision_for_data_type,
+};
 use crate::scalar::datetime::timestamp::{NumericTimestampMode, Timestamp};
 use crate::scalar::datetime::timestamp_numeric::{TimeToNumeric, TimestampToNumeric};
 use crate::scalar::datetime::utils::common::{
@@ -378,9 +382,24 @@ impl ScalarUDFImpl for ContainerTemporalCast {
                 args.arg_fields.len(),
             ));
         };
-        let nullable = source.is_nullable()
-            || unpacked_values_nullable(source.data_type())
-            || self.target.is_nullable();
+        let src_is_container = source.data_type().is_nested()
+            && !matches!(source.data_type(), DataType::RunEndEncoded(_, _));
+        let tgt_is_container = self.target.data_type().is_nested()
+            && !matches!(self.target.data_type(), DataType::RunEndEncoded(_, _));
+        let cross_to_fixed_size_list =
+            matches!(self.target.data_type(), DataType::FixedSizeList(_, _))
+                && !matches!(source.data_type(), DataType::FixedSizeList(_, _));
+        let nullable = if !self.is_try
+            && src_is_container
+            && tgt_is_container
+            && !(cross_to_fixed_size_list && !self.ansi_mode)
+        {
+            source.is_nullable()
+        } else {
+            source.is_nullable()
+                || unpacked_values_nullable(source.data_type())
+                || self.target.is_nullable()
+        };
         Ok(Arc::new(
             self.target
                 .as_ref()
@@ -460,8 +479,7 @@ impl ScalarUDFImpl for ContainerTemporalCast {
             let source_field: &Field = match args.arg_fields.first() {
                 Some(f) if f.data_type() == array.data_type() => f.as_ref(),
                 Some(f) => {
-                    fallback_source_field =
-                        f.as_ref().clone().with_data_type(array.data_type().clone());
+                    fallback_source_field = reconcile_source_field(f.as_ref(), array.data_type());
                     &fallback_source_field
                 }
                 None => {
@@ -544,6 +562,103 @@ fn list_item_field(dt: &DataType) -> Option<&FieldRef> {
         | DataType::LargeListView(f) => Some(f),
         _ => None,
     }
+}
+
+fn reconcile_child_field(schema_field: &Field, runtime_field: &Field) -> FieldRef {
+    let mut meta = runtime_field.metadata().clone();
+    let mut schema_dt = schema_field.data_type();
+    if !matches!(runtime_field.data_type(), DataType::RunEndEncoded(_, _)) {
+        while let DataType::RunEndEncoded(_, inner) = schema_dt {
+            for (k, v) in inner.metadata() {
+                meta.insert(k.clone(), v.clone());
+            }
+            schema_dt = inner.data_type();
+        }
+    }
+    for (k, v) in schema_field.metadata() {
+        meta.insert(k.clone(), v.clone());
+    }
+    let dt = reconcile_source_data_type(schema_dt, runtime_field.data_type());
+    Arc::new(runtime_field.clone().with_data_type(dt).with_metadata(meta))
+}
+
+fn reconcile_source_data_type(schema_dt: &DataType, runtime_dt: &DataType) -> DataType {
+    if schema_dt == runtime_dt {
+        return schema_dt.clone();
+    }
+    if let (Some(s), Some(r)) = (list_item_field(schema_dt), list_item_field(runtime_dt)) {
+        let item = reconcile_child_field(s, r);
+        return match runtime_dt {
+            DataType::List(_) => DataType::List(item),
+            DataType::LargeList(_) => DataType::LargeList(item),
+            DataType::ListView(_) => DataType::ListView(item),
+            DataType::LargeListView(_) => DataType::LargeListView(item),
+            DataType::FixedSizeList(_, n) => DataType::FixedSizeList(item, *n),
+            _ => runtime_dt.clone(),
+        };
+    }
+    match (schema_dt, runtime_dt) {
+        (DataType::Struct(sf), DataType::Struct(rf)) if sf.len() == rf.len() => DataType::Struct(
+            sf.iter()
+                .zip(rf.iter())
+                .map(|(s, r)| reconcile_child_field(s, r))
+                .collect(),
+        ),
+        (DataType::Map(s, _), DataType::Map(r, sorted)) => {
+            DataType::Map(reconcile_child_field(s, r), *sorted)
+        }
+        (DataType::Union(sf, _), DataType::Union(rf, mode)) => {
+            let fields = rf
+                .iter()
+                .map(|(id, r)| {
+                    let reconciled = sf
+                        .iter()
+                        .find(|(sid, _)| *sid == id)
+                        .map(|(_, s)| reconcile_child_field(s, r))
+                        .unwrap_or_else(|| Arc::clone(r));
+                    (id, reconciled)
+                })
+                .collect();
+            DataType::Union(fields, *mode)
+        }
+        (DataType::Dictionary(_, sv), DataType::Dictionary(rk, rv)) => {
+            DataType::Dictionary(rk.clone(), Box::new(reconcile_source_data_type(sv, rv)))
+        }
+        (DataType::RunEndEncoded(_, sv), DataType::RunEndEncoded(rre, rv)) => {
+            DataType::RunEndEncoded(Arc::clone(rre), reconcile_child_field(sv, rv))
+        }
+        (DataType::Dictionary(_, sv), r) => reconcile_source_data_type(sv, r),
+        (s, DataType::Dictionary(rk, rv)) => {
+            DataType::Dictionary(rk.clone(), Box::new(reconcile_source_data_type(s, rv)))
+        }
+        (DataType::RunEndEncoded(_, sv), r) => reconcile_source_data_type(sv.data_type(), r),
+        (s, DataType::RunEndEncoded(rre, rv)) => DataType::RunEndEncoded(
+            Arc::clone(rre),
+            Arc::new(
+                rv.as_ref()
+                    .clone()
+                    .with_data_type(reconcile_source_data_type(s, rv.data_type())),
+            ),
+        ),
+        _ => runtime_dt.clone(),
+    }
+}
+
+fn reconcile_source_field(field: &Field, array_type: &DataType) -> Field {
+    let mut meta = field.metadata().clone();
+    let mut schema_dt = field.data_type();
+    if !matches!(array_type, DataType::RunEndEncoded(_, _)) {
+        while let DataType::RunEndEncoded(_, inner) = schema_dt {
+            for (k, v) in inner.metadata() {
+                if !meta.contains_key(k) {
+                    meta.insert(k.clone(), v.clone());
+                }
+            }
+            schema_dt = inner.data_type();
+        }
+    }
+    let dt = reconcile_source_data_type(schema_dt, array_type);
+    field.clone().with_data_type(dt).with_metadata(meta)
 }
 
 fn is_cross_shell_list_cast(src_dt: &DataType, tgt_dt: &DataType) -> bool {
@@ -1010,6 +1125,13 @@ fn convert_leaf(
         return Ok(new_null_array(tgt_dt, array.len()));
     }
     let opts = ctx.cast_options();
+    // Per Spark `IntervalUtils.scala:860-991` and `Cast.scala:1407-1419`, ANSI interval <->
+    // numeric casts always throw on overflow under `CAST` even when `ansi_mode == false`, and
+    // return `NULL` only under `TRY_CAST`.
+    let interval_opts = CastOptions {
+        safe: ctx.is_try,
+        ..Default::default()
+    };
 
     match tgt_dt {
         DataType::Date32 => match src_dt {
@@ -1134,7 +1256,11 @@ fn convert_leaf(
             ) {
                 return cast_mismatch(src_dt, tgt_dt);
             }
-            let precision = time_precision_for_data_type(tgt_dt).unwrap_or(6);
+            let default_precision = time_precision_for_data_type(tgt_dt).unwrap_or(6);
+            let precision = field_time_precision_metadata_raw(target_field)
+                .and_then(|raw| raw.parse::<u8>().ok())
+                .filter(|&p| &time_data_type_for_precision(p) == tgt_dt)
+                .unwrap_or(default_precision);
             ctx.invoke(
                 Time::new_cast(
                     ctx.ansi_mode,
@@ -1150,7 +1276,7 @@ fn convert_leaf(
             array,
         ),
         DataType::Interval(IntervalUnit::YearMonth) if src_dt.is_integer() => {
-            let months = cast_leaf_with_error_class(array, &DataType::Int32, &opts)?;
+            let months = cast_leaf_with_error_class(array, &DataType::Int32, &interval_opts)?;
             let p = months
                 .as_primitive_opt::<Int32Type>()
                 .ok_or_else(|| exec_datafusion_err!("expected Int32Array"))?;
@@ -1167,7 +1293,7 @@ fn convert_leaf(
             };
             let scaled: PrimitiveArray<Int32Type> = if mul == 1 {
                 p.clone()
-            } else if opts.safe {
+            } else if interval_opts.safe {
                 p.unary_opt::<_, Int32Type>(|v| v.checked_mul(mul))
             } else {
                 p.try_unary::<_, Int32Type, _>(|v| {
@@ -1198,26 +1324,29 @@ fn convert_leaf(
             let mul = day_time_end_field_multiplier(target_field);
             let scaled: ArrayRef = match src_dt {
                 DataType::Decimal32(..) => {
-                    scale_decimal_to_i64::<Decimal32Type>(array, mul, opts.safe, |v| {
+                    scale_decimal_to_i64::<Decimal32Type>(array, mul, interval_opts.safe, |v| {
                         i256::from_i128(i128::from(v))
                     })?
                 }
                 DataType::Decimal64(..) => {
-                    scale_decimal_to_i64::<Decimal64Type>(array, mul, opts.safe, |v| {
+                    scale_decimal_to_i64::<Decimal64Type>(array, mul, interval_opts.safe, |v| {
                         i256::from_i128(i128::from(v))
                     })?
                 }
-                DataType::Decimal128(..) => {
-                    scale_decimal_to_i64::<Decimal128Type>(array, mul, opts.safe, i256::from_i128)?
-                }
+                DataType::Decimal128(..) => scale_decimal_to_i64::<Decimal128Type>(
+                    array,
+                    mul,
+                    interval_opts.safe,
+                    i256::from_i128,
+                )?,
                 DataType::Decimal256(..) => scale_decimal_to_i64::<Decimal256Type>(
                     array,
                     mul,
-                    opts.safe,
+                    interval_opts.safe,
                     std::convert::identity,
                 )?,
                 dt if dt.is_floating() => {
-                    let f = cast_with_options(array.as_ref(), &DataType::Float64, &opts)?;
+                    let f = cast_with_options(array.as_ref(), &DataType::Float64, &interval_opts)?;
                     let p = f
                         .as_primitive_opt::<Float64Type>()
                         .ok_or_else(|| exec_datafusion_err!("expected Float64Array"))?;
@@ -1227,7 +1356,7 @@ fn convert_leaf(
                             && (-9223372036854775808.0..9223372036854775808.0).contains(&s))
                         .then_some(s as i64)
                     };
-                    Arc::new(if opts.safe {
+                    Arc::new(if interval_opts.safe {
                         p.unary_opt::<_, Int64Type>(convert)
                     } else {
                         p.try_unary::<_, Int64Type, _>(|v| {
@@ -1240,11 +1369,11 @@ fn convert_leaf(
                     })
                 }
                 _ => {
-                    let i = cast_leaf_with_error_class(array, &DataType::Int64, &opts)?;
+                    let i = cast_leaf_with_error_class(array, &DataType::Int64, &interval_opts)?;
                     let p = i
                         .as_primitive_opt::<Int64Type>()
                         .ok_or_else(|| exec_datafusion_err!("expected Int64Array"))?;
-                    Arc::new(if opts.safe {
+                    Arc::new(if interval_opts.safe {
                         p.unary_opt::<_, Int64Type>(|v| v.checked_mul(mul))
                     } else {
                         p.try_unary::<_, Int64Type, _>(|v| {
@@ -1257,7 +1386,7 @@ fn convert_leaf(
                     })
                 }
             };
-            Ok(cast_with_options(scaled.as_ref(), tgt_dt, &opts)?)
+            Ok(cast_with_options(scaled.as_ref(), tgt_dt, &interval_opts)?)
         }
         DataType::Boolean => match src_dt {
             DataType::Timestamp(_, Some(_)) if !ctx.ansi_mode && !ctx.is_try => {
@@ -1298,13 +1427,13 @@ fn convert_leaf(
             (DataType::Duration(unit), _) => {
                 let qualifier = field_spark_interval_metadata(source_field)?;
                 let div = day_time_end_field_multiplier(source_field);
-                let raw = cast_with_options(array.as_ref(), &DataType::Int64, &opts)?;
+                let raw = cast_with_options(array.as_ref(), &DataType::Int64, &interval_opts)?;
                 let p = raw
                     .as_primitive_opt::<Int64Type>()
                     .ok_or_else(|| exec_datafusion_err!("expected Int64Array"))?;
                 if tgt_dt.is_integer() {
                     let scaled: ArrayRef = Arc::new(p.unary::<_, Int64Type>(|v| v / div));
-                    cast_leaf_with_error_class(&scaled, tgt_dt, &opts)
+                    cast_leaf_with_error_class(&scaled, tgt_dt, &interval_opts)
                 } else if tgt_dt.is_decimal() {
                     let dec128: Decimal128Array = if matches!(
                         qualifier,
@@ -1328,11 +1457,11 @@ fn convert_leaf(
                             .with_precision_and_scale(20, src_scale)?
                     };
                     let dec_ref: ArrayRef = Arc::new(dec128);
-                    cast_leaf_with_error_class(&dec_ref, tgt_dt, &opts)
+                    cast_leaf_with_error_class(&dec_ref, tgt_dt, &interval_opts)
                 } else {
                     let scaled: ArrayRef =
                         Arc::new(p.unary::<_, Float64Type>(|v| (v as f64) / (div as f64)));
-                    cast_leaf_with_error_class(&scaled, tgt_dt, &opts)
+                    cast_leaf_with_error_class(&scaled, tgt_dt, &interval_opts)
                 }
             }
             (DataType::Interval(IntervalUnit::YearMonth), _) if tgt_dt.is_integer() => {
@@ -1351,7 +1480,7 @@ fn convert_leaf(
                 } else {
                     months
                 };
-                cast_leaf_with_error_class(&scaled, tgt_dt, &opts)
+                cast_leaf_with_error_class(&scaled, tgt_dt, &interval_opts)
             }
             (
                 DataType::Float16 | DataType::Float32 | DataType::Float64,

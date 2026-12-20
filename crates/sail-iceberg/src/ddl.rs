@@ -13,7 +13,7 @@ use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext, TableKind};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSourceAlterTableOperation;
-use sail_common_datafusion::session::time_zone::session_spark_time_zone;
+use sail_common_datafusion::session::time_zone::{session_spark_time_zone, session_time_zone};
 
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
 use crate::datasource::type_converter::arrow_field_to_iceberg;
@@ -80,7 +80,9 @@ pub(crate) async fn alter_catalog_table(
         .then(|| crate::catalog_support::table_display(&metadata))
         .transpose()?;
     let changes = (!use_iceberg_display)
-        .then(|| catalog_alter_options(operation))
+        .then(|| {
+            catalog_alter_options(operation, session_time_zone(ctx.session_config().options()))
+        })
         .transpose()?;
     metadata.metadata_log.push(previous_entry);
     metadata.last_updated_ms = crate::utils::timestamp::monotonic_timestamp_ms();
@@ -162,6 +164,7 @@ fn apply_catalog_operation(
 
 fn catalog_alter_options(
     operation: &LakeSourceAlterTableOperation,
+    session_time_zone: Option<&str>,
 ) -> Result<Vec<AlterTableOptions>> {
     Ok(match operation {
         LakeSourceAlterTableOperation::AlterSnapshotReference { operation } => {
@@ -256,6 +259,7 @@ fn catalog_alter_options(
             vec![AlterTableOptions::AlterColumnDefault {
                 name: column_path.clone(),
                 default: default.clone(),
+                session_time_zone: session_time_zone.map(str::to_owned),
             }]
         }
         LakeSourceAlterTableOperation::AddCheckConstraint { .. }
@@ -1175,7 +1179,7 @@ mod tests {
                     },
                     case_sensitive: true,
                 };
-                let options = catalog_alter_options(&operation)?;
+                let options = catalog_alter_options(&operation, None)?;
                 let operation = LakeSourceAlterTableOperation::from(&options[0]);
                 let result =
                     apply_operation(&mut metadata, &operation, &SparkTimeZone::FixedOffset(0));

@@ -2203,6 +2203,7 @@ mod tests {
                     properties: vec![],
                     is_external: true,
                     is_write_precondition: true,
+                    session_time_zone: None,
                 };
                 let input =
                     ArrowSchema::new(vec![Field::new("replacement", DataType::Int64, false)]);
@@ -2516,6 +2517,7 @@ mod tests {
                 properties: vec![],
                 is_external: true,
                 is_write_precondition: true,
+                session_time_zone: None,
             };
             provider
                 .create_table(&namespace, "t", options.clone())

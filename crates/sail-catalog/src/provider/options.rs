@@ -47,6 +47,8 @@ pub struct CreateTableOptions {
     pub is_external: bool,
     #[serde(default)]
     pub is_write_precondition: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_time_zone: Option<String>,
 }
 
 /// The state of a table that the catalog stages before the table is created.
@@ -284,6 +286,8 @@ pub enum AlterTableOptions {
     AlterColumnDefault {
         name: Vec<String>,
         default: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_time_zone: Option<String>,
     },
     DropCheckConstraint {
         name: String,
@@ -391,7 +395,7 @@ impl From<&AlterTableOptions>
                 metadata: metadata.clone(),
                 case_sensitive: *case_sensitive,
             },
-            AlterTableOptions::AlterColumnDefault { name, default } => {
+            AlterTableOptions::AlterColumnDefault { name, default, .. } => {
                 LakeSourceAlterTableOperation::AlterColumnDefault {
                     column_path: name.clone(),
                     default: default.clone(),

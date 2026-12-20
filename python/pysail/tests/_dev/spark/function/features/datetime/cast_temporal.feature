@@ -304,3 +304,55 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
          |-- ext_sec: decimal(8,6) (nullable = true)
          |-- fn_sec: integer (nullable = true)
         """
+
+    Scenario Outline: Legacy container interval and numeric overflow errors on CAST: <case>
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT <expr>
+        """
+      Then query error (?i)(CAST_OVERFLOW|ARITHMETIC_OVERFLOW|NUMERIC_VALUE_OUT_OF_RANGE|Can't cast|overflow|too large)
+
+      Examples:
+        | case                     | expr                                                                           |
+        | DAY to TINYINT struct    | CAST(named_struct('d', INTERVAL '200' DAY) AS STRUCT<d: TINYINT>)              |
+        | YEAR to TINYINT struct   | CAST(named_struct('y', INTERVAL '200' YEAR) AS STRUCT<y: TINYINT>)             |
+        | DECIMAL to DAY struct    | CAST(named_struct('d', 106751992.0BD) AS STRUCT<d: INTERVAL DAY>)              |
+        | SECOND to DECIMAL struct | CAST(named_struct('d', INTERVAL '1234.56' SECOND) AS STRUCT<d: DECIMAL(5, 2)>) |
+
+    Scenario: Legacy container TRY_CAST returns NULL on interval and numeric overflow
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          TRY_CAST(named_struct('d', INTERVAL '200' DAY) AS STRUCT<d: TINYINT>).d AS day_i8,
+          TRY_CAST(named_struct('y', INTERVAL '200' YEAR) AS STRUCT<y: TINYINT>).y AS year_i8,
+          TRY_CAST(named_struct('d', 106751992.0BD) AS STRUCT<d: INTERVAL DAY>).d AS dec_day
+        """
+      Then query result
+        | day_i8 | year_i8 | dec_day |
+        | NULL   | NULL    | NULL    |
+
+    Scenario: Special datetime CAST stays nullable while typed literal and container temporal CAST keep outer non-nullability
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT
+          CAST('today' AS TIMESTAMP) AS cast_ts_today,
+          CAST('today' AS TIMESTAMP_NTZ) AS cast_ntz_today,
+          TIMESTAMP_NTZ 'today' AS lit_ntz_today,
+          TIMESTAMP_NTZ 'tomorrow' AS lit_ntz_tomorrow,
+          TIMESTAMP_NTZ 'yesterday' AS lit_ntz_yesterday,
+          CAST(array(DATE '2024-01-01') AS ARRAY<TIMESTAMP_NTZ>) AS arr_date_to_ntz
+        """
+      Then query schema
+        """
+        root
+         |-- cast_ts_today: timestamp (nullable = true)
+         |-- cast_ntz_today: timestamp_ntz (nullable = true)
+         |-- lit_ntz_today: timestamp_ntz (nullable = false)
+         |-- lit_ntz_tomorrow: timestamp_ntz (nullable = false)
+         |-- lit_ntz_yesterday: timestamp_ntz (nullable = false)
+         |-- arr_date_to_ntz: array (nullable = false)
+         |    |-- element: timestamp_ntz (containsNull = true)
+        """

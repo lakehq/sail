@@ -1302,6 +1302,7 @@ impl PlanResolver<'_> {
                         properties,
                         is_external: table_is_external || write_options_had_location,
                         is_write_precondition: true,
+                        session_time_zone: Some(self.config.session_timezone.to_string()),
                     };
                     let data_source = self
                         .ctx
@@ -1524,11 +1525,7 @@ impl PlanResolver<'_> {
                                     stage_options.location = None;
                                 }
                                 let staged = match manager
-                                    .stage_table_replacement_in_time_zone(
-                                        &catalog_table,
-                                        stage_options,
-                                        self.config.spark_timezone,
-                                    )
+                                    .stage_table_replacement(&catalog_table, stage_options)
                                     .await
                                 {
                                     Ok(Some(staged)) => Some(staged),
@@ -2380,6 +2377,7 @@ impl PlanResolver<'_> {
             properties: option_properties,
             is_external: existing_is_external,
             is_write_precondition: true,
+            session_time_zone: Some(self.config.session_timezone.to_string()),
         };
         if let Some(plan) = manager
             .prepare_delta_in_place_replace(
