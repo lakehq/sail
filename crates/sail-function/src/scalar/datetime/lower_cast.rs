@@ -17,9 +17,10 @@ use sail_common::datetime::calendar::{MILLIS_PER_DAY, ticks_per_second, unit_ran
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata};
 use sail_common_datafusion::array::record_batch::normalize_field_timestamps_to_utc;
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    field_spark_interval_metadata, field_time_precision_metadata_raw,
+    SAIL_TIME_PRECISION_METADATA_KEY, field_spark_interval_metadata, field_time_precision,
+    field_time_precision_metadata_raw, field_with_time_precision,
 };
 use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 
@@ -235,6 +236,16 @@ fn leaf_cast_requires_sail_temporal(src_leaf: &DataType, tgt_leaf: &DataType) ->
     }
 }
 
+fn field_is_session_timezone_sensitive_cast(src: &Field, tgt: &Field) -> bool {
+    if matches!(
+        (field_time_precision(src), field_time_precision(tgt)),
+        (Some(sp), Some(tp)) if sp > tp
+    ) {
+        return true;
+    }
+    is_session_timezone_sensitive_cast(src.data_type(), tgt.data_type())
+}
+
 /// Returns `true` when casting `source` to `target` involves at least one leaf or container
 /// temporal conversion requiring Spark session-timezone-aware Sail cast lowering.
 pub fn is_session_timezone_sensitive_cast(source: &DataType, target: &DataType) -> bool {
@@ -244,21 +255,28 @@ pub fn is_session_timezone_sensitive_cast(source: &DataType, target: &DataType) 
     if let DataType::Dictionary(_, inner_src) = source {
         return is_session_timezone_sensitive_cast(inner_src, target);
     }
-    if let DataType::RunEndEncoded(_, inner_src) = source {
-        return is_session_timezone_sensitive_cast(inner_src.data_type(), target);
-    }
     if let DataType::Dictionary(_, inner_tgt) = target {
         return is_session_timezone_sensitive_cast(source, inner_tgt);
     }
+    if let (DataType::RunEndEncoded(_, inner_src), DataType::RunEndEncoded(_, inner_tgt)) =
+        (source, target)
+    {
+        return field_is_session_timezone_sensitive_cast(inner_src, inner_tgt);
+    }
+    if let DataType::RunEndEncoded(_, inner_src) = source {
+        let tgt = Field::new("", target.clone(), true);
+        return field_is_session_timezone_sensitive_cast(inner_src, &tgt);
+    }
     if let DataType::RunEndEncoded(_, inner_tgt) = target {
-        return is_session_timezone_sensitive_cast(source, inner_tgt.data_type());
+        let src = Field::new("", source.clone(), true);
+        return field_is_session_timezone_sensitive_cast(&src, inner_tgt);
     }
 
     match (source, target) {
         (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => sf
             .iter()
             .zip(tf.iter())
-            .any(|(s, t)| is_session_timezone_sensitive_cast(s.data_type(), t.data_type())),
+            .any(|(s, t)| field_is_session_timezone_sensitive_cast(s, t)),
         (
             DataType::List(s)
             | DataType::LargeList(s)
@@ -270,14 +288,14 @@ pub fn is_session_timezone_sensitive_cast(source: &DataType, target: &DataType) 
             | DataType::FixedSizeList(t, _)
             | DataType::ListView(t)
             | DataType::LargeListView(t),
-        ) => is_session_timezone_sensitive_cast(s.data_type(), t.data_type()),
+        ) => field_is_session_timezone_sensitive_cast(s, t),
         (DataType::Map(se, _), DataType::Map(te, _)) => {
-            is_session_timezone_sensitive_cast(se.data_type(), te.data_type())
+            field_is_session_timezone_sensitive_cast(se, te)
         }
         (DataType::Union(sf, sm), DataType::Union(tf, tm)) if sm == tm && sf.len() == tf.len() => {
-            sf.iter().zip(tf.iter()).any(|((_, s), (_, t))| {
-                is_session_timezone_sensitive_cast(s.data_type(), t.data_type())
-            })
+            sf.iter()
+                .zip(tf.iter())
+                .any(|((_, s), (_, t))| field_is_session_timezone_sensitive_cast(s, t))
         }
         (_, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
             if is_structural_container(source) =>
@@ -386,13 +404,14 @@ pub fn cast_timestamp_tz_and_unit(
 fn lower_temporal_cast_transformed(
     expr: Expr,
     source_field: &Field,
-    target_type: &DataType,
+    target_field: &Field,
     is_try: bool,
     session_tz: &str,
     ansi_mode: bool,
-    target_field: Option<&Field>,
+    schema: &DFSchema,
 ) -> Result<Transformed<Expr>> {
     let source_type = source_field.data_type();
+    let target_type = target_field.data_type();
     if !contains_temporal_or_interval_type(source_type)
         && !contains_temporal_or_interval_type(target_type)
     {
@@ -422,11 +441,8 @@ fn lower_temporal_cast_transformed(
 
     // 2. Structural container or encoded target casts
     if is_structural_container(source_type) || is_any_container_or_encoded(target_type) {
-        if is_session_timezone_sensitive_cast(source_type, target_type) {
-            let field_ref: FieldRef = match target_field {
-                Some(f) => Arc::new(f.clone().with_data_type(target_type.clone())),
-                None => Arc::new(Field::new("", target_type.clone(), true)),
-            };
+        if field_is_session_timezone_sensitive_cast(source_field, target_field) {
+            let field_ref: FieldRef = Arc::new(target_field.clone());
             let normalized = normalize_field_timestamps_to_utc(&field_ref);
             let udf =
                 ContainerTemporalCast::new(normalized, Some(session_tz_arc), ansi_mode, is_try);
@@ -533,20 +549,35 @@ fn lower_temporal_cast_transformed(
                 DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _)
             ))
     {
-        if source_type == target_type
+        if !matches!(expr, Expr::Case(_))
+            && source_type == target_type
             && field_time_precision_metadata_raw(source_field)
-                == target_field.and_then(field_time_precision_metadata_raw)
+                == field_time_precision_metadata_raw(target_field)
         {
             return Ok(Transformed::yes(expr));
         }
-        let default_precision = time_precision_for_data_type(target_type).unwrap_or(6);
-        let precision = target_field
-            .and_then(field_time_precision_metadata_raw)
-            .and_then(|raw| raw.parse::<u8>().ok())
-            .filter(|&p| &time_data_type_for_precision(p) == target_type)
-            .unwrap_or(default_precision);
-        let udf = Time::new_cast(ansi_mode, Some(session_tz_arc), precision, is_try);
-        return Ok(Transformed::yes(ScalarUDF::from(udf).call(vec![expr])));
+        let precision = field_time_precision(target_field)
+            .or_else(|| time_precision_for_data_type(target_type))
+            .unwrap_or(6);
+        let converted = ScalarUDF::from(Time::new_cast(
+            ansi_mode,
+            Some(session_tz_arc),
+            precision,
+            is_try,
+        ))
+        .call(vec![expr]);
+        if time_data_type_for_precision(precision) != *target_type {
+            let conv_nullable = converted.nullable(schema)?;
+            let out_field = Arc::new(field_with_time_precision(
+                Field::new("cast", target_type.clone(), conv_nullable),
+                precision,
+            ));
+            return Ok(Transformed::yes(Expr::Cast(Cast::new_from_field(
+                Box::new(converted),
+                out_field,
+            ))));
+        }
+        return Ok(Transformed::yes(converted));
     }
 
     // 7. String -> Timestamp
@@ -562,10 +593,7 @@ fn lower_temporal_cast_transformed(
 
     // 8. String -> Interval / Duration
     if source_leaf.is_string() {
-        let qualifier = target_field
-            .map(field_spark_interval_metadata)
-            .transpose()?
-            .flatten();
+        let qualifier = field_spark_interval_metadata(target_field)?;
         match target_type {
             DataType::Interval(IntervalUnit::YearMonth) => {
                 return Ok(Transformed::yes(
@@ -946,6 +974,40 @@ pub fn rewrite_session_timestamp_expr_transformed(
     expr.transform_down(|node| rewrite_single_node(node, schema, session_tz, spark_tz, ansi_mode))
 }
 
+fn effective_time_precision(expr: &Expr, source_field: &Field, schema: &DFSchema) -> Option<u8> {
+    match expr {
+        Expr::Alias(alias) => {
+            if let Some(meta) = &alias.metadata
+                && meta.inner().contains_key(SAIL_TIME_PRECISION_METADATA_KEY)
+            {
+                return field_time_precision(source_field);
+            }
+            let (_, inner_field) = alias.expr.to_field(schema).ok()?;
+            effective_time_precision(&alias.expr, inner_field.as_ref(), schema)
+        }
+        Expr::Case(case) => {
+            let mut max_p: Option<u8> = None;
+            for (_, then_expr) in &case.when_then_expr {
+                let (_, branch_field) = then_expr.to_field(schema).ok()?;
+                if unwrap_dictionary_and_ree(branch_field.data_type()).is_null() {
+                    continue;
+                }
+                let p = effective_time_precision(then_expr, branch_field.as_ref(), schema)?;
+                max_p = Some(max_p.map_or(p, |cur| cur.max(p)));
+            }
+            if let Some(else_expr) = &case.else_expr {
+                let (_, branch_field) = else_expr.to_field(schema).ok()?;
+                if !unwrap_dictionary_and_ree(branch_field.data_type()).is_null() {
+                    let p = effective_time_precision(else_expr, branch_field.as_ref(), schema)?;
+                    max_p = Some(max_p.map_or(p, |cur| cur.max(p)));
+                }
+            }
+            max_p
+        }
+        _ => field_time_precision(source_field),
+    }
+}
+
 fn lower_cast_node(
     value: Expr,
     field: FieldRef,
@@ -963,51 +1025,43 @@ fn lower_cast_node(
     };
     let (_, source_field) = value.to_field(schema)?;
     let raw_source_type = source_field.data_type();
-    if let (Some(src_default), Some(tgt_default), Some(tgt_p)) = (
-        time_precision_for_data_type(unwrap_dictionary_and_ree(raw_source_type)),
-        time_precision_for_data_type(field.data_type()),
-        field_time_precision_metadata_raw(field.as_ref())
-            .and_then(|raw| raw.parse::<u8>().ok())
-            .filter(|&p| p <= 9),
-    ) && !matches!(raw_source_type, DataType::RunEndEncoded(_, _))
+    let plain_time = matches!(raw_source_type, DataType::Time32(_) | DataType::Time64(_))
+        && matches!(field.data_type(), DataType::Time32(_) | DataType::Time64(_));
+    if !is_try
+        && plain_time
+        && let (Some(src_p), Some(tgt_p)) = (
+            effective_time_precision(&value, source_field.as_ref(), schema),
+            field_time_precision(field.as_ref()),
+        )
+        && src_p <= tgt_p
     {
-        let src_p = field_time_precision_metadata_raw(source_field.as_ref())
-            .and_then(|raw| raw.parse::<u8>().ok())
-            .filter(|&p| p <= src_default)
-            .unwrap_or(src_default);
-        let preserves_without_truncation = src_p <= tgt_p
-            || matches!(value, Expr::Case(_))
-            || (src_default <= tgt_default
-                && &time_data_type_for_precision(tgt_p) != field.data_type());
-        if preserves_without_truncation {
-            if !is_try
-                && raw_source_type == field.data_type()
-                && field_time_precision_metadata_raw(source_field.as_ref())
-                    == field_time_precision_metadata_raw(field.as_ref())
-            {
-                return Ok(Transformed::yes(value));
-            }
-            // Preserve explicit `sail:time_precision` metadata on implicit storage-unit widening
-            // casts and `CASE` metadata wrappers instead of lowering to `Time::new_cast`. Align
-            // target nullability with `source_field` so logical `Expr::Cast` and physical
-            // `CastExpr` agree.
-            let out_nullable =
-                is_try || source_field.is_nullable() || unpacked_values_nullable(raw_source_type);
-            if field.is_nullable() != out_nullable {
-                let aligned = Arc::new(field.as_ref().clone().with_nullable(out_nullable));
-                return Ok(Transformed::yes(restore(value, aligned)));
-            }
-            return Ok(Transformed::no(restore(value, field)));
+        let src_meta = field_time_precision_metadata_raw(source_field.as_ref());
+        let tgt_meta = field_time_precision_metadata_raw(field.as_ref());
+        if raw_source_type == field.data_type() && src_meta == tgt_meta {
+            return Ok(Transformed::yes(value));
         }
+        // Preserve explicit `sail:time_precision` metadata on widening / metadata-only `TIME`
+        // casts without lowering to `Time::new_cast`. Align target nullability with
+        // `source_field` so logical `Expr::Cast` and physical `CastExpr` agree.
+        let out_nullable = source_field.is_nullable();
+        let needs_explicit_name = field.name().is_empty() && src_meta != tgt_meta;
+        if field.is_nullable() != out_nullable || needs_explicit_name {
+            let mut aligned = field.as_ref().clone().with_nullable(out_nullable);
+            if needs_explicit_name {
+                aligned = aligned.with_name("cast");
+            }
+            return Ok(Transformed::yes(restore(value, Arc::new(aligned))));
+        }
+        return Ok(Transformed::no(restore(value, field)));
     }
     let lowered = lower_temporal_cast_transformed(
         value,
         source_field.as_ref(),
-        field.data_type(),
+        field.as_ref(),
         is_try,
         session_tz,
         ansi_mode,
-        Some(field.as_ref()),
+        schema,
     )?;
     if lowered.transformed {
         return Ok(lowered);

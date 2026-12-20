@@ -26,9 +26,7 @@ use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::{DataSource, DataSourceExec};
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::{SessionStateDefaults, TaskContext};
-use datafusion::functions::core::greatest::GreatestFunc;
 use datafusion::functions::core::input_file_name::InputFileNameFunc;
-use datafusion::functions::core::least::LeastFunc;
 use datafusion::functions::core::overlay::OverlayFunc;
 use datafusion::functions::core::with_metadata::WithMetadataFunc;
 use datafusion::functions::string::repeat::RepeatFunc;
@@ -198,6 +196,7 @@ use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::collection::element::CollectionElement;
 use sail_function::scalar::collection::reverse::Reverse;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
+use sail_function::scalar::conditional::{SparkGreatest, SparkLeast, SparkNullIf};
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
@@ -5365,8 +5364,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "rtrim" => Ok(Arc::new(ScalarUDF::from(RtrimFunc::new()))),
             "replace" => Ok(Arc::new(ScalarUDF::from(ReplaceFunc::new()))),
             "format_string" => Ok(Arc::new(ScalarUDF::from(FormatStringFunc::new()))),
-            "greatest" => Ok(Arc::new(ScalarUDF::from(GreatestFunc::new()))),
-            "least" => Ok(Arc::new(ScalarUDF::from(LeastFunc::new()))),
+            "greatest" => Ok(Arc::new(ScalarUDF::from(SparkGreatest::new()))),
+            "least" => Ok(Arc::new(ScalarUDF::from(SparkLeast::new()))),
+            "nullif" => Ok(Arc::new(ScalarUDF::from(SparkNullIf::new()))),
             "length" => Ok(Arc::new(ScalarUDF::from(SparkLengthFunc::new()))),
             "levenshtein" => Ok(Arc::new(ScalarUDF::from(Levenshtein::new()))),
             "make_valid_utf8" => Ok(Arc::new(ScalarUDF::from(MakeValidUtf8::new()))),
@@ -5633,8 +5633,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<MixedNumeric>()
             || node_inner.is::<CorrelationCast>()
             || node_inner.is::<FormatStringFunc>()
-            || node_inner.is::<GreatestFunc>()
-            || node_inner.is::<LeastFunc>()
+            || node_inner.is::<SparkGreatest>()
+            || node_inner.is::<SparkLeast>()
+            || node_inner.is::<SparkNullIf>()
             || node_inner.is::<FormatNumber>()
             || node_inner.is::<Levenshtein>()
             || node_inner.is::<Randstr>()

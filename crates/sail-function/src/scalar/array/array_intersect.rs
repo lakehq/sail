@@ -19,13 +19,9 @@ use datafusion_common::{DataFusionError, HashSet, Result, exec_err, internal_err
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::metadata::{
-    coerced_type_field, field_time_precision_metadata_raw, field_with_time_precision,
-};
+use sail_common_datafusion::metadata::coerced_type_field;
 use sail_common_datafusion::type_coercion::binary_type_coercion::tightest_common_type;
 
-use crate::scalar::datetime::time::time_precision_for_data_type;
 use crate::scalar::utils::make_scalar_function;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -154,16 +150,15 @@ impl ScalarUDFImpl for ArrayIntersect {
                                 f2.data_type()
                             ))
                         })?;
-                    (
-                        Arc::new(preserve_widened_time_precision(
-                            f1,
-                            &f1.as_ref().clone().with_data_type(common.clone()),
-                        )),
-                        Arc::new(preserve_widened_time_precision(
-                            f2,
-                            &f2.as_ref().clone().with_data_type(common),
-                        )),
-                    )
+                    let c1 = coerced_type_field(
+                        &Field::new(f1.name(), common.clone(), f1.is_nullable()),
+                        &[f1.as_ref(), f2.as_ref()],
+                    )?;
+                    let c2 = coerced_type_field(
+                        &Field::new(f2.name(), common, f2.is_nullable()),
+                        &[f1.as_ref(), f2.as_ref()],
+                    )?;
+                    (Arc::new(c1), Arc::new(c2))
                 };
                 if is_large {
                     Ok(vec![DataType::LargeList(c1), DataType::LargeList(c2)])
@@ -174,48 +169,6 @@ impl ScalarUDFImpl for ArrayIntersect {
             _ => Ok(arg_types),
         }
     }
-}
-
-fn preserve_widened_time_precision(src: &Field, dst: &Field) -> Field {
-    let src_dt = unwrap_dictionary_and_ree(src.data_type());
-    let dst_dt = unwrap_dictionary_and_ree(dst.data_type());
-    if let Some(src_default) = time_precision_for_data_type(src_dt)
-        && time_precision_for_data_type(dst_dt).is_some()
-    {
-        let src_precision = field_time_precision_metadata_raw(src)
-            .and_then(|raw| raw.parse::<u8>().ok())
-            .filter(|&p| p <= src_default)
-            .unwrap_or(src_default);
-        return field_with_time_precision(dst.clone(), src_precision);
-    }
-    let dt = match (src.data_type(), dst.data_type()) {
-        (DataType::List(s), DataType::List(d)) => {
-            DataType::List(Arc::new(preserve_widened_time_precision(s, d)))
-        }
-        (DataType::LargeList(s), DataType::LargeList(d)) => {
-            DataType::LargeList(Arc::new(preserve_widened_time_precision(s, d)))
-        }
-        (DataType::FixedSizeList(s, _), DataType::FixedSizeList(d, n)) => {
-            DataType::FixedSizeList(Arc::new(preserve_widened_time_precision(s, d)), *n)
-        }
-        (DataType::ListView(s), DataType::ListView(d)) => {
-            DataType::ListView(Arc::new(preserve_widened_time_precision(s, d)))
-        }
-        (DataType::LargeListView(s), DataType::LargeListView(d)) => {
-            DataType::LargeListView(Arc::new(preserve_widened_time_precision(s, d)))
-        }
-        (DataType::Map(s, _), DataType::Map(d, sorted)) => {
-            DataType::Map(Arc::new(preserve_widened_time_precision(s, d)), *sorted)
-        }
-        (DataType::Struct(sf), DataType::Struct(df)) if sf.len() == df.len() => DataType::Struct(
-            sf.iter()
-                .zip(df.iter())
-                .map(|(s, d)| Arc::new(preserve_widened_time_precision(s, d)))
-                .collect(),
-        ),
-        _ => return dst.clone(),
-    };
-    dst.clone().with_data_type(dt)
 }
 
 fn intersect_element_field(field1: &FieldRef, field2: &FieldRef) -> Result<Field> {

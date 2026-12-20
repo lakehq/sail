@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -13,9 +12,7 @@ use datafusion_expr::{
 };
 use sail_common::datetime::calendar::{NANOS_PER_SECOND, ticks_per_second};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::metadata::{
-    SAIL_TIME_PRECISION_METADATA_KEY, field_time_precision_metadata_raw,
-};
+use sail_common_datafusion::metadata::{field_time_precision, field_with_time_precision};
 
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, invalid_time_unit_err, scalar_str_ref, short_circuit_empty_or_null,
@@ -177,12 +174,9 @@ impl ScalarUDFImpl for TimeTrunc {
             .unwrap_or(DataType::Time64(TimeUnit::Microsecond));
         let mut field = Field::new(self.name(), out_dt, true);
         if let Some(time_field) = args.arg_fields.get(1)
-            && let Some(prec) = field_time_precision_metadata_raw(time_field)
+            && let Some(precision) = field_time_precision(time_field)
         {
-            field = field.with_metadata(HashMap::from([(
-                SAIL_TIME_PRECISION_METADATA_KEY.to_string(),
-                prec.to_string(),
-            )]));
+            field = field_with_time_precision(field, precision);
         }
         Ok(Arc::new(field))
     }

@@ -19,6 +19,7 @@ use sail_common_datafusion::metadata::{
 };
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::error::generic_exec_err;
+use sail_function::scalar::conditional::{SparkGreatest, SparkLeast};
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::interval_arithmetic::{
@@ -1281,10 +1282,10 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("expm1", F::unary(math_fn::expm1)),
         ("factorial", F::unary(expr_fn::factorial)),
         ("floor", F::custom(|arg| ceil_floor(arg, "floor"))),
-        ("greatest", F::var_arg(expr_fn::greatest)),
+        ("greatest", F::udf(SparkGreatest::new())),
         ("hex", F::unary(math_fn::hex)),
         ("hypot", F::binary(hypot)),
-        ("least", F::var_arg(expr_fn::least)),
+        ("least", F::udf(SparkLeast::new())),
         ("ln", F::unary(double(ln))),
         ("log", F::binary(double2(log))),
         ("log10", F::unary(double(log10))),

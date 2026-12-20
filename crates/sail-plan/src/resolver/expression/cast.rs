@@ -10,7 +10,10 @@ use sail_common::datetime::calendar::time_unit_to_multiplier;
 use sail_common::spec;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::metadata::field_spark_interval_metadata_raw;
+use sail_common_datafusion::metadata::{
+    SAIL_TIME_PRECISION_METADATA_KEY, field_spark_interval_metadata_raw, field_time_precision,
+    field_with_time_precision,
+};
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
@@ -758,6 +761,51 @@ impl PlanResolver<'_> {
                 DataType::Decimal128(..) | DataType::Decimal256(..),
                 _,
             ) if !self.config.ansi_mode => try_cast(expr, cast_to_type.clone()),
+            (_, DataType::Time32(_) | DataType::Time64(_), is_try) => {
+                let mut explicit_field = Field::new(
+                    "cast",
+                    cast_to_type.clone(),
+                    is_try || expr_field.is_nullable(),
+                );
+                if let Some(precision) = field_time_precision(&target_field) {
+                    explicit_field = field_with_time_precision(explicit_field, precision);
+                }
+                let explicit_field = Arc::new(explicit_field);
+                if is_try {
+                    expr::Expr::TryCast(expr::TryCast::new_from_field(
+                        Box::new(expr),
+                        explicit_field,
+                    ))
+                } else {
+                    expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), explicit_field))
+                }
+            }
+            (_, _, is_try)
+                if expr_field
+                    .metadata()
+                    .contains_key(SAIL_TIME_PRECISION_METADATA_KEY) =>
+            {
+                let mut metadata = expr_field.metadata().clone();
+                metadata.remove(SAIL_TIME_PRECISION_METADATA_KEY);
+                metadata.remove(arrow_schema::extension::EXTENSION_TYPE_NAME_KEY);
+                metadata.remove(arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY);
+                let explicit_field = Arc::new(
+                    Field::new(
+                        "cast",
+                        cast_to_type.clone(),
+                        is_try || expr_field.is_nullable(),
+                    )
+                    .with_metadata(metadata),
+                );
+                if is_try {
+                    expr::Expr::TryCast(expr::TryCast::new_from_field(
+                        Box::new(expr),
+                        explicit_field,
+                    ))
+                } else {
+                    expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), explicit_field))
+                }
+            }
             (_, _, true) => try_cast(expr, cast_to_type.clone()),
             (_, _, false) => cast(expr, cast_to_type.clone()),
         };

@@ -305,6 +305,53 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
          |-- fn_sec: integer (nullable = true)
         """
 
+    @spark-4.1
+    Scenario: Explicit TIME CAST updates precision cleanly across typeof, CASE, and VALUES
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(CAST(TIME '14:30:45.1234567' AS TIME(0))) AS t0_tp,
+          CAST(TIME '14:30:45.1234567' AS TIME(0)) AS t0_val,
+          typeof(CAST(TIME '14:30:45.1234567' AS TIME(3))) AS t3_tp,
+          CAST(TIME '14:30:45.1234567' AS TIME(3)) AS t3_val,
+          typeof(CAST(TIME '14:30:45.1234567' AS TIME(6))) AS t6_tp,
+          CAST(TIME '14:30:45.1234567' AS TIME(6)) AS t6_val,
+          typeof(CAST(TIME '14:30:45.1234567' AS TIME(9))) AS t9_tp,
+          CAST(TIME '14:30:45.1234567' AS TIME(9)) AS t9_val,
+          typeof(CASE WHEN id = 0 THEN CAST(TIME '14:30:45.1234567' AS TIME(9)) ELSE TIME '14:30:45.123456' END) AS case_tp,
+          CASE WHEN id = 0 THEN CAST(TIME '14:30:45.1234567' AS TIME(9)) ELSE TIME '14:30:45.123456' END AS case_val,
+          CAST(CASE WHEN id = 0 THEN TIME '14:30:45.123456789' ELSE TIME '14:30:45.1234567' END AS TIME(6)) AS case_trunc,
+          (SELECT typeof(v) FROM VALUES (CAST(TIME '14:30:45.1234567' AS TIME(9))) AS t(v)) AS vals_tp
+        FROM range(1)
+        """
+      Then query result
+        | t0_tp   | t0_val   | t3_tp   | t3_val       | t6_tp   | t6_val          | t9_tp   | t9_val           | case_tp | case_val         | case_trunc      | vals_tp |
+        | time(0) | 14:30:45 | time(3) | 14:30:45.123 | time(6) | 14:30:45.123456 | time(9) | 14:30:45.1234567 | time(9) | 14:30:45.1234567 | 14:30:45.123456 | time(9) |
+
+    @spark-4.1
+    Scenario: TRY_CAST between TIME precisions matches Spark nullability
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          TRY_CAST(TIME '14:30:45.1234567' AS TIME(9)) AS try_7_to_9,
+          TRY_CAST(TIME '14:30:45.12345678' AS TIME(9)) AS try_8_to_9,
+          TRY_CAST(TIME '14:30:45.123456' AS TIME(6)) AS try_6_to_6,
+          TRY_CAST(TIME '14:30:45.123456789' AS TIME(9)) AS try_9_to_9
+        """
+      Then query schema
+        """
+        root
+         |-- try_7_to_9: time(9) (nullable = true)
+         |-- try_8_to_9: time(9) (nullable = true)
+         |-- try_6_to_6: time(6) (nullable = false)
+         |-- try_9_to_9: time(9) (nullable = false)
+        """
+      And query result
+        | try_7_to_9       | try_8_to_9        | try_6_to_6      | try_9_to_9         |
+        | 14:30:45.1234567 | 14:30:45.12345678 | 14:30:45.123456 | 14:30:45.123456789 |
+
     Scenario Outline: Legacy container interval and numeric overflow errors on CAST: <case>
       Given config spark.sql.ansi.enabled = false
       When query

@@ -133,7 +133,10 @@ fn default_time_precision(data_type: &DataType) -> Option<u8> {
     }
 }
 
-fn field_time_precision(field: &Field) -> Option<u8> {
+/// Returns the effective Spark `TIME(p)` fractional-second precision for `field`
+/// (unwrapping outer `Dictionary` and `RunEndEncoded` layers), or `None` when the
+/// underlying type is not `Time32`/`Time64`.
+pub fn field_time_precision(field: &Field) -> Option<u8> {
     let default_p = default_time_precision(crate::data_type::unwrap_dictionary_and_ree(
         field.data_type(),
     ))?;
@@ -142,6 +145,37 @@ fn field_time_precision(field: &Field) -> Option<u8> {
         .filter(|&p| p <= default_p)
         .unwrap_or(default_p);
     Some(p)
+}
+
+fn data_type_contains_time_precision_metadata(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::FixedSizeList(child, _)
+        | DataType::ListView(child)
+        | DataType::LargeListView(child)
+        | DataType::Map(child, _)
+        | DataType::RunEndEncoded(_, child) => contains_time_precision_metadata(child),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_time_precision_metadata(field)),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| contains_time_precision_metadata(field)),
+        DataType::Dictionary(_, value_type) => {
+            data_type_contains_time_precision_metadata(value_type)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `field` or any nested child field carries
+/// [`SAIL_TIME_PRECISION_METADATA_KEY`].
+pub fn contains_time_precision_metadata(field: &Field) -> bool {
+    field
+        .metadata()
+        .contains_key(SAIL_TIME_PRECISION_METADATA_KEY)
+        || data_type_contains_time_precision_metadata(field.data_type())
 }
 
 /// Attaches [`SAIL_TIME_PRECISION_METADATA_KEY`] to `field` when `precision` is narrower
@@ -340,11 +374,12 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
     )
     .is_some()
-        && !sources.is_empty()
     {
-        sources.iter().try_fold(0u8, |acc, field| {
-            field_time_precision(field).map(|p| acc.max(p))
-        })
+        sources
+            .iter()
+            .copied()
+            .filter_map(field_time_precision)
+            .max()
     } else {
         None
     };
@@ -380,14 +415,16 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         let child = |field: &Field| {
             let children = sources
                 .iter()
-                .filter_map(|source| match source.data_type() {
-                    DataType::List(child)
-                    | DataType::LargeList(child)
-                    | DataType::FixedSizeList(child, _)
-                    | DataType::ListView(child)
-                    | DataType::LargeListView(child)
-                    | DataType::Map(child, _) => Some(child.as_ref()),
-                    _ => None,
+                .filter_map(|source| {
+                    match crate::data_type::unwrap_dictionary_and_ree(source.data_type()) {
+                        DataType::List(child)
+                        | DataType::LargeList(child)
+                        | DataType::FixedSizeList(child, _)
+                        | DataType::ListView(child)
+                        | DataType::LargeListView(child)
+                        | DataType::Map(child, _) => Some(child.as_ref()),
+                        _ => None,
+                    }
                 })
                 .collect::<Vec<_>>();
             coerced_type_field(field, &children).map(Arc::new)
@@ -404,9 +441,11 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
                 // name scans make metadata propagation cubic for wide structs.
                 let struct_sources = sources
                     .iter()
-                    .filter_map(|source| match source.data_type() {
-                        DataType::Struct(source_fields) => Some(source_fields),
-                        _ => None,
+                    .filter_map(|source| {
+                        match crate::data_type::unwrap_dictionary_and_ree(source.data_type()) {
+                            DataType::Struct(source_fields) => Some(source_fields),
+                            _ => None,
+                        }
                     })
                     .collect::<Vec<_>>();
                 let unique_names = if struct_sources
@@ -449,14 +488,16 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
             DataType::Union(fields, mode) => {
                 let source_unions = sources
                     .iter()
-                    .filter_map(|source| match source.data_type() {
-                        DataType::Union(source_fields, _) => Some(
-                            source_fields
-                                .iter()
-                                .map(|(id, field)| (id, field.as_ref()))
-                                .collect::<BTreeMap<_, _>>(),
-                        ),
-                        _ => None,
+                    .filter_map(|source| {
+                        match crate::data_type::unwrap_dictionary_and_ree(source.data_type()) {
+                            DataType::Union(source_fields, _) => Some(
+                                source_fields
+                                    .iter()
+                                    .map(|(id, field)| (id, field.as_ref()))
+                                    .collect::<BTreeMap<_, _>>(),
+                            ),
+                            _ => None,
+                        }
                     })
                     .collect::<Vec<_>>();
                 let coerced = fields
@@ -472,22 +513,50 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
                 DataType::Union(coerced.into_iter().collect(), *mode)
             }
             DataType::RunEndEncoded(run_ends, values) => {
+                let target_leaf = crate::data_type::unwrap_dictionary_and_ree(values.data_type());
                 let value_sources = sources
                     .iter()
                     .filter_map(|source| match source.data_type() {
                         DataType::RunEndEncoded(_, source_values) => Some(source_values.as_ref()),
-                        _ if crate::data_type::unwrap_dictionary_and_ree(source.data_type())
-                            == crate::data_type::unwrap_dictionary_and_ree(values.data_type()) =>
-                        {
-                            Some(*source)
+                        other => {
+                            let source_leaf = crate::data_type::unwrap_dictionary_and_ree(other);
+                            (source_leaf == target_leaf
+                                || (default_time_precision(source_leaf).is_some()
+                                    && default_time_precision(target_leaf).is_some()))
+                            .then_some(*source)
                         }
-                        _ => None,
                     })
                     .collect::<Vec<_>>();
                 DataType::RunEndEncoded(
                     Arc::clone(run_ends),
                     Arc::new(coerced_type_field(values, &value_sources)?),
                 )
+            }
+            DataType::Dictionary(key_type, value_type) => {
+                if may_contain_nested_field_metadata(value_type) {
+                    let owned_value_sources = sources
+                        .iter()
+                        .copied()
+                        .map(|source| match source.data_type() {
+                            DataType::Dictionary(_, source_value) => {
+                                source.clone().with_data_type(source_value.as_ref().clone())
+                            }
+                            DataType::RunEndEncoded(_, source_values) => {
+                                source_values.as_ref().clone()
+                            }
+                            _ => source.clone(),
+                        })
+                        .collect::<Vec<_>>();
+                    let value_source_refs = owned_value_sources.iter().collect::<Vec<_>>();
+                    let target_value = Field::new("", value_type.as_ref().clone(), true);
+                    let coerced_value = coerced_type_field(&target_value, &value_source_refs)?;
+                    DataType::Dictionary(
+                        key_type.clone(),
+                        Box::new(coerced_value.data_type().clone()),
+                    )
+                } else {
+                    DataType::Dictionary(key_type.clone(), value_type.clone())
+                }
             }
             data_type => data_type.clone(),
         }
@@ -501,6 +570,147 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         Some(precision) => field_with_time_precision(field, precision),
         None => field,
     })
+}
+
+fn overlay_type_metadata_data_type(base_dt: &DataType, typed_dt: &DataType) -> DataType {
+    if crate::variant::is_marked_variant_storage_type(typed_dt) {
+        return typed_dt.clone();
+    }
+    match (base_dt, typed_dt) {
+        (
+            DataType::List(base_child)
+            | DataType::LargeList(base_child)
+            | DataType::FixedSizeList(base_child, _)
+            | DataType::ListView(base_child)
+            | DataType::LargeListView(base_child),
+            DataType::List(typed_child)
+            | DataType::LargeList(typed_child)
+            | DataType::FixedSizeList(typed_child, _)
+            | DataType::ListView(typed_child)
+            | DataType::LargeListView(typed_child),
+        ) => {
+            let child = Arc::new(overlay_type_metadata(base_child, typed_child));
+            match typed_dt {
+                DataType::List(_) => DataType::List(child),
+                DataType::LargeList(_) => DataType::LargeList(child),
+                DataType::FixedSizeList(_, size) => DataType::FixedSizeList(child, *size),
+                DataType::ListView(_) => DataType::ListView(child),
+                DataType::LargeListView(_) => DataType::LargeListView(child),
+                _ => typed_dt.clone(),
+            }
+        }
+        (DataType::Map(base_child, _), DataType::Map(typed_child, sorted)) => DataType::Map(
+            Arc::new(overlay_type_metadata(base_child, typed_child)),
+            *sorted,
+        ),
+        (DataType::Struct(base_fields), DataType::Struct(typed_fields)) => {
+            if base_fields.len() != typed_fields.len() {
+                return typed_dt.clone();
+            }
+            let unique_names = if has_aligned_field_names(typed_fields, base_fields) {
+                false
+            } else {
+                has_unique_field_names(typed_fields)
+            };
+            let by_name = struct_fields_by_name(typed_fields, base_fields, unique_names);
+            DataType::Struct(
+                typed_fields
+                    .iter()
+                    .enumerate()
+                    .map(|(index, typed_child)| {
+                        let base_child = by_name.as_ref().map_or_else(
+                            || base_fields.get(index),
+                            |by_name| by_name.get(typed_child.name().as_str()).copied(),
+                        );
+                        match base_child {
+                            Some(base_child) => {
+                                Arc::new(overlay_type_metadata(base_child, typed_child))
+                            }
+                            None => Arc::clone(typed_child),
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        (DataType::Union(base_fields, _), DataType::Union(typed_fields, mode)) => {
+            let base_by_id: BTreeMap<i8, &Field> = base_fields
+                .iter()
+                .map(|(id, field)| (id, field.as_ref()))
+                .collect();
+            DataType::Union(
+                typed_fields
+                    .iter()
+                    .map(|(id, typed_child)| {
+                        let overlaid = base_by_id.get(&id).copied().map_or_else(
+                            || Arc::clone(typed_child),
+                            |base_child| Arc::new(overlay_type_metadata(base_child, typed_child)),
+                        );
+                        (id, overlaid)
+                    })
+                    .collect(),
+                *mode,
+            )
+        }
+        (
+            DataType::RunEndEncoded(_, base_values),
+            DataType::RunEndEncoded(typed_run_ends, typed_values),
+        ) => DataType::RunEndEncoded(
+            Arc::clone(typed_run_ends),
+            Arc::new(overlay_type_metadata(base_values, typed_values)),
+        ),
+        (DataType::Dictionary(_, base_value), DataType::Dictionary(typed_key, typed_value)) => {
+            DataType::Dictionary(
+                typed_key.clone(),
+                Box::new(overlay_type_metadata_data_type(base_value, typed_value)),
+            )
+        }
+        (DataType::RunEndEncoded(_, base_values), _) => {
+            overlay_type_metadata_data_type(base_values.data_type(), typed_dt)
+        }
+        (DataType::Dictionary(_, base_value), _) => {
+            overlay_type_metadata_data_type(base_value, typed_dt)
+        }
+        (_, DataType::RunEndEncoded(typed_run_ends, typed_values)) => {
+            let values = if crate::schema::is_opaque_storage_field(typed_values) {
+                Arc::clone(typed_values)
+            } else {
+                Arc::new(typed_values.as_ref().clone().with_data_type(
+                    overlay_type_metadata_data_type(base_dt, typed_values.data_type()),
+                ))
+            };
+            DataType::RunEndEncoded(Arc::clone(typed_run_ends), values)
+        }
+        (_, DataType::Dictionary(typed_key, typed_value)) => DataType::Dictionary(
+            typed_key.clone(),
+            Box::new(overlay_type_metadata_data_type(base_dt, typed_value)),
+        ),
+        _ => typed_dt.clone(),
+    }
+}
+
+/// Builds a [`Field`] with `typed`'s name, nullability, and `DataType` structure,
+/// preserving all non-type metadata from `base` recursively while replacing only
+/// [`TYPE_METADATA_KEYS`] at every matching level from `typed`.
+pub fn overlay_type_metadata(base: &Field, typed: &Field) -> Field {
+    let mut metadata = base.metadata().clone();
+    for key in TYPE_METADATA_KEYS {
+        if let Some(value) = typed.metadata().get(key) {
+            metadata.insert(key.to_string(), value.clone());
+        } else {
+            metadata.remove(key);
+        }
+    }
+    let data_type = if crate::schema::is_opaque_storage_field(typed) {
+        typed.data_type().clone()
+    } else {
+        overlay_type_metadata_data_type(base.data_type(), typed.data_type())
+    };
+    let field = Field::new(typed.name(), data_type, typed.is_nullable());
+    if metadata.is_empty() {
+        field
+    } else {
+        field.with_metadata(metadata)
+    }
 }
 
 /// Makes nested fields of `data_type` nullable if the corresponding fields of `source` are
@@ -588,10 +798,48 @@ fn with_nested_nullability(data_type: DataType, source: &DataType) -> DataType {
                 .collect();
             DataType::Union(coerced, *mode)
         }
+        (DataType::Dictionary(key_type, values), DataType::Dictionary(_, source_values)) => {
+            DataType::Dictionary(
+                key_type.clone(),
+                Box::new(with_nested_nullability(
+                    values.as_ref().clone(),
+                    source_values,
+                )),
+            )
+        }
+        (DataType::Dictionary(key_type, values), other) => DataType::Dictionary(
+            key_type.clone(),
+            Box::new(with_nested_nullability(values.as_ref().clone(), other)),
+        ),
+        (_, DataType::Dictionary(_, source_values)) => {
+            with_nested_nullability(data_type, source_values)
+        }
         (DataType::RunEndEncoded(run_ends, values), DataType::RunEndEncoded(_, source_values)) => {
             DataType::RunEndEncoded(Arc::clone(run_ends), field(values, source_values))
         }
+        (DataType::RunEndEncoded(run_ends, values), other) => {
+            let inner = if crate::schema::is_opaque_storage_field(values) {
+                values.data_type().clone()
+            } else {
+                with_nested_nullability(values.data_type().clone(), other)
+            };
+            DataType::RunEndEncoded(
+                Arc::clone(run_ends),
+                Arc::new(values.as_ref().clone().with_data_type(inner)),
+            )
+        }
+        (_, DataType::RunEndEncoded(_, source_values)) => {
+            with_nested_nullability(data_type, source_values.data_type())
+        }
         _ => data_type,
+    }
+}
+
+fn may_contain_nested_field_metadata(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, value_type) => may_contain_nested_field_metadata(value_type),
+        DataType::RunEndEncoded(_, _) => true,
+        other => other.is_nested(),
     }
 }
 
@@ -601,7 +849,7 @@ pub fn coerce_nested_type(
     target: DataType,
     sources: &[&DataType],
 ) -> Result<DataType, DataFusionError> {
-    if !target.is_nested() {
+    if !may_contain_nested_field_metadata(&target) {
         return Ok(target);
     }
     let target = sources

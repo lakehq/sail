@@ -2,3 +2,5 @@
 
 pub mod coalesce;
 pub mod coalesce_lazy;
+
+pub use coalesce::{SparkGreatest, SparkLeast, SparkNullIf};

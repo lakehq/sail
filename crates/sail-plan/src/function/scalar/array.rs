@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::functions::expr_fn::nvl;
 use datafusion::functions_nested::expr_fn;
 use datafusion_common::ScalarValue;
@@ -14,6 +14,7 @@ use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
 use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_compact::ArrayCompact;
@@ -448,45 +449,32 @@ fn array_update_output_type(
     element: &expr::Expr,
     schema: &datafusion_common::DFSchemaRef,
 ) -> PlanResult<DataType> {
-    let updated = expr_fn::array_append(array.clone(), element.clone());
-    let array_type = updated.get_type(schema.as_ref())?;
-    let element_type = element.get_type(schema.as_ref())?;
-    let coerced = match &array_type {
-        DataType::List(field) => {
-            let common = comparison_coercion(field.data_type(), &element_type)
-                .unwrap_or_else(|| field.data_type().clone());
-            DataType::List(Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(common)
-                    .with_nullable(true),
-            ))
+    let (_, array_field) = array.to_field(schema.as_ref())?;
+    let (_, element_field) = element.to_field(schema.as_ref())?;
+    let element_type = element_field.data_type();
+    let coerce_item = |field: &Field| -> PlanResult<Arc<Field>> {
+        let common = comparison_coercion(field.data_type(), element_type)
+            .unwrap_or_else(|| field.data_type().clone());
+        let common = coerce_nested_type(common, &[field.data_type(), element_type])?;
+        let target = Field::new(field.name(), common, true);
+        Ok(Arc::new(coerced_type_field(
+            &target,
+            &[field, element_field.as_ref()],
+        )?))
+    };
+    let coerced = match array_field.data_type() {
+        DataType::Null => {
+            let item = coerced_type_field(
+                &Field::new_list_field(element_type.clone(), true),
+                &[element_field.as_ref()],
+            )?;
+            DataType::List(Arc::new(item))
         }
-        DataType::LargeList(field) => {
-            let common = comparison_coercion(field.data_type(), &element_type)
-                .unwrap_or_else(|| field.data_type().clone());
-            DataType::LargeList(Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(common)
-                    .with_nullable(true),
-            ))
+        DataType::List(field) | DataType::ListView(field) | DataType::FixedSizeList(field, _) => {
+            DataType::List(coerce_item(field.as_ref())?)
         }
-        DataType::FixedSizeList(field, size) => {
-            let common = comparison_coercion(field.data_type(), &element_type)
-                .unwrap_or_else(|| field.data_type().clone());
-            DataType::FixedSizeList(
-                Arc::new(
-                    field
-                        .as_ref()
-                        .clone()
-                        .with_data_type(common)
-                        .with_nullable(true),
-                ),
-                *size,
-            )
+        DataType::LargeList(field) | DataType::LargeListView(field) => {
+            DataType::LargeList(coerce_item(field.as_ref())?)
         }
         other => other.clone(),
     };

@@ -791,15 +791,18 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
                 || rhs_val.is_nullable()
                 || cast_forces_nullable(lhs_val.data_type(), &new_val)
                 || cast_forces_nullable(rhs_val.data_type(), &new_val);
+            let val_field = lhs_val
+                .as_ref()
+                .clone()
+                .with_data_type(new_val)
+                .with_nullable(nullable);
             Some(DataType::RunEndEncoded(
                 Arc::new(lhs_run.as_ref().clone().with_data_type(new_run)),
-                Arc::new(
-                    lhs_val
-                        .as_ref()
-                        .clone()
-                        .with_data_type(new_val)
-                        .with_nullable(nullable),
-                ),
+                Arc::new(overlay_coerced_field_time_precision(
+                    val_field,
+                    lhs_val.as_ref(),
+                    rhs_val.as_ref(),
+                )),
             ))
         }
         (DataType::RunEndEncoded(run, val), other) | (other, DataType::RunEndEncoded(run, val)) => {
@@ -807,14 +810,22 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
             let nullable = val.is_nullable()
                 || cast_forces_nullable(val.data_type(), &new_val)
                 || cast_forces_nullable(other, &new_val);
+            let val_field = val
+                .as_ref()
+                .clone()
+                .with_data_type(new_val)
+                .with_nullable(nullable);
+            let val_field = if crate::metadata::contains_time_precision_metadata(val)
+                || may_contain_field_metadata(other)
+            {
+                let other_field = Field::new("", other.clone(), true);
+                overlay_coerced_field_time_precision(val_field, val.as_ref(), &other_field)
+            } else {
+                val_field
+            };
             Some(DataType::RunEndEncoded(
                 Arc::clone(run),
-                Arc::new(
-                    val.as_ref()
-                        .clone()
-                        .with_data_type(new_val)
-                        .with_nullable(nullable),
-                ),
+                Arc::new(val_field),
             ))
         }
         (DataType::Struct(lhs), DataType::Struct(rhs)) => {
@@ -823,17 +834,17 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
             }
 
             // Search the field in the right hand side with the SAME field name
-            fn search_corresponding_coerced_type(
+            fn search_corresponding_coerced_type<'a>(
                 lhs_field: &FieldRef,
-                rhs: &Fields,
-            ) -> Option<DataType> {
+                rhs: &'a Fields,
+            ) -> Option<(DataType, &'a FieldRef)> {
                 for rhs_field in rhs.iter() {
                     if lhs_field.name() == rhs_field.name() {
                         let t = type_union_resolution_coercion(
                             lhs_field.data_type(),
                             rhs_field.data_type(),
                         )?;
-                        return Some(t);
+                        return Some((t, rhs_field));
                     }
                 }
 
@@ -846,12 +857,10 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
                 .collect::<Option<Vec<_>>>()?;
 
             // preserve the field name and nullability
-            let orig_fields = std::iter::zip(lhs.iter(), rhs.iter());
-
-            let fields: Vec<FieldRef> = coerced_types
-                .into_iter()
-                .zip(orig_fields)
-                .map(|(datatype, (lhs, rhs))| coerce_fields(datatype, lhs, rhs))
+            let fields: Vec<FieldRef> = lhs
+                .iter()
+                .zip(coerced_types)
+                .map(|(lhs, (datatype, rhs))| coerce_fields(datatype, lhs, rhs))
                 .collect();
             Some(DataType::Struct(fields.into()))
         }
@@ -934,6 +943,29 @@ pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<
         }
     }
 
+    let mut widened_fields: Vec<Option<Field>> = Vec::with_capacity(struct_types.len());
+    for (i, target_dt) in struct_types.iter().enumerate() {
+        let mut has_time_meta = false;
+        let mut source_fields: Vec<&Field> = Vec::with_capacity(data_types.len());
+        for s in data_types {
+            if let DataType::Struct(fields) = s
+                && let Some(f) = fields.get(i)
+            {
+                if crate::metadata::contains_time_precision_metadata(f) {
+                    has_time_meta = true;
+                }
+                source_fields.push(f.as_ref());
+            }
+        }
+        let widened = if has_time_meta {
+            let target = Field::new("", target_dt.clone(), true);
+            crate::metadata::coerced_type_field(&target, &source_fields).ok()
+        } else {
+            None
+        };
+        widened_fields.push(widened);
+    }
+
     let mut final_struct_types = Vec::with_capacity(data_types.len());
     for s in data_types {
         let mut new_fields = Vec::with_capacity(struct_types.len());
@@ -945,6 +977,12 @@ pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<
                     let field = Arc::unwrap_or_clone(Arc::clone(f))
                         .with_data_type(target_dt.to_owned())
                         .with_nullable(nullable);
+                    let field = match widened_fields.get(i).and_then(Option::as_ref) {
+                        Some(widened) => crate::metadata::overlay_type_metadata(&field, widened)
+                            .with_name(field.name().clone())
+                            .with_nullable(field.is_nullable()),
+                        None => field,
+                    };
                     new_fields.push(Arc::new(field));
                 }
             }
@@ -1092,16 +1130,51 @@ where
         .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
 }
 
+fn may_contain_field_metadata(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, value_type) => may_contain_field_metadata(value_type),
+        DataType::RunEndEncoded(_, _) => true,
+        other => other.is_nested(),
+    }
+}
+
+fn overlay_coerced_field_time_precision(base: Field, lhs: &Field, rhs: &Field) -> Field {
+    if !crate::metadata::contains_time_precision_metadata(lhs)
+        && !crate::metadata::contains_time_precision_metadata(rhs)
+    {
+        return base;
+    }
+    match crate::metadata::coerced_type_field(&base, &[lhs, rhs]) {
+        Ok(coerced) => crate::metadata::overlay_type_metadata(&base, &coerced),
+        Err(_) => base,
+    }
+}
+
 /// Retain physical coercion while resolving nested logical identity from both inputs.
 fn coerced_nested_type(target: DataType, lhs: &DataType, rhs: &DataType) -> Option<DataType> {
-    let lhs = Field::new("", lhs.clone(), true);
-    let rhs = Field::new("", rhs.clone(), true);
-    if !crate::uuid::contains_uuid(&lhs) && !crate::uuid::contains_uuid(&rhs) {
+    if !may_contain_field_metadata(&target) {
         return Some(target);
     }
-    crate::metadata::coerced_type_field(&Field::new("", target, true), &[&lhs, &rhs])
-        .ok()
-        .map(|field| field.data_type().clone())
+    let lhs_field = Field::new("", lhs.clone(), true);
+    let rhs_field = Field::new("", rhs.clone(), true);
+    let has_uuid = crate::uuid::contains_uuid(&lhs_field) || crate::uuid::contains_uuid(&rhs_field);
+    let has_time_meta = crate::metadata::contains_time_precision_metadata(&lhs_field)
+        || crate::metadata::contains_time_precision_metadata(&rhs_field);
+    if !has_uuid && !has_time_meta {
+        return Some(target);
+    }
+    let target_field = Field::new("", target, true);
+    let coerced =
+        crate::metadata::coerced_type_field(&target_field, &[&lhs_field, &rhs_field]).ok()?;
+    if has_uuid {
+        Some(coerced.data_type().clone())
+    } else {
+        Some(
+            crate::metadata::overlay_type_metadata(&target_field, &coerced)
+                .data_type()
+                .clone(),
+        )
+    }
 }
 
 /// Coerce `lhs_type` and `rhs_type` to a common type for comparison
@@ -1647,10 +1720,11 @@ where
             || rhs.is_nullable()
             || cast_forces_nullable(lhs.data_type(), &coerced_type)
             || cast_forces_nullable(rhs.data_type(), &coerced_type);
-        coerced.push(Arc::new(Field::new(
-            lhs.name().clone(),
-            coerced_type,
-            is_nullable,
+        let field = Field::new(lhs.name().clone(), coerced_type, is_nullable);
+        coerced.push(Arc::new(overlay_coerced_field_time_precision(
+            field,
+            lhs.as_ref(),
+            rhs.as_ref(),
         )));
     }
 
@@ -1694,7 +1768,12 @@ fn coerce_fields(common_type: DataType, lhs: &FieldRef, rhs: &FieldRef) -> Field
         || cast_forces_nullable(lhs.data_type(), &common_type)
         || cast_forces_nullable(rhs.data_type(), &common_type);
     let name = lhs.name(); // pick the name from the left field
-    Arc::new(Field::new(name, common_type, is_nullable))
+    let field = Field::new(name, common_type, is_nullable);
+    Arc::new(overlay_coerced_field_time_precision(
+        field,
+        lhs.as_ref(),
+        rhs.as_ref(),
+    ))
 }
 
 /// Coerce two Map types by coercing their inner entry fields using
@@ -2035,12 +2114,15 @@ where
         || rhs_field.is_nullable()
         || cast_forces_nullable(lhs_field.data_type(), &coerced_type)
         || cast_forces_nullable(rhs_field.data_type(), &coerced_type);
-    Some(Arc::new(
-        (**lhs_field)
-            .clone()
-            .with_data_type(coerced_type)
-            .with_nullable(is_nullable),
-    ))
+    let field = (**lhs_field)
+        .clone()
+        .with_data_type(coerced_type)
+        .with_nullable(is_nullable);
+    Some(Arc::new(overlay_coerced_field_time_precision(
+        field,
+        lhs_field.as_ref(),
+        rhs_field.as_ref(),
+    )))
 }
 
 /// Coerce two list types by coercing their element types via `coerce_fn`

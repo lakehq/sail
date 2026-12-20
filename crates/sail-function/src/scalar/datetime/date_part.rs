@@ -28,9 +28,7 @@ use sail_common::datetime::calendar::{
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata, YearMonthIntervalField};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::metadata::{
-    field_spark_interval_metadata, field_time_precision_metadata_raw,
-};
+use sail_common_datafusion::metadata::{field_spark_interval_metadata, field_time_precision};
 
 use crate::scalar::datetime::convert_tz::is_offset_stable_36h;
 use crate::scalar::datetime::utils::common::{
@@ -305,20 +303,13 @@ impl DatePart {
 }
 
 fn seconds_decimal_type(field: &Field) -> (u8, i8) {
-    let leaf = unwrap_dictionary_and_ree(field.data_type());
-    if matches!(leaf, DataType::Time32(_) | DataType::Time64(_))
-        && let Some(p) = field_time_precision_metadata_raw(field)
-            .and_then(|raw| raw.parse::<u8>().ok())
-            .filter(|&p| p <= 9)
-    {
+    if let Some(p) = field_time_precision(field) {
         return (2 + p, p as i8);
     }
-    match leaf {
-        DataType::Timestamp(TimeUnit::Nanosecond, _)
-        | DataType::Duration(TimeUnit::Nanosecond)
-        | DataType::Time64(TimeUnit::Nanosecond) => (11, 9),
-        DataType::Time32(TimeUnit::Second) => (2, 0),
-        DataType::Time32(TimeUnit::Millisecond) => (5, 3),
+    match unwrap_dictionary_and_ree(field.data_type()) {
+        DataType::Timestamp(TimeUnit::Nanosecond, _) | DataType::Duration(TimeUnit::Nanosecond) => {
+            (11, 9)
+        }
         _ => (8, 6),
     }
 }

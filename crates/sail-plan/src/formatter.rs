@@ -12,14 +12,13 @@ use sail_common::datetime::format_iso::{
     format_iso_timestamp,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::formatter::{
     DurationMicrosecondFormatter, DurationMillisecondFormatter, DurationNanosecondFormatter,
     DurationSecondFormatter, IntervalDayTimeFormatter, IntervalMonthDayNanoFormatter,
     IntervalYearMonthFormatter,
 };
-use sail_common_datafusion::metadata::field_time_precision_metadata_raw;
+use sail_common_datafusion::metadata::field_time_precision;
 use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -43,10 +42,8 @@ impl PlanFormatter for SparkPlanFormatter {
             Ok("uuid".to_string())
         } else if sail_common_datafusion::variant::is_variant_storage_field(field) {
             Ok("variant".to_string())
-        } else if matches!(
-            unwrap_dictionary_and_ree(field.data_type()),
-            DataType::Time32(_) | DataType::Time64(_)
-        ) && let Some(p) = field_time_precision_metadata_raw(field)
+        } else if !matches!(field.data_type(), DataType::Dictionary(_, _))
+            && let Some(p) = field_time_precision(field)
         {
             Ok(format!("time({p})"))
         } else {

@@ -34,9 +34,7 @@ use sail_common_datafusion::array::transform::{
     MapArrayOptions, cast_with_options_euclid, map_arrow_array_with_fields, relabel_array,
 };
 use sail_common_datafusion::data_type::unpacked_values_nullable;
-use sail_common_datafusion::metadata::{
-    field_spark_interval_metadata, field_time_precision_metadata_raw,
-};
+use sail_common_datafusion::metadata::{field_spark_interval_metadata, field_time_precision};
 use sail_common_datafusion::session::time_zone::{
     effective_query_start_utc_micros, session_time_zone,
 };
@@ -53,9 +51,7 @@ use crate::scalar::datetime::interval::{
     CalendarInterval, DayTimeInterval, YearMonthInterval, YearMonthIntervalMonths,
 };
 use crate::scalar::datetime::lower_cast::day_time_end_field_multiplier;
-use crate::scalar::datetime::time::{
-    Time, time_data_type_for_precision, time_precision_for_data_type,
-};
+use crate::scalar::datetime::time::{Time, time_precision_for_data_type};
 use crate::scalar::datetime::timestamp::{NumericTimestampMode, Timestamp};
 use crate::scalar::datetime::timestamp_numeric::{TimeToNumeric, TimestampToNumeric};
 use crate::scalar::datetime::utils::common::{
@@ -383,12 +379,18 @@ impl ScalarUDFImpl for ContainerTemporalCast {
             ));
         };
         let src_is_container = source.data_type().is_nested()
-            && !matches!(source.data_type(), DataType::RunEndEncoded(_, _));
+            && !matches!(source.data_type(), DataType::RunEndEncoded(_, _))
+            && !is_variant_storage_field(source)
+            && !is_marked_variant_storage_type(source.data_type());
         let tgt_is_container = self.target.data_type().is_nested()
-            && !matches!(self.target.data_type(), DataType::RunEndEncoded(_, _));
-        let cross_to_fixed_size_list =
-            matches!(self.target.data_type(), DataType::FixedSizeList(_, _))
-                && !matches!(source.data_type(), DataType::FixedSizeList(_, _));
+            && !matches!(self.target.data_type(), DataType::RunEndEncoded(_, _))
+            && !is_variant_storage_field(self.target.as_ref())
+            && !is_marked_variant_storage_type(self.target.data_type());
+        let cross_to_fixed_size_list = matches!(
+            self.target.data_type(),
+            DataType::FixedSizeList(_, tgt_n)
+                if !matches!(source.data_type(), DataType::FixedSizeList(_, src_n) if src_n == tgt_n)
+        );
         let nullable = if !self.is_try
             && src_is_container
             && tgt_is_container
@@ -565,20 +567,33 @@ fn list_item_field(dt: &DataType) -> Option<&FieldRef> {
 }
 
 fn reconcile_child_field(schema_field: &Field, runtime_field: &Field) -> FieldRef {
-    let mut meta = runtime_field.metadata().clone();
+    let mut meta = schema_field.metadata().clone();
     let mut schema_dt = schema_field.data_type();
-    if !matches!(runtime_field.data_type(), DataType::RunEndEncoded(_, _)) {
-        while let DataType::RunEndEncoded(_, inner) = schema_dt {
-            for (k, v) in inner.metadata() {
-                meta.insert(k.clone(), v.clone());
+    let runtime_dt = runtime_field.data_type();
+    loop {
+        match schema_dt {
+            DataType::RunEndEncoded(_, inner)
+                if !matches!(runtime_dt, DataType::RunEndEncoded(_, _)) =>
+            {
+                for (k, v) in inner.metadata() {
+                    if !meta.contains_key(k) {
+                        meta.insert(k.clone(), v.clone());
+                    }
+                }
+                schema_dt = inner.data_type();
             }
-            schema_dt = inner.data_type();
+            DataType::Dictionary(_, inner) if !matches!(runtime_dt, DataType::Dictionary(_, _)) => {
+                schema_dt = inner.as_ref();
+            }
+            _ => break,
         }
     }
-    for (k, v) in schema_field.metadata() {
-        meta.insert(k.clone(), v.clone());
+    for (k, v) in runtime_field.metadata() {
+        if !meta.contains_key(k) {
+            meta.insert(k.clone(), v.clone());
+        }
     }
-    let dt = reconcile_source_data_type(schema_dt, runtime_field.data_type());
+    let dt = reconcile_source_data_type(schema_dt, runtime_dt);
     Arc::new(runtime_field.clone().with_data_type(dt).with_metadata(meta))
 }
 
@@ -647,14 +662,22 @@ fn reconcile_source_data_type(schema_dt: &DataType, runtime_dt: &DataType) -> Da
 fn reconcile_source_field(field: &Field, array_type: &DataType) -> Field {
     let mut meta = field.metadata().clone();
     let mut schema_dt = field.data_type();
-    if !matches!(array_type, DataType::RunEndEncoded(_, _)) {
-        while let DataType::RunEndEncoded(_, inner) = schema_dt {
-            for (k, v) in inner.metadata() {
-                if !meta.contains_key(k) {
-                    meta.insert(k.clone(), v.clone());
+    loop {
+        match schema_dt {
+            DataType::RunEndEncoded(_, inner)
+                if !matches!(array_type, DataType::RunEndEncoded(_, _)) =>
+            {
+                for (k, v) in inner.metadata() {
+                    if !meta.contains_key(k) {
+                        meta.insert(k.clone(), v.clone());
+                    }
                 }
+                schema_dt = inner.data_type();
             }
-            schema_dt = inner.data_type();
+            DataType::Dictionary(_, inner) if !matches!(array_type, DataType::Dictionary(_, _)) => {
+                schema_dt = inner.as_ref();
+            }
+            _ => break,
         }
     }
     let dt = reconcile_source_data_type(schema_dt, array_type);
@@ -752,6 +775,16 @@ fn run_container_cast(
     )
 }
 
+fn needs_time_precision_truncation(source_field: &Field, target_field: &Field) -> bool {
+    matches!(
+        (
+            field_time_precision(source_field),
+            field_time_precision(target_field)
+        ),
+        (Some(sp), Some(tp)) if sp > tp
+    )
+}
+
 fn container_leaf_inner(
     array: &ArrayRef,
     source_field: &Field,
@@ -761,7 +794,7 @@ fn container_leaf_inner(
     ctx: &ContainerCastContext,
 ) -> Result<Option<ArrayRef>> {
     let (src_dt, tgt_dt) = (array.data_type(), target_field.data_type());
-    if src_dt == tgt_dt {
+    if src_dt == tgt_dt && !needs_time_precision_truncation(source_field, target_field) {
         return Ok(Some(Arc::clone(array)));
     }
     if src_dt == &DataType::Null {
@@ -1118,7 +1151,7 @@ fn convert_leaf(
     ctx: &ContainerCastContext,
 ) -> Result<ArrayRef> {
     let (src_dt, tgt_dt) = (array.data_type(), target_field.data_type());
-    if src_dt == tgt_dt {
+    if src_dt == tgt_dt && !needs_time_precision_truncation(source_field, target_field) {
         return Ok(Arc::clone(array));
     }
     if src_dt == &DataType::Null || array.null_count() == array.len() {
@@ -1256,12 +1289,8 @@ fn convert_leaf(
             ) {
                 return cast_mismatch(src_dt, tgt_dt);
             }
-            let default_precision = time_precision_for_data_type(tgt_dt).unwrap_or(6);
-            let precision = field_time_precision_metadata_raw(target_field)
-                .and_then(|raw| raw.parse::<u8>().ok())
-                .filter(|&p| &time_data_type_for_precision(p) == tgt_dt)
-                .unwrap_or(default_precision);
-            ctx.invoke(
+            let precision = field_time_precision(target_field).unwrap_or(6);
+            let out = ctx.invoke(
                 Time::new_cast(
                     ctx.ansi_mode,
                     Some(Arc::clone(&ctx.timezone_arc)),
@@ -1269,7 +1298,12 @@ fn convert_leaf(
                     ctx.is_try,
                 ),
                 array,
-            )
+            )?;
+            if out.data_type() != tgt_dt {
+                Ok(arrow::compute::cast(out.as_ref(), tgt_dt)?)
+            } else {
+                Ok(out)
+            }
         }
         DataType::Interval(IntervalUnit::YearMonth) if src_dt.is_string() => ctx.invoke(
             YearMonthInterval::new(field_spark_interval_metadata(target_field)?, ctx.is_try),

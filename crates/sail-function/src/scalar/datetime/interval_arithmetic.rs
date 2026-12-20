@@ -31,12 +31,11 @@ use sail_common::spec::{
 };
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{
-    SAIL_TIME_PRECISION_METADATA_KEY, field_spark_interval_metadata,
-    field_time_precision_metadata_raw,
+    field_spark_interval_metadata, field_time_precision, field_with_time_precision,
 };
 
 use crate::error::{unsupported_data_type_exec_err, unsupported_data_types_exec_err};
-use crate::scalar::datetime::time::{time_data_type_for_precision, time_precision_for_data_type};
+use crate::scalar::datetime::time::time_data_type_for_precision;
 use crate::scalar::datetime::utils::common::{
     resolve_required_spark_tz, timestamp_ticks_and_nulls, unpack_array_if_encoded,
 };
@@ -583,14 +582,6 @@ pub struct IntervalMathUdf {
     signature: Signature,
 }
 
-fn time_precision_for_field(field: &Field) -> u8 {
-    field_time_precision_metadata_raw(field)
-        .and_then(|raw| raw.parse::<u8>().ok())
-        .filter(|&p| p <= 9)
-        .or_else(|| time_precision_for_data_type(unwrap_dictionary_and_ree(field.data_type())))
-        .unwrap_or(6)
-}
-
 impl IntervalMathUdf {
     pub fn new(
         op: IntervalMathOp,
@@ -629,7 +620,7 @@ impl IntervalMathUdf {
     }
 
     fn time_add_precision(&self, time_f: &Field, iv_f: &Field) -> Result<u8> {
-        let time_p = time_precision_for_field(time_f);
+        let time_p = field_time_precision(time_f).unwrap_or(6);
         let iv_meta = match field_spark_interval_metadata(iv_f)? {
             Some(m) => Some(m),
             None => self
@@ -791,13 +782,8 @@ impl ScalarUDFImpl for IntervalMathUdf {
                 };
                 let precision = self.time_add_precision(tf, ivf)?;
                 let out_dt = time_data_type_for_precision(precision);
-                let mut field = Field::new(self.name(), out_dt.clone(), true);
-                if time_precision_for_data_type(&out_dt) != Some(precision) {
-                    field = field.with_metadata(HashMap::from([(
-                        SAIL_TIME_PRECISION_METADATA_KEY.to_string(),
-                        precision.to_string(),
-                    )]));
-                }
+                let field =
+                    field_with_time_precision(Field::new(self.name(), out_dt, true), precision);
                 Ok(Arc::new(field))
             }
             IntervalMathOp::SubtractDates => field_with_iv_meta(
@@ -833,7 +819,7 @@ impl ScalarUDFImpl for IntervalMathUdf {
         let [left, right] = take_function_args(self.name(), &args.args)?;
         match self.op {
             IntervalMathOp::TimeAdd | IntervalMathOp::TimeSub => {
-                let p = time_precision_for_field(args.return_field.as_ref());
+                let p = field_time_precision(args.return_field.as_ref()).unwrap_or(6);
                 self.eval_time_add(left, right, self.op == IntervalMathOp::TimeSub, p)
             }
             IntervalMathOp::SubtractDates => self.eval_subtract_dates(left, right),

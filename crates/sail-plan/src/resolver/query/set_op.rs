@@ -15,7 +15,7 @@ use datafusion_expr::{
 };
 use sail_common::spec;
 use sail_common_datafusion::metadata::{
-    SAIL_TIME_PRECISION_METADATA_KEY, coerce_nested_type, coerced_type_field,
+    TYPE_METADATA_KEYS, coerce_nested_type, coerced_type_field, overlay_type_metadata,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_logical_optimizer::type_coercion::{TypeCoercion, coerce_union_schema};
@@ -242,7 +242,7 @@ impl PlanResolver<'_> {
                     .iter()
                     .zip(right.schema().fields())
                     .map(|(left, right)| {
-                        let data_type = set_operation_coercion(
+                        let raw_data_type = set_operation_coercion(
                             left.data_type(),
                             right.data_type(),
                             self.config.ansi_mode,
@@ -254,17 +254,17 @@ impl PlanResolver<'_> {
                                 right.data_type()
                             ))
                         })?;
-                        let data_type =
-                            coerce_nested_type(data_type, &[left.data_type(), right.data_type()])?;
-                        let target = Field::new(
-                            left.name(),
-                            data_type,
-                            left.is_nullable() || right.is_nullable(),
-                        );
-                        Ok(coerced_type_field(
-                            &target,
-                            &[left.as_ref(), right.as_ref()],
-                        )?)
+                        let nullable = left.is_nullable() || right.is_nullable();
+                        let preserved = Field::new(left.name(), raw_data_type.clone(), nullable)
+                            .with_metadata(left.metadata().clone());
+                        let data_type = coerce_nested_type(
+                            raw_data_type,
+                            &[left.data_type(), right.data_type()],
+                        )?;
+                        let target = Field::new(left.name(), data_type, nullable);
+                        let coerced =
+                            coerced_type_field(&target, &[left.as_ref(), right.as_ref()])?;
+                        Ok(overlay_type_metadata(&preserved, &coerced))
                     })
                     .collect::<PlanResult<Vec<_>>>()?;
                 let coerce = |plan: LogicalPlan| -> PlanResult<LogicalPlan> {
@@ -278,29 +278,36 @@ impl PlanResolver<'_> {
                             let (_, source_field) = value.to_field(plan.schema())?;
                             let data_type = target_field.data_type();
                             let target_meta = target_field.metadata();
-                            let time_meta_differs = source_field
-                                .metadata()
-                                .get(SAIL_TIME_PRECISION_METADATA_KEY)
-                                != target_meta.get(SAIL_TIME_PRECISION_METADATA_KEY);
-                            let value =
-                                if source_field.data_type() == data_type && !time_meta_differs {
-                                    value
-                                } else if !time_meta_differs
-                                    && target_meta.is_empty()
-                                    && source_field.metadata().is_empty()
-                                {
-                                    cast(value, data_type.clone())
-                                } else {
-                                    let cast_field = Arc::new(
-                                        Field::new(
-                                            "cast",
-                                            data_type.clone(),
-                                            source_field.is_nullable(),
-                                        )
-                                        .with_metadata(target_meta.clone()),
-                                    );
-                                    Expr::Cast(Cast::new_from_field(Box::new(value), cast_field))
-                                };
+                            let dt_differs = source_field.data_type() != data_type;
+                            let type_meta_differs = TYPE_METADATA_KEYS.iter().any(|key| {
+                                source_field.metadata().get(key) != target_meta.get(key)
+                            });
+                            let value = if !dt_differs && !type_meta_differs {
+                                value
+                            } else if !type_meta_differs
+                                && target_meta.is_empty()
+                                && source_field.metadata().is_empty()
+                            {
+                                cast(value, data_type.clone())
+                            } else {
+                                let mut cast_meta = source_field.metadata().clone();
+                                for key in TYPE_METADATA_KEYS {
+                                    if let Some(meta_val) = target_meta.get(key) {
+                                        cast_meta.insert(key.to_string(), meta_val.clone());
+                                    } else {
+                                        cast_meta.remove(key);
+                                    }
+                                }
+                                let cast_field = Arc::new(
+                                    Field::new(
+                                        "cast",
+                                        data_type.clone(),
+                                        source_field.is_nullable(),
+                                    )
+                                    .with_metadata(cast_meta),
+                                );
+                                Expr::Cast(Cast::new_from_field(Box::new(value), cast_field))
+                            };
                             Ok(value.alias_qualified(column.relation, column.name))
                         })
                         .collect::<PlanResult<Vec<_>>>()?;

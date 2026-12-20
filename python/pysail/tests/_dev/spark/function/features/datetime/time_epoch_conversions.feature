@@ -97,11 +97,15 @@ Feature: Epoch timestamp/date/time conversions and non-null current temporal fun
         SELECT
           time_from_seconds(1) = TIME '00:00:01' AS eq_time,
           CAST(time_from_seconds(1) + INTERVAL '1' SECOND AS STRING) AS added_str,
-          typeof(time_from_seconds(1) + INTERVAL '1' SECOND) AS added_type
+          typeof(time_from_seconds(1) + INTERVAL '1' SECOND) AS added_type,
+          CAST(time_from_seconds(14.123456789BD) + INTERVAL 1 SECOND AS STRING) AS trunc_add,
+          typeof(time_from_seconds(14.123456789BD) + INTERVAL 1 SECOND) AS trunc_add_type,
+          CAST(time_from_seconds(14.123456789BD) - INTERVAL 1 SECOND AS STRING) AS trunc_sub,
+          typeof(time_from_seconds(14.123456789BD) - INTERVAL 1 SECOND) AS trunc_sub_type
         """
       Then query result
-        | eq_time | added_str | added_type |
-        | true    | 00:00:02  | time(6)    |
+        | eq_time | added_str | added_type | trunc_add       | trunc_add_type | trunc_sub       | trunc_sub_type |
+        | true    | 00:00:02  | time(6)    | 00:00:15.123456 | time(6)        | 00:00:13.123456 | time(6)        |
 
     @spark-4.1
     Scenario: Cross-unit TIME comparisons work across operators and containers
@@ -115,13 +119,15 @@ Feature: Epoch timestamp/date/time conversions and non-null current temporal fun
           time_from_seconds(1) <=> TIME '00:00:01' AS tfs_eq_null_safe,
           time_from_seconds(1) BETWEEN TIME '00:00:00' AND TIME '00:00:02.1234567' AS tfs_between,
           named_struct('t', time_from_seconds(1)) = named_struct('t', TIME '00:00:01') AS struct_eq,
-          array(time_from_seconds(1)) = array(TIME '00:00:01') AS array_eq
+          array(time_from_seconds(1)) = array(TIME '00:00:01') AS array_eq,
+          array(time_from_seconds(14.123456789BD)) = array(TIME '00:00:14.123456789') AS array_tfs_ns_eq,
+          array(TIME '00:00:01') = array(TIME '00:00:01.0000000') AS array_t6_t7_eq
         FROM range(1)
         WHERE time_from_seconds(1) = TIME '00:00:01'
         """
       Then query result
-        | tfs_eq_t6 | t6_lt_t7 | t0_le_t3 | tfs_eq_null_safe | tfs_between | struct_eq | array_eq |
-        | true      | true     | true     | true             | true        | true      | true     |
+        | tfs_eq_t6 | t6_lt_t7 | t0_le_t3 | tfs_eq_null_safe | tfs_between | struct_eq | array_eq | array_tfs_ns_eq | array_t6_t7_eq |
+        | true      | true     | true     | true             | true        | true      | true     | true            | true           |
 
     @spark-4.1
     Scenario: VALUES widens mixed TIME precisions consistently
@@ -231,6 +237,86 @@ Feature: Epoch timestamp/date/time conversions and non-null current temporal fun
       And query result
         | coal_6   | coal_7   | arr_6                | case_8           | ai_time_6  | ai_date_ntz           |
         | 00:00:01 | 00:00:01 | [00:00:01, 00:00:01] | 00:00:01.1234567 | [00:00:01] | [2024-01-01 00:00:00] |
+
+    @spark-4.1
+    Scenario: ArraySignature functions coerce cross-unit and mixed-precision TIME operands
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          array_contains(array(TIME '00:00:01'), TIME '00:00:01.0000000') AS has_6_7,
+          array_contains(array(time_from_seconds(14.123456789BD)), TIME '00:00:14.123456') AS has_tfs_6,
+          array_contains(array(time_from_seconds(14.123456789BD)), TIME '00:00:14.123456789') AS has_tfs_9,
+          array_remove(array(TIME '00:00:01', TIME '00:00:02'), TIME '00:00:01.0000000') AS rem_6_7,
+          typeof(array_remove(array(TIME '00:00:01', TIME '00:00:02'), TIME '00:00:01.0000000')) AS rem_tp,
+          array_sort(array_union(array(TIME '00:00:01'), array(TIME '00:00:02.1234567'))) AS union_6_7,
+          typeof(array_union(array(TIME '00:00:01'), array(TIME '00:00:02.1234567'))) AS union_tp,
+          array_except(array(TIME '00:00:01', TIME '00:00:02'), array(TIME '00:00:01.0000000')) AS exc_6_7,
+          typeof(array_except(array(TIME '00:00:01', TIME '00:00:02'), array(TIME '00:00:01.0000000'))) AS exc_tp,
+          array_append(array(TIME '00:00:01'), TIME '00:00:02.1234567') AS app_6_7,
+          typeof(array_append(array(TIME '00:00:01'), TIME '00:00:02.1234567')) AS app_tp,
+          array_prepend(array(TIME '00:00:01'), TIME '00:00:02.1234567') AS pre_6_7,
+          typeof(array_prepend(array(TIME '00:00:01'), TIME '00:00:02.1234567')) AS pre_tp,
+          map_contains_key(map(TIME '00:00:01', 'a'), TIME '00:00:01.0000000') AS mck_6_7,
+          map_contains_key(map(time_from_seconds(14.123456789BD), 'a'), TIME '00:00:14.123456') AS mck_tfs_6,
+          map_contains_key(map(time_from_seconds(14.123456789BD), 'a'), TIME '00:00:14.123456789') AS mck_tfs_9
+        """
+      Then query result
+        | has_6_7 | has_tfs_6 | has_tfs_9 | rem_6_7    | rem_tp         | union_6_7                      | union_tp       | exc_6_7    | exc_tp         | app_6_7                        | app_tp         | pre_6_7                        | pre_tp         | mck_6_7 | mck_tfs_6 | mck_tfs_9 |
+        | true    | false     | true      | [00:00:02] | array<time(7)> | [00:00:01, 00:00:02.1234567]   | array<time(7)> | [00:00:02] | array<time(7)> | [00:00:01, 00:00:02.1234567]   | array<time(7)> | [00:00:02.1234567, 00:00:01]   | array<time(7)> | true    | false     | true      |
+
+    @spark-4.1
+    Scenario: GREATEST, LEAST, NULLIF, COALESCE with NULL column, and map preserve widened TIME precision
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        WITH s AS (SELECT NULL AS n)
+        SELECT
+          GREATEST(time_from_seconds(14.123456789BD), TIME '00:00:14.123456') AS gr_tfs,
+          typeof(GREATEST(time_from_seconds(14.123456789BD), TIME '00:00:14.123456')) AS gr_tfs_tp,
+          GREATEST(TIME '00:00:01', TIME '00:00:01.1234567') AS gr_7,
+          typeof(GREATEST(TIME '00:00:01', TIME '00:00:01.1234567')) AS gr_7_tp,
+          LEAST(TIME '00:00:01.1234567', TIME '00:00:01.12345678') AS ls_8,
+          typeof(LEAST(TIME '00:00:01.1234567', TIME '00:00:01.12345678')) AS ls_8_tp,
+          NULLIF(TIME '00:00:01.1234567', TIME '00:00:01.12345678') AS ni_7,
+          typeof(NULLIF(TIME '00:00:01.1234567', TIME '00:00:01.12345678')) AS ni_7_tp,
+          NULLIF(TIME '00:00:01.12345678', TIME '00:00:01.1234567') AS ni_8,
+          typeof(NULLIF(TIME '00:00:01.12345678', TIME '00:00:01.1234567')) AS ni_8_tp,
+          NULLIF(time_from_seconds(14.123456789BD), NULL) AS ni_tfs,
+          typeof(NULLIF(time_from_seconds(14.123456789BD), NULL)) AS ni_tfs_tp,
+          NULLIF(TIME '00:00:01', TIME '00:00:01.0000000') AS ni_eq,
+          typeof(NULLIF(TIME '00:00:01', TIME '00:00:01.0000000')) AS ni_eq_tp,
+          COALESCE(n, TIME '00:00:01.1234567') AS coal_n_7,
+          typeof(COALESCE(n, TIME '00:00:01.1234567')) AS coal_n_7_tp,
+          COALESCE(n, time_from_seconds(14.123456789BD)) AS coal_n_tfs,
+          typeof(COALESCE(n, time_from_seconds(14.123456789BD))) AS coal_n_tfs_tp,
+          typeof(map(time_from_seconds(14.123456789BD), 'a', TIME '00:00:02', 'b')) AS map_tp,
+          size(map(time_from_seconds(14.123456789BD), 'a', TIME '00:00:02', 'b')) AS map_sz
+        FROM s
+        """
+      Then query result
+        | gr_tfs             | gr_tfs_tp | gr_7             | gr_7_tp | ls_8             | ls_8_tp | ni_7             | ni_7_tp | ni_8              | ni_8_tp | ni_tfs             | ni_tfs_tp | ni_eq | ni_eq_tp | coal_n_7         | coal_n_7_tp | coal_n_tfs         | coal_n_tfs_tp | map_tp              | map_sz |
+        | 00:00:14.123456789 | time(6)   | 00:00:01.1234567 | time(7) | 00:00:01.1234567 | time(8) | 00:00:01.1234567 | time(7) | 00:00:01.12345678 | time(8) | 00:00:14.123456789 | time(6)   | NULL  | time(6)  | 00:00:01.1234567 | time(7)     | 00:00:14.123456789 | time(6)       | map<time(6),string> | 2      |
+
+    @spark-4.1
+    @sail-only
+    Scenario: Reordered-struct array_intersect preserves widened TIME precision by field name
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          array_intersect(
+            array(named_struct('a', TIME '00:00:01', 'b', 1)),
+            array(named_struct('b', 1L, 'a', TIME '00:00:01.0000000'))
+          ) AS ai_reordered,
+          typeof(array_intersect(
+            array(named_struct('a', TIME '00:00:01', 'b', 1)),
+            array(named_struct('b', 1L, 'a', TIME '00:00:01.0000000'))
+          )) AS ai_reordered_tp
+        """
+      Then query result
+        | ai_reordered      | ai_reordered_tp                 |
+        | [{00:00:01, 1}]   | array<struct<a:time(7),b:bigint>> |
 
     @spark-4.1
     Scenario Outline: time_from_* raises DATETIME_FIELD_OUT_OF_BOUNDS even when ANSI is false: <case>
