@@ -32,6 +32,7 @@ pub(crate) use crate::scalar::datetime::utils::common::make_timestamp_scalar;
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, is_empty_or_any_all_null, is_valid_spark_timezone_const,
     parse_spark_tz_cached, scalar_str_ref, unpack_array_if_encoded, with_timestamp_array,
+    wrap_columnar_output,
 };
 use crate::scalar::utils::lambda::{evaluate_lambdas_until_null, scatter_active_rows};
 
@@ -272,7 +273,13 @@ impl ScalarUDFImpl for ConvertTz {
             .map(|f| f.data_type().clone())
             .collect();
         let data_type = self.output_data_type(&arg_types)?;
-        let nullable = self.mode == ConvertTzMode::TryCast
+        let try_can_overflow = self.mode == ConvertTzMode::TryCast
+            && !(self.parsed_source_tz.is_some()
+                && self.parsed_source_tz == self.parsed_target_tz
+                && self
+                    .parsed_source_tz
+                    .is_some_and(|tz| tz.fixed_offset_secs().is_some()));
+        let nullable = try_can_overflow
             || args
                 .arg_fields
                 .iter()
@@ -394,7 +401,7 @@ impl ConvertTz {
             self.mode == ConvertTzMode::TryCast,
             self.out_tz(),
         )?;
-        wrap_array_output(out, is_scalar)
+        wrap_columnar_output(out, is_scalar)
     }
 
     fn invoke_3arg(
@@ -461,13 +468,13 @@ impl ConvertTz {
             let src_tz = parsed_from.map_or_else(|| is_valid_spark_timezone_const(src_raw), Ok)?;
             let tgt_tz = parsed_to.map_or_else(|| is_valid_spark_timezone_const(tgt_raw), Ok)?;
             let out = convert_static_pair(&ts_arr, src_tz, tgt_tz, null_on_overflow, out_tz)?;
-            return wrap_array_output(out, all_scalar);
+            return wrap_columnar_output(out, all_scalar);
         }
 
         let from_acc = StringArgAccessor::try_from_columnar(from_col, rows)?;
         let to_acc = StringArgAccessor::try_from_columnar(to_col, rows)?;
         let out = convert_dynamic_3arg(&from_acc, &to_acc, &ts_arr, null_on_overflow, out_tz)?;
-        wrap_array_output(out, all_scalar)
+        wrap_columnar_output(out, all_scalar)
     }
 }
 
@@ -587,17 +594,6 @@ fn wrap_null_output(out_dt: &DataType, rows: usize, is_scalar: bool) -> Result<C
         Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(out_dt)?))
     } else {
         Ok(ColumnarValue::Array(new_null_array(out_dt, rows)))
-    }
-}
-
-fn wrap_array_output(array: ArrayRef, is_scalar: bool) -> Result<ColumnarValue> {
-    if is_scalar {
-        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-            array.as_ref(),
-            0,
-        )?))
-    } else {
-        Ok(ColumnarValue::Array(array))
     }
 }
 

@@ -41,13 +41,6 @@ use crate::formatter::{
 use crate::metadata::field_spark_interval_metadata;
 use crate::variant::is_marked_variant_storage_type;
 
-/// Format for displaying datetime values
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub enum TimeFormat {
-    /// Spark format
-    Spark,
-}
-
 /// Format for displaying durations
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]

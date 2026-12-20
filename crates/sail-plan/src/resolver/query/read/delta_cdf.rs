@@ -45,11 +45,11 @@ impl PlanResolver<'_> {
         let mut options = vec![("readChangeFeed".to_string(), "true".to_string())];
         for (prefix, argument) in ["starting", "ending"].into_iter().zip(arguments) {
             let expr = state.bind_query_parameters(argument)?;
-            let scalar = Self::evaluate_constant_expr_with_options(&config_options, &schema, expr)?;
+            let expr = Self::simplify_standalone_expr_with_options(&config_options, &schema, expr)?;
             options.push(cdf_boundary_option(
                 function,
                 prefix,
-                Expr::Literal(scalar, None),
+                expr,
                 &self.config.session_timezone,
             )?);
         }

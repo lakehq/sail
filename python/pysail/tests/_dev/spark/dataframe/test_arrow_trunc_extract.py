@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Non-SQL Arrow physical type tests for Milestone M5 truncation and extraction (`dt-tz`)."""
+"""Non-SQL Arrow physical type tests for temporal extraction and calendar functions."""
 
 from __future__ import annotations
 
@@ -9,21 +9,14 @@ from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pytest
-from pyarrow import ipc
 from pyspark.sql import functions as F  # noqa: N812
+
+from pysail.tests._dev.spark.utils.arrow_ipc import write_arrow_table
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC reader for non-Spark physical Arrow types")
-
-
-def _write_arrow(directory: Path, table: pa.Table, name: str = "part0.arrow") -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / name
-    with pa.OSFile(str(path), "wb") as sink, ipc.new_file(sink, table.schema) as writer:
-        writer.write_table(table)
-    return directory
 
 
 def test_arrow_nanosecond_extract_second_and_wide_second_timestamps(spark, tmp_path: Path) -> None:
@@ -45,7 +38,7 @@ def test_arrow_nanosecond_extract_second_and_wide_second_timestamps(spark, tmp_p
                 "d64": pa.array([86_400_000 * 31], type=pa.date64()),
             }
         )
-        src = _write_arrow(tmp_path / "m5_arrow_src", table)
+        src = write_arrow_table(tmp_path / "arrow_trunc_extract_src", table)
         df = spark.read.format("arrow").load(str(src))
         row = df.select(
             F.expr("EXTRACT(SECOND FROM ts_ns)").alias("sec_ts_ns"),

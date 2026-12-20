@@ -227,7 +227,6 @@ impl PlanResolver<'_> {
                             left.data_type(),
                             right.data_type(),
                             self.config.ansi_mode,
-                            "UTC",
                         )
                         .ok_or_else(|| {
                             PlanError::analysis(format!(

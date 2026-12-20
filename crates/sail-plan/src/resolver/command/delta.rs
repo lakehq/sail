@@ -19,7 +19,6 @@ use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
 use sail_common::spec::{self, SPARK_METADATA_JSON_KEY};
-use sail_common::utils::datetime::MICROS_PER_SECOND;
 use sail_common::utils::string::{spark_case_insensitive_name_eq, spark_case_insensitive_name_key};
 use sail_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
 use sail_common_datafusion::column_features::ColumnFeatures;
@@ -40,7 +39,7 @@ use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8Vi
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::lower_cast::cast_timestamp_tz_and_unit;
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::TimestampUnitDownscale;
+use sail_function::scalar::datetime::timestamp_numeric::TimestampToNumeric;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from::MapFromEntries;
 use sail_function::scalar::math::unhex::UnHex;
@@ -1574,9 +1573,7 @@ impl PlanResolver<'_> {
             }
             _ if from.is_numeric() && to.is_binary() => return Err(invalid("WITHOUT_SUGGESTION")),
             (_, DataType::Date32) if from.is_string() => ScalarUDF::from(
-                Date::with_timezone(false, Some(Arc::clone(zone)))
-                    .with_ansi_mode(!legacy)
-                    .with_null_on_overflow(false),
+                Date::with_timezone(false, Some(Arc::clone(zone))).with_ansi_mode(!legacy),
             )
             .call(vec![value]),
             (_, DataType::Timestamp(to_unit, tz))
@@ -1587,8 +1584,7 @@ impl PlanResolver<'_> {
                 ScalarUDF::from(
                     Timestamp::try_new(Some(Arc::clone(zone)), !legacy, false)?
                         .with_is_ltz(tz.is_some())
-                        .with_target_unit(*to_unit)
-                        .with_null_on_overflow(false),
+                        .with_target_unit(*to_unit),
                 )
                 .call(vec![value])
             }
@@ -1601,40 +1597,9 @@ impl PlanResolver<'_> {
                 };
                 cast_timestamp_tz_and_unit(value, from, to, zone)
             }
-            (DataType::Timestamp(from_unit, Some(_)), _) if to.is_numeric() => {
-                // Spark casts the instant to epoch seconds, rounding down for integer targets.
-                let value = if from_outer == from {
-                    value
-                } else {
-                    cast(value, from.clone())
-                };
-                let micros_ts = match from_unit {
-                    TimeUnit::Microsecond => value,
-                    TimeUnit::Second | TimeUnit::Millisecond => cast(
-                        value,
-                        DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-                    ),
-                    TimeUnit::Nanosecond => {
-                        ScalarUDF::from(TimestampUnitDownscale::new(TimeUnit::Microsecond, true))
-                            .call(vec![value])
-                    }
-                };
-                let micros = cast(micros_ts, DataType::Int64);
-                let seconds = if to.is_integer() {
-                    let negative_remainder =
-                        (micros.clone() % lit(MICROS_PER_SECOND)).lt(lit(0_i64));
-                    micros / lit(MICROS_PER_SECOND) - cast(negative_remainder, DataType::Int64)
-                } else if to.is_decimal() {
-                    cast(micros, DataType::Decimal128(19, 0))
-                        * lit(ScalarValue::Decimal128(Some(1), 6, 6))
-                } else {
-                    cast(micros, DataType::Float64) / lit(MICROS_PER_SECOND as f64)
-                };
-                if legacy {
-                    try_cast(seconds, to.clone())
-                } else {
-                    cast(seconds, to.clone())
-                }
+            (DataType::Timestamp(_, Some(_)), _) if to.is_numeric() => {
+                ScalarUDF::from(TimestampToNumeric::new(to.clone(), !legacy, false))
+                    .call(vec![value])
             }
             (DataType::Float32 | DataType::Float64, DataType::Decimal128(p, s)) => {
                 ScalarUDF::from(FloatToDecimal::new(*p, *s, legacy)).call(vec![value])

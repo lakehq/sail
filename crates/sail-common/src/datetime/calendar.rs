@@ -413,25 +413,6 @@ pub fn date32_add_days(days: i32, delta_days: i64) -> Option<i32> {
 }
 
 #[inline]
-pub fn date64_add_months(millis: i64, delta_months: i64) -> Option<i64> {
-    let (y, m, d) = civil_from_days(millis.div_euclid(MILLIS_PER_DAY));
-    let (ny, nm, nd) = add_months_civil(y, m, d, delta_months)?;
-    let total = days_from_civil_i128(ny, nm, nd)?
-        .checked_mul(i128::from(MILLIS_PER_DAY))?
-        .checked_add(i128::from(millis.rem_euclid(MILLIS_PER_DAY)))?;
-    i64::try_from(total).ok()
-}
-
-#[inline]
-pub fn date64_add_days(millis: i64, delta_days: i64) -> Option<i64> {
-    i64::try_from(
-        i128::from(millis)
-            .checked_add(i128::from(delta_days).checked_mul(i128::from(MILLIS_PER_DAY))?)?,
-    )
-    .ok()
-}
-
-#[inline]
 pub fn civil_to_micros_i128(
     year: i64,
     month: u8,

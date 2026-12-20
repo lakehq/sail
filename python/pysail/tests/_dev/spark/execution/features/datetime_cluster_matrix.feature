@@ -8,7 +8,7 @@ Feature: End-to-end distributed cluster datetime, timezone, RANGE window, view, 
   Scenario: Distributed shuffle, RANGE window over DST, container temporal cast, and view timezone pinning
     Given final statement
       """
-      DROP VIEW IF EXISTS v_cluster_dt_tz
+      DROP VIEW IF EXISTS v_cluster_temporal_matrix
       """
     Given statement
       """
@@ -16,7 +16,7 @@ Feature: End-to-end distributed cluster datetime, timezone, RANGE window, view, 
       """
     Given statement
       """
-      CREATE OR REPLACE TEMP VIEW v_cluster_dt_tz AS
+      CREATE OR REPLACE TEMP VIEW v_cluster_temporal_matrix AS
       SELECT
         id,
         grp,
@@ -53,7 +53,7 @@ Feature: End-to-end distributed cluster datetime, timezone, RANGE window, view, 
             AS STRUCT<d: DATE>
           ) AS STRING
         ) AS container_date
-      FROM v_cluster_dt_tz
+      FROM v_cluster_temporal_matrix
       ORDER BY id
       """
     Then query result ordered

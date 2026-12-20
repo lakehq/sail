@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Client-boundary Python UDF, LocalRelation, and Arrow wire tests for Milestone M2 (`dt-tz`).
+"""Client-boundary Python UDF, LocalRelation, and Arrow wire temporal timezone tests.
 
 Restricted strictly to client/wire assertions impossible to express in SQL BDD:
   1. `LocalRelation` (`spark.createDataFrame`) explicit-schema temporal casts & non-nullability.
   2. Non-Pandas `@udf` OS-local naive `datetime.datetime` contract (zero `session_timezone` shift).
-  3. `@pandas_udf`, `mapInPandas`, `applyInPandas`, `mapInArrow`, and Python `UDTF` across IANA,
-     sub-minute (`+05:30:45`), and `SystemV/PST8PDT` session timezones.
+  3. `@pandas_udf` and `mapInArrow` across IANA, sub-minute (`+05:30:45`), and `SystemV/PST8PDT`
+     session timezones.
   4. Sail Arrow IPC reader/writer for non-Spark physical Arrow temporal/container types (`skip_if_jvm=True`).
 """
 
@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING
 import pandas as pd
 import pyarrow as pa
 import pytest
-from pyarrow import ipc
 from pyspark.sql import functions as F  # noqa: N812
 from pyspark.sql.connect.dataframe import DataFrame as ConnectDataFrame
 from pyspark.sql.connect.plan import LocalRelation
@@ -26,17 +25,10 @@ from pyspark.sql.pandas.functions import pandas_udf
 from pyspark.sql.types import IntegerType, StringType, StructField, StructType, TimestampType
 
 from pysail.testing.spark.utils.common import pyspark_version
+from pysail.tests._dev.spark.utils.arrow_ipc import write_arrow_table
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-
-def _write_arrow(directory: Path, table: pa.Table, name: str = "part0.arrow") -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / name
-    with pa.OSFile(str(path), "wb") as sink, ipc.new_file(sink, table.schema) as writer:
-        writer.write_table(table)
-    return directory
 
 
 def _raw_wire_table(frame) -> pa.Table:
@@ -106,7 +98,7 @@ def test_non_pandas_udf_receives_os_local_naive_datetime_regardless_of_session_t
         ("Asia/Kolkata", "1970-01-01 05:30:00"),
     ],
 )
-def test_pandas_udf_and_map_in_pandas_honor_session_timezone(spark, tz: str, expected_wall_clock: str) -> None:
+def test_pandas_udf_honors_session_timezone(spark, tz: str, expected_wall_clock: str) -> None:
     old_tz = spark.conf.get("spark.sql.session.timeZone")
 
     @pandas_udf("string")
@@ -180,7 +172,7 @@ def test_sail_non_spark_arrow_temporal_types_wire_normalization(spark, tmp_path:
                 "ree_d64": ree_d64,
             }
         )
-        src = _write_arrow(tmp_path / "m2_arrow_src", table)
+        src = write_arrow_table(tmp_path / "arrow_temporal_wire_src", table)
         base_df = spark.read.format("arrow").load(str(src))
         # Uncast nanosecond timestamps are rejected at Spark Connect schema conversion rather than silently truncated.
         with pytest.raises(Exception, match="Nanosecond"):
@@ -241,7 +233,7 @@ def test_sail_non_spark_arrow_time_types_wire_normalization(spark, tmp_path: Pat
             "t64_ns": pa.array([0, 3_661_000_000_456], type=pa.time64("ns")),
         }
     )
-    src = _write_arrow(tmp_path / "m2_arrow_time_src", table)
+    src = write_arrow_table(tmp_path / "arrow_time_wire_src", table)
     df = spark.read.format("arrow").load(str(src)).orderBy("id")
     raw_table = _raw_wire_table(df)
     assert str(raw_table.schema.field("t32_s").type) == "time64[ns]"

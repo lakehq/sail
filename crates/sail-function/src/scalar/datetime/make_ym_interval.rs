@@ -14,8 +14,9 @@ use sail_common::spec::{
 };
 
 use crate::error::invalid_arg_count_exec_err;
-use crate::scalar::datetime::make_date::{
-    finish_columnar, int32_arg_forces_nullable, to_int32_col,
+use crate::scalar::datetime::make_date::coerce_int32_arg_type;
+use crate::scalar::datetime::utils::common::{
+    cast_arg_to_int32, int_arg_forces_nullable, wrap_columnar_output,
 };
 
 const MONTHS_PER_YEAR: i32 = 12;
@@ -74,7 +75,7 @@ impl ScalarUDFImpl for MakeYmInterval {
                 arg_types.len(),
             ));
         }
-        Ok(vec![DataType::Int32; arg_types.len()])
+        Ok(arg_types.iter().map(coerce_int32_arg_type).collect())
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
@@ -88,7 +89,7 @@ impl ScalarUDFImpl for MakeYmInterval {
         let nullable = args
             .arg_fields
             .iter()
-            .any(|f| int32_arg_forces_nullable(f.as_ref()));
+            .any(|f| int_arg_forces_nullable(f.as_ref()));
         let metadata_json = SparkIntervalMetadata::YearMonth {
             start_field: YearMonthIntervalField::Year,
             end_field: YearMonthIntervalField::Month,
@@ -133,11 +134,11 @@ impl ScalarUDFImpl for MakeYmInterval {
 
         let years = args
             .first()
-            .map(|c| to_int32_col(c, eval_rows, self.name()))
+            .map(|c| cast_arg_to_int32(c, self.ansi_mode, eval_rows, self.name()))
             .transpose()?;
         let months = args
             .get(1)
-            .map(|c| to_int32_col(c, eval_rows, self.name()))
+            .map(|c| cast_arg_to_int32(c, self.ansi_mode, eval_rows, self.name()))
             .transpose()?;
 
         let mut builder = PrimitiveBuilder::<IntervalYearMonthType>::with_capacity(eval_rows);
@@ -161,6 +162,6 @@ impl ScalarUDFImpl for MakeYmInterval {
             builder.append_value(total_months);
         }
 
-        finish_columnar(Arc::new(builder.finish()), all_scalars)
+        wrap_columnar_output(Arc::new(builder.finish()), all_scalars)
     }
 }

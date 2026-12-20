@@ -20,8 +20,9 @@ use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, scalar_str_ref, short_circuit_empty_or_null, strip_dict_and_ree,
-    unpack_array_if_encoded, with_timestamp_array,
+    StrMemo, StringArgAccessor, resolve_required_spark_tz, scalar_str_ref,
+    short_circuit_empty_or_null, strip_dict_and_ree, unpack_array_if_encoded, with_timestamp_array,
+    wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 
@@ -52,11 +53,6 @@ impl UnixTimestamp {
         }
     }
 
-    pub fn with_force_nullable(mut self, force_nullable: bool) -> Self {
-        self.force_nullable = force_nullable;
-        self
-    }
-
     pub fn session_timezone(&self) -> &str {
         &self.session_timezone
     }
@@ -67,14 +63,6 @@ impl UnixTimestamp {
 
     pub fn force_nullable(&self) -> bool {
         self.force_nullable
-    }
-
-    fn resolve_spark_tz(&self) -> Result<SparkTimeZone> {
-        match self.parsed_timezone {
-            Some(tz) => Ok(tz),
-            None => SparkTimeZone::parse(&self.session_timezone)
-                .map_err(|e| exec_datafusion_err!("{e}")),
-        }
     }
 }
 
@@ -217,7 +205,7 @@ impl ScalarUDFImpl for UnixTimestamp {
         }
 
         let safe = !self.ansi_mode;
-        let spark_tz = self.resolve_spark_tz()?;
+        let spark_tz = resolve_required_spark_tz(self.parsed_timezone, &self.session_timezone)?;
 
         match args.as_slice() {
             [val_arg] => {
@@ -277,14 +265,7 @@ fn invoke_with_timestamp(first: &ColumnarValue, number_rows: usize) -> Result<Co
         let out: Int64Array = typed.unary(|v| v / divisor);
         Ok(Arc::new(out) as ArrayRef)
     })?;
-    if is_scalar {
-        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-            out_arr.as_ref(),
-            0,
-        )?))
-    } else {
-        Ok(ColumnarValue::Array(out_arr))
-    }
+    wrap_columnar_output(out_arr, is_scalar)
 }
 
 impl UnixTimestamp {
@@ -325,7 +306,7 @@ impl UnixTimestamp {
         leaf_dt: &DataType,
         number_rows: usize,
     ) -> Result<ColumnarValue> {
-        let spark_tz = self.resolve_spark_tz()?;
+        let spark_tz = resolve_required_spark_tz(self.parsed_timezone, &self.session_timezone)?;
         let is_scalar = matches!(first, ColumnarValue::Scalar(_));
         let rows = if is_scalar { 1 } else { number_rows };
         let arr = unpack_array_if_encoded(&first.to_array(rows)?)?;
@@ -353,14 +334,7 @@ impl UnixTimestamp {
             }
             other => return exec_err!("expected Date32 or Date64, got {other}"),
         };
-        if is_scalar {
-            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-                out.as_ref(),
-                0,
-            )?))
-        } else {
-            Ok(ColumnarValue::Array(out))
-        }
+        wrap_columnar_output(out, is_scalar)
     }
 
     fn formatted_string_to_seconds(

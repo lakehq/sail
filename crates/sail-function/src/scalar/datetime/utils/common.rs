@@ -5,33 +5,36 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, LargeStringArray, PrimitiveArray, RunArray, StringArray,
-    StringViewArray, UInt64Array, new_empty_array, new_null_array,
+    Array, ArrayRef, AsArray, Int32Array, Int64Array, LargeStringArray, PrimitiveArray,
+    PrimitiveBuilder, RunArray, StringArray, StringViewArray, UInt64Array, new_empty_array,
+    new_null_array,
 };
 use arrow::buffer::{NullBuffer, ScalarBuffer};
-use arrow::compute::{cast, take};
+use arrow::compute::{CastOptions, cast, cast_with_options, take};
 use arrow::datatypes::{
-    ArrowDictionaryKeyType, ArrowPrimitiveType, DataType, Int8Type, Int16Type, Int32Type,
-    Int64Type, RunEndIndexType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowDictionaryKeyType, ArrowPrimitiveType, DataType, Date32Type, Date64Type, Field, Int8Type,
+    Int16Type, Int32Type, Int64Type, RunEndIndexType, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, internal_datafusion_err,
 };
 use datafusion_expr::ColumnarValue;
+use sail_common::datetime::calendar::MILLIS_PER_DAY;
 use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
+
+use crate::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
 
 #[inline]
 pub fn strip_dict_and_ree(dt: &DataType) -> DataType {
     unwrap_dictionary_and_ree(dt).clone()
 }
 
-pub fn coerce_strip_dict_and_ree(arg_types: &[DataType]) -> Vec<DataType> {
-    arg_types.iter().map(strip_dict_and_ree).collect()
-}
-
-pub fn unpack_scalar_if_encoded(scalar: ScalarValue) -> ScalarValue {
+fn unpack_scalar_if_encoded(scalar: ScalarValue) -> ScalarValue {
     match scalar {
         ScalarValue::Dictionary(_, inner) | ScalarValue::RunEndEncoded(_, _, inner) => {
             unpack_scalar_if_encoded(*inner)
@@ -151,7 +154,7 @@ impl<V> StrMemo<V> {
         Self::with_max_entries(Self::DEFAULT_MAX_ENTRIES)
     }
 
-    pub fn with_max_entries(max_entries: usize) -> Self {
+    fn with_max_entries(max_entries: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
             entries: Vec::new(),
@@ -290,11 +293,6 @@ impl StringArgAccessor {
     }
 
     #[inline]
-    pub fn is_null_at(&self, row: usize) -> bool {
-        self.value_at(row).is_none()
-    }
-
-    #[inline]
     pub fn is_all_null(&self) -> bool {
         match self {
             Self::Scalar { value, len } => *len == 0 || value.is_none(),
@@ -307,22 +305,230 @@ impl StringArgAccessor {
 }
 
 #[inline]
-pub fn try_as_str_array(array: &ArrayRef) -> Result<StringArgAccessor> {
-    StringArgAccessor::try_from_array(array)
-}
-
-#[inline]
 pub fn is_valid_spark_timezone_const(tz: &str) -> Result<SparkTimeZone> {
     SparkTimeZone::parse(tz).map_err(|e| exec_datafusion_err!("{e}"))
 }
 
-pub fn extract_tz_arg(col: &ColumnarValue) -> Result<Option<SparkTimeZone>> {
-    match col {
-        ColumnarValue::Scalar(scalar) => scalar_str_ref(scalar)?
-            .map(is_valid_spark_timezone_const)
-            .transpose(),
-        ColumnarValue::Array(_) => exec_err!("expected scalar time zone argument"),
+#[inline]
+pub(crate) fn resolve_optional_spark_tz(
+    parsed: Option<SparkTimeZone>,
+    raw: Option<&str>,
+    config: &ConfigOptions,
+) -> Result<SparkTimeZone> {
+    if let Some(tz) = parsed {
+        return Ok(tz);
     }
+    match raw {
+        Some(tz) => is_valid_spark_timezone_const(tz),
+        None => Ok(session_spark_time_zone(config)),
+    }
+}
+
+#[inline]
+pub(crate) fn resolve_required_spark_tz(
+    parsed: Option<SparkTimeZone>,
+    raw: &str,
+) -> Result<SparkTimeZone> {
+    match parsed {
+        Some(tz) => Ok(tz),
+        None => is_valid_spark_timezone_const(raw),
+    }
+}
+
+#[inline]
+pub(crate) fn wrap_columnar_output(array: ArrayRef, is_scalar: bool) -> Result<ColumnarValue> {
+    if is_scalar {
+        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+            array.as_ref(),
+            0,
+        )?))
+    } else {
+        Ok(ColumnarValue::Array(array))
+    }
+}
+
+/// Returns `true` when coercing `field` to a Spark integral (`INT` / `BIGINT`) parameter can
+/// introduce `NULL`, matching Spark `Cast.forceNullable(_, IntegralType)` (string or fractional
+/// including decimal inputs, or already-nullable inputs).
+pub(crate) fn int_arg_forces_nullable(field: &Field) -> bool {
+    let dt = field.data_type();
+    if field.is_nullable() || dt.is_null() || unpacked_values_nullable(dt) {
+        return true;
+    }
+    let leaf = unwrap_dictionary_and_ree(dt);
+    leaf.is_string() || leaf.is_floating() || leaf.is_decimal()
+}
+
+pub(crate) enum DateCol {
+    Null,
+    Date32(PrimitiveArray<Date32Type>),
+    Date64(PrimitiveArray<Date64Type>),
+}
+
+impl DateCol {
+    pub(crate) fn from_array(array: &ArrayRef, fn_name: &str) -> Result<Self> {
+        match array.data_type() {
+            DataType::Null => Ok(Self::Null),
+            DataType::Date32 => Ok(Self::Date32(to_primitive_array(array, "date", fn_name)?)),
+            DataType::Date64 => Ok(Self::Date64(to_primitive_array(array, "date", fn_name)?)),
+            other => exec_err!("`{fn_name}` expects DATE argument, got {other}"),
+        }
+    }
+
+    pub(crate) fn from_col(col: &ColumnarValue, rows: usize, fn_name: &str) -> Result<Self> {
+        let array = unpack_array_if_encoded(&col.to_array(rows)?)?;
+        Self::from_array(&array, fn_name)
+    }
+
+    #[inline]
+    pub(crate) fn days_at(&self, idx: usize) -> Option<i64> {
+        match self {
+            Self::Null => None,
+            Self::Date32(a) => (idx < a.len() && a.is_valid(idx)).then(|| i64::from(a.value(idx))),
+            Self::Date64(a) => {
+                (idx < a.len() && a.is_valid(idx)).then(|| a.value(idx).div_euclid(MILLIS_PER_DAY))
+            }
+        }
+    }
+}
+
+pub(crate) fn cast_arg_to_int32(
+    col: &ColumnarValue,
+    ansi_mode: bool,
+    rows: usize,
+    fn_name: &str,
+) -> Result<Int32Array> {
+    if let ColumnarValue::Scalar(ScalarValue::Int32(Some(v))) = col {
+        return Ok(Int32Array::from_value(*v, rows));
+    }
+    if let ColumnarValue::Scalar(s) = col
+        && s.is_null()
+    {
+        return Ok(Int32Array::new_null(rows));
+    }
+    if unwrap_dictionary_and_ree(&col.data_type()).is_string() {
+        let acc = StringArgAccessor::try_from_columnar(col, rows)?;
+        let mut b = PrimitiveBuilder::<Int32Type>::with_capacity(rows);
+        for i in 0..rows {
+            let Some(s) = acc.value_at(i) else {
+                b.append_null();
+                continue;
+            };
+            if ansi_mode {
+                let v = s
+                    .trim_matches(|c: char| c <= ' ' || c == '\x7f')
+                    .parse::<i32>()
+                    .map_err(|_| {
+                        exec_datafusion_err!(
+                            "[CAST_INVALID_INPUT] The value '{s}' of the type \"STRING\" cannot be cast to \"INT\" because it is malformed."
+                        )
+                    })?;
+                b.append_value(v);
+            } else {
+                b.append_option(
+                    parse_spark_legacy_string_to_i64(s).and_then(|v| i32::try_from(v).ok()),
+                );
+            }
+        }
+        return Ok(b.finish());
+    }
+    let unpacked = unpack_array_if_encoded(&col.to_array(rows)?)?;
+    if unpacked.data_type() == &DataType::Null {
+        return Ok(Int32Array::new_null(rows));
+    }
+    if unpacked.data_type() == &DataType::Int32 {
+        return to_primitive_array::<Int32Type>(&unpacked, "delta", fn_name);
+    }
+    if !unpacked.data_type().is_numeric() {
+        return exec_err!("Unsupported INT parameter type: {}", unpacked.data_type());
+    }
+    let casted = cast_with_options(
+        unpacked.as_ref(),
+        &DataType::Int32,
+        &CastOptions {
+            safe: !ansi_mode,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| {
+        exec_datafusion_err!(
+            "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION] Cannot cast {} to INT: {e}",
+            unpacked.data_type()
+        )
+    })?;
+    to_primitive_array::<Int32Type>(&casted, "delta", fn_name)
+}
+
+pub(crate) fn cast_arg_to_int64(
+    col: &ColumnarValue,
+    ansi_mode: bool,
+    rows: usize,
+    fn_name: &str,
+) -> Result<Int64Array> {
+    if let ColumnarValue::Scalar(ScalarValue::Int64(Some(v))) = col {
+        return Ok(Int64Array::from_value(*v, rows));
+    }
+    if let ColumnarValue::Scalar(s) = col
+        && s.is_null()
+    {
+        return Ok(Int64Array::new_null(rows));
+    }
+    if unwrap_dictionary_and_ree(&col.data_type()).is_string() {
+        let acc = StringArgAccessor::try_from_columnar(col, rows)?;
+        let mut b = PrimitiveBuilder::<Int64Type>::with_capacity(rows);
+        for i in 0..rows {
+            let Some(s) = acc.value_at(i) else {
+                b.append_null();
+                continue;
+            };
+            if ansi_mode {
+                let v = s
+                    .trim_matches(|c: char| c <= ' ' || c == '\x7f')
+                    .parse::<i64>()
+                    .map_err(|_| {
+                        exec_datafusion_err!(
+                            "[CAST_INVALID_INPUT] The value '{s}' of the type \"STRING\" cannot be cast to \"BIGINT\" because it is malformed."
+                        )
+                    })?;
+                b.append_value(v);
+            } else {
+                b.append_option(parse_spark_legacy_string_to_i64(s));
+            }
+        }
+        return Ok(b.finish());
+    }
+    let unpacked = unpack_array_if_encoded(&col.to_array(rows)?)?;
+    if unpacked.data_type() == &DataType::Null {
+        return Ok(Int64Array::new_null(rows));
+    }
+    if unpacked.data_type() == &DataType::Int64 {
+        return to_primitive_array::<Int64Type>(&unpacked, "quantity", fn_name);
+    }
+    if !unpacked.data_type().is_numeric() {
+        return exec_err!(
+            "Unsupported BIGINT parameter type: {}",
+            unpacked.data_type()
+        );
+    }
+    let casted = cast_with_options(
+        unpacked.as_ref(),
+        &DataType::Int64,
+        &CastOptions {
+            safe: !ansi_mode,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| {
+        if matches!(unpacked.data_type(), DataType::UInt64) {
+            exec_datafusion_err!("[CAST_OVERFLOW] Cannot cast UINT64 to BIGINT: {e}")
+        } else {
+            exec_datafusion_err!(
+                "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION] Cannot cast {} to BIGINT: {e}",
+                unpacked.data_type()
+            )
+        }
+    })?;
+    to_primitive_array::<Int64Type>(&casted, "quantity", fn_name)
 }
 
 #[inline]
@@ -507,7 +713,8 @@ pub(crate) fn time_tick_i64<T: Into<i64>>(v: T) -> i64 {
 /// Mirrors Spark's `INVALID_PARAMETER_VALUE.TIME_UNIT` for `time_diff` and `time_trunc`.
 pub(crate) fn invalid_time_unit_err<T>(fn_name: &str, unit: &str) -> Result<T> {
     exec_err!(
-        "The value of parameter(s) `unit` in `{fn_name}` is invalid: expects one of the units \
-         'HOUR', 'MINUTE', 'SECOND', 'MILLISECOND', 'MICROSECOND', but got ''{unit}''."
+        "[INVALID_PARAMETER_VALUE.TIME_UNIT] The value of parameter(s) `unit` in `{fn_name}` is \
+         invalid: expects one of the units 'HOUR', 'MINUTE', 'SECOND', 'MILLISECOND', \
+         'MICROSECOND', but got ''{unit}''."
     )
 }

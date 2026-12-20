@@ -333,8 +333,6 @@ message SparkArraySortUdf {
 }
 
 message ExtendedScalarUdf {
-  reserved 21;
-  reserved "spark_make_timestamp_ntz";
   oneof UdfKind {
     StandardUdf standard = 1;
     PySparkUdf py_spark = 2;
@@ -356,40 +354,39 @@ message ExtendedScalarUdf {
     ArraysZipUdf arrays_zip = 18;
     SparkToNumberUdf spark_to_number = 19;
     SparkAbsUdf spark_abs = 20;
-    ConvertTzUdf convert_tz = 22;
-    SparkToCsvUdf spark_to_csv = 23;
-    SparkPmodUdf spark_pmod = 24;
-    SparkParseJsonUdf spark_parse_json = 25;
-    SparkStructRenameUdf spark_struct_rename = 26;
-    SparkWindowBucketsUdf spark_window_buckets = 27;
-    SparkToCharUdf spark_to_char = 28;
-    SparkToXmlUdf spark_to_xml = 29;
-    SparkBinUdf spark_bin = 30;
-    SparkNegativeUdf spark_negative = 31;
-    SparkFromXmlUdf spark_from_xml = 32;
-    SparkCeilUdf spark_ceil = 33;
-    SparkFloorUdf spark_floor = 34;
-    SparkDateFormatUdf spark_date_format = 35;
-    SparkMapFromArraysUdf spark_map_from_arrays = 36;
-    SparkMapFromEntriesUdf spark_map_from_entries = 37;
-    StrToMapUdf str_to_map = 38;
-    SparkSequenceUdf spark_sequence = 39;
-    SparkToStringUdf spark_to_string = 40;
-    UuidCastUdf uuid_cast = 41;
-    SparkIntervalUdf spark_interval = 42;
-    SparkSchemaOfXmlUdf spark_schema_of_xml = 43;
-    SparkToJsonUdf spark_to_json = 44;
-    SparkToJsonUdf variant_to_json = 45;
-    SparkFloatToDecimalUdf spark_float_to_decimal = 46;
-    SparkContextUdf spark_context = 47;
-    SparkDatePartUdf spark_date_part = 48;
-    SparkTimestampUnitDownscaleUdf spark_timestamp_unit_downscale = 50;
-    SparkSchemaOfTemporalUdf spark_schema_of_temporal = 51;
-    SparkContainerTemporalCastUdf spark_container_temporal_cast = 53;
-    SparkTemporalToNumericUdf spark_temporal_to_numeric = 110;
-    SparkTimeToTimestampUdf spark_time_to_timestamp = 112;
-    SparkDateAddCalendarIntervalUdf spark_date_add_calendar_interval = 113;
-    SparkIntervalMathUdf spark_interval_math = 114;
+    ConvertTzUdf convert_tz = 21;
+    SparkToCsvUdf spark_to_csv = 22;
+    SparkPmodUdf spark_pmod = 23;
+    SparkParseJsonUdf spark_parse_json = 24;
+    SparkStructRenameUdf spark_struct_rename = 25;
+    SparkWindowBucketsUdf spark_window_buckets = 26;
+    SparkToCharUdf spark_to_char = 27;
+    SparkToXmlUdf spark_to_xml = 28;
+    SparkBinUdf spark_bin = 29;
+    SparkNegativeUdf spark_negative = 30;
+    SparkFromXmlUdf spark_from_xml = 31;
+    SparkCeilUdf spark_ceil = 32;
+    SparkFloorUdf spark_floor = 33;
+    SparkDateFormatUdf spark_date_format = 34;
+    SparkMapFromArraysUdf spark_map_from_arrays = 35;
+    SparkMapFromEntriesUdf spark_map_from_entries = 36;
+    StrToMapUdf str_to_map = 37;
+    SparkSequenceUdf spark_sequence = 38;
+    SparkToStringUdf spark_to_string = 39;
+    UuidCastUdf uuid_cast = 40;
+    SparkIntervalUdf spark_interval = 41;
+    SparkSchemaOfXmlUdf spark_schema_of_xml = 42;
+    SparkToJsonUdf spark_to_json = 43;
+    SparkToJsonUdf variant_to_json = 44;
+    SparkFloatToDecimalUdf spark_float_to_decimal = 45;
+    SparkContextUdf spark_context = 46;
+    SparkDatePartUdf spark_date_part = 47;
+    SparkTimestampUnitDownscaleUdf spark_timestamp_unit_downscale = 48;
+    SparkSchemaOfTemporalUdf spark_schema_of_temporal = 49;
+    SparkContainerTemporalCastUdf spark_container_temporal_cast = 50;
+    SparkTemporalToNumericUdf spark_temporal_to_numeric = 51;
+    SparkDateAddCalendarIntervalUdf spark_date_add_calendar_interval = 52;
+    SparkIntervalMathUdf spark_interval_math = 53;
   }
 }
 
@@ -573,7 +570,6 @@ message SparkTimestampUdf {
   bool null_on_overflow = 7;
   bool is_ltz = 8;
   uint32 target_unit = 9;
-  bool structured_mode = 10;
 }
 
 message SparkDateUdf {
@@ -582,7 +578,6 @@ message SparkDateUdf {
   bool ansi_mode = 3;
   bool force_nullable = 4;
   bool null_on_overflow = 5;
-  bool structured_mode = 6;
 }
 
 message SparkVariantGetUdf {
@@ -683,12 +678,10 @@ enum ConvertTzMode {
 }
 
 message ConvertTzUdf {
-  reserved 1, 2, 4;
-  reserved "classic", "null_short_circuit", "output_timezone";
-  ConvertTzMode mode = 3;
-  bool output_ltz = 5;
-  optional string fixed_source_tz = 6;
-  optional string fixed_target_tz = 7;
+  ConvertTzMode mode = 1;
+  bool output_ltz = 2;
+  optional string fixed_source_tz = 3;
+  optional string fixed_target_tz = 4;
 }
 
 // Shared payload for view-pinned timezone and/or ANSI mode UDFs, dispatched by UDF name.
@@ -717,22 +710,13 @@ message SparkContainerTemporalCastUdf {
   optional string timezone = 2;
   bool ansi_mode = 3;
   bool is_try = 4;
-  bool null_on_overflow = 5;
-  optional int32 current_date_days = 6;
+  optional int32 current_date_days = 5;
 }
 
 message SparkTemporalToNumericUdf {
   bytes target_type = 1;
   bool ansi_mode = 2;
   bool is_try = 3;
-}
-
-message SparkTimeToTimestampUdf {
-  optional string timezone = 1;
-  bool is_ltz = 2;
-  uint32 precision = 3;
-  optional int32 current_date_days = 4;
-  bool is_try = 5;
 }
 
 message SparkDateAddCalendarIntervalUdf {
@@ -1021,7 +1005,6 @@ message ValuesExecNode {
 message NdJsonExecNode {
   bytes base_config = 1;
   CompressionTypeVariant file_compression_type = 2;
-  optional bool newline_delimited = 3;
 }
 
 message CsvExecNode {

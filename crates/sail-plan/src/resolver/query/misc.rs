@@ -191,7 +191,6 @@ impl PlanResolver<'_> {
                                         Some(Arc::clone(&self.config.session_timezone)),
                                         self.config.ansi_mode,
                                         false,
-                                        false,
                                     );
                                     udf.invoke_with_args(ScalarFunctionArgs {
                                         args: vec![ColumnarValue::Array(Arc::clone(col_arr))],

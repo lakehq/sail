@@ -20,6 +20,7 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use sail_common_datafusion::metadata::coerced_type_field;
+use sail_common_datafusion::type_coercion::binary_type_coercion::tightest_common_type;
 
 use crate::scalar::utils::make_scalar_function;
 
@@ -129,14 +130,37 @@ impl ScalarUDFImpl for ArrayIntersect {
             .collect::<Result<Vec<_>>>()?;
 
         match arg_types.as_slice() {
-            [DataType::List(field), DataType::LargeList(_)] => Ok(vec![
-                DataType::LargeList(field.clone()),
-                arg_types[1].clone(),
-            ]),
-            [DataType::LargeList(_), DataType::List(field)] => Ok(vec![
-                arg_types[0].clone(),
-                DataType::LargeList(field.clone()),
-            ]),
+            [
+                DataType::List(f1) | DataType::LargeList(f1),
+                DataType::List(f2) | DataType::LargeList(f2),
+            ] => {
+                let is_large = matches!(arg_types.first(), Some(DataType::LargeList(_)))
+                    || matches!(arg_types.get(1), Some(DataType::LargeList(_)));
+                let (c1, c2) = if f1.data_type().is_null()
+                    || f2.data_type().is_null()
+                    || f1.data_type().equals_datatype(f2.data_type())
+                {
+                    (Arc::clone(f1), Arc::clone(f2))
+                } else {
+                    let common =
+                        tightest_common_type(f1.data_type(), f2.data_type()).ok_or_else(|| {
+                            DataFusionError::Execution(format!(
+                                "Spark `array_intersect` does not support element types '{:?}' and '{:?}'",
+                                f1.data_type(),
+                                f2.data_type()
+                            ))
+                        })?;
+                    (
+                        Arc::new(f1.as_ref().clone().with_data_type(common.clone())),
+                        Arc::new(f2.as_ref().clone().with_data_type(common)),
+                    )
+                };
+                if is_large {
+                    Ok(vec![DataType::LargeList(c1), DataType::LargeList(c2)])
+                } else {
+                    Ok(vec![DataType::List(c1), DataType::List(c2)])
+                }
+            }
             _ => Ok(arg_types),
         }
     }
@@ -145,8 +169,13 @@ impl ScalarUDFImpl for ArrayIntersect {
 fn intersect_element_field(field1: &FieldRef, field2: &FieldRef) -> Result<Field> {
     let (name, data_type) = if field1.data_type().is_null() {
         (field2.name(), field2.data_type().clone())
-    } else {
+    } else if field2.data_type().is_null() || field1.data_type().equals_datatype(field2.data_type())
+    {
         (field1.name(), field1.data_type().clone())
+    } else {
+        let common = tightest_common_type(field1.data_type(), field2.data_type())
+            .unwrap_or_else(|| field1.data_type().clone());
+        (field1.name(), common)
     };
     let contains_null = field1.is_nullable() && field2.is_nullable();
     let target = Field::new(name, data_type, contains_null);

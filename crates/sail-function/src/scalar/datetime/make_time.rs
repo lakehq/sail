@@ -11,7 +11,8 @@ use datafusion_expr::{
 use sail_common::datetime::calendar::{MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SECOND};
 
 use crate::error::invalid_arg_count_exec_err;
-use crate::scalar::datetime::make_date::{finish_columnar, to_decimal128_sec_col, to_int32_col};
+use crate::scalar::datetime::make_date::{coerce_int32_arg_type, to_decimal128_sec_col};
+use crate::scalar::datetime::utils::common::{cast_arg_to_int32, wrap_columnar_output};
 
 // Seconds argument is coerced to Decimal128(16, 6), matching Spark's DecimalType(16, 6).
 const SECONDS_PRECISION: u8 = 16;
@@ -58,16 +59,16 @@ impl ScalarUDFImpl for MakeTime {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        if arg_types.len() != 3 {
+        let [h, m, _] = arg_types else {
             return Err(invalid_arg_count_exec_err(
                 "make_time",
                 (3, 3),
                 arg_types.len(),
             ));
-        }
+        };
         Ok(vec![
-            DataType::Int32,
-            DataType::Int32,
+            coerce_int32_arg_type(h),
+            coerce_int32_arg_type(m),
             DataType::Decimal128(SECONDS_PRECISION, 6),
         ])
     }
@@ -105,8 +106,8 @@ impl ScalarUDFImpl for MakeTime {
         let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
         let eval_rows = if all_scalars { 1 } else { number_rows };
 
-        let hours = to_int32_col(hour_arg, eval_rows, self.name())?;
-        let minutes = to_int32_col(min_arg, eval_rows, self.name())?;
+        let hours = cast_arg_to_int32(hour_arg, self.ansi_mode, eval_rows, self.name())?;
+        let minutes = cast_arg_to_int32(min_arg, self.ansi_mode, eval_rows, self.name())?;
         let seconds = to_decimal128_sec_col(sec_arg, SECONDS_PRECISION, eval_rows, self.name())?;
 
         let mut builder = PrimitiveBuilder::<Time64MicrosecondType>::with_capacity(eval_rows);
@@ -122,7 +123,7 @@ impl ScalarUDFImpl for MakeTime {
             )?);
         }
 
-        finish_columnar(Arc::new(builder.finish()), all_scalars)
+        wrap_columnar_output(Arc::new(builder.finish()), all_scalars)
     }
 }
 

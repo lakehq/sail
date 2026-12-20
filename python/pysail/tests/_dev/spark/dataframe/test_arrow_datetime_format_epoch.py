@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Non-SQL Arrow physical type tests for Milestone M4 format, parse, and epoch functions (`dt-tz`)."""
+"""Non-SQL Arrow physical type tests for temporal format, parse, and epoch functions."""
 
 from __future__ import annotations
 
@@ -8,21 +8,14 @@ from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pytest
-from pyarrow import ipc
 from pyspark.sql import functions as F  # noqa: N812
+
+from pysail.tests._dev.spark.utils.arrow_ipc import write_arrow_table
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC reader for non-Spark physical Arrow types")
-
-
-def _write_arrow(directory: Path, table: pa.Table, name: str = "part0.arrow") -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / name
-    with pa.OSFile(str(path), "wb") as sink, ipc.new_file(sink, table.schema) as writer:
-        writer.write_table(table)
-    return directory
 
 
 def test_arrow_dictionary_view_and_multi_unit_format_parse_epoch(spark, tmp_path: Path) -> None:
@@ -48,7 +41,7 @@ def test_arrow_dictionary_view_and_multi_unit_format_parse_epoch(spark, tmp_path
                 "u32_sec": pa.array([0, 3600, 86399], type=pa.uint32()),
             }
         )
-        src = _write_arrow(tmp_path / "m4_arrow_src", table)
+        src = write_arrow_table(tmp_path / "arrow_format_epoch_src", table)
         df = spark.read.format("arrow").load(str(src))
         rows = (
             df.select(

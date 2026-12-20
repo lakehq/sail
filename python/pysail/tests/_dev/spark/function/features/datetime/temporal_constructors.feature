@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
-Feature: Temporal constructors (make_date, make_timestamp*, try_make_timestamp*, make_time, make_interval*) and D9 contracts
-  Validates Milestone M5 constructor semantics, ImplicitCastInputTypes ANSI-governed
+Feature: Temporal constructors (make_date, make_timestamp*, try_make_timestamp*, make_time, make_interval*)
+  Validates constructor semantics, ImplicitCastInputTypes ANSI-governed
   integer/decimal argument coercion, Decimal(16, 6) vs Decimal(18, 6) fractional seconds
   and 59.9999999 minute rollover, invalid timezone rejection in try_make_timestamp*,
   spark.sql.timestampType = TIMESTAMP_NTZ behavior, and exact schema nullability.
@@ -65,7 +65,7 @@ Feature: Temporal constructors (make_date, make_timestamp*, try_make_timestamp*,
         | non_leap_feb29 | month_13 |
         | NULL           | NULL     |
 
-  Rule: timestampType = TIMESTAMP_NTZ behavior and exact D9 #5 schema nullability
+  Rule: timestampType = TIMESTAMP_NTZ behavior and constructor schema nullability
 
     @spark-4.1
     Scenario: Under timestampType = TIMESTAMP_NTZ, 2/3-arg make_timestamp returns LTZ while 6/7-arg returns NTZ
@@ -91,7 +91,7 @@ Feature: Temporal constructors (make_date, make_timestamp*, try_make_timestamp*,
         """
 
     @sail-only
-    Scenario: D3 skips invalid timezone validation on rows where a component argument is NULL
+    Scenario: Invalid timezone validation is skipped on rows where a component argument is NULL
       When query
         """
         SELECT

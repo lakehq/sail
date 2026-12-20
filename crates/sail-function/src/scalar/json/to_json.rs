@@ -30,7 +30,7 @@ use crate::scalar::datetime::utils::common::{
 };
 use crate::scalar::utils::structured_temporal::{
     StructuredOptionsMap, StructuredTemporalOptions, format_interval_value, format_temporal_value,
-    resolve_encoded_cell,
+    resolve_encoded_cell, unwrap_encoded_field,
 };
 
 macro_rules! downcast_and_convert {
@@ -209,7 +209,29 @@ impl ScalarUDFImpl for ToJson {
                 ));
             }
         }
-        // Parse and validate options BEFORE short-circuiting NULL/empty inputs.
+
+        let unwrapped_top_field = args.arg_fields.first().map(|f| unwrap_encoded_field(f));
+        let Some(first_arg) = args.args.first() else {
+            return Err(datafusion_common::DataFusionError::Plan(
+                "to_json requires 1 or 2 arguments".to_string(),
+            ));
+        };
+        let dt = args.return_field.data_type();
+        if args.number_rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(dt)));
+        }
+        if is_empty_or_any_all_null(args.number_rows, std::slice::from_ref(first_arg)) {
+            return if args
+                .args
+                .iter()
+                .all(|a| matches!(a, ColumnarValue::Scalar(_)))
+            {
+                Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(dt)?))
+            } else {
+                Ok(ColumnarValue::Array(new_null_array(dt, args.number_rows)))
+            };
+        }
+
         let options = if let Some(opts_arg) = args.args.get(1) {
             let opts_arr = unpack_array_if_encoded(&opts_arg.to_array(1)?)?;
             if opts_arr.data_type().is_null() {
@@ -240,28 +262,6 @@ impl ScalarUDFImpl for ToJson {
                 self.ignore_null_fields,
             )?
         };
-
-        let unwrapped_top_field = args.arg_fields.first().map(|f| unwrap_encoded_field(f));
-        let Some(first_arg) = args.args.first() else {
-            return Err(datafusion_common::DataFusionError::Plan(
-                "to_json requires 1 or 2 arguments".to_string(),
-            ));
-        };
-        let dt = args.return_field.data_type();
-        if args.number_rows == 0 {
-            return Ok(ColumnarValue::Array(new_empty_array(dt)));
-        }
-        if is_empty_or_any_all_null(args.number_rows, std::slice::from_ref(first_arg)) {
-            return if args
-                .args
-                .iter()
-                .all(|a| matches!(a, ColumnarValue::Scalar(_)))
-            {
-                Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(dt)?))
-            } else {
-                Ok(ColumnarValue::Array(new_null_array(dt, args.number_rows)))
-            };
-        }
 
         if let Some(unwrapped_field) = unwrapped_top_field.as_ref()
             && matches!(unwrapped_field.data_type(), DataType::Struct(_))
@@ -297,24 +297,6 @@ impl ScalarUDFImpl for ToJson {
             vec![],
         )(&args.args)
     }
-}
-
-fn unwrap_encoded_field(field: &Field) -> Field {
-    let mut current_dt = field.data_type();
-    let mut metadata: HashMap<String, String> = field.metadata().clone().into();
-    loop {
-        match current_dt {
-            DataType::Dictionary(_, value_type) => current_dt = value_type.as_ref(),
-            DataType::RunEndEncoded(_, values_field) => {
-                for (k, v) in values_field.metadata() {
-                    metadata.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-                current_dt = values_field.data_type();
-            }
-            _ => break,
-        }
-    }
-    Field::new(field.name(), current_dt.clone(), field.is_nullable()).with_metadata(metadata)
 }
 
 fn array_to_json_strings(

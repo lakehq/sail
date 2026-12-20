@@ -780,19 +780,6 @@ impl SparkTimeZone {
         ))
     }
 
-    #[inline]
-    pub fn utc_to_local_ticks_with_span(
-        &self,
-        utc_ticks: i64,
-        unit: TimeUnit,
-        cached_span: &mut Option<UtcSpan>,
-    ) -> Option<i64> {
-        utc_ticks.checked_add(offset_ticks_i64(
-            self.offset_secs_at_utc_ticks_with_span(utc_ticks, unit, cached_span),
-            unit,
-        ))
-    }
-
     pub fn local_to_utc_micros_wide_i128(
         &self,
         local_micros: i128,
@@ -958,21 +945,6 @@ impl SparkTimeZone {
         let span = self.utc_span_at_micros(utc_micros);
         span.contains(utc_micros.saturating_sub(pad))
             && span.contains(utc_micros.saturating_add(pad))
-    }
-
-    #[inline]
-    pub fn bijective_monotone_local_ticks(&self, local_ticks: i64, unit: TimeUnit) -> Option<i64> {
-        let utc = self.local_to_utc_ticks(local_ticks, unit)?;
-        if self.utc_to_local_ticks(utc, unit) != Some(local_ticks) {
-            return None;
-        }
-        if !self.is_fixed_offset() {
-            self.local_safe_span_around(
-                ticks_to_micros_i64(utc, unit)?,
-                ticks_to_micros_i64(local_ticks, unit)?,
-            )?;
-        }
-        Some(utc)
     }
 
     #[inline]

@@ -35,7 +35,7 @@ use sail_common_datafusion::metadata::field_spark_interval_metadata;
 use crate::error::{unsupported_data_type_exec_err, unsupported_data_types_exec_err};
 use crate::scalar::datetime::time::{time_data_type_for_precision, time_precision_for_data_type};
 use crate::scalar::datetime::utils::common::{
-    is_valid_spark_timezone_const, timestamp_ticks_and_nulls, unpack_array_if_encoded,
+    resolve_required_spark_tz, timestamp_ticks_and_nulls, unpack_array_if_encoded,
 };
 
 #[inline]
@@ -426,12 +426,6 @@ impl DateAddCalendarInterval {
     pub fn negated(&self) -> bool {
         self.negated
     }
-    fn resolve_tz(&self) -> Result<SparkTimeZone> {
-        match self.parsed_tz {
-            Some(tz) => Ok(tz),
-            None => is_valid_spark_timezone_const(&self.session_timezone),
-        }
-    }
 }
 
 impl ScalarUDFImpl for DateAddCalendarInterval {
@@ -530,7 +524,10 @@ impl ScalarUDFImpl for DateAddCalendarInterval {
             } else {
                 let tz = match tz_opt {
                     Some(tz) => tz,
-                    None => *tz_opt.insert(self.resolve_tz()?),
+                    None => *tz_opt.insert(resolve_required_spark_tz(
+                        self.parsed_tz,
+                        &self.session_timezone,
+                    )?),
                 };
                 let res = tz
                     .days_to_utc_micros(days)
@@ -598,18 +595,6 @@ impl IntervalMathUdf {
             signature: Signature::user_defined(Volatility::Immutable),
         }
     }
-    pub fn time_add(ansi_mode: bool, is_try: bool, negated: bool) -> Self {
-        Self::new(
-            if negated {
-                IntervalMathOp::TimeSub
-            } else {
-                IntervalMathOp::TimeAdd
-            },
-            ansi_mode,
-            is_try,
-            None,
-        )
-    }
     pub fn subtract_dates(ansi_mode: bool, is_try: bool) -> Self {
         Self::new(IntervalMathOp::SubtractDates, ansi_mode, is_try, None)
     }
@@ -630,9 +615,6 @@ impl IntervalMathUdf {
     }
     pub fn qualifier(&self) -> Option<&str> {
         self.qualifier.as_deref()
-    }
-    pub fn qualifier_arc(&self) -> Option<&Arc<str>> {
-        self.qualifier.as_ref()
     }
 
     fn time_add_precision(&self, time_f: &Field, iv_f: &Field) -> Result<u8> {
@@ -815,7 +797,7 @@ impl ScalarUDFImpl for IntervalMathUdf {
             IntervalMathOp::SubtractTimes => field_with_iv_meta(
                 self.name(),
                 dt,
-                self.is_try || in_null,
+                true,
                 SparkIntervalMetadata::DayTime {
                     start_field: DayTimeIntervalField::Hour,
                     end_field: DayTimeIntervalField::Second,

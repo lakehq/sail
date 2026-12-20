@@ -72,3 +72,20 @@ Feature: Structured JSON, CSV, XML, and Variant temporal options and read vs wri
       Then query result
         | js_t_type     | csv_t_type    | xml_t_type    | vg_t_type     | vg_ltz_type | var_js                             |
         | timestamp_ntz | timestamp_ntz | timestamp_ntz | timestamp_ntz | timestamp   | {"ts":"2024-01-15 10:20:30-08:00"} |
+
+  Rule: NULL input skips timeZone option validation across JSON, CSV, and XML functions
+
+    Scenario: from_json, to_json, from_csv, to_csv, from_xml, and to_xml return NULL on NULL input with invalid timeZone
+      When query
+        """
+        SELECT
+          from_json(CAST(NULL AS STRING), 'ts TIMESTAMP', map('timeZone', 'Not/AZone')) AS fj,
+          to_json(CAST(NULL AS STRUCT<ts: TIMESTAMP>), map('timeZone', 'Not/AZone')) AS tj,
+          from_csv(CAST(NULL AS STRING), 'ts TIMESTAMP', map('timeZone', 'Not/AZone')) AS fc,
+          to_csv(CAST(NULL AS STRUCT<ts: TIMESTAMP>), map('timeZone', 'Not/AZone')) AS tc,
+          from_xml(CAST(NULL AS STRING), 'ts TIMESTAMP', map('timeZone', 'Not/AZone')) AS fx,
+          to_xml(CAST(NULL AS STRUCT<ts: TIMESTAMP>), map('timeZone', 'Not/AZone')) AS tx
+        """
+      Then query result
+        | fj   | tj   | fc   | tc   | fx   | tx   |
+        | NULL | NULL | NULL | NULL | NULL | NULL |

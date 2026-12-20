@@ -4,7 +4,9 @@ use datafusion::arrow::datatypes as adt;
 use sail_common::geoarrow::extension::{GeoArrowMetadata, GeoArrowWkbType};
 use sail_common::spec;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::metadata::field_spark_interval_metadata;
+use sail_common_datafusion::metadata::{
+    field_spark_interval_metadata, field_time_precision_metadata_raw,
+};
 use sail_common_datafusion::variant::is_variant_storage_field;
 
 use crate::error::{SparkError, SparkResult};
@@ -117,6 +119,13 @@ impl TryFrom<adt::Field> for sdt::StructField {
             }
         } else if let Some(metadata) = field_spark_interval_metadata(&field)? {
             spark_interval_data_type(field.data_type(), metadata)?
+        } else if let Some(precision) = spark_time_precision(&field)? {
+            DataType {
+                kind: Some(sdt::Kind::Time(sdt::Time {
+                    precision: Some(precision),
+                    type_variation_reference: 0,
+                })),
+            }
         } else {
             field.data_type().clone().try_into()?
         };
@@ -127,6 +136,31 @@ impl TryFrom<adt::Field> for sdt::StructField {
             metadata: field.metadata().get(spec::SPARK_METADATA_JSON_KEY).cloned(),
         })
     }
+}
+
+fn spark_time_precision(field: &adt::Field) -> SparkResult<Option<i32>> {
+    let Some(raw) = field_time_precision_metadata_raw(field) else {
+        return Ok(None);
+    };
+    let unwrapped = unwrap_dictionary_and_ree(field.data_type());
+    if !matches!(
+        unwrapped,
+        adt::DataType::Time32(adt::TimeUnit::Second | adt::TimeUnit::Millisecond)
+            | adt::DataType::Time64(adt::TimeUnit::Microsecond | adt::TimeUnit::Nanosecond)
+    ) {
+        return Ok(None);
+    }
+    let precision: i32 = raw.parse().map_err(|_| {
+        SparkError::invalid(format!(
+            "invalid Spark time precision metadata '{raw}' for Arrow type {unwrapped}"
+        ))
+    })?;
+    if !(0..=9).contains(&precision) {
+        return Err(SparkError::invalid(format!(
+            "Spark time precision metadata {precision} out of range 0..=9"
+        )));
+    }
+    Ok(Some(precision))
 }
 
 fn spark_interval_data_type(

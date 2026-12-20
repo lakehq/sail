@@ -45,6 +45,7 @@ use crate::scalar::datetime::time::{time_data_type_for_precision, time_precision
 use crate::scalar::datetime::utils::common::{
     finish_timestamp_array, is_valid_spark_timezone_const, scalar_str_ref, unpack_array_if_encoded,
 };
+use crate::scalar::utils::structured_temporal::{is_just_time_iso, unwrap_encoded_field};
 use crate::scalar::variant::utils::helper::try_field_as_variant_array;
 
 const UPPER_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0_f64;
@@ -206,14 +207,6 @@ fn variant_strings(
 
 fn invalid_variant_cast_err(target: &str) -> datafusion_common::DataFusionError {
     exec_datafusion_err!("[INVALID_VARIANT_CAST] The variant value cannot be cast to \"{target}\".")
-}
-
-#[inline]
-fn is_just_time_iso(value: &str) -> bool {
-    let bytes = value
-        .trim_matches(|c: char| c <= ' ' || c == '\x7f')
-        .as_bytes();
-    bytes.first() == Some(&b'T') || bytes.iter().find(|b| !b.is_ascii_digit()) == Some(&b':')
 }
 
 fn scale_us_and_sub_ns(micros: i64, sub_ns: u32, unit: TimeUnit) -> Option<i64> {
@@ -532,24 +525,6 @@ fn variant_times(
                 .collect::<PrimitiveArray<Time64NanosecondType>>(),
         ),
     })
-}
-
-fn unwrap_encoded_field(field: &Field) -> Field {
-    let mut metadata: std::collections::HashMap<String, String> = field.metadata().clone().into();
-    let mut dt = field.data_type();
-    loop {
-        match dt {
-            DataType::Dictionary(_, values) => dt = values.as_ref(),
-            DataType::RunEndEncoded(_, values) => {
-                for (k, v) in values.metadata() {
-                    metadata.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-                dt = values.data_type();
-            }
-            _ => break,
-        }
-    }
-    Field::new(field.name(), dt.clone(), field.is_nullable()).with_metadata(metadata)
 }
 
 fn invoke_variant_get(

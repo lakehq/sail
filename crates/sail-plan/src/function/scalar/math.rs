@@ -70,11 +70,6 @@ fn timestamp_add_interval_udf(
     session_timezone: &Arc<str>,
     ansi_mode: bool,
 ) -> Expr {
-    let zone = if is_ltz {
-        session_timezone.as_ref()
-    } else {
-        "UTC"
-    };
     let tz_opt = is_ltz.then(|| Arc::clone(session_timezone));
     let udf = if is_try {
         TimestampAddInterval::try_variant().with_timezone(tz_opt)
@@ -83,7 +78,7 @@ fn timestamp_add_interval_udf(
             .with_ansi_mode(ansi_mode)
             .with_timezone(tz_opt)
     };
-    ScalarUDF::from(udf).call(vec![timestamp, interval, lit(zone), lit(is_sub)])
+    ScalarUDF::from(udf).call(vec![timestamp, interval, lit(is_sub)])
 }
 
 fn unwrap_encoded_expr(expr: Expr, outer: &DataType, raw: &DataType) -> Expr {
@@ -381,19 +376,15 @@ fn resolve_temporal_add_sub(
                 } else {
                     unwrap_encoded_expr(iv_e.clone(), iv_field.data_type(), iv_raw)
                 };
-                let add_udf = if is_try {
-                    TimestampAddInterval::try_variant().with_timezone(Some(Arc::clone(session_tz)))
-                } else {
-                    TimestampAddInterval::new()
-                        .with_ansi_mode(ansi_mode)
-                        .with_timezone(Some(Arc::clone(session_tz)))
-                };
-                return Ok(Some(ScalarUDF::from(add_udf).call(vec![
+                return Ok(Some(timestamp_add_interval_udf(
                     date_as_ltz,
                     iv_arg,
-                    lit(session_tz.as_ref()),
-                    lit(is_sub),
-                ])));
+                    is_sub,
+                    is_try,
+                    true,
+                    session_tz,
+                    ansi_mode,
+                )));
             }
             DataType::Interval(IntervalUnit::MonthDayNano | IntervalUnit::YearMonth) => {
                 return Ok(Some(
@@ -523,14 +514,12 @@ fn resolve_temporal_add_sub(
                     DataType::Date32 => unwrap_encoded_expr(e, outer, raw),
                     DataType::Date64 => ScalarUDF::from(
                         Date::with_timezone(is_try, Some(Arc::clone(session_tz)))
-                            .with_ansi_mode(ansi_mode && !is_try)
-                            .with_null_on_overflow(is_try),
+                            .with_ansi_mode(ansi_mode && !is_try),
                     )
                     .call(vec![e]),
                     s if s.is_string() => ScalarUDF::from(
                         Date::with_timezone(is_try, Some(Arc::clone(session_tz)))
-                            .with_ansi_mode(ansi_mode && !is_try)
-                            .with_null_on_overflow(is_try),
+                            .with_ansi_mode(ansi_mode && !is_try),
                     )
                     .call(vec![e]),
                     _ => cast(e, DataType::Date32),

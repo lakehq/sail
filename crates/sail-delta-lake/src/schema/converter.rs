@@ -5,14 +5,12 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, NullBufferBuilder,
-    OffsetSizeTrait, PrimitiveArray, StructArray, new_null_array,
+    OffsetSizeTrait, StructArray, new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
-    ArrowTimestampType, DataType as ArrowDataType, Field, Fields, Schema as ArrowSchema, SchemaRef,
-    TimeUnit, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType,
+    DataType as ArrowDataType, Field, Fields, Schema as ArrowSchema, SchemaRef,
 };
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion_common::{DataFusionError, Result, exec_err};
@@ -20,6 +18,9 @@ use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::array::record_batch::{
     cast_array_recursively, normalize_array_timestamps_to_utc,
+};
+use sail_common_datafusion::array::transform::{
+    TimestampShiftDirection, shift_timestamp_array_ticks_masked, visible_offset_slice,
 };
 use sail_common_datafusion::schema_evolution::{
     StructFieldMatching, cast_array_with_schema_evolution_relaxed_tz,
@@ -582,21 +583,6 @@ fn adapt_array_to_physical_field_inner(
     }
 }
 
-fn visible_offset_slice<O: OffsetSizeTrait>(
-    offsets: &OffsetBuffer<O>,
-    child: &ArrayRef,
-) -> (OffsetBuffer<O>, ArrayRef) {
-    let first = offsets.first();
-    if first.as_usize() == 0 && offsets.last().as_usize() == child.len() {
-        (offsets.clone(), Arc::clone(child))
-    } else {
-        (
-            offsets.clone().subtract(first),
-            child.slice(first.as_usize(), (offsets.last() - first).as_usize()),
-        )
-    }
-}
-
 fn expand_offset_nulls<O: OffsetSizeTrait>(
     offsets: &OffsetBuffer<O>,
     nulls: Option<&NullBuffer>,
@@ -642,12 +628,12 @@ fn cast_leaf_for_delta_write(
             ArrowDataType::Timestamp(unit_from, None),
             ArrowDataType::Timestamp(unit_to, Some(target_tz)),
         ) => {
-            let localized = convert_timestamp_array_timezone(
+            let localized = shift_timestamp_array_ticks_masked(
                 source,
-                *unit_from,
-                Some(Arc::clone(target_tz)),
                 spark_timezone,
-                true,
+                TimestampShiftDirection::LocalToUtc,
+                Some(Arc::clone(target_tz)),
+                false,
                 parent_nulls,
             )?;
             if unit_from == unit_to {
@@ -657,11 +643,11 @@ fn cast_leaf_for_delta_write(
             }
         }
         (ArrowDataType::Timestamp(unit_from, Some(_)), ArrowDataType::Timestamp(unit_to, None)) => {
-            let wall_clock = convert_timestamp_array_timezone(
+            let wall_clock = shift_timestamp_array_ticks_masked(
                 source,
-                *unit_from,
-                None,
                 spark_timezone,
+                TimestampShiftDirection::UtcToLocal,
+                None,
                 false,
                 parent_nulls,
             )?;
@@ -672,68 +658,6 @@ fn cast_leaf_for_delta_write(
             }
         }
         _ => cast_array_recursively(source, target_type),
-    }
-}
-
-fn convert_timestamp_array_timezone(
-    array: &ArrayRef,
-    unit: TimeUnit,
-    target_tz: Option<Arc<str>>,
-    spark_timezone: SparkTimeZone,
-    local_to_utc: bool,
-    parent_nulls: Option<&NullBuffer>,
-) -> Result<ArrayRef> {
-    fn convert<T: ArrowTimestampType>(
-        array: &ArrayRef,
-        target_tz: Option<Arc<str>>,
-        spark_timezone: SparkTimeZone,
-        local_to_utc: bool,
-        parent_nulls: Option<&NullBuffer>,
-    ) -> Result<ArrayRef> {
-        let ts_array = array
-            .as_any()
-            .downcast_ref::<PrimitiveArray<T>>()
-            .ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "Failed to downcast timestamp array for timezone conversion: {:?}",
-                    array.data_type()
-                ))
-            })?;
-        let masked_storage;
-        let effective: &PrimitiveArray<T> = if parent_nulls.is_some_and(|n| n.null_count() > 0) {
-            masked_storage = PrimitiveArray::<T>::new(
-                ts_array.values().clone(),
-                NullBuffer::union(parent_nulls, ts_array.nulls()),
-            );
-            &masked_storage
-        } else {
-            ts_array
-        };
-        let converted = if local_to_utc {
-            spark_timezone.local_to_utc_ticks_array(effective, false)
-        } else {
-            spark_timezone.utc_to_local_ticks_array(effective, false)
-        }
-        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-        let restored = if effective.nulls() != ts_array.nulls() {
-            PrimitiveArray::<T>::new(converted.values().clone(), ts_array.nulls().cloned())
-        } else {
-            converted
-        };
-        Ok(Arc::new(restored.with_timezone_opt(target_tz)))
-    }
-
-    macro_rules! dispatch {
-        ($ty:ty) => {
-            convert::<$ty>(array, target_tz, spark_timezone, local_to_utc, parent_nulls)
-        };
-    }
-
-    match unit {
-        TimeUnit::Second => dispatch!(TimestampSecondType),
-        TimeUnit::Millisecond => dispatch!(TimestampMillisecondType),
-        TimeUnit::Microsecond => dispatch!(TimestampMicrosecondType),
-        TimeUnit::Nanosecond => dispatch!(TimestampNanosecondType),
     }
 }
 

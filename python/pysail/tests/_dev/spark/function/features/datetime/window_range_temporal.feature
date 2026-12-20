@@ -88,6 +88,31 @@ Feature: Temporal RANGE window frames across timezones, DST transitions, month-e
         | 3  | [2, 3, 4]    | 20.0    | 3         |
         | 4  | [2, 3, 4]    | 40.0    | 3         |
 
+    Scenario: first_value and last_value with and without IGNORE NULLS over temporal RANGE frame across DST
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      When query
+        """
+        SELECT
+          id,
+          first_value(v) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND INTERVAL 1 DAY FOLLOWING) AS fv,
+          last_value(v) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND INTERVAL 1 DAY FOLLOWING) AS lv,
+          first_value(v) IGNORE NULLS OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS fv_ign,
+          last_value(v) IGNORE NULLS OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND INTERVAL 1 DAY FOLLOWING) AS lv_ign
+        FROM VALUES
+          (1, TIMESTAMP '2024-03-09 12:00:00', CAST(NULL AS INT)),
+          (2, TIMESTAMP '2024-03-10 12:00:00', 20),
+          (3, TIMESTAMP '2024-03-11 12:00:00', CAST(NULL AS INT)),
+          (4, TIMESTAMP '2024-03-13 12:00:00', 40)
+        AS t(id, ts, v)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | fv   | lv   | fv_ign | lv_ign |
+        | 1  | NULL | 20   | NULL   | 20     |
+        | 2  | NULL | NULL | 20     | 20     |
+        | 3  | 20   | NULL | 20     | 20     |
+        | 4  | 40   | 40   | 40     | 40     |
+
   Rule: DATE, TIMESTAMP_NTZ, and TIME RANGE frame boundary rules
 
     Scenario: DATE and TIMESTAMP_NTZ RANGE frames accept integer day and calendar interval offsets

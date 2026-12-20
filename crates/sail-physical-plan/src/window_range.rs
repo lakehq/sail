@@ -325,10 +325,7 @@ impl PartitionEvaluator for SparkTemporalRangeEvaluator {
                 evaluate_aggregate_over_ranges(aggregate, inner_values, &ranges, filter_mask)
             }
             TemporalRangeEvaluatorInner::WindowUdf(evaluator) => {
-                let eval_values = values
-                    .get(..=order_idx)
-                    .ok_or_else(|| internal_datafusion_err!("UDWF values slice out of bounds"))?;
-                evaluator.evaluate_ranges(eval_values, &ranges)
+                evaluator.evaluate_ranges(inner_values, &ranges)
             }
         }
     }

@@ -316,17 +316,6 @@ impl ScalarUDFImpl for ToCsv {
     }
 }
 
-#[cfg(test)]
-fn spark_to_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<ArrayRef> {
-    let tz_arc: Arc<str> = Arc::from(session_timezone);
-    spark_to_csv_inner_with_config(
-        args,
-        &tz_arc,
-        SparkTimeZone::parse(session_timezone).ok(),
-        &ConfigOptions::default(),
-    )
-}
-
 fn spark_to_csv_inner_with_config(
     args: &[ArrayRef],
     session_timezone: &Arc<str>,
@@ -738,6 +727,16 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Fields};
 
     use super::*;
+
+    fn spark_to_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<ArrayRef> {
+        let tz_arc: Arc<str> = Arc::from(session_timezone);
+        spark_to_csv_inner_with_config(
+            args,
+            &tz_arc,
+            SparkTimeZone::parse(session_timezone).ok(),
+            &ConfigOptions::default(),
+        )
+    }
 
     fn make_struct_array(
         fields: Fields,

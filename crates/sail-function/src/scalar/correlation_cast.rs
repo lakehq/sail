@@ -17,7 +17,7 @@ use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common::utils::datetime::is_fixed_zero_offset_timezone;
+use sail_common::datetime::is_fixed_zero_offset_timezone;
 
 /// Native strict casts used by correlation keys, with their physical target field retained.
 #[derive(Debug, PartialEq, Eq, Hash)]

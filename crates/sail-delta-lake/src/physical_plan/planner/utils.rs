@@ -378,11 +378,10 @@ pub(super) fn cast_expr_for_union(
             )?);
             let mut out_type = DataType::Timestamp(*unit_from, Some(Arc::from("UTC")));
             if unit_rank(*unit_from) > unit_rank(*unit_to) {
-                let step_schema = Schema::new(vec![Field::new("ts", out_type, true)]);
                 out = Arc::new(ScalarFunctionExpr::try_new(
                     Arc::new(ScalarUDF::from(TimestampUnitDownscale::new(*unit_to, true))),
                     vec![out],
-                    &step_schema,
+                    input_schema,
                     Arc::clone(config_options),
                 )?);
                 out_type = DataType::Timestamp(*unit_to, Some(Arc::from("UTC")));
@@ -404,17 +403,12 @@ pub(super) fn cast_expr_for_union(
                 Arc::clone(config_options),
             )?);
             if unit_rank(*unit_from) > unit_rank(*unit_to) {
-                let step_schema = Schema::new(vec![Field::new(
-                    "ts",
-                    DataType::Timestamp(*unit_from, None),
-                    true,
-                )]);
                 out = Arc::new(ScalarFunctionExpr::try_new(
                     Arc::new(ScalarUDF::from(TimestampUnitDownscale::new(
                         *unit_to, false,
                     ))),
                     vec![out],
-                    &step_schema,
+                    input_schema,
                     Arc::clone(config_options),
                 )?);
             } else if unit_rank(*unit_from) < unit_rank(*unit_to) {

@@ -28,14 +28,15 @@ use sail_common::datetime::calendar::{
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata, YearMonthIntervalField};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::metadata::field_spark_interval_metadata;
-use sail_common_datafusion::session::time_zone::session_spark_time_zone;
+use sail_common_datafusion::metadata::{
+    field_spark_interval_metadata, field_time_precision_metadata_raw,
+};
 
 use crate::scalar::datetime::convert_tz::is_offset_stable_36h;
-use crate::scalar::datetime::make_date::finish_columnar;
 use crate::scalar::datetime::utils::common::{
-    make_timestamp_scalar, scalar_str_ref, short_circuit_empty_or_null, strip_dict_and_ree,
-    unpack_array_if_encoded, with_time_array, with_timestamp_array,
+    make_timestamp_scalar, resolve_optional_spark_tz, scalar_str_ref, short_circuit_empty_or_null,
+    strip_dict_and_ree, unpack_array_if_encoded, with_time_array, with_timestamp_array,
+    wrap_columnar_output,
 };
 
 macro_rules! with_duration_array {
@@ -177,39 +178,16 @@ impl DatePart {
         self
     }
 
-    pub fn with_integer_seconds(mut self, integer_seconds: bool) -> Self {
-        self.integer_seconds = integer_seconds;
-        self
-    }
-
     pub fn timezone(&self) -> Option<&str> {
         self.timezone.as_deref()
-    }
-
-    pub fn timezone_arc(&self) -> Option<&Arc<str>> {
-        self.timezone.as_ref()
     }
 
     pub fn interval_qualifier(&self) -> Option<&str> {
         self.interval_qualifier.as_deref()
     }
 
-    pub fn interval_qualifier_arc(&self) -> Option<&Arc<str>> {
-        self.interval_qualifier.as_ref()
-    }
-
     pub fn integer_seconds(&self) -> bool {
         self.integer_seconds
-    }
-
-    fn resolve_spark_tz(&self, config: &ConfigOptions) -> Result<SparkTimeZone> {
-        if let Some(tz) = self.parsed_timezone {
-            return Ok(tz);
-        }
-        match self.timezone.as_deref() {
-            Some(tz) => SparkTimeZone::parse(tz).map_err(|e| exec_datafusion_err!("{e}")),
-            None => Ok(session_spark_time_zone(config)),
-        }
     }
 
     fn resolve_interval_metadata(
@@ -236,11 +214,11 @@ impl DatePart {
         } else {
             DataType::Int8
         };
-        let sec_dt = |dt: &DataType| {
+        let sec_dt = |field: &Field| {
             if self.integer_seconds {
                 DataType::Int32
             } else {
-                let (p, s) = seconds_decimal_type(dt);
+                let (p, s) = seconds_decimal_type(field);
                 DataType::Decimal128(p, s)
             }
         };
@@ -248,14 +226,14 @@ impl DatePart {
             DataType::Null | DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
                 Ok(match part {
                     ExtractPart::Epoch => DataType::Float64,
-                    ExtractPart::Second => sec_dt(leaf_dt),
+                    ExtractPart::Second => sec_dt(temporal_field),
                     _ => DataType::Int32,
                 })
             }
             DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
             | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => match part {
                 ExtractPart::Hour | ExtractPart::Minute => Ok(DataType::Int32),
-                ExtractPart::Second => Ok(sec_dt(leaf_dt)),
+                ExtractPart::Second => Ok(sec_dt(temporal_field)),
                 ExtractPart::Epoch => Ok(DataType::Float64),
                 _ => plan_err!(
                     "[INVALID_EXTRACT_FIELD_TYPE] Cannot extract field '{raw_part}' from TIME type {leaf_dt}"
@@ -300,7 +278,7 @@ impl DatePart {
                         Ok(sub_int)
                     }
                     ExtractPart::Second if (s..=e).contains(&DayTimeIntervalField::Second) => {
-                        Ok(sec_dt(leaf_dt))
+                        Ok(sec_dt(temporal_field))
                     }
                     _ => plan_err!(
                         "[INVALID_EXTRACT_FIELD_TYPE] Cannot extract field '{raw_part}' from day-time interval ({s:?} TO {e:?})"
@@ -326,8 +304,16 @@ impl DatePart {
     }
 }
 
-fn seconds_decimal_type(source_dt: &DataType) -> (u8, i8) {
-    match unwrap_dictionary_and_ree(source_dt) {
+fn seconds_decimal_type(field: &Field) -> (u8, i8) {
+    let leaf = unwrap_dictionary_and_ree(field.data_type());
+    if matches!(leaf, DataType::Time32(_) | DataType::Time64(_))
+        && let Some(p) = field_time_precision_metadata_raw(field)
+            .and_then(|raw| raw.parse::<u8>().ok())
+            .filter(|&p| p <= 9)
+    {
+        return (2 + p, p as i8);
+    }
+    match leaf {
         DataType::Timestamp(TimeUnit::Nanosecond, _)
         | DataType::Duration(TimeUnit::Nanosecond)
         | DataType::Time64(TimeUnit::Nanosecond) => (11, 9),
@@ -418,7 +404,11 @@ impl DatePart {
         let out_arr: ArrayRef = match arr.data_type() {
             DataType::Null => new_null_array(&DataType::Float64, arr.len()),
             DataType::Date32 => {
-                let tz = self.resolve_spark_tz(config)?;
+                let tz = resolve_optional_spark_tz(
+                    self.parsed_timezone,
+                    self.timezone.as_deref(),
+                    config,
+                )?;
                 let a = arr
                     .as_primitive_opt::<Date32Type>()
                     .ok_or_else(|| exec_datafusion_err!("expected Date32"))?;
@@ -429,7 +419,11 @@ impl DatePart {
                 Arc::new(out)
             }
             DataType::Date64 => {
-                let tz = self.resolve_spark_tz(config)?;
+                let tz = resolve_optional_spark_tz(
+                    self.parsed_timezone,
+                    self.timezone.as_deref(),
+                    config,
+                )?;
                 let a = arr
                     .as_primitive_opt::<Date64Type>()
                     .ok_or_else(|| exec_datafusion_err!("expected Date64"))?;
@@ -459,7 +453,7 @@ impl DatePart {
             })?,
             other => return exec_err!("Spark `date_part` EPOCH unsupported on type {other}"),
         };
-        finish_columnar(out_arr, is_scalar)
+        wrap_columnar_output(out_arr, is_scalar)
     }
 
     fn invoke_decimal_seconds(
@@ -480,7 +474,11 @@ impl DatePart {
         let out_arr: ArrayRef = match arr.data_type() {
             DataType::Null => new_null_array(&out_dt, arr.len()),
             DataType::Date32 => {
-                let tz = self.resolve_spark_tz(config)?;
+                let tz = resolve_optional_spark_tz(
+                    self.parsed_timezone,
+                    self.timezone.as_deref(),
+                    config,
+                )?;
                 let a = arr
                     .as_primitive_opt::<Date32Type>()
                     .ok_or_else(|| exec_datafusion_err!("expected Date32"))?;
@@ -507,7 +505,13 @@ impl DatePart {
             DataType::Timestamp(_, tz_opt) => {
                 let spark_tz = tz_opt
                     .is_some()
-                    .then(|| self.resolve_spark_tz(config))
+                    .then(|| {
+                        resolve_optional_spark_tz(
+                            self.parsed_timezone,
+                            self.timezone.as_deref(),
+                            config,
+                        )
+                    })
                     .transpose()?;
                 let span = Cell::new(None::<UtcSpan>);
                 with_timestamp_array!(&arr, |T, a| {
@@ -530,8 +534,23 @@ impl DatePart {
                 })?
             }
             DataType::Time32(_) | DataType::Time64(_) => with_time_array!(&arr, |_T, a, unit| {
+                let unit_scale: i8 = match unit {
+                    TimeUnit::Second => 0,
+                    TimeUnit::Millisecond => 3,
+                    TimeUnit::Microsecond => 6,
+                    TimeUnit::Nanosecond => 9,
+                };
                 let tpm = 60 * i128::from(ticks_per_second(unit));
-                wrap(a.unary::<_, Decimal128Type>(|v| i128::from(v).rem_euclid(tpm)))
+                let diff = i32::from(scale) - i32::from(unit_scale);
+                if diff == 0 {
+                    wrap(a.unary::<_, Decimal128Type>(|v| i128::from(v).rem_euclid(tpm)))
+                } else if diff > 0 {
+                    let mul = 10_i128.pow(diff as u32);
+                    wrap(a.unary::<_, Decimal128Type>(|v| i128::from(v).rem_euclid(tpm) * mul))
+                } else {
+                    let div = 10_i128.pow(diff.unsigned_abs());
+                    wrap(a.unary::<_, Decimal128Type>(|v| i128::from(v).rem_euclid(tpm) / div))
+                }
             })?,
             DataType::Duration(_) => with_duration_array!(&arr, |a, unit| {
                 let tpm = 60 * i128::from(ticks_per_second(unit));
@@ -560,7 +579,7 @@ impl DatePart {
             }
             other => return exec_err!("Spark `date_part` SECOND unsupported on type {other}"),
         };
-        finish_columnar(out_arr, is_scalar)
+        wrap_columnar_output(out_arr, is_scalar)
     }
 
     fn invoke_integer_part(
@@ -599,7 +618,13 @@ impl DatePart {
             DataType::Timestamp(_, tz_opt) => {
                 let spark_tz = tz_opt
                     .is_some()
-                    .then(|| self.resolve_spark_tz(config))
+                    .then(|| {
+                        resolve_optional_spark_tz(
+                            self.parsed_timezone,
+                            self.timezone.as_deref(),
+                            config,
+                        )
+                    })
                     .transpose()?;
                 let span = Cell::new(None::<UtcSpan>);
                 with_timestamp_array!(&arr, |T, a| {
@@ -701,7 +726,7 @@ impl DatePart {
             }
             other => return exec_err!("Spark `date_part` unsupported source type {other}"),
         };
-        finish_columnar(out_arr, is_scalar)
+        wrap_columnar_output(out_arr, is_scalar)
     }
 }
 
@@ -773,7 +798,18 @@ impl ScalarUDFImpl for DatePart {
             return Ok(Arc::new(Field::new(self.name(), DataType::Float64, true)));
         };
         let dt = self.return_type_for_part(raw_part, temporal_field.as_ref())?;
-        Ok(Arc::new(Field::new(self.name(), dt, input_nullable)))
+        let time_static_invoke_nullable = matches!(
+            unwrap_dictionary_and_ree(temporal_field.data_type()),
+            DataType::Time32(_) | DataType::Time64(_)
+        ) && matches!(
+            ExtractPart::parse(raw_part),
+            Some(ExtractPart::Hour | ExtractPart::Minute | ExtractPart::Second)
+        );
+        Ok(Arc::new(Field::new(
+            self.name(),
+            dt,
+            input_nullable || time_static_invoke_nullable,
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -809,7 +845,13 @@ impl ScalarUDFImpl for DatePart {
                 self.invoke_epoch_f64(second, &args.config_options, args.number_rows)
             }
             ExtractPart::Second if !self.integer_seconds => {
-                let (p, s) = seconds_decimal_type(&second.data_type());
+                let (p, s) = match ret_dt {
+                    DataType::Decimal128(p, s) => (*p, *s),
+                    _ => match args.arg_fields.get(1) {
+                        Some(f) => seconds_decimal_type(f.as_ref()),
+                        None => (8, 6),
+                    },
+                };
                 self.invoke_decimal_seconds(second, p, s, &args.config_options, args.number_rows)
             }
             _ => self.invoke_integer_part(
@@ -866,7 +908,11 @@ impl ScalarUDFImpl for DatePart {
             }),
             DataType::Timestamp(unit, tz_opt) => {
                 let (lo, hi) = if tz_opt.is_some() {
-                    let tz = self.resolve_spark_tz(info.config_options())?;
+                    let tz = resolve_optional_spark_tz(
+                        self.parsed_timezone,
+                        self.timezone.as_deref(),
+                        info.config_options(),
+                    )?;
                     let (Some(s_us), Some(n_us), Some(lo), Some(hi)) = (
                         tz.days_to_utc_micros(start_d),
                         tz.days_to_utc_micros(next_d),

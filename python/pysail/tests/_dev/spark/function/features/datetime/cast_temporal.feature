@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQL castAlias functions
-  Validates Milestone M3 temporal literal resolution, special datetime values,
+  Validates temporal literal resolution, special datetime values,
   Numeric <-> TIMESTAMP_LTZ / TIMESTAMP_NTZ rules across ANSI / Legacy / TRY_CAST,
   TIME <-> Numeric / TIMESTAMP / STRING casts, SQL castAlias functions, and
   STRING -> INTERVAL casts.
@@ -24,6 +24,16 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
       Then query result
         | ep_us | ep_date    | tom_minus_tod | tod_minus_yes | today_type   | explicit_offset_type |
         | 0     | <ep_date>  | 1             | 1             | <today_type> | timestamp            |
+      And query schema
+        """
+        root
+         |-- ep_us: long (nullable = false)
+         |-- ep_date: date (nullable = false)
+         |-- tom_minus_tod: integer (nullable = false)
+         |-- tod_minus_yes: integer (nullable = false)
+         |-- today_type: string (nullable = false)
+         |-- explicit_offset_type: string (nullable = false)
+        """
 
       Examples:
         | tz                  | ts_type       | ep_date    | today_type    |
@@ -49,13 +59,15 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
   Rule: TIME literal precisions and invalid TIME literal rejections
 
     @spark-4.1
-    Scenario: TIME literals infer time(6) up to 6 fractional digits and time(9) for 9 fractional digits
+    Scenario: TIME literals infer time(6) up to 6 fractional digits and preserve time(7), time(8), and time(9)
       Given config spark.sql.timeType.enabled = true
       When query
         """
         SELECT
           TIME '00:00:00' AS t0,
           TIME '14:30:45.123456' AS t6,
+          TIME '14:30:45.1234567' AS t7,
+          TIME '14:30:45.12345678' AS t8,
           TIME '14:30:45.123456789' AS t9
         """
       Then query schema
@@ -63,6 +75,8 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
         root
          |-- t0: time(6) (nullable = false)
          |-- t6: time(6) (nullable = false)
+         |-- t7: time(7) (nullable = false)
+         |-- t8: time(8) (nullable = false)
          |-- t9: time(9) (nullable = false)
         """
 
@@ -208,3 +222,63 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
       Then query result
         | s_ts                | d_ts       | i_ts | bi_ts | s_tm        | tm_fn        |
         | 1970-01-01 08:00:00 | 1970-01-01 | -1   | -1    | 14:30:00.12 | 14:30:00.123 |
+
+    Scenario Outline: Container TRY_CAST rejects legacy Boolean <-> Timestamp cast <expr> even when ANSI is false
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT <expr>
+        """
+      Then query error (?i)(DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION|cannot cast)
+
+      Examples:
+        | expr                                                                             |
+        | TRY_CAST(named_struct('b', true) AS STRUCT<b: TIMESTAMP>)                        |
+        | TRY_CAST(named_struct('ts', TIMESTAMP '2024-01-15 00:00:00') AS STRUCT<ts: BOOLEAN>) |
+
+    Scenario: Container CAST reports CAST_INVALID_INPUT for malformed sibling field under ANSI mode
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT CAST(named_struct('ts', '2024-01-15 10:00:00', 'i', 'not-an-int') AS STRUCT<ts: TIMESTAMP, i: INT>)
+        """
+      Then query error (?i)CAST_INVALID_INPUT
+
+    Scenario: Temporal cast and expression schema nullability matches Spark
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT
+          TRY_CAST(TIMESTAMP '2024-01-15 00:00:00' AS TIMESTAMP_NTZ) AS try_ts_to_ntz,
+          CAST(DATE '2024-01-15' AS TIMESTAMP_NTZ) AS date_to_ntz,
+          make_date('2024', 2.0, 29BD) AS md_coerced,
+          add_months(DATE '2024-01-31', '1') AS add_m,
+          size(sequence(TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-03 00:00:00', INTERVAL 1 DAY)) AS seq_sz
+        """
+      Then query schema
+        """
+        root
+         |-- try_ts_to_ntz: timestamp_ntz (nullable = false)
+         |-- date_to_ntz: timestamp_ntz (nullable = true)
+         |-- md_coerced: date (nullable = true)
+         |-- add_m: date (nullable = true)
+         |-- seq_sz: integer (nullable = false)
+        """
+
+    @spark-4.1
+    Scenario: TIME subtraction and second extraction schema nullability matches Spark
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          TIME '00:00:01.000000400' - TIME '00:00:00.000000900' AS t_diff,
+          EXTRACT(SECOND FROM TIME '14:30:45') AS ext_sec,
+          second(TIME '14:30:45') AS fn_sec
+        """
+      Then query schema
+        """
+        root
+         |-- t_diff: interval hour to second (nullable = true)
+         |-- ext_sec: decimal(8,6) (nullable = true)
+         |-- fn_sec: integer (nullable = true)
+        """

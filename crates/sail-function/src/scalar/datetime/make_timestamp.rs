@@ -16,19 +16,17 @@ use sail_common::datetime::calendar::{
 };
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
 use crate::scalar::datetime::make_date::{
-    decimal_sec_arg_forces_nullable, finish_columnar, int32_arg_forces_nullable,
-    to_decimal128_sec_col, to_int32_col,
+    MAX_SPARK_YEAR, MIN_SPARK_YEAR, coerce_int32_arg_type, decimal_sec_arg_forces_nullable,
+    to_decimal128_sec_col,
 };
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, parse_spark_tz_cached, strip_dict_and_ree, unpack_array_if_encoded,
-    with_time_array,
+    StrMemo, StringArgAccessor, cast_arg_to_int32, int_arg_forces_nullable, parse_spark_tz_cached,
+    resolve_optional_spark_tz, strip_dict_and_ree, unpack_array_if_encoded, with_time_array,
+    wrap_columnar_output,
 };
 
-const MIN_SPARK_YEAR: i32 = -999_999_999;
-const MAX_SPARK_YEAR: i32 = 999_999_999;
 const SECONDS_PRECISION: u8 = 16;
 const SECONDS_SCALE: i8 = 6;
 
@@ -61,9 +59,6 @@ impl MakeTimestamp {
     pub fn timezone(&self) -> Option<&str> {
         self.timezone.as_deref()
     }
-    pub fn timezone_arc(&self) -> Option<&Arc<str>> {
-        self.timezone.as_ref()
-    }
     pub fn is_ltz(&self) -> bool {
         self.is_ltz
     }
@@ -72,19 +67,6 @@ impl MakeTimestamp {
     }
     pub fn is_try(&self) -> bool {
         self.is_try
-    }
-
-    fn resolve_default_timezone(
-        &self,
-        config_options: &datafusion_common::config::ConfigOptions,
-    ) -> Result<SparkTimeZone> {
-        if let Some(tz) = self.parsed_timezone {
-            return Ok(tz);
-        }
-        match self.timezone.as_deref() {
-            Some(tz) => SparkTimeZone::parse(tz).map_err(|e| exec_datafusion_err!("{e}")),
-            None => Ok(session_spark_time_zone(config_options)),
-        }
     }
 }
 
@@ -128,20 +110,20 @@ impl ScalarUDFImpl for MakeTimestamp {
             [d] => Ok(vec![date_dt(d)]),
             [d, t] => Ok(vec![date_dt(d), time_dt(t)]),
             [d, t, z] => Ok(vec![date_dt(d), time_dt(t), str_dt(z)]),
-            [_, _, _, _, _, _] => Ok(vec![
-                DataType::Int32,
-                DataType::Int32,
-                DataType::Int32,
-                DataType::Int32,
-                DataType::Int32,
+            [y, m, d, h, min, _] => Ok(vec![
+                coerce_int32_arg_type(y),
+                coerce_int32_arg_type(m),
+                coerce_int32_arg_type(d),
+                coerce_int32_arg_type(h),
+                coerce_int32_arg_type(min),
                 DataType::Decimal128(SECONDS_PRECISION, SECONDS_SCALE),
             ]),
-            [_, _, _, _, _, _, z] => Ok(vec![
-                DataType::Int32,
-                DataType::Int32,
-                DataType::Int32,
-                DataType::Int32,
-                DataType::Int32,
+            [y, m, d, h, min, _, z] => Ok(vec![
+                coerce_int32_arg_type(y),
+                coerce_int32_arg_type(m),
+                coerce_int32_arg_type(d),
+                coerce_int32_arg_type(h),
+                coerce_int32_arg_type(min),
                 DataType::Decimal128(SECONDS_PRECISION, SECONDS_SCALE),
                 str_dt(z),
             ]),
@@ -167,7 +149,7 @@ impl ScalarUDFImpl for MakeTimestamp {
                         .arg_fields
                         .iter()
                         .take(5)
-                        .any(|f| int32_arg_forces_nullable(f.as_ref()))
+                        .any(|f| int_arg_forces_nullable(f.as_ref()))
                     || args.arg_fields.get(5).is_some_and(|f| {
                         decimal_sec_arg_forces_nullable(f.as_ref(), SECONDS_PRECISION)
                     })
@@ -209,7 +191,13 @@ impl ScalarUDFImpl for MakeTimestamp {
         let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
         let eval_rows = if all_scalars { 1 } else { number_rows };
         let default_tz = (self.is_ltz && !matches!(args.len(), 3 | 7))
-            .then(|| self.resolve_default_timezone(&config_options))
+            .then(|| {
+                resolve_optional_spark_tz(
+                    self.parsed_timezone,
+                    self.timezone.as_deref(),
+                    &config_options,
+                )
+            })
             .transpose()?;
         let mut tz_memo = StrMemo::<SparkTimeZone>::new();
         let mut builder = PrimitiveBuilder::<TimestampMicrosecondType>::with_capacity(eval_rows);
@@ -248,18 +236,18 @@ impl ScalarUDFImpl for MakeTimestamp {
                 }
             }
             [y_arg, m_arg, d_arg, h_arg, min_arg, sec_arg, rest @ ..] if rest.len() <= 1 => {
-                let years = to_int32_col(y_arg, eval_rows, self.name())?;
-                let months = to_int32_col(m_arg, eval_rows, self.name())?;
-                let days = to_int32_col(d_arg, eval_rows, self.name())?;
-                let hours = to_int32_col(h_arg, eval_rows, self.name())?;
-                let mins = to_int32_col(min_arg, eval_rows, self.name())?;
+                let fail_on_error = self.ansi_mode && !self.is_try;
+                let years = cast_arg_to_int32(y_arg, fail_on_error, eval_rows, self.name())?;
+                let months = cast_arg_to_int32(m_arg, fail_on_error, eval_rows, self.name())?;
+                let days = cast_arg_to_int32(d_arg, fail_on_error, eval_rows, self.name())?;
+                let hours = cast_arg_to_int32(h_arg, fail_on_error, eval_rows, self.name())?;
+                let mins = cast_arg_to_int32(min_arg, fail_on_error, eval_rows, self.name())?;
                 let secs =
                     to_decimal128_sec_col(sec_arg, SECONDS_PRECISION, eval_rows, self.name())?;
                 let tz_acc = rest
                     .first()
                     .map(|a| StringArgAccessor::try_from_columnar(a, eval_rows))
                     .transpose()?;
-                let fail_on_error = self.ansi_mode && !self.is_try;
                 for i in 0..eval_rows {
                     if years.is_null(i)
                         || months.is_null(i)
@@ -309,7 +297,7 @@ impl ScalarUDFImpl for MakeTimestamp {
         } else {
             Arc::new(arr)
         };
-        finish_columnar(out, all_scalars)
+        wrap_columnar_output(out, all_scalars)
     }
 }
 

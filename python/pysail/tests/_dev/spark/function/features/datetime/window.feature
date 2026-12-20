@@ -210,7 +210,7 @@ Feature: window() time-based windowing function
   Rule: Interval literal durations
 
     # Spark only accepts an integer, long or string literal as the window duration; an INTERVAL
-    # literal is rejected during analysis. Sail accepts it as an intentional superset (D11).
+    # literal is rejected during analysis. Sail accepts it as an intentional superset.
     @sail-only
     Scenario: a day-time interval literal is used as the window duration
       When query

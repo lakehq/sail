@@ -253,42 +253,42 @@ Feature: Timezone families, Arrow wire labels, view scoping, container casts, an
   Rule: CSV and JSON file data sources honor session and option timezones including sub-minute offsets
 
     Scenario: Explicit-schema CSV and JSON tables parse and write naive timestamps in session timezone
-      Given variable csv_dir for temporary directory m2_csv_tz
-      Given variable json_dir for temporary directory m2_json_tz
+      Given variable csv_dir for temporary directory csv_tz_src
+      Given variable json_dir for temporary directory json_tz_src
       Given final statement
         """
-        DROP TABLE IF EXISTS m2_csv_tz_tbl
+        DROP TABLE IF EXISTS csv_tz_tbl
         """
       Given final statement
         """
-        DROP TABLE IF EXISTS m2_json_tz_tbl
+        DROP TABLE IF EXISTS json_tz_tbl
         """
       Given config spark.sql.session.timeZone = +05:30:45
       Given statement template
         """
-        CREATE TABLE m2_csv_tz_tbl (id INT, ts TIMESTAMP)
+        CREATE TABLE csv_tz_tbl (id INT, ts TIMESTAMP)
         USING csv
         LOCATION {{ csv_dir.sql }}
         """
       Given statement template
         """
-        CREATE TABLE m2_json_tz_tbl (id INT, ts TIMESTAMP)
+        CREATE TABLE json_tz_tbl (id INT, ts TIMESTAMP)
         USING json
         LOCATION {{ json_dir.sql }}
         """
       Given statement
         """
-        INSERT INTO m2_csv_tz_tbl VALUES (1, TIMESTAMP '1970-01-01 05:30:45'), (2, TIMESTAMP '2024-07-15 12:00:00')
+        INSERT INTO csv_tz_tbl VALUES (1, TIMESTAMP '1970-01-01 05:30:45'), (2, TIMESTAMP '2024-07-15 12:00:00')
         """
       Given statement
         """
-        INSERT INTO m2_json_tz_tbl VALUES (1, TIMESTAMP '1970-01-01 05:30:45'), (2, TIMESTAMP '2024-07-15 12:00:00')
+        INSERT INTO json_tz_tbl VALUES (1, TIMESTAMP '1970-01-01 05:30:45'), (2, TIMESTAMP '2024-07-15 12:00:00')
         """
       When query
         """
         SELECT c.id, unix_seconds(c.ts) AS csv_epoch_s, unix_seconds(j.ts) AS json_epoch_s
-        FROM m2_csv_tz_tbl c
-        JOIN m2_json_tz_tbl j ON c.id = j.id
+        FROM csv_tz_tbl c
+        JOIN json_tz_tbl j ON c.id = j.id
         ORDER BY c.id
         """
       Then query result ordered

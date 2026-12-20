@@ -17,14 +17,14 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::formatter::{
     SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter,
 };
+use sail_common_datafusion::metadata::SAIL_TIME_PRECISION_METADATA_KEY;
 use sail_common_datafusion::session::plan::PlanService;
-use sail_function::scalar::datetime::date::Date;
+use sail_function::scalar::datetime::date_arithmetic::DateArithmetic;
 use sail_function::scalar::datetime::epoch_time::{CurrentDate, LocalTimestamp};
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_now::TimestampNow;
 
 use crate::error::{PlanError, PlanResult};
-use crate::formatter::SAIL_TIME_PRECISION_METADATA_KEY;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
@@ -89,13 +89,20 @@ impl PlanResolver<'_> {
                     vec![format!("DATE '{value}'")],
                     ScalarUDF::from(CurrentDate::new(tz)).call(vec![]),
                 )),
-                SpecialDatetimeKind::Tomorrow | SpecialDatetimeKind::Yesterday => {
-                    Ok(NamedExpr::new(
-                        vec![format!("DATE '{value}'")],
-                        ScalarUDF::from(Date::with_timezone(false, Some(tz)).with_ansi_mode(true))
-                            .call(vec![lit(value)]),
-                    ))
-                }
+                SpecialDatetimeKind::Tomorrow => Ok(NamedExpr::new(
+                    vec![format!("DATE '{value}'")],
+                    ScalarUDF::from(DateArithmetic::date_add_days(true)).call(vec![
+                        ScalarUDF::from(CurrentDate::new(tz)).call(vec![]),
+                        lit(1_i32),
+                    ]),
+                )),
+                SpecialDatetimeKind::Yesterday => Ok(NamedExpr::new(
+                    vec![format!("DATE '{value}'")],
+                    ScalarUDF::from(DateArithmetic::date_add_days(true)).call(vec![
+                        ScalarUDF::from(CurrentDate::new(tz)).call(vec![]),
+                        lit(-1_i32),
+                    ]),
+                )),
             };
         }
         let days = parse_date_string(&value).ok_or_else(|| {
@@ -160,10 +167,26 @@ impl PlanResolver<'_> {
                 SpecialDatetimeKind::Today
                 | SpecialDatetimeKind::Tomorrow
                 | SpecialDatetimeKind::Yesterday => {
+                    let arg = if is_ltz {
+                        let today = ScalarUDF::from(CurrentDate::new(Arc::clone(&tz))).call(vec![]);
+                        match kind {
+                            SpecialDatetimeKind::Tomorrow => {
+                                ScalarUDF::from(DateArithmetic::date_add_days(true))
+                                    .call(vec![today, lit(1_i32)])
+                            }
+                            SpecialDatetimeKind::Yesterday => {
+                                ScalarUDF::from(DateArithmetic::date_add_days(true))
+                                    .call(vec![today, lit(-1_i32)])
+                            }
+                            _ => today,
+                        }
+                    } else {
+                        lit(value)
+                    };
                     let expr = ScalarUDF::from(
                         Timestamp::try_new(Some(tz), true, false)?.with_is_ltz(is_ltz),
                     )
-                    .call(vec![lit(value)]);
+                    .call(vec![arg]);
                     Ok(NamedExpr::new(vec![display_name], expr))
                 }
             };

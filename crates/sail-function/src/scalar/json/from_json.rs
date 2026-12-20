@@ -171,13 +171,6 @@ impl ScalarUDFImpl for FromJson {
                 args.len()
             );
         }
-        // Parse and validate options eagerly before short-circuiting NULL/empty inputs.
-        let options = FromJsonOptions::from_columnar(
-            args.get(2),
-            &self.session_timezone,
-            self.parsed_timezone,
-            config_options.as_ref(),
-        )?;
         let Some(first_arg) = args.first() else {
             return exec_err!(
                 "`{}` function requires 2 or 3 arguments, got 0",
@@ -195,6 +188,12 @@ impl ScalarUDFImpl for FromJson {
                 Ok(ColumnarValue::Array(new_null_array(dt, number_rows)))
             };
         }
+        let options = FromJsonOptions::from_columnar(
+            args.get(2),
+            &self.session_timezone,
+            self.parsed_timezone,
+            config_options.as_ref(),
+        )?;
         make_scalar_function(
             |inner_args| {
                 from_json_inner_with_tz(

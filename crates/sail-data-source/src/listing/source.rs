@@ -35,6 +35,9 @@ use object_store::{ObjectMeta, ObjectStore};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::hive_partition::escape_path_name;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common_datafusion::array::transform::{
+    relabel_data_type_timestamps, relabel_field_timestamps,
+};
 use sail_common_datafusion::datasource::{
     CatalogFileCommit, DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode,
     SourceInfo, find_path_in_options, get_partition_columns_and_file_schema,
@@ -800,53 +803,32 @@ pub(super) fn nullable_listing_table_schema(
 
 const SPARK_DEFAULT_TIMESTAMP_LTZ_FORMAT: &str = "yyyy-MM-dd'T'HH:mm:ss[.SSS][XXXXX]";
 
-fn relabel_timestamp_ltz_type(data_type: &DataType, tz: &Arc<str>) -> DataType {
+fn data_type_contains_timestamp_ltz(data_type: &DataType) -> bool {
     match data_type {
-        DataType::Timestamp(unit, Some(_)) => DataType::Timestamp(*unit, Some(Arc::clone(tz))),
-        DataType::List(f) => DataType::List(relabel_timestamp_ltz_field(f, tz)),
-        DataType::LargeList(f) => DataType::LargeList(relabel_timestamp_ltz_field(f, tz)),
-        DataType::FixedSizeList(f, n) => {
-            DataType::FixedSizeList(relabel_timestamp_ltz_field(f, tz), *n)
-        }
-        DataType::ListView(f) => DataType::ListView(relabel_timestamp_ltz_field(f, tz)),
-        DataType::LargeListView(f) => DataType::LargeListView(relabel_timestamp_ltz_field(f, tz)),
-        DataType::Map(f, sorted) => DataType::Map(relabel_timestamp_ltz_field(f, tz), *sorted),
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| relabel_timestamp_ltz_field(f, tz))
-                .collect(),
-        ),
-        DataType::Dictionary(k, v) => {
-            DataType::Dictionary(k.clone(), Box::new(relabel_timestamp_ltz_type(v, tz)))
-        }
-        DataType::RunEndEncoded(ends, values) => {
-            DataType::RunEndEncoded(Arc::clone(ends), relabel_timestamp_ltz_field(values, tz))
-        }
-        DataType::Union(fields, mode) => DataType::Union(
-            fields
-                .iter()
-                .map(|(id, f)| (id, relabel_timestamp_ltz_field(f, tz)))
-                .collect(),
-            *mode,
-        ),
-        other => other.clone(),
-    }
-}
-
-fn relabel_timestamp_ltz_field(field: &FieldRef, tz: &Arc<str>) -> FieldRef {
-    let dt = relabel_timestamp_ltz_type(field.data_type(), tz);
-    if &dt == field.data_type() {
-        Arc::clone(field)
-    } else {
-        Arc::new(field.as_ref().clone().with_data_type(dt))
+        DataType::Timestamp(_, Some(_)) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _)
+        | DataType::RunEndEncoded(_, f) => data_type_contains_timestamp_ltz(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_contains_timestamp_ltz(f.data_type())),
+        DataType::Dictionary(_, v) => data_type_contains_timestamp_ltz(v),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| data_type_contains_timestamp_ltz(f.data_type())),
+        _ => false,
     }
 }
 
 /// Preserves session-timezone parsing for CSV/JSON reads under canonical `Some("UTC")`
 /// timestamps: Arrow-recognized zones relabel zero-copy around the native reader, while
 /// Spark-only zones (sub-minute offsets, `SystemV/*DT`) read top-level timestamps as UTF-8
-/// and parse them with the Spark `Timestamp` UDF.
+/// and parse them with the Spark `Timestamp` UDF (rejecting nested LTZ columns rather than
+/// silently parsing them in UTC).
 pub(super) async fn scan_exec_with_session_timezone(
     read_format: &dyn ReadFormat,
     ctx: &dyn Session,
@@ -883,7 +865,7 @@ pub(super) async fn scan_exec_with_session_timezone(
         }
         match (&arrow_tz, field.data_type()) {
             (Some(tz), _) => {
-                let relabelled = relabel_timestamp_ltz_field(field, tz);
+                let relabelled = relabel_field_timestamps(field, tz);
                 if !Arc::ptr_eq(&relabelled, field) {
                     any_changed = true;
                     if let Some(slot) = target_types.get_mut(idx) {
@@ -900,6 +882,12 @@ pub(super) async fn scan_exec_with_session_timezone(
                 new_fields.push(Arc::new(
                     field.as_ref().clone().with_data_type(DataType::Utf8),
                 ));
+            }
+            (None, dt) if data_type_contains_timestamp_ltz(dt) => {
+                return not_impl_err!(
+                    "Reading nested TIMESTAMP column '{}' in CSV/JSON with Spark-only session time zone '{session_tz_id}' is not supported",
+                    field.name()
+                );
             }
             (None, _) => new_fields.push(Arc::clone(field)),
         }
@@ -1000,7 +988,7 @@ pub(super) fn project_sink_with_session_timezone(
         } else {
             match (&arrow_tz, field.data_type()) {
                 (Some(tz), dt) => {
-                    let target_dt = relabel_timestamp_ltz_type(dt, tz);
+                    let target_dt = relabel_data_type_timestamps(dt, tz);
                     if &target_dt != dt {
                         any_changed = true;
                         cast(col_expr, input_schema.as_ref(), target_dt)?
@@ -1020,6 +1008,12 @@ pub(super) fn project_sink_with_session_timezone(
                         input_schema.as_ref(),
                         Arc::clone(ctx.config().options()),
                     )?) as Arc<dyn PhysicalExpr>
+                }
+                (None, dt) if data_type_contains_timestamp_ltz(dt) => {
+                    return not_impl_err!(
+                        "Writing nested TIMESTAMP column '{}' in CSV/JSON with Spark-only session time zone '{session_tz_id}' is not supported",
+                        field.name()
+                    );
                 }
                 (None, _) => col_expr,
             }

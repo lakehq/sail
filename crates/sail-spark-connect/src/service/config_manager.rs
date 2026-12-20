@@ -9,6 +9,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::{ConfigField, ConfigOptions, Visit};
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::prelude::SessionContext;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec;
 use sail_common::utils::datetime::get_system_timezone;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -19,7 +20,6 @@ use sail_sql_analyzer::parser::parse_native_config_value;
 
 use crate::config::ConfigKeyValue;
 use crate::error::{SparkError, SparkResult};
-use crate::service::time_zone::is_valid_time_zone;
 use crate::session::SparkSession;
 use crate::spark::config::SparkConfigKey;
 use crate::spark::connect::{ConfigResponse, KeyValue};
@@ -350,7 +350,7 @@ pub(crate) fn handle_config_set(
         let is_ansi_enabled = pair.key == SparkConfigKey::SPARK_SQL_ANSI_ENABLED;
         if is_session_timezone
             && let Some(value) = &pair.value
-            && !is_valid_time_zone(value)
+            && SparkTimeZone::parse(value).is_err()
         {
             return Err(SparkError::invalid(format!(
                 "[INVALID_CONF_VALUE.TIME_ZONE] The value '{value}' in the config \"{}\" is invalid. Cannot resolve the given timezone. SQLSTATE: 22022",

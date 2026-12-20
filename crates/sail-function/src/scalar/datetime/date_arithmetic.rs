@@ -3,13 +3,12 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, BooleanBuilder, Int32Array, PrimitiveArray,
-    PrimitiveBuilder, StringBuilder, new_empty_array, new_null_array,
+    Array, ArrayRef, AsArray, BooleanArray, BooleanBuilder, PrimitiveBuilder, StringBuilder,
+    new_empty_array, new_null_array,
 };
 use arrow::buffer::NullBuffer;
-use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
-    DataType, Date32Type, Date64Type, Field, FieldRef, Float64Type, Int32Type, Int64Type, TimeUnit,
+    DataType, Date32Type, Field, FieldRef, Float64Type, Int32Type, Int64Type, TimeUnit,
 };
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, internal_datafusion_err, internal_err,
@@ -18,8 +17,8 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use sail_common::datetime::calendar::{
-    MICROS_PER_DAY, MILLIS_PER_DAY, NANOS_PER_DAY, NANOS_PER_SECOND, add_months_civil,
-    civil_from_days, civil_from_days_i128, date32_from_civil, days_in_month, iso_week_of_year,
+    MICROS_PER_DAY, NANOS_PER_DAY, NANOS_PER_SECOND, add_months_civil, civil_from_days,
+    civil_from_days_i128, date32_from_civil, days_in_month, iso_week_of_year,
     iso_weekday_zero_monday, ticks_per_second,
 };
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
@@ -27,10 +26,10 @@ use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_diction
 use sail_common_datafusion::session::time_zone::session_ansi_mode;
 
 use crate::error::invalid_arg_count_exec_err;
-use crate::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, is_valid_spark_timezone_const, timestamp_ticks_and_nulls,
-    to_primitive_array, unpack_array_if_encoded,
+    DateCol, StrMemo, StringArgAccessor, cast_arg_to_int32, int_arg_forces_nullable,
+    resolve_required_spark_tz, timestamp_ticks_and_nulls, unpack_array_if_encoded,
+    wrap_columnar_output,
 };
 
 const SECONDS_IN_31_DAY_MONTH: f64 = (31 * 86_400) as f64;
@@ -38,26 +37,6 @@ const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
-
-#[inline]
-fn resolve_tz(parsed: Option<SparkTimeZone>, raw: &str) -> Result<SparkTimeZone> {
-    match parsed {
-        Some(tz) => Ok(tz),
-        None => is_valid_spark_timezone_const(raw),
-    }
-}
-
-#[inline]
-fn wrap_out(array: ArrayRef, all_scalars: bool) -> Result<ColumnarValue> {
-    if all_scalars {
-        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-            array.as_ref(),
-            0,
-        )?))
-    } else {
-        Ok(ColumnarValue::Array(array))
-    }
-}
 
 #[inline]
 fn any_nullable(fields: &[FieldRef]) -> bool {
@@ -135,86 +114,6 @@ impl<'a> TsView<'a> {
         };
         Some((raw_us, off))
     }
-}
-
-enum DateCol {
-    Null,
-    Date32(PrimitiveArray<Date32Type>),
-    Date64(PrimitiveArray<Date64Type>),
-}
-
-impl DateCol {
-    fn from_col(col: &ColumnarValue, rows: usize, fn_name: &str) -> Result<Self> {
-        let array = unpack_array_if_encoded(&col.to_array(rows)?)?;
-        match array.data_type() {
-            DataType::Null => Ok(Self::Null),
-            DataType::Date32 => Ok(Self::Date32(to_primitive_array(&array, "date", fn_name)?)),
-            DataType::Date64 => Ok(Self::Date64(to_primitive_array(&array, "date", fn_name)?)),
-            other => exec_err!("`{fn_name}` expects DATE argument, got {other}"),
-        }
-    }
-
-    #[inline]
-    fn days_at(&self, idx: usize) -> Option<i64> {
-        match self {
-            Self::Null => None,
-            Self::Date32(a) => (idx < a.len() && a.is_valid(idx)).then(|| i64::from(a.value(idx))),
-            Self::Date64(a) => {
-                (idx < a.len() && a.is_valid(idx)).then(|| a.value(idx).div_euclid(MILLIS_PER_DAY))
-            }
-        }
-    }
-}
-
-fn cast_arg_to_int32(col: &ColumnarValue, ansi_mode: bool, rows: usize) -> Result<Int32Array> {
-    if unwrap_dictionary_and_ree(&col.data_type()).is_string() {
-        let acc = StringArgAccessor::try_from_columnar(col, rows)?;
-        let mut b = PrimitiveBuilder::<Int32Type>::with_capacity(rows);
-        for i in 0..rows {
-            let Some(s) = acc.value_at(i) else {
-                b.append_null();
-                continue;
-            };
-            if ansi_mode {
-                let v = s
-                    .trim_matches(|c: char| c <= ' ' || c == '\x7f')
-                    .parse::<i32>()
-                    .map_err(|_| {
-                        exec_datafusion_err!(
-                            "[CAST_INVALID_INPUT] The value '{s}' of the type \"STRING\" cannot be cast to \"INT\" because it is malformed."
-                        )
-                    })?;
-                b.append_value(v);
-            } else {
-                b.append_option(
-                    parse_spark_legacy_string_to_i64(s).and_then(|v| i32::try_from(v).ok()),
-                );
-            }
-        }
-        return Ok(b.finish());
-    }
-    let unpacked = unpack_array_if_encoded(&col.to_array(rows)?)?;
-    if unpacked.data_type() == &DataType::Null {
-        return Ok(Int32Array::new_null(rows));
-    }
-    if !unpacked.data_type().is_numeric() {
-        return exec_err!("Unsupported INT parameter type: {}", unpacked.data_type());
-    }
-    let casted = cast_with_options(
-        unpacked.as_ref(),
-        &DataType::Int32,
-        &CastOptions {
-            safe: !ansi_mode,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| {
-        exec_datafusion_err!(
-            "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION] Cannot cast {} to INT: {e}",
-            unpacked.data_type()
-        )
-    })?;
-    to_primitive_array::<Int32Type>(&casted, "delta", "date_arithmetic")
 }
 
 fn extract_boolean_arg(col: &ColumnarValue, ansi_mode: bool, rows: usize) -> Result<BooleanArray> {
@@ -413,9 +312,9 @@ impl ScalarUDFImpl for TimestampDiff {
             return Ok(ColumnarValue::Array(new_empty_array(&DataType::Int64)));
         }
         let rows = if all_scalars { 1 } else { args.number_rows };
-        let tz = resolve_tz(self.parsed_tz, &self.session_timezone)?;
+        let tz = resolve_required_spark_tz(self.parsed_tz, &self.session_timezone)?;
         if matches!(unit_arg, ColumnarValue::Scalar(sv) if sv.is_null()) {
-            return wrap_out(new_null_array(&DataType::Int64, rows), all_scalars);
+            return wrap_columnar_output(new_null_array(&DataType::Int64, rows), all_scalars);
         }
         let unit_acc = StringArgAccessor::try_from_columnar(unit_arg, rows)?;
         let s_arr = unpack_array_if_encoded(&start_arg.to_array(rows)?)?;
@@ -443,7 +342,7 @@ impl ScalarUDFImpl for TimestampDiff {
             let u = *memo.get_or_try_insert(u_str, DiffUnit::parse)?;
             b.append_value(u.compute(s_ns, e_ns)?);
         }
-        wrap_out(Arc::new(b.finish()), all_scalars)
+        wrap_columnar_output(Arc::new(b.finish()), all_scalars)
     }
 }
 
@@ -524,14 +423,10 @@ impl ScalarUDFImpl for DateArithmetic {
             ));
         }
         let delta_nullable = self.op != DateArithmeticOp::DateDiff
-            && args.arg_fields.get(1).is_some_and(|f| {
-                let leaf = unwrap_dictionary_and_ree(f.data_type());
-                leaf.is_string()
-                    || matches!(
-                        leaf,
-                        DataType::Float16 | DataType::Float32 | DataType::Float64
-                    )
-            });
+            && args
+                .arg_fields
+                .get(1)
+                .is_some_and(|f| int_arg_forces_nullable(f.as_ref()));
         let dt = if self.op == DateArithmeticOp::DateDiff {
             DataType::Int32
         } else {
@@ -579,11 +474,11 @@ impl ScalarUDFImpl for DateArithmetic {
                     _ => b.append_null(),
                 }
             }
-            return wrap_out(Arc::new(b.finish()), all_scalars);
+            return wrap_columnar_output(Arc::new(b.finish()), all_scalars);
         }
 
         let dates = DateCol::from_col(arg0, rows, self.name())?;
-        let deltas = cast_arg_to_int32(arg1, self.ansi_mode, rows)?;
+        let deltas = cast_arg_to_int32(arg1, self.ansi_mode, rows, self.name())?;
         let mut b = PrimitiveBuilder::<Date32Type>::with_capacity(rows);
         for i in 0..rows {
             let Some(days) = dates.days_at(i).filter(|_| deltas.is_valid(i)) else {
@@ -620,7 +515,7 @@ impl ScalarUDFImpl for DateArithmetic {
             };
             b.append_value(d32);
         }
-        wrap_out(Arc::new(b.finish()), all_scalars)
+        wrap_columnar_output(Arc::new(b.finish()), all_scalars)
     }
 }
 
@@ -695,9 +590,9 @@ impl ScalarUDFImpl for MonthsBetween {
         }
         let rows = if all_scalars { 1 } else { args.number_rows };
         if matches!(round_opt, Some(ColumnarValue::Scalar(sv)) if sv.is_null()) {
-            return wrap_out(new_null_array(&DataType::Float64, rows), all_scalars);
+            return wrap_columnar_output(new_null_array(&DataType::Float64, rows), all_scalars);
         }
-        let tz = resolve_tz(self.parsed_tz, &self.session_timezone)?;
+        let tz = resolve_required_spark_tz(self.parsed_tz, &self.session_timezone)?;
         let ansi = session_ansi_mode(&args.config_options);
         let (a1, a2) = (
             unpack_array_if_encoded(&ts1_arg.to_array(rows)?)?,
@@ -779,7 +674,7 @@ impl ScalarUDFImpl for MonthsBetween {
             };
             b.append_value(val);
         }
-        wrap_out(Arc::new(b.finish()), all_scalars)
+        wrap_columnar_output(Arc::new(b.finish()), all_scalars)
     }
 }
 
@@ -845,7 +740,7 @@ macro_rules! define_unary_date_udf {
                 }
                 let rows = if is_scalar { 1 } else { args.number_rows };
                 let dates = DateCol::from_col(arg, rows, self.name())?;
-                wrap_out(($eval)(&dates, rows)?, is_scalar)
+                wrap_columnar_output(($eval)(&dates, rows)?, is_scalar)
             }
         }
     };

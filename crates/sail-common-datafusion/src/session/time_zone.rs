@@ -203,15 +203,6 @@ pub fn query_start_utc_micros(options: &ConfigOptions) -> Option<i64> {
         .map(QueryStartTimestamp::utc_micros)
 }
 
-/// Read the query execution start instant (UTC epoch microseconds) from DataFusion's
-/// [`ExecutionProps`], falling back to the current wall clock when unset.
-pub fn query_start_utc_micros_from_props(props: &ExecutionProps) -> i64 {
-    props
-        .query_execution_start_time
-        .map(|dt| dt.timestamp_micros())
-        .unwrap_or_else(system_now_utc_micros)
-}
-
 /// Read the effective query execution start instant (UTC epoch microseconds), preferring the
 /// propagated [`QueryStartTimestamp`] extension, then `props.query_execution_start_time`, and
 /// finally the current wall clock.

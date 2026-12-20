@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayData, ArrayRef, AsArray, DictionaryArray, FixedSizeListArray, GenericListArray,
-    GenericListViewArray, Int32Array, MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch,
-    RecordBatchOptions, RunArray, StructArray, UnionArray, downcast_dictionary_array, make_array,
-    new_empty_array,
+    GenericListViewArray, Int32Array, MapArray, NullBufferBuilder, OffsetSizeTrait, PrimitiveArray,
+    RecordBatch, RecordBatchOptions, RunArray, StructArray, UnionArray, downcast_dictionary_array,
+    make_array, new_empty_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{CastOptions, cast_with_options, take};
@@ -386,6 +386,7 @@ fn shift_typed_timestamps<T: ArrowTimestampType>(
     direction: TimestampShiftDirection,
     target_tz: Option<Arc<str>>,
     null_on_overflow: bool,
+    active_mask: Option<&NullBuffer>,
 ) -> Result<ArrayRef> {
     let prim = array.as_primitive_opt::<T>().ok_or_else(|| {
         DataFusionError::Internal(format!(
@@ -393,12 +394,53 @@ fn shift_typed_timestamps<T: ArrowTimestampType>(
             array.data_type()
         ))
     })?;
+    let masked_storage;
+    let (effective, active_mask_applied) = if let Some(mask) = active_mask
+        && mask.null_count() > 0
+    {
+        if mask.len() != prim.len() {
+            return Err(DataFusionError::Internal(format!(
+                "Active mask length {} != array length {}",
+                mask.len(),
+                prim.len()
+            )));
+        }
+        masked_storage = PrimitiveArray::<T>::new(
+            prim.values().clone(),
+            NullBuffer::union(Some(mask), prim.nulls()),
+        );
+        (&masked_storage, Some(mask))
+    } else {
+        (prim, None)
+    };
     let shifted = match direction {
-        TimestampShiftDirection::UtcToLocal => tz.utc_to_local_ticks_array(prim, null_on_overflow),
-        TimestampShiftDirection::LocalToUtc => tz.local_to_utc_ticks_array(prim, null_on_overflow),
+        TimestampShiftDirection::UtcToLocal => {
+            tz.utc_to_local_ticks_array(effective, null_on_overflow)
+        }
+        TimestampShiftDirection::LocalToUtc => {
+            tz.local_to_utc_ticks_array(effective, null_on_overflow)
+        }
     }
     .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-    Ok(Arc::new(shifted.with_timezone_opt(target_tz)))
+    let restored = if let Some(mask) = active_mask_applied {
+        let nulls = if shifted.null_count() == effective.null_count() {
+            prim.nulls().cloned()
+        } else {
+            let mut builder = NullBufferBuilder::new(prim.len());
+            for i in 0..prim.len() {
+                if mask.is_valid(i) {
+                    builder.append(shifted.is_valid(i));
+                } else {
+                    builder.append(prim.is_valid(i));
+                }
+            }
+            builder.finish()
+        };
+        PrimitiveArray::<T>::new(shifted.values().clone(), nulls)
+    } else {
+        shifted
+    };
+    Ok(Arc::new(restored.with_timezone_opt(target_tz)))
 }
 
 /// Shifts a `DataType::Timestamp` array's ticks between UTC and wall-clock time in `tz`, using
@@ -409,6 +451,20 @@ pub fn shift_timestamp_array_ticks(
     direction: TimestampShiftDirection,
     target_tz: Option<Arc<str>>,
     null_on_overflow: bool,
+) -> Result<ArrayRef> {
+    shift_timestamp_array_ticks_masked(array, tz, direction, target_tz, null_on_overflow, None)
+}
+
+/// Shifts a `DataType::Timestamp` array's ticks between UTC and wall-clock time in `tz`, skipping
+/// inactive container child slots masked by `active_mask` without mutating the child's own null
+/// bitmap on inactive rows.
+pub fn shift_timestamp_array_ticks_masked(
+    array: &ArrayRef,
+    tz: SparkTimeZone,
+    direction: TimestampShiftDirection,
+    target_tz: Option<Arc<str>>,
+    null_on_overflow: bool,
+    active_mask: Option<&NullBuffer>,
 ) -> Result<ArrayRef> {
     let DataType::Timestamp(unit, _) = array.data_type() else {
         return Err(DataFusionError::Internal(format!(
@@ -421,7 +477,14 @@ pub fn shift_timestamp_array_ticks(
     }
     macro_rules! dispatch {
         ($t:ty) => {
-            shift_typed_timestamps::<$t>(array, tz, direction, target_tz, null_on_overflow)
+            shift_typed_timestamps::<$t>(
+                array,
+                tz,
+                direction,
+                target_tz,
+                null_on_overflow,
+                active_mask,
+            )
         };
     }
     match unit {
@@ -744,7 +807,8 @@ where
     }
 }
 
-fn visible_offset_slice<O: OffsetSizeTrait>(
+#[inline]
+pub fn visible_offset_slice<O: OffsetSizeTrait>(
     offsets: &OffsetBuffer<O>,
     child: &ArrayRef,
 ) -> (OffsetBuffer<O>, ArrayRef) {

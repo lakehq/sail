@@ -13,13 +13,14 @@ use datafusion_expr::{
 };
 use sail_common::datetime::calendar::{NANOS_PER_SECOND, ticks_per_second};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::metadata::{
+    SAIL_TIME_PRECISION_METADATA_KEY, field_time_precision_metadata_raw,
+};
 
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, invalid_time_unit_err, scalar_str_ref, short_circuit_empty_or_null,
-    strip_dict_and_ree, unpack_array_if_encoded, with_time_array,
+    strip_dict_and_ree, unpack_array_if_encoded, with_time_array, wrap_columnar_output,
 };
-
-const SAIL_TIME_PRECISION_METADATA_KEY: &str = "sail:time_precision";
 
 trait TimeTick: Copy {
     /// Truncates `self` toward zero to a multiple of `divisor` (`divisor > 1`).
@@ -92,25 +93,6 @@ fn output_time_data_type(dt: &DataType) -> DataType {
         t @ (DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
         | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)) => t.clone(),
         _ => DataType::Time64(TimeUnit::Microsecond),
-    }
-}
-
-fn time_precision_metadata(field: &Field) -> Option<&str> {
-    if let Some(p) = field.metadata().get(SAIL_TIME_PRECISION_METADATA_KEY) {
-        return Some(p.as_str());
-    }
-    let mut dt = field.data_type();
-    loop {
-        match dt {
-            DataType::Dictionary(_, values) => dt = values.as_ref(),
-            DataType::RunEndEncoded(_, values) => {
-                if let Some(p) = values.metadata().get(SAIL_TIME_PRECISION_METADATA_KEY) {
-                    return Some(p.as_str());
-                }
-                dt = values.data_type();
-            }
-            _ => return None,
-        }
     }
 }
 
@@ -195,7 +177,7 @@ impl ScalarUDFImpl for TimeTrunc {
             .unwrap_or(DataType::Time64(TimeUnit::Microsecond));
         let mut field = Field::new(self.name(), out_dt, true);
         if let Some(time_field) = args.arg_fields.get(1)
-            && let Some(prec) = time_precision_metadata(time_field)
+            && let Some(prec) = field_time_precision_metadata_raw(time_field)
         {
             field = field.with_metadata(HashMap::from([(
                 SAIL_TIME_PRECISION_METADATA_KEY.to_string(),
@@ -250,14 +232,7 @@ impl ScalarUDFImpl for TimeTrunc {
                     arr, &time_arr, unit_nanos, tick_nanos,
                 ))
             })?;
-            return if both_scalar {
-                Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-                    out_arr.as_ref(),
-                    0,
-                )?))
-            } else {
-                Ok(ColumnarValue::Array(out_arr))
-            };
+            return wrap_columnar_output(out_arr, both_scalar);
         }
 
         let unit_acc = StringArgAccessor::try_from_columnar(unit_arg, number_rows)?;

@@ -113,8 +113,8 @@ impl ScalarUDFImpl for DateFormat {
         );
         let rows = if all_scalar { 1 } else { number_rows };
 
-        // Lazy D2: never compile format patterns or resolve session timezones when data or format
-        // has zero non-null pairs.
+        // Skip compiling format patterns or resolving session timezones when data or format has
+        // zero non-null pairs.
         if is_empty_or_any_all_null(rows, &[&value_arg, &format_arg]) {
             return if all_scalar {
                 Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))

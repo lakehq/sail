@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 Feature: Truncation, extraction, calendar helpers, timestampadd/diff, months_between, sequence, and window
-  Validates Milestone M5 date_trunc / trunc / time_trunc / time_diff, complete EXTRACT /
+  Validates date_trunc / trunc / time_trunc / time_diff, complete EXTRACT /
   date_part matrix (YEAROFWEEK, TIME(p) Decimal(2+p,p), DATE midnight DST HOUR, interval
   Int8/Int32 fields, NULL field), wide-year last_day/next_day/year, timestampadd physical
   vs calendar DST rules, timestampdiff, datediff, months_between, sequence, and window.
@@ -39,12 +39,14 @@ Feature: Truncation, extraction, calendar helpers, timestampadd/diff, months_bet
         | NULL       | NULL       | +400000-02-01 | +400000-02-29 | +400000-02-11 |
 
     @spark-4.1
-    Scenario: time_trunc preserves input TIME precision with nullable = true and time_diff handles mixed precisions
+    Scenario: time_trunc preserves input TIME precision including TIME(7) and TIME(8) and time_diff handles mixed precisions
       Given config spark.sql.timeType.enabled = true
       When query
         """
         SELECT
           time_trunc('MILLISECOND', CAST(TIME '14:30:45' AS TIME(0))) AS tt_finer_t0,
+          time_trunc('SECOND', TIME '12:34:56.1234567') AS tt_t7,
+          time_trunc('MILLISECOND', TIME '12:34:56.12345678') AS tt_t8,
           time_trunc('MINUTE', TIME '14:30:45.123456789') AS tt_t9,
           time_diff('MILLISECOND', CAST(TIME '10:00:00' AS TIME(0)), TIME '10:00:01.234567891') AS td_mixed
         """
@@ -52,12 +54,23 @@ Feature: Truncation, extraction, calendar helpers, timestampadd/diff, months_bet
         """
         root
          |-- tt_finer_t0: time(0) (nullable = true)
+         |-- tt_t7: time(7) (nullable = true)
+         |-- tt_t8: time(8) (nullable = true)
          |-- tt_t9: time(9) (nullable = true)
          |-- td_mixed: long (nullable = true)
         """
       And query result
-        | tt_finer_t0 | tt_t9    | td_mixed |
-        | 14:30:45    | 14:30:00 | 1234     |
+        | tt_finer_t0 | tt_t7    | tt_t8        | tt_t9    | td_mixed |
+        | 14:30:45    | 12:34:56 | 12:34:56.123 | 14:30:00 | 1234     |
+
+    @spark-4.1
+    Scenario: time_diff rejects invalid non-ASCII unit with INVALID_PARAMETER_VALUE.TIME_UNIT
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT time_diff('MİLLİSECOND', TIME '00:00:00', TIME '00:00:01')
+        """
+      Then query error (?i)INVALID_PARAMETER_VALUE\.TIME_UNIT
 
   Rule: EXTRACT and date_part return types and session-timezone coercions
 
@@ -148,7 +161,7 @@ Feature: Truncation, extraction, calendar helpers, timestampadd/diff, months_bet
         | {2024-01-15 10:00:00, 2024-01-15 10:05:00} | 2024-01-15 10:04:59.999999 |
 
     @sail-only
-    Scenario: D4 dynamic column unit in trunc and D11 foldable expression in window
+    Scenario: Dynamic column unit in trunc and foldable duration expression in window
       Given config spark.sql.session.timeZone = UTC
       When query
         """

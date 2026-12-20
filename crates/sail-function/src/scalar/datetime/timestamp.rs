@@ -8,7 +8,6 @@ use arrow::array::{
 use arrow::datatypes::{
     ArrowTimestampType, DataType, Date32Type, Date64Type, Field, FieldRef, TimeUnit,
 };
-use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::preimage::PreimageResult;
@@ -27,17 +26,16 @@ use sail_common::datetime::parse::{
 use sail_common::datetime::system_now_utc_micros;
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::session::time_zone::{
-    effective_query_start_utc_micros, session_spark_time_zone,
-};
+use sail_common_datafusion::session::time_zone::effective_query_start_utc_micros;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::convert_tz::{bijective_monotone_local_ticks, is_offset_stable_36h};
-use crate::scalar::datetime::make_date::finish_columnar;
+use crate::scalar::datetime::timestamp_cast::cast_time_array_to_timestamp;
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, is_empty_or_any_all_null, make_timestamp_scalar, scalar_str_ref,
-    strip_dict_and_ree, unpack_array_if_encoded, with_timestamp_array, with_timestamp_unit,
+    StrMemo, StringArgAccessor, is_empty_or_any_all_null, make_timestamp_scalar,
+    resolve_optional_spark_tz, scalar_str_ref, strip_dict_and_ree, unpack_array_if_encoded,
+    with_timestamp_array, with_timestamp_unit, wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 
@@ -57,30 +55,12 @@ pub enum TimestampParser {
     Ntz,
 }
 
-fn cast_invalid_timestamp_err(
-    value: &str,
-    is_ltz: bool,
-    structured_mode: bool,
-) -> datafusion_common::DataFusionError {
+fn cast_invalid_timestamp_err(value: &str, is_ltz: bool) -> datafusion_common::DataFusionError {
     let target = if is_ltz { "TIMESTAMP" } else { "TIMESTAMP_NTZ" };
-    if structured_mode {
-        return exec_datafusion_err!(
-            "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed as {target}"
-        );
-    }
     let sql_value = value.replace('\\', "\\\\").replace('\'', "\\'");
     exec_datafusion_err!(
         "[CAST_INVALID_INPUT] The value '{sql_value}' of the type \"STRING\" cannot be cast to \"{target}\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead."
     )
-}
-
-#[derive(Clone, Copy)]
-struct UnformattedParseOpts {
-    is_ltz: bool,
-    current_date_days: Option<i32>,
-    now_utc_micros: i64,
-    allow_special: bool,
-    structured_mode: bool,
 }
 
 pub(crate) fn parse_unformatted_string_to_unit(
@@ -92,34 +72,7 @@ pub(crate) fn parse_unformatted_string_to_unit(
     now_utc_micros: i64,
     allow_special: bool,
 ) -> Result<i64> {
-    parse_unformatted_with_mode(
-        value,
-        session_tz,
-        target_unit,
-        UnformattedParseOpts {
-            is_ltz,
-            current_date_days,
-            now_utc_micros,
-            allow_special,
-            structured_mode: false,
-        },
-    )
-}
-
-fn parse_unformatted_with_mode(
-    value: &str,
-    session_tz: &SparkTimeZone,
-    target_unit: TimeUnit,
-    opts: UnformattedParseOpts,
-) -> Result<i64> {
-    let UnformattedParseOpts {
-        is_ltz,
-        current_date_days,
-        now_utc_micros,
-        allow_special,
-        structured_mode,
-    } = opts;
-    if allow_special && !structured_mode && parse_special_datetime(value).is_some() {
+    if allow_special && parse_special_datetime(value).is_some() {
         return evaluate_special_timestamp(value, session_tz, now_utc_micros, is_ltz, target_unit)
             .ok_or_else(|| {
                 exec_datafusion_err!(
@@ -128,18 +81,11 @@ fn parse_unformatted_with_mode(
             });
     }
     let quick = parse_timestamp_string(value);
-    if let Some(ref p) = quick {
-        if p.just_time && !is_ltz {
-            return Err(cast_invalid_timestamp_err(value, false, structured_mode));
-        }
-        if !is_ltz && structured_mode && p.timezone.is_some() {
-            return exec_err!(
-                "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed: Cannot parse TIMESTAMP_NTZ with explicit timezone or offset"
-            );
-        }
+    if quick.as_ref().is_some_and(|p| p.just_time) && !is_ltz {
+        return Err(cast_invalid_timestamp_err(value, false));
     }
     let parse_opts = TimestampParseOptions {
-        allow_tz_for_ntz: !structured_mode,
+        allow_tz_for_ntz: true,
         just_time_date_days: if quick.is_some_and(|p| p.timezone.is_some()) {
             None
         } else {
@@ -148,22 +94,10 @@ fn parse_unformatted_with_mode(
         now_utc_micros: Some(now_utc_micros),
     };
     parse_iso_timestamp_ticks(value, target_unit, is_ltz, session_tz, parse_opts)
-        .map_err(|_| cast_invalid_timestamp_err(value, is_ltz, structured_mode))
+        .map_err(|_| cast_invalid_timestamp_err(value, is_ltz))
 }
 
 impl TimestampParser {
-    pub fn has_explicit_timezone(value: &str) -> bool {
-        parse_timestamp_string(value).is_some_and(|parsed| parsed.timezone.is_some())
-    }
-
-    pub fn string_to_microseconds(&self, value: &str, safe: bool) -> Result<Option<i64>> {
-        match self.parse_unformatted(value) {
-            Ok(v) => Ok(Some(v)),
-            Err(_) if safe => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
     pub fn parse_unformatted(&self, value: &str) -> Result<i64> {
         let (is_ltz, tz) = match self {
             Self::Ltz { default_timezone } => (
@@ -182,17 +116,6 @@ impl TimestampParser {
             true,
         )
     }
-}
-
-fn is_numeric_or_decimal(dt: &DataType) -> bool {
-    dt.is_numeric()
-        || matches!(
-            dt,
-            DataType::Decimal32(..)
-                | DataType::Decimal64(..)
-                | DataType::Decimal128(..)
-                | DataType::Decimal256(..)
-        )
 }
 
 fn rescale_ticks<In, Out>(
@@ -267,7 +190,6 @@ pub struct Timestamp {
     force_nullable: bool,
     numeric_mode: NumericTimestampMode,
     null_on_overflow: bool,
-    structured_mode: bool,
     signature: Signature,
 }
 
@@ -294,7 +216,6 @@ impl Timestamp {
             force_nullable: false,
             numeric_mode,
             null_on_overflow: false,
-            structured_mode: false,
             signature: Signature::user_defined(Volatility::Immutable),
         })
     }
@@ -323,15 +244,8 @@ impl Timestamp {
         self.null_on_overflow = null_on_overflow;
         self
     }
-    pub fn with_structured_mode(mut self, structured_mode: bool) -> Self {
-        self.structured_mode = structured_mode;
-        self
-    }
     pub fn timezone(&self) -> Option<&str> {
         self.timezone.as_deref()
-    }
-    pub fn timezone_arc(&self) -> Option<&Arc<str>> {
-        self.timezone.as_ref()
     }
     pub fn is_ltz(&self) -> bool {
         self.is_ltz
@@ -357,22 +271,9 @@ impl Timestamp {
     pub fn null_on_overflow(&self) -> bool {
         self.null_on_overflow
     }
-    pub fn structured_mode(&self) -> bool {
-        self.structured_mode
-    }
 
     fn timestamp_type(&self) -> DataType {
         DataType::Timestamp(self.target_unit, self.is_ltz.then(|| Arc::from("UTC")))
-    }
-
-    fn resolve_spark_tz(&self, config: &ConfigOptions) -> Result<SparkTimeZone> {
-        if let Some(tz) = self.parsed_timezone {
-            return Ok(tz);
-        }
-        match self.timezone.as_deref() {
-            Some(tz) => SparkTimeZone::parse(tz).map_err(|e| exec_datafusion_err!("{e}")),
-            None => Ok(session_spark_time_zone(config)),
-        }
     }
 
     fn clone_updated(&self, current_date_days: Option<i32>, force_nullable: bool) -> Self {
@@ -387,7 +288,6 @@ impl Timestamp {
             force_nullable,
             numeric_mode: self.numeric_mode,
             null_on_overflow: self.null_on_overflow,
-            structured_mode: self.structured_mode,
             signature: Signature::user_defined(Volatility::Immutable),
         }
     }
@@ -396,6 +296,9 @@ impl Timestamp {
         match arg1_dt {
             DataType::Date32 | DataType::Date64 => {
                 !self.is_ltz || arg1_null || self.null_on_overflow || force
+            }
+            DataType::Time32(_) | DataType::Time64(_) => {
+                arg1_null || self.is_try || self.null_on_overflow || force
             }
             DataType::Timestamp(from_unit, from_tz) => {
                 if from_tz.is_some() == self.is_ltz
@@ -406,7 +309,7 @@ impl Timestamp {
                     arg1_null || self.null_on_overflow || force
                 }
             }
-            dt if is_numeric_or_decimal(dt) && self.is_ltz => {
+            dt if dt.is_numeric() && self.is_ltz => {
                 let numeric_null = if self.numeric_mode == NumericTimestampMode::TryCast {
                     !matches!(dt, DataType::Int64)
                 } else {
@@ -479,7 +382,7 @@ impl Timestamp {
             };
             Arc::new(built.with_timezone_opt(out_tz)) as ArrayRef
         });
-        finish_columnar(out_arr, is_scalar)
+        wrap_columnar_output(out_arr, is_scalar)
     }
 
     fn convert_timestamp_to_timestamp(
@@ -522,7 +425,7 @@ impl Timestamp {
                 Ok(Arc::new(shifted_out.with_timezone_opt(out_tz)) as ArrayRef)
             })
         })?;
-        finish_columnar(out_arr, is_scalar)
+        wrap_columnar_output(out_arr, is_scalar)
     }
 }
 
@@ -595,7 +498,10 @@ impl ScalarUDFImpl for Timestamp {
             return Err(invalid_arg_count_exec_err(self.name(), (1, 2), 0));
         };
         let first_coerced = match unwrap_dictionary_and_ree(first) {
-            dt if is_numeric_or_decimal(dt) && arg_types.len() == 1 && self.is_ltz => {
+            dt if dt.is_numeric() && arg_types.len() == 1 && self.is_ltz => {
+                strip_dict_and_ree(first)
+            }
+            DataType::Time32(_) | DataType::Time64(_) if arg_types.len() == 1 => {
                 strip_dict_and_ree(first)
             }
             DataType::Date32
@@ -608,7 +514,7 @@ impl ScalarUDFImpl for Timestamp {
             other => {
                 return Err(unsupported_data_type_exec_err(
                     self.name(),
-                    "STRING, DATE, TIMESTAMP, or NULL",
+                    "STRING, DATE, TIME, TIMESTAMP, or NULL",
                     other,
                 ));
             }
@@ -625,18 +531,31 @@ impl ScalarUDFImpl for Timestamp {
     }
 
     fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
-        if let [arg] = args
-            && let Ok(Some(s)) = scalar_str_ref(arg)
-            && ((!self.structured_mode && parse_special_datetime(s).is_some())
-                || parse_timestamp_string(s).is_some_and(|p| p.just_time))
-        {
-            return false;
+        if let [arg] = args {
+            if self.current_date_days.is_none()
+                && matches!(
+                    unwrap_dictionary_and_ree(&arg.data_type()),
+                    DataType::Time32(_) | DataType::Time64(_)
+                )
+            {
+                return false;
+            }
+            if let Ok(Some(s)) = scalar_str_ref(arg)
+                && (parse_special_datetime(s).is_some()
+                    || parse_timestamp_string(s).is_some_and(|p| p.just_time))
+            {
+                return false;
+            }
         }
         true
     }
 
     fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
-        let spark_tz = self.resolve_spark_tz(info.config_options())?;
+        let spark_tz = resolve_optional_spark_tz(
+            self.parsed_timezone,
+            self.timezone.as_deref(),
+            info.config_options(),
+        )?;
         let now_us = info
             .query_execution_start_time()
             .map(|dt| dt.timestamp_micros())
@@ -644,8 +563,7 @@ impl ScalarUDFImpl for Timestamp {
 
         if args.len() == 1 {
             let arg = args.one()?;
-            if !self.structured_mode
-                && let Expr::Literal(ref sv, _) = arg
+            if let Expr::Literal(ref sv, _) = arg
                 && let Ok(Some(s)) = scalar_str_ref(sv)
                 && let Some(ticks) =
                     evaluate_special_timestamp(s, &spark_tz, now_us, self.is_ltz, self.target_unit)
@@ -659,15 +577,17 @@ impl ScalarUDFImpl for Timestamp {
                     None,
                 )));
             }
-            if self.is_ltz
-                && self.current_date_days.is_none()
-                && unwrap_dictionary_and_ree(&info.get_data_type(&arg)?).is_string()
-                && let Some(days) = spark_tz.current_date_days(now_us)
-            {
-                return Ok(ExprSimplifyResult::Simplified(
-                    ScalarUDF::from(self.clone_updated(Some(days), self.force_nullable))
-                        .call(vec![arg]),
-                ));
+            if self.current_date_days.is_none() {
+                let arg_dt = info.get_data_type(&arg)?;
+                let arg_leaf = unwrap_dictionary_and_ree(&arg_dt);
+                let needs_current_date = (self.is_ltz && arg_leaf.is_string())
+                    || matches!(arg_leaf, DataType::Time32(_) | DataType::Time64(_));
+                if needs_current_date && let Some(days) = spark_tz.current_date_days(now_us) {
+                    return Ok(ExprSimplifyResult::Simplified(
+                        ScalarUDF::from(self.clone_updated(Some(days), self.force_nullable))
+                            .call(vec![arg]),
+                    ));
+                }
             }
             return Ok(ExprSimplifyResult::Original(vec![arg]));
         }
@@ -719,7 +639,11 @@ impl ScalarUDFImpl for Timestamp {
         match info.get_data_type(arg)? {
             DataType::Date32 if self.target_unit != TimeUnit::Nanosecond => {
                 let (lo, hi) = if self.is_ltz {
-                    let Ok(tz) = self.resolve_spark_tz(info.config_options()) else {
+                    let Ok(tz) = resolve_optional_spark_tz(
+                        self.parsed_timezone,
+                        self.timezone.as_deref(),
+                        info.config_options(),
+                    ) else {
                         return Ok(PreimageResult::None);
                     };
                     let Some(d) = tz.utc_ticks_to_days(u_const, self.target_unit) else {
@@ -773,7 +697,11 @@ impl ScalarUDFImpl for Timestamp {
                 let unshifted = if from_tz.is_some() == self.is_ltz {
                     u_const
                 } else {
-                    let Ok(tz) = self.resolve_spark_tz(info.config_options()) else {
+                    let Ok(tz) = resolve_optional_spark_tz(
+                        self.parsed_timezone,
+                        self.timezone.as_deref(),
+                        info.config_options(),
+                    ) else {
                         return Ok(PreimageResult::None);
                     };
                     if self.is_ltz {
@@ -840,7 +768,11 @@ impl ScalarUDFImpl for Timestamp {
             return Err(invalid_arg_count_exec_err(self.name(), (1, 2), 0));
         };
         let first_dt = first.data_type();
-        let spark_tz = self.resolve_spark_tz(&config_options)?;
+        let spark_tz = resolve_optional_spark_tz(
+            self.parsed_timezone,
+            self.timezone.as_deref(),
+            &config_options,
+        )?;
 
         match unwrap_dictionary_and_ree(&first_dt) {
             DataType::Date32 => {
@@ -848,6 +780,28 @@ impl ScalarUDFImpl for Timestamp {
             }
             DataType::Date64 => {
                 return self.convert_date_to_timestamp(first, true, &spark_tz, number_rows);
+            }
+            DataType::Time32(_) | DataType::Time64(_) if args.len() == 1 => {
+                let is_scalar = matches!(first, ColumnarValue::Scalar(_));
+                let arr = unpack_array_if_encoded(&first.to_array(if is_scalar {
+                    1
+                } else {
+                    number_rows
+                })?)?;
+                let days = self.current_date_days.unwrap_or_else(|| {
+                    spark_tz
+                        .current_date_days(effective_query_start_utc_micros(&config_options, None))
+                        .unwrap_or(0)
+                });
+                let res = cast_time_array_to_timestamp(
+                    &arr,
+                    self.target_unit,
+                    self.is_ltz,
+                    spark_tz,
+                    days,
+                    self.is_try || self.null_on_overflow,
+                )?;
+                return wrap_columnar_output(res, is_scalar);
             }
             DataType::Timestamp(_, from_tz) => {
                 return self.convert_timestamp_to_timestamp(
@@ -857,7 +811,7 @@ impl ScalarUDFImpl for Timestamp {
                     number_rows,
                 );
             }
-            dt if is_numeric_or_decimal(dt) && args.len() == 1 && self.is_ltz => {
+            dt if dt.is_numeric() && args.len() == 1 && self.is_ltz => {
                 let is_scalar = matches!(first, ColumnarValue::Scalar(_));
                 let arr = first.to_array(if is_scalar { 1 } else { number_rows })?;
                 let res = numeric::timestamp_from_seconds(
@@ -866,7 +820,7 @@ impl ScalarUDFImpl for Timestamp {
                     self.is_ltz,
                     self.numeric_mode,
                 )?;
-                return finish_columnar(res, is_scalar);
+                return wrap_columnar_output(res, is_scalar);
             }
             _ => {}
         }
@@ -886,21 +840,17 @@ impl ScalarUDFImpl for Timestamp {
         let values: Vec<Option<i64>> = match args.as_slice() {
             [arg] => {
                 let val_acc = StringArgAccessor::try_from_columnar(arg, rows)?;
-                let parse_opts = UnformattedParseOpts {
-                    is_ltz: self.is_ltz,
-                    current_date_days: self.current_date_days,
-                    now_utc_micros: now_us,
-                    allow_special: all_scalars && !self.structured_mode,
-                    structured_mode: self.structured_mode,
-                };
                 (0..val_acc.len())
                     .map(|i| match val_acc.value_at(i) {
                         None => Ok(None),
-                        Some(s) => match parse_unformatted_with_mode(
+                        Some(s) => match parse_unformatted_string_to_unit(
                             s,
+                            self.is_ltz,
                             &spark_tz,
                             self.target_unit,
-                            parse_opts,
+                            self.current_date_days,
+                            now_us,
+                            all_scalars,
                         ) {
                             Ok(v) => Ok(Some(v)),
                             Err(_) if safe => Ok(None),
@@ -930,7 +880,7 @@ impl ScalarUDFImpl for Timestamp {
                             if self.is_ltz {
                                 parsed.to_utc_ticks(self.target_unit, &spark_tz)
                             } else {
-                                parsed.to_ntz_ticks(self.target_unit, !self.structured_mode)
+                                parsed.to_ntz_ticks(self.target_unit, true)
                             }
                         });
                         match res {
@@ -945,7 +895,7 @@ impl ScalarUDFImpl for Timestamp {
             }
             other => return Err(invalid_arg_count_exec_err(self.name(), (1, 2), other.len())),
         };
-        finish_columnar(
+        wrap_columnar_output(
             finish_option_ticks(values, self.target_unit, self.is_ltz),
             all_scalars,
         )

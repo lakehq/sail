@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray, MapArray, RunArray};
@@ -426,8 +426,27 @@ pub(crate) enum ParsedTemporalValue {
     },
 }
 
+/// Unwraps `Dictionary` / `RunEndEncoded` layers on `field`, merging any inner REE value metadata.
+pub(crate) fn unwrap_encoded_field(field: &Field) -> Field {
+    let mut current_dt = field.data_type();
+    let mut metadata: HashMap<String, String> = field.metadata().clone().into();
+    loop {
+        match current_dt {
+            DataType::Dictionary(_, value_type) => current_dt = value_type.as_ref(),
+            DataType::RunEndEncoded(_, values_field) => {
+                for (k, v) in values_field.metadata() {
+                    metadata.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                current_dt = values_field.data_type();
+            }
+            _ => break,
+        }
+    }
+    Field::new(field.name(), current_dt.clone(), field.is_nullable()).with_metadata(metadata)
+}
+
 #[inline]
-fn is_just_time_iso(value: &str) -> bool {
+pub(crate) fn is_just_time_iso(value: &str) -> bool {
     let bytes = value
         .trim_matches(|c: char| c <= ' ' || c == '\x7f')
         .as_bytes();

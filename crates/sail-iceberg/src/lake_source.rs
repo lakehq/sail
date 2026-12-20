@@ -975,15 +975,6 @@ fn relabel_timestamps_as_utc(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Ex
     Ok(Arc::new(ProjectionExec::try_new(expressions, input)?))
 }
 
-fn unwrap_timestamp_type(dt: &DataType) -> Option<(datafusion::arrow::datatypes::TimeUnit, bool)> {
-    match dt {
-        DataType::Timestamp(unit, tz) => Some((*unit, tz.is_some())),
-        DataType::Dictionary(_, value) => unwrap_timestamp_type(value),
-        DataType::RunEndEncoded(_, values) => unwrap_timestamp_type(values.data_type()),
-        _ => None,
-    }
-}
-
 /// Computes the Spark store-assignment target type (`Cast.canANSIStoreAssign`, SPARK-57303)
 /// when `input` and `target` differ only in equal-or-widening `TIMESTAMP <-> TIMESTAMP_NTZ`
 /// leaves (top-level or nested). Returns `None` when no timestamp timezone coercion is needed.
@@ -1095,10 +1086,10 @@ fn coerce_timestamp_write_input(
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion_common::ToDFSchema;
+    use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
     use sail_common_datafusion::session::time_zone::session_time_zone;
-    use sail_function::scalar::datetime::timestamp_cast::{
-        ContainerTemporalCast, cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
-    };
+    use sail_function::scalar::datetime::lower_cast::cast_timestamp_tz_and_unit;
+    use sail_function::scalar::datetime::timestamp_cast::ContainerTemporalCast;
 
     let Some(table) = table else {
         return Ok(input);
@@ -1128,35 +1119,21 @@ fn coerce_timestamp_write_input(
         .map(|(index, (field, target_dt))| {
             let expression: Arc<dyn PhysicalExpr> = if let Some(target_dt) = target_dt {
                 let col_expr = Expr::Column(datafusion_common::Column::from_name(field.name()));
-                let logical_expr = match (unwrap_timestamp_type(field.data_type()), &target_dt) {
-                    (Some((from_unit, true)), DataType::Timestamp(to_unit, None)) => {
-                        let converted = cast_timestamp_ltz_to_ntz(col_expr, &session_tz, false);
-                        if from_unit == *to_unit {
-                            converted
-                        } else {
-                            datafusion_expr::cast(converted, target_dt)
-                        }
-                    }
-                    (Some((from_unit, false)), DataType::Timestamp(to_unit, Some(_))) => {
-                        let converted = cast_timestamp_ntz_to_ltz(col_expr, &session_tz, false);
-                        if from_unit == *to_unit {
-                            converted
-                        } else {
-                            datafusion_expr::cast(converted, target_dt)
-                        }
-                    }
-                    _ => {
-                        let target_field =
-                            Arc::new(field.as_ref().clone().with_data_type(target_dt));
-                        datafusion_expr::ScalarUDF::from(ContainerTemporalCast::new(
-                            target_field,
-                            Some(Arc::clone(&session_tz)),
-                            ansi_mode,
-                            false,
-                            false,
-                        ))
-                        .call(vec![col_expr])
-                    }
+                let logical_expr = if matches!(
+                    unwrap_dictionary_and_ree(field.data_type()),
+                    DataType::Timestamp(_, _)
+                ) && matches!(target_dt, DataType::Timestamp(_, _))
+                {
+                    cast_timestamp_tz_and_unit(col_expr, field.data_type(), &target_dt, &session_tz)
+                } else {
+                    let target_field = Arc::new(field.as_ref().clone().with_data_type(target_dt));
+                    datafusion_expr::ScalarUDF::from(ContainerTemporalCast::new(
+                        target_field,
+                        Some(Arc::clone(&session_tz)),
+                        ansi_mode,
+                        false,
+                    ))
+                    .call(vec![col_expr])
                 };
                 ctx.create_physical_expr(logical_expr, &df_schema)?
             } else {

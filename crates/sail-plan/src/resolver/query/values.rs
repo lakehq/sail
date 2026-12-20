@@ -280,7 +280,7 @@ impl PlanResolver<'_> {
                 continue;
             };
             let common = col_types.iter().skip(1).try_fold(first_dt, |acc, next| {
-                set_operation_coercion(&acc, next, self.config.ansi_mode, "UTC")
+                set_operation_coercion(&acc, next, self.config.ansi_mode)
             });
             if let Some(target_type) = common {
                 for (row, src_dt) in values.iter_mut().zip(col_types.iter()) {

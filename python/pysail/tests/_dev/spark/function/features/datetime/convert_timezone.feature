@@ -76,6 +76,27 @@ Feature: convert_timezone
 
   Rule: Null propagation
 
+    Scenario: a direct NULL zone short-circuits runtime division by zero under ANSI mode
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          convert_timezone(
+            CAST(NULL AS STRING),
+            'UTC',
+            CASE WHEN 1 / d > 0 THEN TIMESTAMP_NTZ '2024-01-01 00:00:00' END
+          ) AS null_src,
+          convert_timezone(
+            'UTC',
+            CAST(NULL AS STRING),
+            CASE WHEN 1 / d > 0 THEN TIMESTAMP_NTZ '2024-01-01 00:00:00' END
+          ) AS null_tgt
+        FROM VALUES (0) AS t(d)
+        """
+      Then query result
+        | null_src | null_tgt |
+        | NULL     | NULL     |
+
     @sail-only
     Scenario: a direct NULL suppresses a Python UDF before extraction
       Given scalar Python UDF fail_string raises direct-null-target-evaluated

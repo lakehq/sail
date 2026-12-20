@@ -6,7 +6,7 @@ Feature: window_time() event-time extraction function
 
     # Spark treats `window_time(window)` in the SELECT list as a non-aggregating expression over
     # columns absent from GROUP BY and rejects it with MISSING_AGGREGATION. Sail resolves it
-    # against the grouping output and computes the value as an intentional superset (D11).
+    # against the grouping output and computes the value as an intentional superset.
     @sail-only
     Scenario: window_time over a tumbling window
       When query

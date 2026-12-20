@@ -95,7 +95,7 @@ Feature: Date functions read TIMESTAMP values in the session time zone
       | 2020-10-25 02:30:00 | {2020-10-25 02:30:00} | 1603589400000000 | timestamp | 2020-10-25 02:30:00 | 1603589400000000 | {"t":"2020-10-25 02:30:00+01:00"} |
 
   @sail-only
-  Scenario: Two-argument to_timestamp_ntz on a typed instant preserves session wall-clock time during a daylight-saving overlap (D8)
+  Scenario: Two-argument to_timestamp_ntz on a typed instant preserves session wall-clock time during a daylight-saving overlap
     Given config spark.sql.session.timeZone = Europe/Amsterdam
     When query
       """
@@ -169,7 +169,7 @@ Feature: Date functions read TIMESTAMP values in the session time zone
       | 2019-12-31 | 0            |
 
   @sail-only
-  Scenario: Two-argument conversions of typed DATE and TIMESTAMP_NTZ inputs preserve uncorrupted wall-clock values (D8)
+  Scenario: Two-argument conversions of typed DATE and TIMESTAMP_NTZ inputs preserve uncorrupted wall-clock values
     Given config spark.sql.session.timeZone = Europe/Amsterdam
     When query
       """

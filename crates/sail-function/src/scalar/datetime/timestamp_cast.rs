@@ -3,13 +3,14 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, FixedSizeListArray, new_empty_array, new_null_array,
+    Array, ArrayRef, AsArray, BooleanArray, FixedSizeListArray, IntervalYearMonthArray,
+    PrimitiveArray, new_empty_array, new_null_array,
 };
 use arrow::buffer::{NullBuffer, ScalarBuffer};
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
-    DataType, Date32Type, Date64Type, Field, FieldRef, Float64Type, Int64Type, IntervalUnit,
-    TimeUnit,
+    DataType, Date32Type, Date64Type, Field, FieldRef, Fields, Float64Type, Int32Type, Int64Type,
+    IntervalUnit, TimeUnit, UnionFields,
 };
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
@@ -27,14 +28,18 @@ use sail_common::datetime::calendar::{
     unit_scale_factor,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
+use sail_common::spec::{
+    DayTimeIntervalField, SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata,
+    YearMonthIntervalField,
+};
 use sail_common_datafusion::array::placeholder::placeholder_array;
 use sail_common_datafusion::array::transform::{
     MapArrayOptions, cast_with_options_euclid, map_arrow_array_with_nulls, relabel_array,
 };
-use sail_common_datafusion::data_type::unpacked_values_nullable;
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::metadata::field_spark_interval_metadata_raw;
 use sail_common_datafusion::session::time_zone::{
-    effective_query_start_utc_micros, session_spark_time_zone, session_time_zone,
+    effective_query_start_utc_micros, session_time_zone,
 };
 use sail_common_datafusion::uuid::{UuidCast, is_uuid_field};
 use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_field};
@@ -52,11 +57,14 @@ use crate::scalar::datetime::time::{Time, time_precision_for_data_type};
 use crate::scalar::datetime::timestamp::{NumericTimestampMode, Timestamp};
 use crate::scalar::datetime::timestamp_numeric::{TimeToNumeric, TimestampToNumeric};
 use crate::scalar::datetime::utils::common::{
-    finish_timestamp_array, is_valid_spark_timezone_const, make_timestamp_scalar,
+    finish_timestamp_array, make_timestamp_scalar, resolve_optional_spark_tz,
     unpack_array_if_encoded, with_time_array, with_timestamp_array, with_timestamp_unit,
+    wrap_columnar_output,
 };
 use crate::scalar::variant::cast_to_variant::CastToVariant;
 use crate::scalar::variant::variant_get::VariantGet;
+
+const SOURCE_INTERVAL_META_KEY: &str = "sail:__source_interval_metadata";
 
 pub fn time_unit_to_proto_tag(unit: TimeUnit) -> u32 {
     match unit {
@@ -106,23 +114,16 @@ pub(crate) fn cast_time_array_to_timestamp(
     array: &ArrayRef,
     target_unit: TimeUnit,
     is_ltz: bool,
-    precision: Option<u8>,
     tz: SparkTimeZone,
     days: i32,
     is_try: bool,
 ) -> Result<ArrayRef> {
-    let trunc_ns = precision.map_or(1_i128, |p| 10_i128.pow(u32::from(9 - p.min(9))));
     let day_micros = i128::from(days) * i128::from(MICROS_PER_DAY);
     let out_tz = is_ltz.then(|| Arc::from("UTC"));
     with_time_array!(array, |_T, arr, unit| {
         let scale_to_ns = i128::from(NANOS_PER_SECOND / ticks_per_second(unit));
         let convert = |raw: i128| -> Option<i64> {
-            let raw_ns = raw.checked_mul(scale_to_ns)?;
-            let ns = if trunc_ns > 1 {
-                raw_ns.div_euclid(trunc_ns) * trunc_ns
-            } else {
-                raw_ns
-            };
+            let ns = raw.checked_mul(scale_to_ns)?;
             let local_us = day_micros + ns.div_euclid(1_000);
             let sub_ns = ns.rem_euclid(1_000);
             let base_us = if is_ltz {
@@ -245,14 +246,7 @@ impl ScalarUDFImpl for TimestampUnitDownscale {
                 ));
             }
         };
-        if is_scalar {
-            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-                out_arr.as_ref(),
-                0,
-            )?))
-        } else {
-            Ok(ColumnarValue::Array(out_arr))
-        }
+        wrap_columnar_output(out_arr, is_scalar)
     }
 
     fn output_ordering(&self, input: &[ExprProperties]) -> Result<SortProperties> {
@@ -310,7 +304,6 @@ pub struct ContainerTemporalCast {
     parsed_tz: Option<SparkTimeZone>,
     ansi_mode: bool,
     is_try: bool,
-    null_on_overflow: bool,
     current_date_days: Option<i32>,
     signature: Signature,
 }
@@ -321,7 +314,6 @@ impl ContainerTemporalCast {
         timezone: Option<Arc<str>>,
         ansi_mode: bool,
         is_try: bool,
-        null_on_overflow: bool,
     ) -> Self {
         let parsed_tz = timezone
             .as_deref()
@@ -332,7 +324,6 @@ impl ContainerTemporalCast {
             parsed_tz,
             ansi_mode,
             is_try,
-            null_on_overflow,
             current_date_days: None,
             signature: Signature::any(1, Volatility::Stable),
         }
@@ -348,33 +339,17 @@ impl ContainerTemporalCast {
     pub fn timezone(&self) -> Option<&str> {
         self.timezone.as_deref()
     }
-    pub fn timezone_arc(&self) -> Option<&Arc<str>> {
-        self.timezone.as_ref()
-    }
     pub fn ansi_mode(&self) -> bool {
         self.ansi_mode
     }
     pub fn is_try(&self) -> bool {
         self.is_try
     }
-    pub fn null_on_overflow(&self) -> bool {
-        self.null_on_overflow
-    }
     pub fn current_date_days(&self) -> Option<i32> {
         self.current_date_days
     }
     pub fn null_on_error(&self) -> bool {
         self.is_try || !self.ansi_mode
-    }
-
-    fn resolve_spark_tz(&self, config: &ConfigOptions) -> Result<SparkTimeZone> {
-        if let Some(tz) = self.parsed_tz {
-            return Ok(tz);
-        }
-        match self.timezone.as_deref() {
-            Some(raw) => is_valid_spark_timezone_const(raw),
-            None => Ok(session_spark_time_zone(config)),
-        }
     }
 
     fn resolve_timezone_arc(&self, config: &ConfigOptions) -> Arc<str> {
@@ -422,7 +397,11 @@ impl ScalarUDFImpl for ContainerTemporalCast {
         if self.current_date_days.is_none()
             && let [arg] = args.as_slice()
         {
-            let spark_tz = self.resolve_spark_tz(info.config_options())?;
+            let spark_tz = resolve_optional_spark_tz(
+                self.parsed_tz,
+                self.timezone.as_deref(),
+                info.config_options(),
+            )?;
             let now = info
                 .query_execution_start_time()
                 .map(|dt| dt.timestamp_micros())
@@ -432,7 +411,6 @@ impl ScalarUDFImpl for ContainerTemporalCast {
                 self.timezone.clone(),
                 self.ansi_mode,
                 self.is_try,
-                self.null_on_overflow,
             )
             .with_current_date_days(Some(spark_tz.current_date_days(now).unwrap_or(0)));
             return Ok(ExprSimplifyResult::Simplified(
@@ -455,7 +433,11 @@ impl ScalarUDFImpl for ContainerTemporalCast {
         let output = if array.is_empty() {
             new_empty_array(self.target.data_type())
         } else {
-            let spark_tz = self.resolve_spark_tz(&args.config_options)?;
+            let spark_tz = resolve_optional_spark_tz(
+                self.parsed_tz,
+                self.timezone.as_deref(),
+                &args.config_options,
+            )?;
             let current_date_days = self.current_date_days.unwrap_or_else(|| {
                 spark_tz
                     .current_date_days(effective_query_start_utc_micros(&args.config_options, None))
@@ -466,7 +448,6 @@ impl ScalarUDFImpl for ContainerTemporalCast {
                 spark_tz,
                 ansi_mode: self.ansi_mode,
                 is_try: self.is_try,
-                null_on_overflow: self.null_on_overflow,
                 current_date_days,
                 config_options: Arc::clone(&args.config_options),
             };
@@ -478,16 +459,17 @@ impl ScalarUDFImpl for ContainerTemporalCast {
                 mask_inactive_slots: true,
                 mask_same_type: false,
             };
-            run_container_cast(&array, &self.target, None, &map_opts, &ctx)?
+            if let Some(source_field) = args.arg_fields.first()
+                && let Some(annotated_target) =
+                    attach_source_interval_metadata(source_field, &self.target)
+            {
+                let raw = run_container_cast(&array, &annotated_target, None, &map_opts, &ctx)?;
+                relabel_array(&raw, self.target.data_type())?
+            } else {
+                run_container_cast(&array, &self.target, None, &map_opts, &ctx)?
+            }
         };
-        if is_scalar {
-            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-                output.as_ref(),
-                0,
-            )?))
-        } else {
-            Ok(ColumnarValue::Array(output))
-        }
+        wrap_columnar_output(output, is_scalar)
     }
 }
 
@@ -496,7 +478,6 @@ struct ContainerCastContext {
     spark_tz: SparkTimeZone,
     ansi_mode: bool,
     is_try: bool,
-    null_on_overflow: bool,
     current_date_days: i32,
     config_options: Arc<ConfigOptions>,
 }
@@ -552,14 +533,132 @@ fn is_container_or_encoding(dt: &DataType) -> bool {
     )
 }
 
-fn is_decimal_data_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Decimal32(..)
-            | DataType::Decimal64(..)
-            | DataType::Decimal128(..)
-            | DataType::Decimal256(..)
-    )
+fn attach_meta_to_leaf(target: &Field, raw_meta: &str) -> Field {
+    match target.data_type() {
+        DataType::RunEndEncoded(re, dv) => {
+            let inner = attach_meta_to_leaf(dv, raw_meta);
+            target
+                .clone()
+                .with_data_type(DataType::RunEndEncoded(Arc::clone(re), Arc::new(inner)))
+        }
+        _ => {
+            let mut meta = target.metadata().clone();
+            meta.insert(SOURCE_INTERVAL_META_KEY.to_string(), raw_meta.to_string());
+            target.clone().with_metadata(meta)
+        }
+    }
+}
+
+/// Propagates `SAIL_SPARK_INTERVAL_METADATA_KEY` from source `Duration` / `Interval(YearMonth)`
+/// fields onto corresponding numeric target leaves using a temporary private key (stripped via
+/// zero-copy `relabel_array` after casting). Returns `None` when no source qualifier applies.
+fn attach_source_interval_metadata(source: &Field, target: &Field) -> Option<Field> {
+    let src_leaf = unwrap_dictionary_and_ree(source.data_type());
+    let tgt_leaf = unwrap_dictionary_and_ree(target.data_type());
+    if matches!(
+        src_leaf,
+        DataType::Duration(_) | DataType::Interval(IntervalUnit::YearMonth)
+    ) && tgt_leaf.is_numeric()
+    {
+        let raw = field_spark_interval_metadata_raw(source)?;
+        return Some(attach_meta_to_leaf(target, raw));
+    }
+    if let DataType::Dictionary(_, sv) = source.data_type() {
+        let synthetic = Field::new(source.name(), sv.as_ref().clone(), source.is_nullable())
+            .with_metadata(source.metadata().clone());
+        return attach_source_interval_metadata(&synthetic, target);
+    }
+    if let DataType::RunEndEncoded(_, sv) = source.data_type() {
+        return attach_source_interval_metadata(sv, target);
+    }
+    if let DataType::Dictionary(dk, tv) = target.data_type() {
+        let inner_tgt = Field::new(target.name(), tv.as_ref().clone(), target.is_nullable())
+            .with_metadata(target.metadata().clone());
+        let updated = attach_source_interval_metadata(source, &inner_tgt)?;
+        return Some(
+            target
+                .clone()
+                .with_data_type(DataType::Dictionary(
+                    dk.clone(),
+                    Box::new(updated.data_type().clone()),
+                ))
+                .with_metadata(updated.metadata().clone()),
+        );
+    }
+    if let DataType::RunEndEncoded(re, tv) = target.data_type() {
+        let updated = attach_source_interval_metadata(source, tv)?;
+        return Some(
+            target
+                .clone()
+                .with_data_type(DataType::RunEndEncoded(Arc::clone(re), Arc::new(updated))),
+        );
+    }
+    match (source.data_type(), target.data_type()) {
+        (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => {
+            let mut changed = false;
+            let fields: Vec<FieldRef> = sf
+                .iter()
+                .zip(tf.iter())
+                .map(|(s, t)| match attach_source_interval_metadata(s, t) {
+                    Some(u) => {
+                        changed = true;
+                        Arc::new(u)
+                    }
+                    None => Arc::clone(t),
+                })
+                .collect();
+            changed.then(|| {
+                target
+                    .clone()
+                    .with_data_type(DataType::Struct(Fields::from(fields)))
+            })
+        }
+        (s_dt, t_dt) if list_item_field(s_dt).is_some() && list_item_field(t_dt).is_some() => {
+            let (Some(sf), Some(tf)) = (list_item_field(s_dt), list_item_field(t_dt)) else {
+                return None;
+            };
+            let updated = Arc::new(attach_source_interval_metadata(sf, tf)?);
+            let new_dt = match t_dt {
+                DataType::List(_) => DataType::List(updated),
+                DataType::LargeList(_) => DataType::LargeList(updated),
+                DataType::FixedSizeList(_, n) => DataType::FixedSizeList(updated, *n),
+                DataType::ListView(_) => DataType::ListView(updated),
+                DataType::LargeListView(_) => DataType::LargeListView(updated),
+                _ => return None,
+            };
+            Some(target.clone().with_data_type(new_dt))
+        }
+        (DataType::Map(se, _), DataType::Map(te, sorted)) => {
+            let updated = Arc::new(attach_source_interval_metadata(se, te)?);
+            Some(
+                target
+                    .clone()
+                    .with_data_type(DataType::Map(updated, *sorted)),
+            )
+        }
+        (DataType::Union(sf, sm), DataType::Union(tf, tm)) if sm == tm && sf.len() == tf.len() => {
+            let mut changed = false;
+            let entries: Vec<(i8, FieldRef)> = sf
+                .iter()
+                .zip(tf.iter())
+                .map(
+                    |((_, s), (tid, t))| match attach_source_interval_metadata(s, t) {
+                        Some(u) => {
+                            changed = true;
+                            (tid, Arc::new(u))
+                        }
+                        None => (tid, Arc::clone(t)),
+                    },
+                )
+                .collect();
+            changed.then(|| {
+                target
+                    .clone()
+                    .with_data_type(DataType::Union(UnionFields::from_iter(entries), *tm))
+            })
+        }
+        _ => None,
+    }
 }
 
 fn list_item_field(dt: &DataType) -> Option<&FieldRef> {
@@ -879,13 +978,53 @@ fn convert_to_string_leaf(
     }
 }
 
-fn target_field_interval_qualifier(field: &Field) -> Result<Option<SparkIntervalMetadata>> {
+fn field_interval_qualifier(field: &Field, key: &str) -> Result<Option<SparkIntervalMetadata>> {
     field
         .metadata()
-        .get(SAIL_SPARK_INTERVAL_METADATA_KEY)
+        .get(key)
         .map(|s| SparkIntervalMetadata::from_json(s))
         .transpose()
         .map_err(|e| exec_datafusion_err!("{e}"))
+}
+
+fn target_field_interval_qualifier(field: &Field) -> Result<Option<SparkIntervalMetadata>> {
+    field_interval_qualifier(field, SAIL_SPARK_INTERVAL_METADATA_KEY)
+}
+
+fn source_field_interval_qualifier(field: &Field) -> Result<Option<SparkIntervalMetadata>> {
+    field_interval_qualifier(field, SOURCE_INTERVAL_META_KEY)
+}
+
+fn day_time_end_field_multiplier(unit: TimeUnit, qualifier: Option<SparkIntervalMetadata>) -> i64 {
+    let base = ticks_per_second(unit);
+    match qualifier {
+        Some(SparkIntervalMetadata::DayTime { end_field, .. }) => match end_field {
+            DayTimeIntervalField::Day => base * 86_400,
+            DayTimeIntervalField::Hour => base * 3_600,
+            DayTimeIntervalField::Minute => base * 60,
+            DayTimeIntervalField::Second => base,
+        },
+        _ => base,
+    }
+}
+
+fn cast_leaf_with_error_class(
+    array: &ArrayRef,
+    tgt_dt: &DataType,
+    opts: &CastOptions<'_>,
+) -> Result<ArrayRef> {
+    cast_with_options_euclid(array, tgt_dt, opts).map_err(|e| {
+        if !opts.safe
+            && array.data_type().is_string()
+            && (tgt_dt.is_numeric() || matches!(tgt_dt, DataType::Boolean))
+        {
+            exec_datafusion_err!("[CAST_INVALID_INPUT] {e}")
+        } else if !opts.safe && array.data_type().is_numeric() && tgt_dt.is_numeric() {
+            exec_datafusion_err!("[CAST_OVERFLOW] {e}")
+        } else {
+            e
+        }
+    })
 }
 
 fn convert_leaf(
@@ -920,7 +1059,7 @@ fn convert_leaf(
                     Some(Arc::clone(&ctx.timezone_arc)),
                     ctx.ansi_mode,
                     false,
-                    ctx.null_on_overflow,
+                    ctx.is_try,
                 ),
                 array,
             ),
@@ -942,7 +1081,7 @@ fn convert_leaf(
         DataType::Timestamp(target_unit, target_tz) => {
             let is_ltz = target_tz.is_some();
             let out = if matches!(src_dt, DataType::Boolean) {
-                if !is_ltz || ctx.ansi_mode {
+                if !is_ltz || ctx.ansi_mode || ctx.is_try {
                     return cast_mismatch(src_dt, tgt_dt);
                 }
                 let b = array
@@ -968,13 +1107,11 @@ fn convert_leaf(
                     array,
                     *target_unit,
                     is_ltz,
-                    None,
                     ctx.spark_tz,
                     ctx.current_date_days,
                     ctx.is_try,
                 )?
             } else {
-                let is_num = src_dt.is_numeric() || is_decimal_data_type(src_dt);
                 if !matches!(
                     src_dt,
                     DataType::Date32
@@ -983,7 +1120,7 @@ fn convert_leaf(
                         | DataType::Utf8
                         | DataType::LargeUtf8
                         | DataType::Utf8View
-                ) && !(is_num && is_ltz)
+                ) && !(src_dt.is_numeric() && is_ltz)
                 {
                     return cast_mismatch(src_dt, tgt_dt);
                 }
@@ -1004,7 +1141,7 @@ fn convert_leaf(
                     .with_target_unit(*target_unit)
                     .with_current_date_days(Some(ctx.current_date_days))
                     .with_numeric_mode(mode)
-                    .with_null_on_overflow(ctx.null_on_overflow),
+                    .with_null_on_overflow(ctx.is_try),
                     array,
                 )?
             };
@@ -1041,6 +1178,40 @@ fn convert_leaf(
             YearMonthInterval::new(target_field_interval_qualifier(target_field)?, ctx.is_try),
             array,
         ),
+        DataType::Interval(IntervalUnit::YearMonth) if src_dt.is_integer() => {
+            let months = cast_leaf_with_error_class(array, &DataType::Int32, &opts)?;
+            let p = months
+                .as_primitive_opt::<Int32Type>()
+                .ok_or_else(|| exec_datafusion_err!("expected Int32Array"))?;
+            let mul = if matches!(
+                target_field_interval_qualifier(target_field)?,
+                Some(SparkIntervalMetadata::YearMonth {
+                    end_field: YearMonthIntervalField::Year,
+                    ..
+                })
+            ) {
+                12_i32
+            } else {
+                1_i32
+            };
+            let scaled: PrimitiveArray<Int32Type> = if mul == 1 {
+                p.clone()
+            } else if opts.safe {
+                p.unary_opt::<_, Int32Type>(|v| v.checked_mul(mul))
+            } else {
+                p.try_unary::<_, Int32Type, _>(|v| {
+                    v.checked_mul(mul).ok_or_else(|| {
+                        exec_datafusion_err!(
+                            "[ARITHMETIC_OVERFLOW] overflow casting numeric to year-month interval"
+                        )
+                    })
+                })?
+            };
+            Ok(Arc::new(IntervalYearMonthArray::new(
+                scaled.values().clone(),
+                scaled.nulls().cloned(),
+            )))
+        }
         DataType::Duration(TimeUnit::Microsecond) if src_dt.is_string() => ctx.invoke(
             DayTimeInterval::new(target_field_interval_qualifier(target_field)?, ctx.is_try),
             array,
@@ -1053,8 +1224,11 @@ fn convert_leaf(
             array,
         ),
         DataType::Duration(unit) if src_dt.is_numeric() => {
-            let mul = ticks_per_second(*unit);
-            let scaled: ArrayRef = if src_dt.is_floating() {
+            let mul = day_time_end_field_multiplier(
+                *unit,
+                target_field_interval_qualifier(target_field)?,
+            );
+            let scaled: ArrayRef = if src_dt.is_floating() || src_dt.is_decimal() {
                 let f = cast_with_options(array.as_ref(), &DataType::Float64, &opts)?;
                 let p = f
                     .as_primitive_opt::<Float64Type>()
@@ -1084,7 +1258,7 @@ fn convert_leaf(
             Ok(cast_with_options(scaled.as_ref(), tgt_dt, &opts)?)
         }
         DataType::Boolean => match src_dt {
-            DataType::Timestamp(_, Some(_)) if !ctx.ansi_mode => {
+            DataType::Timestamp(_, Some(_)) if !ctx.ansi_mode && !ctx.is_try => {
                 with_timestamp_array!(array, |_T, prim| {
                     let out: BooleanArray = (0..prim.len())
                         .map(|i| prim.is_valid(i).then(|| prim.value(i) != 0))
@@ -1092,7 +1266,7 @@ fn convert_leaf(
                     Ok(Arc::new(out) as ArrayRef)
                 })
             }
-            DataType::Date32 | DataType::Date64 if !ctx.ansi_mode => {
+            DataType::Date32 | DataType::Date64 if !ctx.ansi_mode && !ctx.is_try => {
                 Ok(new_null_array(&DataType::Boolean, array.len()))
             }
             DataType::Timestamp(_, _)
@@ -1102,16 +1276,16 @@ fn convert_leaf(
             | DataType::Time64(_)
             | DataType::Duration(_)
             | DataType::Interval(_) => cast_mismatch(src_dt, tgt_dt),
-            _ => cast_with_options_euclid(array, tgt_dt, &opts),
+            _ => cast_leaf_with_error_class(array, tgt_dt, &opts),
         },
-        _ if tgt_dt.is_numeric() || is_decimal_data_type(tgt_dt) => match (src_dt, tgt_dt) {
+        _ if tgt_dt.is_numeric() => match (src_dt, tgt_dt) {
             (DataType::Timestamp(_, Some(_)), _) => ctx.invoke(
                 TimestampToNumeric::new(tgt_dt.clone(), ctx.ansi_mode, ctx.is_try),
                 array,
             ),
             (DataType::Timestamp(_, None), _) => cast_mismatch(src_dt, tgt_dt),
             (DataType::Time32(_) | DataType::Time64(_), _)
-                if tgt_dt.is_integer() || is_decimal_data_type(tgt_dt) =>
+                if tgt_dt.is_integer() || tgt_dt.is_decimal() =>
             {
                 ctx.invoke(
                     TimeToNumeric::new(tgt_dt.clone(), ctx.ansi_mode, ctx.is_try),
@@ -1120,19 +1294,38 @@ fn convert_leaf(
             }
             (DataType::Time32(_) | DataType::Time64(_), _) => cast_mismatch(src_dt, tgt_dt),
             (DataType::Duration(unit), _) => {
+                let div = day_time_end_field_multiplier(
+                    *unit,
+                    source_field_interval_qualifier(target_field)?,
+                );
                 let raw = cast_with_options(array.as_ref(), &DataType::Int64, &opts)?;
                 let p = raw
                     .as_primitive_opt::<Int64Type>()
                     .ok_or_else(|| exec_datafusion_err!("expected Int64Array"))?;
-                let secs: ArrayRef =
-                    Arc::new(p.unary::<_, Float64Type>(|v| {
-                        (v as f64) / (ticks_per_second(*unit) as f64)
-                    }));
-                Ok(cast_with_options(secs.as_ref(), tgt_dt, &opts)?)
+                let scaled: ArrayRef = if tgt_dt.is_integer() {
+                    Arc::new(p.unary::<_, Int64Type>(|v| v / div))
+                } else {
+                    Arc::new(p.unary::<_, Float64Type>(|v| (v as f64) / (div as f64)))
+                };
+                cast_leaf_with_error_class(&scaled, tgt_dt, &opts)
             }
             (DataType::Interval(IntervalUnit::YearMonth), _) if tgt_dt.is_integer() => {
                 let months = ctx.invoke(YearMonthIntervalMonths::new(), array)?;
-                Ok(cast_with_options(months.as_ref(), tgt_dt, &opts)?)
+                let scaled: ArrayRef = if matches!(
+                    source_field_interval_qualifier(target_field)?,
+                    Some(SparkIntervalMetadata::YearMonth {
+                        end_field: YearMonthIntervalField::Year,
+                        ..
+                    })
+                ) {
+                    let m = months
+                        .as_primitive_opt::<Int32Type>()
+                        .ok_or_else(|| exec_datafusion_err!("expected Int32Array"))?;
+                    Arc::new(m.unary::<_, Int32Type>(|v| v / 12))
+                } else {
+                    months
+                };
+                cast_leaf_with_error_class(&scaled, tgt_dt, &opts)
             }
             (
                 DataType::Float16 | DataType::Float32 | DataType::Float64,
@@ -1150,7 +1343,7 @@ fn convert_leaf(
             {
                 ctx.invoke(CastStringToInt32::new(), array)
             }
-            _ => cast_with_options_euclid(array, tgt_dt, &opts),
+            _ => cast_leaf_with_error_class(array, tgt_dt, &opts),
         },
         _ => cast_with_options_euclid(array, tgt_dt, &opts),
     }

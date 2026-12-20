@@ -3,15 +3,14 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, Int64Array, PrimitiveArray, PrimitiveBuilder, new_empty_array,
-    new_null_array,
+    Array, ArrayRef, AsArray, PrimitiveArray, PrimitiveBuilder, new_empty_array, new_null_array,
 };
-use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
     DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
     DurationSecondType, Field, FieldRef, Int64Type, IntervalDayTimeType, IntervalMonthDayNanoType,
     IntervalUnit, IntervalYearMonthType, TimeUnit,
 };
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
@@ -20,14 +19,13 @@ use sail_common::datetime::calendar::IntervalDelta;
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 
-use crate::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, finish_timestamp_array, is_empty_or_any_all_null,
-    is_valid_spark_timezone_const, scalar_str_ref, timestamp_ticks_and_nulls, to_primitive_array,
-    unpack_array_if_encoded,
+    StrMemo, StringArgAccessor, cast_arg_to_int64, finish_timestamp_array, int_arg_forces_nullable,
+    is_empty_or_any_all_null, resolve_optional_spark_tz, scalar_str_ref, timestamp_ticks_and_nulls,
+    unpack_array_if_encoded, wrap_columnar_output,
 };
 
-/// Spark's addition/subtraction of an interval (4-arg) or `timestampadd` unit+quantity (5-arg)
+/// Spark's addition/subtraction of an interval (3-arg) or `timestampadd` unit+quantity (4-arg)
 /// to/from `TIMESTAMP_LTZ` / `TIMESTAMP_NTZ` across all 4 Arrow `TimeUnit`s.
 ///
 /// Captures view-pinned `ansi_mode` and pre-parsed `SparkTimeZone` at construction time.
@@ -85,28 +83,12 @@ impl TimestampAddInterval {
     pub fn timezone(&self) -> Option<&str> {
         self.timezone.as_deref()
     }
-    pub fn timezone_arc(&self) -> Option<&Arc<str>> {
-        self.timezone.as_ref()
-    }
 
-    fn resolve_tz(&self, zone_col: &ColumnarValue, is_ltz: bool) -> Result<SparkTimeZone> {
+    fn resolve_tz(&self, is_ltz: bool, config: &ConfigOptions) -> Result<SparkTimeZone> {
         if !is_ltz {
             return Ok(SparkTimeZone::FixedOffset(0));
         }
-        if let Some(tz) = self.parsed_tz {
-            return Ok(tz);
-        }
-        if let Some(raw) = self.timezone.as_deref() {
-            return is_valid_spark_timezone_const(raw);
-        }
-        match zone_col {
-            ColumnarValue::Scalar(sv) => {
-                is_valid_spark_timezone_const(scalar_str_ref(sv)?.ok_or_else(|| {
-                    exec_datafusion_err!("null time zone for `spark_timestamp_add_interval`")
-                })?)
-            }
-            other => exec_err!("invalid time zone for `spark_timestamp_add_interval`: {other:?}"),
-        }
+        resolve_optional_spark_tz(self.parsed_tz, self.timezone.as_deref(), config)
     }
 }
 
@@ -207,62 +189,6 @@ impl AddUnit {
             )),
         }
     }
-}
-
-fn cast_arg_to_int64(col: &ColumnarValue, ansi_mode: bool, rows: usize) -> Result<Int64Array> {
-    if unwrap_dictionary_and_ree(&col.data_type()).is_string() {
-        let acc = StringArgAccessor::try_from_columnar(col, rows)?;
-        let mut b = PrimitiveBuilder::<Int64Type>::with_capacity(rows);
-        for i in 0..rows {
-            let Some(s) = acc.value_at(i) else {
-                b.append_null();
-                continue;
-            };
-            if ansi_mode {
-                let v = s
-                    .trim_matches(|c: char| c <= ' ' || c == '\x7f')
-                    .parse::<i64>()
-                    .map_err(|_| {
-                        exec_datafusion_err!(
-                            "[CAST_INVALID_INPUT] The value '{s}' of the type \"STRING\" cannot be cast to \"BIGINT\" because it is malformed."
-                        )
-                    })?;
-                b.append_value(v);
-            } else {
-                b.append_option(parse_spark_legacy_string_to_i64(s));
-            }
-        }
-        return Ok(b.finish());
-    }
-    let unpacked = unpack_array_if_encoded(&col.to_array(rows)?)?;
-    if unpacked.data_type() == &DataType::Null {
-        return Ok(Int64Array::new_null(rows));
-    }
-    if !unpacked.data_type().is_numeric() {
-        return exec_err!(
-            "Unsupported BIGINT parameter type: {}",
-            unpacked.data_type()
-        );
-    }
-    let casted = cast_with_options(
-        unpacked.as_ref(),
-        &DataType::Int64,
-        &CastOptions {
-            safe: !ansi_mode,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| {
-        if matches!(unpacked.data_type(), DataType::UInt64) {
-            exec_datafusion_err!("[CAST_OVERFLOW] Cannot cast UINT64 to BIGINT: {e}")
-        } else {
-            exec_datafusion_err!(
-                "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION] Cannot cast {} to BIGINT: {e}",
-                unpacked.data_type()
-            )
-        }
-    })?;
-    to_primitive_array::<Int64Type>(&casted, "quantity", "spark_timestamp_add_interval")
 }
 
 fn canonical_ts_type(dt: &DataType) -> Result<(TimeUnit, Option<Arc<str>>)> {
@@ -408,14 +334,7 @@ impl AddEvalCtx {
     ) -> Result<ColumnarValue> {
         let (_, values, nulls) = builder.finish().into_parts();
         let arr = finish_timestamp_array(values, nulls, self.unit, self.out_tz.clone());
-        if all_scalars {
-            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-                arr.as_ref(),
-                0,
-            )?))
-        } else {
-            Ok(ColumnarValue::Array(arr))
-        }
+        wrap_columnar_output(arr, all_scalars)
     }
 
     fn short_circuit(
@@ -553,8 +472,12 @@ impl AddEvalCtx {
         let ts_arr =
             unpack_array_if_encoded(&ts_col.to_array(if ts_scalar { 1 } else { rows })?)?;
         let (ts_vals, ts_nulls, _) = timestamp_ticks_and_nulls(&ts_arr)?;
-        let qty_arr =
-            cast_arg_to_int64(qty_col, self.ansi_mode, if qty_scalar { 1 } else { rows })?;
+        let qty_arr = cast_arg_to_int64(
+            qty_col,
+            self.ansi_mode,
+            if qty_scalar { 1 } else { rows },
+            "spark_timestamp_add_interval",
+        )?;
         if qty_scalar && qty_arr.is_null(0) {
             return self.null_result(all_scalars, rows);
         }
@@ -654,25 +577,21 @@ impl ScalarUDFImpl for TimestampAddInterval {
         )
     }
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        if !matches!(args.arg_fields.len(), 4 | 5) {
+        if !matches!(args.arg_fields.len(), 3 | 4) {
             return exec_err!(
-                "`spark_timestamp_add_interval` requires 4 or 5 arguments, got {}",
+                "`spark_timestamp_add_interval` requires 3 or 4 arguments, got {}",
                 args.arg_fields.len()
             );
         }
         let Some(first) = args.arg_fields.first() else {
-            return exec_err!("`spark_timestamp_add_interval` requires 4 or 5 arguments, got 0");
+            return exec_err!("`spark_timestamp_add_interval` requires 3 or 4 arguments, got 0");
         };
         let (unit, out_tz) = canonical_ts_type(first.data_type())?;
-        let qty_nullable = args.arg_fields.len() == 5
-            && args.arg_fields.get(2).is_some_and(|f| {
-                let leaf = unwrap_dictionary_and_ree(f.data_type());
-                leaf.is_string()
-                    || matches!(
-                        leaf,
-                        DataType::Float16 | DataType::Float32 | DataType::Float64
-                    )
-            });
+        let qty_nullable = args.arg_fields.len() == 4
+            && args
+                .arg_fields
+                .get(2)
+                .is_some_and(|f| int_arg_forces_nullable(f));
         let nullable = self.null_on_error
             || qty_nullable
             || args.arg_fields.iter().any(|f| {
@@ -692,11 +611,11 @@ impl ScalarUDFImpl for TimestampAddInterval {
             other => exec_err!("invalid flag for `spark_timestamp_add_interval`: {other:?}"),
         };
         match args.args.as_slice() {
-            [ts, iv, zone, neg] => {
+            [ts, iv, neg] => {
                 let (unit, out_tz) = canonical_ts_type(&ts.data_type())?;
                 let ctx = AddEvalCtx {
                     unit,
-                    tz: self.resolve_tz(zone, out_tz.is_some())?,
+                    tz: self.resolve_tz(out_tz.is_some(), &args.config_options)?,
                     out_tz,
                     negate: parse_neg(neg)?,
                     null_on_error: self.null_on_error,
@@ -705,11 +624,11 @@ impl ScalarUDFImpl for TimestampAddInterval {
                 };
                 ctx.eval_interval(ts, iv)
             }
-            [ts, add_unit, qty, zone, neg] => {
+            [ts, add_unit, qty, neg] => {
                 let (unit, out_tz) = canonical_ts_type(&ts.data_type())?;
                 let ctx = AddEvalCtx {
                     unit,
-                    tz: self.resolve_tz(zone, out_tz.is_some())?,
+                    tz: self.resolve_tz(out_tz.is_some(), &args.config_options)?,
                     out_tz,
                     negate: parse_neg(neg)?,
                     null_on_error: self.null_on_error,
@@ -719,7 +638,7 @@ impl ScalarUDFImpl for TimestampAddInterval {
                 ctx.eval_timestampadd(ts, add_unit, qty)
             }
             other => exec_err!(
-                "`spark_timestamp_add_interval` requires 4 or 5 arguments, got {}",
+                "`spark_timestamp_add_interval` requires 3 or 4 arguments, got {}",
                 other.len()
             ),
         }

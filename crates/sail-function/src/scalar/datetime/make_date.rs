@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Int32Array, PrimitiveBuilder};
-use arrow::datatypes::{DataType, Date32Type, Decimal128Type, Field, FieldRef, Int32Type};
+use arrow::array::{Array, AsArray, Decimal128Array, PrimitiveBuilder};
+use arrow::datatypes::{DataType, Date32Type, Decimal128Type, Field, FieldRef};
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
@@ -12,10 +12,23 @@ use sail_common::datetime::calendar::days_from_civil;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 
 use crate::error::invalid_arg_count_exec_err;
-use crate::scalar::datetime::utils::common::unpack_array_if_encoded;
+use crate::scalar::datetime::utils::common::{
+    cast_arg_to_int32, int_arg_forces_nullable, strip_dict_and_ree, unpack_array_if_encoded,
+    wrap_columnar_output,
+};
 
-const MIN_SPARK_YEAR: i32 = -999_999_999;
-const MAX_SPARK_YEAR: i32 = 999_999_999;
+pub(crate) const MIN_SPARK_YEAR: i32 = -999_999_999;
+pub(crate) const MAX_SPARK_YEAR: i32 = 999_999_999;
+
+/// Preserves numeric and string inputs (stripping dictionary/REE encoding) so
+/// `return_field_from_args` observes Spark `Cast.forceNullable` before runtime `Int32` coercion.
+pub(crate) fn coerce_int32_arg_type(dt: &DataType) -> DataType {
+    match unwrap_dictionary_and_ree(dt) {
+        DataType::Null => DataType::Int32,
+        leaf if leaf.is_numeric() || leaf.is_string() => strip_dict_and_ree(dt),
+        _ => DataType::Int32,
+    }
+}
 
 /// Spark-compatible `make_date(year, month, day)`.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -60,7 +73,7 @@ impl ScalarUDFImpl for MakeDate {
                 arg_types.len(),
             ));
         }
-        Ok(vec![DataType::Int32; 3])
+        Ok(arg_types.iter().map(coerce_int32_arg_type).collect())
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
@@ -75,7 +88,7 @@ impl ScalarUDFImpl for MakeDate {
             || args
                 .arg_fields
                 .iter()
-                .any(|f| int32_arg_forces_nullable(f.as_ref()));
+                .any(|f| int_arg_forces_nullable(f.as_ref()));
         Ok(Arc::new(Field::new(
             self.name(),
             DataType::Date32,
@@ -98,9 +111,9 @@ impl ScalarUDFImpl for MakeDate {
 
         let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
         let eval_rows = if all_scalars { 1 } else { number_rows };
-        let years = to_int32_col(year_arg, eval_rows, self.name())?;
-        let months = to_int32_col(month_arg, eval_rows, self.name())?;
-        let days = to_int32_col(day_arg, eval_rows, self.name())?;
+        let years = cast_arg_to_int32(year_arg, self.ansi_mode, eval_rows, self.name())?;
+        let months = cast_arg_to_int32(month_arg, self.ansi_mode, eval_rows, self.name())?;
+        let days = cast_arg_to_int32(day_arg, self.ansi_mode, eval_rows, self.name())?;
 
         let mut builder = PrimitiveBuilder::<Date32Type>::with_capacity(eval_rows);
         for i in 0..eval_rows {
@@ -123,7 +136,7 @@ impl ScalarUDFImpl for MakeDate {
             };
             builder.append_value(days_i32);
         }
-        finish_columnar(Arc::new(builder.finish()), all_scalars)
+        wrap_columnar_output(Arc::new(builder.finish()), all_scalars)
     }
 }
 
@@ -164,40 +177,6 @@ fn make_date_days(year: i32, month: i32, day: i32, ansi_mode: bool) -> Result<Op
     }
 }
 
-pub(crate) fn finish_columnar(array: ArrayRef, all_scalars: bool) -> Result<ColumnarValue> {
-    if all_scalars {
-        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-            &array, 0,
-        )?))
-    } else {
-        Ok(ColumnarValue::Array(array))
-    }
-}
-
-pub(crate) fn to_int32_col(
-    col: &ColumnarValue,
-    number_rows: usize,
-    fn_name: &str,
-) -> Result<Int32Array> {
-    match col {
-        ColumnarValue::Scalar(ScalarValue::Int32(Some(v))) => {
-            Ok(Int32Array::from_value(*v, number_rows))
-        }
-        ColumnarValue::Scalar(s) if s.is_null() => Ok(Int32Array::new_null(number_rows)),
-        _ => {
-            let array = unpack_array_if_encoded(&col.to_array(number_rows)?)?;
-            match array.data_type() {
-                DataType::Null => Ok(Int32Array::new_null(number_rows)),
-                DataType::Int32 => array
-                    .as_primitive_opt::<Int32Type>()
-                    .cloned()
-                    .ok_or_else(|| exec_datafusion_err!("expected Int32 array for `{fn_name}`")),
-                other => exec_err!("expected Int32 argument for `{fn_name}`, got {other}"),
-            }
-        }
-    }
-}
-
 pub(crate) fn to_decimal128_sec_col(
     col: &ColumnarValue,
     precision: u8,
@@ -232,19 +211,6 @@ pub(crate) fn to_decimal128_sec_col(
             }
         }
     }
-}
-
-pub(crate) fn int32_arg_forces_nullable(field: &Field) -> bool {
-    let dt = field.data_type();
-    if field.is_nullable() || dt.is_null() || unpacked_values_nullable(dt) {
-        return true;
-    }
-    let leaf = unwrap_dictionary_and_ree(dt);
-    leaf.is_string()
-        || matches!(
-            leaf,
-            DataType::Float16 | DataType::Float32 | DataType::Float64
-        )
 }
 
 pub(crate) fn decimal_sec_arg_forces_nullable(field: &Field, target_precision: u8) -> bool {

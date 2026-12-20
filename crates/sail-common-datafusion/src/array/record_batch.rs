@@ -17,8 +17,7 @@ pub use crate::array::transform::time_unit_downscale_divisor;
 use crate::array::transform::{
     MapArrayOptions, can_relabel_zero_copy, cast_timestamp_relaxed_tz_euclid,
     downscale_temporal_euclid, map_arrow_array, relabel_array, relabel_array_timestamps,
-    relabel_data_type_timestamps, relabel_field_timestamps, relabel_record_batch_timestamps,
-    relabel_schema_timestamps,
+    relabel_field_timestamps, relabel_record_batch_timestamps, relabel_schema_timestamps,
 };
 
 fn utc_tz() -> &'static Arc<str> {
@@ -97,12 +96,6 @@ pub fn cast_record_batch_relaxed_tz(
     } else {
         Ok(RecordBatch::try_new(target.clone(), cols)?)
     }
-}
-
-/// Zero-copy recursive normalization of `DataType::Timestamp(unit, Some(_))` labels to
-/// `Some("UTC")` across all 10 Arrow container types.
-pub fn normalize_data_type_timestamps_to_utc(data_type: &DataType) -> DataType {
-    relabel_data_type_timestamps(data_type, utc_tz())
 }
 
 pub fn normalize_field_timestamps_to_utc(field: &FieldRef) -> FieldRef {

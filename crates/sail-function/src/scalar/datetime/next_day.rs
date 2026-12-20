@@ -2,10 +2,8 @@
 
 use std::sync::Arc;
 
-use arrow::array::{
-    Array, ArrayRef, AsArray, Date32Array, Date32Builder, Date64Array, new_null_array,
-};
-use arrow::datatypes::{DataType, Date32Type, Date64Type, Field, FieldRef};
+use arrow::array::{ArrayRef, Date32Array, Date32Builder, new_null_array};
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
 };
@@ -17,8 +15,8 @@ use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use crate::error::invalid_arg_count_exec_err;
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, scalar_str_ref, short_circuit_empty_or_null, strip_dict_and_ree,
-    unpack_array_if_encoded,
+    DateCol, StrMemo, StringArgAccessor, scalar_str_ref, short_circuit_empty_or_null,
+    strip_dict_and_ree, unpack_array_if_encoded, wrap_columnar_output,
 };
 
 /// Spark-compatible `next_day` expression across the full `±5.88M`-year `Date32` / `Date64` range.
@@ -44,40 +42,6 @@ impl NextDay {
 
     pub fn ansi_mode(&self) -> bool {
         self.ansi_mode
-    }
-}
-
-enum DateInput<'a> {
-    Null,
-    Date32(&'a Date32Array),
-    Date64(&'a Date64Array),
-}
-
-impl<'a> DateInput<'a> {
-    fn try_new(arr: &'a ArrayRef) -> Result<Self> {
-        match arr.data_type() {
-            DataType::Null => Ok(Self::Null),
-            DataType::Date32 => arr
-                .as_primitive_opt::<Date32Type>()
-                .map(Self::Date32)
-                .ok_or_else(|| exec_datafusion_err!("expected Date32 array")),
-            DataType::Date64 => arr
-                .as_primitive_opt::<Date64Type>()
-                .map(Self::Date64)
-                .ok_or_else(|| exec_datafusion_err!("expected Date64 array")),
-            other => exec_err!("Spark `next_day` function: first arg must be date, got {other:?}"),
-        }
-    }
-
-    #[inline]
-    fn days_at(&self, row: usize) -> Option<i64> {
-        match self {
-            Self::Null => None,
-            Self::Date32(a) => (row < a.len() && a.is_valid(row)).then(|| i64::from(a.value(row))),
-            Self::Date64(a) => {
-                (row < a.len() && a.is_valid(row)).then(|| a.value(row).div_euclid(MILLIS_PER_DAY))
-            }
-        }
     }
 }
 
@@ -120,7 +84,7 @@ impl ScalarUDFImpl for NextDay {
         let is_scalar_date = matches!(date_arg, ColumnarValue::Scalar(_));
         let date_rows = if is_scalar_date { 1 } else { number_rows };
         let date_arr = unpack_array_if_encoded(&date_arg.to_array(date_rows)?)?;
-        let dates = DateInput::try_new(&date_arr)?;
+        let dates = DateCol::from_array(&date_arr, "next_day")?;
         let rows = if both_scalar { 1 } else { number_rows };
 
         if let ColumnarValue::Scalar(dow_sv) = dow_arg {
@@ -143,28 +107,21 @@ impl ScalarUDFImpl for NextDay {
                     )))
                 };
             };
-            let built: ArrayRef = match dates {
-                DateInput::Null => new_null_array(&DataType::Date32, rows),
-                DateInput::Date32(a) => {
+            let built: ArrayRef = match &dates {
+                DateCol::Null => new_null_array(&DataType::Date32, rows),
+                DateCol::Date32(a) => {
                     let out: Date32Array =
                         a.try_unary(|d| spark_next_day_checked(i64::from(d), target_mon0))?;
                     Arc::new(out)
                 }
-                DateInput::Date64(a) => {
+                DateCol::Date64(a) => {
                     let out: Date32Array = a.try_unary(|ms| {
                         spark_next_day_checked(ms.div_euclid(MILLIS_PER_DAY), target_mon0)
                     })?;
                     Arc::new(out)
                 }
             };
-            return if both_scalar {
-                Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-                    built.as_ref(),
-                    0,
-                )?))
-            } else {
-                Ok(ColumnarValue::Array(built))
-            };
+            return wrap_columnar_output(built, both_scalar);
         }
 
         let dow_acc = StringArgAccessor::try_from_columnar(dow_arg, rows)?;

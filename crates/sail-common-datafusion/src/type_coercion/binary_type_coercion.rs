@@ -862,6 +862,7 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
             .or_else(|| string_coercion(lhs_type, rhs_type))
             .or_else(|| null_coercion(lhs_type, rhs_type))
             .or_else(|| string_numeric_coercion(lhs_type, rhs_type))
+            .or_else(|| string_temporal_coercion(lhs_type, rhs_type))
             .or_else(|| binary_coercion(lhs_type, rhs_type)),
     }
 }
@@ -970,6 +971,45 @@ pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<D
     type_union_coercion_inner(lhs_type, rhs_type, type_union_coercion)
 }
 
+/// Spark `TypeCoercion.findTightestCommonType` equivalent for binary array set operations:
+/// widens compatible numeric, datetime, string, binary, null, and nested container types
+/// without coercing strings with numeric or temporal types.
+pub fn tightest_common_type(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    if lhs_type.equals_datatype(rhs_type) {
+        return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
+    }
+    let is_datetime_or_interval = |dt: &DataType| {
+        matches!(
+            dt,
+            DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _)
+                | DataType::Interval(_)
+                | DataType::Duration(_)
+        )
+    };
+    let datetime_coercion = |l: &DataType, r: &DataType| {
+        if is_datetime_or_interval(l) && is_datetime_or_interval(r) {
+            temporal_coercion_nonstrict_timezone(l, r)
+        } else {
+            None
+        }
+    };
+    binary_numeric_coercion(lhs_type, rhs_type)
+        .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, tightest_common_type))
+        .or_else(|| ree_coercion(lhs_type, rhs_type, true, tightest_common_type))
+        .or_else(|| datetime_coercion(lhs_type, rhs_type))
+        .or_else(|| string_coercion(lhs_type, rhs_type))
+        .or_else(|| list_coercion(lhs_type, rhs_type, tightest_common_type))
+        .or_else(|| null_coercion(lhs_type, rhs_type))
+        .or_else(|| binary_coercion(lhs_type, rhs_type))
+        .or_else(|| struct_coercion(lhs_type, rhs_type, tightest_common_type))
+        .or_else(|| map_coercion(lhs_type, rhs_type, tightest_common_type))
+        .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
+}
+
 /// Spark set operations unify numeric/string pairs numerically in ANSI mode and
 /// keep timestamps in microseconds, including inside arrays and structs. LTZ/NTZ
 /// inputs must first be aligned using the session's timestamp cast semantics.
@@ -977,7 +1017,6 @@ pub fn set_operation_coercion(
     lhs_type: &DataType,
     rhs_type: &DataType,
     ansi_mode: bool,
-    _session_timezone: &str,
 ) -> Option<DataType> {
     use DataType::*;
 
@@ -1013,7 +1052,7 @@ pub fn set_operation_coercion(
             timezone.as_ref().map(|_| Arc::from("UTC")),
         )),
         _ => type_union_coercion_inner(lhs_type, rhs_type, |left, right| {
-            set_operation_coercion(left, right, ansi_mode, "UTC")
+            set_operation_coercion(left, right, ansi_mode)
         }),
     }
 }

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
-Feature: DateTimeFormatter pattern engine, to_char/to_varchar, parse functions, schema nullability, and D1/D2/D8/D10
-  Validates Milestone M4 DateTimeFormatter token rules ('y' proleptic vs 'y ... G' era,
+Feature: DateTimeFormatter pattern engine, to_char/to_varchar, parse functions, and schema nullability
+  Validates DateTimeFormatter token rules ('y' proleptic vs 'y ... G' era,
   SignStyle::ExceedsPad, 'yy' SignStyle::Never, 'DD' width bounds, 'K' 0..11 bounds,
-  'O' vs 'OOOO', bare 'a'/'h'/'K' defaults, 'z'/'zzzz'/'VV' formatting & parsing,
+  'O' vs 'OOOO', bare 'a'/'h'/'K' defaults, 'z'/'zzzz'/'VV' formatting and parsing,
   date_format(TIME), to_char/to_varchar, 1-arg vs 2-arg schema nullability, and
-  intentional Sail divergences D1, D2, D3, D5, D6, D8, and D10).
+  Sail-specific evaluation safeguards).
 
   Rule: Proleptic year 'y' vs Era 'y ... G', SignStyle::ExceedsPad, and strict parse token bounds
 
@@ -40,6 +40,26 @@ Feature: DateTimeFormatter pattern engine, to_char/to_varchar, parse functions, 
       Then query result
         | submin_offsets                         | parsed_oooo | parsed_pdt | parsed_vv  | bare_pm | bare_h12 |
         | GMT+5:30:45 \| GMT+05:30:45 \| +05:30:45 | 1721024955  | 1721070000 | 1721059200 | 12:00   | 00:00    |
+
+    Scenario: CLDR 'z' resolves IST and BST defaults and formats 1969 Europe/London standard time
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT
+          CAST(to_timestamp('2024-01-15 12:00:00 IST', 'yyyy-MM-dd HH:mm:ss z') AS STRING) AS ist_res,
+          CAST(to_timestamp('2024-07-15 12:00:00 BST', 'yyyy-MM-dd HH:mm:ss z') AS STRING) AS bst_res
+        """
+      Then query result
+        | ist_res             | bst_res             |
+        | 2024-01-15 12:00:00 | 2024-07-15 01:00:00 |
+      Given config spark.sql.session.timeZone = Europe/London
+      When query
+        """
+        SELECT date_format(TIMESTAMP '1969-12-31 23:59:59.999999', 'yyyy-MM-dd HH:mm:ss z') AS uk_1969
+        """
+      Then query result
+        | uk_1969                 |
+        | 1969-12-31 23:59:59 GMT |
 
     Scenario Outline: Strict pattern bounds reject invalid <case>
       Given config spark.sql.ansi.enabled = true
@@ -127,10 +147,10 @@ Feature: DateTimeFormatter pattern engine, to_char/to_varchar, parse functions, 
         | u1 | u2    | u3   |
         | 0  | 86400 | NULL |
 
-  Rule: Intentional Sail divergences D1, D2, D3, D5, D6, D8, and D10
+  Rule: Sail-specific format handling and typed-input preservation
 
     @sail-only
-    Scenario: D1 prunes unused format expression in to_date and to_timestamp when first argument is typed DATE or TIMESTAMP
+    Scenario: Unused format expression is pruned in to_date and to_timestamp when first argument is typed DATE or TIMESTAMP
       When query
         """
         SELECT
@@ -143,7 +163,7 @@ Feature: DateTimeFormatter pattern engine, to_char/to_varchar, parse functions, 
         | 2024-01-15 | 1970-01-01 00:00:00 |
 
     @sail-only
-    Scenario: D2 skips format pattern compilation on runtime NULL data and 0-row batches
+    Scenario: Format pattern compilation is skipped on runtime NULL data and 0-row batches
       When query
         """
         SELECT
@@ -165,7 +185,7 @@ Feature: DateTimeFormatter pattern engine, to_char/to_varchar, parse functions, 
         | NULL | NULL | NULL | NULL | NULL |
 
     @sail-only
-    Scenario: D8 preserves uncorrupted wall-clock values in 2-arg typed to_timestamp_ntz, to_timestamp_ltz, and to_date
+    Scenario: Two-argument typed to_timestamp_ntz, to_timestamp_ltz, and to_date preserve uncorrupted wall-clock values
       Given config spark.sql.session.timeZone = Europe/Amsterdam
       When query
         """
@@ -180,7 +200,7 @@ Feature: DateTimeFormatter pattern engine, to_char/to_varchar, parse functions, 
         | 2020-10-25 02:30:00 | 2020-01-01 00:00:00 | 2020-01-01 00:30:00 | 2020-01-01    |
 
     @sail-only
-    Scenario: D10 converts 2-arg numeric inputs via string representation instead of crashing
+    Scenario: Two-argument numeric inputs convert via string representation in to_timestamp and to_date
       Given config spark.sql.session.timeZone = UTC
       When query
         """

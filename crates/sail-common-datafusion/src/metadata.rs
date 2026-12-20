@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
@@ -87,14 +87,51 @@ pub fn coerced_fields_metadata<'a>(
 }
 // SPDX-SnippetEnd
 
+/// Metadata key storing the Spark `TIME(p)` fractional-second precision when an Arrow
+/// `Time32`/`Time64` type alone cannot represent `p` (for example `TIME(7)` and `TIME(8)`
+/// stored as `Time64(Nanosecond)`).
+pub const SAIL_TIME_PRECISION_METADATA_KEY: &str = "sail:time_precision";
+
 /// Metadata keys that identify the logical type of a field value rather than
 /// column, catalog, or storage properties.
-pub const TYPE_METADATA_KEYS: [&str; 4] = [
+pub const TYPE_METADATA_KEYS: [&str; 5] = [
     EXTENSION_TYPE_NAME_KEY,
     EXTENSION_TYPE_METADATA_KEY,
     SAIL_SPARK_UDT_METADATA_KEY,
     SAIL_SPARK_INTERVAL_METADATA_KEY,
+    SAIL_TIME_PRECISION_METADATA_KEY,
 ];
+
+/// Returns the raw value of [`SAIL_TIME_PRECISION_METADATA_KEY`] from `field`, falling back
+/// to the inner `values` field when `field.data_type()` wraps `RunEndEncoded`.
+pub fn field_time_precision_metadata_raw(field: &Field) -> Option<&str> {
+    if let Some(value) = field.metadata().get(SAIL_TIME_PRECISION_METADATA_KEY) {
+        return Some(value.as_str());
+    }
+    let mut dt = field.data_type();
+    loop {
+        match dt {
+            DataType::Dictionary(_, values) => dt = values.as_ref(),
+            DataType::RunEndEncoded(_, values) => {
+                if let Some(value) = values.metadata().get(SAIL_TIME_PRECISION_METADATA_KEY) {
+                    return Some(value.as_str());
+                }
+                dt = values.data_type();
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn default_time_precision(data_type: &DataType) -> Option<u8> {
+    match data_type {
+        DataType::Time32(TimeUnit::Second) => Some(0),
+        DataType::Time32(TimeUnit::Millisecond) => Some(3),
+        DataType::Time64(TimeUnit::Microsecond) => Some(6),
+        DataType::Time64(TimeUnit::Nanosecond) => Some(9),
+        _ => None,
+    }
+}
 
 /// Returns the raw JSON value of [`SAIL_SPARK_INTERVAL_METADATA_KEY`] from `field`, falling back
 /// to the inner `values` field when `field.data_type()` wraps `RunEndEncoded`.
@@ -258,6 +295,35 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
             widest_interval_metadata(sources.iter().map(|field| (*field, None)))?
         {
             metadata.insert(SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), interval);
+        }
+    }
+    metadata.remove(SAIL_TIME_PRECISION_METADATA_KEY);
+    if let Some(target_default_precision) = default_time_precision(
+        crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
+    ) && sources
+        .iter()
+        .any(|field| field_time_precision_metadata_raw(field).is_some())
+    {
+        let widest = sources
+            .iter()
+            .filter_map(|field| {
+                let default_p = default_time_precision(
+                    crate::data_type::unwrap_dictionary_and_ree(field.data_type()),
+                )?;
+                let p = field_time_precision_metadata_raw(field)
+                    .and_then(|raw| raw.parse::<u8>().ok())
+                    .filter(|&p| p <= 9)
+                    .unwrap_or(default_p);
+                Some(p)
+            })
+            .max();
+        if let Some(precision) = widest
+            && precision != target_default_precision
+        {
+            metadata.insert(
+                SAIL_TIME_PRECISION_METADATA_KEY.to_string(),
+                precision.to_string(),
+            );
         }
     }
     if metadata.get(EXTENSION_TYPE_NAME_KEY).map(String::as_str) == Some(UUID_EXTENSION_NAME)
@@ -964,6 +1030,10 @@ mod tests {
                     "interval".to_string(),
                 ),
                 (
+                    SAIL_TIME_PRECISION_METADATA_KEY.to_string(),
+                    "7".to_string(),
+                ),
+                (
                     SPARK_METADATA_JSON_KEY.to_string(),
                     "{\"comment\":\"c\"}".to_string(),
                 ),
@@ -985,6 +1055,7 @@ mod tests {
                 EXTENSION_TYPE_NAME_KEY,
                 SAIL_SPARK_INTERVAL_METADATA_KEY,
                 SAIL_SPARK_UDT_METADATA_KEY,
+                SAIL_TIME_PRECISION_METADATA_KEY,
             ]
         );
     }
@@ -1160,6 +1231,10 @@ mod tests {
                 (
                     SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
                     "interval".to_string(),
+                ),
+                (
+                    SAIL_TIME_PRECISION_METADATA_KEY.to_string(),
+                    "7".to_string(),
                 ),
                 (
                     SPARK_METADATA_JSON_KEY.to_string(),

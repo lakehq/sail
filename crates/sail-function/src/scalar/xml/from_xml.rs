@@ -240,16 +240,6 @@ impl ScalarUDFImpl for FromXml {
                 args.len()
             );
         }
-        // Validate options eagerly before short-circuiting NULL or empty batches.
-        let options_map = match args.get(2) {
-            Some(opts_col) => StructuredOptionsMap::parse_columnar(opts_col, false, false)?,
-            None => StructuredOptionsMap::default(),
-        };
-        let options = FromXmlOptions::from_options_map(
-            &options_map,
-            &self.session_timezone,
-            config_options.as_ref(),
-        )?;
         let Some(first_arg) = args.first() else {
             return exec_err!("`{}` requires 2 or 3 arguments, got 0", Self::FROM_XML_NAME);
         };
@@ -264,6 +254,15 @@ impl ScalarUDFImpl for FromXml {
                 Ok(ColumnarValue::Array(new_null_array(dt, number_rows)))
             };
         }
+        let options_map = match args.get(2) {
+            Some(opts_col) => StructuredOptionsMap::parse_columnar(opts_col, false, false)?,
+            None => StructuredOptionsMap::default(),
+        };
+        let options = FromXmlOptions::from_options_map(
+            &options_map,
+            &self.session_timezone,
+            config_options.as_ref(),
+        )?;
         make_scalar_function(
             |inner_args| {
                 spark_from_xml_rows(

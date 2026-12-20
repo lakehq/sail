@@ -141,12 +141,6 @@ impl<'a> WideDateTimeFormatInput<'a> {
         })
     }
 
-    /// Interprets time-of-day `nanos` (`0..86_400_000_000_000`) as a time-only (`LocalTime`) value.
-    #[inline]
-    pub fn from_time_nanos(nanos: i64) -> Result<Self> {
-        Self::from_time_ticks(nanos, TimeUnit::Nanosecond)
-    }
-
     #[inline]
     const fn has_date(self) -> bool {
         !matches!(self.kind, FormatKind::Time)

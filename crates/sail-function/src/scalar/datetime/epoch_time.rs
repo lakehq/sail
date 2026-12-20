@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, Decimal128Array, Int64Array,
-    PrimitiveArray, StringBuilder, Time64MicrosecondArray, TimestampMicrosecondArray,
-    downcast_integer_array, new_null_array,
+    PrimitiveArray, StringBuilder, Time64MicrosecondArray, Time64NanosecondArray,
+    TimestampMicrosecondArray, downcast_integer_array, new_null_array,
 };
 use arrow::datatypes::{
     ArrowTimestampType, DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type,
@@ -20,14 +21,15 @@ use datafusion_expr::{
 use sail_common::datetime::calendar::{MICROS_PER_DAY, NANOS_PER_DAY, ticks_per_second};
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::metadata::SAIL_TIME_PRECISION_METADATA_KEY;
 use sail_common_datafusion::session::time_zone::effective_query_start_utc_micros;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::time::time_data_type_for_precision;
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, is_valid_spark_timezone_const, scalar_str_ref,
+    StrMemo, StringArgAccessor, cast_arg_to_int64, resolve_required_spark_tz, scalar_str_ref,
     short_circuit_empty_or_null, to_primitive_array, unpack_array_if_encoded, with_time_array,
-    with_timestamp_array,
+    with_timestamp_array, wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::{DateTimeFormat, WideDateTimeFormatInput};
 
@@ -39,14 +41,6 @@ const TIME_OVF: &str =
     "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Overflow in TIME conversion.";
 
 #[inline]
-fn resolve_tz(parsed: Option<SparkTimeZone>, raw: &str) -> Result<SparkTimeZone> {
-    match parsed {
-        Some(tz) => Ok(tz),
-        None => is_valid_spark_timezone_const(raw),
-    }
-}
-
-#[inline]
 fn trunc_prec(v: i64, max_p: u8, p: u8) -> i64 {
     let p = p.min(max_p);
     if p == max_p {
@@ -54,18 +48,6 @@ fn trunc_prec(v: i64, max_p: u8, p: u8) -> i64 {
     } else {
         let f = 10_i64.pow(u32::from(max_p - p));
         v.div_euclid(f) * f
-    }
-}
-
-#[inline]
-fn wrap_out(out: ArrayRef, is_scalar: bool) -> Result<ColumnarValue> {
-    if is_scalar {
-        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-            out.as_ref(),
-            0,
-        )?))
-    } else {
-        Ok(ColumnarValue::Array(out))
     }
 }
 
@@ -141,7 +123,7 @@ macro_rules! define_clock_udf {
                 )))
             }
             fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-                let tz = resolve_tz(self.parsed_tz, &self.session_timezone)?;
+                let tz = resolve_required_spark_tz(self.parsed_tz, &self.session_timezone)?;
                 let now_us = effective_query_start_utc_micros(&args.config_options, None);
                 Ok(ColumnarValue::Scalar(($eval)(
                     tz,
@@ -154,7 +136,7 @@ macro_rules! define_clock_udf {
                 false
             }
             fn simplify(&self, _: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
-                let tz = resolve_tz(self.parsed_tz, &self.session_timezone)?;
+                let tz = resolve_required_spark_tz(self.parsed_tz, &self.session_timezone)?;
                 let (now_us, sub_ns) = match info.query_execution_start_time() {
                     Some(dt) => (
                         dt.timestamp_micros(),
@@ -327,7 +309,7 @@ impl ScalarUDFImpl for FromUnixTime {
         }
         let sec_dt = sec_arg.data_type();
         let sec_leaf = unwrap_dictionary_and_ree(&sec_dt);
-        if *sec_leaf != DataType::Int64 && !sec_leaf.is_null() {
+        if !sec_leaf.is_numeric() && !sec_leaf.is_string() && !sec_leaf.is_null() {
             return Err(unsupported_data_type_exec_err(
                 self.name(),
                 "BIGINT",
@@ -350,10 +332,14 @@ impl ScalarUDFImpl for FromUnixTime {
         }
         let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
         let rows = if all_scalars { 1 } else { number_rows };
-        let sec_arr = unpack_array_if_encoded(&sec_arg.to_array(rows)?)?;
-        let sec_prim = to_primitive_array::<Int64Type>(&sec_arr, "seconds", self.name())?;
+        let sec_prim = if *sec_leaf == DataType::Int64 {
+            let sec_arr = unpack_array_if_encoded(&sec_arg.to_array(rows)?)?;
+            to_primitive_array::<Int64Type>(&sec_arr, "seconds", self.name())?
+        } else {
+            cast_arg_to_int64(sec_arg, false, rows, self.name())?
+        };
 
-        let spark_tz = resolve_tz(self.parsed_tz, &self.session_timezone)?;
+        let spark_tz = resolve_required_spark_tz(self.parsed_tz, &self.session_timezone)?;
         let raw_tz = self.session_timezone.as_ref();
         let mut span: Option<UtcSpan> = None;
         let mut builder =
@@ -365,7 +351,12 @@ impl ScalarUDFImpl for FromUnixTime {
             )?),
             Some(ColumnarValue::Scalar(sv)) => match scalar_str_ref(sv)? {
                 Some(pat) => Some(DateTimeFormat::for_formatting_cached(pat)?),
-                None => return wrap_out(new_null_array(&DataType::Utf8, rows), all_scalars),
+                None => {
+                    return wrap_columnar_output(
+                        new_null_array(&DataType::Utf8, rows),
+                        all_scalars,
+                    );
+                }
             },
             Some(_) => None,
         };
@@ -425,7 +416,7 @@ impl ScalarUDFImpl for FromUnixTime {
                 builder.append_value("");
             }
         }
-        wrap_out(Arc::new(builder.finish()), all_scalars)
+        wrap_columnar_output(Arc::new(builder.finish()), all_scalars)
     }
 }
 
@@ -617,11 +608,14 @@ fn eval_timestamp_seconds(fn_name: &str, args: ScalarFunctionArgs) -> Result<Col
                 })
         },
     )?;
-    wrap_out(Arc::new(ts.with_timezone("UTC")), is_scalar)
+    wrap_columnar_output(Arc::new(ts.with_timezone("UTC")), is_scalar)
 }
 
 fn eval_time_from_seconds(fn_name: &str, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-    let out_dt = DataType::Time64(TimeUnit::Microsecond);
+    // Spark's `TimeFromSeconds` declares `TimeType(6)` (`TIME(6)`) while preserving exact
+    // nanosecond ticks (`seconds * 1e9`), so we emit `Time64(Nanosecond)` tagged with
+    // `sail:time_precision = "6"`.
+    let out_dt = DataType::Time64(TimeUnit::Nanosecond);
     let (unpacked, is_scalar) = match prep_unary(fn_name, &out_dt, &args)? {
         Ok(v) => v,
         Err(short) => return Ok(short),
@@ -630,11 +624,11 @@ fn eval_time_from_seconds(fn_name: &str, args: ScalarFunctionArgs) -> Result<Col
         target_exp: 9,
         min_incl: 0,
         max_incl: i128::from(NANOS_PER_DAY - 1),
-        post_div: 1_000,
+        post_div: 1,
         overflow_msg: TIME_OOB,
         rounding_msg: TIME_OVF,
     };
-    let out: Time64MicrosecondArray = eval_numeric_seconds(
+    let out: Time64NanosecondArray = eval_numeric_seconds(
         fn_name,
         &unpacked,
         &spec,
@@ -645,19 +639,19 @@ fn eval_time_from_seconds(fn_name: &str, args: ScalarFunctionArgs) -> Result<Col
                 );
             }
             let nanos = (d * 1_000_000_000.0) as i64;
-            if !(0..NANOS_PER_DAY).contains(&nanos) {
+            if d < 0.0 || !(0..NANOS_PER_DAY).contains(&nanos) {
                 return exec_err!("{TIME_OOB}");
             }
-            Ok(Some(nanos / 1_000))
+            Ok(Some(nanos))
         },
         |wide| {
             if !(0..86_400_i128).contains(&wide) {
                 return exec_err!("{TIME_OOB}");
             }
-            Ok((wide as i64) * 1_000_000)
+            Ok((wide as i64) * 1_000_000_000)
         },
     )?;
-    wrap_out(Arc::new(out), is_scalar)
+    wrap_columnar_output(Arc::new(out), is_scalar)
 }
 
 fn eval_integral_to_ts(
@@ -683,7 +677,7 @@ fn eval_integral_to_ts(
         })?
     }
     other => return Err(unsupported_data_type_exec_err(fn_name, "INTEGRAL", other)));
-    wrap_out(Arc::new(ts.with_timezone("UTC")), is_scalar)
+    wrap_columnar_output(Arc::new(ts.with_timezone("UTC")), is_scalar)
 }
 
 fn eval_integral_to_time(
@@ -708,7 +702,7 @@ fn eval_integral_to_time(
         })?
     }
     other => return Err(unsupported_data_type_exec_err(fn_name, "INTEGRAL", other)));
-    wrap_out(Arc::new(out), is_scalar)
+    wrap_columnar_output(Arc::new(out), is_scalar)
 }
 
 fn eval_ts_to_unix(
@@ -745,7 +739,7 @@ fn eval_ts_to_unix(
             })
         }
     })?;
-    wrap_out(Arc::new(out), is_scalar)
+    wrap_columnar_output(Arc::new(out), is_scalar)
 }
 
 fn eval_time_to_seconds(fn_name: &str, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -770,7 +764,7 @@ fn eval_time_to_seconds(fn_name: &str, args: ScalarFunctionArgs) -> Result<Colum
         })
     })?
     .with_precision_and_scale(14, 6)?;
-    wrap_out(Arc::new(dec), is_scalar)
+    wrap_columnar_output(Arc::new(dec), is_scalar)
 }
 
 fn eval_time_to_int(
@@ -786,7 +780,7 @@ fn eval_time_to_int(
         && unpacked.data_type() == &DataType::Time64(TimeUnit::Microsecond)
         && let Some(arr) = unpacked.as_primitive_opt::<Time64MicrosecondType>()
     {
-        return wrap_out(
+        return wrap_columnar_output(
             Arc::new(Int64Array::new(arr.values().clone(), arr.nulls().cloned())),
             is_scalar,
         );
@@ -808,11 +802,21 @@ fn eval_time_to_int(
             })
         })
     })?;
-    wrap_out(Arc::new(out), is_scalar)
+    wrap_columnar_output(Arc::new(out), is_scalar)
 }
 
 macro_rules! define_epoch_udf {
     ($name:ident, $sql:expr_2021, $dt:expr_2021, $null:expr_2021, $eval:expr_2021) => {
+        define_epoch_udf!(
+            $name,
+            $sql,
+            $dt,
+            $null,
+            $eval,
+            None::<(&'static str, &'static str)>
+        );
+    };
+    ($name:ident, $sql:expr_2021, $dt:expr_2021, $null:expr_2021, $eval:expr_2021, $meta:expr_2021) => {
         #[derive(Debug, PartialEq, Eq, Hash)]
         pub struct $name {
             signature: Signature,
@@ -842,7 +846,11 @@ macro_rules! define_epoch_udf {
                 )
             }
             fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-                Ok(Arc::new(Field::new(self.name(), $dt, ($null)(&args))))
+                let mut field = Field::new(self.name(), $dt, ($null)(&args));
+                if let Some((k, v)) = $meta {
+                    field = field.with_metadata(HashMap::from([(k.to_string(), v.to_string())]));
+                }
+                Ok(Arc::new(field))
             }
             fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
                 ($eval)(self.name(), args)
@@ -917,9 +925,10 @@ define_epoch_udf!(
 define_epoch_udf!(
     TimeFromSeconds,
     "spark_time_from_seconds",
-    DataType::Time64(TimeUnit::Microsecond),
+    DataType::Time64(TimeUnit::Nanosecond),
     |_: &ReturnFieldArgs| true,
-    eval_time_from_seconds
+    eval_time_from_seconds,
+    Some((SAIL_TIME_PRECISION_METADATA_KEY, "6"))
 );
 define_epoch_udf!(
     TimeFromMillis,

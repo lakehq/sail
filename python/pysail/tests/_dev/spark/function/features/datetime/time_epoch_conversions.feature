@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 Feature: Epoch timestamp/date/time conversions and non-null current temporal functions
-  Validates Milestone M4 timestamp_seconds/millis/micros, unix_seconds/millis/micros,
+  Validates timestamp_seconds/millis/micros, unix_seconds/millis/micros,
   unix_date, date_from_unix_date, time_from_seconds/millis/micros, time_to_seconds/millis/micros,
   and non-null current_date / current_time / localtime / localtimestamp contracts.
 
@@ -59,13 +59,14 @@ Feature: Epoch timestamp/date/time conversions and non-null current temporal fun
   Rule: time_from_seconds / millis / micros and time_to_seconds / millis / micros
 
     @spark-4.1
-    Scenario: time_from_seconds truncates sub-microsecond nanoseconds while time_to_seconds uses ROUND_HALF_UP
+    Scenario: time_from_seconds preserves nanosecond precision while time_to_seconds uses ROUND_HALF_UP
       Given config spark.sql.timeType.enabled = true
       When query
         """
         SELECT
           time_from_seconds(0) AS t_min,
           time_from_seconds(14.123456BD) AS t_micros_dec,
+          CAST(time_from_seconds(14.123456789BD) AS STRING) AS t_nanos_str,
           time_from_millis(86399999) AS t_ms_max,
           time_from_micros(86399999999L) AS t_us_max,
           time_to_seconds(CAST('14:30:00.123456789' AS TIME(9))) AS s_round,
@@ -77,6 +78,7 @@ Feature: Epoch timestamp/date/time conversions and non-null current temporal fun
         root
          |-- t_min: time(6) (nullable = true)
          |-- t_micros_dec: time(6) (nullable = true)
+         |-- t_nanos_str: string (nullable = true)
          |-- t_ms_max: time(6) (nullable = true)
          |-- t_us_max: time(6) (nullable = true)
          |-- s_round: decimal(14,6) (nullable = true)
@@ -84,8 +86,8 @@ Feature: Epoch timestamp/date/time conversions and non-null current temporal fun
          |-- us_floor: long (nullable = true)
         """
       And query result
-        | t_min    | t_micros_dec    | t_ms_max     | t_us_max        | s_round      | ms_floor | us_floor    |
-        | 00:00:00 | 00:00:14.123456 | 23:59:59.999 | 23:59:59.999999 | 52200.123457 | 52200123 | 52200123456 |
+        | t_min    | t_micros_dec    | t_nanos_str        | t_ms_max     | t_us_max        | s_round      | ms_floor | us_floor    |
+        | 00:00:00 | 00:00:14.123456 | 00:00:14.123456789 | 23:59:59.999 | 23:59:59.999999 | 52200.123457 | 52200123 | 52200123456 |
 
     @spark-4.1
     Scenario Outline: time_from_* raises DATETIME_FIELD_OUT_OF_BOUNDS even when ANSI is false: <case>

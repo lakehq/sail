@@ -7,13 +7,13 @@ use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{self, Cast, Expr};
 use datafusion_expr::{
-    BinaryExpr, ExprSchemable, HigherOrderUDF, Operator, ScalarUDF, cast, lit, try_cast, when,
+    BinaryExpr, ExprSchemable, HigherOrderUDF, Operator, ScalarUDF, cast, lit, try_cast,
 };
 use datafusion_functions::core::expr_ext::FieldAccessor;
 use datafusion_spark::function::datetime::make_dt_interval::SparkMakeDtInterval;
 use datafusion_spark::function::datetime::make_interval::SparkMakeInterval;
+use sail_common::datetime::calendar::MICROS_PER_DAY;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
-use sail_common::utils::datetime::MICROS_PER_DAY;
 use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::literal::LiteralValue;
@@ -77,17 +77,6 @@ fn canonical_ts_ltz() -> DataType {
     DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
 }
 
-fn is_numeric_or_decimal(dt: &DataType) -> bool {
-    dt.is_numeric()
-        || matches!(
-            dt,
-            DataType::Decimal32(..)
-                | DataType::Decimal64(..)
-                | DataType::Decimal128(..)
-                | DataType::Decimal256(..)
-        )
-}
-
 fn unpack_if_wrapped(expr: Expr, dt: &DataType, raw: &DataType) -> Expr {
     if dt == raw {
         expr
@@ -101,40 +90,8 @@ fn variant_extract(expr: Expr, target: &str, tz: &Arc<str>, is_try: bool) -> Exp
 }
 
 fn spark_trim_control_and_whitespace(expr: Expr) -> Expr {
-    let mut trim_chars =
-        String::with_capacity(SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS.len() + 1);
-    trim_chars.push_str(SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS);
-    if !trim_chars.contains('\x7f') {
-        trim_chars.push('\x7f');
-    }
-    ScalarUDF::from(BTrimFunc::new()).call(vec![expr, lit(trim_chars)])
-}
-
-/// Lowers a string expression to `Int64` using Spark's legacy non-ANSI `UTF8String.toLong` rules.
-fn spark_legacy_string_to_int64_expr(str_expr: Expr) -> PlanResult<Expr> {
-    let trimmed = spark_trim_control_and_whitespace(str_expr);
-    let has_dot = datafusion::functions::expr_fn::strpos(trimmed.clone(), lit(".")).gt(lit(0_i32));
-    let valid_decimal = datafusion::functions::regex::expr_fn::regexp_like(
-        trimmed.clone(),
-        lit(r"^[+-]?([0-9]+\.[0-9]*|\.[0-9]+|\.)$"),
-        None,
-    );
-    let int_part =
-        datafusion::functions::expr_fn::split_part(trimmed.clone(), lit("."), lit(1_i64));
-    let decimal_i64 = when(
-        int_part
-            .clone()
-            .eq(lit(""))
-            .or(int_part.clone().eq(lit("+")))
-            .or(int_part.clone().eq(lit("-"))),
-        lit(0_i64),
-    )
-    .otherwise(try_cast(int_part, DataType::Int64))?;
-    Ok(when(
-        has_dot,
-        when(valid_decimal, decimal_i64).otherwise(lit(ScalarValue::Int64(None)))?,
-    )
-    .otherwise(try_cast(trimmed, DataType::Int64))?)
+    ScalarUDF::from(BTrimFunc::new())
+        .call(vec![expr, lit(SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS)])
 }
 
 fn coerce_atomic_to_utf8(expr: Expr, field: &Field, tz: &Arc<str>) -> Expr {
@@ -406,23 +363,14 @@ fn coerce_spark_int(
     if leaf.is_string() {
         return match mode {
             IntCoercion::ImplicitInt64 => Ok(expr),
-            IntCoercion::ExpectsInt32 if ansi_mode => Ok(expr),
-            IntCoercion::ExpectsInt32 => Ok(ScalarUDF::from(CastStringToInt32::new())
-                .call(vec![unpack_if_wrapped(expr, dt, leaf)])),
-            IntCoercion::ImplicitInt32 => {
-                let unwrapped = unpack_if_wrapped(expr, dt, leaf);
-                if ansi_mode {
-                    Ok(cast(
-                        spark_trim_control_and_whitespace(unwrapped),
-                        DataType::Int32,
-                    ))
-                } else {
-                    Ok(ScalarUDF::from(CastStringToInt32::new()).call(vec![unwrapped]))
-                }
+            IntCoercion::ExpectsInt32 | IntCoercion::ImplicitInt32 if ansi_mode => Ok(expr),
+            IntCoercion::ExpectsInt32 | IntCoercion::ImplicitInt32 => {
+                Ok(ScalarUDF::from(CastStringToInt32::new())
+                    .call(vec![unpack_if_wrapped(expr, dt, leaf)]))
             }
         };
     }
-    if !matches!(mode, IntCoercion::ExpectsInt32) && is_numeric_or_decimal(leaf) {
+    if !matches!(mode, IntCoercion::ExpectsInt32) && leaf.is_numeric() {
         return Ok(if ansi_mode {
             expr
         } else {
@@ -745,7 +693,7 @@ fn timestamp_with_try(
             raw1,
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
         ) || raw1.is_string()
-            || (num_args == 1 && is_ltz && is_numeric_or_decimal(raw1))
+            || (num_args == 1 && is_ltz && raw1.is_numeric())
         {
             Ok(arg1)
         } else {
@@ -887,9 +835,9 @@ fn from_unixtime(input: ScalarFunctionInput) -> PlanResult<Expr> {
             if ansi_mode {
                 cast(spark_trim_control_and_whitespace(unpacked), DataType::Int64)
             } else {
-                spark_legacy_string_to_int64_expr(unpacked)?
+                unpacked
             }
-        } else if is_numeric_or_decimal(raw) {
+        } else if raw.is_numeric() {
             let unpacked = unpack_if_wrapped(sec, dt, raw);
             if raw == &DataType::Int64 {
                 unpacked
@@ -1033,7 +981,7 @@ fn date_from_unix_date(input: ScalarFunctionInput) -> PlanResult<Expr> {
             } else {
                 ScalarUDF::from(CastStringToInt32::new()).call(vec![unpacked])
             }
-        } else if is_numeric_or_decimal(raw) {
+        } else if raw.is_numeric() {
             let unpacked = unpack_if_wrapped(arg, dt, raw);
             if raw == &DataType::Int32 {
                 unpacked
@@ -1295,7 +1243,7 @@ fn validate_make_tz_arg(
             )
             .call(vec![expr]))
         }
-        leaf if allow_atomic_cast && is_numeric_or_decimal(leaf) => Ok(ScalarUDF::from(
+        leaf if allow_atomic_cast && leaf.is_numeric() => Ok(ScalarUDF::from(
             ToUtf8::new().with_timezone(Some(Arc::clone(&ctx.plan_config.session_timezone))),
         )
         .call(vec![expr])),
@@ -1639,13 +1587,7 @@ fn timestampadd(input: ScalarFunctionInput, fn_name: &str) -> PlanResult<Expr> {
             .with_ansi_mode(ctx.plan_config.ansi_mode)
             .with_timezone(Some(Arc::clone(&ctx.plan_config.session_timezone))),
     )
-    .call(vec![
-        ts_expr,
-        unit_expr,
-        qty_expr,
-        lit(ctx.plan_config.session_timezone.as_ref()),
-        lit(false),
-    ]))
+    .call(vec![ts_expr, unit_expr, qty_expr, lit(false)]))
 }
 
 fn dateadd(input: ScalarFunctionInput, fn_name: &str) -> PlanResult<Expr> {
@@ -2148,7 +2090,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
                     i,
                     "time_from_seconds",
                     "\"NUMERIC\"",
-                    is_numeric_or_decimal,
+                    DataType::is_numeric,
                     ScalarUDF::from(TimeFromSeconds::new()),
                 )
             }),
@@ -2230,7 +2172,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
                     i,
                     "timestamp_seconds",
                     "\"NUMERIC\"",
-                    is_numeric_or_decimal,
+                    DataType::is_numeric,
                     ScalarUDF::from(TimestampSeconds::new()),
                 )
             }),

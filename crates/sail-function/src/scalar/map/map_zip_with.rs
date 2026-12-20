@@ -58,13 +58,7 @@ impl MapZipWith {
     fn zip_lambda_params(&self, left: &FieldRef, right: &FieldRef) -> Result<Vec<FieldRef>> {
         let (left_key, left_value, _) = map_fields(self.name(), left)?;
         let (right_key, right_value, _) = map_fields(self.name(), right)?;
-        let key_type = common_map_key_type(
-            self.name(),
-            &left_key,
-            &right_key,
-            self.ansi_mode,
-            &self.session_timezone,
-        )?;
+        let key_type = common_map_key_type(self.name(), &left_key, &right_key, self.ansi_mode)?;
         let key_field = Arc::new(coerced_type_field(
             &Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
             &[left_key.as_ref(), right_key.as_ref()],
@@ -151,13 +145,7 @@ impl HigherOrderUDFImpl for MapZipWith {
         let (left, right, lambda) = map_zip_return_args(self.name(), args.arg_fields)?;
         let (left_key, _, _) = map_fields(self.name(), left)?;
         let (right_key, _, _) = map_fields(self.name(), right)?;
-        let key_type = common_map_key_type(
-            self.name(),
-            &left_key,
-            &right_key,
-            self.ansi_mode,
-            &self.session_timezone,
-        )?;
+        let key_type = common_map_key_type(self.name(), &left_key, &right_key, self.ansi_mode)?;
         let key_field = coerced_type_field(
             &Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
             &[left_key.as_ref(), right_key.as_ref()],
@@ -260,13 +248,7 @@ impl HigherOrderUDFImpl for MapZipWith {
         };
         let (left_key, _, _) = map_fields_from_type(self.name(), left, "first")?;
         let (right_key, _, _) = map_fields_from_type(self.name(), right, "second")?;
-        let key_type = common_map_key_type(
-            self.name(),
-            &left_key,
-            &right_key,
-            self.ansi_mode,
-            &self.session_timezone,
-        )?;
+        let key_type = common_map_key_type(self.name(), &left_key, &right_key, self.ansi_mode)?;
         Ok(vec![
             map_type_with_key_type(self.name(), left, &key_type)?,
             map_type_with_key_type(self.name(), right, &key_type)?,
@@ -347,15 +329,8 @@ fn common_map_key_type(
     left: &FieldRef,
     right: &FieldRef,
     ansi_mode: bool,
-    session_timezone: &str,
 ) -> Result<DataType> {
-    set_operation_coercion(
-        left.data_type(),
-        right.data_type(),
-        ansi_mode,
-        session_timezone,
-    )
-    .ok_or_else(|| {
+    set_operation_coercion(left.data_type(), right.data_type(), ansi_mode).ok_or_else(|| {
         datafusion_common::DataFusionError::Plan(format!(
             "{name} expected maps with compatible key types, got {} and {}",
             left.data_type(),
@@ -623,11 +598,11 @@ mod tests {
         let right = Arc::new(Field::new("key", DataType::Int32, false));
 
         assert_eq!(
-            common_map_key_type("map_zip_with", &left, &right, false, "UTC")?,
+            common_map_key_type("map_zip_with", &left, &right, false)?,
             DataType::Utf8
         );
         assert_eq!(
-            common_map_key_type("map_zip_with", &left, &right, true, "UTC")?,
+            common_map_key_type("map_zip_with", &left, &right, true)?,
             DataType::Int64
         );
         Ok(())

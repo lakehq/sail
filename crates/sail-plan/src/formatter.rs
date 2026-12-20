@@ -19,10 +19,9 @@ use sail_common_datafusion::formatter::{
     DurationSecondFormatter, IntervalDayTimeFormatter, IntervalMonthDayNanoFormatter,
     IntervalYearMonthFormatter,
 };
+use sail_common_datafusion::metadata::field_time_precision_metadata_raw;
 use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::utils::items::ItemTaker;
-
-pub(crate) const SAIL_TIME_PRECISION_METADATA_KEY: &str = "sail:time_precision";
 
 #[derive(Debug, PartialEq, Eq, Hash, PartialOrd)]
 pub struct SparkPlanFormatter;
@@ -47,7 +46,7 @@ impl PlanFormatter for SparkPlanFormatter {
         } else if matches!(
             unwrap_dictionary_and_ree(field.data_type()),
             DataType::Time32(_) | DataType::Time64(_)
-        ) && let Some(p) = field.metadata().get(SAIL_TIME_PRECISION_METADATA_KEY)
+        ) && let Some(p) = field_time_precision_metadata_raw(field)
         {
             Ok(format!("time({p})"))
         } else {

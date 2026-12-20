@@ -241,9 +241,7 @@ use sail_function::scalar::datetime::timestamp_cast::{
     ContainerTemporalCast, TimestampUnitDownscale, time_unit_from_proto_tag, time_unit_to_proto_tag,
 };
 use sail_function::scalar::datetime::timestamp_now::TimestampNow;
-use sail_function::scalar::datetime::timestamp_numeric::{
-    TimeToNumeric, TimeToTimestamp, TimestampToNumeric,
-};
+use sail_function::scalar::datetime::timestamp_numeric::{TimeToNumeric, TimestampToNumeric};
 use sail_function::scalar::datetime::unix_timestamp::UnixTimestamp;
 use sail_function::scalar::datetime::window_buckets::WindowBuckets;
 use sail_function::scalar::datetime::year::Year;
@@ -860,19 +858,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::NdJson(r#gen::NdJsonExecNode {
                 base_config,
                 file_compression_type,
-                newline_delimited,
             }) => {
                 let file_compression_type: FileCompressionType =
                     self.try_decode_file_compression_type(file_compression_type)?;
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
-                let json_source = JsonSource::new(table_schema)
-                    .with_newline_delimited(newline_delimited.unwrap_or(true));
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(json_source),
+                    Arc::new(JsonSource::new(table_schema)),
                 )?;
                 let source = FileScanConfigBuilder::from(source)
                     .with_file_compression_type(file_compression_type)
@@ -3471,8 +3466,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         file_validators,
                         immutable_files,
                     })
-                } else if let Some(json_source) = file_source.downcast_ref::<JsonSource>() {
-                    let newline_delimited = json_source.is_newline_delimited();
+                } else if file_source.is::<JsonSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
                         self,
@@ -3483,7 +3477,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     NodeKind::NdJson(r#gen::NdJsonExecNode {
                         base_config,
                         file_compression_type,
-                        newline_delimited: (!newline_delimited).then_some(false),
                     })
                 } else if let Some(arrow_source) = file_source.downcast_ref::<ArrowSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
@@ -5012,7 +5005,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 null_on_overflow,
                 is_ltz,
                 target_unit,
-                structured_mode,
             }) => {
                 let numeric_mode = match r#gen::NumericTimestampMode::try_from(numeric_mode)
                     .map_err(|_| {
@@ -5029,8 +5021,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .with_numeric_mode(numeric_mode)
                     .with_null_on_overflow(null_on_overflow)
                     .with_is_ltz(is_ltz)
-                    .with_target_unit(target_unit)
-                    .with_structured_mode(structured_mode);
+                    .with_target_unit(target_unit);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkDate(r#gen::SparkDateUdf {
@@ -5039,18 +5030,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 ansi_mode,
                 force_nullable,
                 null_on_overflow,
-                structured_mode,
             }) => {
-                return Ok(Arc::new(ScalarUDF::from(
-                    Date::from_parts(
-                        is_try,
-                        timezone.map(Arc::from),
-                        ansi_mode,
-                        force_nullable,
-                        null_on_overflow,
-                    )
-                    .with_structured_mode(structured_mode),
-                )));
+                return Ok(Arc::new(ScalarUDF::from(Date::from_parts(
+                    is_try,
+                    timezone.map(Arc::from),
+                    ansi_mode,
+                    force_nullable,
+                    null_on_overflow,
+                ))));
             }
             UdfKind::SparkCeil(r#gen::SparkCeilUdf { ansi_mode }) => {
                 return Ok(Arc::new(ScalarUDF::from(Ceil::new(ansi_mode))));
@@ -5247,19 +5234,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 timezone,
                 ansi_mode,
                 is_try,
-                null_on_overflow,
                 current_date_days,
             }) => {
                 let target = try_decode_field_ref(&target)?;
                 return Ok(Arc::new(ScalarUDF::from(
-                    ContainerTemporalCast::new(
-                        target,
-                        timezone.map(Arc::from),
-                        ansi_mode,
-                        is_try,
-                        null_on_overflow,
-                    )
-                    .with_current_date_days(current_date_days),
+                    ContainerTemporalCast::new(target, timezone.map(Arc::from), ansi_mode, is_try)
+                        .with_current_date_days(current_date_days),
                 )));
             }
             UdfKind::SparkTemporalToNumeric(r#gen::SparkTemporalToNumericUdf {
@@ -5279,19 +5259,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     )))),
                     _ => plan_err!("unknown SparkTemporalToNumericUdf: {name}"),
                 };
-            }
-            UdfKind::SparkTimeToTimestamp(r#gen::SparkTimeToTimestampUdf {
-                timezone,
-                is_ltz,
-                precision,
-                current_date_days,
-                is_try,
-            }) => {
-                let precision = u8::try_from(precision)
-                    .map_err(|_| plan_datafusion_err!("invalid time precision: {precision}"))?;
-                let udf = TimeToTimestamp::new(timezone.map(Arc::from), is_ltz, precision, is_try)
-                    .with_current_date_days(current_date_days);
-                return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkDateAddCalendarInterval(r#gen::SparkDateAddCalendarIntervalUdf {
                 session_timezone,
@@ -5994,7 +5961,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 null_on_overflow: func.null_on_overflow(),
                 is_ltz: func.is_ltz(),
                 target_unit: time_unit_to_proto_tag(func.target_unit()),
-                structured_mode: func.structured_mode(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<Date>() {
             UdfKind::SparkDate(r#gen::SparkDateUdf {
@@ -6003,7 +5969,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 ansi_mode: func.ansi_mode(),
                 force_nullable: func.force_nullable(),
                 null_on_overflow: func.null_on_overflow(),
-                structured_mode: func.structured_mode(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<DatePart>() {
             UdfKind::SparkDatePart(r#gen::SparkDatePartUdf {
@@ -6023,14 +5988,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::SparkTemporalToNumeric(r#gen::SparkTemporalToNumericUdf {
                 target_type: self.try_encode_data_type(func.target_type())?,
                 ansi_mode: func.ansi_mode(),
-                is_try: func.is_try(),
-            })
-        } else if let Some(func) = node_inner.downcast_ref::<TimeToTimestamp>() {
-            UdfKind::SparkTimeToTimestamp(r#gen::SparkTimeToTimestampUdf {
-                timezone: func.timezone().map(str::to_owned),
-                is_ltz: func.is_ltz(),
-                precision: u32::from(func.precision()),
-                current_date_days: func.current_date_days(),
                 is_try: func.is_try(),
             })
         } else if let Some(func) = node_inner.downcast_ref::<DateAddCalendarInterval>() {
@@ -6065,7 +6022,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 timezone: func.timezone().map(str::to_owned),
                 ansi_mode: func.ansi_mode(),
                 is_try: func.is_try(),
-                null_on_overflow: func.null_on_overflow(),
                 current_date_days: func.current_date_days(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<VariantGet>() {

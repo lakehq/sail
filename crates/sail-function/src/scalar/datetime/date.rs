@@ -26,16 +26,14 @@ use sail_common::datetime::parse::{
 };
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::session::time_zone::{
-    SparkSessionTimeZone, effective_query_start_utc_micros,
-};
+use sail_common_datafusion::session::time_zone::effective_query_start_utc_micros;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::datetime::convert_tz::date_utc_bounds_ticks;
-use crate::scalar::datetime::make_date::finish_columnar;
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, is_empty_or_any_all_null, make_timestamp_scalar, scalar_str_ref,
-    unpack_array_if_encoded, with_timestamp_array,
+    StrMemo, StringArgAccessor, is_empty_or_any_all_null, make_timestamp_scalar,
+    resolve_optional_spark_tz, scalar_str_ref, unpack_array_if_encoded, with_timestamp_array,
+    wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 
@@ -48,7 +46,6 @@ pub struct Date {
     ansi_mode: bool,
     force_nullable: bool,
     null_on_overflow: bool,
-    structured_mode: bool,
 }
 
 impl Date {
@@ -78,7 +75,6 @@ impl Date {
             ansi_mode,
             force_nullable,
             null_on_overflow,
-            structured_mode: false,
         }
     }
 
@@ -86,16 +82,8 @@ impl Date {
         self.ansi_mode = ansi_mode;
         self
     }
-    pub fn with_force_nullable(mut self, force_nullable: bool) -> Self {
-        self.force_nullable = force_nullable;
-        self
-    }
     pub fn with_null_on_overflow(mut self, null_on_overflow: bool) -> Self {
         self.null_on_overflow = null_on_overflow;
-        self
-    }
-    pub fn with_structured_mode(mut self, structured_mode: bool) -> Self {
-        self.structured_mode = structured_mode;
         self
     }
     pub fn is_try(&self) -> bool {
@@ -103,9 +91,6 @@ impl Date {
     }
     pub fn timezone(&self) -> Option<&str> {
         self.timezone.as_deref()
-    }
-    pub fn timezone_arc(&self) -> Option<&Arc<str>> {
-        self.timezone.as_ref()
     }
     pub fn ansi_mode(&self) -> bool {
         self.ansi_mode
@@ -116,43 +101,16 @@ impl Date {
     pub fn null_on_overflow(&self) -> bool {
         self.null_on_overflow
     }
-    pub fn structured_mode(&self) -> bool {
-        self.structured_mode
-    }
     pub fn null_on_error(&self) -> bool {
         self.is_try || !self.ansi_mode
     }
 
-    fn resolve_spark_tz(&self, config: &ConfigOptions) -> Result<SparkTimeZone> {
-        if let Some(tz) = self.parsed_timezone {
-            return Ok(tz);
-        }
-        if let Some(tz_str) = self.timezone() {
-            SparkTimeZone::parse(tz_str).map_err(|e| exec_datafusion_err!("{e}"))
-        } else {
-            Ok(SparkSessionTimeZone::resolve(config)?.1)
-        }
-    }
-
     pub fn string_to_date32(value: &str, is_try: bool) -> Result<Option<i32>> {
-        Self::string_to_date32_with_mode(value, is_try, false)
-    }
-
-    fn string_to_date32_with_mode(
-        value: &str,
-        is_try: bool,
-        structured_mode: bool,
-    ) -> Result<Option<i32>> {
         if let Some(days) = parse_date_string(value) {
             return Ok(Some(days));
         }
         if is_try {
             return Ok(None);
-        }
-        if structured_mode {
-            return exec_err!(
-                "[CANNOT_PARSE_TIMESTAMP] Text '{value}' could not be parsed as DATE"
-            );
         }
         let sql_value = value.replace('\\', "\\\\").replace('\'', "\\'");
         exec_err!(
@@ -165,10 +123,9 @@ impl Date {
         format: &DateTimeFormat,
         session_tz: &SparkTimeZone,
         safe: bool,
-        structured_mode: bool,
     ) -> Result<Option<i32>> {
         let res = format.parse_wide(value).and_then(|parsed| {
-            if !structured_mode && (parsed.offset_secs.is_some() || parsed.timezone.is_some()) {
+            if parsed.offset_secs.is_some() || parsed.timezone.is_some() {
                 let utc_s = parsed.to_utc_ticks(TimeUnit::Second, session_tz)?;
                 session_tz
                     .utc_ticks_to_days(utc_s, TimeUnit::Second)
@@ -205,7 +162,11 @@ impl Date {
                 })?)
             }
             DataType::Timestamp(_, Some(_)) => {
-                let tz = self.resolve_spark_tz(config)?;
+                let tz = resolve_optional_spark_tz(
+                    self.parsed_timezone,
+                    self.timezone.as_deref(),
+                    config,
+                )?;
                 let arr = unpack_array_if_encoded(&arg.to_array(rows)?)?;
                 let span = Cell::new(None::<UtcSpan>);
                 Arc::new(with_timestamp_array!(&arr, |T, prim| {
@@ -228,7 +189,7 @@ impl Date {
             }
             _ => return Ok(None),
         };
-        Ok(Some(finish_columnar(out_arr, is_scalar)?))
+        Ok(Some(wrap_columnar_output(out_arr, is_scalar)?))
     }
 }
 
@@ -292,12 +253,15 @@ impl ScalarUDFImpl for Date {
     }
 
     fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
-        !(!self.structured_mode
-            && matches!(args, [arg] if scalar_str_ref(arg).ok().flatten().and_then(parse_special_datetime).is_some()))
+        !matches!(args, [arg] if scalar_str_ref(arg).ok().flatten().and_then(parse_special_datetime).is_some())
     }
 
     fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
-        let spark_tz = self.resolve_spark_tz(info.config_options())?;
+        let spark_tz = resolve_optional_spark_tz(
+            self.parsed_timezone,
+            self.timezone.as_deref(),
+            info.config_options(),
+        )?;
         let now_us = info
             .query_execution_start_time()
             .map(|dt| dt.timestamp_micros())
@@ -305,8 +269,7 @@ impl ScalarUDFImpl for Date {
 
         if args.len() == 1 {
             let arg = args.one()?;
-            if !self.structured_mode
-                && let Expr::Literal(ref sv, _) = arg
+            if let Expr::Literal(ref sv, _) = arg
                 && let Ok(Some(s)) = scalar_str_ref(sv)
                 && let Some(days) = evaluate_special_date(s, &spark_tz, now_us)
             {
@@ -333,8 +296,7 @@ impl ScalarUDFImpl for Date {
                         || !self.ansi_mode
                         || info.nullable(&format)?,
                     self.null_on_overflow,
-                )
-                .with_structured_mode(self.structured_mode);
+                );
                 return Ok(ExprSimplifyResult::Simplified(
                     ScalarUDF::from(pruned).call(vec![arg1]),
                 ));
@@ -364,7 +326,11 @@ impl ScalarUDFImpl for Date {
                     return Ok(PreimageResult::None);
                 }
                 let (lo, hi, label) = if tz_opt.is_some() {
-                    let Ok(tz) = self.resolve_spark_tz(info.config_options()) else {
+                    let Ok(tz) = resolve_optional_spark_tz(
+                        self.parsed_timezone,
+                        self.timezone.as_deref(),
+                        info.config_options(),
+                    ) else {
                         return Ok(PreimageResult::None);
                     };
                     let Some((lo, hi)) = date_utc_bounds_ticks(&tz, *target_days, unit) else {
@@ -471,15 +437,16 @@ impl ScalarUDFImpl for Date {
                         let Some(s) = val_acc.value_at(i) else {
                             return Ok(None);
                         };
-                        if !self.structured_mode
-                            && all_scalar
-                            && parse_special_datetime(s).is_some()
-                        {
+                        if all_scalar && parse_special_datetime(s).is_some() {
                             let (tz, now_us) = match special_ctx {
                                 Some(ctx) => ctx,
                                 None => {
                                     let ctx = (
-                                        self.resolve_spark_tz(&config_options)?,
+                                        resolve_optional_spark_tz(
+                                            self.parsed_timezone,
+                                            self.timezone.as_deref(),
+                                            &config_options,
+                                        )?,
                                         effective_query_start_utc_micros(&config_options, None),
                                     );
                                     special_ctx = Some(ctx);
@@ -490,7 +457,7 @@ impl ScalarUDFImpl for Date {
                                 return Ok(Some(d));
                             }
                         }
-                        Self::string_to_date32_with_mode(s, safe, self.structured_mode)
+                        Self::string_to_date32(s, safe)
                     })
                     .collect::<Result<_>>()?
             }
@@ -509,7 +476,11 @@ impl ScalarUDFImpl for Date {
                         "spark_date value and format arrays must have the same length"
                     );
                 }
-                let spark_tz = self.resolve_spark_tz(&config_options)?;
+                let spark_tz = resolve_optional_spark_tz(
+                    self.parsed_timezone,
+                    self.timezone.as_deref(),
+                    &config_options,
+                )?;
                 let mut fmt_memo = StrMemo::<Arc<DateTimeFormat>>::new();
                 (0..val_acc.len())
                     .map(|i| {
@@ -519,18 +490,12 @@ impl ScalarUDFImpl for Date {
                         };
                         let fmt =
                             fmt_memo.get_or_try_insert(pat, DateTimeFormat::for_parsing_cached)?;
-                        Self::formatted_string_to_date32(
-                            s,
-                            fmt.as_ref(),
-                            &spark_tz,
-                            safe,
-                            self.structured_mode,
-                        )
+                        Self::formatted_string_to_date32(s, fmt.as_ref(), &spark_tz, safe)
                     })
                     .collect::<Result<_>>()?
             }
         };
-        finish_columnar(Arc::new(out), all_scalar)
+        wrap_columnar_output(Arc::new(out), all_scalar)
     }
 }
 

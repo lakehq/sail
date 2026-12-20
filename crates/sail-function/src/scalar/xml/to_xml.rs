@@ -231,16 +231,6 @@ impl ScalarUDFImpl for ToXml {
         if !(1..=2).contains(&args.len()) {
             return exec_err!("`to_xml` requires 1 or 2 arguments, got {}", args.len());
         }
-        // Validate options eagerly before short-circuiting NULL or empty batches.
-        let options_map = match args.get(1) {
-            Some(opts_col) => StructuredOptionsMap::parse_columnar(opts_col, false, false)?,
-            None => StructuredOptionsMap::default(),
-        };
-        let options = ToXmlOptions::from_options_map(
-            &options_map,
-            &self.session_timezone,
-            config_options.as_ref(),
-        )?;
         let Some(first_arg) = args.first() else {
             return exec_err!("`to_xml` requires 1 or 2 arguments, got 0");
         };
@@ -255,6 +245,15 @@ impl ScalarUDFImpl for ToXml {
                 Ok(ColumnarValue::Array(new_null_array(dt, number_rows)))
             };
         }
+        let options_map = match args.get(1) {
+            Some(opts_col) => StructuredOptionsMap::parse_columnar(opts_col, false, false)?,
+            None => StructuredOptionsMap::default(),
+        };
+        let options = ToXmlOptions::from_options_map(
+            &options_map,
+            &self.session_timezone,
+            config_options.as_ref(),
+        )?;
 
         let struct_array = to_struct_array(first_arg)?;
         let result = spark_to_xml_inner(&struct_array, &options)?;

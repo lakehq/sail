@@ -11,7 +11,6 @@ use arrow::buffer::ScalarBuffer;
 use arrow::datatypes::{
     ArrowTimestampType, DataType, Date32Type, Date64Type, Field, FieldRef, TimeUnit,
 };
-use datafusion_common::config::ConfigOptions;
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
 };
@@ -28,12 +27,11 @@ use sail_common::datetime::calendar::{
 };
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
-use crate::scalar::datetime::make_date::finish_columnar;
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, finish_timestamp_array, scalar_str_ref,
+    StrMemo, StringArgAccessor, finish_timestamp_array, resolve_optional_spark_tz, scalar_str_ref,
     short_circuit_empty_or_null, strip_dict_and_ree, unpack_array_if_encoded, with_timestamp_array,
+    wrap_columnar_output,
 };
 
 #[inline]
@@ -245,20 +243,6 @@ impl DateTrunc {
 
     pub fn timezone(&self) -> Option<&str> {
         self.timezone.as_deref()
-    }
-
-    pub fn timezone_arc(&self) -> Option<&Arc<str>> {
-        self.timezone.as_ref()
-    }
-
-    fn resolve_spark_tz(&self, config: &ConfigOptions) -> Result<SparkTimeZone> {
-        if let Some(tz) = self.parsed_timezone {
-            return Ok(tz);
-        }
-        match self.timezone.as_deref() {
-            Some(tz) => SparkTimeZone::parse(tz).map_err(|e| exec_datafusion_err!("{e}")),
-            None => Ok(session_spark_time_zone(config)),
-        }
     }
 }
 
@@ -483,7 +467,11 @@ impl ScalarUDFImpl for DateTrunc {
                     let (spark_tz, out_tz): (SparkTimeZone, Option<Arc<str>>) = if tz_opt.is_some()
                     {
                         (
-                            self.resolve_spark_tz(&args.config_options)?,
+                            resolve_optional_spark_tz(
+                                self.parsed_timezone,
+                                self.timezone.as_deref(),
+                                &args.config_options,
+                            )?,
                             Some(Arc::from("UTC")),
                         )
                     } else {
@@ -513,7 +501,7 @@ impl ScalarUDFImpl for DateTrunc {
                 }
                 other => return exec_err!("date_trunc unsupported input type: {other}"),
             };
-            return finish_columnar(out_arr, both_scalar);
+            return wrap_columnar_output(out_arr, both_scalar);
         }
 
         let part_acc = StringArgAccessor::try_from_columnar(part_arg, args.number_rows)?;
@@ -535,7 +523,11 @@ impl ScalarUDFImpl for DateTrunc {
             DataType::Timestamp(_, tz_opt) => {
                 let (spark_tz, out_tz) = if tz_opt.is_some() {
                     (
-                        self.resolve_spark_tz(&args.config_options)?,
+                        resolve_optional_spark_tz(
+                            self.parsed_timezone,
+                            self.timezone.as_deref(),
+                            &args.config_options,
+                        )?,
                         Some(Arc::from("UTC")),
                     )
                 } else {

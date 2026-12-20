@@ -696,7 +696,7 @@ fn map_zip_with(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let right_type = right.get_type(schema.as_ref())?;
     if let (Some(left_key), Some(right_key)) = (map_key_type(&left_type), map_key_type(&right_type))
         && let Some(target_key_type) =
-            set_operation_coercion(left_key, right_key, plan_config.ansi_mode, "UTC")
+            set_operation_coercion(left_key, right_key, plan_config.ansi_mode)
     {
         left = cast_map_temporal_key(left, &left_type, &target_key_type);
         right = cast_map_temporal_key(right, &right_type, &target_key_type);

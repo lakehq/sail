@@ -8,7 +8,7 @@ use arrow::array::{
 };
 use arrow::datatypes::{ArrowTimestampType, DataType, Field, FieldRef, TimeUnit};
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -19,13 +19,12 @@ use sail_common::datetime::calendar::{
 use sail_common::datetime::parse::parse_time_nanoseconds;
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
-use crate::scalar::datetime::make_date::finish_columnar;
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, short_circuit_empty_or_null, strip_dict_and_ree,
-    unpack_array_if_encoded, with_time_array, with_timestamp_array,
+    StrMemo, StringArgAccessor, resolve_optional_spark_tz, short_circuit_empty_or_null,
+    strip_dict_and_ree, unpack_array_if_encoded, with_time_array, with_timestamp_array,
+    wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 
@@ -154,9 +153,6 @@ impl Time {
     pub fn timezone(&self) -> Option<&str> {
         self.timezone.as_deref()
     }
-    pub fn timezone_arc(&self) -> Option<&Arc<str>> {
-        self.timezone.as_ref()
-    }
     pub fn ansi_mode(&self) -> bool {
         self.ansi_mode
     }
@@ -175,16 +171,6 @@ impl Time {
             time_data_type_for_precision(self.precision)
         } else {
             DataType::Time64(TimeUnit::Microsecond)
-        }
-    }
-
-    fn resolve_spark_tz(&self, config: &ConfigOptions) -> Result<SparkTimeZone> {
-        if let Some(tz) = self.parsed_timezone {
-            return Ok(tz);
-        }
-        match self.timezone.as_deref() {
-            Some(tz) => SparkTimeZone::parse(tz).map_err(|e| exec_datafusion_err!("{e}")),
-            None => Ok(session_spark_time_zone(config)),
         }
     }
 
@@ -246,7 +232,13 @@ impl Time {
                 DataType::Timestamp(_, tz_opt) => {
                     let spark_tz = tz_opt
                         .is_some()
-                        .then(|| self.resolve_spark_tz(config))
+                        .then(|| {
+                            resolve_optional_spark_tz(
+                                self.parsed_timezone,
+                                self.timezone.as_deref(),
+                                config,
+                            )
+                        })
                         .transpose()?;
                     let mut cached_span = None;
                     with_timestamp_array!(&arr, |T, a| {
@@ -274,7 +266,7 @@ impl Time {
             }
         };
 
-        finish_columnar(
+        wrap_columnar_output(
             finish_time_array_from_nanos(values, self.precision),
             is_scalar,
         )
@@ -361,7 +353,7 @@ impl Time {
                 })
                 .collect::<Result<_>>()?
         };
-        finish_columnar(Arc::new(out), all_scalars)
+        wrap_columnar_output(Arc::new(out), all_scalars)
     }
 }
 

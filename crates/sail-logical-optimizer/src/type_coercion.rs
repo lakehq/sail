@@ -65,8 +65,8 @@ use datafusion_expr::type_coercion::{is_datetime, is_interval, is_signed_numeric
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     AsOfJoin, AsOfMatch, Cast, Expr, ExprSchemable, Join, Limit, LogicalPlan, MaterializedCte,
-    MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, Operator, Projection, Union,
-    ValueOrLambda, WindowFrame, WindowFrameBound, WindowFrameUnits, WriteOp, is_false,
+    MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, Operator, Projection, TryCast,
+    Union, ValueOrLambda, WindowFrame, WindowFrameBound, WindowFrameUnits, WriteOp, is_false,
     is_not_false, is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
 };
 use itertools::{Itertools as _, izip};
@@ -80,6 +80,7 @@ use sail_common_datafusion::type_coercion::binary_type_coercion::{
 };
 use sail_function::scalar::datetime::lower_cast::{
     contains_temporal_or_interval_type, rewrite_session_timestamp_expr_transformed,
+    rewrite_session_timestamp_node,
 };
 
 /// Performs type coercion by determining the schema
@@ -366,7 +367,7 @@ impl<'a> TypeCoercionRewriter<'a> {
         Ok((subquery, changed))
     }
 
-    fn rewrite_temporal_transformed(
+    fn rewrite_temporal_node_transformed(
         &self,
         expr: Expr,
         schema: &DFSchema,
@@ -382,21 +383,29 @@ impl<'a> TypeCoercionRewriter<'a> {
                     changed,
                 ))
             }
-            other => rewrite_session_timestamp_expr_transformed(other, schema, config),
+            other => rewrite_session_timestamp_node(other, schema, config),
         }
     }
 
-    fn rewrite_temporal(&self, expr: Expr, schema: &DFSchema) -> Result<Expr> {
-        Ok(self.rewrite_temporal_transformed(expr, schema)?.data)
+    fn rewrite_temporal_node(&self, expr: Expr, schema: &DFSchema) -> Result<Expr> {
+        Ok(self.rewrite_temporal_node_transformed(expr, schema)?.data)
     }
 
-    fn rewrite_subquery_if_needed(&self, expr: Expr) -> Result<Expr> {
-        match expr {
-            Expr::ScalarSubquery(subquery) => Ok(Expr::ScalarSubquery(
-                self.rewrite_subquery_projection(subquery)?.0,
-            )),
-            other => Ok(other),
+    fn widen_nested_cast_field(&mut self, inner: &Expr, mut field: FieldRef) -> (FieldRef, bool) {
+        let mut field_widened = false;
+        if field.data_type().is_nested()
+            && let Some(Some(before_src)) = self.nested_cast_src_types.pop()
+            && let Ok(after_src) = inner.get_type(self.schema)
+            && after_src != before_src
+        {
+            let widened =
+                widen_newly_nullable_nested_type(field.data_type(), &before_src, &after_src);
+            if &widened != field.data_type() {
+                field = Arc::new(field.as_ref().clone().with_data_type(widened));
+                field_widened = true;
+            }
         }
+        (field, field_widened)
     }
 
     /// Coerce the [`LogicalPlan`].
@@ -467,7 +476,7 @@ impl<'a> TypeCoercionRewriter<'a> {
                         if cell_dt != unified_dt {
                             let prev = std::mem::replace(cell, lit(false));
                             let casted = Expr::Cast(Cast::new(Box::new(prev), unified_dt.clone()));
-                            let lowered = self.rewrite_temporal(casted, self.schema)?;
+                            let lowered = self.rewrite_temporal_node(casted, self.schema)?;
                             let (_, lowered_field) = lowered.to_field(self.schema)?;
                             col_nullable |= lowered_field.is_nullable();
                             *cell = lowered;
@@ -516,20 +525,20 @@ impl<'a> TypeCoercionRewriter<'a> {
                     for (column, value) in assignments {
                         let field = target_schema.field_with_unqualified_name(column)?;
                         let casted = value.clone().cast_to(field.data_type(), self.schema)?;
-                        *value = self.rewrite_temporal(casted, self.schema)?;
+                        *value = self.rewrite_temporal_node(casted, self.schema)?;
                     }
                 }
                 datafusion_expr::dml::MergeIntoAction::Insert { columns, values } => {
                     if columns.is_empty() {
                         for (value, field) in values.iter_mut().zip(target_schema.fields()) {
                             let casted = value.clone().cast_to(field.data_type(), self.schema)?;
-                            *value = self.rewrite_temporal(casted, self.schema)?;
+                            *value = self.rewrite_temporal_node(casted, self.schema)?;
                         }
                     } else {
                         for (column, value) in columns.iter().zip(values) {
                             let field = target_schema.field_with_unqualified_name(column)?;
                             let casted = value.clone().cast_to(field.data_type(), self.schema)?;
-                            *value = self.rewrite_temporal(casted, self.schema)?;
+                            *value = self.rewrite_temporal_node(casted, self.schema)?;
                         }
                     }
                 }
@@ -560,8 +569,8 @@ impl<'a> TypeCoercionRewriter<'a> {
                 let (lhs, rhs) =
                     self.coerce_binary_op(lhs, left_schema, Operator::Eq, rhs, right_schema)?;
                 Ok((
-                    self.rewrite_temporal(lhs, left_schema)?,
-                    self.rewrite_temporal(rhs, right_schema)?,
+                    self.rewrite_temporal_node(lhs, left_schema)?,
+                    self.rewrite_temporal_node(rhs, right_schema)?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -589,8 +598,8 @@ impl<'a> TypeCoercionRewriter<'a> {
                     join.right.schema(),
                 )?;
                 Ok((
-                    self.rewrite_temporal(left, join.left.schema())?,
-                    self.rewrite_temporal(right, join.right.schema())?,
+                    self.rewrite_temporal_node(left, join.left.schema())?,
+                    self.rewrite_temporal_node(right, join.right.schema())?,
                 ))
             })
             .collect::<Result<_>>()?;
@@ -601,8 +610,8 @@ impl<'a> TypeCoercionRewriter<'a> {
             join.match_condition.right,
             join.right.schema(),
         )?;
-        let left = self.rewrite_temporal(left, join.left.schema())?;
-        let right = self.rewrite_temporal(right, join.right.schema())?;
+        let left = self.rewrite_temporal_node(left, join.left.schema())?;
+        let right = self.rewrite_temporal_node(right, join.right.schema())?;
         join.match_condition = Box::new(AsOfMatch {
             left,
             op: join.match_condition.op,
@@ -726,14 +735,16 @@ impl<'a> TypeCoercionRewriter<'a> {
                 DataType::Date32 | DataType::Date64
             ) || unwrap_dictionary_and_ree(data_type).is_string())
         {
-            let ltz = Expr::Cast(Cast::new(
-                Box::new(expr),
-                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-            ));
+            let ltz = self.rewrite_temporal_node(
+                Expr::Cast(Cast::new(
+                    Box::new(expr),
+                    DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+                )),
+                schema,
+            )?;
             return Ok(Expr::Cast(Cast::new(Box::new(ltz), target_type.clone())));
         }
-        let casted = expr.cast_to(target_type, schema)?;
-        self.rewrite_subquery_if_needed(casted)
+        expr.cast_to(target_type, schema)
     }
 
     fn coerce_date_time_math_op(
@@ -876,11 +887,15 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
     type Node = Expr;
 
     fn f_down(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
-        if let Expr::Cast(ref cast_expr) = expr
-            && cast_expr.field.data_type().is_nested()
-        {
-            self.nested_cast_src_types
-                .push(cast_expr.expr.get_type(self.schema).ok());
+        match &expr {
+            Expr::Cast(Cast { expr: inner, field })
+            | Expr::TryCast(TryCast { expr: inner, field })
+                if field.data_type().is_nested() =>
+            {
+                self.nested_cast_src_types
+                    .push(inner.get_type(self.schema).ok());
+            }
+            _ => {}
         }
         Ok(Transformed::no(expr))
     }
@@ -957,7 +972,16 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                             self.schema,
                             self.session_time_zone,
                         )?;
-                        let expr = self.rewrite_temporal(expr, self.schema)?;
+                        let expr = match expr {
+                            Expr::ScalarFunction(ScalarFunction { func, args }) => {
+                                let args = args
+                                    .into_iter()
+                                    .map(|arg| self.rewrite_temporal_node(arg, self.schema))
+                                    .collect::<Result<Vec<_>>>()?;
+                                Expr::ScalarFunction(ScalarFunction::new_udf(func, args))
+                            }
+                            other => self.rewrite_temporal_node(other, self.schema)?,
+                        };
                         let (subquery, _) = self.rewrite_subquery_projection(subquery)?;
                         Ok(Transformed::yes(Expr::InSubquery(InSubquery::new(
                             Box::new(expr),
@@ -976,7 +1000,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                         .ok_or(plan_datafusion_err!(
                             "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
                         ))?;
-                        let expr = self.rewrite_temporal(
+                        let expr = self.rewrite_temporal_node(
                             expr.cast_to(&common_type, self.schema)?,
                             self.schema,
                         )?;
@@ -1028,8 +1052,8 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     outer_ref_columns,
                     spans: subquery.spans,
                 };
-                let expr =
-                    self.rewrite_temporal(expr.cast_to(&common_type, self.schema)?, self.schema)?;
+                let expr = self
+                    .rewrite_temporal_node(expr.cast_to(&common_type, self.schema)?, self.schema)?;
                 let (subquery, _) =
                     self.rewrite_subquery_projection(cast_subquery(new_subquery, &common_type)?)?;
                 Ok(Transformed::yes(Expr::SetComparison(SetComparison::new(
@@ -1039,36 +1063,40 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     quantifier,
                 ))))
             }
-            Expr::Not(expr) => Ok(Transformed::yes(not(self.rewrite_temporal(
+            Expr::Not(expr) => Ok(Transformed::yes(not(self.rewrite_temporal_node(
                 get_casted_expr_for_bool_op(*expr, self.schema)?,
                 self.schema,
             )?))),
-            Expr::IsTrue(expr) => Ok(Transformed::yes(is_true(self.rewrite_temporal(
+            Expr::IsTrue(expr) => Ok(Transformed::yes(is_true(self.rewrite_temporal_node(
                 get_casted_expr_for_bool_op(*expr, self.schema)?,
                 self.schema,
             )?))),
-            Expr::IsNotTrue(expr) => Ok(Transformed::yes(is_not_true(self.rewrite_temporal(
-                get_casted_expr_for_bool_op(*expr, self.schema)?,
-                self.schema,
-            )?))),
-            Expr::IsFalse(expr) => Ok(Transformed::yes(is_false(self.rewrite_temporal(
-                get_casted_expr_for_bool_op(*expr, self.schema)?,
-                self.schema,
-            )?))),
-            Expr::IsNotFalse(expr) => Ok(Transformed::yes(is_not_false(self.rewrite_temporal(
-                get_casted_expr_for_bool_op(*expr, self.schema)?,
-                self.schema,
-            )?))),
-            Expr::IsUnknown(expr) => Ok(Transformed::yes(is_unknown(self.rewrite_temporal(
-                get_casted_expr_for_bool_op(*expr, self.schema)?,
-                self.schema,
-            )?))),
-            Expr::IsNotUnknown(expr) => {
-                Ok(Transformed::yes(is_not_unknown(self.rewrite_temporal(
+            Expr::IsNotTrue(expr) => {
+                Ok(Transformed::yes(is_not_true(self.rewrite_temporal_node(
                     get_casted_expr_for_bool_op(*expr, self.schema)?,
                     self.schema,
                 )?)))
             }
+            Expr::IsFalse(expr) => Ok(Transformed::yes(is_false(self.rewrite_temporal_node(
+                get_casted_expr_for_bool_op(*expr, self.schema)?,
+                self.schema,
+            )?))),
+            Expr::IsNotFalse(expr) => {
+                Ok(Transformed::yes(is_not_false(self.rewrite_temporal_node(
+                    get_casted_expr_for_bool_op(*expr, self.schema)?,
+                    self.schema,
+                )?)))
+            }
+            Expr::IsUnknown(expr) => Ok(Transformed::yes(is_unknown(self.rewrite_temporal_node(
+                get_casted_expr_for_bool_op(*expr, self.schema)?,
+                self.schema,
+            )?))),
+            Expr::IsNotUnknown(expr) => Ok(Transformed::yes(is_not_unknown(
+                self.rewrite_temporal_node(
+                    get_casted_expr_for_bool_op(*expr, self.schema)?,
+                    self.schema,
+                )?,
+            ))),
             Expr::Negative(expr) => {
                 let data_type = expr.get_type(self.schema)?;
                 if data_type.is_null()
@@ -1091,8 +1119,8 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 let op_name = if case_insensitive { "ILIKE" } else { "LIKE" };
                 let (expr, pattern) =
                     self.coerce_like_operands(*expr, *pattern, like_coercion, op_name, true)?;
-                let expr = Box::new(self.rewrite_temporal(*expr, self.schema)?);
-                let pattern = Box::new(self.rewrite_temporal(*pattern, self.schema)?);
+                let expr = Box::new(self.rewrite_temporal_node(*expr, self.schema)?);
+                let pattern = Box::new(self.rewrite_temporal_node(*pattern, self.schema)?);
                 Ok(Transformed::yes(Expr::Like(Like::new(
                     negated,
                     expr,
@@ -1119,8 +1147,8 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     "SIMILAR TO",
                     false,
                 )?;
-                let expr = Box::new(self.rewrite_temporal(*expr, self.schema)?);
-                let pattern = Box::new(self.rewrite_temporal(*pattern, self.schema)?);
+                let expr = Box::new(self.rewrite_temporal_node(*expr, self.schema)?);
+                let pattern = Box::new(self.rewrite_temporal_node(*pattern, self.schema)?);
                 Ok(Transformed::yes(Expr::SimilarTo(Like::new(
                     negated,
                     expr,
@@ -1133,9 +1161,17 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 let (left, right) =
                     self.coerce_binary_op(*left, self.schema, op, *right, self.schema)?;
                 let binary = Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)));
-                Ok(Transformed::yes(
-                    self.rewrite_temporal(binary, self.schema)?,
-                ))
+                let res = self.rewrite_temporal_node_transformed(binary, self.schema)?;
+                let expr = if res.transformed {
+                    res.data
+                } else if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = res.data {
+                    let left = self.rewrite_temporal_node(*left, self.schema)?;
+                    let right = self.rewrite_temporal_node(*right, self.schema)?;
+                    Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))
+                } else {
+                    res.data
+                };
+                Ok(Transformed::yes(expr))
             }
             Expr::Between(Between {
                 expr,
@@ -1166,12 +1202,18 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                             "Failed to coerce types {expr_type}, {low_type} and {high_type} in BETWEEN expression"
                         )
                     })?;
-                let expr =
-                    self.rewrite_temporal(expr.cast_to(&coercion_type, self.schema)?, self.schema)?;
-                let low =
-                    self.rewrite_temporal(low.cast_to(&coercion_type, self.schema)?, self.schema)?;
-                let high =
-                    self.rewrite_temporal(high.cast_to(&coercion_type, self.schema)?, self.schema)?;
+                let expr = self.rewrite_temporal_node(
+                    expr.cast_to(&coercion_type, self.schema)?,
+                    self.schema,
+                )?;
+                let low = self.rewrite_temporal_node(
+                    low.cast_to(&coercion_type, self.schema)?,
+                    self.schema,
+                )?;
+                let high = self.rewrite_temporal_node(
+                    high.cast_to(&coercion_type, self.schema)?,
+                    self.schema,
+                )?;
                 Ok(Transformed::yes(Expr::Between(Between::new(
                     Box::new(expr),
                     negated,
@@ -1206,22 +1248,24 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     ),
                     Some(coerced_type) => {
                         // find the coerced type
-                        let cast_expr = self.rewrite_subquery_if_needed(
+                        let cast_expr = self.rewrite_temporal_node(
                             expr.cast_to(&coerced_type, self.schema)?,
+                            self.schema,
                         )?;
                         let cast_list_expr = list
                             .into_iter()
                             .map(|list_expr| {
-                                self.rewrite_subquery_if_needed(
+                                self.rewrite_temporal_node(
                                     list_expr.cast_to(&coerced_type, self.schema)?,
+                                    self.schema,
                                 )
                             })
                             .collect::<Result<Vec<_>>>()?;
-                        let in_list =
-                            Expr::InList(InList::new(Box::new(cast_expr), cast_list_expr, negated));
-                        Ok(Transformed::yes(
-                            self.rewrite_temporal(in_list, self.schema)?,
-                        ))
+                        Ok(Transformed::yes(Expr::InList(InList::new(
+                            Box::new(cast_expr),
+                            cast_list_expr,
+                            negated,
+                        ))))
                     }
                 }
             }
@@ -1229,21 +1273,21 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 let mut case = coerce_case_expression(case, self.schema, self.session_time_zone)?;
                 case.expr = case
                     .expr
-                    .map(|e| self.rewrite_temporal(*e, self.schema).map(Box::new))
+                    .map(|e| self.rewrite_temporal_node(*e, self.schema).map(Box::new))
                     .transpose()?;
                 case.when_then_expr = case
                     .when_then_expr
                     .into_iter()
                     .map(|(w, t)| {
                         Ok((
-                            Box::new(self.rewrite_temporal(*w, self.schema)?),
-                            Box::new(self.rewrite_temporal(*t, self.schema)?),
+                            Box::new(self.rewrite_temporal_node(*w, self.schema)?),
+                            Box::new(self.rewrite_temporal_node(*t, self.schema)?),
                         ))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 case.else_expr = case
                     .else_expr
-                    .map(|e| self.rewrite_temporal(*e, self.schema).map(Box::new))
+                    .map(|e| self.rewrite_temporal_node(*e, self.schema).map(Box::new))
                     .transpose()?;
                 Ok(Transformed::yes(Expr::Case(case)))
             }
@@ -1254,7 +1298,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     func.as_ref(),
                 )?
                 .into_iter()
-                .map(|arg| self.rewrite_temporal(arg, self.schema))
+                .map(|arg| self.rewrite_temporal_node(arg, self.schema))
                 .collect::<Result<Vec<_>>>()?;
                 Ok(Transformed::yes(Expr::ScalarFunction(
                     ScalarFunction::new_udf(func, new_expr),
@@ -1273,12 +1317,12 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             }) => {
                 let new_expr = coerce_arguments_for_signature(args, self.schema, func.as_ref())?
                     .into_iter()
-                    .map(|arg| self.rewrite_temporal(arg, self.schema))
+                    .map(|arg| self.rewrite_temporal_node(arg, self.schema))
                     .collect::<Result<Vec<_>>>()?;
 
                 let filter = filter
                     .map(|filter| {
-                        self.rewrite_temporal(
+                        self.rewrite_temporal_node(
                             filter.cast_to(&DataType::Boolean, self.schema)?,
                             self.schema,
                         )
@@ -1322,12 +1366,12 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     }
                 }
                 .into_iter()
-                .map(|arg| self.rewrite_temporal(arg, self.schema))
+                .map(|arg| self.rewrite_temporal_node(arg, self.schema))
                 .collect::<Result<Vec<_>>>()?;
 
                 let filter = filter
                     .map(|filter| {
-                        self.rewrite_temporal(
+                        self.rewrite_temporal_node(
                             filter.cast_to(&DataType::Boolean, self.schema)?,
                             self.schema,
                         )
@@ -1367,7 +1411,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     .map(|(arg, new_field)| match (&arg, new_field) {
                         (Expr::Lambda(_lambda), ValueOrLambda::Lambda(_)) => Ok(arg),
                         (Expr::Lambda(_lambda), ValueOrLambda::Value(_)) => internal_err!("value_fields_with_higher_order_udf returned a value for a lambda argument"),
-                        (_, ValueOrLambda::Value(new_field)) => self.rewrite_temporal(
+                        (_, ValueOrLambda::Value(new_field)) => self.rewrite_temporal_node(
                             arg.cast_to(new_field.data_type(), self.schema)?,
                             self.schema,
                         ),
@@ -1380,32 +1424,22 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 )))
             }
             Expr::Cast(Cast { expr: inner, field }) => {
-                let mut field = field;
-                let mut field_widened = false;
-                if field.data_type().is_nested()
-                    && let Some(Some(before_src)) = self.nested_cast_src_types.pop()
-                    && let Ok(after_src) = inner.get_type(self.schema)
-                    && after_src != before_src
-                {
-                    let widened = widen_newly_nullable_nested_type(
-                        field.data_type(),
-                        &before_src,
-                        &after_src,
-                    );
-                    if &widened != field.data_type() {
-                        field = Arc::new(field.as_ref().clone().with_data_type(widened));
-                        field_widened = true;
-                    }
-                }
+                let (field, field_widened) = self.widen_nested_cast_field(&inner, field);
                 let cast_expr = Expr::Cast(Cast::new_from_field(inner, field));
-                let res = self.rewrite_temporal_transformed(cast_expr, self.schema)?;
+                let res = self.rewrite_temporal_node_transformed(cast_expr, self.schema)?;
                 Ok(Transformed::new_transformed(
                     res.data,
                     field_widened || res.transformed,
                 ))
             }
-            Expr::TryCast(try_cast) => {
-                self.rewrite_temporal_transformed(Expr::TryCast(try_cast), self.schema)
+            Expr::TryCast(TryCast { expr: inner, field }) => {
+                let (field, field_widened) = self.widen_nested_cast_field(&inner, field);
+                let try_cast_expr = Expr::TryCast(TryCast::new_from_field(inner, field));
+                let res = self.rewrite_temporal_node_transformed(try_cast_expr, self.schema)?;
+                Ok(Transformed::new_transformed(
+                    res.data,
+                    field_widened || res.transformed,
+                ))
             }
             Expr::OuterReferenceColumn(field, col) => {
                 if let Ok((_, ext_field)) = self.schema.qualified_field_from_column(&col)

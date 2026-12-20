@@ -150,19 +150,20 @@ impl<'a> PlanResolver<'a> {
         )?)
     }
 
-    /// Evaluates a constant expression against an explicit [`ConfigOptions`].
-    pub(crate) fn evaluate_constant_expr_with_options(
+    /// Analyzes and simplifies a standalone expression against an explicit [`ConfigOptions`],
+    /// leaving non-constant expressions (such as subqueries or aggregates) un-evaluated.
+    pub(crate) fn simplify_standalone_expr_with_options(
         options: &Arc<ConfigOptions>,
         schema: &DFSchema,
         expr: Expr,
-    ) -> datafusion_common::Result<ScalarValue> {
-        if let Expr::Literal(scalar, _) = expr {
-            return Ok(scalar);
+    ) -> datafusion_common::Result<Expr> {
+        if matches!(expr, Expr::Literal(_, _)) {
+            return Ok(expr);
         }
         let schema_ref = Arc::new(schema.clone());
         let expr = Self::analyze_standalone_expr_with_options(expr, &schema_ref, options)?;
-        if let Expr::Literal(scalar, _) = expr {
-            return Ok(scalar);
+        if matches!(expr, Expr::Literal(_, _)) {
+            return Ok(expr);
         }
         let query_start = query_start_utc_micros(options)
             .and_then(chrono::DateTime::from_timestamp_micros)
@@ -172,9 +173,18 @@ impl<'a> PlanResolver<'a> {
             .with_config_options(Arc::clone(options))
             .with_query_execution_start_time(query_start)
             .build();
-        let simplified = ExprSimplifier::new(context)
+        ExprSimplifier::new(context)
             .with_max_cycles(10)
-            .simplify(expr)?;
+            .simplify(expr)
+    }
+
+    /// Evaluates a constant expression against an explicit [`ConfigOptions`].
+    pub(crate) fn evaluate_constant_expr_with_options(
+        options: &Arc<ConfigOptions>,
+        schema: &DFSchema,
+        expr: Expr,
+    ) -> datafusion_common::Result<ScalarValue> {
+        let simplified = Self::simplify_standalone_expr_with_options(options, schema, expr)?;
         if let Expr::Literal(scalar, _) = simplified {
             return Ok(scalar);
         }
