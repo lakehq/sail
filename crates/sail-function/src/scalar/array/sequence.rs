@@ -19,12 +19,14 @@ use datafusion_expr::{
     HigherOrderUDFImpl, LambdaParametersProgress, ReturnFieldArgs, ScalarFunctionArgs,
     ScalarUDFImpl, Signature, ValueOrLambda, Volatility,
 };
-use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common::utils::datetime::{
-    MICROS_PER_DAY, civil_from_days, is_fixed_zero_offset_timezone,
+use sail_common::datetime::calendar::{
+    MICROS_PER_DAY, add_months_civil, civil_from_days, days_from_civil,
 };
+use sail_common::datetime::is_fixed_zero_offset_timezone;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::formatter::IntervalMonthDayNanoFormatter;
 
+use crate::scalar::datetime::utils::common::is_valid_spark_timezone_const;
 use crate::scalar::utils::lambda::{
     evaluate_lambda_rows, evaluate_lambdas_until_null, scatter_active_rows,
 };
@@ -58,7 +60,7 @@ impl Sequence {
     }
 
     fn parse_session_timezone(&self) -> Result<SparkTimeZone> {
-        SparkTimeZone::parse(&self.session_timezone).map_err(|e| exec_datafusion_err!("{e}"))
+        is_valid_spark_timezone_const(&self.session_timezone)
     }
 }
 
@@ -858,46 +860,15 @@ fn scaled_i64(value: i64, index: usize) -> Result<i64> {
     Ok(value.wrapping_mul(index))
 }
 
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if year.rem_euclid(4) == 0
-            && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0) =>
-        {
-            29
-        }
-        _ => 28,
-    }
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = year - if month <= 2 { 1 } else { 0 };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let shifted_month = i64::from(month) + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
 fn add_wide_calendar_interval(start: i128, months: i32, days: i32, micros: i64) -> Result<i128> {
     let epoch_day = i64::try_from(start.div_euclid(i128::from(MICROS_PER_DAY)))
         .map_err(|_| exec_datafusion_err!("cannot convert sequence timestamp {start}"))?;
     let micros_of_day = start.rem_euclid(i128::from(MICROS_PER_DAY));
     let (year, month, day) = civil_from_days(epoch_day);
-
-    let month_index = year
-        .checked_mul(12)
-        .and_then(|value| value.checked_add(i64::from(month - 1)))
-        .and_then(|value| value.checked_add(i64::from(months)))
+    let (year, month, day) = add_months_civil(year, month, day, i64::from(months))
         .ok_or_else(|| exec_datafusion_err!("cannot add {months} months to {start}"))?;
-    let year = month_index.div_euclid(12);
-    let month = u32::try_from(month_index.rem_euclid(12) + 1)
-        .map_err(|_| exec_datafusion_err!("cannot add {months} months to {start}"))?;
-    let day = day.min(days_in_month(year, month));
     let epoch_day = days_from_civil(year, month, day)
-        .checked_add(i64::from(days))
+        .and_then(|d| d.checked_add(i64::from(days)))
         .ok_or_else(|| exec_datafusion_err!("cannot add {days} days to {start}"))?;
 
     Ok(i128::from(epoch_day) * i128::from(MICROS_PER_DAY) + micros_of_day + i128::from(micros))

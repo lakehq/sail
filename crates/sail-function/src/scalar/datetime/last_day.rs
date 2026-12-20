@@ -11,11 +11,13 @@ use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_expr_common::interval_arithmetic::Interval;
-use sail_common::datetime::calendar::{civil_from_days_wide, date32_from_civil, days_in_month};
+use sail_common::datetime::calendar::{
+    MILLIS_PER_DAY, civil_from_days, date32_from_civil, days_in_month,
+};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
-use crate::scalar::datetime::date_trunc::unpack_if_encoded;
+use crate::scalar::datetime::utils::common::{strip_dict_and_ree, unpack_array_if_encoded};
 
 /// Spark-compatible `last_day` expression backed by wide proleptic Gregorian `calendar.rs` (`±5.88M` years).
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -79,37 +81,39 @@ impl ScalarUDFImpl for LastDay {
         };
         let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
         if let ColumnarValue::Scalar(sv) = arg {
-            if sv.is_null() {
-                return Ok(ColumnarValue::Scalar(ScalarValue::Date32(None)));
-            }
-            if let ScalarValue::Date32(Some(days)) = sv {
-                return Ok(ColumnarValue::Scalar(ScalarValue::Date32(Some(
-                    spark_last_day_from_days(i64::from(*days))?,
-                ))));
-            }
-            if let ScalarValue::Date64(Some(ms)) = sv {
-                return Ok(ColumnarValue::Scalar(ScalarValue::Date32(Some(
-                    spark_last_day_from_days(ms.div_euclid(86_400_000))?,
-                ))));
+            match sv {
+                s if s.is_null() => return Ok(ColumnarValue::Scalar(ScalarValue::Date32(None))),
+                ScalarValue::Date32(Some(days)) => {
+                    return Ok(ColumnarValue::Scalar(ScalarValue::Date32(Some(
+                        spark_last_day_from_days(i64::from(*days))?,
+                    ))));
+                }
+                ScalarValue::Date64(Some(ms)) => {
+                    return Ok(ColumnarValue::Scalar(ScalarValue::Date32(Some(
+                        spark_last_day_from_days(ms.div_euclid(MILLIS_PER_DAY))?,
+                    ))));
+                }
+                _ => {}
             }
         }
         let rows = if is_scalar { 1 } else { number_rows };
-        let array = unpack_if_encoded(&arg.to_array(rows)?)?;
+        let array = unpack_array_if_encoded(&arg.to_array(rows)?)?;
         let result: ArrayRef = match array.data_type() {
             DataType::Null => Arc::new(Date32Array::new_null(array.len())),
             DataType::Date32 => {
-                let result: Date32Array = array
-                    .as_primitive::<Date32Type>()
-                    .try_unary(|d| spark_last_day_from_days(i64::from(d)))?
-                    .with_data_type(DataType::Date32);
-                Arc::new(result)
+                let arr = array
+                    .as_primitive_opt::<Date32Type>()
+                    .ok_or_else(|| exec_datafusion_err!("expected Date32 array"))?;
+                let out: Date32Array = arr.try_unary(|d| spark_last_day_from_days(i64::from(d)))?;
+                Arc::new(out)
             }
             DataType::Date64 => {
-                let result: Date32Array = array
-                    .as_primitive::<Date64Type>()
-                    .try_unary(|ms| spark_last_day_from_days(ms.div_euclid(86_400_000)))?
-                    .with_data_type(DataType::Date32);
-                Arc::new(result)
+                let arr = array
+                    .as_primitive_opt::<Date64Type>()
+                    .ok_or_else(|| exec_datafusion_err!("expected Date64 array"))?;
+                let out: Date32Array =
+                    arr.try_unary(|ms| spark_last_day_from_days(ms.div_euclid(MILLIS_PER_DAY)))?;
+                Arc::new(out)
             }
             other => return Err(unsupported_data_type_exec_err("last_day", "DATE", other)),
         };
@@ -132,7 +136,7 @@ impl ScalarUDFImpl for LastDay {
             ));
         };
         match unwrap_dictionary_and_ree(dt) {
-            DataType::Date32 | DataType::Date64 => Ok(vec![dt.clone()]),
+            DataType::Date32 | DataType::Date64 => Ok(vec![strip_dict_and_ree(dt)]),
             DataType::Null | DataType::Timestamp(_, _) => Ok(vec![DataType::Date32]),
             t if t.is_string() => Ok(vec![DataType::Date32]),
             _ => plan_err!(
@@ -156,13 +160,10 @@ impl ScalarUDFImpl for LastDay {
         let Expr::Literal(ScalarValue::Date32(Some(d)), _) = lit_expr else {
             return Ok(PreimageResult::None);
         };
-        let Some((year, month, dom)) = civil_from_days_wide(i64::from(*d)) else {
-            return Ok(PreimageResult::None);
-        };
+        let (year, month, dom) = civil_from_days(i64::from(*d));
         let Some(max_dom) = days_in_month(year, month) else {
             return Ok(PreimageResult::None);
         };
-        // If `d` is not the last day of its month, `last_day(x) = d` is unsatisfiable.
         if dom != max_dom {
             return Ok(PreimageResult::None);
         }
@@ -183,9 +184,7 @@ impl ScalarUDFImpl for LastDay {
 }
 
 fn spark_last_day_from_days(days: i64) -> Result<i32> {
-    let (year, month, _) = civil_from_days_wide(days).ok_or_else(|| {
-        exec_datafusion_err!("[DATETIME_OVERFLOW] Spark `last_day`: days {days} out of range")
-    })?;
+    let (year, month, _) = civil_from_days(days);
     let max_day = days_in_month(year, month).ok_or_else(|| {
         exec_datafusion_err!("Spark `last_day`: invalid month {month} for days {days}")
     })?;

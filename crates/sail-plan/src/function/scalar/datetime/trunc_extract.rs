@@ -16,7 +16,6 @@ use sail_function::scalar::datetime::date_trunc::DateTrunc;
 use sail_function::scalar::datetime::time::Time;
 use sail_function::scalar::datetime::time_trunc::TimeTrunc;
 use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
-use sail_function::scalar::datetime::trunc_date::TruncDate;
 use sail_function::scalar::datetime::year::Year;
 use sail_function::scalar::variant::variant_get::VariantGet;
 use sail_python_udf::udf::expr_contains_python_udf;
@@ -180,7 +179,7 @@ fn date_part(input: ScalarFunctionInput) -> PlanResult<Expr> {
             .with_interval_qualifier(qualifier),
     );
     match field.map(str::to_ascii_uppercase).as_deref() {
-        Some("DOW" | "DAYOFWEEK") => Ok(udf.call(vec![lit("DOW"), date]) + lit(1)),
+        Some("DOW" | "DAYOFWEEK") => Ok(udf.call(vec![lit("DOW"), date])),
         Some("DOW_ISO" | "DAYOFWEEK_ISO") => Ok(udf.call(vec![lit("ISODOW"), date])),
         _ => Ok(udf.call(vec![part, date])),
     }
@@ -189,8 +188,13 @@ fn date_part(input: ScalarFunctionInput) -> PlanResult<Expr> {
 fn trunc(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let (date, part) = input.arguments.two()?;
     let context = &input.function_context;
-    let date_arg = coerce_to_session_date(date, context, true)?;
-    Ok(ScalarUDF::from(TruncDate::new()).call(vec![date_arg, part]))
+    let dt = date.get_type(context.schema)?;
+    let date_arg = if unwrap_dictionary_and_ree(&dt).is_null() {
+        cast(date, DataType::Date32)
+    } else {
+        coerce_to_session_date(date, context, true)?
+    };
+    Ok(ScalarUDF::from(DateTrunc::new()).call(vec![part, date_arg]))
 }
 
 fn date_trunc(input: ScalarFunctionInput) -> PlanResult<Expr> {
@@ -345,7 +349,7 @@ pub(super) fn list_functions() -> Vec<(&'static str, ScalarFunction)> {
         ),
         (
             "dayofweek",
-            F::custom(|input| Ok(session_date_part(input, "dayofweek", "DOW")? + lit(1))),
+            F::custom(|input| session_date_part(input, "dayofweek", "DOW")),
         ),
         (
             "dayofyear",
@@ -380,7 +384,7 @@ pub(super) fn list_functions() -> Vec<(&'static str, ScalarFunction)> {
         ("trunc", F::custom(trunc)),
         (
             "weekday",
-            F::custom(|input| Ok((session_date_part(input, "weekday", "DOW")? + lit(6)) % lit(7))),
+            F::custom(|input| Ok((session_date_part(input, "weekday", "DOW")? + lit(5)) % lit(7))),
         ),
         (
             "weekofyear",

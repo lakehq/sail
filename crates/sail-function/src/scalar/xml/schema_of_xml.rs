@@ -4,8 +4,9 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, MapArray, StringArray};
+use arrow::array::{Array, ArrayRef, AsArray, StringArray};
 use arrow_schema::{DataType, Field, FieldRef, TimeUnit};
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::{
     DataFusionError, Result, exec_datafusion_err, exec_err, internal_err, plan_err,
 };
@@ -13,17 +14,15 @@ use datafusion_expr::function::Hint;
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use datafusion_functions::downcast_arg;
 use datafusion_functions::utils::make_scalar_function;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use sail_common::datetime::timezone::SparkTimeZone;
 
-use crate::scalar::datetime::convert_tz::unpack_if_encoded;
-use crate::scalar::datetime::utils::exec::StringColumnAccessor;
+use crate::scalar::datetime::utils::common::{StringArgAccessor, unpack_array_if_encoded};
 use crate::scalar::datetime::utils::format::DateTimeFormat;
-use crate::scalar::datetime::utils::structured::{
-    DATE_FORMAT_DEFAULT, extract_map_row0_entries, parse_structured_timestamp,
+use crate::scalar::utils::structured_temporal::{
+    DATE_FORMAT_DEFAULT, StructuredOptionsMap, StructuredTemporalOptions, parse_structured_date32,
+    parse_structured_timestamp,
 };
 use crate::utils::schema_inference::{
     InferredType, TypeMerger, merge_decimals, type_coercion, validation,
@@ -34,7 +33,6 @@ pub struct SchemaOfXml {
     signature: Signature,
     case_sensitive: bool,
     timestamp_ntz: bool,
-    session_timezone: Arc<str>,
 }
 
 impl SchemaOfXml {
@@ -43,22 +41,7 @@ impl SchemaOfXml {
             signature: Signature::user_defined(Volatility::Immutable),
             case_sensitive,
             timestamp_ntz,
-            session_timezone: Arc::from("UTC"),
         }
-    }
-
-    pub fn with_session_timezone(mut self, session_timezone: Arc<str>) -> Self {
-        self.session_timezone = session_timezone;
-        self
-    }
-
-    pub fn session_timezone(&self) -> &Arc<str> {
-        &self.session_timezone
-    }
-
-    pub fn with_timestamp_ntz(mut self, timestamp_ntz: bool) -> Self {
-        self.timestamp_ntz = timestamp_ntz;
-        self
     }
 
     pub fn case_sensitive(&self) -> bool {
@@ -97,23 +80,36 @@ impl ScalarUDFImpl for SchemaOfXml {
         validation::validate_literal_args(self.name(), &args.args)?;
         let case_sensitive = self.case_sensitive;
         let timestamp_ntz = self.timestamp_ntz;
+        let config_options = Arc::clone(&args.config_options);
         make_scalar_function(
-            move |inner_args| schema_of_xml(inner_args, case_sensitive, timestamp_ntz),
+            move |inner_args| {
+                schema_of_xml(
+                    inner_args,
+                    case_sensitive,
+                    timestamp_ntz,
+                    config_options.as_ref(),
+                )
+            },
             vec![Hint::AcceptsSingular, Hint::AcceptsSingular],
         )(&args.args)
     }
 }
 
-fn schema_of_xml(args: &[ArrayRef], case_sensitive: bool, timestamp_ntz: bool) -> Result<ArrayRef> {
+fn schema_of_xml(
+    args: &[ArrayRef],
+    case_sensitive: bool,
+    timestamp_ntz: bool,
+    config: &ConfigOptions,
+) -> Result<ArrayRef> {
     validation::validate_args_len("schema_of_xml", args)?;
     let Some(first_arg) = args.first() else {
         return plan_err!("For function `schema_of_xml`, the xml must not be null");
     };
-    let rows = StringColumnAccessor::try_from_array(first_arg.as_ref())?;
+    let rows = StringArgAccessor::try_from_array(first_arg)?;
     let Some(xml_str) = rows.value_at(0) else {
         return plan_err!("For function `schema_of_xml`, the xml must not be null");
     };
-    let options = XmlInferenceOptions::new(args.get(1), case_sensitive, timestamp_ntz)?;
+    let options = XmlInferenceOptions::new(args.get(1), case_sensitive, timestamp_ntz, config)?;
     let inferred = match options.infer_xml(xml_str) {
         Ok(inferred) => inferred,
         Err(error) if options.fail_fast => {
@@ -142,89 +138,72 @@ struct XmlInferenceOptions {
     value_tag: String,
     corrupt_record: String,
     fail_fast: bool,
-    timezone: SparkTimeZone,
-    date_format: Option<DateTimeFormat>,
-    timestamp_format: Option<DateTimeFormat>,
-    timestamp_ntz_format: Option<DateTimeFormat>,
+    temporal: StructuredTemporalOptions,
 }
 
 use super::reader::{XmlResult, attribute_value, local_name, reference_value, validate_name};
 
 impl XmlInferenceOptions {
-    fn new(arg: Option<&ArrayRef>, case_sensitive: bool, timestamp_ntz: bool) -> Result<Self> {
-        let mut options = BTreeMap::new();
-        if let Some(arg) = arg {
-            let unpacked = unpack_if_encoded(arg)?;
-            let map = downcast_arg!(&unpacked, MapArray);
-            let Some(entries) = extract_map_row0_entries(map)? else {
+    fn new(
+        arg: Option<&ArrayRef>,
+        case_sensitive: bool,
+        timestamp_ntz: bool,
+        config: &ConfigOptions,
+    ) -> Result<Self> {
+        let raw_options = if let Some(arg) = arg {
+            let unpacked = unpack_array_if_encoded(arg)?;
+            let map = unpacked.as_map_opt().ok_or_else(|| {
+                exec_datafusion_err!(
+                    "expected MAP options argument, got {}",
+                    unpacked.data_type()
+                )
+            })?;
+            if map.is_empty() || map.is_null(0) {
                 return plan_err!("schema_of_xml options must not be null");
-            };
-            for (key, value) in entries {
-                let Some(key) = key else {
-                    return plan_err!("schema_of_xml options must not contain null keys");
-                };
-                options.insert(
-                    key.to_ascii_lowercase(),
-                    value.unwrap_or_else(|| "null".to_string()),
-                );
             }
-        }
+            StructuredOptionsMap::parse_map(map, true, false)?
+        } else {
+            StructuredOptionsMap::default()
+        };
+        let opt = |key: &str| {
+            raw_options
+                .entries()
+                .get(key)
+                .map(|v| v.as_deref().unwrap_or("null"))
+        };
         let boolean = |key: &str, default: bool| -> Result<bool> {
-            match options.get(key).map(|v| v.to_ascii_lowercase()).as_deref() {
+            match opt(key).map(str::to_ascii_lowercase).as_deref() {
                 None => Ok(default),
                 Some("true") => Ok(true),
                 Some("false") => Ok(false),
                 _ => plan_err!("Invalid boolean value for option `{key}` in `schema_of_xml`"),
             }
         };
-        let format = |key: &str| {
-            options
-                .get(key)
-                .map(|s| DateTimeFormat::for_parsing(s))
-                .transpose()
-        };
-        let attribute_prefix = options
-            .get("attributeprefix")
-            .cloned()
-            .unwrap_or_else(|| "_".into());
-        let value_tag = options
-            .get("valuetag")
-            .cloned()
-            .unwrap_or_else(|| "_VALUE".into());
+        let attribute_prefix = opt("attributeprefix").unwrap_or("_").to_string();
+        let value_tag = opt("valuetag").unwrap_or("_VALUE").to_string();
         if value_tag.is_empty() || value_tag == attribute_prefix {
             return plan_err!(
                 "schema_of_xml valueTag must be non-empty and different from attributePrefix"
             );
         }
-        let mode = options
-            .get("mode")
-            .map(|s| s.to_ascii_uppercase())
-            .unwrap_or_default();
+        let mode = opt("mode").map(str::to_ascii_uppercase).unwrap_or_default();
         if mode == "DROPMALFORMED" {
             return plan_err!("schema_of_xml does not support DROPMALFORMED mode");
         }
         for key in ["rowvalidationxsdpath", "locale"] {
-            if options
-                .get(key)
-                .is_some_and(|v| key != "locale" || !v.eq_ignore_ascii_case("en-US"))
-            {
+            if opt(key).is_some_and(|v| key != "locale" || !v.eq_ignore_ascii_case("en-US")) {
                 return Err(DataFusionError::NotImplemented(format!(
                     "schema_of_xml does not support option `{key}`"
                 )));
             }
         }
         let prefer_date = boolean("preferdate", true)?;
-        let date_format = match options.get("dateformat") {
-            Some(fmt) => Some(DateTimeFormat::for_parsing(fmt)?),
-            None if prefer_date => Some(DateTimeFormat::for_parsing(DATE_FORMAT_DEFAULT)?),
-            None => None,
-        };
-        let timezone = match options.get("timezone") {
-            Some(tz_str) => {
-                SparkTimeZone::parse(tz_str).map_err(|e| exec_datafusion_err!("{e}"))?
-            }
-            None => SparkTimeZone::FixedOffset(0),
-        };
+        let default_tz: Arc<str> = Arc::from("UTC");
+        let mut temporal =
+            StructuredTemporalOptions::from_options_map(&default_tz, config, &raw_options, false)?;
+        if prefer_date && temporal.date_format.is_none() {
+            temporal.date_format = Some(DateTimeFormat::for_parsing_cached(DATE_FORMAT_DEFAULT)?);
+        }
         Ok(Self {
             case_sensitive,
             timestamp_ntz,
@@ -234,18 +213,14 @@ impl XmlInferenceOptions {
             ignore_spaces: boolean("ignoresurroundingspaces", true)?,
             infer_schema: boolean("inferschema", true)?,
             prefers_decimal: boolean("prefersdecimal", false)?,
-            null_value: options.get("nullvalue").cloned(),
+            null_value: opt("nullvalue").map(str::to_string),
             attribute_prefix,
             value_tag,
-            corrupt_record: options
-                .get("columnnameofcorruptrecord")
-                .cloned()
-                .unwrap_or_else(|| "_corrupt_record".into()),
+            corrupt_record: opt("columnnameofcorruptrecord")
+                .unwrap_or("_corrupt_record")
+                .to_string(),
             fail_fast: mode == "FAILFAST",
-            timezone,
-            date_format,
-            timestamp_format: format("timestampformat")?,
-            timestamp_ntz_format: format("timestampntzformat")?,
+            temporal,
         })
     }
 
@@ -280,35 +255,18 @@ impl XmlInferenceOptions {
             return Boolean;
         }
         if self.prefer_date
-            && let Some(ref date_format) = self.date_format
-            && date_format
-                .parse_wide(value)
-                .and_then(|p| p.to_date32())
-                .is_ok()
+            && self.temporal.date_format.is_some()
+            && parse_structured_date32(value, &self.temporal).is_ok()
         {
             return Date;
         }
         if self.timestamp_ntz
-            && parse_structured_timestamp(
-                value,
-                TimeUnit::Microsecond,
-                false,
-                self.timestamp_ntz_format.as_ref(),
-                &self.timezone,
-            )
-            .is_ok()
+            && parse_structured_timestamp(value, TimeUnit::Microsecond, false, &self.temporal)
+                .is_ok()
         {
             return TimestampNtz;
         }
-        if parse_structured_timestamp(
-            value,
-            TimeUnit::Microsecond,
-            true,
-            self.timestamp_format.as_ref(),
-            &self.timezone,
-        )
-        .is_ok()
-        {
+        if parse_structured_timestamp(value, TimeUnit::Microsecond, true, &self.temporal).is_ok() {
             return Timestamp;
         }
         String

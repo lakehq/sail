@@ -101,14 +101,17 @@ fn add_interval_to_string(
     let timestamp = ScalarUDF::from(ts_udf).call(vec![string]);
     let interval = unwrap_encoded_expr(interval, interval_outer, interval_raw);
     let shifted = if is_try {
-        ScalarUDF::from(TimestampAddInterval::try_variant()).call(vec![
+        ScalarUDF::from(
+            TimestampAddInterval::try_variant().with_timezone(Some(Arc::clone(&session_timezone))),
+        )
+        .call(vec![
             timestamp,
             interval,
             lit(session_timezone.as_ref()),
             lit(is_sub),
         ])
     } else {
-        add_interval_in_session_timezone(timestamp, interval, is_sub, &session_timezone)
+        add_interval_in_session_timezone(timestamp, interval, is_sub, &session_timezone, ansi_mode)
     };
     match unwrap_dictionary_and_ree(string_type) {
         DataType::Utf8 => Ok(
@@ -262,6 +265,7 @@ fn resolve_temporal_add_sub(
                 &iv_coerced_outer,
                 session_tz,
                 spark_tz,
+                ansi_mode,
             ) {
                 return Ok(Some(expr));
             }
@@ -302,10 +306,13 @@ fn resolve_temporal_add_sub(
         };
         let interval = unwrap_encoded_expr(iv_coerced_e, &iv_coerced_outer, &iv_coerced_raw);
         let zone = if is_ltz { session_tz.as_ref() } else { "UTC" };
+        let tz_opt = is_ltz.then(|| Arc::clone(session_tz));
         let udf = if is_try {
-            TimestampAddInterval::try_variant()
+            TimestampAddInterval::try_variant().with_timezone(tz_opt)
         } else {
             TimestampAddInterval::new()
+                .with_ansi_mode(ansi_mode)
+                .with_timezone(tz_opt)
         };
         return Ok(Some(ScalarUDF::from(udf).call(vec![
             timestamp,
@@ -364,9 +371,11 @@ fn resolve_temporal_add_sub(
                     unwrap_encoded_expr(iv_e.clone(), iv_field.data_type(), iv_raw)
                 };
                 let add_udf = if is_try {
-                    TimestampAddInterval::try_variant()
+                    TimestampAddInterval::try_variant().with_timezone(Some(Arc::clone(session_tz)))
                 } else {
                     TimestampAddInterval::new()
+                        .with_ansi_mode(ansi_mode)
+                        .with_timezone(Some(Arc::clone(session_tz)))
                 };
                 return Ok(Some(ScalarUDF::from(add_udf).call(vec![
                     date_as_ltz,
@@ -579,80 +588,6 @@ fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanRe
     Ok(udf.call(vec![left, right]))
 }
 
-fn resolve_interval_mul_div(
-    left: &Expr,
-    right: &Expr,
-    is_div: bool,
-    is_try: bool,
-    context: &FunctionContextInput<'_>,
-) -> PlanResult<Option<Expr>> {
-    let (Ok((_, left_field)), Ok((_, right_field))) = (
-        left.to_field(context.schema),
-        right.to_field(context.schema),
-    ) else {
-        return Ok(None);
-    };
-    let left_type = left_field.data_type();
-    let right_type = right_field.data_type();
-    let left_raw = unwrap_dictionary_and_ree(left_type);
-    let right_raw = unwrap_dictionary_and_ree(right_type);
-    let ansi_mode = context.plan_config.ansi_mode;
-
-    if !is_interval(left_raw) && !is_interval(right_raw) {
-        return Ok(None);
-    }
-
-    if is_div && is_interval(right_raw) {
-        return Err(PlanError::invalid(format!(
-            "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot divide {left_type:?} by interval {right_type:?}"
-        )));
-    }
-    if !is_div && is_interval(left_raw) && is_interval(right_raw) {
-        return Err(PlanError::invalid(format!(
-            "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot multiply interval {left_type:?} by interval {right_type:?}"
-        )));
-    }
-
-    let (iv_expr, iv_outer, iv_raw, num_expr, num_outer, num_raw) = if is_interval(left_raw) {
-        (left, left_type, left_raw, right, right_type, right_raw)
-    } else {
-        (right, right_type, right_raw, left, left_type, left_raw)
-    };
-
-    let num_coerced = if num_raw.is_numeric() {
-        unwrap_encoded_expr(num_expr.clone(), num_outer, num_raw)
-    } else if num_raw.is_string() {
-        if ansi_mode && !is_try {
-            cast(
-                unwrap_encoded_expr(num_expr.clone(), num_outer, num_raw),
-                DataType::Float64,
-            )
-        } else {
-            try_cast(
-                unwrap_encoded_expr(num_expr.clone(), num_outer, num_raw),
-                DataType::Float64,
-            )
-        }
-    } else if num_raw.is_null() {
-        cast(num_expr.clone(), DataType::Int32)
-    } else {
-        let op_str = if is_div { "divide" } else { "multiply" };
-        return Err(PlanError::invalid(format!(
-            "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot {op_str} interval {iv_outer:?} with {num_outer:?}"
-        )));
-    };
-
-    let iv_unwrapped = unwrap_encoded_expr(iv_expr.clone(), iv_outer, iv_raw);
-    let udf = if is_div {
-        IntervalMathUdf::divide(ansi_mode, is_try, None)
-    } else {
-        IntervalMathUdf::multiply(ansi_mode, is_try, None)
-    };
-    Ok(Some(
-        ScalarUDF::from(udf).call(vec![iv_unwrapped, num_coerced]),
-    ))
-}
-
 /// Arguments:
 ///   - left: A numeric, STRING, DATE, TIMESTAMP, or INTERVAL expression.
 ///   - right: If left is a numeric right must be numeric expression, or an INTERVAL otherwise.
@@ -773,27 +708,12 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
 /// If there is a discrepancy in parity, check the link below and adjust Sail's logic accordingly:
 ///   https://github.com/apache/datafusion/blob/a28f2834c6969a0c0eb26165031f8baa1e1156a5/datafusion/expr-common/src/type_coercion/binary.rs#L194
 fn spark_multiply(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let ScalarFunctionInput {
-        arguments,
-        function_context,
-    } = input;
-
-    let (left, right) = arguments.two()?;
-    if let Some(expr) = resolve_interval_mul_div(&left, &right, false, false, &function_context)? {
-        return Ok(expr);
-    }
+    let (left, right) = input.arguments.two()?;
     Ok(left * right)
 }
 
 fn spark_try_multiply(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let ScalarFunctionInput {
-        arguments,
-        function_context,
-    } = input;
-    let (left, right) = arguments.two()?;
-    if let Some(expr) = resolve_interval_mul_div(&left, &right, false, true, &function_context)? {
-        return Ok(expr);
-    }
+    let (left, right) = input.arguments.two()?;
     Ok(ScalarUDF::from(TryMult::new()).call(vec![left, right]))
 }
 
@@ -901,15 +821,6 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
     let (dividend, divisor) = arguments.two()?;
 
-    // Dispatch interval/duration division BEFORE `is_zero_literal` and `make_safe_divisor`
-    // so ANSI interval `/ 0` always raises `[INTERVAL_DIVIDED_BY_ZERO]` even when `!ansi_mode`,
-    // and commuted `Numeric / Interval` is rejected at analysis.
-    if let Some(expr) =
-        resolve_interval_mul_div(&dividend, &divisor, true, false, &function_context)?
-    {
-        return Ok(expr);
-    }
-
     // Plan-time check for literal zero divisors (fast path, better error UX).
     if is_zero_literal(&divisor) {
         if function_context.plan_config.ansi_mode {
@@ -953,16 +864,7 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
 }
 
 fn spark_try_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let ScalarFunctionInput {
-        arguments,
-        function_context,
-    } = input;
-    let (dividend, divisor) = arguments.two()?;
-    if let Some(expr) =
-        resolve_interval_mul_div(&dividend, &divisor, true, true, &function_context)?
-    {
-        return Ok(expr);
-    }
+    let (dividend, divisor) = input.arguments.two()?;
     Ok(ScalarUDF::from(TryDiv::new()).call(vec![dividend, divisor]))
 }
 

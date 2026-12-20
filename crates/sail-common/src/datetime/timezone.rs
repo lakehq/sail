@@ -643,16 +643,6 @@ impl SparkTimeZone {
 
     #[inline]
     pub fn abbreviation_at_utc_ticks(&self, utc_ticks: i64, unit: TimeUnit) -> Option<String> {
-        self.iana_tz_offset_at_utc_ticks(utc_ticks, unit)
-            .and_then(|o| o.abbreviation().map(str::to_string))
-    }
-
-    /// Transitional wrapper exposing `chrono_tz::TzOffset` for `sail-function` CLDR formatting.
-    pub fn iana_tz_offset_at_utc_ticks(
-        &self,
-        utc_ticks: i64,
-        unit: TimeUnit,
-    ) -> Option<chrono_tz::TzOffset> {
         let Self::Iana(tz) = *self else {
             return None;
         };
@@ -670,7 +660,9 @@ impl SparkTimeZone {
         } else {
             utc_secs as i64
         };
-        Some(tz_offset_at_utc_secs(tz, frame_secs))
+        tz_offset_at_utc_secs(tz, frame_secs)
+            .abbreviation()
+            .map(str::to_string)
     }
 
     fn offset_secs_at_utc_secs_i128(&self, utc_secs: i128) -> i32 {
@@ -928,7 +920,7 @@ impl SparkTimeZone {
     }
 
     pub fn convert_between_ticks(&self, target: &Self, ticks: i64, unit: TimeUnit) -> Option<i64> {
-        if self == target {
+        if self == target && self.fixed_offset_secs().is_some() {
             return Some(ticks);
         }
         let (local_us, sub_ns) = match unit {

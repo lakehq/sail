@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray};
+use datafusion::arrow::array::{Array, ArrayRef, ArrowPrimitiveType, AsArray};
 use datafusion::arrow::datatypes::{
     DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
     DurationSecondType, FieldRef, TimeUnit,
@@ -27,6 +27,18 @@ fn checked_neg_duration(value: i64) -> Result<i64> {
             "[INTERVAL_ARITHMETIC_OVERFLOW] Arithmetic overflow in interval negation"
         )
     })
+}
+
+fn negate_duration_array<T: ArrowPrimitiveType<Native = i64>>(
+    array: &ArrayRef,
+) -> Result<ArrayRef> {
+    let prim = array.as_primitive_opt::<T>().ok_or_else(|| {
+        exec_datafusion_err!(
+            "expected Duration array for `negate_duration`, got {}",
+            array.data_type()
+        )
+    })?;
+    Ok(Arc::new(prim.try_unary::<_, T, _>(checked_neg_duration)?))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -110,11 +122,10 @@ impl ScalarUDFImpl for NegateDuration {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
-        let [arg] = args.as_slice() else {
+        let [arg] = args.args.as_slice() else {
             return exec_err!(
                 "`negate_duration` function requires 1 argument, got {}",
-                args.len()
+                args.args.len()
             );
         };
         match arg {
@@ -143,27 +154,19 @@ impl ScalarUDFImpl for NegateDuration {
                 if array.null_count() == array.len() {
                     return Ok(ColumnarValue::Array(Arc::clone(array)));
                 }
-                let result: ArrayRef = match array.data_type() {
-                    DataType::Duration(TimeUnit::Second) => Arc::new(
-                        array
-                            .as_primitive::<DurationSecondType>()
-                            .try_unary::<_, DurationSecondType, _>(checked_neg_duration)?,
-                    ),
-                    DataType::Duration(TimeUnit::Millisecond) => Arc::new(
-                        array
-                            .as_primitive::<DurationMillisecondType>()
-                            .try_unary::<_, DurationMillisecondType, _>(checked_neg_duration)?,
-                    ),
-                    DataType::Duration(TimeUnit::Microsecond) => Arc::new(
-                        array
-                            .as_primitive::<DurationMicrosecondType>()
-                            .try_unary::<_, DurationMicrosecondType, _>(checked_neg_duration)?,
-                    ),
-                    DataType::Duration(TimeUnit::Nanosecond) => Arc::new(
-                        array
-                            .as_primitive::<DurationNanosecondType>()
-                            .try_unary::<_, DurationNanosecondType, _>(checked_neg_duration)?,
-                    ),
+                let result = match array.data_type() {
+                    DataType::Duration(TimeUnit::Second) => {
+                        negate_duration_array::<DurationSecondType>(array)?
+                    }
+                    DataType::Duration(TimeUnit::Millisecond) => {
+                        negate_duration_array::<DurationMillisecondType>(array)?
+                    }
+                    DataType::Duration(TimeUnit::Microsecond) => {
+                        negate_duration_array::<DurationMicrosecondType>(array)?
+                    }
+                    DataType::Duration(TimeUnit::Nanosecond) => {
+                        negate_duration_array::<DurationNanosecondType>(array)?
+                    }
                     other => {
                         return exec_err!(
                             "Unsupported data type {other:?} for function negate_duration"

@@ -239,8 +239,8 @@ Feature: Date functions read TIMESTAMP values in the session time zone
       SELECT date_part('epoch', timestamp_micros(0L)) AS epoch
       """
     Then query result
-      | epoch    |
-      | 0.000000 |
+      | epoch |
+      | 0.0   |
 
   Scenario: Foldable date part fields use the same conversions as literal fields
     Given config spark.sql.session.timeZone = Europe/Amsterdam

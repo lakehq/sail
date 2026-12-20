@@ -29,6 +29,7 @@ pub(crate) fn session_timestamp_interval_arithmetic(
     right_type: &DataType,
     session_timezone: &Arc<str>,
     spark_timezone: &SparkTimeZone,
+    ansi_mode: bool,
 ) -> Option<expr::Expr> {
     let left_raw = unwrap_dictionary_and_ree(left_type);
     let right_raw = unwrap_dictionary_and_ree(right_type);
@@ -108,6 +109,7 @@ pub(crate) fn session_timestamp_interval_arithmetic(
         interval_expr,
         op == Operator::Minus,
         session_timezone,
+        ansi_mode,
     ))
 }
 
@@ -118,8 +120,14 @@ pub(crate) fn add_interval_in_session_timezone(
     interval: expr::Expr,
     negated: bool,
     session_timezone: &Arc<str>,
+    ansi_mode: bool,
 ) -> expr::Expr {
-    ScalarUDF::from(TimestampAddInterval::new()).call(vec![
+    ScalarUDF::from(
+        TimestampAddInterval::new()
+            .with_ansi_mode(ansi_mode)
+            .with_timezone(Some(Arc::clone(session_timezone))),
+    )
+    .call(vec![
         timestamp,
         interval,
         lit(session_timezone.as_ref()),

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use chumsky::prelude::*;
 use datafusion::arrow::datatypes::DataType;
 use datafusion_common::ScalarValue;
@@ -158,11 +156,7 @@ fn schema_of_json(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         config.default_timestamp_type,
         DefaultTimestampType::TimestampNtz
     );
-    let udf = ScalarUDF::from(
-        SchemaOfJson::new()
-            .with_session_timezone(Arc::clone(&config.session_timezone))
-            .with_timestamp_ntz(timestamp_ntz),
-    );
+    let udf = ScalarUDF::from(SchemaOfJson::new().with_timestamp_ntz(timestamp_ntz));
     Ok(udf.call(input.arguments))
 }
 

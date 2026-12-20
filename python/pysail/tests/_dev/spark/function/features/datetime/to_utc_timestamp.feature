@@ -28,7 +28,6 @@ Feature: to_utc_timestamp
 
   Rule: Invalid time zone validation
 
-    @sail-only
     Scenario: `to_utc_timestamp` validates a constant zone for a runtime-null timestamp
       When query
         """
@@ -41,9 +40,7 @@ Feature: to_utc_timestamp
         ) AS result
         FROM range(0, 1, 1, 1)
         """
-      Then query result
-        | result |
-        | NULL   |
+      Then query error INVALID_TIMEZONE
 
   Rule: Daylight saving time handling
 

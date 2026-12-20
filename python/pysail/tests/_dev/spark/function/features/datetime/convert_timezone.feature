@@ -103,7 +103,6 @@ Feature: convert_timezone
         | result |
         | NULL   |
 
-    @sail-only
     Scenario: a raw NULL stops later expression evaluation
       When query
         """
@@ -113,7 +112,9 @@ Feature: convert_timezone
           TIMESTAMP_NTZ '2024-01-01 00:00:00'
         ) AS result
         """
-      Then query error raw-null-zone
+      Then query result
+        | result |
+        | NULL   |
 
     Scenario: scalar time zones are not parsed when another argument is null
       When query
@@ -190,8 +191,7 @@ Feature: convert_timezone
         | null_timestamp | NULL                |
         | valid          | 2024-01-01 00:00:00 |
 
-    @sail-only
-    Scenario: target time zone expression errors propagate when the source time zone is null
+    Scenario: expressions after a null argument are not evaluated
       Given config spark.sql.ansi.enabled = true
       When query
         """
@@ -206,7 +206,10 @@ Feature: convert_timezone
         FROM range(0, 2, 1, 1)
         ORDER BY id
         """
-      Then query error (?i)(DIVIDE_BY_ZERO|divid(e|ed) by zero|division by zero)
+      Then query result ordered
+        | result              |
+        | NULL                |
+        | 2024-01-01 00:00:00 |
 
     @sail-only
     Scenario: argument expression errors surface before per-row time zone parsing

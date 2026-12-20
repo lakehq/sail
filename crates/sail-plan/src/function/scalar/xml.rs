@@ -75,16 +75,13 @@ pub(super) fn list_built_in_xml_functions() -> Vec<(&'static str, ScalarFunction
             "schema_of_xml",
             F::custom(|input| {
                 let config = &input.function_context.plan_config;
-                let udf = ScalarUDF::from(
-                    SchemaOfXml::new(
-                        config.case_sensitive,
-                        matches!(
-                            config.default_timestamp_type,
-                            crate::config::DefaultTimestampType::TimestampNtz
-                        ),
-                    )
-                    .with_session_timezone(std::sync::Arc::clone(&config.session_timezone)),
-                );
+                let udf = ScalarUDF::from(SchemaOfXml::new(
+                    config.case_sensitive,
+                    matches!(
+                        config.default_timestamp_type,
+                        crate::config::DefaultTimestampType::TimestampNtz
+                    ),
+                ));
                 Ok(udf.call(input.arguments))
             }),
         ),

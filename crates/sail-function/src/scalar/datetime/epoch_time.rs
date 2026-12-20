@@ -1,100 +1,64 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, AsArray, Decimal128Array, Int64Array, PrimitiveArray,
-    StringBuilder, Time64MicrosecondArray, TimestampMicrosecondArray, downcast_integer_array,
-    new_empty_array, new_null_array,
+    Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, Decimal128Array, Int64Array,
+    PrimitiveArray, StringBuilder, Time64MicrosecondArray, TimestampMicrosecondArray,
+    downcast_integer_array, new_null_array,
 };
 use arrow::datatypes::{
-    DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType, Field,
-    FieldRef, Float16Type, Float32Type, Float64Type, Int64Type, Time32MillisecondType,
-    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType, i256,
+    ArrowTimestampType, DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type,
+    DecimalType, Field, FieldRef, Float16Type, Float32Type, Float64Type, Int64Type,
+    Time64MicrosecondType, TimeUnit, TimestampMicrosecondType, i256,
 };
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::datetime::calendar::{MICROS_PER_DAY, NANOS_PER_DAY, ticks_per_second};
+use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::session::time_zone::effective_query_start_utc_micros;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::time::time_data_type_for_precision;
-use crate::scalar::datetime::utils::exec::{
-    StringColumnAccessor, StringMetadataCache, is_empty_or_any_all_null, local_date_for_utc_micros,
+use crate::scalar::datetime::utils::common::{
+    StrMemo, StringArgAccessor, is_valid_spark_timezone_const, scalar_str_ref,
+    short_circuit_empty_or_null, to_primitive_array, unpack_array_if_encoded, with_time_array,
+    with_timestamp_array,
 };
 use crate::scalar::datetime::utils::format::{DateTimeFormat, WideDateTimeFormatInput};
 
-const NANOS_PER_DAY_I64: i64 = 86_400_000_000_000;
-const NANOS_PER_DAY_I128: i128 = 86_400_000_000_000;
 const DEFAULT_UNIXTIME_FORMAT: &str = "yyyy-MM-dd HH:mm:ss";
+const TS_DEC_OVF: &str = "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from decimal seconds since the epoch.";
+const TS_DEC_RND: &str = "ArithmeticException: Rounding necessary";
+const TIME_OOB: &str = "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid TIME value: must be between 00:00:00 and 23:59:59.999999999.";
+const TIME_OVF: &str =
+    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Overflow in TIME conversion.";
 
-fn system_now_utc_micros_and_sub_nanos() -> (i64, u32) {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => (
-            i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
-            d.subsec_nanos() % 1_000,
-        ),
-        Err(e) => {
-            let d = e.duration();
-            let total_nanos =
-                i128::from(d.as_secs()) * 1_000_000_000 + i128::from(d.subsec_nanos());
-            let signed_nanos = -total_nanos;
-            let micros = i64::try_from(signed_nanos.div_euclid(1_000)).unwrap_or(i64::MIN);
-            let rem = signed_nanos.rem_euclid(1_000) as u32;
-            (micros, rem)
-        }
+#[inline]
+fn resolve_tz(parsed: Option<SparkTimeZone>, raw: &str) -> Result<SparkTimeZone> {
+    match parsed {
+        Some(tz) => Ok(tz),
+        None => is_valid_spark_timezone_const(raw),
     }
 }
 
-fn truncate_nanos_to_precision(nanos: i64, precision: u8) -> i64 {
-    let p = precision.min(9);
-    if p == 9 {
-        nanos
+#[inline]
+fn trunc_prec(v: i64, max_p: u8, p: u8) -> i64 {
+    let p = p.min(max_p);
+    if p == max_p {
+        v
     } else {
-        let factor = 10_i64.pow(9 - u32::from(p));
-        nanos.div_euclid(factor) * factor
+        let f = 10_i64.pow(u32::from(max_p - p));
+        v.div_euclid(f) * f
     }
 }
 
-fn unpack_if_encoded(array: &ArrayRef) -> Result<ArrayRef> {
-    let leaf = unwrap_dictionary_and_ree(array.data_type()).clone();
-    if &leaf != array.data_type() {
-        Ok(arrow::compute::cast(array.as_ref(), &leaf)?)
-    } else {
-        Ok(Arc::clone(array))
-    }
-}
-
-fn checked_pow10_i256(exp: u32) -> Option<i256> {
-    let ten = i256::from_i128(10);
-    let mut acc = i256::from_i128(1);
-    for _ in 0..exp {
-        acc = acc.checked_mul(ten)?;
-    }
-    Some(acc)
-}
-
-fn null_or_empty_result(
-    out_dt: &DataType,
-    is_scalar: bool,
-    number_rows: usize,
-) -> Result<ColumnarValue> {
-    if is_scalar {
-        Ok(ColumnarValue::Scalar(ScalarValue::try_from(out_dt)?))
-    } else if number_rows == 0 {
-        Ok(ColumnarValue::Array(new_empty_array(out_dt)))
-    } else {
-        Ok(ColumnarValue::Array(new_null_array(out_dt, number_rows)))
-    }
-}
-
-fn wrap_unary_output(out: ArrayRef, is_scalar: bool) -> Result<ColumnarValue> {
+#[inline]
+fn wrap_out(out: ArrayRef, is_scalar: bool) -> Result<ColumnarValue> {
     if is_scalar {
         Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
             out.as_ref(),
@@ -105,306 +69,227 @@ fn wrap_unary_output(out: ArrayRef, is_scalar: bool) -> Result<ColumnarValue> {
     }
 }
 
-/// Spark-compatible `current_date` / `curdate` (`tag 120`), returning `Date32` (`nullable = false`)
-/// in `session_timezone` pinned at `query_execution_start_time`.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct CurrentDate {
-    session_timezone: Arc<str>,
-    signature: Signature,
+fn unary_nullable(args: &ReturnFieldArgs, floats_nullable: bool) -> bool {
+    args.arg_fields.first().is_none_or(|f| {
+        let leaf = unwrap_dictionary_and_ree(f.data_type());
+        f.is_nullable()
+            || unpacked_values_nullable(f.data_type())
+            || leaf.is_null()
+            || (floats_nullable
+                && matches!(
+                    leaf,
+                    DataType::Float16 | DataType::Float32 | DataType::Float64
+                ))
+    })
 }
 
-impl CurrentDate {
-    pub fn new(session_timezone: Arc<str>) -> Self {
-        Self {
-            session_timezone,
-            signature: Signature::nullary(Volatility::Stable),
+fn prep_unary(
+    fn_name: &str,
+    out_dt: &DataType,
+    args: &ScalarFunctionArgs,
+) -> Result<std::result::Result<(ArrayRef, bool), ColumnarValue>> {
+    let [arg] = args.args.as_slice() else {
+        return Err(invalid_arg_count_exec_err(fn_name, (1, 1), args.args.len()));
+    };
+    if let Some(short) = short_circuit_empty_or_null(&args.args, args.number_rows, out_dt)? {
+        return Ok(Err(short));
+    }
+    let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
+    let rows = if is_scalar { 1 } else { args.number_rows };
+    Ok(Ok((
+        unpack_array_if_encoded(&arg.to_array(rows)?)?,
+        is_scalar,
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// Clock UDFs (`current_date`, `current_time`, `localtimestamp`)
+// ---------------------------------------------------------------------------
+
+macro_rules! define_clock_udf {
+    ($name:ident, $sql:expr_2021, $has_p:tt, $out_dt:expr_2021, $eval:expr_2021) => {
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        pub struct $name {
+            session_timezone: Arc<str>,
+            parsed_tz: Option<SparkTimeZone>,
+            precision: u8,
+            signature: Signature,
         }
-    }
+        impl $name {
+            define_clock_udf!(@ctor $has_p);
+            pub fn session_timezone(&self) -> &str {
+                &self.session_timezone
+            }
+        }
+        impl ScalarUDFImpl for $name {
+            fn name(&self) -> &str {
+                $sql
+            }
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+            fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+                internal_err!(
+                    "`return_type` should not be called; `return_field_from_args` is used instead"
+                )
+            }
+            fn return_field_from_args(&self, _: ReturnFieldArgs) -> Result<FieldRef> {
+                Ok(Arc::new(Field::new(
+                    self.name(),
+                    ($out_dt)(self.precision),
+                    false,
+                )))
+            }
+            fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+                let tz = resolve_tz(self.parsed_tz, &self.session_timezone)?;
+                let now_us = effective_query_start_utc_micros(&args.config_options, None);
+                Ok(ColumnarValue::Scalar(($eval)(
+                    tz,
+                    self.precision,
+                    now_us,
+                    0_u32,
+                )?))
+            }
+            fn should_evaluate_const(&self, _: &[&ScalarValue]) -> bool {
+                false
+            }
+            fn simplify(&self, _: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
+                let tz = resolve_tz(self.parsed_tz, &self.session_timezone)?;
+                let (now_us, sub_ns) = match info.query_execution_start_time() {
+                    Some(dt) => (
+                        dt.timestamp_micros(),
+                        chrono::Timelike::nanosecond(&dt) % 1_000,
+                    ),
+                    None => (effective_query_start_utc_micros(info.config_options(), None), 0),
+                };
+                Ok(ExprSimplifyResult::Simplified(Expr::Literal(
+                    ($eval)(tz, self.precision, now_us, sub_ns)?,
+                    None,
+                )))
+            }
+        }
+    };
+    (@ctor false) => {
+        pub fn new(session_timezone: Arc<str>) -> Self {
+            let parsed_tz = SparkTimeZone::parse(&session_timezone).ok();
+            Self {
+                session_timezone,
+                parsed_tz,
+                precision: 0,
+                signature: Signature::nullary(Volatility::Stable),
+            }
+        }
+    };
+    (@ctor true) => {
+        pub fn new(session_timezone: Arc<str>, precision: u8) -> Self {
+            let parsed_tz = SparkTimeZone::parse(&session_timezone).ok();
+            Self {
+                session_timezone,
+                parsed_tz,
+                precision: precision.min(9),
+                signature: Signature::nullary(Volatility::Stable),
+            }
+        }
+        pub fn precision(&self) -> u8 {
+            self.precision
+        }
+    };
+}
 
-    pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
-    }
-
-    fn eval_days(&self, now_utc_micros: i64) -> Result<i32> {
-        let tz = SparkTimeZone::parse(&self.session_timezone)
-            .map_err(|e| exec_datafusion_err!("{e}"))?;
-        Ok(local_date_for_utc_micros(now_utc_micros, &tz))
+fn local_ts_unit(p: u8) -> TimeUnit {
+    match p {
+        0 => TimeUnit::Second,
+        1..=3 => TimeUnit::Millisecond,
+        4..=6 => TimeUnit::Microsecond,
+        _ => TimeUnit::Nanosecond,
     }
 }
 
-impl ScalarUDFImpl for CurrentDate {
-    fn name(&self) -> &str {
-        "current_date"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
-        Ok(Arc::new(Field::new(self.name(), DataType::Date32, false)))
-    }
-
-    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let (now_utc_micros, _) = system_now_utc_micros_and_sub_nanos();
-        let days = self.eval_days(now_utc_micros)?;
-        Ok(ColumnarValue::Scalar(ScalarValue::Date32(Some(days))))
-    }
-
-    fn should_evaluate_const(&self, _args: &[&ScalarValue]) -> bool {
-        false
-    }
-
-    fn simplify(&self, _args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
-        let now_utc_micros = info
-            .query_execution_start_time()
-            .unwrap_or_else(chrono::Utc::now)
-            .timestamp_micros();
-        let days = self.eval_days(now_utc_micros)?;
-        Ok(ExprSimplifyResult::Simplified(Expr::Literal(
-            ScalarValue::Date32(Some(days)),
-            None,
+define_clock_udf!(
+    CurrentDate,
+    "current_date",
+    false,
+    |_| DataType::Date32,
+    |tz: SparkTimeZone, _: u8, us: i64, _: u32| -> Result<ScalarValue> {
+        Ok(ScalarValue::Date32(Some(
+            tz.current_date_days(us)
+                .ok_or_else(|| exec_datafusion_err!("[DATETIME_OVERFLOW] current_date overflow"))?,
         )))
     }
-}
+);
 
-/// Spark-compatible `current_time` / `localtime` (`tag 121`), returning `Time32`/`Time64`
-/// (`nullable = false`) in `session_timezone` pinned at `query_execution_start_time`.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct CurrentTime {
-    session_timezone: Arc<str>,
-    precision: u8,
-    signature: Signature,
-}
-
-impl CurrentTime {
-    pub fn new(session_timezone: Arc<str>, precision: u8) -> Self {
-        Self {
-            session_timezone,
-            precision: precision.min(9),
-            signature: Signature::nullary(Volatility::Stable),
-        }
-    }
-
-    pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
-    }
-
-    pub fn precision(&self) -> u8 {
-        self.precision
-    }
-
-    fn eval_scalar(&self, now_utc_micros: i64, sub_micro_nanos: u32) -> Result<ScalarValue> {
-        let tz = SparkTimeZone::parse(&self.session_timezone)
-            .map_err(|e| exec_datafusion_err!("{e}"))?;
-        let off_secs = tz.offset_secs_at_utc_ticks(now_utc_micros, TimeUnit::Microsecond);
-        let local_us = i128::from(now_utc_micros) + i128::from(off_secs) * 1_000_000;
-        let tod_ns = ((local_us.rem_euclid(86_400_000_000)) * 1_000) as i64
-            + i64::from(sub_micro_nanos % 1_000);
-        let trunc_ns = truncate_nanos_to_precision(tod_ns, self.precision);
-        Ok(match self.precision {
-            0 => ScalarValue::Time32Second(Some((trunc_ns.div_euclid(1_000_000_000)) as i32)),
-            1..=3 => ScalarValue::Time32Millisecond(Some((trunc_ns.div_euclid(1_000_000)) as i32)),
-            4..=6 => ScalarValue::Time64Microsecond(Some(trunc_ns.div_euclid(1_000))),
-            _ => ScalarValue::Time64Nanosecond(Some(trunc_ns)),
+define_clock_udf!(
+    CurrentTime,
+    "current_time",
+    true,
+    time_data_type_for_precision,
+    |tz: SparkTimeZone, p: u8, us: i64, sub_ns: u32| -> Result<ScalarValue> {
+        let off = tz.offset_secs_at_utc_ticks(us, TimeUnit::Microsecond);
+        let local_us = i128::from(us) + i128::from(off) * 1_000_000;
+        let tod_ns = (local_us.rem_euclid(i128::from(MICROS_PER_DAY)) * 1_000) as i64
+            + i64::from(sub_ns % 1_000);
+        let ns = trunc_prec(tod_ns, 9, p);
+        Ok(match p {
+            0 => ScalarValue::Time32Second(Some(ns.div_euclid(1_000_000_000) as i32)),
+            1..=3 => ScalarValue::Time32Millisecond(Some(ns.div_euclid(1_000_000) as i32)),
+            4..=6 => ScalarValue::Time64Microsecond(Some(ns.div_euclid(1_000))),
+            _ => ScalarValue::Time64Nanosecond(Some(ns)),
         })
     }
-}
+);
 
-impl ScalarUDFImpl for CurrentTime {
-    fn name(&self) -> &str {
-        "current_time"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
-        Ok(Arc::new(Field::new(
-            self.name(),
-            time_data_type_for_precision(self.precision),
-            false,
-        )))
-    }
-
-    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let (now_us, sub_ns) = system_now_utc_micros_and_sub_nanos();
-        Ok(ColumnarValue::Scalar(self.eval_scalar(now_us, sub_ns)?))
-    }
-
-    fn should_evaluate_const(&self, _args: &[&ScalarValue]) -> bool {
-        false
-    }
-
-    fn simplify(&self, _args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
-        let now = info
-            .query_execution_start_time()
-            .unwrap_or_else(chrono::Utc::now);
-        let sub_ns = chrono::Timelike::nanosecond(&now) % 1_000;
-        Ok(ExprSimplifyResult::Simplified(Expr::Literal(
-            self.eval_scalar(now.timestamp_micros(), sub_ns)?,
-            None,
-        )))
-    }
-}
-
-/// Spark-compatible `localtimestamp` (`tag 122`), returning `TIMESTAMP_NTZ` (`nullable = false`)
-/// in `session_timezone` pinned at `query_execution_start_time`.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct LocalTimestamp {
-    session_timezone: Arc<str>,
-    precision: u8,
-    signature: Signature,
-}
-
-impl LocalTimestamp {
-    pub fn new(session_timezone: Arc<str>, precision: u8) -> Self {
-        Self {
-            session_timezone,
-            precision: precision.min(9),
-            signature: Signature::nullary(Volatility::Stable),
-        }
-    }
-
-    pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
-    }
-
-    pub fn precision(&self) -> u8 {
-        self.precision
-    }
-
-    fn unit(&self) -> TimeUnit {
-        match self.precision {
-            0 => TimeUnit::Second,
-            1..=3 => TimeUnit::Millisecond,
-            4..=6 => TimeUnit::Microsecond,
-            _ => TimeUnit::Nanosecond,
-        }
-    }
-
-    fn eval_scalar(&self, now_utc_micros: i64, sub_micro_nanos: u32) -> Result<ScalarValue> {
-        let tz = SparkTimeZone::parse(&self.session_timezone)
-            .map_err(|e| exec_datafusion_err!("{e}"))?;
+define_clock_udf!(
+    LocalTimestamp,
+    "localtimestamp",
+    true,
+    |p: u8| DataType::Timestamp(local_ts_unit(p), None),
+    |tz: SparkTimeZone, p: u8, us: i64, sub_ns: u32| -> Result<ScalarValue> {
         let local_us = tz
-            .utc_to_local_ticks(now_utc_micros, TimeUnit::Microsecond)
+            .utc_to_local_ticks(us, TimeUnit::Microsecond)
             .ok_or_else(|| exec_datafusion_err!("[DATETIME_OVERFLOW] localtimestamp overflow"))?;
-        match self.unit() {
-            TimeUnit::Second => Ok(ScalarValue::TimestampSecond(
-                Some(local_us.div_euclid(1_000_000)),
-                None,
-            )),
-            TimeUnit::Millisecond => {
-                let factor_us: i64 = match self.precision {
-                    1 => 100_000,
-                    2 => 10_000,
-                    _ => 1_000,
-                };
-                let trunc_us = local_us.div_euclid(factor_us) * factor_us;
-                Ok(ScalarValue::TimestampMillisecond(
-                    Some(trunc_us.div_euclid(1_000)),
-                    None,
-                ))
+        Ok(match local_ts_unit(p) {
+            TimeUnit::Second => {
+                ScalarValue::TimestampSecond(Some(local_us.div_euclid(1_000_000)), None)
             }
+            TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(
+                Some(trunc_prec(local_us, 6, p).div_euclid(1_000)),
+                None,
+            ),
             TimeUnit::Microsecond => {
-                let factor_us: i64 = match self.precision {
-                    4 => 100,
-                    5 => 10,
-                    _ => 1,
-                };
-                let trunc_us = local_us.div_euclid(factor_us) * factor_us;
-                Ok(ScalarValue::TimestampMicrosecond(Some(trunc_us), None))
+                ScalarValue::TimestampMicrosecond(Some(trunc_prec(local_us, 6, p)), None)
             }
             TimeUnit::Nanosecond => {
                 let ns = local_us
                     .checked_mul(1_000)
-                    .and_then(|v| v.checked_add(i64::from(sub_micro_nanos % 1_000)))
+                    .and_then(|v| v.checked_add(i64::from(sub_ns % 1_000)))
                     .ok_or_else(|| {
                         exec_datafusion_err!(
                             "[DATETIME_OVERFLOW] localtimestamp nanosecond overflow"
                         )
                     })?;
-                let factor_ns: i64 = match self.precision {
-                    7 => 100,
-                    8 => 10,
-                    _ => 1,
-                };
-                let trunc_ns = ns.div_euclid(factor_ns) * factor_ns;
-                Ok(ScalarValue::TimestampNanosecond(Some(trunc_ns), None))
+                ScalarValue::TimestampNanosecond(Some(trunc_prec(ns, 9, p)), None)
             }
-        }
+        })
     }
-}
+);
 
-impl ScalarUDFImpl for LocalTimestamp {
-    fn name(&self) -> &str {
-        "localtimestamp"
-    }
+// ---------------------------------------------------------------------------
+// `from_unixtime(sec[, format])`
+// ---------------------------------------------------------------------------
 
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::Timestamp(self.unit(), None),
-            false,
-        )))
-    }
-
-    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let (now_us, sub_ns) = system_now_utc_micros_and_sub_nanos();
-        Ok(ColumnarValue::Scalar(self.eval_scalar(now_us, sub_ns)?))
-    }
-
-    fn should_evaluate_const(&self, _args: &[&ScalarValue]) -> bool {
-        false
-    }
-
-    fn simplify(&self, _args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
-        let now = info
-            .query_execution_start_time()
-            .unwrap_or_else(chrono::Utc::now);
-        let sub_ns = chrono::Timelike::nanosecond(&now) % 1_000;
-        Ok(ExprSimplifyResult::Simplified(Expr::Literal(
-            self.eval_scalar(now.timestamp_micros(), sub_ns)?,
-            None,
-        )))
-    }
-}
-
-/// Spark-compatible `from_unixtime(sec[, format])` (`tag 123`, `nullable = true` unconditionally),
-/// formatting `sec.wrapping_mul(1_000_000)` in `session_timezone` with lazy D2 pattern compilation.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct FromUnixTime {
     session_timezone: Arc<str>,
+    parsed_tz: Option<SparkTimeZone>,
     signature: Signature,
 }
 
 impl FromUnixTime {
     pub fn new(session_timezone: Arc<str>) -> Self {
+        let parsed_tz = SparkTimeZone::parse(&session_timezone).ok();
         Self {
             session_timezone,
+            parsed_tz,
             signature: Signature::variadic_any(Volatility::Immutable),
         }
     }
@@ -418,18 +303,15 @@ impl ScalarUDFImpl for FromUnixTime {
     fn name(&self) -> &str {
         "from_unixtime"
     }
-
     fn signature(&self) -> &Signature {
         &self.signature
     }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         internal_err!(
             "`return_type` should not be called; `return_field_from_args` is used instead"
         )
     }
-
-    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+    fn return_field_from_args(&self, _: ReturnFieldArgs) -> Result<FieldRef> {
         Ok(Arc::new(Field::new(self.name(), DataType::Utf8, true)))
     }
 
@@ -443,1243 +325,613 @@ impl ScalarUDFImpl for FromUnixTime {
         if args.len() > 2 {
             return Err(invalid_arg_count_exec_err(self.name(), (1, 2), args.len()));
         }
-
-        let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        if is_empty_or_any_all_null(number_rows, &args) {
-            return null_or_empty_result(&DataType::Utf8, all_scalars, number_rows);
-        }
-
-        let sec_leaf = unwrap_dictionary_and_ree(&sec_arg.data_type()).clone();
-        if matches!(sec_leaf, DataType::Null) {
-            return null_or_empty_result(&DataType::Utf8, all_scalars, number_rows);
-        }
-        if sec_leaf != DataType::Int64 {
+        let sec_dt = sec_arg.data_type();
+        let sec_leaf = unwrap_dictionary_and_ree(&sec_dt);
+        if *sec_leaf != DataType::Int64 && !sec_leaf.is_null() {
             return Err(unsupported_data_type_exec_err(
                 self.name(),
                 "BIGINT",
-                &sec_leaf,
+                sec_leaf,
             ));
         }
-
-        let default_fmt =
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(DEFAULT_UNIXTIME_FORMAT.to_string())));
-        let fmt_arg = args.get(1).unwrap_or(&default_fmt);
-        let fmt_leaf = unwrap_dictionary_and_ree(&fmt_arg.data_type()).clone();
-        if matches!(fmt_leaf, DataType::Null) {
-            return null_or_empty_result(&DataType::Utf8, all_scalars, number_rows);
+        if let Some(fmt_arg) = args.get(1) {
+            let fmt_dt = fmt_arg.data_type();
+            let fmt_leaf = unwrap_dictionary_and_ree(&fmt_dt);
+            if !fmt_leaf.is_string() && !fmt_leaf.is_null() {
+                return Err(unsupported_data_type_exec_err(
+                    self.name(),
+                    "STRING",
+                    fmt_leaf,
+                ));
+            }
         }
-        if !fmt_leaf.is_string() {
-            return Err(unsupported_data_type_exec_err(
-                self.name(),
-                "STRING",
-                &fmt_leaf,
-            ));
+        if let Some(short) = short_circuit_empty_or_null(&args, number_rows, &DataType::Utf8)? {
+            return Ok(short);
         }
-
+        let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
         let rows = if all_scalars { 1 } else { number_rows };
-        let sec_arr = unpack_if_encoded(&sec_arg.to_array(rows)?)?;
-        let sec_prim = sec_arr
-            .as_primitive_opt::<Int64Type>()
-            .ok_or_else(|| exec_datafusion_err!("from_unixtime: expected Int64Array"))?;
-        let fmt_acc = StringColumnAccessor::try_from_columnar(fmt_arg, sec_prim.len())?;
-        if sec_prim.len() != fmt_acc.len() {
-            return exec_err!(
-                "from_unixtime: seconds length ({}) does not match format length ({})",
-                sec_prim.len(),
-                fmt_acc.len()
-            );
-        }
+        let sec_arr = unpack_array_if_encoded(&sec_arg.to_array(rows)?)?;
+        let sec_prim = to_primitive_array::<Int64Type>(&sec_arr, "seconds", self.name())?;
 
-        let spark_tz = SparkTimeZone::parse(&self.session_timezone)
-            .map_err(|e| exec_datafusion_err!("{e}"))?;
-        let raw_tz_id = self.session_timezone.as_ref();
-        let mut cache = StringMetadataCache::<DateTimeFormat>::for_column(&fmt_acc);
+        let spark_tz = resolve_tz(self.parsed_tz, &self.session_timezone)?;
+        let raw_tz = self.session_timezone.as_ref();
+        let mut span: Option<UtcSpan> = None;
         let mut builder =
             StringBuilder::with_capacity(sec_prim.len(), sec_prim.len().saturating_mul(24));
 
-        for i in 0..sec_prim.len() {
-            if sec_prim.is_null(i) || fmt_acc.is_null_at(i) {
-                builder.append_null();
-            } else {
-                let fmt = cache.get_or_try_insert(&fmt_acc, i, DateTimeFormat::for_formatting)?;
-                let micros = sec_prim.value(i).wrapping_mul(1_000_000);
-                let input = WideDateTimeFormatInput::from_utc_ticks(
-                    micros,
+        let static_fmt = match args.get(1) {
+            None => Some(DateTimeFormat::for_formatting_cached(
+                DEFAULT_UNIXTIME_FORMAT,
+            )?),
+            Some(ColumnarValue::Scalar(sv)) => match scalar_str_ref(sv)? {
+                Some(pat) => Some(DateTimeFormat::for_formatting_cached(pat)?),
+                None => return wrap_out(new_null_array(&DataType::Utf8, rows), all_scalars),
+            },
+            Some(_) => None,
+        };
+
+        if let Some(fmt) = static_fmt {
+            for i in 0..sec_prim.len() {
+                if sec_prim.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let input = WideDateTimeFormatInput::from_utc_ticks_with_span(
+                        sec_prim.value(i).wrapping_mul(1_000_000),
+                        TimeUnit::Microsecond,
+                        spark_tz,
+                        raw_tz,
+                        &mut span,
+                    )?;
+                    fmt.write_into(input, &mut builder)?;
+                    builder.append_value("");
+                }
+            }
+        } else if let Some(fmt_arg) = args.get(1) {
+            let fmt_dt = fmt_arg.data_type();
+            let fmt_leaf = unwrap_dictionary_and_ree(&fmt_dt);
+            if !fmt_leaf.is_string() {
+                return Err(unsupported_data_type_exec_err(
+                    self.name(),
+                    "STRING",
+                    fmt_leaf,
+                ));
+            }
+            let fmt_acc = StringArgAccessor::try_from_columnar(fmt_arg, sec_prim.len())?;
+            if sec_prim.len() != fmt_acc.len() {
+                return exec_err!(
+                    "from_unixtime: seconds length ({}) does not match format length ({})",
+                    sec_prim.len(),
+                    fmt_acc.len()
+                );
+            }
+            let mut memo = StrMemo::<Arc<DateTimeFormat>>::new();
+            for i in 0..sec_prim.len() {
+                let Some(pat) = (!sec_prim.is_null(i))
+                    .then(|| fmt_acc.value_at(i))
+                    .flatten()
+                else {
+                    builder.append_null();
+                    continue;
+                };
+                let fmt = memo.get_or_try_insert(pat, DateTimeFormat::for_formatting_cached)?;
+                let input = WideDateTimeFormatInput::from_utc_ticks_with_span(
+                    sec_prim.value(i).wrapping_mul(1_000_000),
                     TimeUnit::Microsecond,
                     spark_tz,
-                    raw_tz_id,
+                    raw_tz,
+                    &mut span,
                 )?;
                 fmt.write_into(input, &mut builder)?;
                 builder.append_value("");
             }
         }
-
-        let out: ArrayRef = Arc::new(builder.finish());
-        wrap_unary_output(out, all_scalars)
+        wrap_out(Arc::new(builder.finish()), all_scalars)
     }
 }
 
-/// Spark-compatible `timestamp_seconds(numeric)` (`SparkEpochTimeUdf` `op = 0`).
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct TimestampSeconds {
-    signature: Signature,
-    ansi_mode: bool,
+// ---------------------------------------------------------------------------
+// Unified numeric <-> timestamp / time kernels
+// ---------------------------------------------------------------------------
+
+trait ExactDecInt: ArrowNativeTypeOp + Copy + Ord {
+    fn from_i128(v: i128) -> Self;
+    fn into_i64(self) -> Option<i64>;
+}
+impl ExactDecInt for i128 {
+    #[inline]
+    fn from_i128(v: i128) -> Self {
+        v
+    }
+    #[inline]
+    fn into_i64(self) -> Option<i64> {
+        i64::try_from(self).ok()
+    }
+}
+impl ExactDecInt for i256 {
+    #[inline]
+    fn from_i128(v: i128) -> Self {
+        i256::from_i128(v)
+    }
+    #[inline]
+    fn into_i64(self) -> Option<i64> {
+        self.to_i128().and_then(|v| i64::try_from(v).ok())
+    }
 }
 
-impl TimestampSeconds {
-    pub fn new(ansi_mode: bool) -> Self {
-        Self {
-            signature: Signature::any(1, Volatility::Immutable),
-            ansi_mode,
-        }
-    }
-
-    pub fn ansi_mode(&self) -> bool {
-        self.ansi_mode
-    }
+struct ExactScaleSpec {
+    target_exp: i32,
+    min_incl: i128,
+    max_incl: i128,
+    post_div: i64,
+    overflow_msg: &'static str,
+    rounding_msg: &'static str,
 }
 
-fn decimal_seconds_to_epoch_micros_i128<D: DecimalType>(
+fn scale_exact_decimal<D: DecimalType, W: ExactDecInt, Out: ArrowPrimitiveType<Native = i64>>(
     values: &PrimitiveArray<D>,
-    to_i128: impl Fn(D::Native) -> i128,
-) -> Result<TimestampMicrosecondArray> {
-    let scale = i32::from(values.scale());
-    let shift = 6 - scale;
+    spec: &ExactScaleSpec,
+    to_wide: impl Fn(D::Native) -> W,
+) -> Result<PrimitiveArray<Out>> {
+    let shift = spec.target_exp - i32::from(values.scale());
+    let (zero, ten) = (W::ZERO, W::from_i128(10));
+    let (min_w, max_w) = (W::from_i128(spec.min_incl), W::from_i128(spec.max_incl));
     if shift >= 0 {
-        let exp = shift as u32;
-        values.try_unary(|raw| {
-            let v = to_i128(raw);
-            if v == 0 {
-                return Ok(0_i64);
+        let factor = ten.pow_checked(shift as u32).ok();
+        values.try_unary::<_, Out, _>(|raw| {
+            let v = to_wide(raw);
+            if v == zero {
+                return Ok(0);
             }
-            let Some(factor) = 10_i128.checked_pow(exp) else {
-                return exec_err!(
-                    "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from decimal seconds since the epoch."
-                );
-            };
-            let Some(micros) = v.checked_mul(factor).and_then(|m| i64::try_from(m).ok()) else {
-                return exec_err!(
-                    "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from decimal seconds since the epoch."
-                );
-            };
-            Ok(micros)
-        })
-    } else {
-        let excess = shift.unsigned_abs();
-        let divisor_opt = 10_i128.checked_pow(excess);
-        values.try_unary(|raw| {
-            let v = to_i128(raw);
-            if v == 0 {
-                return Ok(0_i64);
-            }
-            let Some(divisor) = divisor_opt else {
-                return exec_err!("ArithmeticException: Rounding necessary");
-            };
-            let q = v / divisor;
-            let r = v % divisor;
-            if q > i128::from(i64::MAX)
-                || q < i128::from(i64::MIN)
-                || (q == i128::from(i64::MAX) && r > 0)
-                || (q == i128::from(i64::MIN) && r < 0)
-            {
-                return exec_err!(
-                    "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from decimal seconds since the epoch."
-                );
-            }
-            if r != 0 {
-                return exec_err!("ArithmeticException: Rounding necessary");
-            }
-            Ok(q as i64)
-        })
-    }
-}
-
-fn decimal_seconds_to_epoch_micros_i256(
-    values: &PrimitiveArray<Decimal256Type>,
-) -> Result<TimestampMicrosecondArray> {
-    let scale = i32::from(values.scale());
-    let shift = 6 - scale;
-    let max_i256 = i256::from_i128(i128::from(i64::MAX));
-    let min_i256 = i256::from_i128(i128::from(i64::MIN));
-    if shift >= 0 {
-        let exp = shift as u32;
-        let factor_opt = checked_pow10_i256(exp);
-        values.try_unary(|v| {
-            if v == i256::ZERO {
-                return Ok(0_i64);
-            }
-            let Some(factor) = factor_opt else {
-                return exec_err!(
-                    "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from decimal seconds since the epoch."
-                );
-            };
-            let Some(micros) = v
-                .checked_mul(factor)
-                .and_then(|m| m.to_i128())
-                .and_then(|m| i64::try_from(m).ok())
+            let Some(scaled) = (v >= zero || spec.min_incl < 0)
+                .then(|| factor.and_then(|f| v.mul_checked(f).ok()))
+                .flatten()
+                .filter(|&s| s >= min_w && s <= max_w)
+                .and_then(W::into_i64)
             else {
-                return exec_err!(
-                    "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from decimal seconds since the epoch."
-                );
+                return exec_err!("{}", spec.overflow_msg);
             };
-            Ok(micros)
+            Ok(scaled / spec.post_div)
         })
     } else {
-        let excess = shift.unsigned_abs();
-        let divisor_opt = checked_pow10_i256(excess);
-        values.try_unary(|v| {
-            if v == i256::ZERO {
-                return Ok(0_i64);
+        let divisor_opt = ten.pow_checked(shift.unsigned_abs()).ok();
+        values.try_unary::<_, Out, _>(|raw| {
+            let v = to_wide(raw);
+            if v == zero {
+                return Ok(0);
             }
             let Some(divisor) = divisor_opt else {
-                return exec_err!("ArithmeticException: Rounding necessary");
+                return exec_err!("{}", spec.rounding_msg);
             };
-            let Some(q) = v.checked_div(divisor) else {
-                return exec_err!(
-                    "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from decimal seconds since the epoch."
-                );
+            let Ok((q, r)) = v.div_rem_checked(divisor) else {
+                return exec_err!("{}", spec.overflow_msg);
             };
-            let Some(r) = v.checked_rem(divisor) else {
-                return exec_err!("ArithmeticException: Rounding necessary");
-            };
-            if q > max_i256
-                || q < min_i256
-                || (q == max_i256 && r > i256::ZERO)
-                || (q == min_i256 && r < i256::ZERO)
-            {
-                return exec_err!(
-                    "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from decimal seconds since the epoch."
-                );
+            if q > max_w || q < min_w || (q == max_w && r > zero) || (q == min_w && r < zero) {
+                return exec_err!("{}", spec.overflow_msg);
             }
-            if r != i256::ZERO {
-                return exec_err!("ArithmeticException: Rounding necessary");
+            if r != zero {
+                return exec_err!("{}", spec.rounding_msg);
             }
-            let Some(micros) = q.to_i128().and_then(|m| i64::try_from(m).ok()) else {
-                return exec_err!(
-                    "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from decimal seconds since the epoch."
-                );
+            let Some(out) = q.into_i64() else {
+                return exec_err!("{}", spec.overflow_msg);
             };
-            Ok(micros)
+            Ok(out / spec.post_div)
         })
     }
 }
 
-impl ScalarUDFImpl for TimestampSeconds {
-    fn name(&self) -> &str {
-        "spark_timestamp_seconds"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let nullable = args.arg_fields.first().is_none_or(|f| {
-            let leaf = unwrap_dictionary_and_ree(f.data_type());
-            f.is_nullable()
-                || unpacked_values_nullable(f.data_type())
-                || matches!(
-                    leaf,
-                    DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Null
-                )
-        });
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-            nullable,
-        )))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs {
-            args, number_rows, ..
-        } = args;
-        let Some(arg) = args.first() else {
-            return Err(invalid_arg_count_exec_err(self.name(), (1, 1), 0));
-        };
-        if args.len() != 1 {
-            return Err(invalid_arg_count_exec_err(self.name(), (1, 1), args.len()));
-        }
-        let out_dt = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
-        let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
-        let leaf = unwrap_dictionary_and_ree(&arg.data_type()).clone();
-        if matches!(leaf, DataType::Null) || is_empty_or_any_all_null(number_rows, &args) {
-            return null_or_empty_result(&out_dt, is_scalar, number_rows);
-        }
-
-        let rows = if is_scalar { 1 } else { number_rows };
-        let unpacked = unpack_if_encoded(&arg.to_array(rows)?)?;
-
-        fn eval_float<T>(arr: &PrimitiveArray<T>) -> TimestampMicrosecondArray
-        where
-            T: ArrowPrimitiveType,
-            T::Native: Into<f64>,
-        {
-            arr.unary_opt(|v| {
-                let d: f64 = v.into();
-                d.is_finite().then_some((d * 1_000_000.0) as i64)
-            })
-        }
-
-        let ts_arr: TimestampMicrosecondArray = match unpacked.data_type() {
-            DataType::Float16 => eval_float(
-                unpacked
-                    .as_primitive_opt::<Float16Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Float16Array"))?,
-            ),
-            DataType::Float32 => eval_float(
-                unpacked
-                    .as_primitive_opt::<Float32Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Float32Array"))?,
-            ),
-            DataType::Float64 => eval_float(
-                unpacked
-                    .as_primitive_opt::<Float64Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Float64Array"))?,
-            ),
-            DataType::Decimal32(..) => decimal_seconds_to_epoch_micros_i128(
-                unpacked
-                    .as_primitive_opt::<Decimal32Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Decimal32Array"))?,
-                i128::from,
-            )?,
-            DataType::Decimal64(..) => decimal_seconds_to_epoch_micros_i128(
-                unpacked
-                    .as_primitive_opt::<Decimal64Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Decimal64Array"))?,
-                i128::from,
-            )?,
-            DataType::Decimal128(..) => decimal_seconds_to_epoch_micros_i128(
-                unpacked
-                    .as_primitive_opt::<Decimal128Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Decimal128Array"))?,
-                |x| x,
-            )?,
-            DataType::Decimal256(..) => decimal_seconds_to_epoch_micros_i256(
-                unpacked
-                    .as_primitive_opt::<Decimal256Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Decimal256Array"))?,
-            )?,
-            _ => {
-                let unpacked_ref = unpacked.as_ref();
-                downcast_integer_array!(unpacked_ref => {
-                    unpacked_ref.try_unary(|v| {
-                        let wide = i128::from(v);
-                        wide.checked_mul(1_000_000)
-                            .and_then(|m| i64::try_from(m).ok())
-                            .ok_or_else(|| {
-                                exec_datafusion_err!(
-                                    "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from {wide} seconds since the epoch."
-                                )
-                            })
-                    })?
-                }
-                other => {
-                    return Err(unsupported_data_type_exec_err(
-                        self.name(),
-                        "NUMERIC",
-                        other,
-                    ));
-                })
+fn eval_numeric_seconds<Out: ArrowPrimitiveType<Native = i64>>(
+    fn_name: &str,
+    unpacked: &ArrayRef,
+    spec: &ExactScaleSpec,
+    eval_f64: impl Fn(f64) -> Result<Option<i64>>,
+    eval_i128: impl Fn(i128) -> Result<i64>,
+) -> Result<PrimitiveArray<Out>> {
+    fn map_float<T, Out>(
+        arr: &PrimitiveArray<T>,
+        f: &impl Fn(f64) -> Result<Option<i64>>,
+    ) -> Result<PrimitiveArray<Out>>
+    where
+        T: ArrowPrimitiveType,
+        T::Native: Into<f64>,
+        Out: ArrowPrimitiveType<Native = i64>,
+    {
+        let mut b = arrow::array::PrimitiveBuilder::<Out>::with_capacity(arr.len());
+        for i in 0..arr.len() {
+            if arr.is_null(i) {
+                b.append_null();
+            } else {
+                b.append_option(f(arr.value(i).into())?);
             }
-        };
-
-        let out: ArrayRef = Arc::new(ts_arr.with_timezone("UTC"));
-        wrap_unary_output(out, is_scalar)
+        }
+        Ok(b.finish())
+    }
+    match unpacked.data_type() {
+        DataType::Float16 => map_float(
+            &to_primitive_array::<Float16Type>(unpacked, "arg", fn_name)?,
+            &eval_f64,
+        ),
+        DataType::Float32 => map_float(
+            &to_primitive_array::<Float32Type>(unpacked, "arg", fn_name)?,
+            &eval_f64,
+        ),
+        DataType::Float64 => map_float(
+            &to_primitive_array::<Float64Type>(unpacked, "arg", fn_name)?,
+            &eval_f64,
+        ),
+        DataType::Decimal32(..) => scale_exact_decimal(
+            &to_primitive_array::<Decimal32Type>(unpacked, "arg", fn_name)?,
+            spec,
+            i128::from,
+        ),
+        DataType::Decimal64(..) => scale_exact_decimal(
+            &to_primitive_array::<Decimal64Type>(unpacked, "arg", fn_name)?,
+            spec,
+            i128::from,
+        ),
+        DataType::Decimal128(..) => scale_exact_decimal(
+            &to_primitive_array::<Decimal128Type>(unpacked, "arg", fn_name)?,
+            spec,
+            |x| x,
+        ),
+        DataType::Decimal256(..) => scale_exact_decimal(
+            &to_primitive_array::<Decimal256Type>(unpacked, "arg", fn_name)?,
+            spec,
+            |x| x,
+        ),
+        _ => {
+            let arr_ref = unpacked.as_ref();
+            downcast_integer_array!(arr_ref => {
+                arr_ref.try_unary::<_, Out, _>(|v| eval_i128(i128::from(v)))
+            }
+            other => Err(unsupported_data_type_exec_err(fn_name, "NUMERIC", other)))
+        }
     }
 }
 
-fn eval_integral_to_timestamp(
-    fn_name: &str,
-    unit_label: &str,
-    scale_factor: i128,
-    args: ScalarFunctionArgs,
-) -> Result<ColumnarValue> {
-    let ScalarFunctionArgs {
-        args, number_rows, ..
-    } = args;
-    let Some(arg) = args.first() else {
-        return Err(invalid_arg_count_exec_err(fn_name, (1, 1), 0));
-    };
-    if args.len() != 1 {
-        return Err(invalid_arg_count_exec_err(fn_name, (1, 1), args.len()));
-    }
+fn eval_timestamp_seconds(fn_name: &str, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
     let out_dt = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
-    let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
-    let leaf = unwrap_dictionary_and_ree(&arg.data_type()).clone();
-    if matches!(leaf, DataType::Null) || is_empty_or_any_all_null(number_rows, &args) {
-        return null_or_empty_result(&out_dt, is_scalar, number_rows);
-    }
-
-    let rows = if is_scalar { 1 } else { number_rows };
-    let unpacked = unpack_if_encoded(&arg.to_array(rows)?)?;
-    let unpacked_ref = unpacked.as_ref();
-    let ts_arr: TimestampMicrosecondArray = downcast_integer_array!(unpacked_ref => {
-        unpacked_ref.try_unary(|v| {
-            let wide = i128::from(v);
-            wide.checked_mul(scale_factor)
+    let (unpacked, is_scalar) = match prep_unary(fn_name, &out_dt, &args)? {
+        Ok(v) => v,
+        Err(short) => return Ok(short),
+    };
+    let spec = ExactScaleSpec {
+        target_exp: 6,
+        min_incl: i128::from(i64::MIN),
+        max_incl: i128::from(i64::MAX),
+        post_div: 1,
+        overflow_msg: TS_DEC_OVF,
+        rounding_msg: TS_DEC_RND,
+    };
+    let ts: TimestampMicrosecondArray = eval_numeric_seconds(
+        fn_name,
+        &unpacked,
+        &spec,
+        |d| Ok(d.is_finite().then_some((d * 1_000_000.0) as i64)),
+        |wide| {
+            wide.checked_mul(1_000_000)
                 .and_then(|m| i64::try_from(m).ok())
                 .ok_or_else(|| {
                     exec_datafusion_err!(
-                        "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from {wide} {unit_label} since the epoch."
+                        "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from {wide} seconds since the epoch."
                     )
                 })
-        })?
-    }
-    other => {
-        return Err(unsupported_data_type_exec_err(fn_name, "INTEGRAL", other));
-    });
-    let out: ArrayRef = Arc::new(ts_arr.with_timezone("UTC"));
-    wrap_unary_output(out, is_scalar)
+        },
+    )?;
+    wrap_out(Arc::new(ts.with_timezone("UTC")), is_scalar)
 }
 
-/// Spark-compatible `timestamp_millis(integral)` (`SparkEpochTimeUdf` `op = 1`).
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct TimestampMillis {
-    signature: Signature,
-    ansi_mode: bool,
+fn eval_time_from_seconds(fn_name: &str, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    let out_dt = DataType::Time64(TimeUnit::Microsecond);
+    let (unpacked, is_scalar) = match prep_unary(fn_name, &out_dt, &args)? {
+        Ok(v) => v,
+        Err(short) => return Ok(short),
+    };
+    let spec = ExactScaleSpec {
+        target_exp: 9,
+        min_incl: 0,
+        max_incl: i128::from(NANOS_PER_DAY - 1),
+        post_div: 1_000,
+        overflow_msg: TIME_OOB,
+        rounding_msg: TIME_OVF,
+    };
+    let out: Time64MicrosecondArray = eval_numeric_seconds(
+        fn_name,
+        &unpacked,
+        &spec,
+        |d| {
+            if !d.is_finite() {
+                return exec_err!(
+                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Cannot convert NaN or Infinite value to TIME."
+                );
+            }
+            let nanos = (d * 1_000_000_000.0) as i64;
+            if !(0..NANOS_PER_DAY).contains(&nanos) {
+                return exec_err!("{TIME_OOB}");
+            }
+            Ok(Some(nanos / 1_000))
+        },
+        |wide| {
+            if !(0..86_400_i128).contains(&wide) {
+                return exec_err!("{TIME_OOB}");
+            }
+            Ok((wide as i64) * 1_000_000)
+        },
+    )?;
+    wrap_out(Arc::new(out), is_scalar)
 }
 
-impl TimestampMillis {
-    pub fn new(ansi_mode: bool) -> Self {
-        Self {
-            signature: Signature::any(1, Volatility::Immutable),
-            ansi_mode,
-        }
-    }
-
-    pub fn ansi_mode(&self) -> bool {
-        self.ansi_mode
-    }
-}
-
-impl ScalarUDFImpl for TimestampMillis {
-    fn name(&self) -> &str {
-        "spark_timestamp_millis"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let nullable = args.arg_fields.first().is_none_or(|f| {
-            f.is_nullable()
-                || unpacked_values_nullable(f.data_type())
-                || unwrap_dictionary_and_ree(f.data_type()).is_null()
-        });
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-            nullable,
-        )))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        eval_integral_to_timestamp(self.name(), "milliseconds", 1_000, args)
-    }
-}
-
-/// Spark-compatible `timestamp_micros(integral)` (`Standard`).
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct TimestampMicros {
-    signature: Signature,
-}
-
-impl Default for TimestampMicros {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl TimestampMicros {
-    pub fn new() -> Self {
-        Self {
-            signature: Signature::any(1, Volatility::Immutable),
-        }
-    }
-}
-
-impl ScalarUDFImpl for TimestampMicros {
-    fn name(&self) -> &str {
-        "spark_timestamp_micros"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let nullable = args.arg_fields.first().is_none_or(|f| {
-            f.is_nullable()
-                || unpacked_values_nullable(f.data_type())
-                || unwrap_dictionary_and_ree(f.data_type()).is_null()
-        });
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-            nullable,
-        )))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        eval_integral_to_timestamp(self.name(), "microseconds", 1, args)
-    }
-}
-
-fn eval_timestamp_to_unix_unit(
+fn eval_integral_to_ts(
     fn_name: &str,
-    target_unit: TimeUnit,
+    label: &str,
+    scale: i128,
     args: ScalarFunctionArgs,
 ) -> Result<ColumnarValue> {
-    let ScalarFunctionArgs {
-        args, number_rows, ..
-    } = args;
-    let Some(arg) = args.first() else {
-        return Err(invalid_arg_count_exec_err(fn_name, (1, 1), 0));
+    let out_dt = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
+    let (unpacked, is_scalar) = match prep_unary(fn_name, &out_dt, &args)? {
+        Ok(v) => v,
+        Err(short) => return Ok(short),
     };
-    if args.len() != 1 {
-        return Err(invalid_arg_count_exec_err(fn_name, (1, 1), args.len()));
+    let arr_ref = unpacked.as_ref();
+    let ts: TimestampMicrosecondArray = downcast_integer_array!(arr_ref => {
+        arr_ref.try_unary::<_, TimestampMicrosecondType, _>(|v| {
+            let wide = i128::from(v);
+            wide.checked_mul(scale).and_then(|m| i64::try_from(m).ok()).ok_or_else(|| {
+                exec_datafusion_err!(
+                    "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from {wide} {label} since the epoch."
+                )
+            })
+        })?
     }
-    let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
-    let leaf = unwrap_dictionary_and_ree(&arg.data_type()).clone();
-    if matches!(leaf, DataType::Null) || is_empty_or_any_all_null(number_rows, &args) {
-        return null_or_empty_result(&DataType::Int64, is_scalar, number_rows);
-    }
+    other => return Err(unsupported_data_type_exec_err(fn_name, "INTEGRAL", other)));
+    wrap_out(Arc::new(ts.with_timezone("UTC")), is_scalar)
+}
 
-    let DataType::Timestamp(src_unit, _) = leaf else {
+fn eval_integral_to_time(
+    fn_name: &str,
+    upper_excl: i128,
+    us_mul: i64,
+    args: ScalarFunctionArgs,
+) -> Result<ColumnarValue> {
+    let (unpacked, is_scalar) =
+        match prep_unary(fn_name, &DataType::Time64(TimeUnit::Microsecond), &args)? {
+            Ok(v) => v,
+            Err(short) => return Ok(short),
+        };
+    let arr_ref = unpacked.as_ref();
+    let out: Time64MicrosecondArray = downcast_integer_array!(arr_ref => {
+        arr_ref.try_unary::<_, Time64MicrosecondType, _>(|v| {
+            let wide = i128::from(v);
+            if !(0..upper_excl).contains(&wide) {
+                return exec_err!("{TIME_OOB}");
+            }
+            Ok((wide as i64) * us_mul)
+        })?
+    }
+    other => return Err(unsupported_data_type_exec_err(fn_name, "INTEGRAL", other)));
+    wrap_out(Arc::new(out), is_scalar)
+}
+
+fn eval_ts_to_unix(
+    fn_name: &str,
+    target: TimeUnit,
+    args: ScalarFunctionArgs,
+) -> Result<ColumnarValue> {
+    let (unpacked, is_scalar) = match prep_unary(fn_name, &DataType::Int64, &args)? {
+        Ok(v) => v,
+        Err(short) => return Ok(short),
+    };
+    if !matches!(unpacked.data_type(), DataType::Timestamp(_, _)) {
         return exec_err!(
-            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{fn_name}` due to data type mismatch: The first parameter requires the \"TIMESTAMP\" or \"TIMESTAMP_NTZ\" type, however got \"{leaf}\"."
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{fn_name}` due to data type mismatch: The first parameter requires the \"TIMESTAMP\" or \"TIMESTAMP_NTZ\" type, however got \"{}\".",
+            unpacked.data_type()
         );
-    };
-
-    let rows = if is_scalar { 1 } else { number_rows };
-    let unpacked = unpack_if_encoded(&arg.to_array(rows)?)?;
-
-    fn scale_ticks<T: ArrowPrimitiveType<Native = i64>>(
-        arr: &ArrayRef,
-        src_unit: TimeUnit,
-        target_unit: TimeUnit,
-    ) -> Result<Int64Array> {
-        let prim: &PrimitiveArray<T> = arr
-            .as_primitive_opt()
-            .ok_or_else(|| exec_datafusion_err!("expected Timestamp array"))?;
-        let src_per_sec: i64 = match src_unit {
-            TimeUnit::Second => 1,
-            TimeUnit::Millisecond => 1_000,
-            TimeUnit::Microsecond => 1_000_000,
-            TimeUnit::Nanosecond => 1_000_000_000,
-        };
-        let dst_per_sec: i64 = match target_unit {
-            TimeUnit::Second => 1,
-            TimeUnit::Millisecond => 1_000,
-            TimeUnit::Microsecond => 1_000_000,
-            TimeUnit::Nanosecond => 1_000_000_000,
-        };
-        if src_per_sec == dst_per_sec {
-            Ok(prim.unary(|v| v))
-        } else if src_per_sec > dst_per_sec {
-            let divisor = src_per_sec / dst_per_sec;
-            Ok(prim.unary(|v| v.div_euclid(divisor)))
+    }
+    let dst = ticks_per_second(target);
+    let out: Int64Array = with_timestamp_array!(&unpacked, |T, arr| {
+        let src = ticks_per_second(<T as ArrowTimestampType>::UNIT);
+        if src == dst {
+            Ok(Int64Array::new(arr.values().clone(), arr.nulls().cloned()))
+        } else if src > dst {
+            let div = src / dst;
+            Ok(arr.unary::<_, Int64Type>(|v| v.div_euclid(div)))
         } else {
-            let factor = dst_per_sec / src_per_sec;
-            prim.try_unary(|v| {
-                v.checked_mul(factor).ok_or_else(|| {
+            let mul = dst / src;
+            arr.try_unary::<_, Int64Type, _>(|v| {
+                v.checked_mul(mul).ok_or_else(|| {
                     exec_datafusion_err!(
                         "[DATETIME_OVERFLOW] Datetime operation overflow converting {v} to epoch integer."
                     )
                 })
             })
         }
-    }
-
-    let out_arr = match src_unit {
-        TimeUnit::Second => scale_ticks::<TimestampSecondType>(&unpacked, src_unit, target_unit)?,
-        TimeUnit::Millisecond => {
-            scale_ticks::<TimestampMillisecondType>(&unpacked, src_unit, target_unit)?
-        }
-        TimeUnit::Microsecond => {
-            scale_ticks::<TimestampMicrosecondType>(&unpacked, src_unit, target_unit)?
-        }
-        TimeUnit::Nanosecond => {
-            scale_ticks::<TimestampNanosecondType>(&unpacked, src_unit, target_unit)?
-        }
-    };
-    wrap_unary_output(Arc::new(out_arr), is_scalar)
+    })?;
+    wrap_out(Arc::new(out), is_scalar)
 }
 
-macro_rules! define_unix_unit_udf {
-    ($struct_name:ident, $udf_name:expr_2021, $unit:expr_2021) => {
-        #[derive(Debug, PartialEq, Eq, Hash)]
-        pub struct $struct_name {
-            signature: Signature,
-        }
-
-        impl Default for $struct_name {
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
-        impl $struct_name {
-            pub fn new() -> Self {
-                Self {
-                    signature: Signature::any(1, Volatility::Immutable),
+fn eval_time_to_seconds(fn_name: &str, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    let (unpacked, is_scalar) = match prep_unary(fn_name, &DataType::Decimal128(14, 6), &args)? {
+        Ok(v) => v,
+        Err(short) => return Ok(short),
+    };
+    let dec: Decimal128Array = with_time_array!(&unpacked, |_T, arr, unit| {
+        Ok(match unit {
+            TimeUnit::Second => arr.unary::<_, Decimal128Type>(|s| i128::from(s) * 1_000_000),
+            TimeUnit::Millisecond => arr.unary::<_, Decimal128Type>(|ms| i128::from(ms) * 1_000),
+            TimeUnit::Microsecond => arr.unary::<_, Decimal128Type>(i128::from),
+            TimeUnit::Nanosecond => arr.unary::<_, Decimal128Type>(|ns| {
+                let n = i128::from(ns);
+                let (q, r) = (n / 1_000, (n % 1_000).abs());
+                if r >= 500 {
+                    if n >= 0 { q + 1 } else { q - 1 }
+                } else {
+                    q
                 }
-            }
-        }
-
-        impl ScalarUDFImpl for $struct_name {
-            fn name(&self) -> &str {
-                $udf_name
-            }
-
-            fn signature(&self) -> &Signature {
-                &self.signature
-            }
-
-            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-                internal_err!(
-                    "`return_type` should not be called; `return_field_from_args` is used instead"
-                )
-            }
-
-            fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-                let nullable = args.arg_fields.first().is_none_or(|f| {
-                    f.is_nullable()
-                        || unpacked_values_nullable(f.data_type())
-                        || unwrap_dictionary_and_ree(f.data_type()).is_null()
-                });
-                Ok(Arc::new(Field::new(self.name(), DataType::Int64, nullable)))
-            }
-
-            fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-                eval_timestamp_to_unix_unit(self.name(), $unit, args)
-            }
-        }
-    };
+            }),
+        })
+    })?
+    .with_precision_and_scale(14, 6)?;
+    wrap_out(Arc::new(dec), is_scalar)
 }
 
-define_unix_unit_udf!(UnixSeconds, "spark_unix_seconds", TimeUnit::Second);
-define_unix_unit_udf!(UnixMillis, "spark_unix_millis", TimeUnit::Millisecond);
-define_unix_unit_udf!(UnixMicros, "spark_unix_micros", TimeUnit::Microsecond);
-
-/// Spark-compatible `time_to_seconds(time)` -> `Decimal128(14, 6)` (`nullable = true` via `StaticInvoke`),
-/// rounding `Time64(Nanosecond)` via `ROUND_HALF_UP`.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct TimeToSeconds {
-    signature: Signature,
-}
-
-impl Default for TimeToSeconds {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl TimeToSeconds {
-    pub fn new() -> Self {
-        Self {
-            signature: Signature::any(1, Volatility::Immutable),
-        }
-    }
-}
-
-#[inline]
-fn round_half_up_nanos_to_micros(ns: i64) -> i128 {
-    let n = i128::from(ns);
-    let q = n / 1_000;
-    let r = (n % 1_000).abs();
-    if r >= 500 {
-        if n >= 0 { q + 1 } else { q - 1 }
-    } else {
-        q
-    }
-}
-
-impl ScalarUDFImpl for TimeToSeconds {
-    fn name(&self) -> &str {
-        "spark_time_to_seconds"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::Decimal128(14, 6),
-            true,
-        )))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs {
-            args, number_rows, ..
-        } = args;
-        let Some(arg) = args.first() else {
-            return Err(invalid_arg_count_exec_err(self.name(), (1, 1), 0));
-        };
-        if args.len() != 1 {
-            return Err(invalid_arg_count_exec_err(self.name(), (1, 1), args.len()));
-        }
-        let out_dt = DataType::Decimal128(14, 6);
-        let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
-        let leaf = unwrap_dictionary_and_ree(&arg.data_type()).clone();
-        if matches!(leaf, DataType::Null) || is_empty_or_any_all_null(number_rows, &args) {
-            return null_or_empty_result(&out_dt, is_scalar, number_rows);
-        }
-
-        let rows = if is_scalar { 1 } else { number_rows };
-        let unpacked = unpack_if_encoded(&arg.to_array(rows)?)?;
-        let dec_arr: Decimal128Array = match unpacked.data_type() {
-            DataType::Time32(TimeUnit::Second) => unpacked
-                .as_primitive_opt::<Time32SecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Time32(Second)"))?
-                .unary(|s| i128::from(s) * 1_000_000),
-            DataType::Time32(TimeUnit::Millisecond) => unpacked
-                .as_primitive_opt::<Time32MillisecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Time32(Millisecond)"))?
-                .unary(|ms| i128::from(ms) * 1_000),
-            DataType::Time64(TimeUnit::Microsecond) => unpacked
-                .as_primitive_opt::<Time64MicrosecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Time64(Microsecond)"))?
-                .unary(i128::from),
-            DataType::Time64(TimeUnit::Nanosecond) => unpacked
-                .as_primitive_opt::<Time64NanosecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Time64(Nanosecond)"))?
-                .unary(round_half_up_nanos_to_micros),
-            other => return Err(unsupported_data_type_exec_err(self.name(), "TIME", other)),
-        }
-        .with_precision_and_scale(14, 6)?;
-
-        wrap_unary_output(Arc::new(dec_arr), is_scalar)
-    }
-}
-
-fn eval_time_to_int_unit(
+fn eval_time_to_int(
     fn_name: &str,
-    target_is_millis: bool,
+    millis: bool,
     args: ScalarFunctionArgs,
 ) -> Result<ColumnarValue> {
-    let ScalarFunctionArgs {
-        args, number_rows, ..
-    } = args;
-    let Some(arg) = args.first() else {
-        return Err(invalid_arg_count_exec_err(fn_name, (1, 1), 0));
+    let (unpacked, is_scalar) = match prep_unary(fn_name, &DataType::Int64, &args)? {
+        Ok(v) => v,
+        Err(short) => return Ok(short),
     };
-    if args.len() != 1 {
-        return Err(invalid_arg_count_exec_err(fn_name, (1, 1), args.len()));
+    if !millis
+        && unpacked.data_type() == &DataType::Time64(TimeUnit::Microsecond)
+        && let Some(arr) = unpacked.as_primitive_opt::<Time64MicrosecondType>()
+    {
+        return wrap_out(
+            Arc::new(Int64Array::new(arr.values().clone(), arr.nulls().cloned())),
+            is_scalar,
+        );
     }
-    let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
-    let leaf = unwrap_dictionary_and_ree(&arg.data_type()).clone();
-    if matches!(leaf, DataType::Null) || is_empty_or_any_all_null(number_rows, &args) {
-        return null_or_empty_result(&DataType::Int64, is_scalar, number_rows);
-    }
-
-    let rows = if is_scalar { 1 } else { number_rows };
-    let unpacked = unpack_if_encoded(&arg.to_array(rows)?)?;
-    let out_arr: Int64Array = if target_is_millis {
-        match unpacked.data_type() {
-            DataType::Time32(TimeUnit::Second) => unpacked
-                .as_primitive_opt::<Time32SecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Time32(Second)"))?
-                .unary(|s| i64::from(s) * 1_000),
-            DataType::Time32(TimeUnit::Millisecond) => unpacked
-                .as_primitive_opt::<Time32MillisecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Time32(Millisecond)"))?
-                .unary(i64::from),
-            DataType::Time64(TimeUnit::Microsecond) => unpacked
-                .as_primitive_opt::<Time64MicrosecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Time64(Microsecond)"))?
-                .unary(|us| us.div_euclid(1_000)),
-            DataType::Time64(TimeUnit::Nanosecond) => unpacked
-                .as_primitive_opt::<Time64NanosecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Time64(Nanosecond)"))?
-                .unary(|ns| ns.div_euclid(1_000_000)),
-            other => return Err(unsupported_data_type_exec_err(fn_name, "TIME", other)),
-        }
-    } else {
-        match unpacked.data_type() {
-            DataType::Time32(TimeUnit::Second) => unpacked
-                .as_primitive_opt::<Time32SecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Time32(Second)"))?
-                .unary(|s| i64::from(s) * 1_000_000),
-            DataType::Time32(TimeUnit::Millisecond) => unpacked
-                .as_primitive_opt::<Time32MillisecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Time32(Millisecond)"))?
-                .unary(|ms| i64::from(ms) * 1_000),
-            DataType::Time64(TimeUnit::Microsecond) => unpacked
-                .as_primitive_opt::<Time64MicrosecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Time64(Microsecond)"))?
-                .unary(|us| us),
-            DataType::Time64(TimeUnit::Nanosecond) => unpacked
-                .as_primitive_opt::<Time64NanosecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Time64(Nanosecond)"))?
-                .unary(|ns| ns.div_euclid(1_000)),
-            other => return Err(unsupported_data_type_exec_err(fn_name, "TIME", other)),
-        }
-    };
-    wrap_unary_output(Arc::new(out_arr), is_scalar)
-}
-
-macro_rules! define_time_to_int_udf {
-    ($struct_name:ident, $udf_name:expr_2021, $is_millis:expr_2021) => {
-        #[derive(Debug, PartialEq, Eq, Hash)]
-        pub struct $struct_name {
-            signature: Signature,
-        }
-
-        impl Default for $struct_name {
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
-        impl $struct_name {
-            pub fn new() -> Self {
-                Self {
-                    signature: Signature::any(1, Volatility::Immutable),
-                }
-            }
-        }
-
-        impl ScalarUDFImpl for $struct_name {
-            fn name(&self) -> &str {
-                $udf_name
-            }
-
-            fn signature(&self) -> &Signature {
-                &self.signature
-            }
-
-            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-                internal_err!(
-                    "`return_type` should not be called; `return_field_from_args` is used instead"
-                )
-            }
-
-            fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
-                Ok(Arc::new(Field::new(self.name(), DataType::Int64, true)))
-            }
-
-            fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-                eval_time_to_int_unit(self.name(), $is_millis, args)
-            }
-        }
-    };
-}
-
-define_time_to_int_udf!(TimeToMillis, "spark_time_to_millis", true);
-define_time_to_int_udf!(TimeToMicros, "spark_time_to_micros", false);
-
-fn decimal_seconds_to_time_micros_i128<D: DecimalType>(
-    values: &PrimitiveArray<D>,
-    to_i128: impl Fn(D::Native) -> i128,
-) -> Result<Time64MicrosecondArray> {
-    let scale = i32::from(values.scale());
-    let shift = 9 - scale;
-    if shift >= 0 {
-        let exp = shift as u32;
-        let factor_opt = 10_i128.checked_pow(exp);
-        values.try_unary(|raw| {
-            let v = to_i128(raw);
-            if v < 0 {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid TIME value: must be between 00:00:00 and 23:59:59.999999999."
-                );
-            }
-            if v == 0 {
-                return Ok(0_i64);
-            }
-            let Some(nanos) = factor_opt.and_then(|f| v.checked_mul(f)) else {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Overflow in TIME conversion."
-                );
-            };
-            if !(0..NANOS_PER_DAY_I128).contains(&nanos) {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid TIME value: must be between 00:00:00 and 23:59:59.999999999, but got {nanos} nanoseconds."
-                );
-            }
-            Ok((nanos as i64) / 1_000)
-        })
-    } else {
-        let excess = shift.unsigned_abs();
-        let divisor_opt = 10_i128.checked_pow(excess);
-        values.try_unary(|raw| {
-            let v = to_i128(raw);
-            if v == 0 {
-                return Ok(0_i64);
-            }
-            let Some(divisor) = divisor_opt else {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Overflow in TIME conversion."
-                );
-            };
-            if v % divisor != 0 {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Overflow in TIME conversion."
-                );
-            }
-            let nanos = v / divisor;
-            if !(0..NANOS_PER_DAY_I128).contains(&nanos) {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid TIME value: must be between 00:00:00 and 23:59:59.999999999, but got {nanos} nanoseconds."
-                );
-            }
-            Ok((nanos as i64) / 1_000)
-        })
-    }
-}
-
-fn decimal_seconds_to_time_micros_i256(
-    values: &PrimitiveArray<Decimal256Type>,
-) -> Result<Time64MicrosecondArray> {
-    let scale = i32::from(values.scale());
-    let shift = 9 - scale;
-    let max_nanos = i256::from_i128(NANOS_PER_DAY_I128);
-    if shift >= 0 {
-        let exp = shift as u32;
-        let factor_opt = checked_pow10_i256(exp);
-        values.try_unary(|v| {
-            if v < i256::ZERO {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid TIME value: must be between 00:00:00 and 23:59:59.999999999."
-                );
-            }
-            if v == i256::ZERO {
-                return Ok(0_i64);
-            }
-            let Some(nanos) = factor_opt.and_then(|f| v.checked_mul(f)) else {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Overflow in TIME conversion."
-                );
-            };
-            if nanos >= max_nanos {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid TIME value: must be between 00:00:00 and 23:59:59.999999999."
-                );
-            }
-            let Some(nanos_i64) = nanos.to_i128().and_then(|m| i64::try_from(m).ok()) else {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Overflow in TIME conversion."
-                );
-            };
-            Ok(nanos_i64 / 1_000)
-        })
-    } else {
-        let excess = shift.unsigned_abs();
-        let divisor_opt = checked_pow10_i256(excess);
-        values.try_unary(|v| {
-            if v == i256::ZERO {
-                return Ok(0_i64);
-            }
-            let Some(divisor) = divisor_opt else {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Overflow in TIME conversion."
-                );
-            };
-            let Some(rem) = v.checked_rem(divisor) else {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Overflow in TIME conversion."
-                );
-            };
-            if rem != i256::ZERO {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Overflow in TIME conversion."
-                );
-            }
-            let Some(nanos) = v.checked_div(divisor) else {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Overflow in TIME conversion."
-                );
-            };
-            if nanos < i256::ZERO || nanos >= max_nanos {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid TIME value: must be between 00:00:00 and 23:59:59.999999999."
-                );
-            }
-            let Some(nanos_i64) = nanos.to_i128().and_then(|m| i64::try_from(m).ok()) else {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Overflow in TIME conversion."
-                );
-            };
-            Ok(nanos_i64 / 1_000)
-        })
-    }
-}
-
-/// Spark-compatible `time_from_seconds(numeric)` -> `Time64(Microsecond)` (`SparkEpochTimeUdf` `op = 2`),
-/// truncating sub-microsecond nanoseconds `10^{-7}..10^{-9}` and raising
-/// `[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION]` regardless of `ansi_mode`.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct TimeFromSeconds {
-    signature: Signature,
-    ansi_mode: bool,
-}
-
-impl TimeFromSeconds {
-    pub fn new(ansi_mode: bool) -> Self {
-        Self {
-            signature: Signature::any(1, Volatility::Immutable),
-            ansi_mode,
-        }
-    }
-
-    pub fn ansi_mode(&self) -> bool {
-        self.ansi_mode
-    }
-}
-
-impl ScalarUDFImpl for TimeFromSeconds {
-    fn name(&self) -> &str {
-        "spark_time_from_seconds"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::Time64(TimeUnit::Microsecond),
-            true,
-        )))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs {
-            args, number_rows, ..
-        } = args;
-        let Some(arg) = args.first() else {
-            return Err(invalid_arg_count_exec_err(self.name(), (1, 1), 0));
-        };
-        if args.len() != 1 {
-            return Err(invalid_arg_count_exec_err(self.name(), (1, 1), args.len()));
-        }
-        let out_dt = DataType::Time64(TimeUnit::Microsecond);
-        let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
-        let leaf = unwrap_dictionary_and_ree(&arg.data_type()).clone();
-        if matches!(leaf, DataType::Null) || is_empty_or_any_all_null(number_rows, &args) {
-            return null_or_empty_result(&out_dt, is_scalar, number_rows);
-        }
-
-        let rows = if is_scalar { 1 } else { number_rows };
-        let unpacked = unpack_if_encoded(&arg.to_array(rows)?)?;
-
-        fn eval_float_time<T>(arr: &PrimitiveArray<T>) -> Result<Time64MicrosecondArray>
-        where
-            T: ArrowPrimitiveType,
-            T::Native: Into<f64>,
-        {
-            arr.try_unary(|v| {
-                let d: f64 = v.into();
-                if !d.is_finite() {
-                    return exec_err!(
-                        "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Cannot convert NaN or Infinite value to TIME."
-                    );
-                }
-                let nanos = (d * 1_000_000_000.0) as i64;
-                if !(0..NANOS_PER_DAY_I64).contains(&nanos) {
-                    return exec_err!(
-                        "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid TIME value: must be between 00:00:00 and 23:59:59.999999999, but got {nanos} nanoseconds."
-                    );
-                }
-                Ok(nanos / 1_000)
+    let dst = if millis { 1_000 } else { 1_000_000 };
+    let out: Int64Array = with_time_array!(&unpacked, |_T, arr, unit| {
+        let src = ticks_per_second(unit);
+        Ok(if src == dst {
+            arr.unary::<_, Int64Type>(crate::scalar::datetime::utils::common::time_tick_i64)
+        } else if src > dst {
+            let div = src / dst;
+            arr.unary::<_, Int64Type>(|v| {
+                crate::scalar::datetime::utils::common::time_tick_i64(v).div_euclid(div)
             })
-        }
-
-        let out_arr: Time64MicrosecondArray = match unpacked.data_type() {
-            DataType::Float16 => eval_float_time(
-                unpacked
-                    .as_primitive_opt::<Float16Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Float16Array"))?,
-            )?,
-            DataType::Float32 => eval_float_time(
-                unpacked
-                    .as_primitive_opt::<Float32Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Float32Array"))?,
-            )?,
-            DataType::Float64 => eval_float_time(
-                unpacked
-                    .as_primitive_opt::<Float64Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Float64Array"))?,
-            )?,
-            DataType::Decimal32(..) => decimal_seconds_to_time_micros_i128(
-                unpacked
-                    .as_primitive_opt::<Decimal32Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Decimal32Array"))?,
-                i128::from,
-            )?,
-            DataType::Decimal64(..) => decimal_seconds_to_time_micros_i128(
-                unpacked
-                    .as_primitive_opt::<Decimal64Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Decimal64Array"))?,
-                i128::from,
-            )?,
-            DataType::Decimal128(..) => decimal_seconds_to_time_micros_i128(
-                unpacked
-                    .as_primitive_opt::<Decimal128Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Decimal128Array"))?,
-                |x| x,
-            )?,
-            DataType::Decimal256(..) => decimal_seconds_to_time_micros_i256(
-                unpacked
-                    .as_primitive_opt::<Decimal256Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Decimal256Array"))?,
-            )?,
-            _ => {
-                let unpacked_ref = unpacked.as_ref();
-                downcast_integer_array!(unpacked_ref => {
-                    unpacked_ref.try_unary(|v| {
-                        let wide = i128::from(v);
-                        if !(0..86_400_i128).contains(&wide) {
-                            return exec_err!(
-                                "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid TIME value: must be between 00:00:00 and 23:59:59.999999999."
-                            );
-                        }
-                        Ok((wide as i64) * 1_000_000)
-                    })?
-                }
-                other => {
-                    return Err(unsupported_data_type_exec_err(
-                        self.name(),
-                        "NUMERIC",
-                        other,
-                    ));
-                })
-            }
-        };
-
-        wrap_unary_output(Arc::new(out_arr), is_scalar)
-    }
+        } else {
+            let mul = dst / src;
+            arr.unary::<_, Int64Type>(|v| {
+                crate::scalar::datetime::utils::common::time_tick_i64(v) * mul
+            })
+        })
+    })?;
+    wrap_out(Arc::new(out), is_scalar)
 }
 
-fn eval_integral_to_time(
-    fn_name: &str,
-    upper_exclusive: i128,
-    micros_multiplier: i64,
-    args: ScalarFunctionArgs,
-) -> Result<ColumnarValue> {
-    let ScalarFunctionArgs {
-        args, number_rows, ..
-    } = args;
-    let Some(arg) = args.first() else {
-        return Err(invalid_arg_count_exec_err(fn_name, (1, 1), 0));
-    };
-    if args.len() != 1 {
-        return Err(invalid_arg_count_exec_err(fn_name, (1, 1), args.len()));
-    }
-    let out_dt = DataType::Time64(TimeUnit::Microsecond);
-    let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
-    let leaf = unwrap_dictionary_and_ree(&arg.data_type()).clone();
-    if matches!(leaf, DataType::Null) || is_empty_or_any_all_null(number_rows, &args) {
-        return null_or_empty_result(&out_dt, is_scalar, number_rows);
-    }
-
-    let rows = if is_scalar { 1 } else { number_rows };
-    let unpacked = unpack_if_encoded(&arg.to_array(rows)?)?;
-    let unpacked_ref = unpacked.as_ref();
-    let out_arr: Time64MicrosecondArray = downcast_integer_array!(unpacked_ref => {
-        unpacked_ref.try_unary(|v| {
-            let wide = i128::from(v);
-            if !(0..upper_exclusive).contains(&wide) {
-                return exec_err!(
-                    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid TIME value: must be between 00:00:00 and 23:59:59.999999999."
-                );
-            }
-            Ok((wide as i64) * micros_multiplier)
-        })?
-    }
-    other => {
-        return Err(unsupported_data_type_exec_err(fn_name, "INTEGRAL", other));
-    });
-    wrap_unary_output(Arc::new(out_arr), is_scalar)
-}
-
-macro_rules! define_integral_time_from_udf {
-    ($struct_name:ident, $udf_name:expr_2021, $upper_exclusive:expr_2021, $micros_mul:expr_2021) => {
+macro_rules! define_epoch_udf {
+    ($name:ident, $sql:expr_2021, $dt:expr_2021, $null:expr_2021, $eval:expr_2021) => {
         #[derive(Debug, PartialEq, Eq, Hash)]
-        pub struct $struct_name {
+        pub struct $name {
             signature: Signature,
-            ansi_mode: bool,
         }
-
-        impl $struct_name {
-            pub fn new(ansi_mode: bool) -> Self {
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+        impl $name {
+            pub fn new() -> Self {
                 Self {
                     signature: Signature::any(1, Volatility::Immutable),
-                    ansi_mode,
                 }
             }
-
-            pub fn ansi_mode(&self) -> bool {
-                self.ansi_mode
-            }
         }
-
-        impl ScalarUDFImpl for $struct_name {
+        impl ScalarUDFImpl for $name {
             fn name(&self) -> &str {
-                $udf_name
+                $sql
             }
-
             fn signature(&self) -> &Signature {
                 &self.signature
             }
-
-            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            fn return_type(&self, _: &[DataType]) -> Result<DataType> {
                 internal_err!(
                     "`return_type` should not be called; `return_field_from_args` is used instead"
                 )
             }
-
-            fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
-                Ok(Arc::new(Field::new(
-                    self.name(),
-                    DataType::Time64(TimeUnit::Microsecond),
-                    true,
-                )))
+            fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+                Ok(Arc::new(Field::new(self.name(), $dt, ($null)(&args))))
             }
-
             fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-                eval_integral_to_time(self.name(), $upper_exclusive, $micros_mul, args)
+                ($eval)(self.name(), args)
             }
         }
     };
 }
 
-define_integral_time_from_udf!(TimeFromMillis, "spark_time_from_millis", 86_400_000, 1_000);
-define_integral_time_from_udf!(TimeFromMicros, "spark_time_from_micros", 86_400_000_000, 1);
+define_epoch_udf!(
+    TimestampSeconds,
+    "spark_timestamp_seconds",
+    DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+    |a: &ReturnFieldArgs| unary_nullable(a, true),
+    eval_timestamp_seconds
+);
+define_epoch_udf!(
+    TimestampMillis,
+    "spark_timestamp_millis",
+    DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+    |a: &ReturnFieldArgs| unary_nullable(a, false),
+    |n: &str, a: ScalarFunctionArgs| eval_integral_to_ts(n, "milliseconds", 1_000, a)
+);
+define_epoch_udf!(
+    TimestampMicros,
+    "spark_timestamp_micros",
+    DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+    |a: &ReturnFieldArgs| unary_nullable(a, false),
+    |n: &str, a: ScalarFunctionArgs| eval_integral_to_ts(n, "microseconds", 1, a)
+);
+define_epoch_udf!(
+    UnixSeconds,
+    "spark_unix_seconds",
+    DataType::Int64,
+    |a: &ReturnFieldArgs| unary_nullable(a, false),
+    |n: &str, a: ScalarFunctionArgs| eval_ts_to_unix(n, TimeUnit::Second, a)
+);
+define_epoch_udf!(
+    UnixMillis,
+    "spark_unix_millis",
+    DataType::Int64,
+    |a: &ReturnFieldArgs| unary_nullable(a, false),
+    |n: &str, a: ScalarFunctionArgs| eval_ts_to_unix(n, TimeUnit::Millisecond, a)
+);
+define_epoch_udf!(
+    UnixMicros,
+    "spark_unix_micros",
+    DataType::Int64,
+    |a: &ReturnFieldArgs| unary_nullable(a, false),
+    |n: &str, a: ScalarFunctionArgs| eval_ts_to_unix(n, TimeUnit::Microsecond, a)
+);
+define_epoch_udf!(
+    TimeToSeconds,
+    "spark_time_to_seconds",
+    DataType::Decimal128(14, 6),
+    |_: &ReturnFieldArgs| true,
+    eval_time_to_seconds
+);
+define_epoch_udf!(
+    TimeToMillis,
+    "spark_time_to_millis",
+    DataType::Int64,
+    |_: &ReturnFieldArgs| true,
+    |n: &str, a: ScalarFunctionArgs| eval_time_to_int(n, true, a)
+);
+define_epoch_udf!(
+    TimeToMicros,
+    "spark_time_to_micros",
+    DataType::Int64,
+    |_: &ReturnFieldArgs| true,
+    |n: &str, a: ScalarFunctionArgs| eval_time_to_int(n, false, a)
+);
+define_epoch_udf!(
+    TimeFromSeconds,
+    "spark_time_from_seconds",
+    DataType::Time64(TimeUnit::Microsecond),
+    |_: &ReturnFieldArgs| true,
+    eval_time_from_seconds
+);
+define_epoch_udf!(
+    TimeFromMillis,
+    "spark_time_from_millis",
+    DataType::Time64(TimeUnit::Microsecond),
+    |_: &ReturnFieldArgs| true,
+    |n: &str, a: ScalarFunctionArgs| eval_integral_to_time(n, 86_400_000, 1_000, a)
+);
+define_epoch_udf!(
+    TimeFromMicros,
+    "spark_time_from_micros",
+    DataType::Time64(TimeUnit::Microsecond),
+    |_: &ReturnFieldArgs| true,
+    |n: &str, a: ScalarFunctionArgs| eval_integral_to_time(n, 86_400_000_000, 1, a)
+);

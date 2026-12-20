@@ -4,12 +4,10 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
-use datafusion::common::{Result, ScalarValue, plan_err};
+use datafusion::common::{DFSchema, Result, ScalarValue, plan_err};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::logical_expr::Expr;
-use datafusion::logical_expr::simplify::SimplifyContextBuilder;
 use datafusion::logical_expr::utils::conjunction;
-use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::PhysicalPlanner;
 use sail_common_datafusion::catalog::CatalogPartitionField;
@@ -20,6 +18,7 @@ use sail_logical_plan::row_level::{
     RowLevelWriteNode, evolved_new_field, rewrite_row_level_target_condition,
 };
 
+use crate::datasource::expressions::simplify_logical_expr;
 use crate::datasource::predicate::Predicate;
 use crate::lake_source::{
     IcebergLakeSource, catalog_managed_iceberg_from_options, metadata_location_from_options,
@@ -118,7 +117,7 @@ async fn plan_iceberg_merge_on_read(
         writer_options.clone(),
         write_context,
     )?);
-    let row_level_conflict = build_row_level_conflict_validation(node, table.metadata())?;
+    let row_level_conflict = build_row_level_conflict_validation(session, node, table.metadata())?;
 
     Ok(Arc::new(
         IcebergCommitExec::new(
@@ -202,7 +201,7 @@ async fn plan_iceberg_copy_on_write(
         writer_options.clone(),
         write_context,
     )?);
-    let row_level_conflict = build_row_level_conflict_validation(node, table.metadata())?;
+    let row_level_conflict = build_row_level_conflict_validation(session, node, table.metadata())?;
     Ok(Arc::new(
         IcebergCommitExec::new(
             writer,
@@ -242,13 +241,7 @@ async fn plan_metadata_delete(
         .map(|condition| condition.expr.clone())
         .unwrap_or_else(|| datafusion_expr::lit(true));
     let schema = node.raw_target().schema();
-    let context = SimplifyContextBuilder::default()
-        .with_schema(Arc::clone(schema))
-        .with_config_options(Arc::new(session.config_options().clone()))
-        .with_query_execution_start_time(session.execution_props().query_execution_start_time)
-        .build();
-    let simplifier = ExprSimplifier::new(context).with_max_cycles(10);
-    let simplified = simplifier.simplify(simplifier.coerce(predicate.clone(), schema)?)?;
+    let simplified = simplify_logical_expr(session, Arc::clone(schema), predicate)?;
     let skip_empty_commit = matches!(
         simplified,
         Expr::Literal(
@@ -260,7 +253,7 @@ async fn plan_metadata_delete(
         Vec::new()
     } else {
         let Some(paths) = crate::logical::row_level::target_scan(node.raw_target())?
-            .metadata_delete_paths(session, &predicate)
+            .metadata_delete_paths(session, &simplified)
             .await?
         else {
             return Ok(None);
@@ -313,7 +306,11 @@ async fn plan_metadata_delete(
     let row_level_conflict = if is_truncate {
         None
     } else {
-        Some(build_row_level_conflict_validation(node, table.metadata())?)
+        Some(build_row_level_conflict_validation(
+            session,
+            node,
+            table.metadata(),
+        )?)
     };
     let commit_expected_snapshot_id = if is_truncate && is_new_non_main_branch {
         // Both main and missing-branch RefSnapshotIdMatch requirements are already recorded above.
@@ -341,33 +338,44 @@ async fn plan_metadata_delete(
 }
 
 fn build_row_level_conflict_validation(
+    session: &dyn Session,
     node: &RowLevelWriteNode,
     table_meta: &crate::spec::TableMetadata,
 ) -> Result<RowLevelConflictValidation> {
     let current_schema = table_meta.current_schema().ok_or_else(|| {
         datafusion_common::plan_datafusion_err!("Iceberg table metadata is missing current schema")
     })?;
-    let conflict_detection_filter = match node.command() {
+    let conflict_expr = match node.command() {
         RowLevelCommand::Truncate => None,
-        RowLevelCommand::Delete | RowLevelCommand::Update => node
-            .condition()
-            .map(|condition| Predicate::new(current_schema, &condition.expr)),
+        RowLevelCommand::Delete | RowLevelCommand::Update => {
+            node.condition().map(|condition| condition.expr.clone())
+        }
         RowLevelCommand::Merge => {
             if let Some(options) = node.merge_options()
                 && options.not_matched_by_source_clauses.is_empty()
                 && let Some(target_expr) = conjunction(options.target_only_predicates.clone())
             {
-                let rewritten = rewrite_row_level_target_condition(
+                rewrite_row_level_target_condition(
                     Some(ExprWithSource::new(target_expr, None)),
                     &options.resolved_target_schema,
                     node.raw_target().schema(),
                     &options.resolved_target_field_names,
-                )?;
-                rewritten.map(|predicate| Predicate::new(current_schema, &predicate.expr))
+                )?
+                .map(|predicate| predicate.expr)
             } else {
                 None
             }
         }
+    };
+    let conflict_detection_filter = match conflict_expr {
+        Some(expr) => {
+            let table_arrow_schema =
+                crate::datasource::type_converter::iceberg_schema_to_arrow(current_schema)?;
+            let table_df_schema = Arc::new(DFSchema::try_from(table_arrow_schema)?);
+            let simplified = simplify_logical_expr(session, table_df_schema, expr)?;
+            Some(Predicate::new(current_schema, &simplified))
+        }
+        None => None,
     };
     let isolation_level = match crate::logical::row_level::target_scan(node.raw_target()) {
         Ok(scan) => scan.row_level_options.isolation_level(node.command())?,

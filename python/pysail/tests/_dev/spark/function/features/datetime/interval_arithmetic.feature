@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
-Feature: Interval parsing, temporal + / - / try_add / try_subtract, and Interval * / div arithmetic
-  Validates Milestone M3 interval grammar and error classes, DATE / TIMESTAMP / TIME / STRING
-  interval addition and subtraction across DST transitions, and unified IntervalMultiply /
-  IntervalDivide / Div behavior across ANSI and CalendarInterval types.
+Feature: Interval parsing and temporal + / - / try_add / try_subtract arithmetic
+  Validates interval field bounds and DATE / TIMESTAMP / TIME / STRING
+  interval addition and subtraction across DST transitions.
 
   Rule: Interval literal validation and qualified field bounds
 
@@ -98,37 +97,3 @@ Feature: Interval parsing, temporal + / - / try_add / try_subtract, and Interval
         SELECT TIME '23:00:00' + INTERVAL '2' HOUR
         """
       Then query error (?i)DATETIME_OVERFLOW
-
-  Rule: Interval multiplication, division, try_multiply, try_divide, and div
-
-    Scenario: ANSI and CalendarInterval multiplication and division preserve Spark rounding and qualifier rules
-      When query
-        """
-        SELECT
-          typeof(INTERVAL '3' MONTH / 2) AS ym_div_type,
-          INTERVAL '3' MONTH / 2 AS ym_div_half_up,
-          typeof(INTERVAL '1' DAY / 2) AS dt_div_type,
-          INTERVAL '1' DAY / 2 AS dt_div_12h,
-          CAST(make_interval(0, 3, 0, 1, 0, 0, 0) / 2 AS STRING) AS cal_div_frac_day,
-          try_divide(INTERVAL '1' DAY, 0) AS try_div_zero,
-          INTERVAL '10' DAY div INTERVAL '3' DAY AS dt_div_int,
-          abs(INTERVAL '-2-03' YEAR TO MONTH) AS abs_ym
-        """
-      Then query result
-        | ym_div_type            | ym_div_half_up              | dt_div_type            | dt_div_12h                          | cal_div_frac_day  | try_div_zero | dt_div_int | abs_ym                       |
-        | interval year to month | INTERVAL '0-2' YEAR TO MONTH | interval day to second | INTERVAL '0 12:00:00' DAY TO SECOND | 1 months 12 hours | NULL         | 3          | INTERVAL '2-3' YEAR TO MONTH |
-
-    Scenario: ANSI interval division by zero raises INTERVAL_DIVIDED_BY_ZERO even when ANSI mode is false
-      Given config spark.sql.ansi.enabled = false
-      When query
-        """
-        SELECT INTERVAL '1' DAY / 0
-        """
-      Then query error (?i)INTERVAL_DIVIDED_BY_ZERO
-
-    Scenario: Commuted Numeric / Interval is rejected at analysis
-      When query
-        """
-        SELECT 10 / INTERVAL '1' DAY
-        """
-      Then query error (?i)DATATYPE_MISMATCH

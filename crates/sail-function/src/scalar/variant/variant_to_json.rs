@@ -12,9 +12,10 @@ use datafusion::logical_expr::{
 use datafusion::scalar::ScalarValue;
 use parquet_variant_compute::VariantArray;
 use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common_datafusion::display::write_spark_variant_json;
 
-use super::variant_get::write_variant_json;
 use crate::error::invalid_arg_count_exec_err;
+use crate::scalar::datetime::utils::common::is_valid_spark_timezone_const;
 use crate::scalar::variant::utils::helper::try_field_as_variant_array;
 
 /// Converts a variant ColumnarValue to a Utf8View JSON string representation.
@@ -38,7 +39,7 @@ pub fn variant_to_json_columnar(
                 } else {
                     let v = variant_array.value(0);
                     let mut json = Vec::new();
-                    write_variant_json(v, timezone, &mut json)?;
+                    write_spark_variant_json(v, timezone, &mut json)?;
                     Ok(ColumnarValue::Scalar(ScalarValue::Utf8View(Some(
                         String::from_utf8(json).map_err(|e| exec_datafusion_err!("{e}"))?,
                     ))))
@@ -56,7 +57,7 @@ pub fn variant_to_json_columnar(
                     match variant {
                         Some(v) => {
                             json.clear();
-                            write_variant_json(v, timezone, &mut json)?;
+                            write_spark_variant_json(v, timezone, &mut json)?;
                             builder.append_value(
                                 std::str::from_utf8(&json)
                                     .map_err(|e| exec_datafusion_err!("{e}"))?,
@@ -80,6 +81,7 @@ pub fn variant_to_json_columnar(
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct VariantToJsonUdf {
     timezone: Arc<str>,
+    parsed_timezone: Option<SparkTimeZone>,
     signature: Signature,
 }
 
@@ -89,8 +91,10 @@ impl VariantToJsonUdf {
     }
 
     pub fn new(timezone: Arc<str>) -> Self {
+        let parsed_timezone = SparkTimeZone::parse(&timezone).ok();
         Self {
             timezone,
+            parsed_timezone,
             signature: Signature::user_defined(Volatility::Immutable),
         }
     }
@@ -146,7 +150,10 @@ impl ScalarUDFImpl for VariantToJsonUdf {
 
         try_field_as_variant_array(field.as_ref())?;
 
-        let tz = SparkTimeZone::parse(&self.timezone).map_err(|e| exec_datafusion_err!("{e}"))?;
+        let tz = match self.parsed_timezone {
+            Some(tz) => tz,
+            None => is_valid_spark_timezone_const(&self.timezone)?,
+        };
         let first = args
             .args
             .first()

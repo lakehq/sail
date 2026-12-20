@@ -1,37 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::fmt::Display;
+use std::ops::RangeInclusive;
+
 use arrow::datatypes::TimeUnit;
 use datafusion_common::{Result, exec_datafusion_err, internal_err};
 use sail_common::datetime::calendar::{
-    MICROS_PER_SECOND, MILLIS_PER_SECOND, NANOS_PER_MICRO, NANOS_PER_SECOND, SECONDS_PER_DAY,
-    WideCivilDateTime, civil_from_days_i128, civil_to_micros_i128, date32_from_civil,
-    days_from_civil_i128, days_in_month, is_leap_year,
+    MICROS_PER_SECOND, NANOS_PER_MICRO, WideCivilDateTime, civil_from_days_i128,
+    civil_to_micros_i128, days_from_civil_i128, days_in_month, is_leap_year,
 };
-use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::datetime::timezone::{MAX_ZONE_OFFSET_SECS, SparkTimeZone};
 
 use super::locale::LocaleData;
 use super::pattern::{
     DateTimeField, DateTimeFieldSpec, DateTimeFormat, DateTimeItem, FieldStyle, FractionField,
     FractionSpec, SignStyle, ZoneField, ZoneSpec, ZoneStyle,
 };
+use super::zone_names::{parse_full_zone_name, parse_region_zone_id, parse_short_zone_name};
 
 /// Wide proleptic Gregorian parse result supporting `±5.88M` years, nanosecond fractions,
-/// explicit UTC offsets, pre-parsed [`SparkTimeZone`], and DST disambiguation hints (`'z'`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// explicit UTC offsets, and pre-parsed [`SparkTimeZone`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WideParsedDateTime {
     pub datetime: WideCivilDateTime,
     pub offset_secs: Option<i32>,
     pub timezone: Option<SparkTimeZone>,
-    pub raw_timezone: Option<String>,
-    pub preferred_offset_secs: Option<i32>,
 }
 
 impl WideParsedDateTime {
     /// Converts the parsed calendar date to Arrow `Date32` epoch days (`±5.88M` years).
     #[inline]
-    pub fn to_date32(&self) -> Result<i32> {
+    pub fn to_date32(self) -> Result<i32> {
         let dt = self.datetime;
-        date32_from_civil(dt.year, dt.month, dt.day).ok_or_else(|| {
+        dt.to_date32().ok_or_else(|| {
             exec_datafusion_err!(
                 "[DATETIME_OVERFLOW] parsed date {}-{:02}-{:02} overflows Date32",
                 dt.year,
@@ -43,26 +44,23 @@ impl WideParsedDateTime {
 
     /// Converts the parsed time-of-day to nanoseconds since midnight (`0..86_400_000_000_000`).
     #[inline]
-    pub fn to_time_nanos(&self) -> i64 {
-        let dt = self.datetime;
-        ((i64::from(dt.hour) * 3_600 + i64::from(dt.minute) * 60 + i64::from(dt.second))
-            * NANOS_PER_SECOND)
-            + i64::from(dt.nanosecond)
+    pub fn to_time_nanos(self) -> i64 {
+        self.datetime.to_time_nanos().unwrap_or(0)
     }
 
     /// Localizes the parsed date-time to UTC epoch microseconds (`Timestamp(Microsecond, Some("UTC"))`),
     /// honoring any parsed numeric offset or zone before falling back to `default_zone`.
     #[inline]
-    pub fn to_utc_micros(&self, default_zone: &SparkTimeZone) -> Result<i64> {
+    pub fn to_utc_micros(self, default_zone: &SparkTimeZone) -> Result<i64> {
         self.to_utc_ticks(TimeUnit::Microsecond, default_zone)
     }
 
     /// Localizes the parsed date-time to UTC epoch ticks in `unit`, preserving sub-microsecond
     /// nanoseconds for `TimeUnit::Nanosecond` and wide `i128` spans for `Second`/`Millisecond`.
-    pub fn to_utc_ticks(&self, unit: TimeUnit, default_zone: &SparkTimeZone) -> Result<i64> {
+    /// Matches Spark `TimestampFormatter.extractMicros` (`ZonedDateTime.of(ld, lt, zoneId)`),
+    /// always resolving DST fall-back overlaps to the earlier offset.
+    pub fn to_utc_ticks(self, unit: TimeUnit, default_zone: &SparkTimeZone) -> Result<i64> {
         let dt = self.datetime;
-        let micros_within_sec = dt.nanosecond / 1_000;
-        let sub_micro_nanos = dt.nanosecond % 1_000;
         let local_micros = civil_to_micros_i128(
             dt.year,
             dt.month,
@@ -70,7 +68,7 @@ impl WideParsedDateTime {
             dt.hour,
             dt.minute,
             dt.second,
-            micros_within_sec,
+            dt.nanosecond / 1_000,
         )
         .ok_or_else(|| exec_datafusion_err!("[DATETIME_OVERFLOW] parsed datetime out of range"))?;
 
@@ -83,7 +81,7 @@ impl WideParsedDateTime {
         } else {
             let zone = self.timezone.as_ref().unwrap_or(default_zone);
             let wide_utc = zone
-                .local_to_utc_micros_wide_i128(local_micros, self.preferred_offset_secs, false)
+                .local_to_utc_micros_wide_i128(local_micros, None, false)
                 .ok_or_else(|| {
                     exec_datafusion_err!("[DATETIME_OVERFLOW] parsed timestamp out of range")
                 })?;
@@ -103,7 +101,7 @@ impl WideParsedDateTime {
             TimeUnit::Microsecond => utc_micros_i128,
             TimeUnit::Nanosecond => utc_micros_i128
                 .checked_mul(i128::from(NANOS_PER_MICRO))
-                .and_then(|ns| ns.checked_add(i128::from(sub_micro_nanos)))
+                .and_then(|ns| ns.checked_add(i128::from(dt.nanosecond % 1_000)))
                 .ok_or_else(|| {
                     exec_datafusion_err!(
                         "[DATETIME_OVERFLOW] parsed timestamp overflows i64 nanoseconds"
@@ -117,70 +115,26 @@ impl WideParsedDateTime {
 
     /// Converts the parsed wall-clock date-time to `TIMESTAMP_NTZ` ticks in `unit`.
     /// When `!allow_timezone`, rejects inputs that contained any parsed zone or offset.
-    pub fn to_ntz_ticks(&self, unit: TimeUnit, allow_timezone: bool) -> Result<i64> {
+    pub fn to_ntz_ticks(self, unit: TimeUnit, allow_timezone: bool) -> Result<i64> {
         if !allow_timezone && (self.offset_secs.is_some() || self.timezone.is_some()) {
             return Err(exec_datafusion_err!(
                 "[CANNOT_PARSE_TIMESTAMP] Cannot parse TIMESTAMP_NTZ with explicit timezone or offset"
             ));
         }
-        let dt = self.datetime;
-        let days = days_from_civil_i128(dt.year, dt.month, dt.day).ok_or_else(|| {
-            exec_datafusion_err!("[DATETIME_OVERFLOW] parsed TIMESTAMP_NTZ date out of range")
-        })?;
-        let sec_of_day =
-            i128::from(dt.hour) * 3_600 + i128::from(dt.minute) * 60 + i128::from(dt.second);
-        let ticks_i128 = match unit {
-            TimeUnit::Second => days
-                .checked_mul(i128::from(SECONDS_PER_DAY))
-                .and_then(|s| s.checked_add(sec_of_day)),
-            TimeUnit::Millisecond => days
-                .checked_mul(i128::from(SECONDS_PER_DAY * MILLIS_PER_SECOND))
-                .and_then(|ms| {
-                    ms.checked_add(
-                        sec_of_day * i128::from(MILLIS_PER_SECOND)
-                            + i128::from(dt.nanosecond / 1_000_000),
-                    )
-                }),
-            TimeUnit::Microsecond => civil_to_micros_i128(
-                dt.year,
-                dt.month,
-                dt.day,
-                dt.hour,
-                dt.minute,
-                dt.second,
-                dt.nanosecond / 1_000,
-            ),
-            TimeUnit::Nanosecond => days
-                .checked_mul(i128::from(SECONDS_PER_DAY * NANOS_PER_SECOND))
-                .and_then(|ns| {
-                    ns.checked_add(
-                        sec_of_day * i128::from(NANOS_PER_SECOND) + i128::from(dt.nanosecond),
-                    )
-                }),
-        }
-        .ok_or_else(|| {
-            exec_datafusion_err!("[DATETIME_OVERFLOW] parsed TIMESTAMP_NTZ overflows ticks")
-        })?;
-        i64::try_from(ticks_i128).map_err(|_| {
+        self.datetime.to_ntz_ticks(unit).ok_or_else(|| {
             exec_datafusion_err!("[DATETIME_OVERFLOW] parsed TIMESTAMP_NTZ overflows i64 ticks")
         })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct WideParseState {
     era_bc: Option<bool>,
     proleptic_year: Option<i64>,
     year_of_era: Option<i64>,
-    iso_year: Option<i64>,
-    quarter: Option<u8>,
     month: Option<u8>,
     day: Option<u8>,
     ordinal: Option<u16>,
-    iso_week: Option<u8>,
-    weekday_mon1: Option<u8>,
-    week_of_month: Option<u8>,
-    aligned_week_of_month: Option<u8>,
     ampm_is_pm: Option<bool>,
     hour_24: Option<u8>,
     clock_hour_24: Option<u8>,
@@ -189,12 +143,8 @@ struct WideParseState {
     minute: Option<u8>,
     second: Option<u8>,
     nanosecond: Option<u32>,
-    milli_of_day: Option<u32>,
-    nano_of_day: Option<u64>,
     offset_secs: Option<i32>,
     timezone: Option<SparkTimeZone>,
-    raw_timezone: Option<String>,
-    preferred_offset_secs: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -248,8 +198,8 @@ impl DateTimeFormat {
 }
 
 /// Computes the exact digit count required by immediately following adjacent fixed-width numeric
-/// items so variable-width fields (`'y'`, `'D'`, `'M'`, `'d'`, `'H'`, `'m'`, `'s'`) do not consume
-/// digits needed by trailing fixed-width fields in patterns such as `'yMMdd'` or `'yyyyMMdd'`.
+/// items so variable-width fields (`'y'`, `'yyy'`, `'D'`, `'M'`, `'d'`, `'H'`, `'m'`, `'s'`) do
+/// not consume digits needed by trailing fixed-width fields in patterns such as `'yMMdd'`.
 fn trailing_fixed_digits_after(items: &[DateTimeItem], current_idx: usize) -> usize {
     let Some(rest) = items.get(current_idx + 1..) else {
         return 0;
@@ -277,20 +227,17 @@ fn trailing_fixed_digits_after(items: &[DateTimeItem], current_idx: usize) -> us
 
 fn fixed_numeric_width(spec: &DateTimeFieldSpec) -> Option<usize> {
     match spec.kind {
-        DateTimeField::YearOfEra | DateTimeField::ProlepticYear | DateTimeField::WeekBasedYear => {
-            (spec.width >= 2).then_some(spec.width)
+        DateTimeField::YearOfEra | DateTimeField::ProlepticYear => {
+            (spec.width == 2 || spec.width >= 4).then_some(spec.width)
         }
         DateTimeField::DayOfYear => (spec.width == 3).then_some(3),
-        DateTimeField::MilliOfDay | DateTimeField::NanoOfDay => None,
         _ => (spec.width >= 2).then_some(spec.width),
     }
 }
 
 fn field_has_variable_width_in_numeric_run(spec: &DateTimeFieldSpec) -> bool {
     match spec.kind {
-        DateTimeField::YearOfEra | DateTimeField::ProlepticYear | DateTimeField::WeekBasedYear => {
-            spec.width != 2
-        }
+        DateTimeField::YearOfEra | DateTimeField::ProlepticYear => spec.width != 2,
         DateTimeField::DayOfYear => spec.width < 3,
         _ => spec.width == 1,
     }
@@ -340,7 +287,7 @@ fn parse_items(
                 adjacent_numeric_run = AdjacentNumericRun::None;
             }
             DateTimeItem::Optional(nested) => {
-                let snapshot = state.clone();
+                let snapshot = *state;
                 match parse_items(nested, value, position, locale, state, adjacent_numeric_run) {
                     Ok((next, next_numeric_run)) => {
                         position = next;
@@ -359,7 +306,7 @@ fn parse_items(
 
 /// UTF-8-safe case-insensitive prefix matcher returning the exact new byte offset in `value`
 /// accumulated from `value_char.len_utf8()` (never `expected.len()`).
-fn consume_ignore_case(value: &str, position: usize, expected: &str) -> Option<usize> {
+pub(super) fn consume_ignore_case(value: &str, position: usize, expected: &str) -> Option<usize> {
     let tail = value.get(position..)?;
     let mut value_chars = tail.chars();
     let mut consumed_bytes = 0usize;
@@ -384,6 +331,7 @@ fn consume_literal(value: &str, position: usize, literal: &str) -> Result<usize>
     })
 }
 
+#[inline]
 fn number_bounds(count: usize, natural_max: usize) -> (usize, usize) {
     if count == 1 {
         (1, natural_max)
@@ -401,8 +349,7 @@ fn parse_number(
     reserve_trailing_digits: usize,
 ) -> Result<(usize, u64)> {
     let (min_digits, mut max_digits) = bounds;
-    let bytes = value.as_bytes();
-    let Some(tail) = bytes.get(position..) else {
+    let Some(tail) = value.as_bytes().get(position..) else {
         return Err(exec_datafusion_err!(
             "expected numeric datetime field at byte offset {position}"
         ));
@@ -436,16 +383,12 @@ fn parse_number(
     Ok((position + digits, acc))
 }
 
-/// Parses a year field according to `spec.width`, `spec.sign_style`, and `is_year_of_era`:
+/// Parses a year field according to OpenJDK 17 `DateTimeFormatter` (`ResolverStyle.STRICT`):
 /// - `'yy'` (`SignStyle::Never`): unsigned `2` digits -> `2000 + yy` (rejects `'+'`/`'-'`).
-/// - `'yyyy'..'yyyyyy'` (`SignStyle::ExceedsPad`):
-///   - `'+'` requires `(width + 1)..=7` digits (`+10000` under `'yyyy'`);
-///   - `'-'` (only when `!is_year_of_era`) allows `width..=7` digits (`-0001`, `-10000`), rejecting `-0`;
-///   - unsigned requires `(width, width)` digits (`2024`, `0000`).
-/// - `'y'` / `'yyy'` (`SignStyle::Normal` or `SignStyle::NotNegative`):
-///   - `'-'` (only under `SignStyle::Normal`) allows `width..=7` digits, rejecting `-0`;
-///   - `'+'` is rejected in strict mode;
-///   - unsigned allows `(1, 7)` for `'y'` and `(3, 3)` for `'yyy'`.
+/// - `'yyyy'..'yyyyyy'` (`SignStyle::ExceedsPad`): `'+'` requires `(width + 1)..=7` digits;
+///   `'-'` (proleptic only) requires `width..=7` digits (rejecting `-0`); unsigned requires `width`.
+/// - `'y'` / `'yyy'` (`SignStyle::Normal` / `NotNegative`): rejects `'+'`; `'-'` (proleptic only)
+///   and unsigned both accept `width..=7` digits (`'yyy'` accepts 3- and 4-digit years like `2024`).
 fn parse_year_number(
     value: &str,
     position: usize,
@@ -455,6 +398,7 @@ fn parse_year_number(
     reserve_trailing_digits: usize,
 ) -> Result<(usize, i64)> {
     let first_byte = value.as_bytes().get(position).copied();
+    let max_d = 7.max(width);
     match sign_style {
         SignStyle::Never => {
             if matches!(first_byte, Some(b'+' | b'-')) {
@@ -469,53 +413,27 @@ fn parse_year_number(
                 .ok_or_else(|| exec_datafusion_err!("year overflow"))?;
             Ok((next, yr))
         }
-        SignStyle::ExceedsPad => match first_byte {
-            Some(b'+') => {
+        SignStyle::ExceedsPad | SignStyle::Normal | SignStyle::NotNegative => match first_byte {
+            Some(b'+') if sign_style == SignStyle::ExceedsPad => {
                 let min_d = width + 1;
-                let max_d = 7.max(min_d);
-                let (next, raw) =
-                    parse_number(value, position + 1, (min_d, max_d), reserve_trailing_digits)?;
+                let (next, raw) = parse_number(
+                    value,
+                    position + 1,
+                    (min_d, 7.max(min_d)),
+                    reserve_trailing_digits,
+                )?;
                 if raw == 0 {
                     return Err(exec_datafusion_err!("+0 year is invalid in strict mode"));
                 }
-                let yr = i64::try_from(raw).map_err(|_| exec_datafusion_err!("year overflow"))?;
-                Ok((next, yr))
-            }
-            Some(b'-') if !is_year_of_era => {
-                let max_d = 7.max(width);
-                let (next, raw) =
-                    parse_number(value, position + 1, (width, max_d), reserve_trailing_digits)?;
-                if raw == 0 {
-                    return Err(exec_datafusion_err!("-0 year is invalid in strict mode"));
-                }
-                let yr = i64::try_from(raw)
-                    .ok()
-                    .and_then(i64::checked_neg)
-                    .ok_or_else(|| exec_datafusion_err!("year overflow"))?;
-                Ok((next, yr))
-            }
-            Some(b'-') => Err(exec_datafusion_err!(
-                "negative YearOfEra is invalid at byte offset {position}"
-            )),
-            _ => {
-                let (next, raw) = parse_number(value, position, (width, width), 0)?;
-                let yr = i64::try_from(raw).map_err(|_| exec_datafusion_err!("year overflow"))?;
-                Ok((next, yr))
-            }
-        },
-        SignStyle::Normal | SignStyle::NotNegative | SignStyle::Always => match first_byte {
-            Some(b'+') if sign_style == SignStyle::Always => {
-                let bounds = if width == 1 { (1, 7) } else { (width, width) };
-                let (next, raw) =
-                    parse_number(value, position + 1, bounds, reserve_trailing_digits)?;
-                let yr = i64::try_from(raw).map_err(|_| exec_datafusion_err!("year overflow"))?;
-                Ok((next, yr))
+                Ok((
+                    next,
+                    i64::try_from(raw).map_err(|_| exec_datafusion_err!("year overflow"))?,
+                ))
             }
             Some(b'+') => Err(exec_datafusion_err!(
                 "unexpected '+' sign for year at byte offset {position}"
             )),
             Some(b'-') if sign_style != SignStyle::NotNegative && !is_year_of_era => {
-                let max_d = 7.max(width);
                 let (next, raw) =
                     parse_number(value, position + 1, (width, max_d), reserve_trailing_digits)?;
                 if raw == 0 {
@@ -531,42 +449,19 @@ fn parse_year_number(
                 "negative year is not allowed at byte offset {position}"
             )),
             _ => {
-                let bounds = if width == 1 { (1, 7) } else { (width, width) };
+                let bounds = if sign_style == SignStyle::ExceedsPad {
+                    (width, width)
+                } else {
+                    (width, max_d)
+                };
                 let (next, raw) = parse_number(value, position, bounds, reserve_trailing_digits)?;
-                let yr = i64::try_from(raw).map_err(|_| exec_datafusion_err!("year overflow"))?;
-                Ok((next, yr))
+                Ok((
+                    next,
+                    i64::try_from(raw).map_err(|_| exec_datafusion_err!("year overflow"))?,
+                ))
             }
         },
     }
-}
-
-fn parse_quarter(
-    value: &str,
-    position: usize,
-    count: usize,
-    locale: &LocaleData,
-    state: &mut WideParseState,
-) -> Result<usize> {
-    let (next, quarter) = match count {
-        1 | 2 => {
-            let start = consume_ignore_case(value, position, "Q").unwrap_or(position);
-            parse_number(value, start, number_bounds(count, 1), 0)?
-        }
-        3 => {
-            let after_q = consume_literal(value, position, "Q")?;
-            let (next, quarter) = parse_number(value, after_q, (1, 1), 0)?;
-            (next, quarter)
-        }
-        4 => parse_text(value, position, &locale.quarters_full)
-            .map(|(next, index)| (next, (index + 1) as u64))?,
-        5 => parse_number(value, position, (1, 1), 0)?,
-        _ => return internal_err!("invalid quarter pattern width: {count}"),
-    };
-    if !(1..=4).contains(&quarter) {
-        return Err(exec_datafusion_err!("invalid quarter: {quarter}"));
-    }
-    state.set_quarter(quarter as u8)?;
-    Ok(next)
 }
 
 fn parse_fraction(
@@ -602,8 +497,7 @@ fn parse_era(
             ));
         }
     };
-    let candidates = [(bc, true), (ad, false)];
-    candidates
+    [(bc, true), (ad, false)]
         .iter()
         .filter_map(|(text, is_bc)| {
             consume_ignore_case(value, position, text).map(|next| (next, *is_bc))
@@ -611,7 +505,7 @@ fn parse_era(
         .max_by_key(|(next, _)| *next)
         .ok_or_else(|| exec_datafusion_err!("expected era text at byte offset {position}"))
         .and_then(|(next, is_bc)| {
-            state.set_era_bc(is_bc)?;
+            set_consistent(&mut state.era_bc, is_bc, "Era")?;
             Ok(next)
         })
 }
@@ -625,17 +519,15 @@ fn parse_month(
     state: &mut WideParseState,
 ) -> Result<usize> {
     if count <= 2 {
-        let (next, month) = parse_number(
+        return parse_bounded_u8(
             value,
             position,
-            number_bounds(count, 2),
+            count,
             reserve_trailing_digits,
-        )?;
-        if !(1..=12).contains(&month) {
-            return Err(exec_datafusion_err!("invalid month: {month}"));
-        }
-        state.set_month(month as u8)?;
-        return Ok(next);
+            1..=12,
+            "MonthOfYear",
+            &mut state.month,
+        );
     }
     let choices: &[&str] = if count == 3 {
         &locale.months_short
@@ -643,24 +535,7 @@ fn parse_month(
         &locale.months_full
     };
     let (next, index) = parse_text(value, position, choices)?;
-    state.set_month((index + 1) as u8)?;
-    Ok(next)
-}
-
-fn parse_weekday_text(
-    value: &str,
-    position: usize,
-    count: usize,
-    locale: &LocaleData,
-    state: &mut WideParseState,
-) -> Result<usize> {
-    let choices: &[&str] = if count == 4 {
-        &locale.weekdays_full
-    } else {
-        &locale.weekdays_short
-    };
-    let (next, index) = parse_text(value, position, choices)?;
-    state.set_weekday_mon1((index + 1) as u8)?;
+    set_consistent(&mut state.month, (index + 1) as u8, "MonthOfYear")?;
     Ok(next)
 }
 
@@ -672,10 +547,10 @@ fn parse_am_pm(
 ) -> Result<usize> {
     let [am, pm] = locale.am_pm;
     if let Some(next) = consume_ignore_case(value, position, am) {
-        state.set_ampm(false)?;
+        set_consistent(&mut state.ampm_is_pm, false, "AmPmOfDay")?;
         Ok(next)
     } else if let Some(next) = consume_ignore_case(value, position, pm) {
-        state.set_ampm(true)?;
+        set_consistent(&mut state.ampm_is_pm, true, "AmPmOfDay")?;
         Ok(next)
     } else {
         Err(exec_datafusion_err!(
@@ -729,8 +604,7 @@ fn parse_iso_offset(value: &str, position: usize, count: usize) -> Result<(usize
             next = consume_literal(value, next, ":")?;
             (next, minutes) = parse_number(value, next, (2, 2), 0)?;
             if value.as_bytes().get(next) == Some(&b':') {
-                next += 1;
-                (next, seconds) = parse_number(value, next, (2, 2), 0)?;
+                (next, seconds) = parse_number(value, next + 1, (2, 2), 0)?;
             }
         }
         _ => return internal_err!("invalid ISO offset pattern width: {count}"),
@@ -761,7 +635,7 @@ fn parse_localized_offset(value: &str, position: usize, style: ZoneStyle) -> Res
         return offset_secs_from_components(sign, hours, minutes, seconds).map(|secs| (pos, secs));
     }
 
-    // Short localized offset ('O'): `GMT±H[:MM[:SS]]` or `GMT±HH[:MM[:SS]]` (colon required before minutes/seconds).
+    // Short localized offset ('O'): `GMT±H[:MM[:SS]]` or `GMT±HH[:MM[:SS]]`.
     let (mut pos, hours) = parse_number(value, next + 1, (1, 2), 0)?;
     let mut minutes = 0u64;
     let mut seconds = 0u64;
@@ -775,11 +649,27 @@ fn parse_localized_offset(value: &str, position: usize, style: ZoneStyle) -> Res
 }
 
 fn parse_rfc822_offset(value: &str, position: usize) -> Result<(usize, i32)> {
-    // OpenJDK `OffsetIdPrinterParser("+HHMM", "+0000")` ('Z', 'ZZ', 'ZZZ'): strictly `±HHMM` (4 digits).
+    // OpenJDK `OffsetIdPrinterParser("+HHMM", "+0000")` ('Z', 'ZZ', 'ZZZ'): strictly `±HHMM`.
     let sign = parse_offset_sign(value, position)?;
     let (next_h, hours) = parse_number(value, position + 1, (2, 2), 0)?;
     let (next, minutes) = parse_number(value, next_h, (2, 2), 0)?;
     offset_secs_from_components(sign, hours, minutes, 0).map(|secs| (next, secs))
+}
+
+/// Parses a strict colon-separated offset `±HH:MM[:SS]` accepted by OpenJDK 17 `'VV'`/`'z'`/`'zzzz'`.
+fn parse_colon_offset(value: &str, position: usize) -> Option<(usize, i32)> {
+    let sign = parse_offset_sign(value, position).ok()?;
+    let (pos_h, hours) = parse_number(value, position + 1, (2, 2), 0).ok()?;
+    if value.as_bytes().get(pos_h) != Some(&b':') {
+        return None;
+    }
+    let (mut pos, minutes) = parse_number(value, pos_h + 1, (2, 2), 0).ok()?;
+    let mut seconds = 0u64;
+    if value.as_bytes().get(pos) == Some(&b':') {
+        (pos, seconds) = parse_number(value, pos + 1, (2, 2), 0).ok()?;
+    }
+    let secs = offset_secs_from_components(sign, hours, minutes, seconds).ok()?;
+    Some((pos, secs))
 }
 
 fn parse_offset_sign(value: &str, position: usize) -> Result<i32> {
@@ -803,267 +693,52 @@ fn offset_secs_from_components(sign: i32, hours: u64, minutes: u64, seconds: u64
             "invalid datetime offset second component: {seconds}"
         ));
     }
-    if hours > 18 || (hours == 18 && (minutes != 0 || seconds != 0)) {
-        return Err(exec_datafusion_err!(
-            "datetime offset exceeds the valid range of -18:00 to +18:00"
-        ));
-    }
-    let total = (hours * 3_600 + minutes * 60 + seconds) as i32;
+    let total = hours
+        .checked_mul(3_600)
+        .and_then(|h| h.checked_add(minutes * 60 + seconds))
+        .and_then(|t| i32::try_from(t).ok())
+        .filter(|&t| t <= MAX_ZONE_OFFSET_SECS)
+        .ok_or_else(|| {
+            exec_datafusion_err!("datetime offset exceeds the valid range of -18:00 to +18:00")
+        })?;
     Ok(sign * total)
 }
 
-/// Sorted longest-first table of CLDR / OpenJDK English full zone names accepted by `'z'`/`'zzzz'`.
-const LONG_ZONE_NAMES: &[(&str, &str, Option<i32>)] = &[
-    (
-        "Australian Central Daylight Time",
-        "Australia/Adelaide",
-        Some(10 * 3_600 + 1_800),
-    ),
-    (
-        "Australian Central Standard Time",
-        "Australia/Adelaide",
-        Some(9 * 3_600 + 1_800),
-    ),
-    (
-        "Australian Eastern Daylight Time",
-        "Australia/Sydney",
-        Some(11 * 3_600),
-    ),
-    (
-        "Australian Eastern Standard Time",
-        "Australia/Sydney",
-        Some(10 * 3_600),
-    ),
-    (
-        "Australian Western Standard Time",
-        "Australia/Perth",
-        Some(8 * 3_600),
-    ),
-    (
-        "Central European Standard Time",
-        "Europe/Paris",
-        Some(3_600),
-    ),
-    (
-        "Eastern European Standard Time",
-        "Europe/Bucharest",
-        Some(2 * 3_600),
-    ),
-    (
-        "Hawaii-Aleutian Daylight Time",
-        "Pacific/Honolulu",
-        Some(-9 * 3_600),
-    ),
-    (
-        "Hawaii-Aleutian Standard Time",
-        "Pacific/Honolulu",
-        Some(-10 * 3_600),
-    ),
-    ("Western European Standard Time", "Europe/Lisbon", Some(0)),
-    (
-        "Central European Summer Time",
-        "Europe/Paris",
-        Some(2 * 3_600),
-    ),
-    (
-        "Eastern European Summer Time",
-        "Europe/Bucharest",
-        Some(3 * 3_600),
-    ),
-    ("Western European Summer Time", "Europe/Lisbon", Some(3_600)),
-    ("Coordinated Universal Time", "UTC", None),
-    (
-        "Newfoundland Daylight Time",
-        "America/St_Johns",
-        Some(-2 * 3_600 - 1_800),
-    ),
-    (
-        "Newfoundland Standard Time",
-        "America/St_Johns",
-        Some(-3 * 3_600 - 1_800),
-    ),
-    (
-        "New Zealand Daylight Time",
-        "Pacific/Auckland",
-        Some(13 * 3_600),
-    ),
-    (
-        "New Zealand Standard Time",
-        "Pacific/Auckland",
-        Some(12 * 3_600),
-    ),
-    ("Hong Kong Standard Time", "Asia/Hong_Kong", None),
-    ("Singapore Standard Time", "Asia/Singapore", None),
-    (
-        "Atlantic Daylight Time",
-        "America/Halifax",
-        Some(-3 * 3_600),
-    ),
-    (
-        "Atlantic Standard Time",
-        "America/Halifax",
-        Some(-4 * 3_600),
-    ),
-    ("Mountain Daylight Time", "America/Denver", Some(-6 * 3_600)),
-    ("Mountain Standard Time", "America/Denver", Some(-7 * 3_600)),
-    ("Pakistan Standard Time", "Asia/Karachi", None),
-    ("Central Daylight Time", "America/Chicago", Some(-5 * 3_600)),
-    ("Central Standard Time", "America/Chicago", Some(-6 * 3_600)),
-    (
-        "Eastern Daylight Time",
-        "America/New_York",
-        Some(-4 * 3_600),
-    ),
-    (
-        "Eastern Standard Time",
-        "America/New_York",
-        Some(-5 * 3_600),
-    ),
-    (
-        "Pacific Daylight Time",
-        "America/Los_Angeles",
-        Some(-7 * 3_600),
-    ),
-    (
-        "Pacific Standard Time",
-        "America/Los_Angeles",
-        Some(-8 * 3_600),
-    ),
-    (
-        "Alaska Daylight Time",
-        "America/Anchorage",
-        Some(-8 * 3_600),
-    ),
-    (
-        "Alaska Standard Time",
-        "America/Anchorage",
-        Some(-9 * 3_600),
-    ),
-    ("Israel Daylight Time", "Asia/Jerusalem", Some(3 * 3_600)),
-    ("Israel Standard Time", "Asia/Jerusalem", Some(2 * 3_600)),
-    ("Korean Standard Time", "Asia/Seoul", None),
-    ("Moscow Standard Time", "Europe/Moscow", None),
-    ("British Summer Time", "Europe/London", Some(3_600)),
-    ("China Standard Time", "Asia/Shanghai", None),
-    ("Greenwich Mean Time", "GMT", None),
-    ("India Standard Time", "Asia/Kolkata", None),
-    ("Irish Standard Time", "Europe/Dublin", Some(3_600)),
-    ("Japan Standard Time", "Asia/Tokyo", None),
-    ("Pitcairn Time", "SystemV/PST8", None),
-    ("Gambier Time", "SystemV/YST9", None),
-];
-
-/// Maps `'z'`/`'zzzz'` zone abbreviations (including daylight abbreviations not in `ZoneId.SHORT_IDS`)
-/// to `(canonical_zone_id, preferred_offset_secs)`.
-fn map_zone_abbreviation(abbr: &str) -> Option<(&'static str, Option<i32>)> {
-    match abbr {
-        "UTC" | "UCT" | "GMT" | "UT" | "Z" => Some(("UTC", None)),
-        "PST" => Some(("America/Los_Angeles", Some(-8 * 3_600))),
-        "PDT" => Some(("America/Los_Angeles", Some(-7 * 3_600))),
-        "EST" => Some(("America/New_York", Some(-5 * 3_600))),
-        "EDT" => Some(("America/New_York", Some(-4 * 3_600))),
-        "CST" => Some(("America/Chicago", Some(-6 * 3_600))),
-        "CDT" => Some(("America/Chicago", Some(-5 * 3_600))),
-        "MST" => Some(("America/Denver", Some(-7 * 3_600))),
-        "MDT" => Some(("America/Denver", Some(-6 * 3_600))),
-        "AKST" => Some(("America/Anchorage", Some(-9 * 3_600))),
-        "AKDT" => Some(("America/Anchorage", Some(-8 * 3_600))),
-        "HST" => Some(("Pacific/Honolulu", Some(-10 * 3_600))),
-        "HDT" => Some(("Pacific/Honolulu", Some(-9 * 3_600))),
-        "AST" => Some(("America/Halifax", Some(-4 * 3_600))),
-        "ADT" => Some(("America/Halifax", Some(-3 * 3_600))),
-        "NDT" => Some(("America/St_Johns", Some(-2 * 3_600 - 1_800))),
-        "BST" => Some(("Europe/London", Some(3_600))),
-        "CET" => Some(("Europe/Paris", Some(3_600))),
-        "CEST" => Some(("Europe/Paris", Some(2 * 3_600))),
-        "EET" => Some(("Europe/Bucharest", Some(2 * 3_600))),
-        "EEST" => Some(("Europe/Bucharest", Some(3 * 3_600))),
-        "WET" => Some(("Europe/Lisbon", Some(0))),
-        "WEST" => Some(("Europe/Lisbon", Some(3_600))),
-        "MSK" => Some(("Europe/Moscow", None)),
-        "IST" => Some(("Asia/Kolkata", None)),
-        "IDT" => Some(("Asia/Jerusalem", Some(3 * 3_600))),
-        "JST" => Some(("Asia/Tokyo", None)),
-        "KST" => Some(("Asia/Seoul", None)),
-        "HKT" => Some(("Asia/Hong_Kong", None)),
-        "SGT" => Some(("Asia/Singapore", None)),
-        "PKT" => Some(("Asia/Karachi", None)),
-        "AEST" => Some(("Australia/Sydney", Some(10 * 3_600))),
-        "AEDT" => Some(("Australia/Sydney", Some(11 * 3_600))),
-        "ACST" => Some(("Australia/Adelaide", Some(9 * 3_600 + 1_800))),
-        "ACDT" => Some(("Australia/Adelaide", Some(10 * 3_600 + 1_800))),
-        "AWST" => Some(("Australia/Perth", Some(8 * 3_600))),
-        "NZST" => Some(("Pacific/Auckland", Some(12 * 3_600))),
-        "NZDT" => Some(("Pacific/Auckland", Some(13 * 3_600))),
-        "BRT" => Some(("America/Sao_Paulo", None)),
-        "ART" => Some(("America/Argentina/Buenos_Aires", None)),
-        "CAT" => Some(("Africa/Harare", None)),
-        "EAT" => Some(("Africa/Addis_Ababa", None)),
-        "WAT" => Some(("Africa/Lagos", None)),
-        "SAST" => Some(("Africa/Johannesburg", None)),
-        _ => None,
-    }
-}
-
-/// Scans a signed numeric offset suffix (`±h`, `±hh`, `±hhmm`, `±hhmmss`, `±h:mm`, `±hh:mm`,
-/// `±h:mm:ss`, `±hh:mm:ss`) without swallowing unrelated trailing `:`.
-fn scan_signed_offset_token(value: &str, position: usize) -> Option<usize> {
-    let bytes = value.as_bytes();
-    if !matches!(bytes.get(position), Some(b'+' | b'-')) {
-        return None;
-    }
-    let mut pos = position + 1;
-    let h_digits = bytes
-        .get(pos..)?
-        .iter()
-        .take(2)
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    if h_digits == 0 {
-        return None;
-    }
-    pos += h_digits;
-    if bytes.get(pos) == Some(&b':')
-        && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit)
-        && bytes.get(pos + 2).is_some_and(u8::is_ascii_digit)
-    {
-        pos += 3;
-        if bytes.get(pos) == Some(&b':')
-            && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit)
-            && bytes.get(pos + 2).is_some_and(u8::is_ascii_digit)
-        {
-            pos += 3;
-        }
-        return Some(pos);
-    }
-    let rem_digits = bytes
-        .get(pos..)?
-        .iter()
-        .take(4)
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    if rem_digits == 2 || rem_digits == 4 {
-        pos += rem_digits;
-    }
-    Some(pos)
-}
-
+/// Parses OpenJDK 17 timezone tokens with strict style separation and case-insensitive matching:
+/// - `'VV'` (`ZoneStyle::Id`): `Z`, `±HH:MM[:SS]`, `(UTC|GMT|UT)[±HH:MM[:SS]]`, and IANA/`SystemV/*`
+///   region IDs (strictly rejecting Java `SHORT_IDS` such as `PST`, `EST`, `IST`).
+/// - `'z'` (`ZoneStyle::Short`): offsets, short CLDR abbreviations (`PST`, `PDT`, `NST`, ...), and
+///   region IDs (rejecting full display names such as `"Pacific Standard Time"`).
+/// - `'zzzz'` (`ZoneStyle::Full`): offsets, full CLDR display names (`"Pacific Standard Time"`,
+///   `"Philippine Standard Time"`, ...), and region IDs (rejecting short-only abbreviations).
 fn parse_zone_id_or_name(
     value: &str,
     position: usize,
-    allow_abbreviations: bool,
+    style: ZoneStyle,
     state: &mut WideParseState,
 ) -> Result<usize> {
-    if allow_abbreviations {
-        for &(long_name, canonical_id, preferred_offset) in LONG_ZONE_NAMES {
-            if let Some(next) = consume_ignore_case(value, position, long_name) {
-                let tz =
-                    SparkTimeZone::parse(canonical_id).map_err(|e| exec_datafusion_err!("{e}"))?;
-                state.timezone = Some(tz);
-                state.raw_timezone = Some(canonical_id.to_string());
-                state.preferred_offset_secs = preferred_offset;
-                return Ok(next);
-            }
+    if style == ZoneStyle::Full
+        && let Some((next, tz)) = parse_full_zone_name(value, position)
+    {
+        state.timezone = Some(tz);
+        return Ok(next);
+    }
+
+    // Pure signed colon offset (`+08:00`, `-05:30:45`).
+    if let Some((next, secs)) = parse_colon_offset(value, position) {
+        set_consistent(&mut state.offset_secs, secs, "OffsetSeconds")?;
+        state.timezone = Some(SparkTimeZone::FixedOffset(secs));
+        return Ok(next);
+    }
+
+    // Prefixed colon offset (`UTC+08:00`, `GMT+05:30:45`, `UT-04:00`), case-insensitive.
+    for prefix in ["UTC", "GMT", "UT"] {
+        if let Some(after_prefix) = consume_ignore_case(value, position, prefix)
+            && let Some((next, secs)) = parse_colon_offset(value, after_prefix)
+        {
+            set_consistent(&mut state.offset_secs, secs, "OffsetSeconds")?;
+            state.timezone = Some(SparkTimeZone::FixedOffset(secs));
+            return Ok(next);
         }
     }
 
@@ -1072,35 +747,6 @@ fn parse_zone_id_or_name(
             "expected timezone at byte offset {position}"
         ));
     };
-
-    // Pure signed offset (`+08:00`, `-05:30:45`, `+0800`, etc.)
-    if let Some(next) = scan_signed_offset_token(value, position)
-        && let Some(token) = value.get(position..next)
-        && let Ok(SparkTimeZone::FixedOffset(secs)) = SparkTimeZone::parse(token)
-    {
-        state.set_offset_secs(secs)?;
-        state.timezone = Some(SparkTimeZone::FixedOffset(secs));
-        state.raw_timezone = Some(token.to_string());
-        return Ok(next);
-    }
-
-    // Prefixed offset (`UTC+08:00`, `GMT+05:30:45`, `UT-04:00`)
-    for prefix in ["UTC", "GMT", "UT"] {
-        if let Some(after_prefix) = consume_ignore_case(value, position, prefix)
-            && let Some(next) = scan_signed_offset_token(value, after_prefix)
-            && let Some(off_str) = value.get(after_prefix..next)
-        {
-            let normalized = format!("{prefix}{off_str}");
-            if let Ok(SparkTimeZone::FixedOffset(secs)) = SparkTimeZone::parse(&normalized) {
-                state.set_offset_secs(secs)?;
-                state.timezone = Some(SparkTimeZone::FixedOffset(secs));
-                state.raw_timezone = Some(normalized);
-                return Ok(next);
-            }
-        }
-    }
-
-    // Region / short-ID / abbreviation token (`America/New_York`, `SystemV/PST8PDT`, `PDT`, `UTC`, `Z`)
     let mut token_len = 0usize;
     for ch in tail.chars() {
         if ch.is_ascii_alphanumeric() || matches!(ch, '/' | '_' | '-' | '+') {
@@ -1121,71 +767,23 @@ fn parse_zone_id_or_name(
         ));
     };
 
-    if allow_abbreviations
-        && let Some((canonical_id, preferred_offset)) = map_zone_abbreviation(token)
-    {
-        let tz = SparkTimeZone::parse(canonical_id).map_err(|e| exec_datafusion_err!("{e}"))?;
-        state.timezone = Some(tz);
-        state.raw_timezone = Some(canonical_id.to_string());
-        state.preferred_offset_secs = preferred_offset;
-        return Ok(next);
+    let tz = match style {
+        ZoneStyle::Short => {
+            parse_short_zone_name(token).or_else(|| parse_region_zone_id(token, false))
+        }
+        ZoneStyle::Full => parse_region_zone_id(token, false),
+        ZoneStyle::Id => parse_region_zone_id(token, true),
     }
-
-    let tz = SparkTimeZone::parse(token).map_err(|e| exec_datafusion_err!("{e}"))?;
-    let canonical_raw = if token == "GMT" {
-        "UTC".to_string()
-    } else {
-        token.to_string()
-    };
+    .ok_or_else(|| {
+        exec_datafusion_err!(
+            "[INVALID_TIMEZONE] Unrecognized timezone '{token}' at byte offset {position}"
+        )
+    })?;
     state.timezone = Some(tz);
-    state.raw_timezone = Some(canonical_raw);
-    state.preferred_offset_secs = None;
     Ok(next)
 }
 
-fn parse_week_of_month_field(
-    value: &str,
-    position: usize,
-    count: usize,
-    reserve_trailing_digits: usize,
-    state: &mut WideParseState,
-) -> Result<usize> {
-    let (next, week) = parse_number(
-        value,
-        position,
-        number_bounds(count, 1),
-        reserve_trailing_digits,
-    )?;
-    if !(1..=5).contains(&week) {
-        return Err(exec_datafusion_err!("invalid week-of-month: {week}"));
-    }
-    state.set_week_of_month(week as u8)?;
-    Ok(next)
-}
-
-fn parse_aligned_week_of_month_field(
-    value: &str,
-    position: usize,
-    count: usize,
-    reserve_trailing_digits: usize,
-    state: &mut WideParseState,
-) -> Result<usize> {
-    let (next, week) = parse_number(
-        value,
-        position,
-        number_bounds(count, 1),
-        reserve_trailing_digits,
-    )?;
-    if !(1..=7).contains(&week) {
-        return Err(exec_datafusion_err!(
-            "invalid aligned week-of-month: {week}"
-        ));
-    }
-    state.set_aligned_week_of_month(week as u8)?;
-    Ok(next)
-}
-
-fn set_consistent<T: Copy + PartialEq + std::fmt::Display>(
+fn set_consistent<T: Copy + PartialEq + Display>(
     slot: &mut Option<T>,
     new_val: T,
     field_name: &str,
@@ -1202,102 +800,33 @@ fn set_consistent<T: Copy + PartialEq + std::fmt::Display>(
     Ok(())
 }
 
-fn resolve_iso_week_date(iso_year: i64, iso_week: u8, iso_dow_mon1: u8) -> Result<(i64, u8, u8)> {
-    if !(1..=53).contains(&iso_week) || !(1..=7).contains(&iso_dow_mon1) {
+fn parse_bounded_u8(
+    value: &str,
+    position: usize,
+    width: usize,
+    reserve_trailing_digits: usize,
+    range: RangeInclusive<u64>,
+    field_name: &str,
+    slot: &mut Option<u8>,
+) -> Result<usize> {
+    let (next, raw) = parse_number(
+        value,
+        position,
+        number_bounds(width, 2),
+        reserve_trailing_digits,
+    )?;
+    if !range.contains(&raw) {
         return Err(exec_datafusion_err!(
-            "invalid ISO week date {iso_year}-W{iso_week}-{iso_dow_mon1}"
+            "Invalid value for {field_name} (valid values {} - {}): {raw}",
+            range.start(),
+            range.end()
         ));
     }
-    let jan4 = days_from_civil_i128(iso_year, 1, 4)
-        .ok_or_else(|| exec_datafusion_err!("ISO year {iso_year} out of range"))?;
-    let jan4_dow0 = (jan4.rem_euclid(7) + 3).rem_euclid(7);
-    let week1_mon = jan4 - jan4_dow0;
-    let target_days = week1_mon + i128::from(iso_week - 1) * 7 + i128::from(iso_dow_mon1 - 1);
-    let (y, m, d) = civil_from_days_i128(target_days)
-        .ok_or_else(|| exec_datafusion_err!("resolved ISO week date out of range"))?;
-    if iso_week == 53 {
-        let thursday = week1_mon + i128::from(iso_week - 1) * 7 + 3;
-        let (thu_year, _, _) = civil_from_days_i128(thursday)
-            .ok_or_else(|| exec_datafusion_err!("ISO week check out of range"))?;
-        if thu_year != iso_year {
-            return Err(exec_datafusion_err!(
-                "ISO year {iso_year} does not have 53 weeks"
-            ));
-        }
-    }
-    Ok((y, m, d))
+    set_consistent(slot, raw as u8, field_name)?;
+    Ok(next)
 }
 
 impl WideParseState {
-    fn set_era_bc(&mut self, v: bool) -> Result<()> {
-        set_consistent(&mut self.era_bc, v, "Era")
-    }
-    fn set_proleptic_year(&mut self, v: i64) -> Result<()> {
-        set_consistent(&mut self.proleptic_year, v, "Year")
-    }
-    fn set_year_of_era(&mut self, v: i64) -> Result<()> {
-        if v < 1 {
-            return Err(exec_datafusion_err!(
-                "Invalid value for YearOfEra (must be >= 1): {v}"
-            ));
-        }
-        set_consistent(&mut self.year_of_era, v, "YearOfEra")
-    }
-    fn set_iso_year(&mut self, v: i64) -> Result<()> {
-        set_consistent(&mut self.iso_year, v, "WeekBasedYear")
-    }
-    fn set_quarter(&mut self, v: u8) -> Result<()> {
-        set_consistent(&mut self.quarter, v, "QuarterOfYear")
-    }
-    fn set_month(&mut self, v: u8) -> Result<()> {
-        set_consistent(&mut self.month, v, "MonthOfYear")
-    }
-    fn set_day(&mut self, v: u8) -> Result<()> {
-        set_consistent(&mut self.day, v, "DayOfMonth")
-    }
-    fn set_ordinal(&mut self, v: u16) -> Result<()> {
-        set_consistent(&mut self.ordinal, v, "DayOfYear")
-    }
-    fn set_iso_week(&mut self, v: u8) -> Result<()> {
-        set_consistent(&mut self.iso_week, v, "WeekOfWeekBasedYear")
-    }
-    fn set_weekday_mon1(&mut self, v: u8) -> Result<()> {
-        set_consistent(&mut self.weekday_mon1, v, "DayOfWeek")
-    }
-    fn set_week_of_month(&mut self, v: u8) -> Result<()> {
-        set_consistent(&mut self.week_of_month, v, "WeekOfMonth")
-    }
-    fn set_aligned_week_of_month(&mut self, v: u8) -> Result<()> {
-        set_consistent(&mut self.aligned_week_of_month, v, "AlignedWeekOfMonth")
-    }
-    fn set_ampm(&mut self, is_pm: bool) -> Result<()> {
-        set_consistent(&mut self.ampm_is_pm, is_pm, "AmPmOfDay")
-    }
-    fn set_hour_24(&mut self, v: u8) -> Result<()> {
-        set_consistent(&mut self.hour_24, v, "HourOfDay")
-    }
-    fn set_clock_hour_24(&mut self, v: u8) -> Result<()> {
-        set_consistent(&mut self.clock_hour_24, v, "ClockHourOfDay")
-    }
-    fn set_hour_of_ampm(&mut self, v: u8) -> Result<()> {
-        set_consistent(&mut self.hour_of_ampm, v, "HourOfAmPm")
-    }
-    fn set_clock_hour_of_ampm(&mut self, v: u8) -> Result<()> {
-        set_consistent(&mut self.clock_hour_of_ampm, v, "ClockHourOfAmPm")
-    }
-    fn set_minute(&mut self, v: u8) -> Result<()> {
-        set_consistent(&mut self.minute, v, "MinuteOfHour")
-    }
-    fn set_second(&mut self, v: u8) -> Result<()> {
-        set_consistent(&mut self.second, v, "SecondOfMinute")
-    }
-    fn set_nanosecond(&mut self, v: u32) -> Result<()> {
-        set_consistent(&mut self.nanosecond, v, "NanoOfSecond")
-    }
-    fn set_offset_secs(&mut self, v: i32) -> Result<()> {
-        set_consistent(&mut self.offset_secs, v, "OffsetSeconds")
-    }
-
     fn resolve(mut self) -> Result<WideParsedDateTime> {
         // 1. Resolve YearOfEra + Era -> ProlepticYear
         if let Some(yoe) = self.year_of_era {
@@ -1308,7 +837,7 @@ impl WideParseState {
             } else {
                 yoe
             };
-            self.set_proleptic_year(resolved_year)?;
+            set_consistent(&mut self.proleptic_year, resolved_year, "Year")?;
         } else if let (Some(is_bc), Some(py)) = (self.era_bc, self.proleptic_year)
             && ((is_bc && py > 0) || (!is_bc && py <= 0))
         {
@@ -1317,158 +846,55 @@ impl WideParseState {
             ));
         }
 
-        // 2. Resolve date fields (Year, Month/Day, Ordinal DayOfYear, or ISO Week)
-        let (year, month, day) = if let (Some(iso_y), Some(iso_w)) = (self.iso_year, self.iso_week)
-        {
-            let dow = self.weekday_mon1.unwrap_or(1);
-            let (y, m, d) = resolve_iso_week_date(iso_y, iso_w, dow)?;
-            if let Some(py) = self.proleptic_year
-                && py != y
-            {
+        // 2. Resolve date fields (Year, Month/Day, or Ordinal DayOfYear)
+        let year = self.proleptic_year.unwrap_or(1970);
+        let (year, month, day) = if let Some(ordinal) = self.ordinal {
+            let max_doy = if is_leap_year(year) { 366 } else { 365 };
+            if ordinal < 1 || ordinal > max_doy {
                 return Err(exec_datafusion_err!(
-                    "proleptic year {py} conflicts with ISO week date year {y}"
+                    "Invalid value for DayOfYear (valid values 1 - {max_doy}) in year {year}: {ordinal}"
                 ));
             }
+            let jan1 = days_from_civil_i128(year, 1, 1)
+                .ok_or_else(|| exec_datafusion_err!("year {year} out of range"))?;
+            let (ry, rm, rd) = civil_from_days_i128(jan1 + i128::from(ordinal - 1))
+                .ok_or_else(|| exec_datafusion_err!("resolved ordinal date out of range"))?;
             if let Some(em) = self.month
-                && em != m
+                && em != rm
             {
                 return Err(exec_datafusion_err!(
-                    "month {em} conflicts with ISO week date month {m}"
+                    "MonthOfYear {em} differs from DayOfYear-derived month {rm}"
                 ));
             }
             if let Some(ed) = self.day
-                && ed != d
+                && ed != rd
             {
                 return Err(exec_datafusion_err!(
-                    "day {ed} conflicts with ISO week date day {d}"
+                    "DayOfMonth {ed} differs from DayOfYear-derived day {rd}"
                 ));
             }
-            (y, m, d)
+            (ry, rm, rd)
         } else {
-            let year = self.proleptic_year.unwrap_or(1970);
-            if let Some(ordinal) = self.ordinal {
-                let max_doy = if is_leap_year(year) { 366 } else { 365 };
-                if ordinal < 1 || ordinal > max_doy {
-                    return Err(exec_datafusion_err!(
-                        "Invalid value for DayOfYear (valid values 1 - {max_doy}) in year {year}: {ordinal}"
-                    ));
-                }
-                let jan1 = days_from_civil_i128(year, 1, 1)
-                    .ok_or_else(|| exec_datafusion_err!("year {year} out of range"))?;
-                let (ry, rm, rd) = civil_from_days_i128(jan1 + i128::from(ordinal - 1))
-                    .ok_or_else(|| exec_datafusion_err!("resolved ordinal date out of range"))?;
-                if let Some(em) = self.month
-                    && em != rm
-                {
-                    return Err(exec_datafusion_err!(
-                        "MonthOfYear {em} differs from DayOfYear-derived month {rm}"
-                    ));
-                }
-                if let Some(ed) = self.day
-                    && ed != rd
-                {
-                    return Err(exec_datafusion_err!(
-                        "DayOfMonth {ed} differs from DayOfYear-derived day {rd}"
-                    ));
-                }
-                (ry, rm, rd)
-            } else {
-                let month = match (self.month, self.quarter) {
-                    (Some(m), Some(q)) => {
-                        let actual_q = (m.saturating_sub(1)) / 3 + 1;
-                        if actual_q != q {
-                            return Err(exec_datafusion_err!(
-                                "MonthOfYear {m} conflicts with QuarterOfYear {q}"
-                            ));
-                        }
-                        m
-                    }
-                    (Some(m), None) => m,
-                    (None, Some(q)) => (q - 1) * 3 + 1,
-                    (None, None) => 1,
-                };
-                let day = self
-                    .day
-                    .unwrap_or_else(|| self.week_of_month.map(|w| (w - 1) * 7 + 1).unwrap_or(1));
-                let Some(max_day) = days_in_month(year, month) else {
-                    return Err(exec_datafusion_err!("invalid month: {month}"));
-                };
-                if day < 1 || day > max_day {
-                    return Err(exec_datafusion_err!(
-                        "Invalid date {year}-{month:02}-{day:02} (max day {max_day})"
-                    ));
-                }
-                (year, month, day)
+            let month = self.month.unwrap_or(1);
+            let day = self.day.unwrap_or(1);
+            let Some(max_day) = days_in_month(year, month) else {
+                return Err(exec_datafusion_err!("invalid month: {month}"));
+            };
+            if day < 1 || day > max_day {
+                return Err(exec_datafusion_err!(
+                    "Invalid date {year}-{month:02}-{day:02} (max day {max_day})"
+                ));
             }
+            (year, month, day)
         };
 
-        // Cross-check Quarter, Weekday, WeekOfMonth, AlignedWeekOfMonth if present
-        if let Some(q) = self.quarter {
-            let actual_q = (month - 1) / 3 + 1;
-            if actual_q != q {
-                return Err(exec_datafusion_err!(
-                    "QuarterOfYear {q} conflicts with resolved month {month}"
-                ));
-            }
-        }
-        if let Some(expected_dow) = self.weekday_mon1 {
-            let days = days_from_civil_i128(year, month, day)
-                .ok_or_else(|| exec_datafusion_err!("resolved date out of range"))?;
-            let actual_dow = ((days.rem_euclid(7) + 3).rem_euclid(7) + 1) as u8;
-            if expected_dow != actual_dow {
-                return Err(exec_datafusion_err!(
-                    "DayOfWeek {expected_dow} conflicts with resolved date {year}-{month:02}-{day:02}"
-                ));
-            }
-        }
-        if let Some(expected_wom) = self.week_of_month {
-            let actual_wom = (day - 1) / 7 + 1;
-            if expected_wom != actual_wom {
-                return Err(exec_datafusion_err!(
-                    "week-of-month {expected_wom} conflicts with resolved date {year}-{month:02}-{day:02}"
-                ));
-            }
-        }
-        if let Some(expected_awom) = self.aligned_week_of_month {
-            let actual_awom = (day - 1) % 7 + 1;
-            if expected_awom != actual_awom {
-                return Err(exec_datafusion_err!(
-                    "aligned week-of-month {expected_awom} conflicts with resolved date {year}-{month:02}-{day:02}"
-                ));
-            }
-        }
-
-        // 3. Resolve time-of-day fields (NanoOfDay / MilliOfDay / ClockHour / 12h + AM/PM defaults)
-        if let Some(nanos) = self.nano_of_day {
-            let secs = nanos / 1_000_000_000;
-            let ns = (nanos % 1_000_000_000) as u32;
-            if secs > 86_399 {
-                return Err(exec_datafusion_err!("invalid nano-of-day: {nanos}"));
-            }
-            self.set_hour_24((secs / 3_600) as u8)?;
-            self.set_minute(((secs % 3_600) / 60) as u8)?;
-            self.set_second((secs % 60) as u8)?;
-            self.set_nanosecond(ns)?;
-        }
-        if let Some(millis) = self.milli_of_day {
-            let secs = millis / 1_000;
-            let ns = (millis % 1_000) * 1_000_000;
-            if secs > 86_399 {
-                return Err(exec_datafusion_err!("invalid milli-of-day: {millis}"));
-            }
-            self.set_hour_24((secs / 3_600) as u8)?;
-            self.set_minute(((secs % 3_600) / 60) as u8)?;
-            self.set_second((secs % 60) as u8)?;
-            self.set_nanosecond(ns)?;
-        }
-
+        // 3. Resolve time-of-day fields (ClockHour / 12h + AM/PM defaults)
         if let Some(ch24) = self.clock_hour_24 {
             let mapped = if ch24 == 24 { 0 } else { ch24 };
-            self.set_hour_24(mapped)?;
+            set_consistent(&mut self.hour_24, mapped, "HourOfDay")?;
         }
         if let Some(ch12) = self.clock_hour_of_ampm {
-            let mapped = ch12 % 12;
-            self.set_hour_of_ampm(mapped)?;
+            set_consistent(&mut self.hour_of_ampm, ch12 % 12, "HourOfAmPm")?;
         }
 
         let hour = match (self.hour_24, self.hour_of_ampm, self.ampm_is_pm) {
@@ -1501,9 +927,6 @@ impl WideParseState {
             }
             (None, None, None) => 0,
         };
-        let minute = self.minute.unwrap_or(0);
-        let second = self.second.unwrap_or(0);
-        let nanosecond = self.nanosecond.unwrap_or(0);
 
         Ok(WideParsedDateTime {
             datetime: WideCivilDateTime {
@@ -1511,14 +934,12 @@ impl WideParseState {
                 month,
                 day,
                 hour,
-                minute,
-                second,
-                nanosecond,
+                minute: self.minute.unwrap_or(0),
+                second: self.second.unwrap_or(0),
+                nanosecond: self.nanosecond.unwrap_or(0),
             },
             offset_secs: self.offset_secs,
             timezone: self.timezone,
-            raw_timezone: self.raw_timezone,
-            preferred_offset_secs: self.preferred_offset_secs,
         })
     }
 }
@@ -1542,7 +963,12 @@ fn parse_field_spec(
                 true,
                 reserve_trailing_digits,
             )?;
-            state.set_year_of_era(year)?;
+            if year < 1 {
+                return Err(exec_datafusion_err!(
+                    "Invalid value for YearOfEra (must be >= 1): {year}"
+                ));
+            }
+            set_consistent(&mut state.year_of_era, year, "YearOfEra")?;
             Ok(next)
         }
         DateTimeField::ProlepticYear => {
@@ -1554,22 +980,9 @@ fn parse_field_spec(
                 false,
                 reserve_trailing_digits,
             )?;
-            state.set_proleptic_year(year)?;
+            set_consistent(&mut state.proleptic_year, year, "Year")?;
             Ok(next)
         }
-        DateTimeField::WeekBasedYear => {
-            let (next, year) = parse_year_number(
-                value,
-                position,
-                spec.width,
-                spec.sign_style,
-                false,
-                reserve_trailing_digits,
-            )?;
-            state.set_iso_year(year)?;
-            Ok(next)
-        }
-        DateTimeField::QuarterOfYear => parse_quarter(value, position, spec.width, locale, state),
         DateTimeField::MonthOfYear => parse_month(
             value,
             position,
@@ -1578,21 +991,15 @@ fn parse_field_spec(
             reserve_trailing_digits,
             state,
         ),
-        DateTimeField::DayOfMonth => {
-            let (next, day) = parse_number(
-                value,
-                position,
-                number_bounds(spec.width, 2),
-                reserve_trailing_digits,
-            )?;
-            if !(1..=31).contains(&day) {
-                return Err(exec_datafusion_err!(
-                    "Invalid value for DayOfMonth (valid values 1 - 31): {day}"
-                ));
-            }
-            state.set_day(day as u8)?;
-            Ok(next)
-        }
+        DateTimeField::DayOfMonth => parse_bounded_u8(
+            value,
+            position,
+            spec.width,
+            reserve_trailing_digits,
+            1..=31,
+            "DayOfMonth",
+            &mut state.day,
+        ),
         DateTimeField::DayOfYear => {
             let (next, ordinal) =
                 parse_number(value, position, (spec.width, 3), reserve_trailing_digits)?;
@@ -1601,164 +1008,65 @@ fn parse_field_spec(
                     "Invalid value for DayOfYear (valid values 1 - 366): {ordinal}"
                 ));
             }
-            state.set_ordinal(ordinal as u16)?;
+            set_consistent(&mut state.ordinal, ordinal as u16, "DayOfYear")?;
             Ok(next)
         }
-        DateTimeField::DayOfWeek => match spec.style {
-            FieldStyle::Numeric | FieldStyle::LocalizedNumeric => {
-                let (next, weekday) = parse_number(
-                    value,
-                    position,
-                    number_bounds(spec.width, 1),
-                    reserve_trailing_digits,
-                )?;
-                if !(1..=7).contains(&weekday) {
-                    return Err(exec_datafusion_err!("invalid ISO weekday: {weekday}"));
-                }
-                state.set_weekday_mon1(weekday as u8)?;
-                Ok(next)
-            }
-            _ => parse_weekday_text(value, position, spec.width, locale, state),
-        },
-        DateTimeField::WeekOfWeekBasedYear => {
-            let (next, week) = parse_number(
-                value,
-                position,
-                number_bounds(spec.width, 2),
-                reserve_trailing_digits,
-            )?;
-            if !(1..=53).contains(&week) {
-                return Err(exec_datafusion_err!("invalid ISO week: {week}"));
-            }
-            state.set_iso_week(week as u8)?;
-            Ok(next)
-        }
-        DateTimeField::WeekOfMonth => {
-            parse_week_of_month_field(value, position, spec.width, reserve_trailing_digits, state)
-        }
-        DateTimeField::AlignedWeekOfMonth => parse_aligned_week_of_month_field(
+        DateTimeField::AmPmOfDay => parse_am_pm(value, position, locale, state),
+        DateTimeField::HourOfDay => parse_bounded_u8(
             value,
             position,
             spec.width,
             reserve_trailing_digits,
-            state,
+            0..=23,
+            "HourOfDay",
+            &mut state.hour_24,
         ),
-        DateTimeField::AmPmOfDay => parse_am_pm(value, position, locale, state),
-        DateTimeField::HourOfDay => {
-            let (next, hour) = parse_number(
-                value,
-                position,
-                number_bounds(spec.width, 2),
-                reserve_trailing_digits,
-            )?;
-            if hour >= 24 {
-                return Err(exec_datafusion_err!(
-                    "Invalid value for HourOfDay (valid values 0 - 23): {hour}"
-                ));
-            }
-            state.set_hour_24(hour as u8)?;
-            Ok(next)
-        }
-        DateTimeField::ClockHourOfDay => {
-            let (next, hour) = parse_number(
-                value,
-                position,
-                number_bounds(spec.width, 2),
-                reserve_trailing_digits,
-            )?;
-            if !(1..=24).contains(&hour) {
-                return Err(exec_datafusion_err!(
-                    "Invalid value for ClockHourOfDay (valid values 1 - 24): {hour}"
-                ));
-            }
-            state.set_clock_hour_24(hour as u8)?;
-            Ok(next)
-        }
-        DateTimeField::HourOfAmPm => {
-            let (next, hour) = parse_number(
-                value,
-                position,
-                number_bounds(spec.width, 2),
-                reserve_trailing_digits,
-            )?;
-            if hour >= 12 {
-                return Err(exec_datafusion_err!(
-                    "Invalid value for HourOfAmPm (valid values 0 - 11): {hour}"
-                ));
-            }
-            state.set_hour_of_ampm(hour as u8)?;
-            Ok(next)
-        }
-        DateTimeField::ClockHourOfAmPm => {
-            let (next, hour) = parse_number(
-                value,
-                position,
-                number_bounds(spec.width, 2),
-                reserve_trailing_digits,
-            )?;
-            if !(1..=12).contains(&hour) {
-                return Err(exec_datafusion_err!(
-                    "Invalid value for ClockHourOfAmPm (valid values 1 - 12): {hour}"
-                ));
-            }
-            state.set_clock_hour_of_ampm(hour as u8)?;
-            Ok(next)
-        }
-        DateTimeField::MinuteOfHour => {
-            let (next, minute) = parse_number(
-                value,
-                position,
-                number_bounds(spec.width, 2),
-                reserve_trailing_digits,
-            )?;
-            if minute >= 60 {
-                return Err(exec_datafusion_err!(
-                    "Invalid value for MinuteOfHour (valid values 0 - 59): {minute}"
-                ));
-            }
-            state.set_minute(minute as u8)?;
-            Ok(next)
-        }
-        DateTimeField::SecondOfMinute => {
-            let (next, second) = parse_number(
-                value,
-                position,
-                number_bounds(spec.width, 2),
-                reserve_trailing_digits,
-            )?;
-            if second >= 60 {
-                return Err(exec_datafusion_err!(
-                    "Invalid value for SecondOfMinute (valid values 0 - 59): {second}"
-                ));
-            }
-            state.set_second(second as u8)?;
-            Ok(next)
-        }
-        DateTimeField::MilliOfDay => {
-            let (next, millis) = parse_number(value, position, (1, 8), reserve_trailing_digits)?;
-            let millis_u32 = u32::try_from(millis)
-                .map_err(|_| exec_datafusion_err!("MilliOfDay overflow: {millis}"))?;
-            state.milli_of_day = Some(millis_u32);
-            Ok(next)
-        }
-        DateTimeField::NanoOfSecond => {
-            let (next, nanos) = parse_number(
-                value,
-                position,
-                number_bounds(spec.width, 9),
-                reserve_trailing_digits,
-            )?;
-            if nanos >= 1_000_000_000 {
-                return Err(exec_datafusion_err!("NanoOfSecond out of range: {nanos}"));
-            }
-            state.set_nanosecond(nanos as u32)?;
-            Ok(next)
-        }
-        DateTimeField::NanoOfDay => {
-            let (next, nanos) = parse_number(value, position, (1, 14), reserve_trailing_digits)?;
-            state.nano_of_day = Some(nanos);
-            Ok(next)
-        }
+        DateTimeField::ClockHourOfDay => parse_bounded_u8(
+            value,
+            position,
+            spec.width,
+            reserve_trailing_digits,
+            1..=24,
+            "ClockHourOfDay",
+            &mut state.clock_hour_24,
+        ),
+        DateTimeField::HourOfAmPm => parse_bounded_u8(
+            value,
+            position,
+            spec.width,
+            reserve_trailing_digits,
+            0..=11,
+            "HourOfAmPm",
+            &mut state.hour_of_ampm,
+        ),
+        DateTimeField::ClockHourOfAmPm => parse_bounded_u8(
+            value,
+            position,
+            spec.width,
+            reserve_trailing_digits,
+            1..=12,
+            "ClockHourOfAmPm",
+            &mut state.clock_hour_of_ampm,
+        ),
+        DateTimeField::MinuteOfHour => parse_bounded_u8(
+            value,
+            position,
+            spec.width,
+            reserve_trailing_digits,
+            0..=59,
+            "MinuteOfHour",
+            &mut state.minute,
+        ),
+        DateTimeField::SecondOfMinute => parse_bounded_u8(
+            value,
+            position,
+            spec.width,
+            reserve_trailing_digits,
+            0..=59,
+            "SecondOfMinute",
+            &mut state.second,
+        ),
+        other => internal_err!("unsupported datetime parse field: {other:?}"),
     }
 }
 
@@ -1771,7 +1079,7 @@ fn parse_fraction_spec(
     match spec.field {
         FractionField::NanoOfSecond => {
             let (next, nanos) = parse_fraction(value, position, spec.min_width, spec.max_width)?;
-            state.set_nanosecond(nanos)?;
+            set_consistent(&mut state.nanosecond, nanos, "NanoOfSecond")?;
             Ok(next)
         }
     }
@@ -1786,20 +1094,20 @@ fn parse_zone_spec(
     match spec.kind {
         ZoneField::IsoOffset => {
             let (next, secs) = parse_offset(value, position, spec.width, spec.zero_as_z)?;
-            state.set_offset_secs(secs)?;
+            set_consistent(&mut state.offset_secs, secs, "OffsetSeconds")?;
             Ok(next)
         }
         ZoneField::Rfc822Offset => {
             let (next, secs) = parse_rfc822_offset(value, position)?;
-            state.set_offset_secs(secs)?;
+            set_consistent(&mut state.offset_secs, secs, "OffsetSeconds")?;
             Ok(next)
         }
         ZoneField::LocalizedOffset => {
             let (next, secs) = parse_localized_offset(value, position, spec.style)?;
-            state.set_offset_secs(secs)?;
+            set_consistent(&mut state.offset_secs, secs, "OffsetSeconds")?;
             Ok(next)
         }
-        ZoneField::ZoneId => parse_zone_id_or_name(value, position, false, state),
-        ZoneField::ZoneName => parse_zone_id_or_name(value, position, true, state),
+        ZoneField::ZoneId => parse_zone_id_or_name(value, position, ZoneStyle::Id, state),
+        ZoneField::ZoneName => parse_zone_id_or_name(value, position, spec.style, state),
     }
 }

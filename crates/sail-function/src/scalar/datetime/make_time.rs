@@ -2,19 +2,16 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, PrimitiveBuilder};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Time64MicrosecondType, TimeUnit};
+use arrow::array::{Array, PrimitiveBuilder};
+use arrow::datatypes::{DataType, Field, FieldRef, Time64MicrosecondType, TimeUnit};
 use datafusion_common::{Result, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common::utils::datetime::{MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SECOND};
-use sail_common_datafusion::session::time_zone::session_ansi_mode;
+use sail_common::datetime::calendar::{MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SECOND};
 
 use crate::error::invalid_arg_count_exec_err;
-use crate::scalar::datetime::make_date::{
-    extract_decimal_sec_arg, extract_int32_arg, finish_columnar,
-};
+use crate::scalar::datetime::make_date::{finish_columnar, to_decimal128_sec_col, to_int32_col};
 
 // Seconds argument is coerced to Decimal128(16, 6), matching Spark's DecimalType(16, 6).
 const SECONDS_PRECISION: u8 = 16;
@@ -23,19 +20,25 @@ const SCALE_FACTOR: i128 = MICROS_PER_SECOND as i128;
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct MakeTime {
     signature: Signature,
+    ansi_mode: bool,
 }
 
 impl Default for MakeTime {
     fn default() -> Self {
-        Self::new()
+        Self::new(false)
     }
 }
 
 impl MakeTime {
-    pub fn new() -> Self {
+    pub fn new(ansi_mode: bool) -> Self {
         Self {
-            signature: Signature::any(3, Volatility::Immutable),
+            signature: Signature::user_defined(Volatility::Immutable),
+            ansi_mode,
         }
+    }
+
+    pub fn ansi_mode(&self) -> bool {
+        self.ansi_mode
     }
 }
 
@@ -52,6 +55,21 @@ impl ScalarUDFImpl for MakeTime {
         internal_err!(
             "`return_type` should not be called; `return_field_from_args` is used instead"
         )
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        if arg_types.len() != 3 {
+            return Err(invalid_arg_count_exec_err(
+                "make_time",
+                (3, 3),
+                arg_types.len(),
+            ));
+        }
+        Ok(vec![
+            DataType::Int32,
+            DataType::Int32,
+            DataType::Decimal128(SECONDS_PRECISION, 6),
+        ])
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
@@ -72,10 +90,7 @@ impl ScalarUDFImpl for MakeTime {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ScalarFunctionArgs {
-            args,
-            number_rows,
-            config_options,
-            ..
+            args, number_rows, ..
         } = args;
 
         let [hour_arg, min_arg, sec_arg] = args.as_slice() else {
@@ -87,13 +102,12 @@ impl ScalarUDFImpl for MakeTime {
             return Ok(ColumnarValue::Array(Arc::new(empty)));
         }
 
-        let ansi_mode = session_ansi_mode(&config_options);
         let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
         let eval_rows = if all_scalars { 1 } else { number_rows };
 
-        let hours = extract_int32_arg(hour_arg, ansi_mode, eval_rows)?;
-        let minutes = extract_int32_arg(min_arg, ansi_mode, eval_rows)?;
-        let seconds = extract_decimal_sec_arg(sec_arg, SECONDS_PRECISION, ansi_mode, eval_rows)?;
+        let hours = to_int32_col(hour_arg, eval_rows, self.name())?;
+        let minutes = to_int32_col(min_arg, eval_rows, self.name())?;
+        let seconds = to_decimal128_sec_col(sec_arg, SECONDS_PRECISION, eval_rows, self.name())?;
 
         let mut builder = PrimitiveBuilder::<Time64MicrosecondType>::with_capacity(eval_rows);
         for i in 0..eval_rows {
@@ -101,10 +115,11 @@ impl ScalarUDFImpl for MakeTime {
                 builder.append_null();
                 continue;
             }
-            let h = hours.value(i);
-            let m = minutes.value(i);
-            let sec_unscaled = seconds.value(i);
-            builder.append_value(make_time(h, m, sec_unscaled)?);
+            builder.append_value(make_time(
+                hours.value(i),
+                minutes.value(i),
+                seconds.value(i),
+            )?);
         }
 
         finish_columnar(Arc::new(builder.finish()), all_scalars)
@@ -126,9 +141,9 @@ fn make_time(hour: i32, minute: i32, sec_unscaled: i128) -> Result<i64> {
         );
     }
     if !(0..60 * SCALE_FACTOR).contains(&sec_unscaled) {
-        let trunc_secs = sec_unscaled / SCALE_FACTOR;
+        let floor_secs = sec_unscaled.div_euclid(SCALE_FACTOR);
         return exec_err!(
-            "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid value for SecondOfMinute (valid values 0 - 59): {trunc_secs}"
+            "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid value for SecondOfMinute (valid values 0 - 59): {floor_secs}"
         );
     }
 

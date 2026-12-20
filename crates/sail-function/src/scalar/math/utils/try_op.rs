@@ -3,25 +3,58 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrowPrimitiveType, Date32Array, Date32Builder, PrimitiveArray, PrimitiveBuilder,
+    Array, ArrayRef, ArrowPrimitiveType, AsArray, Int32Array, Int64Array,
+    IntervalMonthDayNanoArray, IntervalMonthDayNanoBuilder, PrimitiveArray, PrimitiveBuilder,
 };
 use datafusion::arrow::datatypes::{
-    ArrowTimestampType, DataType, Date32Type, Field, FieldRef, Float64Type, Int32Type,
-    IntervalDayTime, IntervalDayTimeType, IntervalMonthDayNanoType, IntervalUnit,
-    IntervalYearMonthType,
+    DataType, Date32Type, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
+    DurationSecondType, Field, FieldRef, Float64Type, Int32Type, Int64Type, IntervalDayTime,
+    IntervalDayTimeType, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit,
+    IntervalYearMonthType, TimeUnit,
 };
-use datafusion_common::ScalarValue;
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err};
 use datafusion_expr::ReturnFieldArgs;
 use datafusion_expr_common::columnar_value::ColumnarValue;
-use sail_common::datetime::calendar::{date32_add_days, date32_add_months};
+use sail_common::datetime::calendar::unit_rank;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
 use sail_common_datafusion::metadata::widest_interval_metadata;
+
+use crate::error::unsupported_data_types_exec_err;
+
+const DAY_NANOS_I128: i128 = 86_400_000_000_000;
+
+#[inline]
+pub fn finer_time_unit(u1: TimeUnit, u2: TimeUnit) -> TimeUnit {
+    if unit_rank(u1) >= unit_rank(u2) {
+        u1
+    } else {
+        u2
+    }
+}
+
+#[inline]
+pub fn is_small_date_offset_int(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16
+    )
+}
+
+#[inline]
+pub fn as_primitive_checked<'a, T: ArrowPrimitiveType>(
+    array: &'a ArrayRef,
+    fn_name: &str,
+) -> Result<&'a PrimitiveArray<T>> {
+    array.as_primitive_opt::<T>().ok_or_else(|| {
+        exec_datafusion_err!("unexpected array type {} in `{fn_name}`", array.data_type())
+    })
+}
 
 pub fn try_op_return_field(
     name: &str,
     data_type: DataType,
     args: &ReturnFieldArgs,
-) -> datafusion_common::Result<FieldRef> {
+) -> Result<FieldRef> {
     let mut field = Field::new(name, data_type, true);
     if matches!(
         field.data_type(),
@@ -43,7 +76,7 @@ pub fn binary_op_scalar_or_array<T: ArrowPrimitiveType>(
     left: &ColumnarValue,
     right: &ColumnarValue,
     result: PrimitiveArray<T>,
-) -> datafusion_common::Result<ColumnarValue> {
+) -> Result<ColumnarValue> {
     if matches!(left, ColumnarValue::Scalar(_)) && matches!(right, ColumnarValue::Scalar(_)) {
         Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
             &result, 0,
@@ -78,12 +111,7 @@ where
         if left.is_null(i) || right.is_null(i) {
             builder.append_null();
         } else {
-            let a = left.value(i);
-            let b = right.value(i);
-            match op(a, b) {
-                Some(v) => builder.append_value(v),
-                None => builder.append_null(),
-            }
+            builder.append_option(op(left.value(i), right.value(i)));
         }
     }
     builder.finish()
@@ -103,12 +131,7 @@ where
         if left.is_null(i) || right.is_null(i) {
             builder.append_null();
         } else {
-            let a = left.value(i);
-            let b = right.value(i);
-            match op(a, b) {
-                Some(v) => builder.append_value(v),
-                None => builder.append_null(),
-            }
+            builder.append_option(op(left.value(i), right.value(i)));
         }
     }
     builder.finish()
@@ -122,128 +145,55 @@ pub fn try_binary_op_date32_i32<F>(
 where
     F: Fn(i32, i32) -> Option<i32>,
 {
-    let len = date_array.len();
-    let mut builder = PrimitiveBuilder::<Date32Type>::with_capacity(len);
-
-    for i in 0..len {
+    let mut builder = PrimitiveBuilder::<Date32Type>::with_capacity(date_array.len());
+    for i in 0..date_array.len() {
         if date_array.is_null(i) || days_array.is_null(i) {
             builder.append_null();
         } else {
-            let base = date_array.value(i);
-            let delta = days_array.value(i);
-
-            match op(base, delta) {
-                Some(result) => builder.append_value(result),
-                None => builder.append_null(),
-            }
+            builder.append_option(op(date_array.value(i), days_array.value(i)));
         }
     }
-
     builder.finish()
 }
 
-pub fn try_op_date32_interval_yearmonth(
-    dates: &PrimitiveArray<Date32Type>,
-    intervals: &PrimitiveArray<IntervalYearMonthType>,
-    negate: bool,
-) -> Date32Array {
-    let mut builder = Date32Builder::with_capacity(dates.len());
-
-    for i in 0..dates.len() {
-        if dates.is_null(i) || intervals.is_null(i) {
-            builder.append_null();
-            continue;
-        }
-
-        let days = dates.value(i);
-        let raw_months = intervals.value(i);
-        let Some(months) = (if negate {
-            raw_months.checked_neg()
-        } else {
-            Some(raw_months)
-        }) else {
-            builder.append_null();
-            continue;
-        };
-
-        match date32_add_months(days, i64::from(months)) {
-            Some(result_days) => builder.append_value(result_days),
-            None => builder.append_null(),
-        }
-    }
-
-    builder.finish()
-}
-
-pub fn try_op_date32_monthdaynano(
-    dates: &PrimitiveArray<Date32Type>,
-    intervals: &PrimitiveArray<IntervalMonthDayNanoType>,
-    negate: bool,
-) -> Date32Array {
-    let mut builder = PrimitiveBuilder::<Date32Type>::with_capacity(dates.len());
-
-    for i in 0..dates.len() {
-        if dates.is_null(i) || intervals.is_null(i) {
-            builder.append_null();
-            continue;
-        }
-
-        let iv = intervals.value(i);
-        if iv.nanoseconds != 0 {
-            builder.append_null();
-            continue;
-        }
-
-        let Some((months, iv_days)) = (if negate {
-            iv.months.checked_neg().zip(iv.days.checked_neg())
-        } else {
-            Some((iv.months, iv.days))
-        }) else {
-            builder.append_null();
-            continue;
-        };
-
-        let days = dates.value(i);
-        let final_days = date32_add_months(days, i64::from(months))
-            .and_then(|d| date32_add_days(d, i64::from(iv_days)));
-
-        match final_days {
-            Some(result_days) => builder.append_value(result_days),
-            None => builder.append_null(),
-        }
-    }
-
-    builder.finish()
-}
-
-pub fn try_op_timestamp_duration<TTs, TDur, F>(
-    timestamps: &PrimitiveArray<TTs>,
-    durations: &PrimitiveArray<TDur>,
-    tz: Option<Arc<str>>,
+pub fn try_binary_duration<F>(
+    left: &ColumnarValue,
+    right: &ColumnarValue,
+    left_arr: &ArrayRef,
+    right_arr: &ArrayRef,
+    fn_name: &str,
     op: F,
-) -> PrimitiveArray<TTs>
+) -> Result<ColumnarValue>
 where
-    TTs: ArrowTimestampType<Native = i64>,
-    TDur: ArrowPrimitiveType<Native = i64>,
     F: Fn(i64, i64) -> Option<i64>,
 {
-    let len = timestamps.len();
-    let mut builder = PrimitiveBuilder::<TTs>::with_capacity(len);
-
-    for i in 0..len {
-        if timestamps.is_null(i) || durations.is_null(i) {
-            builder.append_null();
-        } else {
-            let ts = timestamps.value(i);
-            let dur = durations.value(i);
-            match op(ts, dur) {
-                Some(result) => builder.append_value(result),
-                None => builder.append_null(),
-            }
+    match (left_arr.data_type(), right_arr.data_type()) {
+        (DataType::Duration(TimeUnit::Second), DataType::Duration(TimeUnit::Second)) => {
+            let l = as_primitive_checked::<DurationSecondType>(left_arr, fn_name)?;
+            let r = as_primitive_checked::<DurationSecondType>(right_arr, fn_name)?;
+            binary_op_scalar_or_array(left, right, try_binary_op_primitive(l, r, op))
         }
+        (DataType::Duration(TimeUnit::Millisecond), DataType::Duration(TimeUnit::Millisecond)) => {
+            let l = as_primitive_checked::<DurationMillisecondType>(left_arr, fn_name)?;
+            let r = as_primitive_checked::<DurationMillisecondType>(right_arr, fn_name)?;
+            binary_op_scalar_or_array(left, right, try_binary_op_primitive(l, r, op))
+        }
+        (DataType::Duration(TimeUnit::Microsecond), DataType::Duration(TimeUnit::Microsecond)) => {
+            let l = as_primitive_checked::<DurationMicrosecondType>(left_arr, fn_name)?;
+            let r = as_primitive_checked::<DurationMicrosecondType>(right_arr, fn_name)?;
+            binary_op_scalar_or_array(left, right, try_binary_op_primitive(l, r, op))
+        }
+        (DataType::Duration(TimeUnit::Nanosecond), DataType::Duration(TimeUnit::Nanosecond)) => {
+            let l = as_primitive_checked::<DurationNanosecondType>(left_arr, fn_name)?;
+            let r = as_primitive_checked::<DurationNanosecondType>(right_arr, fn_name)?;
+            binary_op_scalar_or_array(left, right, try_binary_op_primitive(l, r, op))
+        }
+        (l, r) => Err(unsupported_data_types_exec_err(
+            fn_name,
+            "Duration",
+            &[l.clone(), r.clone()],
+        )),
     }
-
-    builder.finish().with_timezone_opt(tz)
 }
 
 pub fn try_add_interval_monthdaynano(
@@ -284,23 +234,159 @@ pub fn try_sub_interval_daytime(
     })
 }
 
+pub fn try_op_interval_yearmonth_i32<F>(
+    intervals: &PrimitiveArray<IntervalYearMonthType>,
+    scalars: &PrimitiveArray<Int32Type>,
+    op: F,
+) -> PrimitiveArray<IntervalYearMonthType>
+where
+    F: Fn(i32, i32) -> Option<i32>,
+{
+    let mut builder = PrimitiveBuilder::<IntervalYearMonthType>::with_capacity(intervals.len());
+    for i in 0..intervals.len() {
+        if intervals.is_null(i) || scalars.is_null(i) {
+            builder.append_null();
+        } else {
+            builder.append_option(op(intervals.value(i), scalars.value(i)));
+        }
+    }
+    builder.finish()
+}
+
+pub fn try_op_interval_monthdaynano_i32<F>(
+    intervals: &PrimitiveArray<IntervalMonthDayNanoType>,
+    scalars: &PrimitiveArray<Int32Type>,
+    op: F,
+) -> PrimitiveArray<IntervalMonthDayNanoType>
+where
+    F: Fn(i64, i32) -> Option<i64>,
+{
+    let mut builder = PrimitiveBuilder::<IntervalMonthDayNanoType>::with_capacity(intervals.len());
+    for i in 0..intervals.len() {
+        if intervals.is_null(i) || scalars.is_null(i) {
+            builder.append_null();
+        } else {
+            let interval = intervals.value(i);
+            let scalar = scalars.value(i);
+            let months = op(interval.months as i64, scalar).and_then(|v| v.try_into().ok());
+            let days = op(interval.days as i64, scalar).and_then(|v| v.try_into().ok());
+            let nanos = op(interval.nanoseconds, scalar);
+            match (months, days, nanos) {
+                (Some(m), Some(d), Some(n)) => {
+                    builder.append_value(IntervalMonthDayNanoType::make_value(m, d, n));
+                }
+                _ => builder.append_null(),
+            }
+        }
+    }
+    builder.finish()
+}
+
+pub fn try_op_interval_monthdaynano_i64<F>(
+    intervals: &PrimitiveArray<IntervalMonthDayNanoType>,
+    scalars: &PrimitiveArray<Int64Type>,
+    op: F,
+) -> PrimitiveArray<IntervalMonthDayNanoType>
+where
+    F: Fn(i64, i64) -> Option<i64>,
+{
+    let mut builder = PrimitiveBuilder::<IntervalMonthDayNanoType>::with_capacity(intervals.len());
+    for i in 0..intervals.len() {
+        if intervals.is_null(i) || scalars.is_null(i) {
+            builder.append_null();
+        } else {
+            let interval = intervals.value(i);
+            let scalar = scalars.value(i);
+            let months = op(interval.months as i64, scalar).and_then(|v| i32::try_from(v).ok());
+            let days = op(interval.days as i64, scalar).and_then(|v| i32::try_from(v).ok());
+            let nanos = op(interval.nanoseconds, scalar);
+            match (months, days, nanos) {
+                (Some(m), Some(d), Some(n)) => {
+                    builder.append_value(IntervalMonthDayNanoType::make_value(m, d, n));
+                }
+                _ => builder.append_null(),
+            }
+        }
+    }
+    builder.finish()
+}
+
+fn div_monthdaynano_by_i64_one(
+    iv: IntervalMonthDayNano,
+    denom: i64,
+) -> Option<IntervalMonthDayNano> {
+    if denom == 0 {
+        return None;
+    }
+    let months_out = (iv.months as i64).checked_div(denom)? as i32;
+    let total_i128 = (iv.days as i128)
+        .checked_mul(DAY_NANOS_I128)
+        .and_then(|v| v.checked_add(iv.nanoseconds as i128))?;
+    let q = (total_i128 as f64) / (denom as f64);
+    let q_rounded = q.round() as i128;
+    let days = (q_rounded / DAY_NANOS_I128) as i32;
+    let nanos = (q_rounded % DAY_NANOS_I128) as i64;
+    Some(IntervalMonthDayNano::new(months_out, days, nanos))
+}
+
+pub fn try_div_interval_monthdaynano_i32(
+    intervals: &IntervalMonthDayNanoArray,
+    divisors: &Int32Array,
+) -> Result<IntervalMonthDayNanoArray> {
+    let len = intervals.len().max(divisors.len());
+    let mut b = IntervalMonthDayNanoBuilder::with_capacity(len);
+    for i in 0..len {
+        let iv_is_null = i >= intervals.len() || intervals.is_null(i);
+        let d_is_null = i >= divisors.len() || divisors.is_null(i);
+        if iv_is_null || d_is_null {
+            b.append_null();
+            continue;
+        }
+        let iv = intervals.value(i.min(intervals.len().saturating_sub(1)));
+        let denom = i64::from(divisors.value(i.min(divisors.len().saturating_sub(1))));
+        b.append_option(div_monthdaynano_by_i64_one(iv, denom));
+    }
+    Ok(b.finish())
+}
+
+pub fn try_div_interval_monthdaynano_i64(
+    intervals: &IntervalMonthDayNanoArray,
+    divisors: &Int64Array,
+) -> Result<IntervalMonthDayNanoArray> {
+    let len = intervals.len().max(divisors.len());
+    let mut b = IntervalMonthDayNanoBuilder::with_capacity(len);
+    for i in 0..len {
+        let iv_is_null = i >= intervals.len() || intervals.is_null(i);
+        let d_is_null = i >= divisors.len() || divisors.is_null(i);
+        if iv_is_null || d_is_null {
+            b.append_null();
+            continue;
+        }
+        let iv = intervals.value(i.min(intervals.len().saturating_sub(1)));
+        let denom = divisors.value(i.min(divisors.len().saturating_sub(1)));
+        b.append_option(div_monthdaynano_by_i64_one(iv, denom));
+    }
+    Ok(b.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::NaiveDate;
+    use datafusion::arrow::array::Date32Array;
     use datafusion_common::DataFusionError;
 
     use super::*;
-    fn days_since_1970(date: &str) -> datafusion_common::Result<i32> {
+
+    fn days_since_1970(date: &str) -> Result<i32> {
         let base = NaiveDate::from_ymd_opt(1970, 1, 1)
             .ok_or_else(|| DataFusionError::Execution("Invalid base date: 1970-01-01".into()))?;
-
         let d = NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|e| {
             DataFusionError::Execution(format!("Invalid date string '{date}': {e}"))
         })?;
         Ok(d.signed_duration_since(base).num_days() as i32)
     }
 
-    fn to_date32_array(dates: &[Option<&str>]) -> datafusion_common::Result<Date32Array> {
+    fn to_date32_array(dates: &[Option<&str>]) -> Result<Date32Array> {
         let mut values = Vec::with_capacity(dates.len());
         for s in dates {
             match s {
@@ -310,14 +396,10 @@ mod tests {
         }
         Ok(Date32Array::from(values))
     }
+
     mod tests_add {
-        use datafusion::arrow::array::{
-            Date32Array, DurationMicrosecondArray, Int32Array, Int64Array,
-            IntervalMonthDayNanoArray, IntervalYearMonthArray, TimestampMicrosecondArray,
-        };
-        use datafusion::arrow::datatypes::{
-            DurationMicrosecondType, Int64Type, IntervalMonthDayNano, TimestampMicrosecondType,
-        };
+        use datafusion::arrow::array::{Date32Array, Int32Array, Int64Array};
+        use datafusion::arrow::datatypes::{Int64Type, IntervalMonthDayNano};
 
         use super::*;
 
@@ -367,7 +449,7 @@ mod tests {
         }
 
         #[test]
-        fn test_try_add_manual_i64_overflow() -> datafusion_common::Result<()> {
+        fn test_try_add_manual_i64_overflow() -> Result<()> {
             let left = Int64Array::from(vec![Some(i64::MAX), Some(i64::MIN)]);
             let right = Int64Array::from(vec![Some(1), Some(-1)]);
             let result = try_binary_op_primitive::<Int64Type, _>(&left, &right, i64::checked_add);
@@ -377,7 +459,7 @@ mod tests {
         }
 
         #[test]
-        fn test_add_days_basic() -> datafusion_common::Result<()> {
+        fn test_add_days_basic() -> Result<()> {
             let dates = to_date32_array(&[
                 Some("2015-09-30"),
                 Some("2000-01-01"),
@@ -397,7 +479,7 @@ mod tests {
         }
 
         #[test]
-        fn test_add_days_with_nulls() -> datafusion_common::Result<()> {
+        fn test_add_days_with_nulls() -> Result<()> {
             let dates = to_date32_array(&[Some("2020-01-01"), None, Some("2022-01-01")])?;
             let days = Int32Array::from(vec![None, Some(30), Some(365)]);
             let result = try_binary_op_date32_i32(&dates, &days, i32::checked_add);
@@ -407,112 +489,10 @@ mod tests {
         }
 
         #[test]
-        fn test_add_days_overflow() -> datafusion_common::Result<()> {
+        fn test_add_days_overflow() -> Result<()> {
             let dates = Date32Array::from(vec![Some(i32::MAX)]);
             let days = Int32Array::from(vec![Some(1)]);
             let result = try_binary_op_date32_i32(&dates, &days, i32::checked_add);
-            let expected = Date32Array::from(vec![None]);
-            assert_eq!(result, expected);
-            Ok(())
-        }
-
-        #[test]
-        fn test_add_yearmonth_interval_basic() -> datafusion_common::Result<()> {
-            let dates = to_date32_array(&[Some("2015-01-31"), Some("2020-02-29"), None])?;
-            let intervals = IntervalYearMonthArray::from(vec![Some(1), Some(12), Some(3)]);
-            let result = try_op_date32_interval_yearmonth(&dates, &intervals, false);
-            let expected = to_date32_array(&[Some("2015-02-28"), Some("2021-02-28"), None])?;
-            assert_eq!(result, expected);
-            Ok(())
-        }
-
-        #[test]
-        fn test_add_yearmonth_interval_negative() -> datafusion_common::Result<()> {
-            let dates = to_date32_array(&[Some("2000-07-31"), Some("2021-01-31")])?;
-            let intervals = IntervalYearMonthArray::from(vec![Some(-1), Some(-1)]);
-            let result = try_op_date32_interval_yearmonth(&dates, &intervals, false);
-            let expected = to_date32_array(&[Some("2000-06-30"), Some("2020-12-31")])?;
-            assert_eq!(result, expected);
-            Ok(())
-        }
-
-        #[test]
-        fn test_add_yearmonth_interval_nulls() -> datafusion_common::Result<()> {
-            let dates = to_date32_array(&[Some("2010-06-15"), None])?;
-            let intervals = IntervalYearMonthArray::from(vec![None, Some(5)]);
-            let result = try_op_date32_interval_yearmonth(&dates, &intervals, false);
-            let expected = to_date32_array(&[None, None])?;
-            assert_eq!(result, expected);
-            Ok(())
-        }
-
-        #[test]
-        fn test_add_date32_interval_years() -> datafusion_common::Result<()> {
-            let dates = to_date32_array(&[Some("2020-02-29"), Some("2019-06-30")])?;
-            let intervals = IntervalYearMonthArray::from(vec![Some(12), Some(24)]);
-            let result = try_op_date32_interval_yearmonth(&dates, &intervals, false);
-            let expected = to_date32_array(&[Some("2021-02-28"), Some("2021-06-30")])?;
-            assert_eq!(result, expected);
-            Ok(())
-        }
-
-        #[test]
-        fn test_add_timestamp_duration() -> datafusion_common::Result<()> {
-            let ts = TimestampMicrosecondArray::from(vec![
-                Some(1_609_459_200_000_000),
-                Some(1_609_545_600_000_000),
-                None,
-            ]);
-            let dur = DurationMicrosecondArray::from(vec![
-                Some(86_400_000_000),
-                Some(-86_400_000_000),
-                Some(1_000),
-            ]);
-            let result = try_op_timestamp_duration::<
-                TimestampMicrosecondType,
-                DurationMicrosecondType,
-                _,
-            >(&ts, &dur, None, i64::checked_add);
-            let expected = TimestampMicrosecondArray::from(vec![
-                Some(1_609_545_600_000_000),
-                Some(1_609_459_200_000_000),
-                None,
-            ]);
-            assert_eq!(result, expected);
-            Ok(())
-        }
-
-        #[test]
-        fn test_add_date32_monthdaynano_basic() -> datafusion_common::Result<()> {
-            let dates = to_date32_array(&[
-                Some("2022-12-31"),
-                Some("2010-12-31"),
-                Some("2000-01-01"),
-                None,
-            ])?;
-            let intervals = IntervalMonthDayNanoArray::from(vec![
-                Some(IntervalMonthDayNano::new(0, 2, 0)),
-                Some(IntervalMonthDayNano::new(1, 1, 0)),
-                Some(IntervalMonthDayNano::new(0, 365, 0)),
-                None,
-            ]);
-            let result = try_op_date32_monthdaynano(&dates, &intervals, false);
-            let expected = to_date32_array(&[
-                Some("2023-01-02"),
-                Some("2011-02-01"),
-                Some("2000-12-31"),
-                None,
-            ])?;
-            assert_eq!(result, expected);
-            Ok(())
-        }
-
-        #[test]
-        fn test_add_date32_monthdaynano_overflow() -> datafusion_common::Result<()> {
-            let dates = Date32Array::from(vec![Some(i32::MAX)]);
-            let intervals =
-                IntervalMonthDayNanoArray::from(vec![Some(IntervalMonthDayNano::new(0, 1, 0))]);
-            let result = try_op_date32_monthdaynano(&dates, &intervals, false);
             let expected = Date32Array::from(vec![None]);
             assert_eq!(result, expected);
             Ok(())
@@ -540,7 +520,6 @@ mod tests {
         }
     }
 
-    #[cfg(test)]
     mod tests_sub {
         use datafusion::arrow::array::{Date32Array, Int32Array, Int64Array};
         use datafusion::arrow::datatypes::Int64Type;
@@ -597,14 +576,12 @@ mod tests {
             let left = Int64Array::from(vec![Some(i64::MIN), Some(i64::MAX)]);
             let right = Int64Array::from(vec![Some(1), Some(-1)]);
             let result = try_binary_op_primitive::<Int64Type, _>(&left, &right, i64::checked_sub);
-            let expected = Int32Array::from(vec![None, None]);
-            assert_eq!(result.len(), expected.len());
-            assert!(result.is_null(0));
-            assert!(result.is_null(1));
+            let expected = Int64Array::from(vec![None, None]);
+            assert_eq!(result, expected);
         }
 
         #[test]
-        fn test_sub_days_basic() -> datafusion_common::Result<()> {
+        fn test_sub_days_basic() -> Result<()> {
             let dates = to_date32_array(&[
                 Some("2015-10-01"),
                 Some("2001-01-01"),
@@ -624,7 +601,7 @@ mod tests {
         }
 
         #[test]
-        fn test_sub_days_with_nulls() -> datafusion_common::Result<()> {
+        fn test_sub_days_with_nulls() -> Result<()> {
             let dates = to_date32_array(&[Some("2020-01-01"), None, Some("2023-01-01")])?;
             let days = Int32Array::from(vec![None, Some(30), Some(365)]);
             let result = try_binary_op_date32_i32(&dates, &days, i32::checked_sub);
@@ -634,7 +611,7 @@ mod tests {
         }
 
         #[test]
-        fn test_sub_days_overflow() -> datafusion_common::Result<()> {
+        fn test_sub_days_overflow() -> Result<()> {
             let dates = Date32Array::from(vec![Some(i32::MIN)]);
             let days = Int32Array::from(vec![Some(1)]);
             let result = try_binary_op_date32_i32(&dates, &days, i32::checked_sub);
@@ -644,7 +621,6 @@ mod tests {
         }
     }
 
-    #[cfg(test)]
     mod tests_mult {
         use datafusion::arrow::array::{Int32Array, Int64Array};
         use datafusion::arrow::datatypes::{Int32Type, Int64Type};
@@ -706,7 +682,6 @@ mod tests {
         }
     }
 
-    #[cfg(test)]
     mod tests_div {
         use datafusion::arrow::array::{Int32Array, Int64Array};
         use datafusion::arrow::datatypes::{Int32Type, Int64Type};

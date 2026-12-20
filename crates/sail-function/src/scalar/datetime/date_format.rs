@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrowPrimitiveType, AsArray, PrimitiveArray, StringBuilder, new_empty_array,
-    new_null_array,
+    Array, ArrayRef, ArrowPrimitiveType, AsArray, StringBuilder, new_empty_array, new_null_array,
 };
 use datafusion::arrow::datatypes::{
     DataType, Date32Type, Date64Type, Field, FieldRef, Time32MillisecondType, Time32SecondType,
@@ -16,28 +15,36 @@ use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, inte
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common::datetime::calendar::{MILLIS_PER_SECOND, NANOS_PER_SECOND};
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::utils::items::ItemTaker;
 
-use crate::scalar::datetime::convert_tz::unpack_if_encoded;
-use crate::scalar::datetime::utils::exec::{
-    StringColumnAccessor, StringMetadataCache, is_empty_or_any_all_null,
+use crate::scalar::datetime::utils::common::{
+    StringArgAccessor, is_empty_or_any_all_null, unpack_array_if_encoded,
 };
 use crate::scalar::datetime::utils::format::{DateTimeFormat, WideDateTimeFormatInput};
 
+/// Formats temporal values using Java `DateTimeFormatter` patterns (`spark_date_format`).
+///
+/// Dual-contract note:
+/// - SQL `date_format(...)` pre-casts `DATE` and `TIMESTAMP_NTZ` to `TIMESTAMP_LTZ` in `sail-plan`,
+///   so SQL calls enter the `Timestamp(_, Some(_))` or `Time32`/`Time64` arms.
+/// - `sail-data-source` write formatting passes `Date32`, `Date64`, and `Timestamp(_, None)`
+///   directly for zoneless `LocalDate` / `LocalDateTime` serialization.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct DateFormat {
     session_timezone: Arc<str>,
+    parsed_timezone: Option<SparkTimeZone>,
     nullable: bool,
     signature: Signature,
 }
 
 impl DateFormat {
     pub fn new(session_timezone: Arc<str>) -> Self {
+        let parsed_timezone = SparkTimeZone::parse(&session_timezone).ok();
         Self {
             session_timezone,
+            parsed_timezone,
             nullable: false,
             signature: Signature::variadic_any(Volatility::Immutable),
         }
@@ -106,8 +113,8 @@ impl ScalarUDFImpl for DateFormat {
         );
         let rows = if all_scalar { 1 } else { number_rows };
 
-        // Lazy D2: never compile format patterns or session timezones when data or format has
-        // zero non-null pairs.
+        // Lazy D2: never compile format patterns or resolve session timezones when data or format
+        // has zero non-null pairs.
         if is_empty_or_any_all_null(rows, &[&value_arg, &format_arg]) {
             return if all_scalar {
                 Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))
@@ -116,285 +123,133 @@ impl ScalarUDFImpl for DateFormat {
             };
         }
 
-        let val_dt = value_arg.data_type();
-        let leaf_dt = unwrap_dictionary_and_ree(&val_dt).clone();
-        let val_array = unpack_if_encoded(&value_arg.to_array(rows)?)?;
-        let fmt_acc = StringColumnAccessor::try_from_columnar(&format_arg, val_array.len())?;
+        let val_array = unpack_array_if_encoded(&value_arg.to_array(rows)?)?;
+        let fmt_acc = StringArgAccessor::try_from_columnar(&format_arg, val_array.len())?;
         if val_array.len() != fmt_acc.len() {
             return exec_err!(
                 "spark_date_format: timestamp and format arrays must have the same length"
             );
         }
-        let mut fmt_cache = StringMetadataCache::<DateTimeFormat>::new(&fmt_acc);
+
         let mut builder =
             StringBuilder::with_capacity(val_array.len(), val_array.len().saturating_mul(24));
         let raw_tz_id = self.session_timezone.as_ref();
+        let dt_fmt = DateTimeFormat::for_formatting_cached;
+        let time_fmt = DateTimeFormat::for_time_formatting_cached;
 
-        match &leaf_dt {
-            DataType::Date32 => {
-                let arr = val_array
-                    .as_primitive_opt::<Date32Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Date32Array"))?;
-                format_primitive_rows(
-                    arr,
-                    &fmt_acc,
-                    &mut fmt_cache,
-                    &mut builder,
-                    DateTimeFormat::for_formatting,
-                    WideDateTimeFormatInput::from_date32,
-                )?;
-            }
-            DataType::Date64 => {
-                let arr = val_array
-                    .as_primitive_opt::<Date64Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Date64Array"))?;
-                format_primitive_rows(
-                    arr,
-                    &fmt_acc,
-                    &mut fmt_cache,
-                    &mut builder,
-                    DateTimeFormat::for_formatting,
-                    WideDateTimeFormatInput::from_date64,
-                )?;
-            }
+        macro_rules! dispatch_ts {
+            ($unit:expr, |$t:ident, $u:ident| $body:expr) => {
+                match $unit {
+                    TimeUnit::Second => format_rows::<TimestampSecondType>(
+                        &val_array,
+                        &fmt_acc,
+                        &mut builder,
+                        dt_fmt,
+                        |$t| {
+                            let $u = TimeUnit::Second;
+                            $body
+                        },
+                    )?,
+                    TimeUnit::Millisecond => format_rows::<TimestampMillisecondType>(
+                        &val_array,
+                        &fmt_acc,
+                        &mut builder,
+                        dt_fmt,
+                        |$t| {
+                            let $u = TimeUnit::Millisecond;
+                            $body
+                        },
+                    )?,
+                    TimeUnit::Microsecond => format_rows::<TimestampMicrosecondType>(
+                        &val_array,
+                        &fmt_acc,
+                        &mut builder,
+                        dt_fmt,
+                        |$t| {
+                            let $u = TimeUnit::Microsecond;
+                            $body
+                        },
+                    )?,
+                    TimeUnit::Nanosecond => format_rows::<TimestampNanosecondType>(
+                        &val_array,
+                        &fmt_acc,
+                        &mut builder,
+                        dt_fmt,
+                        |$t| {
+                            let $u = TimeUnit::Nanosecond;
+                            $body
+                        },
+                    )?,
+                }
+            };
+        }
+
+        match val_array.data_type() {
+            DataType::Date32 => format_rows::<Date32Type>(
+                &val_array,
+                &fmt_acc,
+                &mut builder,
+                dt_fmt,
+                WideDateTimeFormatInput::from_date32,
+            )?,
+            DataType::Date64 => format_rows::<Date64Type>(
+                &val_array,
+                &fmt_acc,
+                &mut builder,
+                dt_fmt,
+                WideDateTimeFormatInput::from_date64,
+            )?,
             DataType::Timestamp(unit, Some(_)) => {
-                let zone =
-                    SparkTimeZone::parse(raw_tz_id).map_err(|e| exec_datafusion_err!("{e}"))?;
+                let zone = match self.parsed_timezone {
+                    Some(tz) => tz,
+                    None => {
+                        SparkTimeZone::parse(raw_tz_id).map_err(|e| exec_datafusion_err!("{e}"))?
+                    }
+                };
                 let mut cached_span: Option<UtcSpan> = None;
-                match unit {
-                    TimeUnit::Second => {
-                        let arr = val_array
-                            .as_primitive_opt::<TimestampSecondType>()
-                            .ok_or_else(|| exec_datafusion_err!("expected TimestampSecondArray"))?;
-                        format_primitive_rows(
-                            arr,
-                            &fmt_acc,
-                            &mut fmt_cache,
-                            &mut builder,
-                            DateTimeFormat::for_formatting,
-                            |ticks| {
-                                WideDateTimeFormatInput::from_utc_ticks_with_span(
-                                    ticks,
-                                    TimeUnit::Second,
-                                    zone,
-                                    raw_tz_id,
-                                    &mut cached_span,
-                                )
-                            },
-                        )?;
-                    }
-                    TimeUnit::Millisecond => {
-                        let arr = val_array
-                            .as_primitive_opt::<TimestampMillisecondType>()
-                            .ok_or_else(|| {
-                                exec_datafusion_err!("expected TimestampMillisecondArray")
-                            })?;
-                        format_primitive_rows(
-                            arr,
-                            &fmt_acc,
-                            &mut fmt_cache,
-                            &mut builder,
-                            DateTimeFormat::for_formatting,
-                            |ticks| {
-                                WideDateTimeFormatInput::from_utc_ticks_with_span(
-                                    ticks,
-                                    TimeUnit::Millisecond,
-                                    zone,
-                                    raw_tz_id,
-                                    &mut cached_span,
-                                )
-                            },
-                        )?;
-                    }
-                    TimeUnit::Microsecond => {
-                        let arr = val_array
-                            .as_primitive_opt::<TimestampMicrosecondType>()
-                            .ok_or_else(|| {
-                                exec_datafusion_err!("expected TimestampMicrosecondArray")
-                            })?;
-                        format_primitive_rows(
-                            arr,
-                            &fmt_acc,
-                            &mut fmt_cache,
-                            &mut builder,
-                            DateTimeFormat::for_formatting,
-                            |ticks| {
-                                WideDateTimeFormatInput::from_utc_ticks_with_span(
-                                    ticks,
-                                    TimeUnit::Microsecond,
-                                    zone,
-                                    raw_tz_id,
-                                    &mut cached_span,
-                                )
-                            },
-                        )?;
-                    }
-                    TimeUnit::Nanosecond => {
-                        let arr = val_array
-                            .as_primitive_opt::<TimestampNanosecondType>()
-                            .ok_or_else(|| {
-                                exec_datafusion_err!("expected TimestampNanosecondArray")
-                            })?;
-                        format_primitive_rows(
-                            arr,
-                            &fmt_acc,
-                            &mut fmt_cache,
-                            &mut builder,
-                            DateTimeFormat::for_formatting,
-                            |ticks| {
-                                WideDateTimeFormatInput::from_utc_ticks_with_span(
-                                    ticks,
-                                    TimeUnit::Nanosecond,
-                                    zone,
-                                    raw_tz_id,
-                                    &mut cached_span,
-                                )
-                            },
-                        )?;
-                    }
-                }
+                dispatch_ts!(*unit, |ticks, u| {
+                    WideDateTimeFormatInput::from_utc_ticks_with_span(
+                        ticks,
+                        u,
+                        zone,
+                        raw_tz_id,
+                        &mut cached_span,
+                    )
+                });
             }
-            DataType::Timestamp(unit, None) => match unit {
-                TimeUnit::Second => {
-                    let arr = val_array
-                        .as_primitive_opt::<TimestampSecondType>()
-                        .ok_or_else(|| exec_datafusion_err!("expected TimestampSecondArray"))?;
-                    format_primitive_rows(
-                        arr,
-                        &fmt_acc,
-                        &mut fmt_cache,
-                        &mut builder,
-                        DateTimeFormat::for_formatting,
-                        |ticks| WideDateTimeFormatInput::from_ntz_ticks(ticks, TimeUnit::Second),
-                    )?;
-                }
-                TimeUnit::Millisecond => {
-                    let arr = val_array
-                        .as_primitive_opt::<TimestampMillisecondType>()
-                        .ok_or_else(|| {
-                            exec_datafusion_err!("expected TimestampMillisecondArray")
-                        })?;
-                    format_primitive_rows(
-                        arr,
-                        &fmt_acc,
-                        &mut fmt_cache,
-                        &mut builder,
-                        DateTimeFormat::for_formatting,
-                        |ticks| {
-                            WideDateTimeFormatInput::from_ntz_ticks(ticks, TimeUnit::Millisecond)
-                        },
-                    )?;
-                }
-                TimeUnit::Microsecond => {
-                    let arr = val_array
-                        .as_primitive_opt::<TimestampMicrosecondType>()
-                        .ok_or_else(|| {
-                            exec_datafusion_err!("expected TimestampMicrosecondArray")
-                        })?;
-                    format_primitive_rows(
-                        arr,
-                        &fmt_acc,
-                        &mut fmt_cache,
-                        &mut builder,
-                        DateTimeFormat::for_formatting,
-                        |ticks| {
-                            WideDateTimeFormatInput::from_ntz_ticks(ticks, TimeUnit::Microsecond)
-                        },
-                    )?;
-                }
-                TimeUnit::Nanosecond => {
-                    let arr = val_array
-                        .as_primitive_opt::<TimestampNanosecondType>()
-                        .ok_or_else(|| exec_datafusion_err!("expected TimestampNanosecondArray"))?;
-                    format_primitive_rows(
-                        arr,
-                        &fmt_acc,
-                        &mut fmt_cache,
-                        &mut builder,
-                        DateTimeFormat::for_formatting,
-                        |ticks| {
-                            WideDateTimeFormatInput::from_ntz_ticks(ticks, TimeUnit::Nanosecond)
-                        },
-                    )?;
-                }
-            },
-            DataType::Time32(TimeUnit::Second) => {
-                let arr = val_array
-                    .as_primitive_opt::<Time32SecondType>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Time32SecondArray"))?;
-                format_primitive_rows(
-                    arr,
-                    &fmt_acc,
-                    &mut fmt_cache,
-                    &mut builder,
-                    DateTimeFormat::for_time_formatting,
-                    |secs| {
-                        let nanos = i64::from(secs).checked_mul(NANOS_PER_SECOND).ok_or_else(
-                            || {
-                                exec_datafusion_err!(
-                                    "spark_date_format: Time32(Second) value {secs} overflows nanoseconds"
-                                )
-                            },
-                        )?;
-                        WideDateTimeFormatInput::from_time_nanos(nanos)
-                    },
-                )?;
+            DataType::Timestamp(unit, None) => {
+                dispatch_ts!(*unit, |ticks, u| {
+                    WideDateTimeFormatInput::from_ntz_ticks(ticks, u)
+                });
             }
-            DataType::Time32(TimeUnit::Millisecond) => {
-                let arr = val_array
-                    .as_primitive_opt::<Time32MillisecondType>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Time32MillisecondArray"))?;
-                format_primitive_rows(
-                    arr,
-                    &fmt_acc,
-                    &mut fmt_cache,
-                    &mut builder,
-                    DateTimeFormat::for_time_formatting,
-                    |millis| {
-                        let nanos = i64::from(millis)
-                            .checked_mul(NANOS_PER_SECOND / MILLIS_PER_SECOND)
-                            .ok_or_else(|| {
-                                exec_datafusion_err!(
-                                    "spark_date_format: Time32(Millisecond) value {millis} overflows nanoseconds"
-                                )
-                            })?;
-                        WideDateTimeFormatInput::from_time_nanos(nanos)
-                    },
-                )?;
-            }
-            DataType::Time64(TimeUnit::Microsecond) => {
-                let arr = val_array
-                    .as_primitive_opt::<Time64MicrosecondType>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Time64MicrosecondArray"))?;
-                format_primitive_rows(
-                    arr,
-                    &fmt_acc,
-                    &mut fmt_cache,
-                    &mut builder,
-                    DateTimeFormat::for_time_formatting,
-                    |micros| {
-                        let nanos = micros.checked_mul(1_000).ok_or_else(|| {
-                            exec_datafusion_err!(
-                                "spark_date_format: Time64(Microsecond) value {micros} overflows nanoseconds"
-                            )
-                        })?;
-                        WideDateTimeFormatInput::from_time_nanos(nanos)
-                    },
-                )?;
-            }
-            DataType::Time64(TimeUnit::Nanosecond) => {
-                let arr = val_array
-                    .as_primitive_opt::<Time64NanosecondType>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Time64NanosecondArray"))?;
-                format_primitive_rows(
-                    arr,
-                    &fmt_acc,
-                    &mut fmt_cache,
-                    &mut builder,
-                    DateTimeFormat::for_time_formatting,
-                    WideDateTimeFormatInput::from_time_nanos,
-                )?;
-            }
+            DataType::Time32(TimeUnit::Second) => format_rows::<Time32SecondType>(
+                &val_array,
+                &fmt_acc,
+                &mut builder,
+                time_fmt,
+                |v| WideDateTimeFormatInput::from_time_ticks(i64::from(v), TimeUnit::Second),
+            )?,
+            DataType::Time32(TimeUnit::Millisecond) => format_rows::<Time32MillisecondType>(
+                &val_array,
+                &fmt_acc,
+                &mut builder,
+                time_fmt,
+                |v| WideDateTimeFormatInput::from_time_ticks(i64::from(v), TimeUnit::Millisecond),
+            )?,
+            DataType::Time64(TimeUnit::Microsecond) => format_rows::<Time64MicrosecondType>(
+                &val_array,
+                &fmt_acc,
+                &mut builder,
+                time_fmt,
+                |v| WideDateTimeFormatInput::from_time_ticks(v, TimeUnit::Microsecond),
+            )?,
+            DataType::Time64(TimeUnit::Nanosecond) => format_rows::<Time64NanosecondType>(
+                &val_array,
+                &fmt_acc,
+                &mut builder,
+                time_fmt,
+                |v| WideDateTimeFormatInput::from_time_ticks(v, TimeUnit::Nanosecond),
+            )?,
             other => {
                 return exec_err!(
                     "spark_date_format: expected date, timestamp, or time input, got {other}"
@@ -411,29 +266,53 @@ impl ScalarUDFImpl for DateFormat {
     }
 }
 
-fn format_primitive_rows<'a, 'z, T>(
-    arr: &PrimitiveArray<T>,
-    fmt_acc: &StringColumnAccessor<'a>,
-    fmt_cache: &mut StringMetadataCache<'a, DateTimeFormat>,
+fn format_rows<'a, 'z, T: ArrowPrimitiveType>(
+    array: &ArrayRef,
+    fmt_acc: &'a StringArgAccessor,
     builder: &mut StringBuilder,
-    mut compile_fn: impl FnMut(&'a str) -> Result<DateTimeFormat>,
+    compile_fn: fn(&str) -> Result<Arc<DateTimeFormat>>,
     mut build_input: impl FnMut(T::Native) -> Result<WideDateTimeFormatInput<'z>>,
-) -> Result<()>
-where
-    T: ArrowPrimitiveType,
-{
+) -> Result<()> {
+    let arr = array
+        .as_primitive_opt::<T>()
+        .ok_or_else(|| exec_datafusion_err!("expected {} array", T::DATA_TYPE))?;
+
+    if let StringArgAccessor::Scalar { value, .. } = fmt_acc {
+        let Some(pattern) = value else {
+            for _ in 0..arr.len() {
+                builder.append_null();
+            }
+            return Ok(());
+        };
+        let compiled_fmt = compile_fn(pattern)?;
+        for i in 0..arr.len() {
+            if arr.is_null(i) {
+                builder.append_null();
+                continue;
+            }
+            compiled_fmt.write_into(build_input(arr.value(i))?, builder)?;
+            builder.append_value("");
+        }
+        return Ok(());
+    }
+
+    let mut last: Option<(&'a str, Arc<DateTimeFormat>)> = None;
     for i in 0..arr.len() {
-        if arr.is_null(i) || fmt_acc.is_null_at(i) {
+        if arr.is_null(i) {
             builder.append_null();
             continue;
         }
-        let Some(compiled_fmt) = fmt_cache.get_or_try_parse(fmt_acc, i, &mut compile_fn)? else {
+        let Some(pattern) = fmt_acc.value_at(i) else {
             builder.append_null();
             continue;
         };
-        let input = build_input(arr.value(i))?;
-        compiled_fmt.write_into(input, builder)?;
-        builder.append_value("");
+        if !matches!(&last, Some((prev, _)) if prev.as_bytes() == pattern.as_bytes()) {
+            last = Some((pattern, compile_fn(pattern)?));
+        }
+        if let Some((_, compiled_fmt)) = &last {
+            compiled_fmt.write_into(build_input(arr.value(i))?, builder)?;
+            builder.append_value("");
+        }
     }
     Ok(())
 }

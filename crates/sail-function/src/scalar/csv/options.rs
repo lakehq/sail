@@ -2,13 +2,11 @@
 
 use std::ops::Range;
 
-use datafusion::arrow::array::{Array, MapArray};
+use datafusion::arrow::array::{Array, MapArray, StringArray};
 use datafusion::error::Result;
 use datafusion_common::{exec_datafusion_err, exec_err};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::{SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
-
-use crate::scalar::datetime::utils::exec::StringColumnAccessor;
 
 /// Which CSV expression function is reading the options.
 ///
@@ -109,32 +107,23 @@ const VALID_CODECS: [&str; 7] = [
 /// argument to one value per row, so the flattened entries repeat that map once per row. Only the
 /// first row is read: the rest are copies, and walking them would validate the same option once
 /// per row of the batch.
-fn first_row_entries<'a>(
-    map: &'a MapArray,
-) -> Option<(
-    StringColumnAccessor<'a>,
-    Option<StringColumnAccessor<'a>>,
-    Range<usize>,
-)> {
+fn first_row_entries(map: &MapArray) -> Option<(&StringArray, &StringArray, Range<usize>)> {
     if map.is_empty() || map.is_null(0) {
         return None;
     }
-    let entries_struct = map.entries();
-    let keys_col = entries_struct
-        .column_by_name(SAIL_MAP_KEY_FIELD_NAME)
-        .or_else(|| entries_struct.columns().first())?;
-    let values_col = entries_struct
-        .column_by_name(SAIL_MAP_VALUE_FIELD_NAME)
-        .or_else(|| entries_struct.columns().get(1))?;
-    let keys = StringColumnAccessor::try_from_array(keys_col.as_ref()).ok()?;
-    let values = if values_col.data_type().is_null() {
-        None
-    } else {
-        Some(StringColumnAccessor::try_from_array(values_col.as_ref()).ok()?)
-    };
+    let keys = map
+        .entries()
+        .column_by_name(SAIL_MAP_KEY_FIELD_NAME)?
+        .as_any()
+        .downcast_ref::<StringArray>()?;
+    let values = map
+        .entries()
+        .column_by_name(SAIL_MAP_VALUE_FIELD_NAME)?
+        .as_any()
+        .downcast_ref::<StringArray>()?;
     let offsets = map.value_offsets();
-    let start = usize::try_from(*offsets.first()?).ok()?;
-    let end = usize::try_from(*offsets.get(1)?).ok()?;
+    let start = *offsets.first()? as usize;
+    let end = *offsets.get(1)? as usize;
     Some((keys, values, start..end))
 }
 
@@ -145,14 +134,15 @@ fn first_row_entries<'a>(
 /// value yields `None` rather than an empty string.
 pub(super) fn find_option<'a>(map: &'a MapArray, key: &str) -> Option<&'a str> {
     let (keys, values, entries) = first_row_entries(map)?;
-    entries
-        .rev()
-        .find_map(|idx| match keys.value_at(idx) {
-            Some(entry_key) if entry_key.eq_ignore_ascii_case(key) => {
-                Some(values.as_ref().and_then(|v| v.value_at(idx)))
-            }
+    keys.iter()
+        .zip(values.iter())
+        .take(entries.end)
+        .skip(entries.start)
+        .filter_map(|(entry_key, entry_value)| match entry_key {
+            Some(entry_key) if entry_key.eq_ignore_ascii_case(key) => Some(entry_value),
             _ => None,
         })
+        .next_back()
         .flatten()
 }
 
@@ -181,9 +171,12 @@ pub(super) fn reject_null_entries(map: &MapArray, function: CsvFunction) -> Resu
     let Some((keys, values, entries)) = first_row_entries(map) else {
         return Ok(());
     };
-    for idx in entries {
-        let key = keys.value_at(idx);
-        let value = values.as_ref().and_then(|v| v.value_at(idx));
+    for (key, value) in keys
+        .iter()
+        .zip(values.iter())
+        .take(entries.end)
+        .skip(entries.start)
+    {
         if key.is_none() || value.is_none() {
             return exec_err!(
                 "Failed preparing of the function `{}` for call. Please, double check function's arguments.",

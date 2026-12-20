@@ -3,14 +3,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, PrimitiveBuilder};
-use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, IntervalUnit, IntervalYearMonthType,
-};
+use arrow::array::{Array, PrimitiveBuilder};
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, IntervalYearMonthType};
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
-    Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use sail_common::spec::{
     SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata, YearMonthIntervalField,
@@ -18,12 +15,12 @@ use sail_common::spec::{
 
 use crate::error::invalid_arg_count_exec_err;
 use crate::scalar::datetime::make_date::{
-    extract_int32_arg, finish_columnar, int32_arg_forces_nullable,
+    finish_columnar, int32_arg_forces_nullable, to_int32_col,
 };
 
 const MONTHS_PER_YEAR: i32 = 12;
 
-/// Sail-owned `make_ym_interval([years[, months]])` (`tag 135`).
+/// Sail-owned `make_ym_interval([years[, months]])`.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct MakeYmInterval {
     ansi_mode: bool,
@@ -40,10 +37,7 @@ impl MakeYmInterval {
     pub fn new() -> Self {
         Self {
             ansi_mode: true,
-            signature: Signature::one_of(
-                vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
-                Volatility::Immutable,
-            ),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 
@@ -70,6 +64,17 @@ impl ScalarUDFImpl for MakeYmInterval {
         internal_err!(
             "`return_type` should not be called; `return_field_from_args` is used instead"
         )
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        if arg_types.len() > 2 {
+            return Err(invalid_arg_count_exec_err(
+                "make_ym_interval",
+                (0, 2),
+                arg_types.len(),
+            ));
+        }
+        Ok(vec![DataType::Int32; arg_types.len()])
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
@@ -113,12 +118,10 @@ impl ScalarUDFImpl for MakeYmInterval {
                 args.len(),
             ));
         }
-
         if number_rows == 0 {
             let empty = PrimitiveBuilder::<IntervalYearMonthType>::with_capacity(0).finish();
             return Ok(ColumnarValue::Array(Arc::new(empty)));
         }
-
         if args.is_empty() {
             return Ok(ColumnarValue::Scalar(ScalarValue::IntervalYearMonth(Some(
                 0,
@@ -130,11 +133,11 @@ impl ScalarUDFImpl for MakeYmInterval {
 
         let years = args
             .first()
-            .map(|c| extract_int32_arg(c, self.ansi_mode, eval_rows))
+            .map(|c| to_int32_col(c, eval_rows, self.name()))
             .transpose()?;
         let months = args
             .get(1)
-            .map(|c| extract_int32_arg(c, self.ansi_mode, eval_rows))
+            .map(|c| to_int32_col(c, eval_rows, self.name()))
             .transpose()?;
 
         let mut builder = PrimitiveBuilder::<IntervalYearMonthType>::with_capacity(eval_rows);

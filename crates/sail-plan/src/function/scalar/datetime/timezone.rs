@@ -5,20 +5,25 @@ use std::sync::Arc;
 use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion_common::DFSchemaRef;
-use datafusion_expr::expr::Expr;
-use datafusion_expr::{ExprSchemable, ScalarUDF, cast, lit};
+use datafusion_expr::expr::{self, Expr};
+use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, lit};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
-use sail_function::scalar::datetime::convert_tz::ConvertTz;
+use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzLazy};
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::{
     cast_timestamp_ntz_to_ltz, session_wall_clock,
 };
 use sail_function::scalar::variant::variant_get::VariantGet;
+use sail_python_udf::udf::expr_contains_python_udf;
 
+use super::super::lambda::lambda_with_fresh_parameter;
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput};
+use crate::function::common::{
+    ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput,
+    expr_contains_spark_cast_to_variant,
+};
 
 fn current_timezone(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let session_tz = lit(input
@@ -136,7 +141,31 @@ fn convert_timezone(input: ScalarFunctionInput) -> PlanResult<Expr> {
         schema,
         input.function_context.plan_config.ansi_mode,
     )?;
-    Ok(ScalarUDF::from(ConvertTz::new()).call(vec![from_tz, to_tz, ts]))
+    let requires_scalar_evaluation =
+        [&from_tz, &to_tz, &ts]
+            .into_iter()
+            .try_fold(false, |found, argument| {
+                if found {
+                    PlanResult::Ok(true)
+                } else {
+                    Ok(expr_contains_python_udf(argument)?
+                        || expr_contains_spark_cast_to_variant(argument)?)
+                }
+            })?;
+    if requires_scalar_evaluation {
+        Ok(ScalarUDF::from(ConvertTz::new()).call(vec![from_tz, to_tz, ts]))
+    } else {
+        let arguments = [from_tz, to_tz, ts]
+            .into_iter()
+            .map(|argument| lambda_with_fresh_parameter(argument, "_convert_tz"))
+            .collect::<PlanResult<Vec<_>>>()?;
+        Ok(Expr::HigherOrderFunction(expr::HigherOrderFunction::new(
+            Arc::new(HigherOrderUDF::new_from_impl(ConvertTzLazy::new(
+                ConvertTz::new(),
+            ))),
+            arguments,
+        )))
+    }
 }
 
 fn utc_instant_timestamp_argument(

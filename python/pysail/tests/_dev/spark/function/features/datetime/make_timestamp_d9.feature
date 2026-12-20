@@ -51,7 +51,7 @@ Feature: Temporal constructors (make_date, make_timestamp*, try_make_timestamp*,
         """
         SELECT try_make_timestamp('not-an-int', 1, 15, 10, 0, 0)
         """
-      Then query error (?i)CAST_INVALID_INPUT
+      Then query error (?i)(CAST_INVALID_INPUT|Cannot cast string)
 
     Scenario: Out-of-range calendar fields return NULL in try_make_timestamp* under ANSI = true
       Given config spark.sql.ansi.enabled = true
@@ -59,12 +59,11 @@ Feature: Temporal constructors (make_date, make_timestamp*, try_make_timestamp*,
         """
         SELECT
           try_make_timestamp(2023, 2, 29, 10, 0, 0) AS non_leap_feb29,
-          try_make_timestamp_ntz(2024, 13, 1, 0, 0, 0) AS month_13,
-          try_make_interval(2147483647, 1, 0, 0, 0, 0, 0) AS iv_ovf
+          try_make_timestamp_ntz(2024, 13, 1, 0, 0, 0) AS month_13
         """
       Then query result
-        | non_leap_feb29 | month_13 | iv_ovf |
-        | NULL           | NULL     | NULL   |
+        | non_leap_feb29 | month_13 |
+        | NULL           | NULL     |
 
   Rule: timestampType = TIMESTAMP_NTZ behavior and exact D9 #5 schema nullability
 

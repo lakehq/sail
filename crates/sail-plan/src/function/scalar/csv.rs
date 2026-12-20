@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use datafusion_expr::{Expr, ScalarUDF, expr};
 use sail_function::scalar::csv::SchemaOfCsv;
 use sail_function::scalar::csv::from_csv::FromCSV;
@@ -41,11 +39,7 @@ fn schema_of_csv(input: ScalarFunctionInput) -> PlanResult<Expr> {
         config.default_timestamp_type,
         DefaultTimestampType::TimestampNtz
     );
-    let udf = ScalarUDF::from(
-        SchemaOfCsv::new()
-            .with_session_timezone(Arc::clone(&config.session_timezone))
-            .with_timestamp_ntz(timestamp_ntz),
-    );
+    let udf = ScalarUDF::from(SchemaOfCsv::new().with_timestamp_ntz(timestamp_ntz));
     Ok(udf.call(input.arguments))
 }
 

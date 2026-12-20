@@ -913,6 +913,7 @@ impl PlanResolver<'_> {
                     Some(Arc::clone(&self.config.session_timezone)),
                     tz.is_some(),
                     precision,
+                    is_try,
                 ))
                 .call(vec![expr]);
                 wrap_encoded_target(converted, &raw_to, &cast_to_type, is_try)

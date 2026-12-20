@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{
-    Array, ArrayRef, AsArray, Int64Builder, PrimitiveArray, new_empty_array, new_null_array,
-};
+use arrow::array::{Array, ArrayRef, AsArray, Int64Builder, PrimitiveArray, new_null_array};
 use arrow::datatypes::{
     DataType, Field, FieldRef, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
     Time64NanosecondType, TimeUnit,
@@ -15,29 +13,37 @@ use datafusion_common::{
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use sail_common::datetime::calendar::{NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SECOND};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
-use crate::scalar::datetime::date_trunc::unpack_if_encoded;
-use crate::scalar::datetime::utils::common::{invalid_time_unit_err, to_time64_array};
-use crate::scalar::datetime::utils::exec::{
-    StringColumnAccessor, StringMetadataCache, is_empty_or_any_all_null, scalar_string_value,
+use crate::scalar::datetime::utils::common::{
+    StrMemo, StringArgAccessor, invalid_time_unit_err, scalar_str_ref, short_circuit_empty_or_null,
+    strip_dict_and_ree, unpack_array_if_encoded,
 };
 
-/// Returns the divisor in nanoseconds for a `time_diff` unit string, or `None` if unsupported.
+/// Returns the divisor in nanoseconds for a `time_diff` unit string, matching Spark's
+/// `toUpperCase(Locale.ROOT)` Unicode case folding (e.g. Turkish dotless `'ı'`).
 #[inline]
 fn unit_divisor_nanos(unit: &str) -> Option<i64> {
-    if unit.eq_ignore_ascii_case("MICROSECOND") {
-        Some(1_000)
-    } else if unit.eq_ignore_ascii_case("MILLISECOND") {
-        Some(1_000_000)
-    } else if unit.eq_ignore_ascii_case("SECOND") {
-        Some(1_000_000_000)
-    } else if unit.eq_ignore_ascii_case("MINUTE") {
-        Some(60_000_000_000)
-    } else if unit.eq_ignore_ascii_case("HOUR") {
-        Some(3_600_000_000_000)
+    fn match_ascii(s: &str) -> Option<i64> {
+        if s.eq_ignore_ascii_case("MICROSECOND") {
+            Some(1_000)
+        } else if s.eq_ignore_ascii_case("MILLISECOND") {
+            Some(1_000_000)
+        } else if s.eq_ignore_ascii_case("SECOND") {
+            Some(1_000_000_000)
+        } else if s.eq_ignore_ascii_case("MINUTE") {
+            Some(60_000_000_000)
+        } else if s.eq_ignore_ascii_case("HOUR") {
+            Some(3_600_000_000_000)
+        } else {
+            None
+        }
+    }
+    if unit.is_ascii() {
+        match_ascii(unit)
     } else {
-        None
+        match_ascii(&unit.to_uppercase())
     }
 }
 
@@ -82,14 +88,24 @@ impl<'a> TimeNanosView<'a> {
     }
 
     #[inline]
-    fn nanos_at(&self, idx: usize) -> Option<i64> {
+    fn nanos_at(&self, idx: usize) -> Option<i128> {
         match self {
-            Self::Sec(a) => (!a.is_null(idx)).then(|| i64::from(a.value(idx)) * 1_000_000_000),
-            Self::Milli(a) => (!a.is_null(idx)).then(|| i64::from(a.value(idx)) * 1_000_000),
-            Self::Micro(a) => (!a.is_null(idx)).then(|| a.value(idx) * 1_000),
-            Self::Nano(a) => (!a.is_null(idx)).then(|| a.value(idx)),
+            Self::Sec(a) => (idx < a.len() && a.is_valid(idx))
+                .then(|| i128::from(a.value(idx)) * i128::from(NANOS_PER_SECOND)),
+            Self::Milli(a) => (idx < a.len() && a.is_valid(idx))
+                .then(|| i128::from(a.value(idx)) * i128::from(NANOS_PER_MILLI)),
+            Self::Micro(a) => (idx < a.len() && a.is_valid(idx))
+                .then(|| i128::from(a.value(idx)) * i128::from(NANOS_PER_MICRO)),
+            Self::Nano(a) => (idx < a.len() && a.is_valid(idx)).then(|| i128::from(a.value(idx))),
         }
     }
+}
+
+#[inline]
+fn checked_time_diff(start_nanos: i128, end_nanos: i128, divisor: i64) -> Result<i64> {
+    let diff = (end_nanos - start_nanos) / i128::from(divisor);
+    i64::try_from(diff)
+        .map_err(|_| exec_datafusion_err!("[DATETIME_OVERFLOW] `time_diff` result overflows Int64"))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -143,6 +159,10 @@ impl ScalarUDFImpl for TimeDiff {
             );
         };
 
+        if let Some(short) = short_circuit_empty_or_null(&args, number_rows, &DataType::Int64)? {
+            return Ok(short);
+        }
+
         let all_scalar = matches!(
             (unit_arg, start_arg, end_arg),
             (
@@ -151,60 +171,41 @@ impl ScalarUDFImpl for TimeDiff {
                 ColumnarValue::Scalar(_)
             )
         );
-        if is_empty_or_any_all_null(number_rows, &[unit_arg, start_arg, end_arg]) {
-            return if all_scalar {
-                Ok(ColumnarValue::Scalar(ScalarValue::Int64(None)))
-            } else if number_rows == 0 {
-                Ok(ColumnarValue::Array(new_empty_array(&DataType::Int64)))
-            } else {
-                Ok(ColumnarValue::Array(new_null_array(
-                    &DataType::Int64,
-                    number_rows,
-                )))
-            };
-        }
-
-        let start_is_scalar = matches!(start_arg, ColumnarValue::Scalar(_));
-        let end_is_scalar = matches!(end_arg, ColumnarValue::Scalar(_));
-        let start_rows = if start_is_scalar { 1 } else { number_rows };
-        let end_rows = if end_is_scalar { 1 } else { number_rows };
-        let start_arr: ArrayRef =
-            if start_arg.data_type() == DataType::Time64(TimeUnit::Microsecond) {
-                Arc::new(to_time64_array(
-                    start_arg,
-                    "start",
-                    "time_diff",
-                    start_rows,
-                )?)
-            } else {
-                unpack_if_encoded(&start_arg.to_array(start_rows)?)?
-            };
-        let end_arr: ArrayRef = if end_arg.data_type() == DataType::Time64(TimeUnit::Microsecond) {
-            Arc::new(to_time64_array(end_arg, "end", "time_diff", end_rows)?)
+        let start_rows = if matches!(start_arg, ColumnarValue::Scalar(_)) {
+            1
         } else {
-            unpack_if_encoded(&end_arg.to_array(end_rows)?)?
+            number_rows
         };
+        let end_rows = if matches!(end_arg, ColumnarValue::Scalar(_)) {
+            1
+        } else {
+            number_rows
+        };
+        let start_arr = unpack_array_if_encoded(&start_arg.to_array(start_rows)?)?;
+        let end_arr = unpack_array_if_encoded(&end_arg.to_array(end_rows)?)?;
         let starts = TimeNanosView::try_new(&start_arr)?;
         let ends = TimeNanosView::try_new(&end_arr)?;
         let rows = if all_scalar { 1 } else { number_rows };
+        let start_is_scalar = starts.len() == 1;
+        let end_is_scalar = ends.len() == 1;
 
         if let ColumnarValue::Scalar(unit_sv) = unit_arg {
-            let Some(unit_str) = scalar_string_value(unit_sv)? else {
-                return if all_scalar {
-                    Ok(ColumnarValue::Scalar(ScalarValue::Int64(None)))
+            let Some(unit_str) = scalar_str_ref(unit_sv)? else {
+                return Ok(if all_scalar {
+                    ColumnarValue::Scalar(ScalarValue::Int64(None))
                 } else {
-                    Ok(ColumnarValue::Array(new_null_array(&DataType::Int64, rows)))
-                };
+                    ColumnarValue::Array(new_null_array(&DataType::Int64, rows))
+                });
             };
             let Some(divisor) = unit_divisor_nanos(unit_str) else {
                 return invalid_time_unit_err("time_diff", unit_str);
             };
             let mut b = Int64Builder::with_capacity(rows);
             for i in 0..rows {
-                let s_idx = if starts.len() == 1 { 0 } else { i };
-                let e_idx = if ends.len() == 1 { 0 } else { i };
+                let s_idx = if start_is_scalar { 0 } else { i };
+                let e_idx = if end_is_scalar { 0 } else { i };
                 match (starts.nanos_at(s_idx), ends.nanos_at(e_idx)) {
-                    (Some(s), Some(e)) => b.append_value((e - s) / divisor),
+                    (Some(s), Some(e)) => b.append_value(checked_time_diff(s, e, divisor)?),
                     _ => b.append_null(),
                 }
             }
@@ -219,29 +220,26 @@ impl ScalarUDFImpl for TimeDiff {
             };
         }
 
-        let unit_acc = StringColumnAccessor::try_from_columnar(unit_arg, rows)?;
-        let mut unit_cache = StringMetadataCache::for_column(&unit_acc);
+        let unit_acc = StringArgAccessor::try_from_columnar(unit_arg, rows)?;
+        let mut unit_memo = StrMemo::<i64>::new();
         let mut b = Int64Builder::with_capacity(rows);
         for i in 0..rows {
-            let s_idx = if starts.len() == 1 { 0 } else { i };
-            let e_idx = if ends.len() == 1 { 0 } else { i };
+            let s_idx = if start_is_scalar { 0 } else { i };
+            let e_idx = if end_is_scalar { 0 } else { i };
             let (Some(s), Some(e)) = (starts.nanos_at(s_idx), ends.nanos_at(e_idx)) else {
                 b.append_null();
                 continue;
             };
-            let Some(&divisor) = unit_cache.get_or_try_parse(&unit_acc, i, |raw| {
-                unit_divisor_nanos(raw).ok_or_else(|| {
-                    match invalid_time_unit_err::<()>("time_diff", raw) {
-                        Err(err) => err,
-                        Ok(()) => exec_datafusion_err!("invalid unit in time_diff: {raw}"),
-                    }
-                })
-            })?
-            else {
+            let Some(raw) = unit_acc.value_at(i) else {
                 b.append_null();
                 continue;
             };
-            b.append_value((e - s) / divisor);
+            let divisor = *unit_memo.get_or_try_insert(raw, |u| {
+                unit_divisor_nanos(u)
+                    .map(Ok)
+                    .unwrap_or_else(|| invalid_time_unit_err("time_diff", u))
+            })?;
+            b.append_value(checked_time_diff(s, e, divisor)?);
         }
         Ok(ColumnarValue::Array(Arc::new(b.finish())))
     }
@@ -255,7 +253,7 @@ impl ScalarUDFImpl for TimeDiff {
         };
         let unit_coerced = match unwrap_dictionary_and_ree(unit_dt) {
             DataType::Null => DataType::Utf8,
-            dt if dt.is_string() => unit_dt.clone(),
+            dt if dt.is_string() => strip_dict_and_ree(unit_dt),
             _ => {
                 return plan_err!(
                     "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `time_diff` requires STRING type for parameter 1, got {unit_dt}"
@@ -265,7 +263,9 @@ impl ScalarUDFImpl for TimeDiff {
         let coerce_time = |dt: &DataType, pos: usize| -> Result<DataType> {
             match unwrap_dictionary_and_ree(dt) {
                 DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
-                | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => Ok(dt.clone()),
+                | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => {
+                    Ok(strip_dict_and_ree(dt))
+                }
                 DataType::Null | DataType::Timestamp(_, _) => {
                     Ok(DataType::Time64(TimeUnit::Microsecond))
                 }

@@ -10,6 +10,8 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion_common::arrow::array::{AsArray, PrimitiveArray};
 use datafusion_common::arrow::datatypes::IntervalMonthDayNanoType;
+use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
+use datafusion_common::types::logical_string;
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_err,
@@ -17,14 +19,11 @@ use datafusion_common::{
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use datafusion_expr_common::signature::{Coercion, TypeSignatureClass};
 use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_sql_analyzer::literal::interval::{IntervalValue, parse_interval_with_qualifier};
 use sail_sql_analyzer::parser::parse_interval;
-
-use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
-use crate::scalar::datetime::utils::exec::{StringColumnAccessor, scalar_string_value};
 
 macro_rules! define_interval_udf {
     ($udf:ident, $name:expr_2021, $return_type:expr_2021, $primitive_type:ty, $func:expr_2021, $scalar:expr_2021 $(,)?) => {
@@ -44,7 +43,12 @@ macro_rules! define_interval_udf {
         impl $udf {
             pub fn new(qualifier: Option<SparkIntervalMetadata>, safe: bool) -> Self {
                 Self {
-                    signature: Signature::user_defined(Volatility::Immutable),
+                    signature: Signature::coercible(
+                        vec![Coercion::new_exact(TypeSignatureClass::Native(
+                            logical_string(),
+                        ))],
+                        Volatility::Immutable,
+                    ),
                     qualifier,
                     safe,
                 }
@@ -74,25 +78,7 @@ macro_rules! define_interval_udf {
                 )
             }
 
-            fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-                let [arg] = arg_types else {
-                    return Err(invalid_arg_count_exec_err(
-                        self.name(),
-                        (1, 1),
-                        arg_types.len(),
-                    ));
-                };
-                match unwrap_dictionary_and_ree(arg) {
-                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-                        Ok(arg_types.to_vec())
-                    }
-                    DataType::Null => Ok(vec![DataType::Utf8]),
-                    other => Err(unsupported_data_type_exec_err(self.name(), "STRING", other)),
-                }
-            }
-
-            fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-                let _ = args;
+            fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
                 let mut field = Field::new(self.name(), $return_type, true);
                 if matches!(
                     field.data_type(),
@@ -124,14 +110,28 @@ macro_rules! define_interval_udf {
                 };
                 match arg {
                     ColumnarValue::Array(array) => {
-                        let accessor = StringColumnAccessor::try_new(array.as_ref())?;
-                        let array: PrimitiveArray<$primitive_type> = (0..accessor.len())
-                            .map(|i| parse(accessor.value_at(i)))
-                            .collect::<Result<_>>()?;
+                        let array: PrimitiveArray<$primitive_type> = match array.data_type() {
+                            DataType::Utf8 => as_string_array(&array)?
+                                .iter()
+                                .map(&parse)
+                                .collect::<Result<_>>()?,
+                            DataType::LargeUtf8 => as_large_string_array(&array)?
+                                .iter()
+                                .map(&parse)
+                                .collect::<Result<_>>()?,
+                            DataType::Utf8View => as_string_view_array(&array)?
+                                .iter()
+                                .map(&parse)
+                                .collect::<Result<_>>()?,
+                            _ => return exec_err!("expected string array for intervals"),
+                        };
                         Ok(ColumnarValue::Array(Arc::new(array)))
                     }
                     ColumnarValue::Scalar(scalar) => {
-                        let value = parse(scalar_string_value(&scalar)?)?;
+                        let value = match scalar.try_as_str() {
+                            Some(x) => parse(x)?,
+                            _ => return exec_err!("expected string scalar for intervals"),
+                        };
                         Ok(ColumnarValue::Scalar($scalar(value)))
                     }
                 }
@@ -163,7 +163,10 @@ impl Default for YearMonthIntervalMonths {
 impl YearMonthIntervalMonths {
     pub fn new() -> Self {
         Self {
-            signature: Signature::user_defined(Volatility::Immutable),
+            signature: Signature::exact(
+                vec![DataType::Interval(IntervalUnit::YearMonth)],
+                Volatility::Immutable,
+            ),
         }
     }
 }
@@ -183,31 +186,14 @@ impl ScalarUDFImpl for YearMonthIntervalMonths {
         )
     }
 
-    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        let [arg] = arg_types else {
-            return Err(invalid_arg_count_exec_err(
-                self.name(),
-                (1, 1),
-                arg_types.len(),
-            ));
-        };
-        match unwrap_dictionary_and_ree(arg) {
-            DataType::Interval(IntervalUnit::YearMonth) | DataType::Null => {
-                Ok(vec![DataType::Interval(IntervalUnit::YearMonth)])
-            }
-            other => Err(unsupported_data_type_exec_err(
-                self.name(),
-                "INTERVAL YEAR TO MONTH",
-                other,
-            )),
-        }
-    }
-
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let [field] = take_function_args(self.name(), args.arg_fields)?;
-        let nullable = field.is_nullable() || unpacked_values_nullable(field.data_type());
         // The numeric output must not retain interval qualifier metadata.
-        Ok(Arc::new(Field::new(self.name(), DataType::Int32, nullable)))
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Int32,
+            field.is_nullable(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -261,7 +247,10 @@ impl Default for DayTimeIntervalToCalendarInterval {
 impl DayTimeIntervalToCalendarInterval {
     pub fn new() -> Self {
         Self {
-            signature: Signature::user_defined(Volatility::Immutable),
+            signature: Signature::exact(
+                vec![DataType::Duration(TimeUnit::Microsecond)],
+                Volatility::Immutable,
+            ),
         }
     }
 }
@@ -281,34 +270,13 @@ impl ScalarUDFImpl for DayTimeIntervalToCalendarInterval {
         )
     }
 
-    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        let [arg] = arg_types else {
-            return Err(invalid_arg_count_exec_err(
-                self.name(),
-                (1, 1),
-                arg_types.len(),
-            ));
-        };
-        match unwrap_dictionary_and_ree(arg) {
-            DataType::Duration(TimeUnit::Microsecond) | DataType::Null => {
-                Ok(vec![DataType::Duration(TimeUnit::Microsecond)])
-            }
-            other => Err(unsupported_data_type_exec_err(
-                self.name(),
-                "INTERVAL DAY TO SECOND",
-                other,
-            )),
-        }
-    }
-
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let [field] = take_function_args(self.name(), args.arg_fields)?;
-        let nullable = field.is_nullable() || unpacked_values_nullable(field.data_type());
         // CalendarInterval is unqualified; do not retain `SAIL::spark::interval`.
         Ok(Arc::new(Field::new(
             self.name(),
             DataType::Interval(IntervalUnit::MonthDayNano),
-            nullable,
+            field.is_nullable(),
         )))
     }
 
@@ -415,21 +383,12 @@ fn day_time_interval_to_calendar_interval(microseconds: i64) -> Result<IntervalM
     const MICROSECONDS_PER_DAY: i64 = 24 * 60 * 60 * 1_000_000;
 
     let days = i32::try_from(microseconds / MICROSECONDS_PER_DAY).map_err(|_| {
-        exec_datafusion_err!(
-            "[INTERVAL_ARITHMETIC_OVERFLOW] microseconds overflow for calendar interval: {microseconds}"
-        )
+        exec_datafusion_err!("microseconds overflow for calendar interval: {microseconds}")
     })?;
-    let nanoseconds = (microseconds % MICROSECONDS_PER_DAY)
-        .checked_mul(1_000)
-        .ok_or_else(|| {
-            exec_datafusion_err!(
-                "[INTERVAL_ARITHMETIC_OVERFLOW] nanoseconds overflow for calendar interval: {microseconds}"
-            )
-        })?;
     Ok(IntervalMonthDayNano {
         months: 0,
         days,
-        nanoseconds,
+        nanoseconds: microseconds % MICROSECONDS_PER_DAY * 1_000,
     })
 }
 

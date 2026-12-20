@@ -3,16 +3,22 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, AsArray};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int32Type, Int64Type};
-use datafusion_common::utils::take_function_args;
+use datafusion::arrow::datatypes::IntervalUnit::{MonthDayNano, YearMonth};
+use datafusion::arrow::datatypes::{
+    DataType, Field, FieldRef, Int32Type, Int64Type, IntervalMonthDayNanoType,
+    IntervalYearMonthType,
+};
 use datafusion_common::{Result, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_types_exec_err};
-use crate::scalar::math::utils::try_op::{binary_op_scalar_or_array, try_binary_op_to_float64};
+use crate::scalar::math::utils::try_op::{
+    binary_op_scalar_or_array, try_binary_op_to_float64, try_div_interval_monthdaynano_i32,
+    try_div_interval_monthdaynano_i64, try_op_interval_monthdaynano_i32,
+    try_op_interval_yearmonth_i32,
+};
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct TryDiv {
@@ -49,20 +55,29 @@ impl ScalarUDFImpl for TryDiv {
     }
 
     /// Spark: `TryDivide` is `RuntimeReplaceable`; both replacement branches declare `true`.
+    /// numeric  <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/arithmetic.scala#L236>
+    /// fallback <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/TryEval.scala#L50>
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let [left_f, right_f] = take_function_args(self.name(), args.arg_fields)?;
-        let l = unwrap_dictionary_and_ree(left_f.data_type());
-        let r = unwrap_dictionary_and_ree(right_f.data_type());
-        let data_type = match (l, r) {
-            (DataType::Int32, DataType::Int32)
-            | (DataType::Int64, DataType::Int64)
-            | (DataType::Int32, DataType::Int64)
-            | (DataType::Int64, DataType::Int32) => DataType::Float64,
+        let arg_types = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect::<Vec<_>>();
+        let data_type = match arg_types.as_slice() {
+            [DataType::Int32, DataType::Int32]
+            | [DataType::Int64, DataType::Int64]
+            | [DataType::Int32, DataType::Int64]
+            | [DataType::Int64, DataType::Int32] => DataType::Float64,
+            [DataType::Interval(YearMonth), DataType::Int32] => DataType::Interval(YearMonth),
+            [DataType::Interval(MonthDayNano), DataType::Int32]
+            | [DataType::Interval(MonthDayNano), DataType::Int64] => {
+                DataType::Interval(MonthDayNano)
+            }
             _ => {
                 return Err(unsupported_data_types_exec_err(
                     "try_divide",
-                    "Int32 or Int64",
-                    &[left_f.data_type().clone(), right_f.data_type().clone()],
+                    "Int32, Int64 or Interval(YearMonth|MonthDayNano)",
+                    &arg_types,
                 ));
             }
         };
@@ -75,7 +90,7 @@ impl ScalarUDFImpl for TryDiv {
             return Err(invalid_arg_count_exec_err("try_divide", (2, 2), args.len()));
         };
 
-        let len = match (left, right) {
+        let len = match (&left, &right) {
             (ColumnarValue::Array(arr), _) => arr.len(),
             (_, ColumnarValue::Array(arr)) => arr.len(),
             (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_)) => 1,
@@ -99,7 +114,7 @@ impl ScalarUDFImpl for TryDiv {
                     if b == 0 {
                         None
                     } else {
-                        Some(f64::from(a) / f64::from(b))
+                        Some(a as f64 / b as f64)
                     }
                 });
                 binary_op_scalar_or_array(left, right, result)
@@ -114,20 +129,53 @@ impl ScalarUDFImpl for TryDiv {
                         Some(a as f64 / b as f64)
                     }
                 });
+
                 binary_op_scalar_or_array(left, right, result)
+            }
+            (DataType::Interval(YearMonth), DataType::Int32) => {
+                let l = left_arr.as_primitive::<IntervalYearMonthType>();
+                let r = right_arr.as_primitive::<Int32Type>();
+                let result = try_op_interval_yearmonth_i32(l, r, i32::checked_div);
+                binary_op_scalar_or_array(left, right, result)
+            }
+            (DataType::Int32, DataType::Interval(MonthDayNano)) => {
+                let l = left_arr.as_primitive::<Int32Type>();
+                let r = right_arr.as_primitive::<IntervalMonthDayNanoType>();
+                let result = try_op_interval_monthdaynano_i32(r, l, |a, b| a.checked_div(b as i64));
+
+                binary_op_scalar_or_array(left, right, result)
+            }
+            (DataType::Interval(MonthDayNano), DataType::Int32) => {
+                let l = left_arr.as_primitive::<IntervalMonthDayNanoType>();
+                let r = right_arr.as_primitive::<Int32Type>();
+                let out = try_div_interval_monthdaynano_i32(l, r)?;
+                binary_op_scalar_or_array(left, right, out)
+            }
+            (DataType::Interval(MonthDayNano), DataType::Int64) => {
+                let l = left_arr.as_primitive::<IntervalMonthDayNanoType>();
+                let r = right_arr.as_primitive::<Int64Type>();
+                let out = try_div_interval_monthdaynano_i64(l, r)?;
+                binary_op_scalar_or_array(left, right, out)
             }
             (l, r) => Err(unsupported_data_types_exec_err(
                 "try_divide",
-                "Int32 or Int64",
+                "Int32, Int64 or Interval(YearMonth) / Int32",
                 &[l.clone(), r.clone()],
             )),
         }
     }
 
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        let [left_in, right_in] = take_function_args("try_divide", types)?;
-        let left = unwrap_dictionary_and_ree(left_in);
-        let right = unwrap_dictionary_and_ree(right_in);
+        if types.len() != 2 {
+            return Err(invalid_arg_count_exec_err(
+                "try_divide",
+                (2, 2),
+                types.len(),
+            ));
+        }
+
+        let left = &types[0];
+        let right = &types[1];
 
         if *left == DataType::Null {
             return Ok(vec![right.clone(), right.clone()]);
@@ -135,6 +183,28 @@ impl ScalarUDFImpl for TryDiv {
             return Ok(vec![left.clone(), left.clone()]);
         }
 
+        if matches!(
+            (left, right),
+            (DataType::Interval(YearMonth), DataType::Int32)
+                | (DataType::Int32, DataType::Interval(YearMonth))
+        ) {
+            return Ok(vec![DataType::Interval(YearMonth), DataType::Int32]);
+        }
+
+        if matches!(
+            (left, right),
+            (DataType::Interval(MonthDayNano), DataType::Int32)
+                | (DataType::Int32, DataType::Interval(MonthDayNano))
+        ) {
+            return Ok(vec![DataType::Interval(MonthDayNano), DataType::Int32]);
+        }
+        if matches!(
+            (left, right),
+            (DataType::Interval(MonthDayNano), DataType::Int64)
+                | (DataType::Int64, DataType::Interval(MonthDayNano))
+        ) {
+            return Ok(vec![DataType::Interval(MonthDayNano), DataType::Int64]);
+        }
         if matches!(
             (left, right),
             (DataType::Int32, DataType::Int32)
@@ -151,7 +221,7 @@ impl ScalarUDFImpl for TryDiv {
 
         Err(unsupported_data_types_exec_err(
             "try_divide",
-            "Int32 or Int64",
+            "Int32, Int64 or Interval(YearMonth) / Int32",
             types,
         ))
     }

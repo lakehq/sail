@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod codec;
-mod codec_datetime;
 mod converter;
 mod decode;
 mod encode;

@@ -5,13 +5,13 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion_expr::expr::{Cast, Expr};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, try_cast};
+use datafusion_spark::function::datetime::make_dt_interval::SparkMakeDtInterval;
+use datafusion_spark::function::datetime::make_interval::SparkMakeInterval;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::make_date::MakeDate;
-use sail_function::scalar::datetime::make_dt_interval::SparkMakeDtInterval;
-use sail_function::scalar::datetime::make_interval::SparkMakeInterval;
 use sail_function::scalar::datetime::make_time::MakeTime;
 use sail_function::scalar::datetime::make_timestamp::MakeTimestamp;
 use sail_function::scalar::datetime::make_ym_interval::MakeYmInterval;
@@ -21,9 +21,9 @@ use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
     FunctionContextInput, ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput,
 };
+use crate::resolver::expression::cast::spark_trim_control_and_whitespace;
 
 const TIMESTAMP_SEC_PRECISION: u8 = 16;
-const INTERVAL_SECS_PRECISION: u8 = 18;
 
 /// Performs Spark's `ImplicitCastInputTypes` (`Cast.canANSIStoreAssign(inType, IntegerType)`)
 /// coercion to `Int32`, governed strictly by `ansi_mode` (never `is_try`).
@@ -58,14 +58,17 @@ pub(super) fn coerce_ansi_store_assign_int32(
             )))
         }
         leaf if leaf.is_string() => {
-            if ansi_mode {
-                Ok(expr)
+            let unwrapped = if dt != leaf {
+                cast(expr, leaf.clone())
             } else {
-                let unwrapped = if dt != leaf {
-                    cast(expr, leaf.clone())
-                } else {
-                    expr
-                };
+                expr
+            };
+            if ansi_mode {
+                Ok(cast(
+                    spark_trim_control_and_whitespace(unwrapped),
+                    DataType::Int32,
+                ))
+            } else {
                 Ok(ScalarUDF::from(CastStringToInt32::new()).call(vec![unwrapped]))
             }
         }
@@ -168,7 +171,19 @@ fn coerce_ansi_store_assign_decimal_sec(
                 Ok(try_cast(expr, target_dt))
             }
         }
-        leaf if leaf.is_string() => Ok(expr),
+        leaf if leaf.is_string() => {
+            let unwrapped = if dt != leaf {
+                cast(expr, leaf.clone())
+            } else {
+                expr
+            };
+            let trimmed = spark_trim_control_and_whitespace(unwrapped);
+            if ansi_mode {
+                Ok(cast(trimmed, target_dt))
+            } else {
+                Ok(try_cast(trimmed, target_dt))
+            }
+        }
         _ => Err(PlanError::invalid(format!(
             "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{func_name}` due to data type mismatch: parameter {param_idx} requires the \"DECIMAL({precision}, 6)\" type, however got \"{dt}\"."
         ))),
@@ -327,7 +342,7 @@ fn build_make_time(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let h = coerce_ansi_store_assign_int32(h, ctx, "make_time", 1)?;
     let m = coerce_ansi_store_assign_int32(m, ctx, "make_time", 2)?;
     let s = coerce_ansi_store_assign_decimal_sec(s, TIMESTAMP_SEC_PRECISION, ctx, "make_time", 3)?;
-    Ok(ScalarUDF::from(MakeTime::new()).call(vec![h, m, s]))
+    Ok(ScalarUDF::from(MakeTime::new(ctx.plan_config.ansi_mode)).call(vec![h, m, s]))
 }
 
 fn build_make_timestamp(input: ScalarFunctionInput, is_try: bool) -> PlanResult<Expr> {
@@ -447,76 +462,6 @@ fn build_make_timestamp_ntz(input: ScalarFunctionInput, is_try: bool) -> PlanRes
     }
 }
 
-fn build_make_interval(input: ScalarFunctionInput, is_try: bool) -> PlanResult<Expr> {
-    let ctx = &input.function_context;
-    let func_name = if is_try {
-        "try_make_interval"
-    } else {
-        "make_interval"
-    };
-    if input.arguments.len() > 7 {
-        return Err(PlanError::invalid(format!(
-            "`{func_name}` expects between 0 and 7 arguments, got {}",
-            input.arguments.len()
-        )));
-    }
-    let coerced = input
-        .arguments
-        .into_iter()
-        .enumerate()
-        .map(|(i, arg)| {
-            if i < 6 {
-                coerce_ansi_store_assign_int32(arg, ctx, func_name, i + 1)
-            } else {
-                coerce_ansi_store_assign_decimal_sec(
-                    arg,
-                    INTERVAL_SECS_PRECISION,
-                    ctx,
-                    func_name,
-                    7,
-                )
-            }
-        })
-        .collect::<PlanResult<Vec<_>>>()?;
-    Ok(ScalarUDF::from(SparkMakeInterval::from_parts(
-        ctx.plan_config.ansi_mode,
-        is_try,
-    ))
-    .call(coerced))
-}
-
-fn build_make_dt_interval(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let ctx = &input.function_context;
-    if input.arguments.len() > 4 {
-        return Err(PlanError::invalid(format!(
-            "`make_dt_interval` expects between 0 and 4 arguments, got {}",
-            input.arguments.len()
-        )));
-    }
-    let coerced = input
-        .arguments
-        .into_iter()
-        .enumerate()
-        .map(|(i, arg)| {
-            if i < 3 {
-                coerce_ansi_store_assign_int32(arg, ctx, "make_dt_interval", i + 1)
-            } else {
-                coerce_ansi_store_assign_decimal_sec(
-                    arg,
-                    INTERVAL_SECS_PRECISION,
-                    ctx,
-                    "make_dt_interval",
-                    4,
-                )
-            }
-        })
-        .collect::<PlanResult<Vec<_>>>()?;
-    Ok(
-        ScalarUDF::from(SparkMakeDtInterval::new().with_ansi_mode(ctx.plan_config.ansi_mode))
-            .call(coerced),
-    )
-}
-
 fn build_make_ym_interval(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let ctx = &input.function_context;
     if input.arguments.len() > 2 {
@@ -540,11 +485,8 @@ fn build_make_ym_interval(input: ScalarFunctionInput) -> PlanResult<Expr> {
 pub(super) fn list_functions() -> Vec<(&'static str, ScalarFunction)> {
     vec![
         ("make_date", F::custom(build_make_date)),
-        ("make_dt_interval", F::custom(build_make_dt_interval)),
-        (
-            "make_interval",
-            F::custom(|i| build_make_interval(i, false)),
-        ),
+        ("make_dt_interval", F::udf(SparkMakeDtInterval::new())),
+        ("make_interval", F::udf(SparkMakeInterval::new())),
         ("make_time", F::custom(build_make_time)),
         (
             "make_timestamp",
@@ -559,10 +501,7 @@ pub(super) fn list_functions() -> Vec<(&'static str, ScalarFunction)> {
             F::custom(|i| build_make_timestamp_ntz(i, false)),
         ),
         ("make_ym_interval", F::custom(build_make_ym_interval)),
-        (
-            "try_make_interval",
-            F::custom(|i| build_make_interval(i, true)),
-        ),
+        ("try_make_interval", F::udf(SparkMakeInterval::new())),
         (
             "try_make_timestamp",
             F::custom(|i| build_make_timestamp(i, true)),

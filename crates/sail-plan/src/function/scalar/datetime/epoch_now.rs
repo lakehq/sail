@@ -236,8 +236,7 @@ fn timestamp_seconds(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let dt = arg.get_type(input.function_context.schema)?;
     let raw = unwrap_dictionary_and_ree(&dt);
     if is_numeric_or_decimal(raw) || raw.is_null() {
-        let ansi_mode = input.function_context.plan_config.ansi_mode;
-        Ok(ScalarUDF::from(TimestampSeconds::new(ansi_mode)).call(vec![arg]))
+        Ok(ScalarUDF::from(TimestampSeconds::new()).call(vec![arg]))
     } else {
         Err(PlanError::invalid(format!(
             "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `timestamp_seconds` due to data type mismatch: The first parameter requires the \"NUMERIC\" type, however got \"{dt}\"."
@@ -283,8 +282,7 @@ fn time_from_seconds(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let dt = arg.get_type(input.function_context.schema)?;
     let raw = unwrap_dictionary_and_ree(&dt);
     if is_numeric_or_decimal(raw) || raw.is_null() {
-        let ansi_mode = input.function_context.plan_config.ansi_mode;
-        Ok(ScalarUDF::from(TimeFromSeconds::new(ansi_mode)).call(vec![arg]))
+        Ok(ScalarUDF::from(TimeFromSeconds::new()).call(vec![arg]))
     } else {
         Err(PlanError::invalid(format!(
             "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `time_from_seconds` due to data type mismatch: The first parameter requires the \"NUMERIC\" type, however got \"{dt}\"."
@@ -317,22 +315,20 @@ pub(super) fn list_functions() -> Vec<(&'static str, ScalarFunction)> {
         (
             "time_from_micros",
             F::custom(|input| {
-                let ansi = input.function_context.plan_config.ansi_mode;
                 integral_epoch_udf(
                     input,
                     "time_from_micros",
-                    ScalarUDF::from(TimeFromMicros::new(ansi)),
+                    ScalarUDF::from(TimeFromMicros::new()),
                 )
             }),
         ),
         (
             "time_from_millis",
             F::custom(|input| {
-                let ansi = input.function_context.plan_config.ansi_mode;
                 integral_epoch_udf(
                     input,
                     "time_from_millis",
-                    ScalarUDF::from(TimeFromMillis::new(ansi)),
+                    ScalarUDF::from(TimeFromMillis::new()),
                 )
             }),
         ),
@@ -380,11 +376,10 @@ pub(super) fn list_functions() -> Vec<(&'static str, ScalarFunction)> {
         (
             "timestamp_millis",
             F::custom(|input| {
-                let ansi = input.function_context.plan_config.ansi_mode;
                 integral_epoch_udf(
                     input,
                     "timestamp_millis",
-                    ScalarUDF::from(TimestampMillis::new(ansi)),
+                    ScalarUDF::from(TimestampMillis::new()),
                 )
             }),
         ),

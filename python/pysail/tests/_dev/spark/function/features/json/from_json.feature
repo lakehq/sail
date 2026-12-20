@@ -789,6 +789,7 @@ Feature: from_json function parses JSON strings into structured types
     # Spark's JSON schema type names for TIME always carry a precision (`time(6)`), so the
     # bare `time` name is not recognized and the string falls through to the DDL parser,
     # which fails with `[PARSE_SYNTAX_ERROR] Syntax error at or near '{'`.
+    # Sail accepts bare `time` as default `TIME(6)`.
     @sail-only
     Scenario: Parse struct with time field using Spark JSON schema
       When query
@@ -796,8 +797,8 @@ Feature: from_json function parses JSON strings into structured types
         SELECT from_json('{"t":"12:00:00"}', '{"type":"struct","fields":[{"name":"t","type":"time","nullable":true,"metadata":{}}]}') AS result
         """
       Then query result
-        | result |
-        | {NULL} |
+        | result     |
+        | {12:00:00} |
 
     @spark-4.1
     Scenario: Parse struct with time(0) field using Spark JSON schema

@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, Date32Builder, new_empty_array, new_null_array};
+use arrow::array::{
+    Array, ArrayRef, AsArray, Date32Array, Date32Builder, Date64Array, new_null_array,
+};
 use arrow::datatypes::{DataType, Date32Type, Date64Type, Field, FieldRef};
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
@@ -10,16 +12,16 @@ use datafusion_common::{
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use sail_common::datetime::calendar::{MILLIS_PER_DAY, iso_weekday_zero_monday};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use crate::error::invalid_arg_count_exec_err;
-use crate::scalar::datetime::date_trunc::unpack_if_encoded;
-use crate::scalar::datetime::utils::exec::{
-    StringColumnAccessor, StringMetadataCache, is_empty_or_any_all_null, scalar_string_value,
+use crate::scalar::datetime::utils::common::{
+    StrMemo, StringArgAccessor, scalar_str_ref, short_circuit_empty_or_null, strip_dict_and_ree,
+    unpack_array_if_encoded,
 };
 
-/// Spark-compatible `next_day` expression using pure `(days + 3).rem_euclid(7)` weekday math
-/// across the full `±5.88M`-year `Date32` / `Date64` range.
+/// Spark-compatible `next_day` expression across the full `±5.88M`-year `Date32` / `Date64` range.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct NextDay {
     signature: Signature,
@@ -42,6 +44,40 @@ impl NextDay {
 
     pub fn ansi_mode(&self) -> bool {
         self.ansi_mode
+    }
+}
+
+enum DateInput<'a> {
+    Null,
+    Date32(&'a Date32Array),
+    Date64(&'a Date64Array),
+}
+
+impl<'a> DateInput<'a> {
+    fn try_new(arr: &'a ArrayRef) -> Result<Self> {
+        match arr.data_type() {
+            DataType::Null => Ok(Self::Null),
+            DataType::Date32 => arr
+                .as_primitive_opt::<Date32Type>()
+                .map(Self::Date32)
+                .ok_or_else(|| exec_datafusion_err!("expected Date32 array")),
+            DataType::Date64 => arr
+                .as_primitive_opt::<Date64Type>()
+                .map(Self::Date64)
+                .ok_or_else(|| exec_datafusion_err!("expected Date64 array")),
+            other => exec_err!("Spark `next_day` function: first arg must be date, got {other:?}"),
+        }
+    }
+
+    #[inline]
+    fn days_at(&self, row: usize) -> Option<i64> {
+        match self {
+            Self::Null => None,
+            Self::Date32(a) => (row < a.len() && a.is_valid(row)).then(|| i64::from(a.value(row))),
+            Self::Date64(a) => {
+                (row < a.len() && a.is_valid(row)).then(|| a.value(row).div_euclid(MILLIS_PER_DAY))
+            }
+        }
     }
 }
 
@@ -73,60 +109,27 @@ impl ScalarUDFImpl for NextDay {
             return Err(invalid_arg_count_exec_err("next_day", (2, 2), args.len()));
         };
 
+        if let Some(short) = short_circuit_empty_or_null(&args, number_rows, &DataType::Date32)? {
+            return Ok(short);
+        }
+
         let both_scalar = matches!(
             (date_arg, dow_arg),
             (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
         );
-        if is_empty_or_any_all_null(number_rows, &[date_arg, dow_arg]) {
-            return if both_scalar {
-                Ok(ColumnarValue::Scalar(ScalarValue::Date32(None)))
-            } else if number_rows == 0 {
-                Ok(ColumnarValue::Array(new_empty_array(&DataType::Date32)))
-            } else {
-                Ok(ColumnarValue::Array(new_null_array(
-                    &DataType::Date32,
-                    number_rows,
-                )))
-            };
-        }
-
         let is_scalar_date = matches!(date_arg, ColumnarValue::Scalar(_));
         let date_rows = if is_scalar_date { 1 } else { number_rows };
-        let date_arr = unpack_if_encoded(&date_arg.to_array(date_rows)?)?;
+        let date_arr = unpack_array_if_encoded(&date_arg.to_array(date_rows)?)?;
+        let dates = DateInput::try_new(&date_arr)?;
         let rows = if both_scalar { 1 } else { number_rows };
 
-        let date_at = |idx: usize| -> Result<Option<i64>> {
-            let r = if is_scalar_date { 0 } else { idx };
-            match date_arr.data_type() {
-                DataType::Null => Ok(None),
-                DataType::Date32 => {
-                    let a = date_arr
-                        .as_primitive_opt::<Date32Type>()
-                        .ok_or_else(|| exec_datafusion_err!("expected Date32"))?;
-                    Ok((!a.is_null(r)).then(|| i64::from(a.value(r))))
-                }
-                DataType::Date64 => {
-                    let a = date_arr
-                        .as_primitive_opt::<Date64Type>()
-                        .ok_or_else(|| exec_datafusion_err!("expected Date64"))?;
-                    Ok((!a.is_null(r)).then(|| a.value(r).div_euclid(86_400_000)))
-                }
-                other => {
-                    exec_err!("Spark `next_day` function: first arg must be date, got {other:?}")
-                }
-            }
-        };
-
         if let ColumnarValue::Scalar(dow_sv) = dow_arg {
-            let Some(dow_str) = scalar_string_value(dow_sv)? else {
-                return if both_scalar {
-                    Ok(ColumnarValue::Scalar(ScalarValue::Date32(None)))
+            let Some(dow_str) = scalar_str_ref(dow_sv)? else {
+                return Ok(if both_scalar {
+                    ColumnarValue::Scalar(ScalarValue::Date32(None))
                 } else {
-                    Ok(ColumnarValue::Array(new_null_array(
-                        &DataType::Date32,
-                        rows,
-                    )))
-                };
+                    ColumnarValue::Array(new_null_array(&DataType::Date32, rows))
+                });
             };
             let Some(target_mon0) = parse_day_of_week_mon0(dow_str) else {
                 return if self.ansi_mode {
@@ -140,14 +143,20 @@ impl ScalarUDFImpl for NextDay {
                     )))
                 };
             };
-            let mut b = Date32Builder::with_capacity(rows);
-            for i in 0..rows {
-                match date_at(i)? {
-                    None => b.append_null(),
-                    Some(days) => b.append_value(spark_next_day_checked(days, target_mon0)?),
+            let built: ArrayRef = match dates {
+                DateInput::Null => new_null_array(&DataType::Date32, rows),
+                DateInput::Date32(a) => {
+                    let out: Date32Array =
+                        a.try_unary(|d| spark_next_day_checked(i64::from(d), target_mon0))?;
+                    Arc::new(out)
                 }
-            }
-            let built: ArrayRef = Arc::new(b.finish());
+                DateInput::Date64(a) => {
+                    let out: Date32Array = a.try_unary(|ms| {
+                        spark_next_day_checked(ms.div_euclid(MILLIS_PER_DAY), target_mon0)
+                    })?;
+                    Arc::new(out)
+                }
+            };
             return if both_scalar {
                 Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
                     built.as_ref(),
@@ -158,28 +167,27 @@ impl ScalarUDFImpl for NextDay {
             };
         }
 
-        let dow_acc = StringColumnAccessor::try_from_columnar(dow_arg, rows)?;
-        let mut dow_cache = StringMetadataCache::for_column(&dow_acc);
+        let dow_acc = StringArgAccessor::try_from_columnar(dow_arg, rows)?;
+        let mut dow_memo = StrMemo::<Option<u8>>::new();
         let ansi_mode = self.ansi_mode;
         let mut b = Date32Builder::with_capacity(rows);
         for i in 0..rows {
-            let Some(days) = date_at(i)? else {
+            let Some(days) = dates.days_at(if is_scalar_date { 0 } else { i }) else {
                 b.append_null();
                 continue;
             };
-            let Some(target_opt) = dow_cache.get_or_try_parse(&dow_acc, i, |raw| {
-                match parse_day_of_week_mon0(raw) {
+            let Some(raw) = dow_acc.value_at(i) else {
+                b.append_null();
+                continue;
+            };
+            let target_opt =
+                *dow_memo.get_or_try_insert(raw, |s| match parse_day_of_week_mon0(s) {
                     Some(w) => Ok(Some(w)),
-                    None if ansi_mode => illegal_day_of_week_err(raw),
+                    None if ansi_mode => illegal_day_of_week_err(s),
                     None => Ok(None),
-                }
-            })?
-            else {
-                b.append_null();
-                continue;
-            };
+                })?;
             match target_opt {
-                Some(target_mon0) => b.append_value(spark_next_day_checked(days, *target_mon0)?),
+                Some(target_mon0) => b.append_value(spark_next_day_checked(days, target_mon0)?),
                 None => b.append_null(),
             }
         }
@@ -195,7 +203,7 @@ impl ScalarUDFImpl for NextDay {
             ));
         };
         let date_coerced = match unwrap_dictionary_and_ree(date_dt) {
-            DataType::Date32 | DataType::Date64 => date_dt.clone(),
+            DataType::Date32 | DataType::Date64 => strip_dict_and_ree(date_dt),
             DataType::Null | DataType::Timestamp(_, _) => DataType::Date32,
             t if t.is_string() => DataType::Date32,
             _ => {
@@ -206,7 +214,7 @@ impl ScalarUDFImpl for NextDay {
         };
         let dow_coerced = match unwrap_dictionary_and_ree(dow_dt) {
             DataType::Null => DataType::Utf8,
-            t if t.is_string() => dow_dt.clone(),
+            t if t.is_string() => strip_dict_and_ree(dow_dt),
             _ => {
                 return plan_err!(
                     "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The second argument of the Spark `next_day` function must be a string, but got {dow_dt}"
@@ -269,13 +277,12 @@ fn parse_day_of_week_mon0(day_of_week: &str) -> Option<u8> {
 }
 
 fn illegal_day_of_week_err<T>(day_of_week: &str) -> Result<T> {
-    exec_err!("[INVALID_PARAMETER_VALUE] Illegal input for day of week: {day_of_week}")
+    exec_err!("[ILLEGAL_DAY_OF_WEEK] Illegal input for day of week: {day_of_week}.")
 }
 
 #[inline]
 fn spark_next_day_checked(days: i64, target_mon0: u8) -> Result<i32> {
-    // 1970-01-01 (`days = 0`) was Thursday (`3` in `0 = Mon .. 6 = Sun`).
-    let cur_mon0 = (days + 3).rem_euclid(7);
+    let cur_mon0 = i64::from(iso_weekday_zero_monday(days));
     let delta = (i64::from(target_mon0) - cur_mon0 - 1).rem_euclid(7) + 1;
     days.checked_add(delta)
         .and_then(|d| i32::try_from(d).ok())

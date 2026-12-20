@@ -22,6 +22,23 @@ pub fn simplify_expr(
     session.create_physical_expr(simplified, df_schema)
 }
 
+/// Simplifies a logical expression against `df_schema` using `session`'s options and
+/// execution clock so out-of-band Iceberg predicates fold constant casts and functions.
+pub(crate) fn simplify_logical_expr(
+    session: &dyn Session,
+    df_schema: Arc<DFSchema>,
+    expr: Expr,
+) -> Result<Expr> {
+    let context = SimplifyContextBuilder::default()
+        .with_schema(df_schema)
+        .with_config_options(Arc::new(session.config_options().clone()))
+        .with_query_execution_start_time(session.execution_props().query_execution_start_time)
+        .build();
+    ExprSimplifier::new(context)
+        .with_max_cycles(10)
+        .simplify(expr)
+}
+
 pub fn get_pushdown_filters(
     filter: &[&Expr],
     _partition_cols: &[String],

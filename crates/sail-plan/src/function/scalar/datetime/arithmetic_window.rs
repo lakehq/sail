@@ -321,7 +321,12 @@ fn timestampadd_with_name(input: ScalarFunctionInput, function_name: &str) -> Pl
         }
     };
 
-    Ok(ScalarUDF::from(TimestampAddInterval::new()).call(vec![
+    Ok(ScalarUDF::from(
+        TimestampAddInterval::new()
+            .with_ansi_mode(context.plan_config.ansi_mode)
+            .with_timezone(Some(Arc::clone(&context.plan_config.session_timezone))),
+    )
+    .call(vec![
         ts_expr,
         unit_expr,
         qty_expr,

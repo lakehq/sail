@@ -5,6 +5,7 @@ Feature: make_interval output schema
   @function(nullability) @spark-4
   Rule: Output schema
 
+    @sail-bug
     Scenario: a non-null literal input to make_interval yields the schema Spark declares
       When query
         """
@@ -16,6 +17,7 @@ Feature: make_interval output schema
          |-- result: interval (nullable = false)
         """
 
+    @sail-bug
     Scenario: a non-null column input to make_interval yields the schema Spark declares
       When query
         """

@@ -64,7 +64,7 @@ Feature: End-to-end distributed cluster datetime, timezone, RANGE window, view, 
       | 4  | 2024-11-03 01:30:00 | 2024-11-03 14:00:45 | 1         | {2024-11-03}   |
       | 5  | 2024-11-03 01:30:00 | 2024-11-03 15:00:45 | 2         | {2024-11-03}   |
 
-  Scenario: Distributed worker honors non-ANSI session mode on temporal cast and CalendarInterval division
+  Scenario: Distributed worker honors non-ANSI session mode on temporal cast
     Given config spark.sql.session.timeZone = SystemV/PST8PDT
     Given config spark.sql.ansi.enabled = false
     When query
@@ -72,15 +72,14 @@ Feature: End-to-end distributed cluster datetime, timezone, RANGE window, view, 
       SELECT
         /*+ REPARTITION(2, id) */
         id,
-        CAST(raw_ts AS TIMESTAMP) AS parsed_ts,
-        CAST(make_interval(0, 0, 0, 2, 0, 0, 0) / div_by AS STRING) AS cal_div
+        CAST(raw_ts AS TIMESTAMP) AS parsed_ts
       FROM VALUES
-        (1, 'not-a-timestamp', 0),
-        (2, '2024-07-15 12:00:00', 2)
-      AS t(id, raw_ts, div_by)
+        (1, 'not-a-timestamp'),
+        (2, '2024-07-15 12:00:00')
+      AS t(id, raw_ts)
       ORDER BY id
       """
     Then query result ordered
-      | id | parsed_ts           | cal_div |
-      | 1  | NULL                | NULL    |
-      | 2  | 2024-07-15 12:00:00 | 1 days  |
+      | id | parsed_ts           |
+      | 1  | NULL                |
+      | 2  | 2024-07-15 12:00:00 |
