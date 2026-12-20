@@ -13,7 +13,6 @@ use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::display::DefaultCatalogDisplay;
 use sail_common_datafusion::extension::SessionExtension;
 use sail_common_datafusion::session::plan::PlanService;
-use sail_common_datafusion::session::time_zone::set_spark_session_time_zone_and_ansi_mode;
 use sail_plan::catalog::SparkCatalogObjectDisplay;
 use sail_plan::formatter::SparkPlanFormatter;
 use sail_session::session_factory::{
@@ -41,11 +40,9 @@ pub struct FlightSessionMutator {
 impl ServerSessionMutator for FlightSessionMutator {
     fn mutate_config(
         &self,
-        mut config: SessionConfig,
+        config: SessionConfig,
         info: &ServerSessionInfo,
     ) -> Result<SessionConfig> {
-        let ansi = config.options().execution.enable_ansi_mode;
-        set_spark_session_time_zone_and_ansi_mode(config.options_mut(), "UTC", ansi)?;
         let plan_service = PlanService::new(
             Box::new(DefaultCatalogDisplay::<SparkCatalogObjectDisplay>::default()),
             Box::new(SparkPlanFormatter),

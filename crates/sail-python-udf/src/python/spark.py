@@ -5,30 +5,17 @@ from __future__ import annotations
 import ctypes
 import datetime
 import decimal
-import functools
 import itertools
-from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
-import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyspark
-from pyspark.serializers import CPickleSerializer
 from pyspark.sql.pandas.types import from_arrow_type
-from pyspark.sql.types import ArrayType, DataType, MapType, Row, StructField, StructType, TimestampType
-
-try:
-    from pyspark.util import PythonEvalType
-except ImportError:
-    from pyspark.rdd import PythonEvalType  # type: ignore[no-redef]
-
-# Populated in-process by `PySpark::module` in `crates/sail-python-udf/src/python/spark.rs`.
-utc_to_local_array: Callable[[pa.Array, str], pa.Array] = None  # type: ignore[assignment]
-local_to_utc_array: Callable[[pa.Array, str], pa.Array] = None  # type: ignore[assignment]
+from pyspark.sql.types import DataType, Row, StructField, StructType
 
 _PYARROW_HAS_VIEW_TYPES = all(hasattr(pa, x) for x in ("list_view", "large_list_view", "string_view", "binary_view"))
 
@@ -115,7 +102,7 @@ class Converter:
         raise NotImplementedError
 
 
-def _get_converter(t: pa.DataType, config=None) -> Converter:
+def _get_converter(t: pa.DataType) -> Converter:
     if pa.types.is_null(t):
         return NullConverter(t)
     if pa.types.is_boolean(t):
@@ -149,13 +136,13 @@ def _get_converter(t: pa.DataType, config=None) -> Converter:
     if _pyarrow_is_binary(t):
         return BinaryConverter(t)
     if isinstance(t, _PYARROW_LIST_TYPES):
-        return ArrayConverter(t, config)
+        return ArrayConverter(t)
     if isinstance(t, pa.MapType):
-        return MapConverter(t, config)
+        return MapConverter(t)
     if isinstance(t, pa.StructType):
         if _is_variant_struct_type(t):
             return VariantConverter(t)
-        return StructConverter(t, config)
+        return StructConverter(t)
     msg = f"unsupported data type: {t}"
     raise ValueError(msg)
 
@@ -343,9 +330,9 @@ class BinaryConverter(ScalarConverter):
 
 
 class ArrayConverter(Converter):
-    def __init__(self, data_type: _PyArrowListType, config=None):
+    def __init__(self, data_type: _PyArrowListType):
         super().__init__(data_type)
-        self._value_converter = _get_converter(data_type.value_type, config)
+        self._value_converter = _get_converter(data_type.value_type)
 
     def to_pyspark(self, array: pa.Array) -> Sequence[Any]:
         if not isinstance(array, _PYARROW_LIST_ARRAY_TYPES):
@@ -386,10 +373,10 @@ class ArrayConverter(Converter):
 
 
 class MapConverter(Converter):
-    def __init__(self, data_type: pa.MapType, config=None):
+    def __init__(self, data_type: pa.MapType):
         super().__init__(data_type)
-        self._key_converter = _get_converter(data_type.key_type, config)
-        self._value_converter = _get_converter(data_type.item_type, config)
+        self._key_converter = _get_converter(data_type.key_type)
+        self._value_converter = _get_converter(data_type.item_type)
 
     def to_pyspark(self, array: pa.Array) -> Sequence[Any]:
         if not isinstance(array, pa.MapArray):
@@ -491,13 +478,13 @@ class VariantConverter(Converter):
 
 
 class StructConverter(Converter):
-    def __init__(self, data_type: pa.StructType, config=None):
+    def __init__(self, data_type: pa.StructType):
         super().__init__(data_type)
         try:
             self._fields = data_type.fields
         except AttributeError:
             self._fields = [data_type.field(i) for i in range(data_type.num_fields)]
-        self._field_converters = [_get_converter(f.type, config) for f in self._fields]
+        self._field_converters = [_get_converter(f.type) for f in self._fields]
         self._spark_data_type = from_arrow_type(data_type)
 
     def to_pyspark(self, array: pa.Array) -> Sequence[Any]:
@@ -556,343 +543,33 @@ def _pandas_binary_type(data_type: pa.DataType) -> pa.DataType:
     return data_type
 
 
-def _arrow_type_has_ltz(data_type: pa.DataType) -> bool:
-    if pa.types.is_timestamp(data_type):
-        return data_type.tz is not None
-    if pa.types.is_struct(data_type):
-        return any(_arrow_type_has_ltz(field.type) for field in data_type)
-    if isinstance(data_type, _PYARROW_LIST_TYPES):
-        return _arrow_type_has_ltz(data_type.value_type)
-    if pa.types.is_map(data_type):
-        return _arrow_type_has_ltz(data_type.key_type) or _arrow_type_has_ltz(data_type.item_type)
-    if pa.types.is_dictionary(data_type):
-        return _arrow_type_has_ltz(data_type.value_type)
-    return False
-
-
-def _spark_type_has_ltz(data_type: DataType) -> bool:
-    if isinstance(data_type, TimestampType):
-        return True
-    if isinstance(data_type, ArrayType):
-        return _spark_type_has_ltz(data_type.elementType)
-    if isinstance(data_type, MapType):
-        return _spark_type_has_ltz(data_type.keyType) or _spark_type_has_ltz(data_type.valueType)
-    if isinstance(data_type, StructType):
-        return any(_spark_type_has_ltz(field.dataType) for field in data_type.fields)
-    return False
-
-
-_PANDAS_EVAL_TYPES = {
-    getattr(PythonEvalType, name)
-    for name in (
-        "SQL_SCALAR_PANDAS_UDF",
-        "SQL_GROUPED_MAP_PANDAS_UDF",
-        "SQL_GROUPED_AGG_PANDAS_UDF",
-        "SQL_WINDOW_AGG_PANDAS_UDF",
-        "SQL_SCALAR_PANDAS_ITER_UDF",
-        "SQL_MAP_PANDAS_ITER_UDF",
-        "SQL_COGROUPED_MAP_PANDAS_UDF",
-        "SQL_GROUPED_MAP_PANDAS_UDF_WITH_STATE",
-        "SQL_GROUPED_AGG_PANDAS_ITER_UDF",
-        "SQL_GROUPED_MAP_PANDAS_ITER_UDF",
-        "SQL_TRANSFORM_WITH_STATE_PANDAS_UDF",
-        "SQL_TRANSFORM_WITH_STATE_PANDAS_INIT_STATE_UDF",
-    )
-    if hasattr(PythonEvalType, name)
-}
-
-_ITER_OUTPUT_PANDAS_EVAL_TYPES = {
-    getattr(PythonEvalType, name)
-    for name in (
-        "SQL_SCALAR_PANDAS_ITER_UDF",
-        "SQL_MAP_PANDAS_ITER_UDF",
-        "SQL_GROUPED_MAP_PANDAS_UDF_WITH_STATE",
-        "SQL_GROUPED_MAP_PANDAS_ITER_UDF",
-        "SQL_TRANSFORM_WITH_STATE_PANDAS_UDF",
-        "SQL_TRANSFORM_WITH_STATE_PANDAS_INIT_STATE_UDF",
-    )
-    if hasattr(PythonEvalType, name)
-}
-
-
-def _convert_fallback_scalar(val: Any, spark_type: DataType, fallback_tz: str) -> Any:
-    if val is None or val is pd.NaT:
-        return val
-    if isinstance(val, np.datetime64) and np.isnat(val):
-        return val
-    if isinstance(spark_type, TimestampType):
-        if isinstance(val, datetime.datetime) and val.tzinfo is None:
-            arr = pa.array([val], type=pa.timestamp("us"))
-            utc_val = local_to_utc_array(arr, fallback_tz)[0].as_py()
-            return pd.Timestamp(utc_val) if isinstance(val, pd.Timestamp) else utc_val
-        if isinstance(val, np.datetime64):
-            arr = pa.array([val]).cast(pa.timestamp("us"))
-            return local_to_utc_array(arr, fallback_tz)[0].as_py()
-        if isinstance(val, str):
-            ts = pd.Timestamp(val)
-            if ts is not pd.NaT and ts.tzinfo is None:
-                arr = pa.array([ts.to_pydatetime()], type=pa.timestamp("us"))
-                return pd.Timestamp(local_to_utc_array(arr, fallback_tz)[0].as_py())
-        return val
-    if isinstance(spark_type, ArrayType):
-        if isinstance(val, np.ndarray):
-            if (
-                val.ndim == 1
-                and isinstance(spark_type.elementType, TimestampType)
-                and np.issubdtype(val.dtype, np.datetime64)
-            ):
-                arr = pa.array(val).cast(pa.timestamp("us"))
-                return local_to_utc_array(arr, fallback_tz).to_pylist()
-            return [_convert_fallback_scalar(x, spark_type.elementType, fallback_tz) for x in val.tolist()]
-        if isinstance(val, Iterable) and not isinstance(val, (str, bytes, bytearray, dict)):
-            items = [_convert_fallback_scalar(x, spark_type.elementType, fallback_tz) for x in val]
-            return tuple(items) if isinstance(val, tuple) else items
-        return val
-    if isinstance(spark_type, MapType) and isinstance(val, dict):
-        return {
-            _convert_fallback_scalar(k, spark_type.keyType, fallback_tz): _convert_fallback_scalar(
-                v, spark_type.valueType, fallback_tz
-            )
-            for k, v in val.items()
-        }
-    if isinstance(spark_type, StructType):
-        if isinstance(val, Row):
-            names = list(val.__fields__)
-            vals = [
-                _convert_fallback_scalar(val[i], spark_type[name].dataType, fallback_tz)
-                if name in spark_type.names
-                else val[i]
-                for i, name in enumerate(names)
-            ]
-            return Row(**dict(zip(names, vals, strict=True)))
-        if isinstance(val, dict):
-            return {
-                k: _convert_fallback_scalar(v, spark_type[k].dataType, fallback_tz) if k in spark_type.names else v
-                for k, v in val.items()
-            }
-        if isinstance(val, (tuple, list)):
-            items = [
-                _convert_fallback_scalar(v, spark_type.fields[i].dataType, fallback_tz)
-                if i < len(spark_type.fields)
-                else v
-                for i, v in enumerate(val)
-            ]
-            return tuple(items) if isinstance(val, tuple) else items
-    return val
-
-
-def _convert_fallback_series(series: pd.Series, spark_type: DataType, fallback_tz: str) -> pd.Series:
-    if isinstance(spark_type, TimestampType):
-        if isinstance(series.dtype, pd.DatetimeTZDtype):
-            return series
-        if pd.api.types.is_datetime64_dtype(series.dtype):
-            arr = pa.Array.from_pandas(series)
-            utc_arr = local_to_utc_array(arr, fallback_tz)
-            converted = utc_arr.to_pandas()
-            if isinstance(converted, pd.Series):
-                converted.index = series.index
-                converted.name = series.name
-                return converted
-            return pd.Series(converted, index=series.index, name=series.name)
-        if series.dtype == object:
-            return pd.Series(
-                [_convert_fallback_scalar(v, spark_type, fallback_tz) for v in series.tolist()],
-                index=series.index,
-                name=series.name,
-                dtype=object,
-            )
-        return series
-    if _spark_type_has_ltz(spark_type):
-        return pd.Series(
-            [_convert_fallback_scalar(v, spark_type, fallback_tz) for v in series.tolist()],
-            index=series.index,
-            name=series.name,
-        )
-    return series
-
-
-def _convert_fallback_dataframe(
-    df: pd.DataFrame,
-    spark_type: DataType,
-    fallback_tz: str,
-    *,
-    assign_by_name: bool,
-) -> pd.DataFrame:
-    if not isinstance(spark_type, StructType):
-        return df
-    out = None
-    use_names = assign_by_name and any(isinstance(c, str) and c in spark_type.names for c in df.columns)
-    for idx, col_key in enumerate(df.columns):
-        if use_names:
-            field_type = spark_type[col_key].dataType if col_key in spark_type.names else None
-        else:
-            field_type = spark_type.fields[idx].dataType if idx < len(spark_type.fields) else None
-        if field_type is not None and _spark_type_has_ltz(field_type):
-            if out is None:
-                out = df.copy(deep=False)
-            out.isetitem(idx, _convert_fallback_series(df.iloc[:, idx], field_type, fallback_tz))
-    return df if out is None else out
-
-
-def _convert_fallback_item(
-    val: Any,
-    spark_type: DataType,
-    fallback_tz: str,
-    *,
-    assign_by_name: bool,
-) -> Any:
-    if val is None or val is pd.NaT:
-        return val
-    if isinstance(val, np.datetime64) and np.isnat(val):
-        return val
-    if isinstance(val, pd.DataFrame):
-        return _convert_fallback_dataframe(val, spark_type, fallback_tz, assign_by_name=assign_by_name)
-    if isinstance(val, pd.Series):
-        return _convert_fallback_series(val, spark_type, fallback_tz)
-    return _convert_fallback_scalar(val, spark_type, fallback_tz)
-
-
-def _wrap_pandas_fallback_callable(
-    func: Callable[..., Any],
-    spark_return_type: DataType,
-    fallback_tz: str,
-    *,
-    assign_by_name: bool,
-    is_iter_output: bool,
-) -> Callable[..., Any]:
-    @functools.wraps(func)
-    def wrapped(*args: Any, **kwargs: Any) -> Any:
-        res = func(*args, **kwargs)
-        if res is None:
-            return None
-        if is_iter_output or hasattr(res, "__next__"):
-            return (
-                tuple(
-                    _convert_fallback_item(part, spark_return_type, fallback_tz, assign_by_name=assign_by_name)
-                    for part in item
-                )
-                if isinstance(item, tuple) and any(isinstance(part, (pd.Series, pd.DataFrame)) for part in item)
-                else _convert_fallback_item(item, spark_return_type, fallback_tz, assign_by_name=assign_by_name)
-                for item in res
-            )
-        return _convert_fallback_item(res, spark_return_type, fallback_tz, assign_by_name=assign_by_name)
-
-    return wrapped
-
-
-def _wrap_udtf_handler_class(handler_cls: type, spark_return_type: StructType, fallback_tz: str) -> type:
-    def _wrap_row_iter_method(method: Callable[..., Any]) -> Callable[..., Any]:
-        @functools.wraps(method)
-        def wrapped_method(self, *args: Any, **kwargs: Any) -> Any:
-            res = method(self, *args, **kwargs)
-            if res is None:
-                return None
-            return (_convert_fallback_scalar(row, spark_return_type, fallback_tz) for row in res)
-
-        return wrapped_method
-
-    namespace: dict[str, Any] = {}
-    if hasattr(handler_cls, "eval"):
-        namespace["eval"] = _wrap_row_iter_method(handler_cls.eval)
-    if hasattr(handler_cls, "terminate"):
-        namespace["terminate"] = _wrap_row_iter_method(handler_cls.terminate)
-    wrapped_cls = type(handler_cls.__name__, (handler_cls,), namespace)
-    wrapped_cls.__qualname__ = handler_cls.__qualname__
-    wrapped_cls.__module__ = handler_cls.__module__
-    return wrapped_cls
-
-
-_PICKLED_UDF_PAIR_LEN = 2
-
-
-def _create_pickle_serializer(eval_type: int, config, udtf_return_type: pa.DataType | None = None):
-    fallback_tz = config.fallback_timezone if config is not None else None
-    if fallback_tz is None:
-        return CPickleSerializer()
-
-    is_legacy_udf = eval_type == getattr(PythonEvalType, "SQL_ARROW_BATCHED_UDF", -1) and (
-        config.python_udf_pandas_conversion_enabled or (3,) <= PYSPARK_VERSION < (4, 1)
-    )
-    is_legacy_udtf = eval_type == getattr(PythonEvalType, "SQL_ARROW_TABLE_UDF", -1) and (
-        config.python_udtf_pandas_conversion_enabled or (3,) <= PYSPARK_VERSION < (4, 1)
-    )
-    if eval_type not in _PANDAS_EVAL_TYPES and not is_legacy_udf and not is_legacy_udtf:
-        return CPickleSerializer()
-
-    udtf_spark_type = from_arrow_type(udtf_return_type) if udtf_return_type is not None else None
-    assign_by_name = bool(config.assign_columns_by_name)
-    is_iter_output = eval_type in _ITER_OUTPUT_PANDAS_EVAL_TYPES
-
-    class _FallbackTzPickleSerializer(CPickleSerializer):
-        def loads(self, obj, *args, **kwargs):
-            res = super().loads(obj, *args, **kwargs)
-            if (
-                isinstance(res, tuple)
-                and len(res) == _PICKLED_UDF_PAIR_LEN
-                and callable(res[0])
-                and isinstance(res[1], DataType)
-                and _spark_type_has_ltz(res[1])
-            ):
-                return (
-                    _wrap_pandas_fallback_callable(
-                        res[0],
-                        res[1],
-                        fallback_tz,
-                        assign_by_name=assign_by_name,
-                        is_iter_output=is_iter_output,
-                    ),
-                    res[1],
-                )
-            if (
-                is_legacy_udtf
-                and isinstance(res, type)
-                and isinstance(udtf_spark_type, StructType)
-                and _spark_type_has_ltz(udtf_spark_type)
-            ):
-                return _wrap_udtf_handler_class(res, udtf_spark_type, fallback_tz)
-            return res
-
-    return _FallbackTzPickleSerializer()
-
-
-def _pandas_arrow_array(column: pa.Array, config=None) -> pa.Array:
+def _pandas_arrow_array(column: pa.Array) -> pa.Array:
     data_type = _pandas_binary_type(column.type)
-    if data_type != column.type:
-        column = column.cast(data_type)
-    fallback_tz = config.fallback_timezone if config is not None else None
-    if fallback_tz is not None and _arrow_type_has_ltz(column.type):
-        column = utc_to_local_array(column, fallback_tz)
-    return column
+    return column.cast(data_type) if data_type != column.type else column
 
 
-def _pandas_record_batch(batch: pa.RecordBatch, config=None) -> pa.RecordBatch:
-    fallback_tz = config.fallback_timezone if config is not None else None
-    needs_binary = any(_pandas_binary_type(field.type) != field.type for field in batch.schema)
-    needs_tz = fallback_tz is not None and any(_arrow_type_has_ltz(field.type) for field in batch.schema)
-    if not needs_binary and not needs_tz:
-        return batch
-    columns = [_pandas_arrow_array(batch.column(i), config) for i in range(batch.num_columns)]
-    fields = [batch.schema.field(i).with_type(columns[i].type) for i in range(batch.num_columns)]
-    return pa.RecordBatch.from_arrays(
-        columns,
-        schema=pa.schema(fields, metadata=batch.schema.metadata),
+def _pandas_record_batch(batch: pa.RecordBatch) -> pa.RecordBatch:
+    schema = pa.schema(
+        [field.with_type(_pandas_binary_type(field.type)) for field in batch.schema],
+        metadata=batch.schema.metadata,
     )
+    return batch.cast(schema) if schema != batch.schema else batch
 
 
 if (3,) <= PYSPARK_VERSION < (4, 1):
 
-    def _arrow_column_to_pandas(column: pa.Array, serializer: ArrowStreamPandasUDFSerializer, config=None):
-        return serializer.arrow_to_pandas(_pandas_arrow_array(column, config))
+    def _arrow_column_to_pandas(column: pa.Array, serializer: ArrowStreamPandasUDFSerializer):
+        return serializer.arrow_to_pandas(_pandas_arrow_array(column))
 elif (4, 1) <= PYSPARK_VERSION < (4, 2):
 
-    def _arrow_column_to_pandas(column: pa.Array, serializer: ArrowStreamPandasUDFSerializer, config=None):
-        return serializer.arrow_to_pandas(_pandas_arrow_array(column, config), 0)
+    def _arrow_column_to_pandas(column: pa.Array, serializer: ArrowStreamPandasUDFSerializer):
+        return serializer.arrow_to_pandas(_pandas_arrow_array(column), 0)
 else:
 
-    def _arrow_column_to_pandas(column: pa.Array, serializer: ArrowStreamPandasUDFSerializer, config=None):
+    def _arrow_column_to_pandas(column: pa.Array, serializer: ArrowStreamPandasUDFSerializer):
         from pyspark.sql.conversion import ArrowBatchTransformer
 
-        column = _pandas_arrow_array(column, config)
+        column = _pandas_arrow_array(column)
         schema = StructType([StructField("_0", from_arrow_type(column.type), True)])
         batch = pa.RecordBatch.from_arrays([column], ["_0"])
         return ArrowBatchTransformer.to_pandas(
@@ -1050,25 +727,19 @@ def _arrow_array_to_output_type(data, data_type: pa.DataType) -> pa.Array:
 
 
 def _named_arrays_to_pandas(
-    data: Sequence[pa.Array], names: Sequence[str], serializer: ArrowStreamPandasUDFSerializer, config=None
+    data: Sequence[pa.Array], names: Sequence[str], serializer: ArrowStreamPandasUDFSerializer
 ) -> Sequence[pd.Series]:
-    inputs = [_arrow_column_to_pandas(x, serializer, config) for x in data]
+    inputs = [_arrow_column_to_pandas(x, serializer) for x in data]
     for x, name in zip(inputs, names, strict=True):
         x.name = name
     return inputs
 
 
 class PySparkBatchUdf:
-    def __init__(
-        self,
-        udf: Callable[..., Any],
-        input_types: Sequence[pa.DataType],
-        output_type: pa.DataType,
-        config=None,
-    ):
+    def __init__(self, udf: Callable[..., Any], input_types: Sequence[pa.DataType], output_type: pa.DataType):
         self._udf = udf
-        self._input_converters = [_get_converter(t, config) for t in input_types]
-        self._output_converter = _get_converter(output_type, config)
+        self._input_converters = [_get_converter(t) for t in input_types]
+        self._output_converter = _get_converter(output_type)
 
     def __call__(self, args: list[pa.Array], num_rows: int) -> pa.Array:
         if len(args) > 0:
@@ -1082,7 +753,6 @@ class PySparkBatchUdf:
 class PySparkArrowBatchUdf:
     def __init__(self, udf: Callable[..., Any], config):
         self._udf = udf
-        self._config = config
         self._use_legacy = config.python_udf_pandas_conversion_enabled or (3,) <= PYSPARK_VERSION < (4, 1)
         if self._use_legacy:
             self._serializer = None
@@ -1104,10 +774,7 @@ class PySparkArrowBatchUdf:
 
     def __call__(self, args: list[pa.Array], num_rows: int) -> pa.Array:
         if PYSPARK_VERSION >= (4, 2):
-            batch = _record_batch(args, num_rows=num_rows)
-            if self._use_legacy:
-                batch = _pandas_record_batch(batch, self._config)
-            return _output_column(self._udf(None, iter([batch])))
+            return _output_column(self._udf(None, iter([_record_batch(args, num_rows=num_rows)])))
         if self._use_legacy:
             return self._call_legacy(args, num_rows)
         return self._call_arrow(args, num_rows)
@@ -1116,7 +783,7 @@ class PySparkArrowBatchUdf:
         if len(args) == 0:
             inputs = tuple(pd.Series([pyspark._NoValue]).repeat(num_rows) for _ in range(1))  # noqa: SLF001
         else:
-            inputs = tuple(_arrow_column_to_pandas(a, self._serializer, self._config) for a in args)
+            inputs = tuple(_arrow_column_to_pandas(a, self._serializer) for a in args)
         [result] = list(self._udf(None, (inputs,)))
         output, output_type = result[0], result[1]
         return _pandas_to_arrow_array(output, output_type, self._serializer)
@@ -1154,18 +821,17 @@ def _call_scalar_pandas_udf(
     num_rows: int,
     serializer: ArrowStreamPandasUDFSerializer,
     max_records_per_batch: int,
-    config=None,
 ) -> pa.Array:
     batch_size = max(1, min(num_rows, max_records_per_batch)) if max_records_per_batch > 0 else max(num_rows, 1)
     if PYSPARK_VERSION >= (4, 3):
-        batch = _pandas_record_batch(_record_batch(args, num_rows=num_rows), config)
+        batch = _pandas_record_batch(_record_batch(args, num_rows=num_rows))
         return _output_column(
             udf(None, (batch.slice(start, batch_size) for start in range(0, max(num_rows, 1), batch_size)))
         )
 
     def batches():
         for start in range(0, max(num_rows, 1), batch_size):
-            yield tuple(_arrow_column_to_pandas(arg.slice(start, batch_size), serializer, config) for arg in args)
+            yield tuple(_arrow_column_to_pandas(arg.slice(start, batch_size), serializer) for arg in args)
 
     arrays = [_pandas_to_arrow_array(output, output_type, serializer) for output, output_type in udf(None, batches())]
     if len(arrays) == 1:
@@ -1180,7 +846,6 @@ class PySparkScalarPandasUdf:
         config,
     ):
         self._udf = udf
-        self._config = config
         self._max_records_per_batch = config.arrow_max_records_per_batch
         self._serializer = None
         if PYSPARK_VERSION < (4, 3):
@@ -1196,14 +861,7 @@ class PySparkScalarPandasUdf:
             )
 
     def __call__(self, args: list[pa.Array], num_rows: int) -> pa.Array:
-        return _call_scalar_pandas_udf(
-            self._udf,
-            args,
-            num_rows,
-            self._serializer,
-            self._max_records_per_batch,
-            self._config,
-        )
+        return _call_scalar_pandas_udf(self._udf, args, num_rows, self._serializer, self._max_records_per_batch)
 
 
 class PySparkScalarPandasIterUdf:
@@ -1217,7 +875,6 @@ class PySparkScalarPandasIterUdf:
     ):
         self._buffer = buffer
         self._udf = udf
-        self._config = config
         self._passthrough_columns = passthrough_columns
         self._output_name = output_name
         self._max_records_per_batch = config.arrow_max_records_per_batch
@@ -1245,12 +902,11 @@ class PySparkScalarPandasIterUdf:
                 for start in range(0, batch.num_rows, batch_size):
                     if PYSPARK_VERSION >= (4, 3):
                         yield _pandas_record_batch(
-                            batch.select(range(self._passthrough_columns, batch.num_columns)).slice(start, batch_size),
-                            self._config,
+                            batch.select(range(self._passthrough_columns, batch.num_columns)).slice(start, batch_size)
                         )
                     else:
                         yield tuple(
-                            _arrow_column_to_pandas(column.slice(start, batch_size), self._serializer, self._config)
+                            _arrow_column_to_pandas(column.slice(start, batch_size), self._serializer)
                             for column in batch.columns[self._passthrough_columns :]
                         )
 
@@ -1351,7 +1007,6 @@ class PySparkGroupAggUdf:
         config,
     ):
         self._udf = udf
-        self._config = config
         self._input_names = input_names
         self._serializer = None
         if PYSPARK_VERSION < (4, 3):
@@ -1368,13 +1023,13 @@ class PySparkGroupAggUdf:
 
     def __call__(self, args: list[pa.Array]) -> pa.Array:
         if PYSPARK_VERSION >= (4, 3):
-            batch = _pandas_record_batch(_record_batch(args, names=self._input_names), self._config)
+            batch = _pandas_record_batch(_record_batch(args, names=self._input_names))
             return _output_column(self._udf(None, iter([iter([batch])])))
         if PYSPARK_VERSION >= (4, 2):
-            inputs = _named_arrays_to_pandas(args, self._input_names, self._serializer, self._config)
+            inputs = _named_arrays_to_pandas(args, self._input_names, self._serializer)
             [(output, output_type)] = list(self._udf(None, ([inputs],)))
             return _pandas_to_arrow_array(output, output_type, self._serializer)
-        inputs = _named_arrays_to_pandas(args, self._input_names, self._serializer, self._config)
+        inputs = _named_arrays_to_pandas(args, self._input_names, self._serializer)
         [(output, output_type)] = list(self._udf(None, (inputs,)))
         return _pandas_to_arrow_array(output, output_type, self._serializer)
 
@@ -1421,7 +1076,6 @@ class PySparkGroupMapUdf:
         config,
     ):
         self._udf = udf
-        self._config = config
         self._input_names = input_names
         self.is_pandas = is_pandas
         self.is_iter = is_iter
@@ -1443,7 +1097,6 @@ class PySparkGroupMapUdf:
         if PYSPARK_VERSION >= (4, 2):
             batch = pa.RecordBatch.from_arrays(args, self._input_names)
             if self.is_pandas:
-                batch = _pandas_record_batch(batch, self._config)
                 if self.is_iter and PYSPARK_VERSION < (4, 3):
                     result = self._udf(None, iter([iter([batch])]))
                     arrays = [
@@ -1457,7 +1110,7 @@ class PySparkGroupMapUdf:
             return _output_column(self._udf(None, iter([iter([_wrap_struct(batch)])])))
         m = self._max_records_per_batch
         if self.is_pandas:
-            inputs = _named_arrays_to_pandas(args, self._input_names, self._serializer, self._config)
+            inputs = _named_arrays_to_pandas(args, self._input_names, self._serializer)
             if self.is_iter:
                 # For iter pandas (eval_type 216), split inputs into multiple batches
                 # of at most max_records_per_batch rows, providing them as an iterator.
@@ -1503,7 +1156,6 @@ class PySparkCoGroupMapUdf:
         config,
     ):
         self._udf = udf
-        self._config = config
         self._left_names = left_names
         self._right_names = right_names
         self.is_pandas = is_pandas
@@ -1523,8 +1175,8 @@ class PySparkCoGroupMapUdf:
     def __call__(self, left: list[pa.Array], right: list[pa.Array]) -> pa.Array:
         if PYSPARK_VERSION >= (4, 3):
             if self.is_pandas:
-                left = [_pandas_arrow_array(column, self._config) for column in left]
-                right = [_pandas_arrow_array(column, self._config) for column in right]
+                left = [_pandas_arrow_array(column) for column in left]
+                right = [_pandas_arrow_array(column) for column in right]
             inputs = (
                 [pa.RecordBatch.from_arrays(left, self._left_names)],
                 [pa.RecordBatch.from_arrays(right, self._right_names)],
@@ -1532,8 +1184,8 @@ class PySparkCoGroupMapUdf:
             return _output_column(self._udf(None, iter([inputs])))
         if self.is_pandas:
             inputs = [
-                _named_arrays_to_pandas(left, self._left_names, self._serializer, self._config),
-                _named_arrays_to_pandas(right, self._right_names, self._serializer, self._config),
+                _named_arrays_to_pandas(left, self._left_names, self._serializer),
+                _named_arrays_to_pandas(right, self._right_names, self._serializer),
             ]
             [[(output, output_type)]] = list(self._udf(None, (inputs,)))
             return _pandas_to_arrow_array(output, output_type, self._serializer)
@@ -1553,7 +1205,6 @@ class PySparkMapPandasIterUdf:
         config,
     ):
         self._udf = udf
-        self._config = config
         self._serializer = None
         if PYSPARK_VERSION < (4, 3):
             self._serializer = ArrowStreamPandasUDFSerializer(
@@ -1569,13 +1220,13 @@ class PySparkMapPandasIterUdf:
 
     def __call__(self, args: Iterator[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
         if PYSPARK_VERSION >= (4, 3):
-            inputs = (_wrap_struct(_pandas_record_batch(batch, self._config)) for batch in args)
+            inputs = (_wrap_struct(_pandas_record_batch(batch)) for batch in args)
             return (_flatten_struct(batch) for batch in self._udf(None, inputs))
         output = self._udf(None, ((self._convert_input(x),) for x in args))
         return (self._convert_output(x, t) for x, t in output)
 
     def _convert_input(self, batch: pa.RecordBatch) -> pd.DataFrame:
-        return _arrow_column_to_pandas(batch.to_struct_array(), self._serializer, self._config)
+        return _arrow_column_to_pandas(batch.to_struct_array(), self._serializer)
 
     def _convert_output(self, df: pd.DataFrame, data_type: pa.DataType) -> pa.RecordBatch:
         array = _pandas_to_arrow_array(df, data_type, self._serializer)
@@ -1610,10 +1261,9 @@ class PySparkTableUdf:
             msg = f"invalid batch size: {self._batch_size}"
             raise ValueError(msg)
         self._output_schema = output_schema
-        self._input_converters = [_get_converter(t, config) for t in input_types]
+        self._input_converters = [_get_converter(t) for t in input_types]
         self._output_converter = StructConverter(
-            pa.struct([output_schema.field(i) for i in range(len(output_schema.names))]),
-            config,
+            pa.struct([output_schema.field(i) for i in range(len(output_schema.names))])
         )
 
     def __call__(self, args: Iterator[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
@@ -1661,7 +1311,6 @@ class PySparkArrowTableUdf:
         config,
     ):
         self._udf = udf
-        self._config = config
         self._input_names = input_names
         self._passthrough_columns = passthrough_columns
         self._output_schema = output_schema
@@ -1713,16 +1362,13 @@ class PySparkArrowTableUdf:
             # lateral-join passthrough columns, so remove those before invoking
             # the worker and retain the original stream for result expansion.
             def strip_passthrough(batch: pa.RecordBatch) -> pa.RecordBatch:
-                stripped = _record_batch(
+                return _record_batch(
                     batch.columns[self._passthrough_columns :],
                     names=batch.schema.names[self._passthrough_columns :],
                     num_rows=batch.num_rows,
                 )
-                return _pandas_record_batch(stripped, self._config) if self._use_legacy else stripped
 
             batches_for_mapper = (strip_passthrough(batch) for batch in batches_for_mapper)
-        elif self._use_legacy:
-            batches_for_mapper = (_pandas_record_batch(batch, self._config) for batch in batches_for_mapper)
         outputs = self._udf(None, batches_for_mapper)
         # Extract passthrough values from raw arrow batches (no pandas)
         columns = (tuple(batch.column(i) for i in range(batch.num_columns)) for batch in batches_for_passthrough)
@@ -1766,13 +1412,10 @@ class PySparkArrowTableUdf:
                 array = self._serializer._create_struct_array(output, self._output_type)  # noqa: SLF001
             yield pa.RecordBatch.from_struct_array(array)
 
-    def _iter_input_legacy(
-        self, args: Iterator[pa.RecordBatch], *, apply_fallback_tz: bool
-    ) -> Iterator[tuple[pd.Series]]:
-        cfg = self._config if apply_fallback_tz else None
+    def _iter_input_legacy(self, args: Iterator[pa.RecordBatch]) -> Iterator[tuple[pd.Series]]:
         for batch in args:
             arrays = batch.to_struct_array().flatten()
-            columns = tuple(_arrow_column_to_pandas(x, self._serializer, cfg) for x in arrays)
+            columns = tuple(_arrow_column_to_pandas(x, self._serializer) for x in arrays)
             if len(columns) == 0 and PYSPARK_VERSION >= (4, 1):
                 # PySpark 4.1+ legacy mapper uses len(a[0]) for num_rows.
                 # Preserve the row count for 0-column batches (e.g. 0-arg UDTFs).
@@ -1781,11 +1424,10 @@ class PySparkArrowTableUdf:
                 yield columns
 
     def _iter_output_legacy(self, args: Iterator[pa.RecordBatch]) -> Iterator[pd.DataFrame]:
-        args1, args2, args3 = itertools.tee(args, 3)
-        if sum(1 for _ in args3) == 0:
+        args1, args2 = itertools.tee(args)
+        if sum(1 for _ in args2) == 0:
             return
-        batches1 = self._iter_input_legacy(args1, apply_fallback_tz=False)
-        batches2 = self._iter_input_legacy(args2, apply_fallback_tz=True)
+        (batches1, batches2) = itertools.tee(self._iter_input_legacy(args1))
         # PySpark 3.x/4.0 mapper receives sliced non-passthrough columns.
         # PySpark 4.1+ receives full tuples and selects columns via args_kwargs_offsets.
         inputs = (x[self._passthrough_columns :] for x in batches2) if (3,) <= PYSPARK_VERSION < (4, 1) else batches2
@@ -1824,7 +1466,7 @@ class PySparkArrowTableUdf:
                     yield ()
 
 
-def analyze_udtf(handler, arguments, config=None):
+def analyze_udtf(handler, arguments):
     """
     Call the Python UDTF's ``analyze`` static method to determine the return type.
 
@@ -1838,8 +1480,6 @@ def analyze_udtf(handler, arguments, config=None):
         - value_array: a single-element PyArrow array with the literal value, or None
         - kwarg_name: str or None, the keyword argument name if applicable
         - is_table: bool, whether the argument is a TABLE argument
-    config : PySparkUdfConfig, optional
-        The PySpark UDF configuration.
 
     Returns
     -------
@@ -1857,7 +1497,7 @@ def analyze_udtf(handler, arguments, config=None):
 
     for arrow_type, is_constant, value_array, kwarg_name, is_table in arguments:
         spark_type = from_arrow_type(arrow_type)
-        value = _get_converter(arrow_type, config).to_pyspark(value_array)[0] if value_array is not None else None
+        value = _get_converter(arrow_type).to_pyspark(value_array)[0] if value_array is not None else None
         arg = AnalyzeArgument(
             dataType=spark_type,
             value=value,

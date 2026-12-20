@@ -59,11 +59,7 @@ impl DataSource for RateDataSource {
         }
 
         let schema = match schema {
-            Some(schema) if !schema.fields.is_empty() => {
-                sail_common_datafusion::array::record_batch::normalize_schema_timestamps_to_utc(
-                    &schema,
-                )
-            }
+            Some(schema) if !schema.fields.is_empty() => schema,
             _ => Schema::new(vec![
                 Arc::new(Field::new(
                     "timestamp",

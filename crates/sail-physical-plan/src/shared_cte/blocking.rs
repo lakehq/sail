@@ -22,7 +22,6 @@ use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion_common::JoinType;
 
 use crate::shared_cte::SharedCteScanExec;
-use crate::window_range::SparkTimestampRangeWindowExec;
 
 /// Returns whether the plan holds its whole output before it returns any row of it, in
 /// memory that the plan itself takes, so that the rows that a shared CTE keeps for a
@@ -40,8 +39,6 @@ pub fn holds_output(plan: &Arc<dyn ExecutionPlan>) -> bool {
     } else if let Some(window) = plan.downcast_ref::<BoundedWindowAggExec>() {
         holds_window(plan, window.window_expr())
     } else if let Some(window) = plan.downcast_ref::<WindowAggExec>() {
-        holds_window(plan, window.window_expr())
-    } else if let Some(window) = plan.downcast_ref::<SparkTimestampRangeWindowExec>() {
         holds_window(plan, window.window_expr())
     } else if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
         holds_semi_join(join.join_type(), join.left(), join.right())

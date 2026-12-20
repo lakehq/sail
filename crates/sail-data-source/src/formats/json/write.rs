@@ -9,10 +9,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_datasource::file_format::FileFormat;
 
-use crate::listing::source::{
-    ListingSinkInput, TextTemporalWriteOptions, WriteFormat,
-    project_sink_with_text_temporal_options,
-};
+use crate::listing::source::{ListingSinkInput, WriteFormat};
 use crate::options::r#gen::JsonWriteOptions;
 
 #[derive(Debug, Clone)]
@@ -38,20 +35,13 @@ impl WriteFormat for JsonWriteFormat {
         } else {
             format.get_ext()
         };
-        project_sink_with_text_temporal_options(
-            ctx,
-            &mut input,
-            TextTemporalWriteOptions {
-                time_zone: self.options.time_zone.as_deref(),
-                date_format: self.options.date_format.as_deref(),
-                timestamp_format: self.options.timestamp_format.as_deref(),
-                timestamp_ntz_format: self.options.timestamp_ntz_format.as_deref(),
-                time_format: self.options.time_format.as_deref(),
-            },
-        )?;
         format
             .create_writer_physical_plan(input.input, ctx, input.sink, input.sort_order)
             .await
+    }
+
+    fn uses_text_session_timezone(&self) -> bool {
+        true
     }
 
     fn catalog_write_options(&self) -> Vec<(String, String)> {

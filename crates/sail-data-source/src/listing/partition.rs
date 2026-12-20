@@ -26,7 +26,7 @@ use sail_common::utils::hive_partition::{DEFAULT_PARTITION_NAME, unescape_path_n
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::OptionLayer;
 use sail_common_datafusion::session::config::SessionConfigService;
-use sail_common_datafusion::session::time_zone::{session_time_zone, spark_session_time_zone};
+use sail_common_datafusion::session::time_zone::session_time_zone;
 use sail_function::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::TimestampParser;
@@ -142,10 +142,9 @@ pub(super) fn resolve_base_path(
     let ntz =
         option("spark.sql.timestampType")?.is_some_and(|v| v.eq_ignore_ascii_case("TIMESTAMP_NTZ"));
     let explicit_time_zone = read_option(options, "timeZone");
-    let has_explicit_session_zone =
-        explicit_time_zone.is_some() || spark_session_time_zone(ctx.config_options()).is_some();
-    let session_zone = session_time_zone(ctx.config_options()).unwrap_or("UTC");
-    let timezone = explicit_time_zone.unwrap_or(session_zone);
+    let session_zone = session_time_zone(ctx.config_options());
+    let has_explicit_session_zone = explicit_time_zone.is_some() || session_zone.is_some();
+    let timezone = explicit_time_zone.or(session_zone).unwrap_or("UTC");
     SparkTimeZone::parse(timezone).map_err(|e| plan_datafusion_err!("{e}"))?;
     let timestamp_type =
         DataType::Timestamp(TimeUnit::Microsecond, (!ntz).then(|| Arc::from("UTC")));

@@ -19,8 +19,8 @@ use datafusion::datasource::file_format::file_compression_type::FileCompressionT
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
-    FileScanConfig, FileScanConfigBuilder, FileSink, FileSinkConfig, FileSource,
-    JsonSource as DataFusionJsonSource, ParquetSource,
+    FileScanConfig, FileScanConfigBuilder, FileSink, FileSinkConfig, FileSource, JsonSource,
+    ParquetSource,
 };
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::{DataSource, DataSourceExec};
@@ -42,16 +42,14 @@ use datafusion::functions_window::nth_value::{
 use datafusion::functions_window::rank::{dense_rank_udwf, percent_rank_udwf, rank_udwf};
 use datafusion::functions_window::row_number::{RowNumber, row_number_udwf};
 use datafusion::logical_expr::{
-    AggregateUDF, AggregateUDFImpl, ScalarUDF, ScalarUDFImpl, WindowUDF,
+    AggregateUDF, AggregateUDFImpl, ScalarUDF, ScalarUDFImpl, WindowFrame, WindowFrameBound,
+    WindowFrameUnits, WindowUDF,
 };
 use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use datafusion::physical_expr::equivalence::{EquivalenceClass, EquivalenceGroup};
 use datafusion::physical_expr::expressions::{Column, LambdaExpr, LambdaVariable};
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
-use datafusion::physical_expr::window::{
-    AggregateWindowExpr, PlainAggregateWindowExpr, SlidingAggregateWindowExpr, WindowExpr,
-};
 use datafusion::physical_expr::{
     AcrossPartitions, ConstExpr, EquivalenceProperties, LexOrdering, LexRequirement, Partitioning,
     PhysicalExpr, PhysicalSortExpr,
@@ -72,7 +70,6 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
 use datafusion::physical_plan::sorts::partial_sort::PartialSortExec;
 use datafusion::physical_plan::sorts::partitioned_topk::{PartitionedTopKExec, WindowFnKind};
-use datafusion::physical_plan::windows::WindowAggExec;
 use datafusion::physical_plan::work_table::WorkTableExec;
 use datafusion::physical_plan::{ExecutionPlan, PlanProperties};
 use datafusion_proto::generated::datafusion_common as gen_datafusion_common;
@@ -110,6 +107,7 @@ use datafusion_spark::function::url::url_encode::UrlEncode;
 use prost::Message;
 use sail_cache::scope::ScopedParquetFileReaderFactory;
 use sail_catalog_system::physical_plan::SystemTableExec;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::SparkIntervalMetadata;
 use sail_common_datafusion::array::record_batch::{read_record_batches, write_record_batches};
 use sail_common_datafusion::catalog::{
@@ -133,7 +131,6 @@ use sail_data_source::formats::avro::{AvroSink, AvroSource};
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
 use sail_data_source::formats::csv::CsvSource;
-use sail_data_source::formats::json::JsonSource;
 use sail_data_source::formats::noop::NoopSinkExec;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::formats::python::{
@@ -148,7 +145,6 @@ use sail_data_source::listing::commit::{FileWriteCommitExec, FileWriteOverwriteM
 use sail_data_source::listing::delete::FileDeleteExec;
 use sail_data_source::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use sail_data_source::listing::staged_commit::{StagedFileWriteCommitExec, StagedFileWriteExec};
-use sail_data_source::listing::union_udf::{UnionExtractByTypeId, UnionRebuild};
 use sail_data_source::options::r#gen::RateReadOptions;
 use sail_delta_lake::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
@@ -228,7 +224,6 @@ use sail_function::scalar::datetime::timestamp_cast::{
     ContainerTemporalCast, TimestampUnitDownscale, time_unit_from_proto_tag, time_unit_to_proto_tag,
 };
 use sail_function::scalar::datetime::timestamp_now::TimestampNow;
-use sail_function::scalar::datetime::timestamp_range_order::TimestampRangeOrder;
 use sail_function::scalar::datetime::unix_timestamp::UnixTimestamp;
 use sail_function::scalar::datetime::window_buckets::WindowBuckets;
 use sail_function::scalar::datetime::year::Year;
@@ -372,7 +367,9 @@ use sail_physical_plan::streaming::filter::StreamFilterExec;
 use sail_physical_plan::streaming::limit::StreamLimitExec;
 use sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec;
 use sail_physical_plan::tail::TailExec;
-use sail_physical_plan::window_range::SparkTimestampRangeWindowExec;
+use sail_physical_plan::window_range::{
+    SparkTemporalRangeUdwf, TemporalRangeConfig, TemporalRangeInner,
+};
 use sail_python_udf::config::PySparkUdfConfig;
 use sail_python_udf::udf::pyspark_batch_collector::PySparkBatchCollectorUDF;
 use sail_python_udf::udf::pyspark_cogroup_map_udf::PySparkCoGroupMapUDF;
@@ -2961,86 +2958,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 config.constraints = Constraints::default();
                 Ok(Arc::new(DataSourceExec::new(Arc::new(config))))
             }
-            NodeKind::SparkTimestampRangeWindow(r#gen::SparkTimestampRangeWindowExecNode {
-                window_plan,
-                can_repartition,
-                filters,
-            }) => {
-                let [input] = inputs else {
-                    return plan_err!(
-                        "SparkTimestampRangeWindowExec requires exactly one input, got {}",
-                        inputs.len()
-                    );
-                };
-                let carrier = try_decode_physical_plan_with_converter(
-                    ctx,
-                    self,
-                    proto_converter,
-                    &window_plan,
-                )?;
-                let window_agg = carrier.downcast_ref::<WindowAggExec>().ok_or_else(|| {
-                    plan_datafusion_err!(
-                        "SparkTimestampRangeWindowExecNode payload is not a WindowAggExec"
-                    )
-                })?;
-                if !filters.is_empty() && filters.len() != window_agg.window_expr().len() {
-                    return plan_err!(
-                        "SparkTimestampRangeWindowExec filter count {} does not match window expression count {}",
-                        filters.len(),
-                        window_agg.window_expr().len()
-                    );
-                }
-                let input_schema = input.schema();
-                let window_expr = window_agg
-                    .window_expr()
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, expr)| -> Result<Arc<dyn WindowExpr>> {
-                        let Some(filter_bytes) =
-                            filters.get(idx).and_then(|f| f.expr.as_deref())
-                        else {
-                            return Ok(Arc::clone(expr));
-                        };
-                        let filter_expr = try_decode_physical_expr_with_converter(
-                            ctx,
-                            self,
-                            proto_converter,
-                            filter_bytes,
-                            input_schema.as_ref(),
-                        )?;
-                        if let Some(plain) =
-                            expr.as_any().downcast_ref::<PlainAggregateWindowExpr>()
-                        {
-                            return Ok(Arc::new(PlainAggregateWindowExpr::new(
-                                Arc::new(plain.get_aggregate_expr().clone()),
-                                plain.partition_by(),
-                                plain.order_by(),
-                                Arc::clone(plain.get_window_frame()),
-                                Some(filter_expr),
-                            )));
-                        }
-                        if let Some(sliding) =
-                            expr.as_any().downcast_ref::<SlidingAggregateWindowExpr>()
-                        {
-                            return Ok(Arc::new(SlidingAggregateWindowExpr::new(
-                                Arc::new(sliding.get_aggregate_expr().clone()),
-                                sliding.partition_by(),
-                                sliding.order_by(),
-                                Arc::clone(sliding.get_window_frame()),
-                                Some(filter_expr),
-                            )));
-                        }
-                        plan_err!(
-                            "SparkTimestampRangeWindowExec received a FILTER predicate for a non-aggregate window expression"
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(Arc::new(SparkTimestampRangeWindowExec::try_new(
-                    window_expr,
-                    Arc::clone(input),
-                    can_repartition,
-                )?))
-            }
             _ => plan_err!("unsupported physical plan node: {node_kind:?}"),
         }
     }
@@ -3472,15 +3389,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         file_validators,
                         immutable_files,
                     })
-                } else if let Some(newline_delimited) = file_source
-                    .downcast_ref::<JsonSource>()
-                    .map(JsonSource::is_newline_delimited)
-                    .or_else(|| {
-                        file_source
-                            .downcast_ref::<DataFusionJsonSource>()
-                            .map(DataFusionJsonSource::is_newline_delimited)
-                    })
-                {
+                } else if let Some(json_source) = file_source.downcast_ref::<JsonSource>() {
+                    let newline_delimited = json_source.is_newline_delimited();
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
                         self,
@@ -4717,41 +4627,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 preconditions,
                 plan,
             })
-        } else if let Some(window_range) = node.downcast_ref::<SparkTimestampRangeWindowExec>() {
-            let carrier = Arc::new(WindowAggExec::try_new(
-                window_range.window_expr().to_vec(),
-                Arc::new(EmptyExec::new(window_range.input().schema())),
-                window_range.can_repartition(),
-            )?) as Arc<dyn ExecutionPlan>;
-            let window_plan =
-                try_encode_physical_plan_with_converter(self, proto_converter, carrier)?;
-            let filters = window_range
-                .window_expr()
-                .iter()
-                .map(|expr| {
-                    let filter = expr
-                        .as_any()
-                        .downcast_ref::<PlainAggregateWindowExpr>()
-                        .and_then(AggregateWindowExpr::filter_expr)
-                        .or_else(|| {
-                            expr.as_any()
-                                .downcast_ref::<SlidingAggregateWindowExpr>()
-                                .and_then(AggregateWindowExpr::filter_expr)
-                        });
-                    Ok(r#gen::SparkTimestampRangeWindowFilter {
-                        expr: filter
-                            .map(|f| {
-                                try_encode_physical_expr_with_converter(self, proto_converter, f)
-                            })
-                            .transpose()?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            NodeKind::SparkTimestampRangeWindow(r#gen::SparkTimestampRangeWindowExecNode {
-                window_plan,
-                can_repartition: window_range.can_repartition(),
-                filters,
-            })
         } else {
             return plan_err!("unsupported physical plan node: {node:?}");
         };
@@ -5202,11 +5077,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     DateTrunc::new().with_timezone(timezone.map(Arc::from)),
                 )));
             }
-            UdfKind::SparkTimestampRangeOrder(r#gen::SparkTimestampRangeOrderUdf { timezone }) => {
-                return Ok(Arc::new(ScalarUDF::from(TimestampRangeOrder::new(
-                    timezone.map(Arc::from),
-                ))));
-            }
             UdfKind::SparkTimestampUnitDownscale(r#gen::SparkTimestampUnitDownscaleUdf {
                 target_unit,
                 is_ltz,
@@ -5251,17 +5121,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type }) => {
                 let target_type = self.try_decode_data_type(&target_type)?;
                 return Ok(Arc::new(ScalarUDF::from(StructRename::new(target_type))));
-            }
-            UdfKind::SparkUnionExtractByTypeId(r#gen::SparkUnionExtractByTypeIdUdf { type_id }) => {
-                let type_id = i8::try_from(type_id)
-                    .map_err(|_| plan_datafusion_err!("invalid union type_id: {type_id}"))?;
-                return Ok(Arc::new(ScalarUDF::from(UnionExtractByTypeId::new(
-                    type_id,
-                ))));
-            }
-            UdfKind::SparkUnionRebuild(r#gen::SparkUnionRebuildUdf { target_type }) => {
-                let target_type = self.try_decode_data_type(&target_type)?;
-                return Ok(Arc::new(ScalarUDF::from(UnionRebuild::new(target_type))));
             }
             UdfKind::SparkTime(_)
             | UdfKind::SparkTimestampToNumeric(_)
@@ -5871,10 +5730,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::SparkDateTrunc(r#gen::SparkDateTruncUdf {
                 timezone: func.timezone().map(str::to_owned),
             })
-        } else if let Some(func) = node.inner().downcast_ref::<TimestampRangeOrder>() {
-            UdfKind::SparkTimestampRangeOrder(r#gen::SparkTimestampRangeOrderUdf {
-                timezone: func.timezone().map(str::to_owned),
-            })
         } else if let Some(func) = node.inner().downcast_ref::<TimestampUnitDownscale>() {
             UdfKind::SparkTimestampUnitDownscale(r#gen::SparkTimestampUnitDownscaleUdf {
                 target_unit: time_unit_to_proto_tag(func.target_unit()),
@@ -5977,13 +5832,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<StructRename>() {
             let target_type = self.try_encode_data_type(func.target_type())?;
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type })
-        } else if let Some(func) = node.inner().downcast_ref::<UnionExtractByTypeId>() {
-            UdfKind::SparkUnionExtractByTypeId(r#gen::SparkUnionExtractByTypeIdUdf {
-                type_id: i32::from(func.type_id()),
-            })
-        } else if let Some(func) = node.inner().downcast_ref::<UnionRebuild>() {
-            let target_type = self.try_encode_data_type(func.target_type())?;
-            UdfKind::SparkUnionRebuild(r#gen::SparkUnionRebuildUdf { target_type })
         } else {
             return Ok(());
         };
@@ -6400,6 +6248,68 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 };
                 Ok(Arc::new(WindowUDF::from(fun)))
             }
+            Some(UdwfKind::SparkTemporalRange(r#gen::SparkTemporalRangeUdwf {
+                inner_is_udwf,
+                inner_name,
+                inner_definition,
+                distinct,
+                start_bound_kind,
+                start_bound_value,
+                end_bound_kind,
+                end_bound_value,
+                descending,
+                nulls_first,
+                timezone,
+                inner_arg_count,
+                has_filter,
+                ignore_nulls,
+                input_schema,
+            })) => {
+                let inner = if inner_is_udwf {
+                    TemporalRangeInner::WindowUdf {
+                        udwf: self.try_decode_udwf(&inner_name, &inner_definition)?,
+                    }
+                } else {
+                    TemporalRangeInner::Aggregate {
+                        udaf: self.try_decode_udaf(&inner_name, &inner_definition)?,
+                        distinct,
+                    }
+                };
+                let start_bound = self.try_decode_temporal_range_bound(
+                    start_bound_kind,
+                    start_bound_value.as_deref(),
+                )?;
+                let end_bound = self
+                    .try_decode_temporal_range_bound(end_bound_kind, end_bound_value.as_deref())?;
+                let spark_tz = SparkTimeZone::parse(&timezone).map_err(|e| {
+                    plan_datafusion_err!("invalid SparkTemporalRangeUdwf timezone: {e}")
+                })?;
+                let inner_arg_count = usize::try_from(inner_arg_count).map_err(|_| {
+                    plan_datafusion_err!(
+                        "SparkTemporalRangeUdwf inner_arg_count {inner_arg_count} does not fit in usize"
+                    )
+                })?;
+                let input_schema = Arc::new(try_decode_schema(&input_schema)?);
+                let udwf = SparkTemporalRangeUdwf::new(TemporalRangeConfig {
+                    inner,
+                    window_frame: Arc::new(WindowFrame::new_bounds(
+                        WindowFrameUnits::Range,
+                        start_bound,
+                        end_bound,
+                    )),
+                    sort_options: SortOptions {
+                        descending,
+                        nulls_first,
+                    },
+                    timezone: Arc::from(timezone.as_str()),
+                    spark_tz,
+                    inner_arg_count,
+                    has_filter,
+                    ignore_nulls,
+                    input_schema,
+                });
+                Ok(Arc::new(WindowUDF::from(udwf)))
+            }
             None => plan_err!("ExtendedWindowUdf: no UDWF found for {name}"),
         }
     }
@@ -6409,6 +6319,48 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
                 first: matches!(func.kind(), FirstLastValueKind::First),
                 ignore_nulls: func.ignore_nulls(),
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<SparkTemporalRangeUdwf>() {
+            let cfg = func.config();
+            let (inner_is_udwf, inner_name, inner_definition, distinct) = match &cfg.inner {
+                TemporalRangeInner::Aggregate { udaf, distinct } => {
+                    let mut inner_buf = Vec::new();
+                    self.try_encode_udaf(udaf, &mut inner_buf)?;
+                    (false, udaf.name().to_string(), inner_buf, *distinct)
+                }
+                TemporalRangeInner::WindowUdf { udwf } => {
+                    let mut inner_buf = Vec::new();
+                    self.try_encode_udwf(udwf, &mut inner_buf)?;
+                    (true, udwf.name().to_string(), inner_buf, false)
+                }
+            };
+            let (start_bound_kind, start_bound_value) =
+                self.try_encode_temporal_range_bound(&cfg.window_frame.start_bound)?;
+            let (end_bound_kind, end_bound_value) =
+                self.try_encode_temporal_range_bound(&cfg.window_frame.end_bound)?;
+            let inner_arg_count = u32::try_from(cfg.inner_arg_count).map_err(|_| {
+                plan_datafusion_err!(
+                    "SparkTemporalRangeUdwf inner_arg_count {} does not fit in u32",
+                    cfg.inner_arg_count
+                )
+            })?;
+            let input_schema = try_encode_schema(cfg.input_schema.as_ref())?;
+            UdwfKind::SparkTemporalRange(r#gen::SparkTemporalRangeUdwf {
+                inner_is_udwf,
+                inner_name,
+                inner_definition,
+                distinct,
+                start_bound_kind,
+                start_bound_value,
+                end_bound_kind,
+                end_bound_value,
+                descending: cfg.sort_options.descending,
+                nulls_first: cfg.sort_options.nulls_first,
+                timezone: cfg.timezone.to_string(),
+                inner_arg_count,
+                has_filter: cfg.has_filter,
+                ignore_nulls: cfg.ignore_nulls,
+                input_schema,
             })
         } else if node.inner().is::<Ntile>()
             || node.inner().is::<CumeDist>()
@@ -8026,7 +7978,6 @@ impl RemoteExecutionCodec {
             python_udf_pandas_prefer_int_extension_dtype: config
                 .python_udf_pandas_prefer_int_extension_dtype,
             arrow_use_large_var_types: config.arrow_use_large_var_types,
-            pandas_fallback_timezone: config.pandas_fallback_timezone.clone(),
         };
         Ok(config)
     }
@@ -8050,9 +8001,6 @@ impl RemoteExecutionCodec {
             python_udf_pandas_prefer_int_extension_dtype: config
                 .python_udf_pandas_prefer_int_extension_dtype,
             arrow_use_large_var_types: config.arrow_use_large_var_types,
-            pandas_fallback_timezone: config
-                .effective_pandas_fallback_timezone()
-                .map(str::to_string),
         };
         Ok(config)
     }
@@ -8135,6 +8083,51 @@ impl RemoteExecutionCodec {
 
     fn try_encode_scalar_value(&self, value: &ScalarValue) -> Result<Vec<u8>> {
         try_encode_message::<gen_datafusion_common::ScalarValue>(value.try_into()?)
+    }
+
+    fn try_encode_temporal_range_bound(
+        &self,
+        bound: &WindowFrameBound,
+    ) -> Result<(i32, Option<Vec<u8>>)> {
+        match bound {
+            WindowFrameBound::CurrentRow => {
+                Ok((r#gen::TemporalRangeBoundKind::CurrentRow as i32, None))
+            }
+            WindowFrameBound::Preceding(value) => Ok((
+                r#gen::TemporalRangeBoundKind::Preceding as i32,
+                Some(self.try_encode_scalar_value(value)?),
+            )),
+            WindowFrameBound::Following(value) => Ok((
+                r#gen::TemporalRangeBoundKind::Following as i32,
+                Some(self.try_encode_scalar_value(value)?),
+            )),
+        }
+    }
+
+    fn try_decode_temporal_range_bound(
+        &self,
+        kind: i32,
+        value: Option<&[u8]>,
+    ) -> Result<WindowFrameBound> {
+        let kind = r#gen::TemporalRangeBoundKind::try_from(kind)
+            .map_err(|_| plan_datafusion_err!("invalid TemporalRangeBoundKind value: {kind}"))?;
+        match kind {
+            r#gen::TemporalRangeBoundKind::CurrentRow => Ok(WindowFrameBound::CurrentRow),
+            r#gen::TemporalRangeBoundKind::Preceding => {
+                let sv = match value {
+                    Some(bytes) => self.try_decode_scalar_value(bytes)?,
+                    None => ScalarValue::Null,
+                };
+                Ok(WindowFrameBound::Preceding(sv))
+            }
+            r#gen::TemporalRangeBoundKind::Following => {
+                let sv = match value {
+                    Some(bytes) => self.try_decode_scalar_value(bytes)?,
+                    None => ScalarValue::Null,
+                };
+                Ok(WindowFrameBound::Following(sv))
+            }
+        }
     }
 
     fn try_decode_statistics(&self, buf: &[u8]) -> Result<Statistics> {

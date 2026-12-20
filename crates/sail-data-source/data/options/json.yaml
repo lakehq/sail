@@ -110,9 +110,9 @@
     Defaults to the Sail configuration option `session.time_zone` (to be implemented).
   default:
     value: ""
-    parser: crate::options::parsers::parse_optional_string
-  supported: true
-  rust_type: "Option<String>"
+    parser: crate::options::parsers::parse_string
+  supported: false
+  rust_type: String
   scopes:
     - read
     - write
@@ -121,12 +121,12 @@
       keys:
         - time_zone
         - timeZone
-      parser: crate::options::parsers::parse_some_string
+      parser: crate::options::parsers::parse_string
     - type: table_property
       keys:
         - option.time_zone
         - option.timeZone
-      parser: crate::options::parsers::parse_some_string
+      parser: crate::options::parsers::parse_string
 
 - key: primitives_as_string
   description: |
@@ -315,20 +315,20 @@
       - `FAILFAST`: Throws an exception when it meets corrupted records.
   default:
     value: "PERMISSIVE"
-    parser: crate::options::parsers::parse_parse_mode
-  supported: true
-  rust_type: crate::options::ParseMode
+    parser: crate::options::parsers::parse_string
+  supported: false
+  rust_type: String
   scopes:
     - read
   origins:
     - type: option
       keys:
         - mode
-      parser: crate::options::parsers::parse_parse_mode
+      parser: crate::options::parsers::parse_string
     - type: table_property
       keys:
         - option.mode
-      parser: crate::options::parsers::parse_parse_mode
+      parser: crate::options::parsers::parse_string
 
 - key: column_name_of_corrupt_record
   description: |
@@ -357,10 +357,10 @@
   description: |
     Sets the string that indicates a date format. Custom date formats follow the formats at Datetime Patterns (https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
   default:
-    value: ""
-    parser: crate::options::parsers::parse_optional_string
-  supported: true
-  rust_type: "Option<String>"
+    value: "yyyy-MM-dd"
+    parser: crate::options::parsers::parse_string
+  supported: false
+  rust_type: String
   scopes:
     - read
     - write
@@ -369,21 +369,21 @@
       keys:
         - date_format
         - dateFormat
-      parser: crate::options::parsers::parse_some_string
+      parser: crate::options::parsers::parse_string
     - type: table_property
       keys:
         - option.date_format
         - option.dateFormat
-      parser: crate::options::parsers::parse_some_string
+      parser: crate::options::parsers::parse_string
 
 - key: timestamp_format
   description: |
     Sets the string that indicates a timestamp format. Custom date formats follow the formats at Datetime Patterns (https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
   default:
-    value: ""
-    parser: crate::options::parsers::parse_optional_string
-  supported: true
-  rust_type: "Option<String>"
+    value: "yyyy-MM-dd'T'HH:mm:ss[.SSS][XXX]"
+    parser: crate::options::parsers::parse_string
+  supported: false
+  rust_type: String
   scopes:
     - read
     - write
@@ -392,22 +392,22 @@
       keys:
         - timestamp_format
         - timestampFormat
-      parser: crate::options::parsers::parse_some_string
+      parser: crate::options::parsers::parse_string
     - type: table_property
       keys:
         - option.timestamp_format
         - option.timestampFormat
-      parser: crate::options::parsers::parse_some_string
+      parser: crate::options::parsers::parse_string
 
 - key: timestamp_ntz_format
   description: |
     Sets the string that indicates a timestamp without timezone format.
     Custom date formats follow the formats at Datetime Patterns (https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
   default:
-    value: ""
-    parser: crate::options::parsers::parse_optional_string
-  supported: true
-  rust_type: "Option<String>"
+    value: "yyyy-MM-dd'T'HH:mm:ss[.SSS]"
+    parser: crate::options::parsers::parse_string
+  supported: false
+  rust_type: String
   scopes:
     - read
     - write
@@ -416,36 +416,12 @@
       keys:
         - timestamp_ntz_format
         - timestampNTZFormat
-      parser: crate::options::parsers::parse_some_string
+      parser: crate::options::parsers::parse_string
     - type: table_property
       keys:
         - option.timestamp_ntz_format
         - option.timestampNTZFormat
-      parser: crate::options::parsers::parse_some_string
-
-- key: time_format
-  description: |
-    Sets the string that indicates a time format.
-    Custom time formats follow the formats at Datetime Patterns (https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
-  default:
-    value: ""
-    parser: crate::options::parsers::parse_optional_string
-  supported: true
-  rust_type: "Option<String>"
-  scopes:
-    - read
-    - write
-  origins:
-    - type: option
-      keys:
-        - time_format
-        - timeFormat
-      parser: crate::options::parsers::parse_some_string
-    - type: table_property
-      keys:
-        - option.time_format
-        - option.timeFormat
-      parser: crate::options::parsers::parse_some_string
+      parser: crate::options::parsers::parse_string
 
 - key: enable_date_time_parsing_fallback
   description: |

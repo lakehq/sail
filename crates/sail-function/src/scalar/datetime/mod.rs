@@ -26,7 +26,6 @@ pub mod timestamp_add_interval;
 pub mod timestamp_cast;
 pub mod timestamp_now;
 pub mod timestamp_numeric;
-pub mod timestamp_range_order;
 pub mod trunc_date;
 pub mod unix_timestamp;
 pub mod utils;

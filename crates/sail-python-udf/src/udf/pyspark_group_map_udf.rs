@@ -2,23 +2,20 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayData, ArrayRef, make_array};
+use datafusion::arrow::array::{ArrayData, ArrayRef};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::logical_expr::{Accumulator, Signature, Volatility};
 use datafusion_common::{Result, internal_err};
 use datafusion_expr::AggregateUDFImpl;
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use pyo3::{Py, PyAny, Python};
-use sail_common_datafusion::array::record_batch::{
-    cast_array_positionally_recursively, normalize_array_timestamps_to_utc,
-};
 use sail_common_datafusion::schema::PySparkWireOptions;
 
 use crate::accumulator::{BatchAggregateAccumulator, BatchAggregator};
 use crate::array::{build_singleton_list_array, get_list_field};
 use crate::cereal::pyspark_udf::PySparkUdfPayload;
 use crate::config::PySparkUdfConfig;
-use crate::conversion::{TryFromPy, TryToPy};
+use crate::conversion::{TryFromPy, TryToPy, cast_py_output_array};
 use crate::error::PyUdfResult;
 use crate::lazy::LazyPyObject;
 use crate::python::spark::PySpark;
@@ -122,7 +119,7 @@ impl PySparkGroupMapUDF {
 
     fn udf(&self, py: Python) -> Result<Py<PyAny>> {
         let udf = self.udf.get_or_try_init(py, || {
-            let udf = PySparkUdfPayload::load(py, &self.payload, &self.config)?;
+            let udf = PySparkUdfPayload::load(py, &self.payload)?;
             Ok(PySpark::group_map_udf(
                 py,
                 udf,
@@ -190,11 +187,10 @@ impl BatchAggregator for PySparkGroupMapper {
         let data = with_blocking_python(|py| -> PyUdfResult<_> {
             let output = self
                 .udf
-                .call1(py, (args.try_to_py(py, &self.wire_options)?,))?;
+                .call1(py, (args.try_to_py_with_options(py, &self.wire_options)?,))?;
             Ok(ArrayData::try_from_py(py, &output)?)
         })?;
-        let array = normalize_array_timestamps_to_utc(&make_array(data))?;
-        let array = cast_array_positionally_recursively(&array, self.field.data_type())?;
+        let array = cast_py_output_array(data, self.field.data_type())?;
         Ok(build_singleton_list_array(array))
     }
 }

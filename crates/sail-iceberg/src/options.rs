@@ -191,15 +191,13 @@ impl r#gen::IcebergReadOptions {
         for layer in &mut options {
             if let OptionLayer::OptionList { items } = layer {
                 for (key, value) in items {
-                    if key.eq_ignore_ascii_case("timestamp_as_of")
-                        || key.eq_ignore_ascii_case("timestampAsOf")
-                    {
-                        if let Some(millis) =
+                    if (key.eq_ignore_ascii_case("timestamp_as_of")
+                        || key.eq_ignore_ascii_case("timestampAsOf"))
+                        && let Some(millis) =
                             parse_timestamp_as_of_with_timezone(key, value, session_tz)?
-                        {
-                            *key = "as-of-timestamp".to_string();
-                            *value = millis.to_string();
-                        }
+                    {
+                        *key = "as-of-timestamp".to_string();
+                        *value = millis.to_string();
                     }
                 }
             }

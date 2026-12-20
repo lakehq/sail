@@ -20,12 +20,6 @@ impl BuildPartialOptions<JsonReadPartialOptions> for JsonOptions {
             compression: Some(self.compression.to_string()),
             drop_field_if_all_null: None,
             path_glob_filter: None,
-            mode: None,
-            time_zone: None,
-            date_format: None,
-            timestamp_format: None,
-            timestamp_ntz_format: None,
-            time_format: None,
         })
     }
 }
@@ -34,11 +28,6 @@ impl BuildPartialOptions<JsonWritePartialOptions> for JsonOptions {
     fn build_partial_options(self) -> DataSourceResult<JsonWritePartialOptions> {
         Ok(JsonWritePartialOptions {
             compression: Some(self.compression.to_string()),
-            time_zone: None,
-            date_format: None,
-            timestamp_format: None,
-            timestamp_ntz_format: None,
-            time_format: None,
         })
     }
 }
@@ -50,12 +39,6 @@ impl JsonReadOptions {
             compression,
             drop_field_if_all_null: _,
             path_glob_filter: _,
-            mode: _,
-            time_zone: _,
-            date_format: _,
-            timestamp_format: _,
-            timestamp_ntz_format: _,
-            time_format: _,
         } = self;
         let compression = FileCompressionType::from_str(&compression)
             .map_err(|e| DataSourceError::InvalidOption {
@@ -74,14 +57,7 @@ impl JsonReadOptions {
 
 impl JsonWriteOptions {
     pub fn into_table_options(self) -> DataSourceResult<JsonOptions> {
-        let JsonWriteOptions {
-            compression,
-            time_zone: _,
-            date_format: _,
-            timestamp_format: _,
-            timestamp_ntz_format: _,
-            time_format: _,
-        } = self;
+        let JsonWriteOptions { compression } = self;
         let compression = FileCompressionType::from_str(&compression)
             .map_err(|e| DataSourceError::InvalidOption {
                 key: "compression".to_string(),

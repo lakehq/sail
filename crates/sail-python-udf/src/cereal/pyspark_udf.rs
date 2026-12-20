@@ -13,16 +13,11 @@ use crate::cereal::{
 };
 use crate::config::PySparkUdfConfig;
 use crate::error::{PyUdfError, PyUdfResult};
-use crate::python::spark::PySpark;
 
 pub struct PySparkUdfPayload;
 
 impl PySparkUdfPayload {
-    pub fn load<'py>(
-        py: Python<'py>,
-        data: &[u8],
-        config: &PySparkUdfConfig,
-    ) -> PyUdfResult<Bound<'py, PyAny>> {
+    pub fn load<'py>(py: Python<'py>, data: &[u8]) -> PyUdfResult<Bound<'py, PyAny>> {
         let (eval_type, v) = data
             .split_at_checked(size_of::<i32>())
             .ok_or_else(|| PyUdfError::invalid("missing eval_type"))?;
@@ -33,7 +28,9 @@ impl PySparkUdfPayload {
         let infile = PyModule::import(py, intern!(py, "io"))?
             .getattr(intern!(py, "BytesIO"))?
             .call1((v,))?;
-        let serializer = PySpark::pickle_serializer(py, eval_type, config, None)?;
+        let serializer = PyModule::import(py, intern!(py, "pyspark.serializers"))?
+            .getattr(intern!(py, "CPickleSerializer"))?
+            .call0()?;
         let worker = PyModule::import(py, intern!(py, "pyspark.worker"))?;
         let read_udfs = worker.getattr(intern!(py, "read_udfs"))?;
         let pyspark_version = get_pyspark_version()?;
@@ -89,7 +86,7 @@ impl PySparkUdfPayload {
                 if eval_type == spec::PySparkUdfType::ArrowBatched {
                     eval_conf.push((
                         "input_type".to_string(),
-                        build_input_types_json(input_types, config)?,
+                        build_input_types_json(input_types, config.arrow_use_large_var_types)?,
                     ))
                 }
                 write_conf(&mut data, eval_conf);
@@ -104,7 +101,8 @@ impl PySparkUdfPayload {
                 if pyspark_version == PySparkVersion::V4_1
                     && eval_type == spec::PySparkUdfType::ArrowBatched
                 {
-                    let schema_json = build_input_types_json(input_types, config)?;
+                    let schema_json =
+                        build_input_types_json(input_types, config.arrow_use_large_var_types)?;
                     data.extend((schema_json.len() as i32).to_be_bytes());
                     data.extend(schema_json.as_bytes());
                 }

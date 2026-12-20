@@ -140,25 +140,3 @@ Feature: Wide proleptic years, DST transitions, post-2099 DST, SystemV zones, an
       Then query result
         | bare_t_valid | padded_t_invalid | padded_clock_valid |
         | true         | true             | true               |
-
-  Rule: Empty scalar subquery inside non-null arithmetic projection produces nullable schema and NULL values
-
-    Scenario: Non-null column plus zero-row scalar subquery has nullable schema
-      When query
-        """
-        SELECT
-          o.id AS id,
-          o.id + (SELECT i.id FROM range(0) AS i) AS shifted
-        FROM range(1, 3) AS o
-        ORDER BY id
-        """
-      Then query result ordered
-        | id | shifted |
-        | 1  | NULL    |
-        | 2  | NULL    |
-      Then query schema
-        """
-        root
-         |-- id: long (nullable = false)
-         |-- shifted: long (nullable = true)
-        """

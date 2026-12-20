@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Session-aware rewriting of temporal casts, comparisons, and finite-offset temporal `RANGE`
-//! window `ORDER BY` expressions across logical plans and subqueries.
+//! Session-aware rewriting of temporal casts and comparisons across logical plans and subqueries.
 
 use std::sync::{Arc, LazyLock};
 
@@ -11,21 +10,18 @@ use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result, internal_datafusion_err};
 use datafusion_expr::expr::{Cast, Exists, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::NamePreserver;
-use datafusion_expr::logical_plan::{Projection, Subquery, Union, Values, Window};
+use datafusion_expr::logical_plan::{Projection, Subquery, Union, Values};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, MaterializedCte, MaterializedCtePlan};
 use sail_common_datafusion::array::record_batch::normalize_field_timestamps_to_utc;
 use sail_common_datafusion::metadata::coerce_nested_type;
 use sail_common_datafusion::type_coercion::binary_type_coercion::type_union_coercion;
-use sail_logical_plan::session_timestamp::{
-    SessionTimestampRewriter, extract_timestamp_range_order_timezone,
-    is_timestamp_range_order_logical_expr, wrap_timestamp_range_order,
-};
+use sail_logical_plan::session_timestamp::SessionTimestampRewriter;
 
 use crate::type_coercion::{plan_expression_schema, with_materialized_cte_scan_schema};
 
 /// Rewrites implicit and explicit temporal casts, unwraps bijective-monotone temporal comparisons,
-/// marks finite-offset temporal `RANGE` window `ORDER BY` keys, and propagates resulting schema
-/// and nullability updates bottom-up across the plan and all nested subqueries.
+/// and propagates resulting schema and nullability updates bottom-up across the plan and all
+/// nested subqueries.
 pub(crate) fn convert_session_timestamp_casts(
     plan: LogicalPlan,
     config: &ConfigOptions,
@@ -95,14 +91,8 @@ fn rewrite_plan_bottom_up(
         Transformed::no(plan)
     };
 
-    let mut any_changed = children_changed || expr_result.transformed;
-    let mut plan = expr_result.data;
-
-    if let LogicalPlan::Window(window) = plan {
-        let (window, window_synced) = sync_window_timestamp_range_order(window)?;
-        any_changed |= window_synced;
-        plan = LogicalPlan::Window(window);
-    }
+    let any_changed = children_changed || expr_result.transformed;
+    let plan = expr_result.data;
 
     if !any_changed {
         return Ok(Transformed::no(plan));
@@ -118,9 +108,6 @@ fn rewrite_plan_bottom_up(
 }
 
 fn needs_node_expr_rewrite(plan: &LogicalPlan, external_schema: &DFSchema) -> Result<bool> {
-    if matches!(plan, LogicalPlan::Window(_)) {
-        return Ok(true);
-    }
     let has_external = !external_schema.fields().is_empty();
     let mut found = false;
     plan.apply_expressions(|expr| {
@@ -129,7 +116,6 @@ fn needs_node_expr_rewrite(plan: &LogicalPlan, external_schema: &DFSchema) -> Re
                 e,
                 Expr::Cast(_)
                     | Expr::TryCast(_)
-                    | Expr::WindowFunction(_)
                     | Expr::ScalarSubquery(_)
                     | Expr::Exists(_)
                     | Expr::InSubquery(_)
@@ -268,58 +254,6 @@ fn refresh_outer_refs(outer_refs: Vec<Expr>, schema: &DFSchema) -> (Vec<Expr>, b
         })
         .collect();
     (updated, changed)
-}
-
-/// Ensures that when any window expression in a `LogicalPlan::Window` node wraps `order_by[0]` in
-/// `TimestampRangeOrder`, sibling window expressions sharing that node wrap `order_by[0]`
-/// identically so `Window::try_new` and physical `WindowAggExec` see a uniform sort key.
-fn sync_window_timestamp_range_order(mut window: Window) -> Result<(Window, bool)> {
-    let mut marker_tz = None;
-    for expr in &window.window_expr {
-        let _ = expr.apply(|e| {
-            if let Expr::WindowFunction(wf) = e
-                && let Some(first_sort) = wf.params.order_by.first()
-                && let Some(tz_opt) = extract_timestamp_range_order_timezone(&first_sort.expr)
-            {
-                marker_tz = Some(tz_opt);
-                return Ok(TreeNodeRecursion::Stop);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        });
-        if marker_tz.is_some() {
-            break;
-        }
-    }
-    let Some(tz_opt) = marker_tz else {
-        return Ok((window, false));
-    };
-
-    let mut changed = false;
-    let plan_for_names = LogicalPlan::Window(window.clone());
-    let name_preserver = NamePreserver::new(&plan_for_names);
-    window.window_expr = window
-        .window_expr
-        .into_iter()
-        .map(|expr| {
-            let saved = name_preserver.save(&expr);
-            let res = expr.transform_up(|mut e| {
-                if let Expr::WindowFunction(ref mut wf) = e
-                    && let Some(first_sort) = wf.params.order_by.first_mut()
-                    && !is_timestamp_range_order_logical_expr(&first_sort.expr)
-                {
-                    let inner =
-                        std::mem::replace(&mut first_sort.expr, datafusion_expr::lit(false));
-                    first_sort.expr = wrap_timestamp_range_order(inner, tz_opt.clone());
-                    changed = true;
-                    return Ok(Transformed::yes(e));
-                }
-                Ok(Transformed::no(e))
-            })?;
-            Ok(saved.restore(res.data))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok((window, changed))
 }
 
 fn recompute_values_schema(mut values: Values) -> Result<Values> {

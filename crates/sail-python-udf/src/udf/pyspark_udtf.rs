@@ -189,12 +189,7 @@ impl StreamUDF for PySparkUDTF {
         _context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let function = with_blocking_python(|py| -> PyUdfResult<_> {
-            let udtf = PySparkUdtfPayload::load(
-                py,
-                &self.payload,
-                &self.config,
-                &self.function_return_type,
-            )?;
+            let udtf = PySparkUdtfPayload::load(py, &self.payload)?;
             let udtf = match self.kind {
                 PySparkUdtfKind::Table => PySpark::table_udf(
                     py,
@@ -216,11 +211,15 @@ impl StreamUDF for PySparkUDTF {
             };
             Ok(udtf.unbind())
         })?;
+        let wire_opts = match self.kind {
+            PySparkUdtfKind::Table => self.config.utc_wire_options(),
+            PySparkUdtfKind::ArrowTable => self.config.wire_options(),
+        };
         Ok(Box::pin(PyMapStream::new(
             input,
             function,
             self.output_schema.clone(),
-            self.config.wire_options(),
+            wire_opts,
         )))
     }
 }

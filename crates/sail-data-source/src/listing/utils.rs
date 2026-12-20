@@ -15,6 +15,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use sail_common_datafusion::array::record_batch::normalize_schema_timestamps_to_utc;
 use sail_common_datafusion::schema_evolution::{StructFieldIndex, StructFieldMatching};
 use sail_common_datafusion::session::config::SessionConfigService;
 
@@ -253,111 +254,47 @@ fn align_data_type_for_merge(
     })
 }
 
-fn normalize_unsupported_field(
-    field: &Field,
-    nanoseconds: NanosecondTimestamps,
-    top_level: bool,
-) -> Field {
-    let new_dt = normalize_unsupported_data_type(field.data_type(), nanoseconds, top_level);
-    if &new_dt == field.data_type() {
-        field.clone()
-    } else {
-        field.clone().with_data_type(new_dt)
-    }
-}
-
-fn normalize_unsupported_child_field(
-    field: &Arc<Field>,
-    nanoseconds: NanosecondTimestamps,
-) -> Arc<Field> {
-    let new_dt = normalize_unsupported_data_type(field.data_type(), nanoseconds, false);
-    if &new_dt == field.data_type() {
-        Arc::clone(field)
-    } else {
-        Arc::new(field.as_ref().clone().with_data_type(new_dt))
-    }
-}
-
-fn normalize_unsupported_data_type(
-    data_type: &DataType,
-    nanoseconds: NanosecondTimestamps,
-    top_level: bool,
-) -> DataType {
-    match data_type {
-        // Spark has neither Utf8View nor BinaryView, so coerce view types to their plain
-        // counterparts. This also lets a directory that mixes a view file with a plain one
-        // (e.g. a raw write followed by an INSERT) merge, since `Schema::try_merge` rejects
-        // Utf8View-vs-Utf8 and BinaryView-vs-Binary.
-        DataType::Utf8View if top_level => DataType::Utf8,
-        DataType::BinaryView if top_level => DataType::Binary,
-        // Spark timestamps are microseconds, so second and millisecond timestamps are widened
-        // at top-level under `Report` (keeping nested `Timestamp(Second, _)` untouched under
-        // `Report` for catalog validation) and recursively under `WidenToMicrosecond`.
-        DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, tz)
-            if top_level || nanoseconds == NanosecondTimestamps::WidenToMicrosecond =>
-        {
-            DataType::Timestamp(TimeUnit::Microsecond, tz.as_ref().map(|_| Arc::from("UTC")))
-        }
-        // Nanoseconds are lossy to widen, so what matches Spark depends on the format; see
-        // [`NanosecondTimestamps`]. For Parquet they are left alone and therefore reported
-        // rather than silently truncated; for a text format Spark itself truncates, so
-        // rejecting the column would be the larger deviation.
-        DataType::Timestamp(TimeUnit::Nanosecond, tz)
-            if nanoseconds == NanosecondTimestamps::WidenToMicrosecond =>
-        {
-            DataType::Timestamp(TimeUnit::Microsecond, tz.as_ref().map(|_| Arc::from("UTC")))
-        }
-        DataType::Timestamp(unit, Some(_)) => DataType::Timestamp(*unit, Some(Arc::from("UTC"))),
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| normalize_unsupported_child_field(f, nanoseconds))
-                .collect(),
-        ),
-        DataType::List(f) => DataType::List(normalize_unsupported_child_field(f, nanoseconds)),
-        DataType::LargeList(f) => {
-            DataType::LargeList(normalize_unsupported_child_field(f, nanoseconds))
-        }
-        DataType::FixedSizeList(f, size) => {
-            DataType::FixedSizeList(normalize_unsupported_child_field(f, nanoseconds), *size)
-        }
-        DataType::ListView(f) => {
-            DataType::ListView(normalize_unsupported_child_field(f, nanoseconds))
-        }
-        DataType::LargeListView(f) => {
-            DataType::LargeListView(normalize_unsupported_child_field(f, nanoseconds))
-        }
-        DataType::Map(entries, sorted) => DataType::Map(
-            normalize_unsupported_child_field(entries, nanoseconds),
-            *sorted,
-        ),
-        DataType::Dictionary(k, v) => DataType::Dictionary(
-            k.clone(),
-            Box::new(normalize_unsupported_data_type(v, nanoseconds, false)),
-        ),
-        DataType::RunEndEncoded(run_ends, values) => DataType::RunEndEncoded(
-            Arc::clone(run_ends),
-            normalize_unsupported_child_field(values, nanoseconds),
-        ),
-        DataType::Union(fields, mode) => DataType::Union(
-            fields
-                .iter()
-                .map(|(id, f)| (id, normalize_unsupported_child_field(f, nanoseconds)))
-                .collect(),
-            *mode,
-        ),
-        other => other.clone(),
-    }
-}
-
 fn normalize_unsupported_fields(schema: &Schema, nanoseconds: NanosecondTimestamps) -> Schema {
+    // TODO: Apply Spark-compatible type normalization recursively inside structs, lists, and
+    // maps. Only top-level fields are normalized today, so nested millisecond timestamps remain
+    // unsupported even though Spark accepts them (SPARK recurses through nested timestamp leaves).
     let new_fields: Vec<Field> = schema
         .fields()
         .iter()
-        .map(|field| normalize_unsupported_field(field, nanoseconds, true))
+        .map(|field| match field.data_type() {
+            // Spark has neither Utf8View nor BinaryView, so coerce view types to their plain
+            // counterparts. This also lets a directory that mixes a view file with a plain one
+            // (e.g. a raw write followed by an INSERT) merge, since `Schema::try_merge` rejects
+            // Utf8View-vs-Utf8 and BinaryView-vs-Binary.
+            DataType::Utf8View => field.as_ref().clone().with_data_type(DataType::Utf8),
+            DataType::BinaryView => field.as_ref().clone().with_data_type(DataType::Binary),
+            // Spark timestamps are microseconds, so second and millisecond timestamps are
+            // widened here; the conversion would otherwise reject them even though the
+            // widening is lossless.
+            DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, tz) => field
+                .as_ref()
+                .clone()
+                .with_data_type(DataType::Timestamp(TimeUnit::Microsecond, tz.clone())),
+            // Nanoseconds are lossy to widen, so what matches Spark depends on the format; see
+            // [`NanosecondTimestamps`]. For Parquet they are left alone and therefore reported
+            // rather than silently truncated; for a text format Spark itself truncates, so
+            // rejecting the column would be the larger deviation.
+            DataType::Timestamp(TimeUnit::Nanosecond, tz)
+                if nanoseconds == NanosecondTimestamps::WidenToMicrosecond =>
+            {
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(DataType::Timestamp(TimeUnit::Microsecond, tz.clone()))
+            }
+            _ => field.as_ref().clone(),
+        })
         .collect();
 
-    Schema::new_with_metadata(new_fields, schema.metadata().clone())
+    normalize_schema_timestamps_to_utc(&Schema::new_with_metadata(
+        new_fields,
+        schema.metadata().clone(),
+    ))
 }
 
 fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {

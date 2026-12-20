@@ -13,9 +13,7 @@ use futures::{Stream, StreamExt};
 use pyo3::exceptions::{PyRuntimeError, PyStopIteration};
 use pyo3::prelude::PyAnyMethods;
 use pyo3::{IntoPyObject, Py, PyAny, PyRef, PyRefMut, PyResult, Python, pyclass, pymethods};
-use sail_common_datafusion::array::record_batch::{
-    cast_record_batch_positionally, normalize_record_batch_timestamps_to_utc,
-};
+use sail_common_datafusion::array::record_batch::cast_record_batch_positionally;
 use sail_common_datafusion::schema::PySparkWireOptions;
 use tokio::runtime::Handle;
 use tokio::select;
@@ -74,7 +72,6 @@ impl PyInputStream {
     fn __next__(self_: PyRefMut<'_, Self>) -> PyResult<Py<PyAny>> {
         let state = Arc::clone(&self_.state);
         let handle = self_.handle.clone();
-        let wire_options = self_.wire_options.clone();
         let py = self_.py();
         py.detach(|| {
             handle.block_on(async {
@@ -86,7 +83,12 @@ impl PyInputStream {
                     .map(|x| x.map_err(|e| PyRuntimeError::new_err(e.to_string())))
             })
         })
-        .map(|x| x.and_then(|x| x.try_to_py(py, &wire_options).map(|batch| batch.unbind())))
+        .map(|x| {
+            x.and_then(|x| {
+                x.try_to_py_with_options(py, &self_.wire_options)
+                    .map(|batch| batch.unbind())
+            })
+        })
         .unwrap_or(Err(PyStopIteration::new_err("")))
     }
 }
@@ -177,7 +179,6 @@ impl PyMapStream {
                 .detach(|| {
                     let batch = batch
                         .map_err(|e| DataFusionError::External(e.into()))
-                        .and_then(|x| normalize_record_batch_timestamps_to_utc(&x))
                         .and_then(|x| {
                             cast_record_batch_positionally(x, Arc::clone(&output_schema))
                         });

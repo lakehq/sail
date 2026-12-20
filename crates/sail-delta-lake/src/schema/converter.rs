@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, OffsetSizeTrait,
-    PrimitiveArray, StructArray, new_null_array,
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, NullBufferBuilder,
+    OffsetSizeTrait, PrimitiveArray, StructArray, new_null_array,
 };
-use datafusion::arrow::buffer::{NullBuffer, NullBufferBuilder, OffsetBuffer};
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
     ArrowTimestampType, DataType as ArrowDataType, Field, Fields, Schema as ArrowSchema, SchemaRef,

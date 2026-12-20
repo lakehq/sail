@@ -4,9 +4,7 @@ use datafusion::arrow::datatypes as adt;
 use sail_common::geoarrow::extension::{GeoArrowMetadata, GeoArrowWkbType};
 use sail_common::spec;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::metadata::{
-    field_has_parquet_timestamp_nanos, field_spark_interval_metadata,
-};
+use sail_common_datafusion::metadata::field_spark_interval_metadata;
 use sail_common_datafusion::variant::is_variant_storage_field;
 
 use crate::error::{SparkError, SparkResult};
@@ -79,18 +77,6 @@ impl TryFrom<adt::Field> for sdt::StructField {
     type Error = SparkError;
 
     fn try_from(field: adt::Field) -> SparkResult<sdt::StructField> {
-        let leaf_dt = unwrap_dictionary_and_ree(field.data_type());
-        if field_has_parquet_timestamp_nanos(&field)
-            && matches!(
-                leaf_dt,
-                adt::DataType::Timestamp(adt::TimeUnit::Nanosecond, _)
-            )
-        {
-            return Err(SparkError::unsupported(format!(
-                "cast {leaf_dt:?} to Spark data type"
-            )));
-        }
-
         let udt_metadata = field.metadata().get(spec::SAIL_SPARK_UDT_METADATA_KEY);
         let extension_type_name = field.extension_type_name();
 

@@ -37,7 +37,6 @@ use crate::projection_pushdown::ContextSafeProjectionPushdown;
 use crate::select_semi_join_build_side::SelectSemiJoinBuildSide;
 pub use crate::statistics::sail_statistics_registry;
 use crate::struct_field_pushdown::PushDownStructFieldAccess;
-use crate::window_range::RewriteTimestampRangeWindows;
 use crate::window_topn::WindowTopN;
 use crate::writer_input::ResolveWriterInputs;
 
@@ -57,7 +56,6 @@ mod scan_partitions;
 mod select_semi_join_build_side;
 mod statistics;
 mod struct_field_pushdown;
-mod window_range;
 mod window_topn;
 mod writer_input;
 
@@ -87,7 +85,6 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(FilterPushdown::new()));
     // WindowTopN checks DataFusion's `enable_window_topn` option.
     rules.push(Arc::new(WindowTopN::new()));
-    rules.push(Arc::new(RewriteTimestampRangeWindows::new()));
     rules.push(Arc::new(WrapInputFileMetadataSource::new()));
     rules.push(Arc::new(PushDownInputFileMetadata::new()));
     rules.push(Arc::new(ResolveWriterInputs));

@@ -29,7 +29,7 @@ use crate::array::record_batch::{
     cast_array_positionally_recursively, cast_record_batch_positionally,
 };
 use crate::data_type::unpacked_values_nullable;
-use crate::metadata::{SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY, TYPE_METADATA_KEYS};
+use crate::metadata::TYPE_METADATA_KEYS;
 use crate::uuid::UUID_EXTENSION_NAME;
 
 /// Recursively widens every field in a schema to nullable while preserving
@@ -448,9 +448,7 @@ fn clear_field_metadata_recursively(field: &Field) -> Field {
         .filter(|(key, _)| {
             matches!(
                 key.as_str(),
-                EXTENSION_TYPE_NAME_KEY
-                    | EXTENSION_TYPE_METADATA_KEY
-                    | SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY
+                EXTENSION_TYPE_NAME_KEY | EXTENSION_TYPE_METADATA_KEY
             )
         })
         .map(|(key, value)| (key.clone(), value.clone()))

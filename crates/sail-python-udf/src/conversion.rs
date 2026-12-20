@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use arrow_pyarrow::{FromPyArrow, ToPyArrow};
-use datafusion::arrow::array::{Array, ArrayRef, RecordBatch};
+use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, make_array};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::arrow::array::ArrayData;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::{Bound, BoundObject, IntoPyObject, Py, PyAny, PyErr, PyResult, Python};
+use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively;
 use sail_common_datafusion::schema::{
     PySparkWireOptions, pyspark_wire_array, pyspark_wire_data_type, pyspark_wire_record_batch,
-    pyspark_wire_schema, spark_arrow_data_type, spark_arrow_schema,
+    pyspark_wire_schema,
 };
 
 /// A trait that defines the custom behavior of converting Rust data to a Python object.
@@ -21,11 +24,20 @@ pub trait TryToPy<'py> {
     type Output: BoundObject<'py, Self::Target>;
     type Error: Into<PyErr>;
 
-    fn try_to_py(
+    fn try_to_py_with_options(
         &self,
         py: Python<'py>,
         options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error>;
+
+    fn try_to_py(
+        &self,
+        py: Python<'py>,
+        large_var_types: bool,
+    ) -> Result<Self::Output, Self::Error> {
+        let options = PySparkWireOptions::python_udf(Arc::from("UTC"), large_var_types);
+        self.try_to_py_with_options(py, &options)
+    }
 }
 
 impl<'py> TryToPy<'py> for &DataType {
@@ -33,12 +45,12 @@ impl<'py> TryToPy<'py> for &DataType {
     type Output = Bound<'py, Self::Target>;
     type Error = PyErr;
 
-    fn try_to_py(
+    fn try_to_py_with_options(
         &self,
         py: Python<'py>,
         options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
-        spark_arrow_data_type(&pyspark_wire_data_type(self, options))
+        pyspark_wire_data_type(self, options)
             .to_pyarrow(py)
             .map(|obj| obj.into_bound())
     }
@@ -49,13 +61,13 @@ impl<'py> TryToPy<'py> for &[DataType] {
     type Output = Bound<'py, Self::Target>;
     type Error = PyErr;
 
-    fn try_to_py(
+    fn try_to_py_with_options(
         &self,
         py: Python<'py>,
         options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
         self.iter()
-            .map(|x| x.try_to_py(py, options))
+            .map(|x| x.try_to_py_with_options(py, options))
             .collect::<PyResult<Vec<_>>>()
             .map(|x| x.into_pyobject(py))?
     }
@@ -66,7 +78,7 @@ impl<'py> TryToPy<'py> for ArrayRef {
     type Output = Bound<'py, Self::Target>;
     type Error = PyErr;
 
-    fn try_to_py(
+    fn try_to_py_with_options(
         &self,
         py: Python<'py>,
         options: &PySparkWireOptions,
@@ -84,13 +96,13 @@ impl<'py> TryToPy<'py> for &[ArrayRef] {
     type Output = Bound<'py, Self::Target>;
     type Error = PyErr;
 
-    fn try_to_py(
+    fn try_to_py_with_options(
         &self,
         py: Python<'py>,
         options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
         self.iter()
-            .map(|x| x.try_to_py(py, options))
+            .map(|x| x.try_to_py_with_options(py, options))
             .collect::<PyResult<Vec<_>>>()
             .map(|x| x.into_pyobject(py))?
     }
@@ -101,12 +113,12 @@ impl<'py> TryToPy<'py> for Vec<ArrayRef> {
     type Output = Bound<'py, Self::Target>;
     type Error = PyErr;
 
-    fn try_to_py(
+    fn try_to_py_with_options(
         &self,
         py: Python<'py>,
         options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
-        self.as_slice().try_to_py(py, options)
+        self.as_slice().try_to_py_with_options(py, options)
     }
 }
 
@@ -115,12 +127,12 @@ impl<'py> TryToPy<'py> for &Schema {
     type Output = Bound<'py, Self::Target>;
     type Error = PyErr;
 
-    fn try_to_py(
+    fn try_to_py_with_options(
         &self,
         py: Python<'py>,
         options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
-        spark_arrow_schema(&pyspark_wire_schema(self, options))
+        pyspark_wire_schema(self, options)
             .to_pyarrow(py)
             .map(|obj| obj.into_bound())
     }
@@ -131,12 +143,12 @@ impl<'py> TryToPy<'py> for SchemaRef {
     type Output = Bound<'py, Self::Target>;
     type Error = PyErr;
 
-    fn try_to_py(
+    fn try_to_py_with_options(
         &self,
         py: Python<'py>,
         options: &PySparkWireOptions,
     ) -> Result<Self::Output, Self::Error> {
-        self.as_ref().try_to_py(py, options)
+        self.as_ref().try_to_py_with_options(py, options)
     }
 }
 
@@ -145,7 +157,7 @@ impl<'py> TryToPy<'py> for RecordBatch {
     type Output = Bound<'py, Self::Target>;
     type Error = PyErr;
 
-    fn try_to_py(
+    fn try_to_py_with_options(
         &self,
         py: Python<'py>,
         options: &PySparkWireOptions,
@@ -156,6 +168,13 @@ impl<'py> TryToPy<'py> for RecordBatch {
             .to_pyarrow(py)
             .map(|obj| obj.into_bound())
     }
+}
+
+pub fn cast_py_output_array(
+    data: ArrayData,
+    target_type: &DataType,
+) -> datafusion_common::Result<ArrayRef> {
+    cast_array_positionally_recursively(&make_array(data), target_type)
 }
 
 /// A trait that defines the custom behavior of converting a Python object to Rust data.

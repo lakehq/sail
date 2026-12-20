@@ -1136,11 +1136,17 @@ mod tests {
             if_exists: false,
         };
         let old = url::Url::parse("s3://bucket/old/")?;
+        let tz = SparkTimeZone::FixedOffset(0);
         assert!(
-            matches!(apply_catalog_operation(&old, &mut metadata, &unset),
+            matches!(apply_catalog_operation(&old, &mut metadata, &unset, &tz),
             Err(DataFusionError::Plan(message)) if message.contains("table location changed"))
         );
-        apply_catalog_operation(&url::Url::parse("s3://bucket/new/")?, &mut metadata, &unset)?;
+        apply_catalog_operation(
+            &url::Url::parse("s3://bucket/new/")?,
+            &mut metadata,
+            &unset,
+            &tz,
+        )?;
         assert!(!metadata.properties.contains_key("write.metadata.path"));
         Ok(())
     }

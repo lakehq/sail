@@ -10,14 +10,11 @@ use datafusion_common::arrow::array::make_array;
 use datafusion_common::{exec_err, internal_err};
 use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
 use pyo3::{Py, PyAny, Python};
-use sail_common_datafusion::array::record_batch::{
-    cast_array_positionally_recursively, normalize_array_timestamps_to_utc,
-};
 
 use crate::array::{build_list_array, get_list_field, get_struct_array_type};
 use crate::cereal::pyspark_udf::PySparkUdfPayload;
 use crate::config::PySparkUdfConfig;
-use crate::conversion::{TryFromPy, TryToPy};
+use crate::conversion::{TryFromPy, TryToPy, cast_py_output_array};
 use crate::error::PyUdfResult;
 use crate::lazy::LazyPyObject;
 use crate::python::spark::PySpark;
@@ -126,7 +123,7 @@ impl PySparkCoGroupMapUDF {
 
     fn udf(&self, py: Python) -> Result<Py<PyAny>> {
         let udf = self.udf.get_or_try_init(py, || {
-            let udf = PySparkUdfPayload::load(py, &self.payload, &self.config)?;
+            let udf = PySparkUdfPayload::load(py, &self.payload)?;
             Ok(PySpark::cogroup_map_udf(
                 py,
                 udf,
@@ -202,15 +199,13 @@ impl ScalarUDFImpl for PySparkCoGroupMapUDF {
                     let output = udf.call1(
                         py,
                         (
-                            left.try_to_py(py, &wire_opts)?,
-                            right.try_to_py(py, &wire_opts)?,
+                            left.try_to_py_with_options(py, &wire_opts)?,
+                            right.try_to_py_with_options(py, &wire_opts)?,
                         ),
                     )?;
                     Ok(ArrayData::try_from_py(py, &output)?)
                 })?;
-                let array = normalize_array_timestamps_to_utc(&make_array(data))?;
-                let array = cast_array_positionally_recursively(&array, field.data_type())?;
-                Ok(array)
+                cast_py_output_array(data, field.data_type())
             })
             .collect::<Result<Vec<_>>>()?;
         let array = build_list_array(&arrays, &self.output_type)?;

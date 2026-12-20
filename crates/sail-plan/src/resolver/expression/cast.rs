@@ -121,7 +121,7 @@ pub(crate) fn spark_trim_control_and_whitespace(expr: expr::Expr) -> expr::Expr 
 pub(crate) fn spark_legacy_string_to_int64_expr(str_expr: expr::Expr) -> PlanResult<expr::Expr> {
     let trimmed = spark_trim_control_and_whitespace(str_expr);
     let has_dot = datafusion::functions::expr_fn::strpos(trimmed.clone(), lit(".")).gt(lit(0_i32));
-    let valid_decimal = datafusion::functions::regexp::expr_fn::regexp_like(
+    let valid_decimal = datafusion::functions::regex::expr_fn::regexp_like(
         trimmed.clone(),
         lit(r"^[+-]?([0-9]+\.[0-9]*|\.[0-9]+|\.)$"),
         None,

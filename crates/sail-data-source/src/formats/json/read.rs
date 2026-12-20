@@ -7,7 +7,7 @@ use bytes::Buf;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::json::reader::{ValueIter, infer_json_schema_from_iterator};
 use datafusion::catalog::Session;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::datasource::physical_plan::JsonSource;
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_datasource::file_compression_type::FileCompressionType;
@@ -15,15 +15,10 @@ use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuil
 use datafusion_datasource_json::utils::JsonArrayToNdjsonReader;
 use object_store::{GetResultPayload, ObjectStoreExt};
 
-use super::source::JsonSource;
-use crate::listing::source::{
-    ListingFileSample, ListingScanInput, ReadFormat, TextTemporalPhysicalEncoding,
-    TextTemporalReadOptions, scan_exec_with_text_temporal_options,
-};
+use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::{
     NanosecondTimestamps, infer_listing_compression, try_merge_normalized,
 };
-use crate::options::ParseMode;
 use crate::options::r#gen::JsonReadOptions;
 
 #[derive(Debug, Clone)]
@@ -142,26 +137,8 @@ impl ReadFormat for JsonReadFormat {
         Ok(config)
     }
 
-    async fn scan_exec(
-        &self,
-        ctx: &dyn Session,
-        input: ListingScanInput,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        scan_exec_with_text_temporal_options(
-            self,
-            ctx,
-            input,
-            TextTemporalReadOptions {
-                time_zone: self.options.time_zone.as_deref(),
-                date_format: self.options.date_format.as_deref(),
-                timestamp_format: self.options.timestamp_format.as_deref(),
-                timestamp_ntz_format: self.options.timestamp_ntz_format.as_deref(),
-                time_format: self.options.time_format.as_deref(),
-                is_try: self.options.mode == ParseMode::Permissive,
-                encoding: TextTemporalPhysicalEncoding::Json,
-            },
-        )
-        .await
+    fn uses_text_session_timezone(&self) -> bool {
+        true
     }
 
     fn path_glob_filter(&self) -> Option<&str> {

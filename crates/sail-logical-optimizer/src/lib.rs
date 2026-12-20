@@ -1,26 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use datafusion::optimizer::analyzer::resolve_grouping_function::ResolveGroupingFunction;
-use datafusion::optimizer::common_subexpr_eliminate::CommonSubexprEliminate;
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
-use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerConfig, OptimizerRule};
+use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
+use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, Result};
-use datafusion_expr::expr_rewriter::NamePreserver;
-use datafusion_expr::logical_plan::{Projection, Window};
-use datafusion_expr::{Expr, LogicalPlan};
-use sail_function::scalar::datetime::timestamp_range_order::TimestampRangeOrder;
-use sail_logical_plan::session_timestamp::{
-    extract_timestamp_range_order_timezone, is_timestamp_range_order_logical_expr,
-    wrap_timestamp_range_order,
-};
+use datafusion_expr::LogicalPlan;
 
 mod correlated_limit;
 mod deduplicate;
@@ -144,11 +134,6 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             custom.push(rule);
             continue;
         }
-        if rule.name() == CommonSubexprEliminate::new().name() {
-            custom.push(rule);
-            custom.push(Arc::new(RestoreWindowTimestampRangeOrder));
-            continue;
-        }
         if rule.name() == OptimizeProjections::new().name() {
             custom.push(Arc::new(
                 deduplicate::OptimizeProjectionsWithGroupingKeys::default(),
@@ -172,250 +157,6 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     // arguments, and the lambda variable fields must be refreshed to match.
     custom.push(Arc::new(ResolveLambdaVariables));
     custom
-}
-
-/// Restores [`TimestampRangeOrder`] markers onto `LogicalPlan::Window` `ORDER BY` expressions
-/// immediately after DataFusion's `CommonSubexprEliminate` hoists them into a child
-/// `LogicalPlan::Projection`, keeping the underlying common subexpression deduplicated while
-/// preserving `TimestampRangeOrder` directly on `LogicalPlan::Window`.
-#[derive(Debug, Default)]
-struct RestoreWindowTimestampRangeOrder;
-
-impl OptimizerRule for RestoreWindowTimestampRangeOrder {
-    fn name(&self) -> &str {
-        "restore_window_timestamp_range_order"
-    }
-
-    fn rewrite(
-        &self,
-        plan: LogicalPlan,
-        _config: &dyn OptimizerConfig,
-    ) -> Result<Transformed<LogicalPlan>> {
-        plan.transform_down_with_subqueries(|node| match node {
-            LogicalPlan::Window(window) => restore_window_chain_range_order(window),
-            other => Ok(Transformed::no(other)),
-        })
-    }
-}
-
-fn peel_alias_ref(mut expr: &Expr) -> &Expr {
-    while let Expr::Alias(alias) = expr {
-        expr = alias.expr.as_ref();
-    }
-    expr
-}
-
-fn resolve_hoisted_range_order_in_projections(
-    mut col: &Column,
-    mut plan: &LogicalPlan,
-) -> Option<(Option<Arc<str>>, usize, usize)> {
-    let mut depth = 0usize;
-    while let LogicalPlan::Projection(proj) = plan {
-        let col_idx = proj.schema.index_of_column(col).ok()?;
-        let proj_expr = proj.expr.get(col_idx)?;
-        let inner = peel_alias_ref(proj_expr);
-        if let Some(tz_opt) = extract_timestamp_range_order_timezone(inner) {
-            return Some((tz_opt, depth, col_idx));
-        }
-        if let Expr::Column(next_col) = inner {
-            col = next_col;
-            plan = proj.input.as_ref();
-            depth += 1;
-        } else {
-            return None;
-        }
-    }
-    None
-}
-
-fn chain_has_hoisted_range_order(top_window: &Window) -> bool {
-    let mut window_refs = vec![top_window];
-    let mut cur = top_window.input.as_ref();
-    while let LogicalPlan::Window(w) = cur {
-        window_refs.push(w);
-        cur = w.input.as_ref();
-    }
-    if !matches!(cur, LogicalPlan::Projection(_)) {
-        return false;
-    }
-    window_refs.iter().any(|w| {
-        w.window_expr.iter().any(|expr| {
-            let mut found = false;
-            let _ = expr.apply(|e| {
-                if let Expr::WindowFunction(wf) = e
-                    && let Some(first_sort) = wf.params.order_by.first()
-                    && !is_timestamp_range_order_logical_expr(&first_sort.expr)
-                    && let Expr::Column(col) = peel_alias_ref(&first_sort.expr)
-                    && resolve_hoisted_range_order_in_projections(col, cur).is_some()
-                {
-                    found = true;
-                    return Ok(TreeNodeRecursion::Stop);
-                }
-                Ok(TreeNodeRecursion::Continue)
-            });
-            found
-        })
-    })
-}
-
-fn unwrap_outer_timestamp_range_order(expr: Expr) -> Option<Expr> {
-    match expr {
-        Expr::Alias(mut alias) => {
-            let inner = unwrap_outer_timestamp_range_order(*alias.expr)?;
-            *alias.expr = inner;
-            Some(Expr::Alias(alias))
-        }
-        Expr::ScalarFunction(func) if func.func.inner().is::<TimestampRangeOrder>() => {
-            func.args.into_iter().next()
-        }
-        _ => None,
-    }
-}
-
-fn strip_range_order_from_projection_chain(
-    plan: LogicalPlan,
-    depth: usize,
-    slots_to_strip: &BTreeSet<(usize, usize)>,
-    max_depth: usize,
-) -> Result<LogicalPlan> {
-    let LogicalPlan::Projection(mut proj) = plan else {
-        return Ok(plan);
-    };
-    if depth < max_depth {
-        proj.input = Arc::new(strip_range_order_from_projection_chain(
-            Arc::unwrap_or_clone(proj.input),
-            depth + 1,
-            slots_to_strip,
-            max_depth,
-        )?);
-    }
-    let name_preserver = NamePreserver::new_for_projection();
-    let mut changed = false;
-    for &(_, col_idx) in slots_to_strip.range((depth, 0)..=(depth, usize::MAX)) {
-        if let Some(slot) = proj.expr.get_mut(col_idx) {
-            let saved = name_preserver.save(slot);
-            let taken = std::mem::replace(slot, datafusion_expr::lit(false));
-            if let Some(stripped) = unwrap_outer_timestamp_range_order(taken) {
-                *slot = saved.restore(stripped);
-                changed = true;
-            } else {
-                // Restore untouched expression if already unwrapped.
-                *slot = taken;
-            }
-        }
-    }
-    if changed {
-        Projection::try_new(proj.expr, proj.input).map(LogicalPlan::Projection)
-    } else {
-        Ok(LogicalPlan::Projection(proj))
-    }
-}
-
-fn sync_window_group_range_order(
-    window_exprs: Vec<Expr>,
-    name_preserver: &NamePreserver,
-) -> Result<Vec<Expr>> {
-    let mut marker_tz = None;
-    for expr in &window_exprs {
-        let _ = expr.apply(|e| {
-            if let Expr::WindowFunction(wf) = e
-                && let Some(first_sort) = wf.params.order_by.first()
-                && let Some(tz_opt) = extract_timestamp_range_order_timezone(&first_sort.expr)
-            {
-                marker_tz = Some(tz_opt);
-                return Ok(TreeNodeRecursion::Stop);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        });
-        if marker_tz.is_some() {
-            break;
-        }
-    }
-    let Some(tz_opt) = marker_tz else {
-        return Ok(window_exprs);
-    };
-    window_exprs
-        .into_iter()
-        .map(|expr| {
-            let saved = name_preserver.save(&expr);
-            let res = expr.transform_up(|mut e| {
-                if let Expr::WindowFunction(ref mut wf) = e
-                    && let Some(first_sort) = wf.params.order_by.first_mut()
-                    && !is_timestamp_range_order_logical_expr(&first_sort.expr)
-                {
-                    let inner =
-                        std::mem::replace(&mut first_sort.expr, datafusion_expr::lit(false));
-                    first_sort.expr = wrap_timestamp_range_order(inner, tz_opt.clone());
-                    return Ok(Transformed::yes(e));
-                }
-                Ok(Transformed::no(e))
-            })?;
-            Ok(saved.restore(res.data))
-        })
-        .collect()
-}
-
-fn restore_window_chain_range_order(window: Window) -> Result<Transformed<LogicalPlan>> {
-    if !chain_has_hoisted_range_order(&window) {
-        return Ok(Transformed::no(LogicalPlan::Window(window)));
-    }
-
-    let mut window_expr_groups = Vec::new();
-    let mut base_plan = LogicalPlan::Window(window);
-    while let LogicalPlan::Window(Window {
-        input, window_expr, ..
-    }) = base_plan
-    {
-        window_expr_groups.push(window_expr);
-        base_plan = Arc::unwrap_or_clone(input);
-    }
-
-    let name_preserver = NamePreserver::new_for_projection();
-    let mut slots_to_strip = BTreeSet::new();
-    let mut rewritten_groups = Vec::with_capacity(window_expr_groups.len());
-
-    for group in window_expr_groups {
-        let rewritten = group
-            .into_iter()
-            .map(|expr| {
-                let saved = name_preserver.save(&expr);
-                let res = expr.transform_up(|mut e| {
-                    if let Expr::WindowFunction(ref mut wf) = e
-                        && let Some(first_sort) = wf.params.order_by.first_mut()
-                        && !is_timestamp_range_order_logical_expr(&first_sort.expr)
-                    {
-                        let resolved = if let Expr::Column(col) = peel_alias_ref(&first_sort.expr) {
-                            resolve_hoisted_range_order_in_projections(col, &base_plan).map(
-                                |(tz_opt, depth, col_idx)| (col.clone(), tz_opt, depth, col_idx),
-                            )
-                        } else {
-                            None
-                        };
-                        if let Some((col, tz_opt, depth, col_idx)) = resolved {
-                            slots_to_strip.insert((depth, col_idx));
-                            first_sort.expr = wrap_timestamp_range_order(Expr::Column(col), tz_opt);
-                            return Ok(Transformed::yes(e));
-                        }
-                    }
-                    Ok(Transformed::no(e))
-                })?;
-                Ok(saved.restore(res.data))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        rewritten_groups.push(sync_window_group_range_order(rewritten, &name_preserver)?);
-    }
-
-    let max_depth = slots_to_strip.iter().map(|&(d, _)| d).max().unwrap_or(0);
-    let stripped_base =
-        strip_range_order_from_projection_chain(base_plan, 0, &slots_to_strip, max_depth)?;
-
-    let rebuilt = rewritten_groups
-        .into_iter()
-        .rev()
-        .try_fold(stripped_base, |child, exprs| {
-            Window::try_new(exprs, Arc::new(child)).map(LogicalPlan::Window)
-        })?;
-    Ok(Transformed::yes(rebuilt))
 }
 
 #[cfg(test)]

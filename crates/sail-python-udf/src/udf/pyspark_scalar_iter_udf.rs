@@ -102,7 +102,7 @@ impl StreamUDF for PySparkScalarPandasIterUDF {
         let passthrough_columns = self.output_schema.fields().len() - 1;
         let output_name = self.output_schema.field(passthrough_columns).name();
         let function = with_blocking_python(|py| -> PyUdfResult<_> {
-            let udf = PySparkUdfPayload::load(py, &self.payload, &self.config)?;
+            let udf = PySparkUdfPayload::load(py, &self.payload)?;
             Ok(PySpark::scalar_pandas_iter_udf(
                 py,
                 udf,

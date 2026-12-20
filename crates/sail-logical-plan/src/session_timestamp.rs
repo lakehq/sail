@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Session-aware rewriting of implicit and standalone temporal casts, binary/IN comparisons,
-//! and finite-offset temporal `RANGE` window `ORDER BY` expressions.
+//! Session-aware rewriting of implicit and standalone temporal casts and binary/IN comparisons.
 
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -15,8 +14,8 @@ use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{DFSchema, DFSchemaRef, Result, ScalarValue};
 use datafusion_expr::expr::{Cast, InList, ScalarFunction, TryCast};
 use datafusion_expr::{
-    BinaryExpr, Expr, ExprSchemable, Operator, ScalarUDF, Volatility, WindowFrame,
-    WindowFrameBound, WindowFrameUnits, cast, is_not_true, is_true, lit,
+    BinaryExpr, Expr, ExprSchemable, Operator, ScalarUDF, Volatility, cast, is_not_true, is_true,
+    lit,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::array::record_batch::normalize_field_timestamps_to_utc;
@@ -38,7 +37,6 @@ use sail_function::scalar::datetime::timestamp_cast::{
     ContainerTemporalCast, TimestampUnitDownscale, cast_timestamp_ltz_to_ntz,
     cast_timestamp_ntz_to_ltz,
 };
-use sail_function::scalar::datetime::timestamp_range_order::TimestampRangeOrder;
 
 fn unit_rank(unit: TimeUnit) -> u8 {
     match unit {
@@ -247,55 +245,6 @@ pub fn container_cast_requires_sail_temporal(src: &DataType, tgt: &DataType) -> 
             leaf_cast_requires_sail_temporal(src, tgt)
         }
         _ => false,
-    }
-}
-
-/// Returns `true` when `frame` is a `RANGE` window frame with at least one finite non-null
-/// `PRECEDING` or `FOLLOWING` offset bound.
-pub fn has_finite_range_offset(frame: &WindowFrame) -> bool {
-    frame.units == WindowFrameUnits::Range
-        && matches!(
-            (&frame.start_bound, &frame.end_bound),
-            (
-                WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v),
-                _
-            ) | (
-                _,
-                WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v)
-            ) if !v.is_null()
-        )
-}
-
-pub fn is_timestamp_range_order_logical_expr(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::ScalarFunction(func) if func.func.inner().is::<TimestampRangeOrder>()
-    )
-}
-
-pub fn extract_timestamp_range_order_timezone(expr: &Expr) -> Option<Option<Arc<str>>> {
-    let Expr::ScalarFunction(func) = expr else {
-        return None;
-    };
-    let marker = func.func.inner().downcast_ref::<TimestampRangeOrder>()?;
-    Some(marker.timezone_arc().cloned())
-}
-
-pub fn wrap_timestamp_range_order(expr: Expr, timezone: Option<Arc<str>>) -> Expr {
-    if is_timestamp_range_order_logical_expr(&expr) {
-        return expr;
-    }
-    ScalarUDF::from(TimestampRangeOrder::new(timezone)).call(vec![expr])
-}
-
-fn range_order_timezone_for_type(
-    order_type: &DataType,
-    session_tz: &Arc<str>,
-) -> Option<Option<Arc<str>>> {
-    match unwrap_dictionary_and_ree(order_type) {
-        DataType::Timestamp(_, Some(_)) => Some(Some(Arc::clone(session_tz))),
-        DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64 => Some(None),
-        _ => None,
     }
 }
 
@@ -518,21 +467,6 @@ impl<'a> SessionTimestampRewriter<'a> {
 
     fn rewrite_down(&self, expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         match expr {
-            Expr::WindowFunction(mut wf) => {
-                if has_finite_range_offset(&wf.params.window_frame)
-                    && wf.params.order_by.len() == 1
-                    && let Some(sort) = wf.params.order_by.first_mut()
-                    && !is_timestamp_range_order_logical_expr(&sort.expr)
-                    && let Ok(order_dt) = sort.expr.get_type(schema)
-                    && let Some(tz_opt) =
-                        range_order_timezone_for_type(&order_dt, &self.session_tz_arc)
-                {
-                    let inner = std::mem::replace(&mut sort.expr, lit(false));
-                    sort.expr = wrap_timestamp_range_order(inner, tz_opt);
-                    return Ok(Transformed::yes(Expr::WindowFunction(wf)));
-                }
-                Ok(Transformed::no(Expr::WindowFunction(wf)))
-            }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) if is_comparison(op) => {
                 if let Some(expr) = self.unwrap_date_cast(&left, op, &right, schema) {
                     Ok(Transformed::yes(expr))

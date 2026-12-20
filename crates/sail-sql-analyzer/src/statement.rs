@@ -8,7 +8,7 @@ use sail_common::utils::datetime::{
 };
 use sail_sql_parser::ast::config::ConfigValue;
 use sail_sql_parser::ast::expression::{
-    AtomExpr, BooleanLiteral, Expr, IntervalExpr, OrderDirection, UnaryOperator,
+    AtomExpr, BooleanLiteral, Expr, OrderDirection, UnaryOperator,
 };
 use sail_sql_parser::ast::identifier::{Ident, ObjectName};
 use sail_sql_parser::ast::keywords::{Cascade, Overwrite, Restrict};
@@ -40,7 +40,7 @@ use crate::expression::{
     expr_with_default_column_values, from_ast_expression, from_ast_function_arguments,
     from_ast_identifier_list, from_ast_object_name,
 };
-use crate::literal::interval::parse_calendar_interval;
+use crate::literal::interval::parse_calendar_interval_parts;
 use crate::query::{from_ast_query, from_ast_with_clause};
 use crate::value::from_ast_string;
 
@@ -2515,27 +2515,27 @@ fn from_ast_time_zone(
             Ok(value)
         }
         TimeZoneValue::Interval(_, interval) => {
-            let interval = *interval;
             // Spark requires a unit, so `INTERVAL '1 hour'` is not a time zone displacement.
-            if matches!(interval, IntervalExpr::Literal(_)) {
+            let Some(parts) = parse_calendar_interval_parts(*interval)? else {
                 return Err(invalid_displacement());
+            };
+            if parts.months != 0 {
+                return Err(interval_out_of_range(parts.months));
             }
-            let (months, days, microseconds) = parse_calendar_interval(interval, false)?;
-            if months != 0 {
-                return Err(interval_out_of_range(months));
+            if parts.days != 0 {
+                return Err(interval_out_of_range(parts.days));
             }
-            if days != 0 {
-                return Err(interval_out_of_range(days));
-            }
-            if microseconds.unsigned_abs() > MAX_TIME_ZONE_OFFSET_MICROS {
+            if parts.microseconds.unsigned_abs() > MAX_TIME_ZONE_OFFSET_MICROS {
                 return Err(interval_out_of_range(
-                    microseconds.unsigned_abs() / (MICROS_PER_HOUR as u64),
+                    parts.microseconds.unsigned_abs() / (MICROS_PER_HOUR as u64),
                 ));
             }
-            if microseconds % MICROS_PER_SECOND != 0 {
-                return Err(interval_out_of_range(microseconds / MICROS_PER_SECOND));
+            if parts.microseconds % MICROS_PER_SECOND != 0 {
+                return Err(interval_out_of_range(
+                    parts.microseconds / MICROS_PER_SECOND,
+                ));
             }
-            Ok(format_zone_offset(microseconds / MICROS_PER_SECOND))
+            Ok(format_zone_offset(parts.microseconds / MICROS_PER_SECOND))
         }
     }
 }
@@ -2627,17 +2627,6 @@ fn from_ast_set_property(property: SetPropertyKeyValue) -> SqlResult<(String, Op
     let key_is_string = matches!(key, PropertyKey::Literal(_));
     let key_is_plain = is_plain_config_key(&key);
     let key = from_ast_property_key(key)?;
-    // A missing time zone is not a property named `time`.
-    if value.is_none()
-        && key.eq_ignore_ascii_case("time")
-        && rest
-            .as_ref()
-            .is_some_and(|rest| rest.value.eq_ignore_ascii_case("zone"))
-    {
-        return Err(SqlError::invalid(
-            "[_LEGACY_ERROR_TEMP_0045] Invalid time zone displacement value.",
-        ));
-    }
     if rest.is_some() || key_is_string || !key_is_plain {
         return Err(SqlError::invalid(INVALID_SET_SYNTAX));
     }

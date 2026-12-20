@@ -101,22 +101,7 @@ message ExtendedPhysicalPlanNode {
     StagedFileWriteExecNode staged_file_write = 84;
     AvroSinkExecNode avro_sink = 85;
     IcebergStatisticsExecNode iceberg_statistics = 86;
-    SparkTimestampRangeWindowExecNode spark_timestamp_range_window = 87;
   }
-}
-
-message SparkTimestampRangeWindowFilter {
-  optional bytes expr = 1;
-}
-
-// The child plan is passed as the single extension input. `window_plan` carries
-// the `WindowAggExec` window expressions over an empty schema stub, and `filters`
-// preserves optional `FILTER (WHERE ...)` predicates omitted by DataFusion's
-// `PhysicalWindowExprNode`.
-message SparkTimestampRangeWindowExecNode {
-  bytes window_plan = 1;
-  bool can_repartition = 2;
-  repeated SparkTimestampRangeWindowFilter filters = 3;
 }
 
 // The child is the native aggregate. Its flattened group masks lose the number of empty sets.
@@ -399,7 +384,6 @@ message ExtendedScalarUdf {
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
     SparkDatePartUdf spark_date_part = 47;
     SparkDateTruncUdf spark_date_trunc = 48;
-    SparkTimestampRangeOrderUdf spark_timestamp_range_order = 49;
     SparkTimestampUnitDownscaleUdf spark_timestamp_unit_downscale = 50;
     SparkSchemaOfCsvUdf spark_schema_of_csv = 51;
     SparkSchemaOfJsonUdf spark_schema_of_json = 52;
@@ -423,8 +407,6 @@ message ExtendedScalarUdf {
     SparkTimestampDiffUdf spark_timestamp_diff = 136;
     SparkDateArithmeticUdf spark_date_arithmetic = 137;
     SparkMonthsBetweenUdf spark_months_between = 138;
-    SparkUnionExtractByTypeIdUdf spark_union_extract_by_type_id = 139;
-    SparkUnionRebuildUdf spark_union_rebuild = 140;
   }
 }
 
@@ -743,10 +725,6 @@ message SparkDateTruncUdf {
   optional string timezone = 1;
 }
 
-message SparkTimestampRangeOrderUdf {
-  optional string timezone = 1;
-}
-
 message SparkTimestampUnitDownscaleUdf {
   uint32 target_unit = 1;
   bool is_ltz = 2;
@@ -856,20 +834,13 @@ message SparkMonthsBetweenUdf {
   string session_timezone = 1;
 }
 
-message SparkUnionExtractByTypeIdUdf {
-  int32 type_id = 1;
-}
-
-message SparkUnionRebuildUdf {
-  bytes target_type = 1;
-}
-
 message StandardUdaf {}
 
 message ExtendedWindowUdf {
   oneof UdwfKind {
     StandardUdwf standard = 1;
     SparkFirstLastValueUdwf spark_first_last_value = 2;
+    SparkTemporalRangeUdwf spark_temporal_range = 3;
   }
 }
 
@@ -878,6 +849,30 @@ message StandardUdwf {}
 message SparkFirstLastValueUdwf {
   bool first = 1;
   bool ignore_nulls = 2;
+}
+
+enum TemporalRangeBoundKind {
+  TEMPORAL_RANGE_BOUND_KIND_CURRENT_ROW = 0;
+  TEMPORAL_RANGE_BOUND_KIND_PRECEDING = 1;
+  TEMPORAL_RANGE_BOUND_KIND_FOLLOWING = 2;
+}
+
+message SparkTemporalRangeUdwf {
+  bool inner_is_udwf = 1;
+  string inner_name = 2;
+  bytes inner_definition = 3;
+  bool distinct = 4;
+  TemporalRangeBoundKind start_bound_kind = 5;
+  optional bytes start_bound_value = 6;
+  TemporalRangeBoundKind end_bound_kind = 7;
+  optional bytes end_bound_value = 8;
+  bool descending = 9;
+  bool nulls_first = 10;
+  string timezone = 11;
+  uint32 inner_arg_count = 12;
+  bool has_filter = 13;
+  bool ignore_nulls = 14;
+  bytes input_schema = 15;
 }
 
 // Distinguishes Pandas (202) vs Arrow-native (252) grouped aggregate UDFs
@@ -978,7 +973,6 @@ message PySparkUdfConfig {
   bool binary_as_bytes = 9;
   bool python_udf_pandas_prefer_int_extension_dtype = 10;
   bool arrow_use_large_var_types = 11;
-  optional string pandas_fallback_timezone = 12;
 }
 
 message EquivalenceProperties {

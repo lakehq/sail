@@ -17,7 +17,6 @@ pub mod staging;
 pub mod table;
 #[cfg(test)]
 pub(crate) mod testing;
-pub mod union_udf;
 pub mod utils;
 pub mod write;
 

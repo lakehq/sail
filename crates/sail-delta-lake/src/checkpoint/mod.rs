@@ -1655,6 +1655,7 @@ mod tests {
     use object_store::path::Path;
     use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
     use parquet::arrow::AsyncArrowWriter;
+    use sail_common::datetime::timezone::SparkTimeZone;
     use url::Url;
     use uuid::Uuid;
 
@@ -2940,9 +2941,13 @@ mod tests {
             default_row_commit_version: None,
         }));
 
-        CheckpointManager::new(log_store.as_ref(), Uuid::nil())
-            .write_v2_checkpoint(5, state, store.clone())
-            .await?;
+        CheckpointManager::new(
+            log_store.as_ref(),
+            Uuid::nil(),
+            SparkTimeZone::FixedOffset(0),
+        )
+        .write_v2_checkpoint(5, state, store.clone())
+        .await?;
 
         let hint_bytes = store.get(&last_checkpoint_path()).await?.bytes().await?;
         let hint: serde_json::Value = serde_json::from_slice(&hint_bytes)?;

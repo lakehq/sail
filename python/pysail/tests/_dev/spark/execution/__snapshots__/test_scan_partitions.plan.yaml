@@ -488,9 +488,6 @@ data:
     physical_plan after WindowTopN:
     SAME TEXT AS ABOVE
 
-    physical_plan after RewriteTimestampRangeWindows:
-    SAME TEXT AS ABOVE
-
     physical_plan after WrapInputFileMetadataSource:
     SAME TEXT AS ABOVE
 
@@ -1060,9 +1057,6 @@ data:
 
 
     physical_plan after WindowTopN:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteTimestampRangeWindows:
     SAME TEXT AS ABOVE
 
     physical_plan after WrapInputFileMetadataSource:
@@ -1637,9 +1631,6 @@ data:
     physical_plan after WindowTopN:
     SAME TEXT AS ABOVE
 
-    physical_plan after RewriteTimestampRangeWindows:
-    SAME TEXT AS ABOVE
-
     physical_plan after WrapInputFileMetadataSource:
     SAME TEXT AS ABOVE
 
@@ -2212,9 +2203,6 @@ data:
     physical_plan after WindowTopN:
     SAME TEXT AS ABOVE
 
-    physical_plan after RewriteTimestampRangeWindows:
-    SAME TEXT AS ABOVE
-
     physical_plan after WrapInputFileMetadataSource:
     SAME TEXT AS ABOVE
 
@@ -2784,9 +2772,6 @@ data:
 
 
     physical_plan after WindowTopN:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteTimestampRangeWindows:
     SAME TEXT AS ABOVE
 
     physical_plan after WrapInputFileMetadataSource:
@@ -3361,9 +3346,6 @@ data:
     physical_plan after WindowTopN:
     SAME TEXT AS ABOVE
 
-    physical_plan after RewriteTimestampRangeWindows:
-    SAME TEXT AS ABOVE
-
     physical_plan after WrapInputFileMetadataSource:
     SAME TEXT AS ABOVE
 
@@ -3934,9 +3916,6 @@ data:
 
 
     physical_plan after WindowTopN:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteTimestampRangeWindows:
     SAME TEXT AS ABOVE
 
     physical_plan after WrapInputFileMetadataSource:
@@ -4510,9 +4489,6 @@ data:
     physical_plan after WindowTopN:
     SAME TEXT AS ABOVE
 
-    physical_plan after RewriteTimestampRangeWindows:
-    SAME TEXT AS ABOVE
-
     physical_plan after WrapInputFileMetadataSource:
     SAME TEXT AS ABOVE
 
@@ -5083,9 +5059,6 @@ data:
 
 
     physical_plan after WindowTopN:
-    SAME TEXT AS ABOVE
-
-    physical_plan after RewriteTimestampRangeWindows:
     SAME TEXT AS ABOVE
 
     physical_plan after WrapInputFileMetadataSource:

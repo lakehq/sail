@@ -15,11 +15,7 @@ Feature: Interval parsing, temporal + / - / try_add / try_subtract, and Interval
       Then query error <error>
 
       Examples:
-        | expr                                     | error                                         |
-        | INTERVAL 1.5 HOURS                       | (?i)INVALID_FRACTION                          |
-        | INTERVAL 1.1234567891 SECONDS            | (?i)INVALID_PRECISION                         |
-        | INTERVAL 1 NANOSECONDS                   | (?i)INVALID_UNIT                              |
-        | INTERVAL '1' YEAR TO DAY                 | (?i)UNSUPPORTED_FROM_TO_EXPRESSION            |
+        | expr                                     | error                                              |
         | INTERVAL '1 25:00:00' DAY TO SECOND      | (?i)(INVALID_INTERVAL_FORMAT\|ILLEGAL_ARGUMENT\|25) |
 
   Rule: DATE, TIMESTAMP, and STRING interval arithmetic in session timezone

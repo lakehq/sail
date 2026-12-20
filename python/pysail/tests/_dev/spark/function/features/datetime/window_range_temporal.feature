@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 Feature: Temporal RANGE window frames across timezones, DST transitions, month-end clamping, and NULL orderings
-  Validates SparkTimestampRangeWindowExec parity for sliding, half-unbounded, and free
+  Validates temporal RANGE window parity for sliding, half-unbounded, and free
   RANGE window frames over TIMESTAMP_LTZ, TIMESTAMP_NTZ, DATE, and TIME across all
   (ASC | DESC) x (NULLS FIRST | NULLS LAST) combinations and non-retractable aggregates.
 

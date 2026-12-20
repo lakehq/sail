@@ -4,6 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use datafusion::arrow::compute::SortOptions;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::catalog::Session;
@@ -34,17 +36,25 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
 use datafusion_datasource::{PartitionedFile, TableSchema};
-use datafusion_expr::{LogicalPlan, SortExpr, UserDefinedLogicalNode};
+use datafusion_expr::expr::{Alias, NullTreatment, WindowFunction, WindowFunctionParams};
+use datafusion_expr::logical_plan::Window;
+use datafusion_expr::{
+    Expr, ExprSchemable, LogicalPlan, SortExpr, UserDefinedLogicalNode, WindowFunctionDefinition,
+    WindowUDF,
+};
 use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion_physical_expr::{Partitioning, RangePartitioning, create_physical_sort_exprs};
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
 use sail_catalog_system::planner::SystemTablePhysicalPlanner;
+use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::logical_rewriter::LogicalRewriter;
 use sail_common_datafusion::rename::physical_plan::rename_projected_physical_plan;
 use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::session::job::{AccessCleanupExec, AccessCleanupNode};
 use sail_common_datafusion::session::shared_cte::SharedCteConfig;
+use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 use sail_common_datafusion::streaming::event::schema::{
     to_flow_event_field_names, to_flow_event_projection,
 };
@@ -102,12 +112,18 @@ use sail_physical_plan::streaming::filter::StreamFilterExec;
 use sail_physical_plan::streaming::limit::StreamLimitExec;
 use sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec;
 use sail_physical_plan::tail::TailExec;
+use sail_physical_plan::window_range::{
+    SparkTemporalRangeUdwf, TemporalRangeConfig, TemporalRangeInner, frame_has_finite_range_offset,
+    is_frame_using_udwf,
+};
 use sail_physical_plan::writer_input::has_query_partitions;
 use sail_plan::catalog::CatalogCommandNode;
 use sail_plan::procedure::LakeProcedureNode;
 use sail_plan::shared_cte::SharedCteBody;
 
-use crate::scalar_subquery::share_equivalent_scalar_subqueries;
+use crate::scalar_subquery::{
+    ensure_scalar_subquery_nullability, share_equivalent_scalar_subqueries,
+};
 use crate::shared_cte::{SharedCtePlanner, shared_cte_bodies};
 
 #[derive(Debug)]
@@ -301,6 +317,7 @@ impl ExtensionQueryPlanner {
         }
         logical_plan = sail_plan::function::prepare_async_functions(logical_plan)?;
         logical_plan = rewrite_nested_nullability_casts(logical_plan)?;
+        logical_plan = rewrite_temporal_range_windows(logical_plan, session)?;
         let extension_planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
             Arc::new(DeltaPhysicalPlanner),
             Arc::new(IcebergPhysicalPlanner),
@@ -313,8 +330,186 @@ impl ExtensionQueryPlanner {
             Arc::new(shared_ctes.clone()),
         ];
         let planner = DefaultPhysicalPlanner::with_extension_planners(extension_planners);
-        planner.create_physical_plan(&logical_plan, session).await
+        let plan = planner.create_physical_plan(&logical_plan, session).await?;
+        ensure_scalar_subquery_nullability(plan)
     }
+}
+
+/// Lowers temporal `RANGE` window functions with finite offset bounds into
+/// [`SparkTemporalRangeUdwf`] so they execute natively inside DataFusion's `WindowAggExec`.
+fn rewrite_temporal_range_windows(
+    plan: LogicalPlan,
+    session: &dyn Session,
+) -> datafusion::common::Result<LogicalPlan> {
+    let (session_tz_id, session_spark_tz, _) =
+        SparkSessionTimeZone::resolve(session.config_options())?;
+    let session_tz_arc: Arc<str> = Arc::from(session_tz_id);
+    plan.transform_down_with_subqueries(|node| {
+        let LogicalPlan::Window(window) = node else {
+            return Ok(Transformed::no(node));
+        };
+        let input_arrow_schema = Arc::clone(window.input.schema().inner());
+        let mut changed = false;
+        let window_expr = window
+            .window_expr
+            .into_iter()
+            .map(|expr| {
+                let (rewritten, expr_changed) = rewrite_temporal_range_window_expr(
+                    expr,
+                    window.input.schema(),
+                    &input_arrow_schema,
+                    &session_tz_arc,
+                    session_spark_tz,
+                )?;
+                changed |= expr_changed;
+                Ok(rewritten)
+            })
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
+        if !changed {
+            return Ok(Transformed::no(LogicalPlan::Window(Window {
+                input: window.input,
+                window_expr,
+                schema: window.schema,
+            })));
+        }
+        Ok(Transformed::yes(LogicalPlan::Window(
+            Window::try_new_with_schema(window_expr, window.input, window.schema)?,
+        )))
+    })
+    .data()
+}
+
+fn rewrite_temporal_range_window_expr(
+    expr: Expr,
+    input_schema: &DFSchema,
+    input_arrow_schema: &SchemaRef,
+    session_tz_id: &Arc<str>,
+    session_spark_tz: SparkTimeZone,
+) -> datafusion::common::Result<(Expr, bool)> {
+    let orig_name = match &expr {
+        Expr::Alias(_) => None,
+        _ => Some(expr.schema_name().to_string()),
+    };
+    let (alias, wf) = match expr {
+        Expr::Alias(alias) => match *alias.expr {
+            Expr::WindowFunction(wf) => (Some((alias.relation, alias.name, alias.metadata)), wf),
+            inner => {
+                return Ok((
+                    Expr::Alias(Alias {
+                        expr: Box::new(inner),
+                        relation: alias.relation,
+                        name: alias.name,
+                        metadata: alias.metadata,
+                    }),
+                    false,
+                ));
+            }
+        },
+        Expr::WindowFunction(wf) => (None, wf),
+        other => return Ok((other, false)),
+    };
+
+    let needs_rewrite = frame_has_finite_range_offset(&wf.params.window_frame)
+        && wf.params.order_by.len() == 1
+        && match &wf.fun {
+            WindowFunctionDefinition::AggregateUDF(_) => true,
+            WindowFunctionDefinition::WindowUDF(udwf) => {
+                !udwf.inner().is::<SparkTemporalRangeUdwf>() && is_frame_using_udwf(udwf)
+            }
+        };
+
+    let effective_tz = if needs_rewrite
+        && let Some(sort) = wf.params.order_by.first()
+        && let Ok(order_dt) = sort.expr.get_type(input_schema)
+    {
+        match unwrap_dictionary_and_ree(&order_dt) {
+            DataType::Timestamp(_, Some(_)) => Some((Arc::clone(session_tz_id), session_spark_tz)),
+            DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64 => {
+                Some((Arc::from("UTC"), SparkTimeZone::FixedOffset(0)))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let Some((timezone, spark_tz)) = effective_tz else {
+        let restored = match alias {
+            Some((relation, name, metadata)) => Expr::Alias(Alias {
+                expr: Box::new(Expr::WindowFunction(wf)),
+                relation,
+                name,
+                metadata,
+            }),
+            None => Expr::WindowFunction(wf),
+        };
+        return Ok((restored, false));
+    };
+
+    let WindowFunction { fun, params } = *wf;
+    let Some(sort) = params.order_by.first() else {
+        return internal_err!("temporal RANGE window missing ORDER BY");
+    };
+    let sort_options = SortOptions {
+        descending: !sort.asc,
+        nulls_first: sort.nulls_first,
+    };
+    let order_expr = sort.expr.clone();
+    let inner = match fun {
+        WindowFunctionDefinition::AggregateUDF(udaf) => TemporalRangeInner::Aggregate {
+            udaf,
+            distinct: params.distinct,
+        },
+        WindowFunctionDefinition::WindowUDF(udwf) => TemporalRangeInner::WindowUdf { udwf },
+    };
+    let inner_arg_count = params.args.len();
+    let mut packed_args = params.args;
+    packed_args.push(order_expr);
+    let has_filter = if let Some(filter) = params.filter {
+        packed_args.push(*filter);
+        true
+    } else {
+        false
+    };
+    let ignore_nulls = params.null_treatment == Some(NullTreatment::IgnoreNulls);
+    let udwf = SparkTemporalRangeUdwf::new(TemporalRangeConfig {
+        inner,
+        window_frame: Arc::new(params.window_frame.clone()),
+        sort_options,
+        timezone,
+        spark_tz,
+        inner_arg_count,
+        has_filter,
+        ignore_nulls,
+        input_schema: Arc::clone(input_arrow_schema),
+    });
+
+    let rewritten_wf = Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::WindowUDF(Arc::new(WindowUDF::from(udwf))),
+        params: WindowFunctionParams {
+            args: packed_args,
+            partition_by: params.partition_by,
+            order_by: params.order_by,
+            window_frame: params.window_frame,
+            filter: None,
+            null_treatment: None,
+            distinct: false,
+        },
+    }));
+
+    let wrapped = match alias {
+        Some((relation, name, metadata)) => Expr::Alias(Alias {
+            expr: Box::new(rewritten_wf),
+            relation,
+            name,
+            metadata,
+        }),
+        None => match orig_name {
+            Some(name) => rewritten_wf.alias(name),
+            None => rewritten_wf,
+        },
+    };
+    Ok((wrapped, true))
 }
 
 #[async_trait]
@@ -977,7 +1172,8 @@ fn plan_range_sample(
     )?);
     // Step 2: the physical optimizer runs on the main query after this node is planned,
     // and the sample is not part of it, so the sample is optimized here. This pushes
-    // the projection into the scan.
+    // the projection into the scan. The main query path also runs
+    // `ensure_scalar_subquery_nullability` after optimizing, so the sample does too.
     let Some(state) = session.as_any().downcast_ref::<SessionState>() else {
         return internal_err!("range repartitioning requires a session state");
     };
@@ -987,6 +1183,7 @@ fn plan_range_sample(
         .try_fold(sample, |plan, rule| {
             rule.optimize(plan, state.config_options())
         })?;
+    let sample = ensure_scalar_subquery_nullability(sample)?;
     // Step 3: the sample sizes, as in Spark. `sample_size` is the total number of rows
     // wanted. Each input partition keeps `partition_sample_size` rows. For example,
     // 200 partitions and 8 input partitions give 20,000 in total and 7,500 per partition.
@@ -1081,6 +1278,7 @@ mod tests {
     use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::{collect, collect_partitioned, displayable};
     use datafusion::prelude::{SessionConfig, SessionContext};
@@ -1089,6 +1287,7 @@ mod tests {
         AggregateUDF, ColumnarValue, Expr, LogicalPlanBuilder, ScalarUDF, TableSource, Volatility,
         cast, col, create_udf, lit, rollup, scalar_subquery, when,
     };
+    use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
     use object_store::memory::InMemory;
     use sail_common::spec;
     use sail_common_datafusion::min_max::min_max_agg::Max;
@@ -1099,6 +1298,37 @@ mod tests {
 
     fn schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
+    }
+
+    #[test]
+    fn scalar_subquery_projection_allows_zero_row_null() -> datafusion_common::Result<()> {
+        use datafusion::logical_expr::physical_planning_context::{
+            ScalarSubqueryResults, SubqueryIndex,
+        };
+        use datafusion::physical_expr::expressions::BinaryExpr;
+
+        let input_schema = schema();
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&input_schema)));
+        let scalar = Arc::new(ScalarSubqueryExpr::new(
+            DataType::Int64,
+            false,
+            SubqueryIndex::new(0),
+            ScalarSubqueryResults::new(1),
+        ));
+        let shifted = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("id", 0)),
+            datafusion_expr::Operator::Plus,
+            scalar,
+        ));
+        let projection: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            [ProjectionExpr::new(shifted, "shifted")],
+            input,
+        )?);
+
+        assert!(!projection.schema().field(0).is_nullable());
+        let projection = ensure_scalar_subquery_nullability(projection)?;
+        assert!(projection.schema().field(0).is_nullable());
+        Ok(())
     }
 
     fn memory_source(values: Vec<i64>) -> datafusion_common::Result<Arc<dyn TableSource>> {

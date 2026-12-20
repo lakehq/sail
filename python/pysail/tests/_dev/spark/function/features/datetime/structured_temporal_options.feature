@@ -5,8 +5,7 @@ Feature: Structured JSON, CSV, XML, and Variant temporal options and read vs wri
   from_json / from_csv / schema_of_json vs strict yyyy-MM-dd in from_xml / schema_of_xml /
   schema_of_csv), custom timeZone / timestampFormat / timestampNTZFormat / dateFormat /
   timeFormat options (including sub-minute offsets and TIME(0..9)), integer JSON epoch-seconds
-  on TIMESTAMP_LTZ, wide proleptic years, spark.sql.timestampType = TIMESTAMP_NTZ, and
-  CSV/JSON file data source custom format projections.
+  on TIMESTAMP_LTZ, wide proleptic years, and spark.sql.timestampType = TIMESTAMP_NTZ.
 
   Rule: Read vs write default patterns across JSON, CSV, and XML functions
 
@@ -73,63 +72,3 @@ Feature: Structured JSON, CSV, XML, and Variant temporal options and read vs wri
       Then query result
         | js_t_type     | csv_t_type    | xml_t_type    | vg_t_type     | vg_ltz_type | var_js                             |
         | timestamp_ntz | timestamp_ntz | timestamp_ntz | timestamp_ntz | timestamp   | {"ts":"2024-01-15 10:20:30-08:00"} |
-
-  Rule: CSV and JSON file data source custom format and timeZone options
-
-    Scenario: CSV and JSON tables honor custom timestampFormat, dateFormat, and timeZone options on read and write
-      Given variable csv_fmt_dir for temporary directory m6_csv_custom_fmt
-      Given variable json_fmt_dir for temporary directory m6_json_custom_fmt
-      Given final statement
-        """
-        DROP TABLE IF EXISTS m6_csv_fmt_tbl
-        """
-      Given final statement
-        """
-        DROP TABLE IF EXISTS m6_json_fmt_tbl
-        """
-      Given config spark.sql.session.timeZone = UTC
-      Given statement template
-        """
-        CREATE TABLE m6_csv_fmt_tbl (id INT, d DATE, ts TIMESTAMP)
-        USING csv
-        OPTIONS (
-          timeZone '+05:30:45',
-          dateFormat 'dd/MM/yyyy',
-          timestampFormat 'yyyy/MM/dd HH:mm:ss'
-        )
-        LOCATION {{ csv_fmt_dir.sql }}
-        """
-      Given statement template
-        """
-        CREATE TABLE m6_json_fmt_tbl (id INT, d DATE, ts TIMESTAMP)
-        USING json
-        OPTIONS (
-          timeZone '+05:30:45',
-          dateFormat 'dd/MM/yyyy',
-          timestampFormat 'yyyy/MM/dd HH:mm:ss'
-        )
-        LOCATION {{ json_fmt_dir.sql }}
-        """
-      Given statement
-        """
-        INSERT INTO m6_csv_fmt_tbl VALUES
-          (2, DATE '2024-07-15', timestamp_seconds(1721044800)),
-          (1, DATE '1970-01-01', timestamp_seconds(0))
-        """
-      Given statement
-        """
-        INSERT INTO m6_json_fmt_tbl VALUES
-          (2, DATE '2024-07-15', timestamp_seconds(1721044800)),
-          (1, DATE '1970-01-01', timestamp_seconds(0))
-        """
-      When query
-        """
-        SELECT c.id, c.d AS csv_d, unix_seconds(c.ts) AS csv_s, j.d AS json_d, unix_seconds(j.ts) AS json_s
-        FROM m6_csv_fmt_tbl c
-        JOIN m6_json_fmt_tbl j ON c.id = j.id
-        ORDER BY c.id
-        """
-      Then query result ordered
-        | id | csv_d      | csv_s      | json_d     | json_s     |
-        | 1  | 1970-01-01 | 0          | 1970-01-01 | 0          |
-        | 2  | 2024-07-15 | 1721044800 | 2024-07-15 | 1721044800 |

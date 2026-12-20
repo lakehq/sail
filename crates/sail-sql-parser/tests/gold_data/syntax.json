@@ -4187,7 +4187,7 @@
                         "nonTerminal": "IntervalValueWithUnit"
                       },
                       {
-                        "nonTerminal": "Vector(IntervalTailUnit)"
+                        "nonTerminal": "Vector(IntervalValueWithUnit)"
                       }
                     ]
                   },
@@ -4198,9 +4198,6 @@
                       },
                       {
                         "nonTerminal": "IntervalQualifier"
-                      },
-                      {
-                        "nonTerminal": "Vector(IntervalTailUnit)"
                       }
                     ]
                   },
@@ -4217,28 +4214,26 @@
             {
               "name": "IntervalQualifier",
               "node": {
-                "sequence": [
+                "choice": [
                   {
-                    "nonTerminal": "IntervalUnit"
+                    "sequence": [
+                      {
+                        "nonTerminal": "IntervalYearMonthUnit"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(To), IntervalYearMonthUnit))"
+                      }
+                    ]
                   },
                   {
-                    "nonTerminal": "Option(Tuple(Keyword(To), IntervalUnit))"
-                  }
-                ]
-              }
-            },
-            {
-              "name": "IntervalTailUnit",
-              "node": {
-                "sequence": [
-                  {
-                    "nonTerminal": "Expression"
-                  },
-                  {
-                    "nonTerminal": "IntervalUnit"
-                  },
-                  {
-                    "nonTerminal": "Option(Tuple(Keyword(To), IntervalUnit))"
+                    "sequence": [
+                      {
+                        "nonTerminal": "IntervalDayTimeUnit"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(To), IntervalDayTimeUnit))"
+                      }
+                    ]
                   }
                 ]
               }
@@ -4410,20 +4405,6 @@
                     "sequence": [
                       {
                         "nonTerminal": "Keyword(Microseconds)"
-                      }
-                    ]
-                  },
-                  {
-                    "sequence": [
-                      {
-                        "nonTerminal": "Keyword(Nanosecond)"
-                      }
-                    ]
-                  },
-                  {
-                    "sequence": [
-                      {
-                        "nonTerminal": "Keyword(Nanoseconds)"
                       }
                     ]
                   }
@@ -6037,22 +6018,6 @@
               "node": {
                 "terminal": {
                   "keyword": "NAMESPACES"
-                }
-              }
-            },
-            {
-              "name": "Keyword(Nanosecond)",
-              "node": {
-                "terminal": {
-                  "keyword": "NANOSECOND"
-                }
-              }
-            },
-            {
-              "name": "Keyword(Nanoseconds)",
-              "node": {
-                "terminal": {
-                  "keyword": "NANOSECONDS"
                 }
               }
             },
@@ -8822,14 +8787,6 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Tuple(Keyword(To), IntervalDayTimeUnit)"
-                }
-              }
-            },
-            {
-              "name": "Option(Tuple(Keyword(To), IntervalUnit))",
-              "node": {
-                "optional": {
-                  "nonTerminal": "Tuple(Keyword(To), IntervalUnit)"
                 }
               }
             },
@@ -13130,19 +13087,6 @@
               }
             },
             {
-              "name": "Tuple(Keyword(To), IntervalUnit)",
-              "node": {
-                "sequence": [
-                  {
-                    "nonTerminal": "Keyword(To)"
-                  },
-                  {
-                    "nonTerminal": "IntervalUnit"
-                  }
-                ]
-              }
-            },
-            {
               "name": "Tuple(Keyword(To), IntervalYearMonthUnit)",
               "node": {
                 "sequence": [
@@ -13760,10 +13704,10 @@
               }
             },
             {
-              "name": "Vector(IntervalTailUnit)",
+              "name": "Vector(IntervalValueWithUnit)",
               "node": {
                 "zeroOrMore": {
-                  "nonTerminal": "IntervalTailUnit"
+                  "nonTerminal": "IntervalValueWithUnit"
                 }
               }
             },

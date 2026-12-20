@@ -500,7 +500,7 @@ impl TryFrom<&SparkRuntimeConfig> for PySparkUdfConfig {
             .map(|x| x.to_string())
         {
             output = output
-                .with_spark_session_timezone(&value)
+                .with_session_timezone(&value)
                 .map_err(|e| SparkError::invalid(e.to_string()))?;
         }
 

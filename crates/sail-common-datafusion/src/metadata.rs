@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
@@ -87,55 +87,14 @@ pub fn coerced_fields_metadata<'a>(
 }
 // SPDX-SnippetEnd
 
-/// Marks a leaf `Timestamp(Nanosecond, _)` field originating from a Parquet physical `INT64`
-/// column with `LogicalType::Timestamp(NANOS)` (excluding `INT96` with `coerce_int96="ns"`),
-/// so Spark Connect rejects it at the outbound wire boundary (SPARK-40819) while internal
-/// queries and `CONVERT TO DELTA` can still read it.
-pub const SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY: &str = "SAIL:parquet:timestamp_nanos";
-
 /// Metadata keys that identify the logical type of a field value rather than
 /// column, catalog, or storage properties.
-pub const TYPE_METADATA_KEYS: [&str; 5] = [
+pub const TYPE_METADATA_KEYS: [&str; 4] = [
     EXTENSION_TYPE_NAME_KEY,
     EXTENSION_TYPE_METADATA_KEY,
     SAIL_SPARK_UDT_METADATA_KEY,
     SAIL_SPARK_INTERVAL_METADATA_KEY,
-    SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY,
 ];
-
-/// Returns `true` when `field` (or an inner `RunEndEncoded` value field) carries
-/// [`SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY`] and its unwrapped leaf type is
-/// `DataType::Timestamp(TimeUnit::Nanosecond, _)`.
-pub fn field_has_parquet_timestamp_nanos(field: &Field) -> bool {
-    if !matches!(
-        crate::data_type::unwrap_dictionary_and_ree(field.data_type()),
-        DataType::Timestamp(TimeUnit::Nanosecond, _)
-    ) {
-        return false;
-    }
-    if field
-        .metadata()
-        .contains_key(SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY)
-    {
-        return true;
-    }
-    let mut dt = field.data_type();
-    loop {
-        match dt {
-            DataType::Dictionary(_, values) => dt = values.as_ref(),
-            DataType::RunEndEncoded(_, values) => {
-                if values
-                    .metadata()
-                    .contains_key(SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY)
-                {
-                    return true;
-                }
-                dt = values.data_type();
-            }
-            _ => return false,
-        }
-    }
-}
 
 /// Returns the raw JSON value of [`SAIL_SPARK_INTERVAL_METADATA_KEY`] from `field`, falling back
 /// to the inner `values` field when `field.data_type()` wraps `RunEndEncoded`.
@@ -290,12 +249,6 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         .inner()
         .clone();
     metadata.remove(SAIL_SPARK_INTERVAL_METADATA_KEY);
-    if !matches!(
-        crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
-        DataType::Timestamp(TimeUnit::Nanosecond, _)
-    ) {
-        metadata.remove(SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY);
-    }
     if matches!(
         crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
         DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime | IntervalUnit::YearMonth)
@@ -1011,10 +964,6 @@ mod tests {
                     "interval".to_string(),
                 ),
                 (
-                    SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY.to_string(),
-                    "true".to_string(),
-                ),
-                (
                     SPARK_METADATA_JSON_KEY.to_string(),
                     "{\"comment\":\"c\"}".to_string(),
                 ),
@@ -1036,7 +985,6 @@ mod tests {
                 EXTENSION_TYPE_NAME_KEY,
                 SAIL_SPARK_INTERVAL_METADATA_KEY,
                 SAIL_SPARK_UDT_METADATA_KEY,
-                SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY,
             ]
         );
     }
@@ -1212,10 +1160,6 @@ mod tests {
                 (
                     SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
                     "interval".to_string(),
-                ),
-                (
-                    SAIL_PARQUET_TIMESTAMP_NANOS_METADATA_KEY.to_string(),
-                    "true".to_string(),
                 ),
                 (
                     SPARK_METADATA_JSON_KEY.to_string(),

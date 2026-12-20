@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, BooleanBuilder, Int32Array, Int64Array, UInt64Array,
+    Array, BooleanArray, BooleanBuilder, Int32Array, Int64Array, UInt64Array,
 };
 use datafusion::arrow::compute::{SortOptions, filter_record_batch};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};

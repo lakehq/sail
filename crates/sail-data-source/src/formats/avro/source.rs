@@ -245,9 +245,7 @@ fn adapt_avro_stream<R: std::io::BufRead + Send + 'static>(
     }
     let batch_adapter = BatchAdapterFactory::new(projected_file_schema)
         .with_adapter_factory(Arc::new(
-            SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new_relaxed_timezone(
-                field_matching,
-            ),
+            SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new(field_matching),
         ))
         .make_adapter(&reader_schema)?;
     Ok(futures::stream::iter(reader)

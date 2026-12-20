@@ -408,6 +408,7 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | SET TIME ZONE (INTERVAL 1 HOURS)   |
 
     # Spark names the error of an interval that it cannot read before it checks the range.
+    @sail-bug
     @spark-4
     Scenario Outline: SET TIME ZONE rejects the interval <value> with the error of Spark
       Given config spark.sql.session.timeZone = UTC

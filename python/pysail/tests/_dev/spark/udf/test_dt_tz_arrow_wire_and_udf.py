@@ -104,22 +104,6 @@ def test_non_pandas_udf_receives_os_local_naive_datetime_regardless_of_session_t
     [
         ("America/Los_Angeles", "1969-12-31 16:00:00"),
         ("Asia/Kolkata", "1970-01-01 05:30:00"),
-        pytest.param(
-            "+05:30:45",
-            "1970-01-01 05:30:45",
-            marks=pytest.mark.spark(
-                skip_if_jvm=True,
-                reason="JVM PySpark worker raises ArrowInvalid on sub-minute offsets; Sail supports via pandas_fallback_timezone",
-            ),
-        ),
-        pytest.param(
-            "SystemV/PST8PDT",
-            "1969-12-31 16:00:00",
-            marks=pytest.mark.spark(
-                skip_if_jvm=True,
-                reason="JVM PySpark worker raises ArrowInvalid on SystemV/*DT zones; Sail supports via pandas_fallback_timezone",
-            ),
-        ),
     ],
 )
 def test_pandas_udf_and_map_in_pandas_honor_session_timezone(spark, tz: str, expected_wall_clock: str) -> None:
