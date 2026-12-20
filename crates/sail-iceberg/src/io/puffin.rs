@@ -46,6 +46,11 @@ pub(crate) fn read_puffin_blobs(bytes: &[u8]) -> Result<Vec<StoredPuffinBlob>> {
         .and_then(|size| trailer.checked_sub(size))
         .filter(|start| bytes[..*start].ends_with(PUFFIN_MAGIC))
         .ok_or_else(|| invalid("bad footer size"))?;
+    // Blobs sit between the magic of the file and the magic of the footer.
+    let magic = PUFFIN_MAGIC.len();
+    let body = bytes
+        .get(magic..start - magic)
+        .ok_or_else(|| invalid("bad footer size"))?;
     let mut footer: serde_json::Value = serde_json::from_slice(&bytes[start..trailer])
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let Some(serde_json::Value::Array(blobs)) =
@@ -59,7 +64,10 @@ pub(crate) fn read_puffin_blobs(bytes: &[u8]) -> Result<Vec<StoredPuffinBlob>> {
             let position = |key: &str| blob[key].as_u64().and_then(|v| usize::try_from(v).ok());
             let payload = position("offset")
                 .zip(position("length"))
-                .and_then(|(offset, length)| bytes.get(offset..offset.checked_add(length)?))
+                .and_then(|(offset, length)| {
+                    let offset = offset.checked_sub(magic)?;
+                    body.get(offset..offset.checked_add(length)?)
+                })
                 .ok_or_else(|| invalid("blob out of bounds"))?
                 .to_vec();
             Ok((blob, payload))
@@ -84,10 +92,14 @@ mod tests {
 
         assert!(read_puffin_blobs(&bytes[1..]).is_err());
         assert!(read_puffin_blobs(b"PFA1").is_err());
-        let mut out_of_bounds = PUFFIN_MAGIC.to_vec();
-        let blob = serde_json::json!({"type": "custom-v1", "offset": 4, "length": 7000});
-        append_puffin_footer(&mut out_of_bounds, vec![blob])?;
-        assert!(read_puffin_blobs(&out_of_bounds).is_err());
+        // Past the end, over the leading magic, over the footer magic, and inside the footer.
+        for (offset, length) in [(4, 7000), (0, 4), (4, 8), (15, 2)] {
+            let mut bytes = PUFFIN_MAGIC.to_vec();
+            bytes.extend_from_slice(b"payload");
+            let blob = serde_json::json!({"type": "custom-v1", "offset": offset, "length": length});
+            append_puffin_footer(&mut bytes, vec![blob])?;
+            assert!(read_puffin_blobs(&bytes).is_err());
+        }
         Ok(())
     }
 }

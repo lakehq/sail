@@ -100,7 +100,7 @@ def test_table_stats_keeps_blobs_of_other_writers(spark, tmp_path):
         content = stats.read_bytes()
         start = len(content) - file["file-footer-size-in-bytes"]
         body, footer = content[:start], json.loads(content[start + 4 : -12])
-        # Two blobs that are in the file but not in the table metadata.
+        # Two blobs that differ only in their properties. The table metadata lists the first.
         for payload in (b"first", b"second"):
             footer["blobs"].append(
                 {
@@ -110,10 +110,15 @@ def test_table_stats_keeps_blobs_of_other_writers(spark, tmp_path):
                     "fields": [],
                     "offset": len(body),
                     "length": len(payload),
-                    "properties": {"key": "value"},
+                    "properties": {"key": payload.decode()},
                 }
             )
             body += payload
+        listed = {k: v for k, v in footer["blobs"][-2].items() if k not in {"offset", "length"}}
+        metadata_file = max((path / "metadata").glob("*.metadata.json"), key=lambda p: p.stat().st_mtime_ns)
+        metadata = json.loads(metadata_file.read_text())
+        metadata["statistics"][0]["blob-metadata"].append(listed)
+        metadata_file.write_text(json.dumps(metadata))
         encoded = json.dumps(footer).encode()
         stats.write_bytes(body + b"PFA1" + encoded + struct.pack("<ii", len(encoded), 0) + b"PFA1")
 
@@ -125,10 +130,11 @@ def test_table_stats_keeps_blobs_of_other_writers(spark, tmp_path):
         blobs = json.loads(content[-file["file-footer-size-in-bytes"] + 4 : -12])["blobs"]
         custom = [b for b in blobs if b["type"] == "custom-v1"]
         assert [content[b["offset"] : b["offset"] + b["length"]] for b in custom] == [b"first", b"second"]
-        assert all(b["properties"] == {"key": "value"} for b in custom)
+        assert [b["properties"] for b in custom] == [{"key": "first"}, {"key": "second"}]
         assert sorted(b["fields"] for b in blobs if b not in custom) == [[1], [2]]
-        # They are still left out of the table metadata, where some readers would reject them.
-        assert sorted(b["fields"] for b in file["blob-metadata"]) == [[1], [2]]
+        # The second is still left out of the table metadata, where some readers would reject it.
+        assert [b for b in file["blob-metadata"] if b["type"] == "custom-v1"] == [listed]
+        assert sorted(b["fields"] for b in file["blob-metadata"] if b != listed) == [[1], [2]]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
@@ -401,7 +407,11 @@ def test_stats_custom_metadata_path_and_avro_ancestor(spark, tmp_path, directory
         spark.sql(
             f"ALTER TABLE {name} SET TBLPROPERTIES ('write.format.default'='avro', 'write.metadata.path'='{escape_sql_string_literal(configured)}')"
         )
-        ndv = _local_file_path(spark.sql(f"CALL system.compute_table_stats('{name}')").first()[0])
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        # The second call has to find the file of the first one to keep the sketch of `p`.
+        result = spark.sql(f"CALL system.compute_table_stats(table => '{name}', columns => array('id'))").first()
+        ndv = _local_file_path(result.statistics_file)
+        assert b'"fields":[2]' in ndv.read_bytes()
         file = _local_file_path(spark.sql(f"CALL system.compute_partition_stats('{name}')").first()[0])
         assert ndv.parent == file.parent == metadata
         assert file.suffix == ".avro"

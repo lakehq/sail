@@ -183,15 +183,16 @@ pub(super) async fn compute(
         .iter()
         .find(|file| file.snapshot_id == snapshot.snapshot_id())
     {
-        let same =
-            |a: &BlobMetadata, b: &BlobMetadata| a.r#type == b.r#type && a.fields == b.fields;
         let computed = blob_metadata.len();
-        let (storage, object) = store.resolve(&existing.statistics_path)?;
+        let (storage, object) = store.statistics_object(ctx, &existing.statistics_path)?;
         let content = storage.get(&object).await?.bytes().await?;
         for (mut descriptor, payload) in read_puffin_blobs(&content)? {
             let blob: BlobMetadata = serde_json::from_value(descriptor.clone())
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            if blob_metadata[..computed].iter().any(|new| same(new, &blob)) {
+            if blob_metadata[..computed]
+                .iter()
+                .any(|new| new.r#type == blob.r#type && new.fields == blob.fields)
+            {
                 continue;
             }
             descriptor["offset"] = bytes.len().into();
@@ -199,7 +200,7 @@ pub(super) async fn compute(
             descriptors.push(descriptor);
             // Some readers reject blob types they do not know, so a blob that its writer left out
             // of the table metadata stays out.
-            if existing.blob_metadata.iter().any(|old| same(old, &blob)) {
+            if existing.blob_metadata.contains(&blob) {
                 blob_metadata.push(blob);
             }
         }
