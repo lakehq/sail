@@ -587,6 +587,7 @@ impl ExecutionPlan for DeltaCommitExec {
         // the table after the version 0 commit succeeds.
         let staged_create = self.staged_create.clone().filter(|_| !self.table_exists);
 
+        let properties = CommitProperties::with_checksum_config(context.session_config())?;
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
         let output_rows = MetricBuilder::new(&self.metrics).output_rows(partition);
@@ -1102,8 +1103,7 @@ impl ExecutionPlan for DeltaCommitExec {
                             }
                             _ => {
                                 let bootstrap_commit = CommitBuilder::from(
-                                    CommitProperties::default()
-                                        .with_user_metadata(user_metadata.clone()),
+                                    properties.clone().with_user_metadata(user_metadata.clone()),
                                 )
                                 .with_actions(bootstrap_actions)
                                 .build(None, log_store.clone(), operation)
@@ -1159,7 +1159,7 @@ impl ExecutionPlan for DeltaCommitExec {
                     result =
                         commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
                     CommitBuilder::from(
-                        CommitProperties::default()
+                        properties
                             .with_operation_metrics(operation_metrics)
                             .with_user_metadata(user_metadata),
                     )
@@ -1176,7 +1176,7 @@ impl ExecutionPlan for DeltaCommitExec {
                     operation_metrics.finalize_for(&operation);
                     result =
                         commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
-                    let mut commit_properties = CommitProperties::default()
+                    let mut commit_properties = properties
                         .with_operation_metrics(operation_metrics)
                         .with_user_metadata(user_metadata)
                         .with_reads_target_table(commit_context.reads_target_table)
@@ -1206,7 +1206,7 @@ impl ExecutionPlan for DeltaCommitExec {
             } else {
                 operation_metrics.finalize_for(&operation);
                 result = commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
-                let mut commit_properties = CommitProperties::default()
+                let mut commit_properties = properties
                     .with_operation_metrics(operation_metrics)
                     .with_user_metadata(user_metadata)
                     .with_reads_target_table(commit_context.reads_target_table);

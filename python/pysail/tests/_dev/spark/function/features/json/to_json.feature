@@ -193,8 +193,6 @@ Feature: to_json
         | 0  | {"id":0}                   | NULL            |
         | 1  | {"id":1,"typed":"present"} | {"a":1}         |
 
-    # TODO: honor the per-call ignoreNullFields option; Sail currently always omits null fields.
-    @sail-bug
     Scenario: to_json can retain null fields with the ignoreNullFields option
       When query
         """
@@ -205,8 +203,6 @@ Feature: to_json
         | result                    |
         | {"a":1,"b":null,"c":null} |
 
-    # TODO: use spark.sql.jsonGenerator.ignoreNullFields when no per-call option is supplied.
-    @sail-bug
     Scenario: to_json can retain null fields with the session configuration
       Given config spark.sql.jsonGenerator.ignoreNullFields = false
       When query
@@ -216,6 +212,19 @@ Feature: to_json
       Then query result
         | result                    |
         | {"a":1,"b":null,"c":null} |
+
+    Scenario: to_json per-call ignoreNullFields option overrides the session configuration
+      Given config spark.sql.jsonGenerator.ignoreNullFields = false
+      When query
+        """
+        SELECT
+          to_json(named_struct('a', 1, 'b', CAST(NULL AS STRING), 'nested', named_struct('x', 2, 'y', NULL))) AS session_false,
+          to_json(named_struct('a', 1, 'b', CAST(NULL AS STRING), 'nested', named_struct('x', 2, 'y', NULL)),
+            map('ignoreNullFields', 'true')) AS call_override_true
+        """
+      Then query result
+        | session_false                              | call_override_true       |
+        | {"a":1,"b":null,"nested":{"x":2,"y":null}} | {"a":1,"nested":{"x":2}} |
 
   Rule: Map key order
 
@@ -273,3 +282,45 @@ Feature: to_json
       Then query result
         | result                                                                                         |
         | {"alpha":{"alpha_inner":"A","zeta_inner":"Z"},"zeta":{"alpha_inner":"a","zeta_inner":"z"}} |
+
+  Rule: Decimal serialization
+
+    Scenario: to_json preserves sign, trailing zeros, and full precision for DECIMAL values
+      When query
+        """
+        SELECT
+          to_json(named_struct('d', CAST(-0.5 AS DECIMAL(10, 2)))) AS neg_frac,
+          to_json(named_struct('d', CAST(-1.5 AS DECIMAL(10, 2)))) AS neg_mixed,
+          to_json(named_struct('d', CAST(0.05 AS DECIMAL(10, 2)))) AS pos_frac,
+          to_json(named_struct('d', CAST(0 AS DECIMAL(10, 2)))) AS zero_value,
+          to_json(named_struct('d', CAST(12.5 AS DECIMAL(38, 9)), 'e', CAST(1 AS DECIMAL(10, 2)))) AS trailing_zeros,
+          to_json(named_struct('d', CAST('12345678901234567890.123456789' AS DECIMAL(38, 9)))) AS high_precision
+        """
+      Then query result
+        | neg_frac      | neg_mixed     | pos_frac     | zero_value   | trailing_zeros                | high_precision                             |
+        | {"d":-0.50}   | {"d":-1.50}   | {"d":0.05}   | {"d":0.00}   | {"d":12.500000000,"e":1.00}   | {"d":12345678901234567890.123456789}       |
+
+    Scenario: to_json preserves DECIMAL formatting in arrays and maps
+      When query
+        """
+        SELECT
+          to_json(array(CAST(-0.5 AS DECIMAL(10, 2)), CAST(12.5 AS DECIMAL(10, 2)))) AS arr_result,
+          to_json(map(CAST(-0.5 AS DECIMAL(10, 2)), CAST(12.5 AS DECIMAL(38, 9)))) AS map_result
+        """
+      Then query result
+        | arr_result     | map_result               |
+        | [-0.50,12.50]  | {"-0.50":12.500000000}   |
+
+    Scenario: to_json uses Spark scientific notation for small DECIMAL values
+      When query
+        """
+        SELECT
+          to_json(named_struct('d', CAST(0 AS DECIMAL(10, 6)))) AS zero_s6,
+          to_json(named_struct('d', CAST(0 AS DECIMAL(10, 9)))) AS zero_s9,
+          to_json(named_struct('d', CAST('0.000000001' AS DECIMAL(10, 9)))) AS one_s9,
+          to_json(named_struct('d', CAST('0.00000123' AS DECIMAL(10, 8)))) AS plain_boundary,
+          to_json(named_struct('d', CAST('-0.000000123' AS DECIMAL(10, 9)))) AS sci_neg
+        """
+      Then query result
+        | zero_s6        | zero_s9    | one_s9     | plain_boundary   | sci_neg        |
+        | {"d":0.000000} | {"d":0E-9} | {"d":1E-9} | {"d":0.00000123} | {"d":-1.23E-7} |

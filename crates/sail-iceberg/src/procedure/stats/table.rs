@@ -22,13 +22,15 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
 };
 use futures::TryStreamExt;
+use object_store::ObjectStoreExt;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use url::Url;
 
 use super::alpha::{AlphaSketch, merge_compact_sketches};
 use crate::datasource::IcebergScan;
-use crate::io::puffin::{PUFFIN_MAGIC, append_puffin_footer};
+use crate::io::StoreContext;
+use crate::io::puffin::{PUFFIN_MAGIC, append_puffin_footer, read_puffin_blobs};
 use crate::spec::{
     BlobMetadata, Datum, Literal, NestedFieldRef, PrimitiveType, Schema, Snapshot, StatisticsFile,
     TableMetadata, Type,
@@ -52,24 +54,28 @@ pub struct TableStatsPlan {
 
 pub(crate) struct PrecomputedTableStats {
     pub(crate) snapshot_id: i64,
-    pub(crate) file_footer_size_in_bytes: i64,
-    pub(crate) blob_metadata: Vec<BlobMetadata>,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) sequence_number: i64,
+    pub(crate) per_column_sketches: Vec<(i32, (Vec<u8>, i64))>,
 }
 
 impl PrecomputedTableStats {
-    pub(crate) fn to_statistics_file(&self, path: String) -> (StatisticsFile, Vec<u8>) {
-        (
-            StatisticsFile {
-                snapshot_id: self.snapshot_id,
-                statistics_path: path,
-                file_size_in_bytes: self.bytes.len() as i64,
-                file_footer_size_in_bytes: self.file_footer_size_in_bytes,
-                key_metadata: None,
-                blob_metadata: self.blob_metadata.clone(),
-            },
-            self.bytes.clone(),
+    pub(crate) async fn to_statistics_file(
+        &self,
+        ctx: &TaskContext,
+        store: &StoreContext,
+        metadata: &TableMetadata,
+        path: String,
+    ) -> Result<(StatisticsFile, Vec<u8>)> {
+        build_puffin_file(
+            ctx,
+            store,
+            metadata,
+            self.snapshot_id,
+            self.sequence_number,
+            &self.per_column_sketches,
+            path,
         )
+        .await
     }
 }
 
@@ -1147,6 +1153,7 @@ async fn execute_partition_sketches(
 // [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/NDVSketchUtil.java
 pub(super) async fn compute(
     ctx: &TaskContext,
+    store: &StoreContext,
     url: &Url,
     metadata: &TableMetadata,
     snapshot: &Snapshot,
@@ -1250,29 +1257,37 @@ pub(super) async fn compute(
             .collect()
     };
 
-    let precomputed = build_puffin_payload(
+    build_puffin_file(
+        ctx,
+        store,
+        metadata,
         snapshot.snapshot_id(),
         snapshot.sequence_number(),
-        per_column_sketches,
-    )?;
-    Ok(precomputed.to_statistics_file(path))
+        &per_column_sketches,
+        path,
+    )
+    .await
 }
 
-pub(crate) fn build_puffin_payload(
+async fn build_puffin_file(
+    ctx: &TaskContext,
+    store: &StoreContext,
+    metadata: &TableMetadata,
     snapshot_id: i64,
     sequence_number: i64,
-    per_column_sketches: Vec<(i32, (Vec<u8>, i64))>,
-) -> Result<PrecomputedTableStats> {
+    per_column_sketches: &[(i32, (Vec<u8>, i64))],
+    path: String,
+) -> Result<(StatisticsFile, Vec<u8>)> {
     let mut bytes = PUFFIN_MAGIC.to_vec();
     let mut blob_metadata = Vec::with_capacity(per_column_sketches.len());
     let mut descriptors = Vec::with_capacity(per_column_sketches.len());
     for (field_id, (compact, estimate)) in per_column_sketches {
-        let payload = zstd::bulk::compress(&compact, 0)?;
+        let payload = zstd::bulk::compress(compact, 0)?;
         let blob = BlobMetadata {
             r#type: "apache-datasketches-theta-v1".into(),
             snapshot_id,
             sequence_number,
-            fields: vec![field_id],
+            fields: vec![*field_id],
             properties: HashMap::from([("ndv".into(), estimate.to_string())]),
         };
         let mut descriptor =
@@ -1284,13 +1299,46 @@ pub(crate) fn build_puffin_payload(
         descriptors.push(descriptor);
         blob_metadata.push(blob);
     }
+    // A snapshot has one statistics file, so blobs that are not recomputed must be copied.
+    if let Some(existing) = metadata
+        .statistics
+        .iter()
+        .find(|file| file.snapshot_id == snapshot_id)
+    {
+        let computed = blob_metadata.len();
+        let (storage, object) = store.statistics_object(ctx, &existing.statistics_path)?;
+        let content = storage.get(&object).await?.bytes().await?;
+        for (mut descriptor, payload) in read_puffin_blobs(&content)? {
+            let blob: BlobMetadata = serde_json::from_value(descriptor.clone())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if blob_metadata[..computed]
+                .iter()
+                .any(|new| new.r#type == blob.r#type && new.fields == blob.fields)
+            {
+                continue;
+            }
+            descriptor["offset"] = bytes.len().into();
+            bytes.extend_from_slice(&payload);
+            descriptors.push(descriptor);
+            // Some readers reject blob types they do not know, so a blob that its writer left out
+            // of the table metadata stays out.
+            if existing.blob_metadata.contains(&blob) {
+                blob_metadata.push(blob);
+            }
+        }
+    }
     let footer = append_puffin_footer(&mut bytes, descriptors)?;
-    Ok(PrecomputedTableStats {
-        snapshot_id,
-        file_footer_size_in_bytes: footer,
-        blob_metadata,
+    Ok((
+        StatisticsFile {
+            snapshot_id,
+            statistics_path: path,
+            file_size_in_bytes: bytes.len() as i64,
+            file_footer_size_in_bytes: footer,
+            key_metadata: None,
+            blob_metadata,
+        },
         bytes,
-    })
+    ))
 }
 
 pub(crate) async fn merge_sketch_stream(
@@ -1343,7 +1391,11 @@ pub(crate) async fn merge_sketch_stream(
         let sketch = merge_compact_sketches(parts).map_err(DataFusionError::Execution)?;
         merged.push((field_id, sketch));
     }
-    build_puffin_payload(plan.snapshot_id, plan.sequence_number, merged)
+    Ok(PrecomputedTableStats {
+        snapshot_id: plan.snapshot_id,
+        sequence_number: plan.sequence_number,
+        per_column_sketches: merged,
+    })
 }
 
 #[cfg(test)]

@@ -319,7 +319,9 @@ impl ComputeStats {
             Self::PrecomputedTable(stats) => {
                 let filename = format!("{id}-{}.stats", uuid::Uuid::new_v4());
                 let path = metadata_path(&filename)?;
-                let (file, bytes) = stats.to_statistics_file(path.clone());
+                let (file, bytes) = stats
+                    .to_statistics_file(ctx, store, metadata, path.clone())
+                    .await?;
                 (TableUpdate::SetStatistics { statistics: file }, bytes, path)
             }
             Self::Table { columns, .. } => {
@@ -327,6 +329,7 @@ impl ComputeStats {
                 let path = metadata_path(&filename)?;
                 let (file, bytes) = table::compute(
                     ctx,
+                    store,
                     table_url,
                     metadata,
                     snapshot,
