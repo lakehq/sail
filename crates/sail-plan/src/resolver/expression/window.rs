@@ -30,7 +30,7 @@ use crate::function::common::{FunctionContextInput, WinFunctionInput, get_null_t
 use crate::function::get_built_in_window_function;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
-use crate::resolver::expression::udf::inline_udf_display_name;
+use crate::resolver::expression::udf::udf_display_name;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -149,12 +149,12 @@ impl PlanResolver<'_> {
                             distinct: is_distinct,
                         },
                     }));
-                    (
-                        window,
-                        display_function_name,
-                        argument_display_names,
+                    let name = udf_display_name(
+                        &display_function_name,
+                        &argument_display_names,
                         is_distinct,
-                    )
+                    );
+                    return Ok(NamedExpr::new(vec![name], window));
                 } else {
                     let (argument_display_names, arguments) = self
                         .resolve_expressions_and_names(arguments, schema, state)
@@ -273,7 +273,7 @@ impl PlanResolver<'_> {
                         distinct: is_distinct,
                     },
                 }));
-                let name = inline_udf_display_name(&function_name, &argument_display_names);
+                let name = udf_display_name(&function_name, &argument_display_names, is_distinct);
                 return Ok(NamedExpr::new(vec![name], window));
             }
             _ => {

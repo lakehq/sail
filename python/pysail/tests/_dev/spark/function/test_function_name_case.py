@@ -8,6 +8,7 @@ whose names Spark extends with the window specification.
 """
 
 import pandas as pd
+import pytest
 from pyspark.sql import Window
 from pyspark.sql import functions as F  # noqa: N812
 from pyspark.sql.types import LongType
@@ -62,3 +63,40 @@ def test_a_window_function_is_named_after_the_function(spark):
         "DENSE_RANK()",
         "PERCENT_RANK()",
     ]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Spark resolves the built-in rank first")
+def test_registered_udf_named_rank_keeps_its_name(spark):
+    spark.udf.register("rank", lambda x: x, LongType())
+    try:
+        assert spark.sql("SELECT RANK(id) FROM range(2)").columns == ["rank(id)"]
+    finally:
+        spark.sql("DROP TEMPORARY FUNCTION IF EXISTS rank")
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Spark resolves the built-in percent_rank first")
+def test_registered_window_udaf_named_percent_rank_keeps_its_name(spark):
+    @F.pandas_udf("double")
+    def total(v: pd.Series) -> float:
+        return float(v.sum())
+
+    spark.udf.register("percent_rank", total)
+    try:
+        df = spark.sql("SELECT PERCENT_RANK(id) OVER () FROM range(2)")
+        assert df.columns[0].split(" OVER ")[0] == "percent_rank(id)"
+    finally:
+        spark.sql("DROP TEMPORARY FUNCTION IF EXISTS percent_rank")
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Spark rejects DISTINCT for Python aggregate functions")
+def test_registered_udaf_keeps_distinct_in_its_name(spark):
+    @F.pandas_udf("double")
+    def total(v: pd.Series) -> float:
+        return float(v.sum())
+
+    spark.udf.register("MyTotal", total)
+    try:
+        df = spark.sql("SELECT MYTOTAL(DISTINCT id) FROM range(2)")
+        assert df.columns == ["MyTotal(DISTINCT id)"]
+    finally:
+        spark.sql("DROP TEMPORARY FUNCTION IF EXISTS MyTotal")

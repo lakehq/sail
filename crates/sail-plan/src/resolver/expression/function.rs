@@ -126,13 +126,11 @@ impl PlanResolver<'_> {
         // depend on the case of the call: `MAX(k)`, `Max(k)` and `max(k)` are all named `max(k)`.
         // A built-in function is known by its lower-case name, and a user-defined one by the name
         // it was registered under.
-        let mut display_function_name = canonical_function_name.clone();
         // FIXME: `is_user_defined_function` is always false,
         //   so we need to check UDFs before built-in functions.
-        let is_builtin = registered.is_none();
+        let registered_name = registered.as_ref().map(|udf| udf.name().to_string());
         let func = match registered {
             Some(udf) => {
-                display_function_name = udf.name().to_string();
                 if ignore_nulls.is_some() || filter.is_some() || order_by.is_some() {
                     return Err(PlanError::invalid("invalid scalar function clause"));
                 }
@@ -295,13 +293,16 @@ impl PlanResolver<'_> {
             } else {
                 argument_display_names
             };
+        // Registered functions may share a name with a built-in, but not its display rules.
+        if let Some(name) = registered_name {
+            let name = super::udf::udf_display_name(&name, &argument_display_names, is_distinct);
+            return Ok(NamedExpr::new(vec![name], func));
+        }
         // Spark renders the microsecond overload as its zero-argument expression.
-        if is_builtin
-            && matches!(
-                canonical_function_name.as_str(),
-                "current_timestamp" | "now" | "localtimestamp"
-            )
-        {
+        if matches!(
+            canonical_function_name.as_str(),
+            "current_timestamp" | "now" | "localtimestamp"
+        ) {
             argument_display_names.clear();
         }
         // Only the built-in norm displays its default degree, not same-named UDFs.
@@ -331,7 +332,7 @@ impl PlanResolver<'_> {
             field.name().to_string()
         } else {
             service.plan_formatter().function_to_string(
-                &display_function_name,
+                &canonical_function_name,
                 argument_display_names.iter().map(|x| x.as_str()).collect(),
                 is_distinct,
             )?

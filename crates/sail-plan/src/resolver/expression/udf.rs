@@ -35,10 +35,15 @@ fn find_aggregate_in_expr(expr: &Expr) -> Option<String> {
     found
 }
 
-/// Spark names an inline user-defined function after its Python function, as written, even
+/// Use the registered name or the inline Python function name, even
 /// when a built-in function with the same name is spelled differently, such as `COS`.
-pub(super) fn inline_udf_display_name(name: &str, argument_display_names: &[String]) -> String {
-    format!("{name}({})", argument_display_names.join(", "))
+pub(super) fn udf_display_name(
+    name: &str,
+    argument_display_names: &[String],
+    is_distinct: bool,
+) -> String {
+    let distinct = if is_distinct { "DISTINCT " } else { "" };
+    format!("{name}({distinct}{})", argument_display_names.join(", "))
 }
 
 impl PlanResolver<'_> {
@@ -108,7 +113,7 @@ impl PlanResolver<'_> {
             is_distinct,
             state,
         )?;
-        let name = inline_udf_display_name(&function_name, &argument_display_names);
+        let name = udf_display_name(&function_name, &argument_display_names, is_distinct);
         Ok(NamedExpr::new(vec![name], func))
     }
 
