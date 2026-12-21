@@ -366,3 +366,355 @@ def test_dictionary_arrow_type_through_udfs_and_udafs(spark, tmp_path: Path) -> 
     out_nn = _read_arrow(dst_nn)
     assert out_nn.schema.field("c_d_nn").nullable is False
     assert not out_nn.schema.field("c_d_nn").metadata
+
+
+def _spliced_ree_ipc_stream(
+    col_specs: list[tuple[str, pa.Array, pa.Field]],
+    struct_to_ree_paths: set[tuple[str, ...]],
+) -> bytes:
+    """Builds an Arrow IPC stream preserving custom RunEndEncoded child names, nullability, and metadata."""
+    import struct
+
+    def split_schema(raw: bytes) -> tuple[bytes, bytes]:
+        meta_len = struct.unpack_from("<I", raw, 4)[0]
+        end = 8 + meta_len
+        return raw[:end], raw[end:]
+
+    real_schema = pa.schema(
+        [
+            pa.field(name, arr.type, nullable=fake_field.nullable, metadata=fake_field.metadata)
+            for name, arr, fake_field in col_specs
+        ]
+    )
+    sink_real = pa.BufferOutputStream()
+    with ipc.new_stream(sink_real, real_schema) as writer:
+        writer.write_batch(pa.RecordBatch.from_arrays([arr for _, arr, _ in col_specs], schema=real_schema))
+    _, batch_and_eos = split_schema(sink_real.getvalue().to_pybytes())
+
+    fake_schema = pa.schema([fake_field for _, _, fake_field in col_specs])
+    sink_fake = pa.BufferOutputStream()
+    with ipc.new_stream(sink_fake, fake_schema):
+        pass
+    schema_msg, _ = split_schema(sink_fake.getvalue().to_pybytes())
+
+    buf = bytearray(schema_msg)
+    msg_base = 8
+
+    def field_pos(tbl: int, slot: int) -> int | None:
+        vtable = tbl - struct.unpack_from("<i", buf, tbl)[0]
+        vlen = struct.unpack_from("<H", buf, vtable)[0]
+        voff = 4 + 2 * slot
+        if voff >= vlen:
+            return None
+        off = struct.unpack_from("<H", buf, vtable + voff)[0]
+        return None if off == 0 else tbl + off
+
+    def read_str(tbl: int, slot: int) -> str:
+        pos = field_pos(tbl, slot)
+        if pos is None:
+            return ""
+        s = pos + struct.unpack_from("<I", buf, pos)[0]
+        n = struct.unpack_from("<I", buf, s)[0]
+        return buf[s + 4 : s + 4 + n].decode("utf-8")
+
+    def read_vec(tbl: int, slot: int) -> list[int]:
+        pos = field_pos(tbl, slot)
+        if pos is None:
+            return []
+        vec = pos + struct.unpack_from("<I", buf, pos)[0]
+        n = struct.unpack_from("<I", buf, vec)[0]
+        return [vec + 4 + 4 * i + struct.unpack_from("<I", buf, vec + 4 + 4 * i)[0] for i in range(n)]
+
+    msg_tbl = msg_base + struct.unpack_from("<I", buf, msg_base)[0]
+    hdr_p = field_pos(msg_tbl, 2)
+    assert hdr_p is not None
+    schema_tbl = hdr_p + struct.unpack_from("<I", buf, hdr_p)[0]
+    flipped: set[tuple[str, ...]] = set()
+
+    def walk(fld: int, path: tuple[str, ...]) -> None:
+        if path in struct_to_ree_paths:
+            tt_p = field_pos(fld, 2)
+            assert tt_p is not None
+            assert buf[tt_p] == 13
+            buf[tt_p] = 22
+            flipped.add(path)
+        for child in read_vec(fld, 5):
+            walk(child, (*path, read_str(child, 0)))
+
+    for fld in read_vec(schema_tbl, 1):
+        walk(fld, (read_str(fld, 0),))
+
+    assert flipped == struct_to_ree_paths
+    return bytes(buf) + batch_and_eos
+
+
+def _register_ipc_view(spark, name: str, ipc_bytes: bytes) -> None:
+    from pyspark.sql.connect import proto
+    from pyspark.sql.connect.dataframe import DataFrame as ConnectDataFrame
+    from pyspark.sql.connect.plan import LogicalPlan
+
+    class _RawLocalRelation(LogicalPlan):
+        def __init__(self, raw_bytes: bytes) -> None:
+            super().__init__(None)
+            self._raw_bytes = raw_bytes
+
+        def plan(self, _session):
+            rel = proto.Relation()
+            rel.local_relation.data = self._raw_bytes
+            return rel
+
+    rel = _RawLocalRelation(ipc_bytes)
+    df = (
+        ConnectDataFrame.withPlan(rel, session=spark)
+        if hasattr(ConnectDataFrame, "withPlan")
+        else ConnectDataFrame(rel, spark)
+    )
+    df.createOrReplaceTempView(name)
+
+
+def _ree_placeholder_struct(
+    value_type: pa.DataType,
+    *,
+    value_nullable: bool,
+    value_meta: dict[str, str] | None = None,
+    value_name: str = "values",
+) -> pa.StructType:
+    return pa.struct(
+        [
+            pa.field("run_ends", pa.int32(), nullable=False),
+            pa.field(value_name, value_type, nullable=value_nullable, metadata=value_meta),
+        ]
+    )
+
+
+def _read_ipc_footer_fields(directory: Path) -> list[dict[str, object]]:
+    import struct
+
+    files = sorted(f for f in directory.rglob("*.arrow") if f.is_file())
+    assert files, f"No .arrow files written under {directory}"
+    raw = files[0].read_bytes()
+    footer_len = struct.unpack_from("<i", raw, len(raw) - 10)[0]
+    fb = len(raw) - 10 - footer_len
+
+    def get_slot(tbl: int, idx: int) -> int | None:
+        vtable = tbl - struct.unpack_from("<i", raw, fb + tbl)[0]
+        vlen = struct.unpack_from("<H", raw, fb + vtable)[0]
+        slot = 4 + 2 * idx
+        if slot >= vlen:
+            return None
+        off = struct.unpack_from("<H", raw, fb + vtable + slot)[0]
+        return None if off == 0 else tbl + off
+
+    def read_str(tbl: int, idx: int) -> str:
+        pos = get_slot(tbl, idx)
+        if pos is None:
+            return ""
+        s = pos + struct.unpack_from("<I", raw, fb + pos)[0]
+        n = struct.unpack_from("<I", raw, fb + s)[0]
+        return raw[fb + s + 4 : fb + s + 4 + n].decode("utf-8")
+
+    def read_vec(tbl: int, idx: int) -> list[int]:
+        pos = get_slot(tbl, idx)
+        if pos is None:
+            return []
+        vec = pos + struct.unpack_from("<I", raw, fb + pos)[0]
+        n = struct.unpack_from("<I", raw, fb + vec)[0]
+        return [vec + 4 + 4 * i + struct.unpack_from("<I", raw, fb + vec + 4 + 4 * i)[0] for i in range(n)]
+
+    def parse_field(ft: int) -> dict[str, object]:
+        np = get_slot(ft, 1)
+        ttp = get_slot(ft, 2)
+        meta = {read_str(kv, 0): read_str(kv, 1) for kv in read_vec(ft, 6)}
+        return {
+            "name": read_str(ft, 0),
+            "type_id": raw[fb + ttp] if ttp is not None else 0,
+            "nullable": bool(raw[fb + np]) if np is not None else False,
+            "meta": meta,
+            "children": [parse_field(ch) for ch in read_vec(ft, 5)],
+        }
+
+    footer_tbl = struct.unpack_from("<I", raw, fb)[0]
+    schema_p = get_slot(footer_tbl, 1)
+    assert schema_p is not None
+    schema_tbl = schema_p + struct.unpack_from("<I", raw, fb + schema_p)[0]
+    return [parse_field(ft) for ft in read_vec(schema_tbl, 1)]
+
+
+def test_nested_encoded_structs_single_arg_coalesce_and_ree_union_nullif(spark, tmp_path: Path) -> None:
+    id3 = pa.array([0, 1, 2], type=pa.int32())
+    x64 = pa.array([10, None, 30], type=pa.int64())
+    x32 = pa.array([10, None, 30], type=pa.int32())
+    dict_inner = pa.DictionaryArray.from_arrays(
+        pa.array([0, 1, 2], type=pa.int32()), pa.StructArray.from_arrays([x64], names=["x"])
+    )
+    ree_inner = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2, 3], type=pa.int32()), pa.StructArray.from_arrays([x32], names=["x"])
+    )
+    st_dict = pa.StructArray.from_arrays([dict_inner], names=["a"])
+    st_ree = pa.StructArray.from_arrays([ree_inner], names=["a"])
+
+    t6_nu = pa.array([3723_123_456_000, None, 14706_654_321_000], type=pa.time64("ns"))
+    t6_nn = pa.array([3723_123_456_000, 7324_000_000_000, 14706_654_321_000], type=pa.time64("ns"))
+    st_ree_t6_cust = pa.StructArray.from_arrays(
+        [pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3], type=pa.int32()), t6_nu)], names=["a"]
+    )
+    st_ree_t6_vnn = pa.StructArray.from_arrays(
+        [pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3], type=pa.int32()), t6_nn)], names=["a"]
+    )
+
+    su_a = pa.UnionArray.from_sparse(
+        pa.array([0, 1, 0], type=pa.int8()),
+        [pa.array([10, 20, 30], type=pa.int32()), pa.array(["a", "b", "c"], type=pa.string())],
+        field_names=["i", "s"],
+    )
+    su_b = pa.UnionArray.from_sparse(
+        pa.array([0, 0, 1], type=pa.int8()),
+        [pa.array([10, 99, 30], type=pa.int32()), pa.array(["x", "y", "c"], type=pa.string())],
+        field_names=["i", "s"],
+    )
+    ree_su_a = pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3], type=pa.int32()), su_a)
+    ree_su_b = pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3], type=pa.int32()), su_b)
+
+    x64_t = pa.struct([pa.field("x", pa.int64())])
+    x32_t = pa.struct([pa.field("x", pa.int32())])
+    st_dict_t = pa.struct([pa.field("a", pa.dictionary(pa.int32(), x64_t))])
+    st_ree_t = pa.struct([pa.field("a", _ree_placeholder_struct(x32_t, value_nullable=True, value_name="custom_v"))])
+
+    raw_ipc = _spliced_ree_ipc_stream(
+        [
+            ("id", id3, pa.field("id", pa.int32(), nullable=False)),
+            (
+                "dict_st_dict",
+                pa.DictionaryArray.from_arrays(pa.array([0, 1, 2], type=pa.int32()), st_dict),
+                pa.field("dict_st_dict", pa.dictionary(pa.int32(), st_dict_t)),
+            ),
+            (
+                "ree_st_dict",
+                pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3], type=pa.int32()), st_dict),
+                pa.field("ree_st_dict", _ree_placeholder_struct(st_dict_t, value_nullable=True)),
+            ),
+            (
+                "dict_st_ree",
+                pa.DictionaryArray.from_arrays(pa.array([0, 1, 2], type=pa.int32()), st_ree),
+                pa.field("dict_st_ree", pa.dictionary(pa.int32(), st_ree_t)),
+            ),
+            (
+                "ree_st_ree",
+                pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3], type=pa.int32()), st_ree),
+                pa.field("ree_st_ree", _ree_placeholder_struct(st_ree_t, value_nullable=True)),
+            ),
+            (
+                "st_ree_t6_cust",
+                st_ree_t6_cust,
+                pa.field(
+                    "st_ree_t6_cust",
+                    pa.struct(
+                        [
+                            pa.field(
+                                "a",
+                                _ree_placeholder_struct(
+                                    pa.time64("ns"),
+                                    value_nullable=True,
+                                    value_meta={"sail:time_precision": "6"},
+                                    value_name="custom_v",
+                                ),
+                            )
+                        ]
+                    ),
+                ),
+            ),
+            (
+                "st_ree_t6_vnn",
+                st_ree_t6_vnn,
+                pa.field(
+                    "st_ree_t6_vnn",
+                    pa.struct(
+                        [
+                            pa.field(
+                                "a",
+                                _ree_placeholder_struct(
+                                    pa.time64("ns"),
+                                    value_nullable=False,
+                                    value_meta={"sail:time_precision": "6"},
+                                ),
+                            )
+                        ]
+                    ),
+                ),
+            ),
+            ("ree_su_vnn", ree_su_a, pa.field("ree_su_vnn", _ree_placeholder_struct(su_a.type, value_nullable=False))),
+            ("ree_su_vnu", ree_su_b, pa.field("ree_su_vnu", _ree_placeholder_struct(su_b.type, value_nullable=True))),
+        ],
+        {
+            ("ree_st_dict",),
+            ("dict_st_ree", "a"),
+            ("ree_st_ree",),
+            ("ree_st_ree", "values", "a"),
+            ("st_ree_t6_cust", "a"),
+            ("st_ree_t6_vnn", "a"),
+            ("ree_su_vnn",),
+            ("ree_su_vnu",),
+        },
+    )
+    _register_ipc_view(spark, "t_nested_encoded_pf14", raw_ipc)
+    try:
+        # 1. Nested encoded structs under CAST, UNION ALL NULL, COALESCE, and NULLIF
+        expected_x = [(0, 10), (1, None), (2, 30)]
+        for col in ("dict_st_dict", "ree_st_dict", "dict_st_ree", "ree_st_ree"):
+            cast_sql = (
+                f"SELECT id, CAST({col} AS STRUCT<a: STRUCT<x: BIGINT>>) AS c "  # noqa: S608
+                f"FROM t_nested_encoded_pf14 ORDER BY id"
+            )
+            assert [(r.id, r.c.a.x) for r in spark.sql(cast_sql).collect()] == expected_x
+
+            union_sql = (
+                f"SELECT id, {col} AS c FROM t_nested_encoded_pf14 "  # noqa: S608
+                f"UNION ALL SELECT 99 AS id, NULL AS c ORDER BY id"
+            )
+            assert [(r.id, None if r.c is None else r.c.a.x) for r in spark.sql(union_sql).collect()] == [
+                *expected_x,
+                (99, None),
+            ]
+
+            coal_sql = f"SELECT id, COALESCE({col}, {col}) AS c FROM t_nested_encoded_pf14 ORDER BY id"  # noqa: S608
+            assert [(r.id, r.c.a.x) for r in spark.sql(coal_sql).collect()] == expected_x
+
+            nullif_sql = (
+                f"SELECT id, NULLIF({col}, NULL) AS c_keep, NULLIF({col}, {col}) IS NULL AS eq_null "  # noqa: S608
+                f"FROM t_nested_encoded_pf14 ORDER BY id"
+            )
+            assert [(r.id, r.c_keep.a.x, r.eq_null) for r in spark.sql(nullif_sql).collect()] == [
+                (0, 10, True),
+                (1, None, True),
+                (2, 30, True),
+            ]
+
+        # 2. Single-arg, (x, NULL), and scalar-subquery COALESCE on Struct{a: REE(Time64 meta=6)}
+        for idx, query in enumerate(
+            [
+                "SELECT id, COALESCE(st_ree_t6_cust) AS c FROM t_nested_encoded_pf14 ORDER BY id",
+                "SELECT id, COALESCE(st_ree_t6_cust, NULL) AS c FROM t_nested_encoded_pf14 ORDER BY id",
+                "SELECT COALESCE((SELECT st_ree_t6_cust FROM t_nested_encoded_pf14 WHERE id = 0 LIMIT 1)) AS c",
+                "SELECT id, COALESCE(st_ree_t6_vnn) AS c FROM t_nested_encoded_pf14 ORDER BY id",
+                "SELECT id, COALESCE(st_ree_t6_vnn, NULL) AS c FROM t_nested_encoded_pf14 ORDER BY id",
+            ]
+        ):
+            dst = tmp_path / f"dst_coal_t6_{idx}"
+            spark.sql(query).write.format("arrow").save(str(dst))
+            fields = _read_ipc_footer_fields(dst)
+            c_field = next(f for f in fields if f["name"] == "c")
+            a_field = c_field["children"][0]  # type: ignore[index]
+            assert a_field["meta"].get("sail:time_precision") == "6"
+
+        # 3. NULLIF on REE(non-nullable Union): same-type, NULL, REE(nullable Union), and Int32 RHS
+        for idx, rhs in enumerate(["ree_su_vnn", "NULL", "ree_su_vnu", "10"]):
+            dst = tmp_path / f"dst_nullif_ree_union_{idx}"
+            spark.sql(
+                f"SELECT id, NULLIF(ree_su_vnn, {rhs}) AS c FROM t_nested_encoded_pf14 ORDER BY id"  # noqa: S608
+            ).write.format("arrow").save(str(dst))
+            fields = _read_ipc_footer_fields(dst)
+            c_field = next(f for f in fields if f["name"] == "c")
+            assert c_field["type_id"] == 22
+            assert c_field["children"][1]["nullable"] is True  # type: ignore[index]
+    finally:
+        spark.catalog.dropTempView("t_nested_encoded_pf14")

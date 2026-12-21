@@ -97,13 +97,21 @@ pub fn session_wall_clock(
     target_type: &DataType,
     timezone: &str,
 ) -> Expr {
-    let wall = cast_timestamp_ltz_to_ntz(expr, timezone, false);
     match target_type {
-        DataType::Timestamp(to_unit, None) if *to_unit == from_unit => wall,
-        DataType::Timestamp(to_unit, None) if unit_rank(from_unit) > unit_rank(*to_unit) => {
-            ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, false)).call(vec![wall])
+        DataType::Timestamp(to_unit, None) if *to_unit == from_unit => {
+            cast_timestamp_ltz_to_ntz(expr, timezone, false)
         }
-        _ => cast(wall, target_type.clone()),
+        DataType::Timestamp(to_unit, None) if unit_rank(from_unit) > unit_rank(*to_unit) => {
+            // Downscale before shifting when narrowing precision so integer-second timezone shifts
+            // cannot spuriously overflow fine-grained `Nanosecond` ticks.
+            let downscaled =
+                ScalarUDF::from(TimestampUnitDownscale::new(*to_unit, true)).call(vec![expr]);
+            cast_timestamp_ltz_to_ntz(downscaled, timezone, false)
+        }
+        _ => cast(
+            cast_timestamp_ltz_to_ntz(expr, timezone, false),
+            target_type.clone(),
+        ),
     }
 }
 

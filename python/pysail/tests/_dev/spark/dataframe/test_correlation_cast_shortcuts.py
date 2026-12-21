@@ -353,3 +353,80 @@ def test_computed_outer_float_comparison_keeps_the_original_cast_key(spark):
         assert "normalize_float_widening_keys(" not in plan
         assert "float_widening_outer_key(" not in plan
         assert "TRY_CAST(" not in plan
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="JVM Spark rejects equality between map values")
+def test_map_cast_and_try_cast_pushdown_shield_with_inner_join_and_count_bug(spark):
+    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "false")
+    cte = """
+        WITH in_m(id, map_str_int, map_str_num) AS (
+          VALUES
+            (0, map('2020-01-01', 1), map('10', 1)),
+            (1, map('not-a-date', 2), map('bad', 2)),
+            (2, map('2020-01-02', 3), map('20', 3))
+        ),
+        filt_m(fid) AS (VALUES (0), (2)),
+        out_m(id, m_date, m_int) AS (
+          VALUES
+            (0, map(DATE '2020-01-01', 1), map(10, 1)),
+            (1, map(DATE '2020-01-02', 3), map(20, 3)),
+            (2, map(DATE '2020-01-03', 9), map(30, 9))
+        )
+    """
+    cases = [
+        (
+            "o.m_date = map(DATE '2020-01-01', 1)",
+            "CAST(i.map_str_int AS MAP<DATE, INT>) = o.m_date",
+            1,
+            [(0,)],
+        ),
+        (
+            "o.m_date = map(DATE '2020-01-03', 9)",
+            "CAST(i.map_str_int AS MAP<DATE, INT>) = o.m_date",
+            0,
+            [(2,)],
+        ),
+        (
+            "o.m_date = map(DATE '2020-01-01', 1)",
+            "TRY_CAST(i.map_str_int AS MAP<DATE, INT>) = o.m_date",
+            1,
+            [(0,)],
+        ),
+        (
+            "o.m_date = map(DATE '2020-01-03', 9)",
+            "TRY_CAST(i.map_str_int AS MAP<DATE, INT>) = o.m_date",
+            0,
+            [(2,)],
+        ),
+        (
+            "o.m_int = map(10, 1)",
+            "TRY_CAST(i.map_str_num AS MAP<INT, INT>) = o.m_int",
+            1,
+            [(0,)],
+        ),
+        (
+            "o.m_int = map(30, 9)",
+            "TRY_CAST(i.map_str_num AS MAP<INT, INT>) = o.m_int",
+            0,
+            [(2,)],
+        ),
+    ]
+    try:
+        for outer_pred, corr_pred, hav_cnt, expected in cases:
+            query = f"""
+                {cte}
+                SELECT o.id FROM out_m o
+                WHERE {outer_pred}
+                  AND EXISTS (
+                    SELECT 1 FROM in_m i JOIN filt_m f ON i.id = f.fid
+                    WHERE {corr_pred}
+                    HAVING COUNT(*) = {hav_cnt}
+                  )
+                ORDER BY o.id
+            """  # noqa: S608
+            assert [tuple(r) for r in spark.sql(query).collect()] == expected
+            plan = _optimized_plan(spark, query)
+            assert "__sail_decorrelate_cast_tag" not in plan
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)

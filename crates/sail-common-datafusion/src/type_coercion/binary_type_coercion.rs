@@ -878,26 +878,21 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
 
 /// Handle type union resolution including struct type and others.
 pub fn try_type_union_resolution(data_types: &[DataType]) -> Result<Vec<DataType>> {
+    if data_types.len() == 1 {
+        return Ok(data_types.to_vec());
+    }
     let struct_err = match try_type_union_resolution_with_struct(data_types) {
         Ok(struct_types) => {
-            return Ok(if data_types.len() > 1 {
-                struct_types
-                    .into_iter()
-                    .map(|dt| sanitize_coerced_type(&dt))
-                    .collect()
-            } else {
-                struct_types
-            });
+            return Ok(struct_types
+                .into_iter()
+                .map(|dt| sanitize_coerced_type(&dt))
+                .collect());
         }
         Err(e) => e,
     };
 
     if let Some(new_type) = type_union_resolution(data_types) {
-        let new_type = if data_types.len() > 1 {
-            sanitize_coerced_type(&new_type)
-        } else {
-            new_type
-        };
+        let new_type = sanitize_coerced_type(&new_type);
         Ok(vec![new_type; data_types.len()])
     } else {
         exec_err!("Fail to find the coerced type, errors: {struct_err}")
@@ -1159,27 +1154,39 @@ fn overlay_coerced_field_time_precision(base: Field, lhs: &Field, rhs: &Field) -
     }
 }
 
-/// Recursively sanitizes two physically aligned types so coercion targets never retain stacked
-/// encodings, unpackable `Dictionary` values (such as `Struct` or containers wrapping encodings),
-/// custom-attribute `RunEndEncoded` wrappers (which `RunArray::try_new` strips), or non-nullable
-/// `RunEndEncoded` `values` fields (which `RunArray::try_new` widens to nullable, causing schema
-/// mismatches or container panics). `Union` types and encodings wrapping `Union` leaves are
-/// returned unchanged because Arrow cannot cast `Union -> Union`.
-fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
+/// Recursively sanitizes two physically aligned types (or strips all non-`Union` encodings when
+/// `strip_all_encodings` is `true`) so coercion targets never retain stacked encodings, unpackable
+/// `Dictionary` values (such as `Struct` or containers wrapping encodings), custom-attribute
+/// `RunEndEncoded` wrappers (which `RunArray::try_new` strips), or non-nullable `RunEndEncoded`
+/// `values` fields (which `RunArray::try_new` widens to nullable, causing schema mismatches or
+/// container panics). `Union` types and encodings wrapping `Union` leaves are returned unchanged
+/// because Arrow cannot cast `Union -> Union`.
+fn sanitize_aligned_type_inner(
+    lhs: &DataType,
+    rhs: &DataType,
+    strip_all_encodings: bool,
+) -> DataType {
     if matches!(
         crate::data_type::unwrap_dictionary_and_ree(lhs),
         DataType::Union(_, _)
     ) {
         return lhs.clone();
     }
-    if crate::data_type::has_stacked_encoding(lhs) {
-        return sanitize_aligned_type(
+    if (strip_all_encodings
+        && matches!(
+            lhs,
+            DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+        ))
+        || crate::data_type::has_stacked_encoding(lhs)
+    {
+        return sanitize_aligned_type_inner(
             crate::data_type::unwrap_dictionary_and_ree(lhs),
             crate::data_type::unwrap_dictionary_and_ree(rhs),
+            strip_all_encodings,
         );
     }
     let sanitize_field = |l: &FieldRef, r: &FieldRef, allow_widen_nullable: bool| -> FieldRef {
-        let dt = sanitize_aligned_type(l.data_type(), r.data_type());
+        let dt = sanitize_aligned_type_inner(l.data_type(), r.data_type(), strip_all_encodings);
         if &dt == l.data_type() {
             Arc::clone(l)
         } else {
@@ -1211,7 +1218,7 @@ fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
     };
     match (lhs, rhs) {
         (DataType::Dictionary(k, lv), DataType::Dictionary(_, rv)) => {
-            let inner = sanitize_aligned_type(lv, rv);
+            let inner = sanitize_aligned_type_inner(lv, rv, false);
             if inner.is_null() && &inner == lv.as_ref() {
                 lhs.clone()
             } else if crate::data_type::is_unpackable_dict_value(&inner) {
@@ -1226,9 +1233,9 @@ fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
             if crate::data_type::ree_has_non_default_field_attrs(lhs)
                 || crate::data_type::ree_has_non_default_field_attrs(rhs)
             {
-                return sanitize_aligned_type(l_val.data_type(), r_val.data_type());
+                return sanitize_aligned_type_inner(l_val.data_type(), r_val.data_type(), false);
             }
-            let inner = sanitize_aligned_type(l_val.data_type(), r_val.data_type());
+            let inner = sanitize_aligned_type_inner(l_val.data_type(), r_val.data_type(), false);
             if l_val.is_nullable() && &inner == l_val.data_type() {
                 lhs.clone()
             } else {
@@ -1346,11 +1353,23 @@ fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
     }
 }
 
+fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
+    sanitize_aligned_type_inner(lhs, rhs, false)
+}
+
 /// Sanitizes a coerced target type so value-producing kernels (`zip`, `take`, `concat`, `cmp`)
 /// never receive stacked encodings, custom-attribute `RunEndEncoded` wrappers, or non-nullable
 /// `RunEndEncoded` `values` fields (including inside nested containers).
 pub fn sanitize_coerced_type(data_type: &DataType) -> DataType {
-    sanitize_aligned_type(data_type, data_type)
+    sanitize_aligned_type_inner(data_type, data_type, false)
+}
+
+/// Recursively strips all `Dictionary` and `RunEndEncoded` wrappers (except those wrapping `Union`
+/// leaves, which Arrow cannot unpack via `Cast`), widening nested child nullability when an
+/// encoding with potentially null inner values is stripped (preserving non-nullable `Map`
+/// entries and keys) and lifting `sail:time_precision` from stripped `RunEndEncoded` values.
+pub fn strip_coerced_encodings(data_type: &DataType) -> DataType {
+    sanitize_aligned_type_inner(data_type, data_type, true)
 }
 
 /// Resolve the common type for two physically aligned inputs, avoiding stacked encodings,

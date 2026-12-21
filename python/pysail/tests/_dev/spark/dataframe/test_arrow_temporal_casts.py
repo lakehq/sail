@@ -81,3 +81,91 @@ def test_arrow_decimal256_uint_float16_and_out_of_range_time64_casts(spark, tmp_
             spark.read.format("arrow").load(str(bad_src)).select(F.col("tm").cast("string")).collect()
     finally:
         spark.conf.set("spark.sql.session.timeZone", old_tz)
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC reader for nanosecond timestamps")
+def test_arrow_extreme_nanosecond_timezone_casts_and_non_utc_exists_count_bug(spark, tmp_path: Path) -> None:
+    import datetime
+
+    i64_max = (1 << 63) - 1
+    i64_min = -(1 << 63)
+    old_tz = spark.conf.get("spark.sql.session.timeZone")
+    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        ext_tbl = pa.table(
+            {
+                "seq": pa.array([0], type=pa.int32()),
+                "ts_ns_max": pa.array([i64_max - 1000], type=pa.timestamp("ns", tz="UTC")),
+                "ts_ns_min": pa.array([i64_min + 1000], type=pa.timestamp("ns", tz="UTC")),
+                "ntz_ns_max": pa.array([i64_max - 1000], type=pa.timestamp("ns")),
+                "ntz_ns_min": pa.array([i64_min + 1000], type=pa.timestamp("ns")),
+            }
+        )
+        ext_src = write_arrow_table(tmp_path / "extreme_ts_ns", ext_tbl)
+        spark.read.format("arrow").load(str(ext_src)).createOrReplaceTempView("arrow_ext_ts_ns")
+
+        for tz, expr, expected in [
+            ("Pacific/Apia", "CAST(CAST(ts_ns_max AS TIMESTAMP_NTZ) AS STRING)", "2262-04-12 12:47:16.854774"),
+            ("America/New_York", "CAST(CAST(ts_ns_min AS TIMESTAMP_NTZ) AS STRING)", "1677-09-20 19:16:41.145225"),
+            ("America/New_York", "CAST(CAST(ntz_ns_max AS TIMESTAMP) AS STRING)", "2262-04-11 23:47:16.854774"),
+            ("Pacific/Apia", "CAST(CAST(ntz_ns_min AS TIMESTAMP) AS STRING)", "1677-09-21 00:12:43.145225"),
+        ]:
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            got = spark.sql(f"SELECT {expr} AS s FROM arrow_ext_ts_ns").first().s  # noqa: S608
+            assert got == expected
+
+        t1_us = int(datetime.datetime(2020, 1, 1, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp() * 1_000_000)
+        t2_us = int(datetime.datetime(2020, 1, 2, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp() * 1_000_000)
+        ts_ns_plain = pa.array(
+            [t1_us * 1000, t1_us * 1000 + 500, t2_us * 1000, None], type=pa.timestamp("ns", tz="UTC")
+        )
+        ts_ns_dict = pa.DictionaryArray.from_arrays(
+            pa.array([0, 1, 2, None], type=pa.int32()),
+            pa.array([t1_us * 1000, t1_us * 1000 + 500, t2_us * 1000], type=pa.timestamp("ns", tz="UTC")),
+        )
+        ts_ns_ree = pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3, 4], type=pa.int32()), ts_ns_plain)
+        cb_src = write_arrow_table(
+            tmp_path / "cb_ts_ns",
+            pa.table({"ts_p": ts_ns_plain, "ts_d": ts_ns_dict, "ts_r": ts_ns_ree}),
+        )
+        spark.read.format("arrow").load(str(cb_src)).createOrReplaceTempView("arrow_cb_ts_ns")
+
+        for tz, t1, t2, t3 in [
+            ("America/New_York", "2020-01-01 07:00:00", "2020-01-02 07:00:00", "2020-01-03 07:00:00"),
+            ("+05:30", "2020-01-01 17:30:00", "2020-01-02 17:30:00", "2020-01-03 17:30:00"),
+        ]:
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            outer_cte = f"""
+                WITH o(id, ntz) AS (
+                  VALUES
+                    (0, TIMESTAMP_NTZ '{t1}'),
+                    (1, TIMESTAMP_NTZ '{t2}'),
+                    (2, TIMESTAMP_NTZ '{t3}'),
+                    (3, CAST(NULL AS TIMESTAMP_NTZ))
+                )
+            """
+            for col in ("ts_p", "ts_d", "ts_r"):
+                hav0_sql = (
+                    f"{outer_cte} SELECT o.id FROM o WHERE EXISTS ("  # noqa: S608
+                    f"SELECT 1 FROM arrow_cb_ts_ns i WHERE CAST(i.{col} AS TIMESTAMP_NTZ) = o.ntz HAVING COUNT(*) = 0"
+                    f") ORDER BY o.id"
+                )
+                selcnt_sql = (
+                    f"{outer_cte} SELECT o.id FROM o WHERE EXISTS ("  # noqa: S608
+                    f"SELECT COUNT(*) FROM arrow_cb_ts_ns i WHERE CAST(i.{col} AS TIMESTAMP_NTZ) = o.ntz"
+                    f") ORDER BY o.id"
+                )
+                not_hav0_sql = (
+                    f"{outer_cte} SELECT o.id FROM o WHERE NOT EXISTS ("  # noqa: S608
+                    f"SELECT 1 FROM arrow_cb_ts_ns i WHERE CAST(i.{col} AS TIMESTAMP_NTZ) = o.ntz HAVING COUNT(*) = 0"
+                    f") ORDER BY o.id"
+                )
+                assert [r.id for r in spark.sql(hav0_sql).collect()] == [2, 3]
+                assert [r.id for r in spark.sql(selcnt_sql).collect()] == [0, 1, 2, 3]
+                assert [r.id for r in spark.sql(not_hav0_sql).collect()] == [0, 1]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", old_tz)
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
+        spark.catalog.dropTempView("arrow_ext_ts_ns")
+        spark.catalog.dropTempView("arrow_cb_ts_ns")

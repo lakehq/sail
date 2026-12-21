@@ -124,15 +124,15 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     if right_type == left_type
         || right_type.is_null()
         || sanitize_coerced_type(&left_type) != left_type
+        || widen_ree_values_nullable(&left_type) != left_type
     {
         return Ok(ScalarUDF::from(SparkNullIf::new()).call(vec![left, right]));
     }
-    let null_type = widen_ree_values_nullable(&left_type);
     let left_type_meta = type_metadata(&FieldMetadata::from(left_field.metadata().clone()));
     let null_metadata = (!left_type_meta.is_empty()).then_some(left_type_meta);
     Ok(when(
         left.clone().eq(right),
-        expr::Expr::Literal(ScalarValue::try_from(&null_type)?, null_metadata),
+        expr::Expr::Literal(ScalarValue::try_from(&left_type)?, null_metadata),
     )
     .otherwise(left)?)
 }

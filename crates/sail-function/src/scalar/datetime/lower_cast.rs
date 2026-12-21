@@ -354,13 +354,23 @@ fn cast_timestamp_tz_and_unit_inner(
     session_tz: &str,
     is_try: bool,
 ) -> Expr {
-    let converted = if target_is_ltz {
-        let tz: Arc<str> = Arc::from(session_tz);
-        cast_timestamp_ntz_to_ltz(expr, &tz, is_try)
-    } else {
-        cast_timestamp_ltz_to_ntz(expr, session_tz, is_try)
+    let shift_tz = |input: Expr| {
+        if target_is_ltz {
+            let tz: Arc<str> = Arc::from(session_tz);
+            cast_timestamp_ntz_to_ltz(input, &tz, is_try)
+        } else {
+            cast_timestamp_ltz_to_ntz(input, session_tz, is_try)
+        }
     };
-    rescale_timestamp_expr_inner(converted, from_unit, to_unit, target_is_ltz, is_try)
+    if unit_rank(from_unit) > unit_rank(to_unit) {
+        // Downscale before shifting when narrowing precision so integer-second timezone shifts
+        // cannot spuriously overflow fine-grained `Nanosecond` ticks.
+        let downscaled =
+            ScalarUDF::from(TimestampUnitDownscale::new(to_unit, !target_is_ltz)).call(vec![expr]);
+        shift_tz(downscaled)
+    } else {
+        rescale_timestamp_expr_inner(shift_tz(expr), from_unit, to_unit, target_is_ltz, is_try)
+    }
 }
 
 /// Converts a timestamp expression across `TIMESTAMP_NTZ <-> TIMESTAMP_LTZ` in `session_tz`
@@ -416,11 +426,22 @@ pub fn cast_timestamp_tz_and_unit(
     }
 }
 
-/// Returns `true` when `requires_nested_struct_cast(source, target)` holds and casting
-/// `source` to `target` must unpack a nested `Dictionary` or `RunEndEncoded` wrapper targeting
-/// `DataType::Struct`, which upstream DataFusion 56's `nested_struct::cast_column` rejects.
+/// Returns `true` when casting `source` to `target` (after peeling outer
+/// `Dictionary`/`RunEndEncoded` wrappers on `source` when `target` is not encoded, matching
+/// `widen_encoded_cast_nullability`) would route into DataFusion 56's
+/// `nested_struct::cast_column` with a nested `Dictionary` or `RunEndEncoded` wrapper targeting
+/// `DataType::Struct`, which `cast_column` rejects.
 pub fn requires_encoded_struct_container_cast(source: &DataType, target: &DataType) -> bool {
-    requires_nested_struct_cast(source, target) && has_encoded_to_struct_pair(source, target)
+    let effective_source = if matches!(
+        target,
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+    ) {
+        source
+    } else {
+        unwrap_dictionary_and_ree(source)
+    };
+    requires_nested_struct_cast(effective_source, target)
+        && has_encoded_to_struct_pair(effective_source, target)
 }
 
 fn has_encoded_to_struct_pair(source: &DataType, target: &DataType) -> bool {

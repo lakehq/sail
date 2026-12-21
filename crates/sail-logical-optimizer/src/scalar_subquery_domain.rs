@@ -77,15 +77,39 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                 let mut liftable_by_keys = true;
                 let mut volatile_correlation = false;
                 query.subquery.apply(|node| {
-                    if aggregates == 0
+                    if (aggregates == 0
                         && !matches!(
                             node,
                             LogicalPlan::Projection(_)
                                 | LogicalPlan::Filter(_)
                                 | LogicalPlan::Aggregate(_)
-                        )
+                        ))
+                        || (matches!(node, LogicalPlan::Sort(_) | LogicalPlan::Extension(_))
+                            && !node.all_out_ref_exprs().is_empty())
                     {
                         liftable_by_keys = false;
+                    }
+                    if liftable_by_keys {
+                        let mut has_nested_subquery = false;
+                        node.apply_expressions(|expr| {
+                            has_nested_subquery = expr.exists(|part| {
+                                Ok(matches!(
+                                    part,
+                                    Expr::ScalarSubquery(_)
+                                        | Expr::Exists(_)
+                                        | Expr::InSubquery(_)
+                                        | Expr::SetComparison(_)
+                                ))
+                            })?;
+                            Ok(if has_nested_subquery {
+                                TreeNodeRecursion::Stop
+                            } else {
+                                TreeNodeRecursion::Continue
+                            })
+                        })?;
+                        if has_nested_subquery {
+                            liftable_by_keys = false;
+                        }
                     }
                     match node {
                         LogicalPlan::Aggregate(aggregate) => {
@@ -622,9 +646,10 @@ pub(crate) fn correlated_equality_key(expr: &Expr, cast: bool) -> Option<&Column
     correlated_equality_key_with_schema(expr, cast, None)
 }
 
-/// Like [`correlated_equality_key`], also recognizing lossless encoded-column `TryCast` unpacks
-/// (`TRY_CAST(col AS unwrapped)` and `CAST(TRY_CAST(col AS unwrapped) AS target)`) emitted by
-/// `widen_encoded_cast_nullability` when `schema` is provided.
+/// Like [`correlated_equality_key`], also recognizing non-try single-column cast chains
+/// (`Expr::Cast`, lossless encoded-column `TRY_CAST` unpacks from
+/// `widen_encoded_cast_nullability` when `schema` is provided, and 1-argument non-try Sail cast
+/// UDFs) via [`cast_column_with_schema`].
 pub(crate) fn correlated_equality_key_with_schema<'a>(
     expr: &'a Expr,
     cast: bool,

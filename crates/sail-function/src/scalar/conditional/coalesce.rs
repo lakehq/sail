@@ -455,6 +455,12 @@ impl ScalarUDFImpl for CoalesceFunc {
         if arg_types.is_empty() {
             return exec_err!("coalesce must have at least one argument");
         }
+        // Single-argument `coalesce` has no peer types to union-coerce; any nested metadata
+        // lifting is handled zero-copy by `invoke_with_args` via `relabel_array` rather than
+        // emitting a raw `Expr::Cast` through `nested_struct::cast_column`.
+        if arg_types.len() == 1 {
+            return Ok(arg_types.to_vec());
+        }
 
         // DataFusion inserts casts before deriving the return field. Preserve
         // untyped NULL here so it cannot become a typed fixed[16] UUID veto,

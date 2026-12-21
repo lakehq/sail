@@ -20,6 +20,7 @@ use datafusion_expr::{
     Expr, ExprSchemable, JoinType, LogicalPlan, Operator, ScalarUDF, Volatility, bitwise_and, lit,
 };
 use projection::project_with_keys;
+use sail_common::datetime::calendar::unit_rank;
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
@@ -29,9 +30,12 @@ use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::lower_cast::cast_udf_info;
 use sail_function::scalar::datetime::time::Time;
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::TimestampUnitDownscale;
+use sail_function::scalar::datetime::timestamp_cast::{
+    ContainerTemporalCast, TimestampUnitDownscale,
+};
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
+use crate::decorrelate_cast_keys::is_exact_widening_scalar_cast;
 use crate::float_decimal_keys::restore_cast_keys;
 
 mod projection;
@@ -1440,10 +1444,12 @@ impl Lift<'_> {
                 self.hidden.insert(column.name.clone());
                 column
             };
-            // Keep bare keys as columns for uncast keys and infallible computed cast keys so
-            // native EXISTS decorrelation preserves empty-input count-bug compensation. Deferred
-            // shortcuts (raw input keys) and potentially fallible computed casts keep `Expr::Cast`
-            // to cast each group or shield against filter pushdown across local predicates.
+            // Keep bare keys as columns for uncast keys and infallible computed cast keys.
+            // Deferred shortcuts (raw input keys) and potentially fallible computed casts keep
+            // `Expr::Cast` to cast each group or shield against filter pushdown across local
+            // predicates (`DecorrelateWithCastRestore::predicate` temporarily strips identity
+            // pushdown-shield casts during `EXISTS` decorrelation so count-bug compensation
+            // remains active, then restores them on the resulting join before `PushDownFilter`).
             let compared = if needs_comparison_cast {
                 Expr::Cast(Cast::new(Box::new(Expr::Column(column.clone())), data_type))
             } else {
@@ -1469,9 +1475,16 @@ fn is_infallible_cast_expr(expr: &Expr, schema: &DFSchema) -> bool {
         Expr::Column(_) => true,
         Expr::TryCast(try_cast) => {
             is_infallible_cast_expr(&try_cast.expr, schema)
-                && try_cast.expr.get_type(schema).is_ok_and(|src| {
-                    !matches!(unwrap_dictionary_and_ree(&src), DataType::Union(_, _))
-                })
+                && (is_encoded_unpack_try_cast(try_cast, schema)
+                    || (!try_cast.field.data_type().is_nested()
+                        && !matches!(
+                            try_cast.field.data_type(),
+                            DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+                        )
+                        && try_cast
+                            .expr
+                            .get_type(schema)
+                            .is_ok_and(|src| !unwrap_dictionary_and_ree(&src).is_nested())))
         }
         Expr::Cast(cast) => {
             if !is_infallible_cast_expr(&cast.expr, schema) {
@@ -1500,123 +1513,100 @@ fn is_infallible_cast_expr(expr: &Expr, schema: &DFSchema) -> bool {
             let Ok(arg_dt) = arg.get_type(schema) else {
                 return false;
             };
-            is_infallible_sail_cast_udf(function, unwrap_dictionary_and_ree(&arg_dt))
+            is_infallible_sail_cast_udf(function, arg, unwrap_dictionary_and_ree(&arg_dt), schema)
         }
         _ => false,
     }
 }
 
 fn is_infallible_scalar_cast(from: &DataType, to: &DataType) -> bool {
-    let signed_digits = |dt: &DataType| match dt {
-        DataType::Int8 => Some(3u8),
-        DataType::Int16 => Some(5),
-        DataType::Int32 => Some(10),
-        DataType::Int64 => Some(19),
-        _ => None,
-    };
-    let unsigned_digits = |dt: &DataType| match dt {
-        DataType::UInt8 => Some(3u8),
-        DataType::UInt16 => Some(5),
-        DataType::UInt32 => Some(10),
-        DataType::UInt64 => Some(20),
-        _ => None,
-    };
-    match (from, to) {
-        _ if from == to => true,
-        (DataType::Null, _) => true,
+    if is_exact_widening_scalar_cast(from, to) {
+        return true;
+    }
+    matches!(
+        (from, to),
         (
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
-        ) => signed_digits(from) < signed_digits(to),
-        (
-            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64,
-            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64,
-        ) => unsigned_digits(from) < unsigned_digits(to),
-        (DataType::UInt8, DataType::Int16 | DataType::Int32 | DataType::Int64)
-        | (DataType::UInt16, DataType::Int32 | DataType::Int64)
-        | (DataType::UInt32, DataType::Int64)
-        | (
             DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float16
-            | DataType::Float32,
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Float16
+                | DataType::Float32,
             DataType::Float32 | DataType::Float64,
-        )
-        | (
+        ) | (
             DataType::Boolean,
             DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View,
-        )
-        | (
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View,
+        ) | (
             DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float16
-            | DataType::Float32
-            | DataType::Float64,
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Float16
+                | DataType::Float32
+                | DataType::Float64,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
         )
-        | (DataType::Date32, DataType::Date64)
-        | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
-        | (DataType::Binary, DataType::LargeBinary | DataType::BinaryView) => true,
-        (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
-            u1 == u2 && tz1.is_some() == tz2.is_some()
-        }
-        (
-            DataType::Time32(u1) | DataType::Time64(u1),
-            DataType::Time32(u2) | DataType::Time64(u2),
-        ) => u1 == u2,
-        (
-            DataType::Decimal32(p1, s1)
-            | DataType::Decimal64(p1, s1)
-            | DataType::Decimal128(p1, s1)
-            | DataType::Decimal256(p1, s1),
-            DataType::Decimal32(p2, s2)
-            | DataType::Decimal64(p2, s2)
-            | DataType::Decimal128(p2, s2)
-            | DataType::Decimal256(p2, s2),
-        ) => i16::from(*p2) - i16::from(*s2) >= i16::from(*p1) - i16::from(*s1) && s2 >= s1,
-        (
-            _,
-            DataType::Decimal32(p, s)
-            | DataType::Decimal64(p, s)
-            | DataType::Decimal128(p, s)
-            | DataType::Decimal256(p, s),
-        ) => {
-            let needed = signed_digits(from).or_else(|| unsigned_digits(from));
-            needed.is_some_and(|n| *s >= 0 && i16::from(*p) - i16::from(*s) >= i16::from(n))
-        }
-        _ => false,
-    }
+    )
 }
 
-fn is_infallible_sail_cast_udf(function: &ScalarFunction, arg_leaf: &DataType) -> bool {
+/// Returns `true` when `expr` is a `TimestampUnitDownscale` strictly downscaling from
+/// `TimeUnit::Nanosecond` (whose entire `i64` range is `[1677, 2262]`, leaving ~290,000+ years of
+/// `i64` headroom in `Microsecond`/`Millisecond`/`Second` so `ConvertTz` cannot overflow in any
+/// timezone).
+fn is_nanos_downscaled_timestamp(expr: &Expr, schema: &DFSchema) -> bool {
+    let Expr::ScalarFunction(func) = expr else {
+        return false;
+    };
+    let Some(downscale) = func.func.inner().downcast_ref::<TimestampUnitDownscale>() else {
+        return false;
+    };
+    if downscale.target_unit() == TimeUnit::Nanosecond {
+        return false;
+    }
+    let [inner_arg] = func.args.as_slice() else {
+        return false;
+    };
+    inner_arg.get_type(schema).is_ok_and(|dt| {
+        matches!(
+            unwrap_dictionary_and_ree(&dt),
+            DataType::Timestamp(TimeUnit::Nanosecond, _)
+        )
+    })
+}
+
+fn is_infallible_sail_cast_udf(
+    function: &ScalarFunction,
+    arg: &Expr,
+    arg_leaf: &DataType,
+    schema: &DFSchema,
+) -> bool {
     let inner = function.func.inner();
     let Some(info) = cast_udf_info(inner.as_ref()) else {
         return false;
     };
+    if inner.is::<ContainerTemporalCast>() {
+        return false;
+    }
     if let Some(ts) = inner.downcast_ref::<Timestamp>() {
         return ts.is_try() && ts.null_on_overflow();
     }
@@ -1625,44 +1615,42 @@ fn is_infallible_sail_cast_udf(function: &ScalarFunction, arg_leaf: &DataType) -
             DataType::Null
             | DataType::Date32
             | DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _) => true,
-            DataType::Date64 | DataType::Timestamp(_, _) => {
-                date.is_try() || date.null_on_overflow()
-            }
+            DataType::Date64 | DataType::Timestamp(_, _) => date.null_on_overflow(),
             dt if dt.is_string() => date.null_on_error(),
             _ => false,
         };
     }
     if let Some(conv) = inner.downcast_ref::<ConvertTz>() {
-        return match conv.mode() {
-            ConvertTzMode::TryCast => true,
-            ConvertTzMode::Cast => {
-                arg_leaf.is_null()
-                    || matches!(
-                        (
-                            conv.fixed_source_tz()
-                                .and_then(|s| SparkTimeZone::parse(s).ok()),
-                            conv.fixed_target_tz()
-                                .and_then(|s| SparkTimeZone::parse(s).ok()),
-                        ),
-                        (Some(src), Some(tgt))
-                            if src == tgt && src.fixed_offset_secs().is_some()
-                    )
+        if arg_leaf.is_null() {
+            return true;
+        }
+        let parsed_pair = (
+            conv.fixed_source_tz()
+                .and_then(|s| SparkTimeZone::parse(s).ok()),
+            conv.fixed_target_tz()
+                .and_then(|s| SparkTimeZone::parse(s).ok()),
+        );
+        return match (conv.mode(), parsed_pair) {
+            (ConvertTzMode::TryCast, (Some(_), Some(_))) => true,
+            (ConvertTzMode::Cast, (Some(src), Some(tgt))) => {
+                (src == tgt && src.fixed_offset_secs().is_some())
+                    || is_nanos_downscaled_timestamp(arg, schema)
             }
-            ConvertTzMode::Function => false,
+            _ => false,
         };
     }
-    if inner.is::<TimestampUnitDownscale>() {
-        return matches!(arg_leaf, DataType::Timestamp(_, _) | DataType::Null);
-    }
-    if inner.is::<Time>() {
-        return info.null_on_error
+    if let Some(downscale) = inner.downcast_ref::<TimestampUnitDownscale>() {
+        return matches!(arg_leaf, DataType::Null)
             || matches!(
                 arg_leaf,
-                DataType::Time32(_)
-                    | DataType::Time64(_)
-                    | DataType::Timestamp(_, _)
-                    | DataType::Null
+                DataType::Timestamp(u, _) if unit_rank(*u) >= unit_rank(downscale.target_unit())
             );
+    }
+    if inner.is::<Time>() {
+        return matches!(
+            arg_leaf,
+            DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _) | DataType::Null
+        ) || (arg_leaf.is_string() && info.null_on_error);
     }
     if inner.is::<ToUtf8>() || inner.is::<ToLargeUtf8>() || inner.is::<ToUtf8View>() {
         return matches!(

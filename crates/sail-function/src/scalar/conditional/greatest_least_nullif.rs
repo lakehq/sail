@@ -26,17 +26,17 @@ use sail_common_datafusion::array::transform::{
     can_relabel_zero_copy, equals_datatype_aligned, relabel_array,
 };
 use sail_common_datafusion::data_type::{
-    has_stacked_encoding, unpacked_values_nullable, unwrap_dictionary_and_ree,
-    widen_ree_values_nullable,
+    has_stacked_encoding, unwrap_dictionary_and_ree, widen_ree_values_nullable,
 };
 use sail_common_datafusion::metadata::{
-    SAIL_TIME_PRECISION_METADATA_KEY, coerce_nested_type,
-    coerce_type_field_preserving_nested_metadata, coerced_type_field, field_time_precision,
-    field_with_time_precision, field_with_type_metadata, widest_interval_metadata,
+    coerce_nested_type, coerce_type_field_preserving_nested_metadata, coerced_type_field,
+    field_time_precision, field_with_time_precision, field_with_type_metadata,
+    widest_interval_metadata,
 };
 use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
     comparison_coercion, comparison_coercion_with_session_timezone, sanitize_coerced_type,
+    strip_coerced_encodings,
 };
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 
@@ -505,7 +505,7 @@ impl ScalarUDFImpl for SparkNullIf {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let [lhs, _rhs] = take_function_args(self.name(), args.arg_fields)?;
         let mut field = field_with_type_metadata(self.name(), lhs.as_ref(), true);
-        let target_dt = sanitize_coerced_type(field.data_type());
+        let target_dt = widen_ree_values_nullable(&sanitize_coerced_type(field.data_type()));
         if &target_dt != field.data_type() {
             field = field.with_data_type(target_dt);
         }
@@ -540,15 +540,10 @@ impl ScalarUDFImpl for SparkNullIf {
                 &args.config_options,
             );
         }
-        if lhs_dt == rhs_dt
-            && lhs_dt == return_dt
-            && !has_stacked_encoding(&lhs_dt)
-            && sanitize_coerced_type(&lhs_dt) == lhs_dt
-            && (!matches!(
-                &lhs_dt,
-                DataType::RunEndEncoded(_, _) | DataType::Dictionary(_, _)
-            ) || widen_ree_values_nullable(&lhs_dt) == lhs_dt)
-        {
+        // `return_field_from_args` already applied idempotent
+        // `widen_ree_values_nullable(&sanitize_coerced_type(..))`, so `lhs_dt == return_dt`
+        // guarantees `lhs_dt` is sanitized and has nullable outer `RunEndEncoded` values.
+        if lhs_dt == rhs_dt && lhs_dt == return_dt && !has_stacked_encoding(&lhs_dt) {
             let [lhs_field, _] = take_function_args(self.name(), &args.arg_fields)?;
             let lhs_field = Arc::clone(lhs_field);
             let return_field = Arc::clone(&args.return_field);
@@ -570,10 +565,8 @@ impl ScalarUDFImpl for SparkNullIf {
                 )
             })?;
         let cmp_dt = coerce_nested_type(cmp_dt, &[&lhs_dt, &rhs_dt])?;
-        let cmp_stacked = has_stacked_encoding(&cmp_dt);
-        let unpack_union_cmp =
-            cmp_stacked && matches!(unwrap_dictionary_and_ree(&cmp_dt), DataType::Union(_, _));
-        let cmp_dt = if cmp_stacked && !unpack_union_cmp {
+        let cmp_is_union = matches!(unwrap_dictionary_and_ree(&cmp_dt), DataType::Union(_, _));
+        let cmp_dt = if has_stacked_encoding(&cmp_dt) || cmp_is_union {
             unwrap_dictionary_and_ree(&cmp_dt).clone()
         } else {
             cmp_dt
@@ -587,22 +580,26 @@ impl ScalarUDFImpl for SparkNullIf {
         )?;
         let is_nested = unwrap_dictionary_and_ree(&cmp_dt).is_nested();
         let [lhs, rhs] = take_function_args(self.name(), args.args)?;
-        let mut lhs_cmp = align_columnar_to_field(
-            lhs.clone(),
+        let unpack_union_arg = |val: ColumnarValue| -> Result<ColumnarValue> {
+            let dt = val.data_type();
+            if dt != cmp_dt && matches!(unwrap_dictionary_and_ree(&dt), DataType::Union(_, _)) {
+                unpack_if_encoded(val)
+            } else {
+                Ok(val)
+            }
+        };
+        let lhs_cmp = align_columnar_to_field(
+            unpack_union_arg(lhs.clone())?,
             Some(lhs_field.as_ref()),
             &cmp_field,
             &args.config_options,
         )?;
-        let mut rhs_cmp = align_columnar_to_field(
-            rhs,
+        let rhs_cmp = align_columnar_to_field(
+            unpack_union_arg(rhs)?,
             Some(rhs_field.as_ref()),
             &cmp_field,
             &args.config_options,
         )?;
-        if unpack_union_cmp {
-            lhs_cmp = unpack_if_encoded(lhs_cmp)?;
-            rhs_cmp = unpack_if_encoded(rhs_cmp)?;
-        }
         let lhs = if lhs.data_type() != return_dt {
             align_nullif_output(
                 lhs,
@@ -611,7 +608,7 @@ impl ScalarUDFImpl for SparkNullIf {
                 &args.config_options,
             )?
         } else {
-            widen_ree_columnar(lhs)?
+            lhs
         };
 
         let result = match (lhs, lhs_cmp, rhs_cmp) {
@@ -696,11 +693,20 @@ impl ScalarUDFImpl for SparkNullIf {
         let rhs_sanitized = nullif_coerce_type(rhs);
         let rhs_target = if unwrap_dictionary_and_ree(rhs).is_null()
             || equals_datatype_aligned(&rhs_sanitized, &common)
-            || equals_datatype_aligned(&strip_encodings(&rhs_sanitized), &strip_encodings(&common))
-        {
+            || equals_datatype_aligned(
+                &strip_coerced_encodings(&rhs_sanitized),
+                &strip_coerced_encodings(&common),
+            )
+            || (matches!(
+                unwrap_dictionary_and_ree(&rhs_sanitized),
+                DataType::Union(_, _)
+            ) && equals_datatype_aligned(
+                unwrap_dictionary_and_ree(&rhs_sanitized),
+                unwrap_dictionary_and_ree(&common),
+            )) {
             rhs_sanitized
         } else {
-            let target = strip_encodings(&common);
+            let target = strip_coerced_encodings(&common);
             coerce_nested_type(target, &[lhs, rhs])?
         };
         Ok(vec![lhs_target, rhs_target])
@@ -729,80 +735,6 @@ fn nullif_coerce_type(dt: &DataType) -> DataType {
         dt.clone()
     } else {
         sanitized
-    }
-}
-
-/// Recursively removes `Dictionary` and `RunEndEncoded` wrappers (except those wrapping `Union`
-/// leaves, which Arrow cannot unpack via `Cast`), widening nested child nullability when an
-/// encoding with potentially null inner values is stripped (preserving non-nullable `Map`
-/// entries and keys).
-fn strip_encodings(dt: &DataType) -> DataType {
-    if matches!(unwrap_dictionary_and_ree(dt), DataType::Union(_, _)) {
-        return dt.clone();
-    }
-    let strip_field = |f: &FieldRef, allow_widen_nullable: bool| -> FieldRef {
-        let stripped = strip_encodings(f.data_type());
-        if &stripped == f.data_type() {
-            Arc::clone(f)
-        } else {
-            let mut field = f.as_ref().clone().with_data_type(stripped);
-            if allow_widen_nullable && unpacked_values_nullable(f.data_type()) {
-                field = field.with_nullable(true);
-            }
-            if matches!(field.data_type(), DataType::Time32(_) | DataType::Time64(_))
-                && !field
-                    .metadata()
-                    .contains_key(SAIL_TIME_PRECISION_METADATA_KEY)
-                && let Some(precision) = field_time_precision(f.as_ref())
-            {
-                field = field_with_time_precision(field, precision);
-            }
-            Arc::new(field)
-        }
-    };
-    match dt {
-        DataType::Dictionary(_, v) => strip_encodings(v),
-        DataType::RunEndEncoded(_, v) => strip_encodings(v.data_type()),
-        DataType::Struct(fields) => {
-            DataType::Struct(fields.iter().map(|f| strip_field(f, true)).collect())
-        }
-        DataType::List(f) => DataType::List(strip_field(f, true)),
-        DataType::LargeList(f) => DataType::LargeList(strip_field(f, true)),
-        DataType::FixedSizeList(f, size) => DataType::FixedSizeList(strip_field(f, true), *size),
-        DataType::ListView(f) => DataType::ListView(strip_field(f, true)),
-        DataType::LargeListView(f) => DataType::LargeListView(strip_field(f, true)),
-        DataType::Map(entries, sorted) => match entries.data_type() {
-            DataType::Struct(fields) => {
-                let fields = fields
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, f)| strip_field(f, idx != 0))
-                    .collect();
-                DataType::Map(
-                    Arc::new(
-                        entries
-                            .as_ref()
-                            .clone()
-                            .with_data_type(DataType::Struct(fields)),
-                    ),
-                    *sorted,
-                )
-            }
-            _ => DataType::Map(strip_field(entries, false), *sorted),
-        },
-        other => other.clone(),
-    }
-}
-
-fn widen_ree_columnar(value: ColumnarValue) -> Result<ColumnarValue> {
-    let dt = value.data_type();
-    let widened = widen_ree_values_nullable(&dt);
-    if widened == dt {
-        return Ok(value);
-    }
-    match value {
-        ColumnarValue::Array(arr) => Ok(ColumnarValue::Array(relabel_array(&arr, &widened)?)),
-        ColumnarValue::Scalar(s) => Ok(ColumnarValue::Scalar(cast_scalar_to_type(s, &widened)?)),
     }
 }
 

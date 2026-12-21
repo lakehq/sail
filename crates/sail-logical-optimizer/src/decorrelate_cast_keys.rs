@@ -1,20 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result, internal_datafusion_err, internal_err};
 use datafusion_expr::expr::{BinaryExpr, Cast, GroupingSet, ScalarFunction, TryCast};
 use datafusion_expr::expr_rewriter::NamePreserver;
-use datafusion_expr::utils::enumerate_grouping_sets;
+use datafusion_expr::utils::{enumerate_grouping_sets, merge_schema};
 use datafusion_expr::{Expr, ExprSchemable, JoinType, LogicalPlan, Operator};
+use sail_common::datetime::calendar::unit_rank;
 use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
+use sail_common_datafusion::array::transform::match_reordered_struct_fields;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::metadata::field_time_precision;
+use sail_common_datafusion::uuid::is_uuid_field;
+use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_field};
 use sail_function::scalar::datetime::lower_cast::cast_udf_info;
 use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::ContainerTemporalCast;
 
 use crate::scalar_subquery_keys::is_encoded_unpack_try_cast;
 use crate::simplify_expressions::plan_expr_schema;
@@ -34,6 +41,12 @@ enum DecorrelateKind {
 /// 1-argument non-try Sail cast UDFs from `lower_cast`) are temporarily presented as tagged
 /// `Expr::Cast(Column, ...)` for `PullUpCorrelatedExpr`, then atomically restored to the exact
 /// original cast chain on the re-qualified join column immediately after decorrelation.
+///
+/// For `EXISTS` predicate subqueries with ungrouped aggregates, also temporarily strips identity
+/// pushdown-shield casts (`CAST(__sail_correlation_key_N AS T)` where the column already has
+/// type `T`) so DataFusion's `DecorrelatePredicateSubquery` preserves empty-input count-bug
+/// compensation (`keys_are_bare == true`), then immediately restores those shields on the
+/// resulting `Join` (or any surviving correlated `Filter`) before `PushDownFilter` runs.
 ///
 /// Keeping the wrapped rule's exact `name()` preserves optimizer rule names and snapshot plans,
 /// and returning the unmodified input plan whenever decorrelation makes no progress prevents
@@ -86,15 +99,16 @@ impl OptimizerRule for DecorrelateWithCastRestore {
         }
         let original = plan.clone();
         let mut saved = Vec::new();
-        let prepared = prepare_plan(plan, self.kind, &mut saved)?;
-        if saved.is_empty() {
+        let mut shielded_keys = HashMap::new();
+        let prepared = prepare_plan(plan, self.kind, &mut saved, &mut shielded_keys)?;
+        if saved.is_empty() && shielded_keys.is_empty() {
             return self.inner.rewrite(original, config);
         }
         let result = self.inner.rewrite(prepared, config)?;
         if !result.transformed {
             return Ok(Transformed::no(original));
         }
-        let restored = restore_plan(result.data, &saved)?;
+        let restored = restore_plan(result.data, &saved, &shielded_keys)?;
         if restored == original {
             return Ok(Transformed::no(original));
         }
@@ -213,60 +227,54 @@ fn is_column_grouped(col: &Column, schema: &DFSchema, grouped_columns: &HashSet<
         && canonical_column(col, schema).is_some_and(|c| grouped_columns.contains(&c))
 }
 
-/// Strictly 1-to-1 scalar casts where grouping by the uncast input column produces the exact
-/// same equivalence classes as grouping by the cast result (no rounding, downscaling, DST
-/// fall-back collisions, signed-zero/NaN splitting, or string parsing collisions).
-pub(crate) fn is_injective_scalar_cast(from: &DataType, to: &DataType) -> bool {
-    let signed_digits = |dt: &DataType| match dt {
-        DataType::Int8 => Some(3u8),
+fn signed_int_digits(dt: &DataType) -> Option<u8> {
+    match dt {
+        DataType::Int8 => Some(3),
         DataType::Int16 => Some(5),
         DataType::Int32 => Some(10),
         DataType::Int64 => Some(19),
         _ => None,
-    };
-    let unsigned_digits = |dt: &DataType| match dt {
-        DataType::UInt8 => Some(3u8),
+    }
+}
+
+fn unsigned_int_digits(dt: &DataType) -> Option<u8> {
+    match dt {
+        DataType::UInt8 => Some(3),
         DataType::UInt16 => Some(5),
         DataType::UInt32 => Some(10),
         DataType::UInt64 => Some(20),
         _ => None,
-    };
-    let unit_rank = |u: TimeUnit| match u {
-        TimeUnit::Second => 0u8,
-        TimeUnit::Millisecond => 1,
-        TimeUnit::Microsecond => 2,
-        TimeUnit::Nanosecond => 3,
-    };
+    }
+}
+
+/// Scalar casts that are BOTH strictly 1-to-1 injective AND guaranteed infallible (no overflow,
+/// offset narrowing, precision loss, or rounding). `Timestamp`/`Time` unit upscaling is excluded
+/// here because upscaling can overflow `i64` ticks.
+pub(crate) fn is_exact_widening_scalar_cast(from: &DataType, to: &DataType) -> bool {
     match (from, to) {
         _ if from == to => true,
         (DataType::Null, _) => true,
         (
             DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
             DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
-        ) => signed_digits(from) < signed_digits(to),
+        ) => signed_int_digits(from) < signed_int_digits(to),
         (
             DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64,
             DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64,
-        ) => unsigned_digits(from) < unsigned_digits(to),
+        ) => unsigned_int_digits(from) < unsigned_int_digits(to),
         (DataType::UInt8, DataType::Int16 | DataType::Int32 | DataType::Int64)
         | (DataType::UInt16, DataType::Int32 | DataType::Int64)
-        | (DataType::UInt32, DataType::Int64) => true,
-        (DataType::Date32, DataType::Date64) => true,
+        | (DataType::UInt32, DataType::Int64)
+        | (DataType::Date32, DataType::Date64)
+        | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
+        | (DataType::Binary, DataType::LargeBinary | DataType::BinaryView) => true,
         (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
-            tz1.is_some() == tz2.is_some() && unit_rank(*u1) <= unit_rank(*u2)
+            u1 == u2 && tz1.is_some() == tz2.is_some()
         }
         (
             DataType::Time32(u1) | DataType::Time64(u1),
             DataType::Time32(u2) | DataType::Time64(u2),
-        ) => unit_rank(*u1) <= unit_rank(*u2),
-        (
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-        )
-        | (
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
-        ) => true,
+        ) => u1 == u2,
         (
             DataType::Decimal32(p1, s1)
             | DataType::Decimal64(p1, s1)
@@ -284,9 +292,36 @@ pub(crate) fn is_injective_scalar_cast(from: &DataType, to: &DataType) -> bool {
             | DataType::Decimal128(p, s)
             | DataType::Decimal256(p, s),
         ) => {
-            let needed = signed_digits(from).or_else(|| unsigned_digits(from));
+            let needed = signed_int_digits(from).or_else(|| unsigned_int_digits(from));
             needed.is_some_and(|n| *s >= 0 && i16::from(*p) - i16::from(*s) >= i16::from(n))
         }
+        _ => false,
+    }
+}
+
+/// Strictly 1-to-1 scalar casts where grouping by the uncast input column produces the exact
+/// same equivalence classes as grouping by the cast result (no rounding, downscaling, DST
+/// fall-back collisions, signed-zero/NaN splitting, or string parsing collisions).
+pub(crate) fn is_injective_scalar_cast(from: &DataType, to: &DataType) -> bool {
+    if is_exact_widening_scalar_cast(from, to) {
+        return true;
+    }
+    match (from, to) {
+        (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
+            tz1.is_some() == tz2.is_some() && unit_rank(*u1) <= unit_rank(*u2)
+        }
+        (
+            DataType::Time32(u1) | DataType::Time64(u1),
+            DataType::Time32(u2) | DataType::Time64(u2),
+        ) => unit_rank(*u1) <= unit_rank(*u2),
+        (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        )
+        | (
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+        ) => true,
         _ => false,
     }
 }
@@ -295,7 +330,7 @@ pub(crate) fn is_injective_scalar_cast(from: &DataType, to: &DataType) -> bool {
 /// guaranteed 1-to-1 injective (`TIMESTAMP_NTZ`, or `TIMESTAMP_LTZ` with a constant fixed-offset
 /// timezone; full-day-skip IANA timezones such as `Pacific/Apia` can map two distinct dates to
 /// the same UTC instant).
-pub(crate) fn is_injective_date32_timestamp_udf(
+fn is_injective_date32_timestamp_udf(
     func: &ScalarFunction,
     col: &Column,
     schema: &DFSchema,
@@ -324,6 +359,125 @@ pub(crate) fn is_injective_date32_timestamp_udf(
         })
 }
 
+fn unwrap_encoding_for_injective(field: &Field) -> (&DataType, Option<u8>) {
+    let mut precision = field_time_precision(field);
+    let mut dt = field.data_type();
+    loop {
+        match dt {
+            DataType::Dictionary(_, v) => dt = v.as_ref(),
+            DataType::RunEndEncoded(_, v) => {
+                if precision.is_none() {
+                    precision = field_time_precision(v);
+                }
+                dt = v.data_type();
+            }
+            _ => return (dt, precision),
+        }
+    }
+}
+
+fn effective_time_precision(dt: &DataType, meta_precision: Option<u8>) -> Option<u8> {
+    match dt {
+        DataType::Time32(TimeUnit::Second) => Some(meta_precision.unwrap_or(0)),
+        DataType::Time32(TimeUnit::Millisecond) => Some(meta_precision.unwrap_or(3)),
+        DataType::Time64(TimeUnit::Microsecond) => Some(meta_precision.unwrap_or(6)),
+        DataType::Time64(TimeUnit::Nanosecond) => Some(meta_precision.unwrap_or(9)),
+        _ => None,
+    }
+}
+
+fn is_injective_container_field_cast(
+    src_field: &Field,
+    tgt_field: &Field,
+    fixed_offset_tz: bool,
+) -> bool {
+    if is_variant_storage_field(src_field)
+        || is_variant_storage_field(tgt_field)
+        || is_uuid_field(tgt_field)
+    {
+        return false;
+    }
+    let (src_dt, src_time_prec) = unwrap_encoding_for_injective(src_field);
+    let (tgt_dt, tgt_time_prec) = unwrap_encoding_for_injective(tgt_field);
+    if is_marked_variant_storage_type(src_dt) || is_marked_variant_storage_type(tgt_dt) {
+        return false;
+    }
+    match (src_dt, tgt_dt) {
+        (DataType::Null, _) => true,
+        (DataType::List(sf), DataType::List(tf))
+        | (DataType::LargeList(sf), DataType::LargeList(tf))
+        | (DataType::ListView(sf), DataType::ListView(tf))
+        | (DataType::LargeListView(sf), DataType::LargeListView(tf)) => {
+            is_injective_container_field_cast(sf, tf, fixed_offset_tz)
+        }
+        (DataType::FixedSizeList(sf, sn), DataType::FixedSizeList(tf, tn)) => {
+            sn == tn && is_injective_container_field_cast(sf, tf, fixed_offset_tz)
+        }
+        (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => {
+            match match_reordered_struct_fields(sf, tf) {
+                Some(reorder) => tf.iter().enumerate().all(|(tgt_i, t)| {
+                    reorder
+                        .get(tgt_i)
+                        .and_then(|&src_i| sf.get(src_i))
+                        .is_some_and(|s| is_injective_container_field_cast(s, t, fixed_offset_tz))
+                }),
+                None => sf
+                    .iter()
+                    .zip(tf.iter())
+                    .all(|(s, t)| is_injective_container_field_cast(s, t, fixed_offset_tz)),
+            }
+        }
+        (DataType::Map(se, s_sorted), DataType::Map(te, t_sorted)) if s_sorted == t_sorted => {
+            match (se.data_type(), te.data_type()) {
+                // Map entries are always positional (key at 0, value at 1), never matched by name.
+                (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == 2 && tf.len() == 2 => {
+                    sf.iter()
+                        .zip(tf.iter())
+                        .all(|(s, t)| is_injective_container_field_cast(s, t, fixed_offset_tz))
+                }
+                _ => false,
+            }
+        }
+        _ if src_dt.is_nested() || tgt_dt.is_nested() => false,
+        (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
+            let Some(sp) = effective_time_precision(src_dt, src_time_prec) else {
+                return false;
+            };
+            let Some(tp) = effective_time_precision(tgt_dt, tgt_time_prec) else {
+                return false;
+            };
+            sp <= tp && is_injective_scalar_cast(src_dt, tgt_dt)
+        }
+        (DataType::Date32, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => true,
+        (DataType::Date32, DataType::Timestamp(_, tz)) => tz.is_none() || fixed_offset_tz,
+        _ => is_injective_scalar_cast(src_dt, tgt_dt),
+    }
+}
+
+/// Returns `true` when `func` is a non-try `ContainerTemporalCast` whose container structure
+/// matches 1-to-1 and every leaf cast is strictly 1-to-1 injective.
+fn is_injective_container_temporal_cast_udf(
+    func: &ScalarFunction,
+    col: &Column,
+    schema: &DFSchema,
+) -> bool {
+    let Some(ctc) = func.func.inner().downcast_ref::<ContainerTemporalCast>() else {
+        return false;
+    };
+    if ctc.is_try() {
+        return false;
+    }
+    let fixed_offset_tz = ctc
+        .timezone()
+        .and_then(|tz| SparkTimeZone::parse(tz).ok())
+        .is_some_and(|tz| tz.fixed_offset_secs().is_some());
+    schema
+        .qualified_field_from_column(col)
+        .is_ok_and(|(_, src_field)| {
+            is_injective_container_field_cast(src_field, ctc.target(), fixed_offset_tz)
+        })
+}
+
 /// Returns `true` when `DecorrelateWithCastRestore` can safely prepare and restore `expr` below
 /// an ungrouped aggregate (without relying on any enclosing `GROUP BY` columns).
 pub(crate) fn is_injective_restorable_cast(expr: &Expr, schema: &DFSchema) -> bool {
@@ -337,7 +491,9 @@ pub(crate) fn is_injective_restorable_cast(expr: &Expr, schema: &DFSchema) -> bo
 /// - `CAST(TRY_CAST(col AS unwrapped) AS target)` when `unwrapped -> target` is strictly 1-to-1
 ///   injective OR every enclosing aggregate already groups by bare `col`,
 /// - Single-arg non-try injective `Date32 -> Timestamp` (`TIMESTAMP_NTZ` or fixed-offset
-///   `TIMESTAMP_LTZ` `Timestamp` UDF on `col` or encoded unpack of `col`),
+///   `TIMESTAMP_LTZ` `Timestamp` UDF) or strictly 1-to-1 injective non-try
+///   `ContainerTemporalCast` (e.g. `ARRAY<DATE> -> ARRAY<STRING>`) on `col` or an encoded unpack
+///   of `col`,
 /// - Any single-arg non-try Sail cast UDF (optionally wrapped in a precision-carrying `Cast`) when
 ///   every enclosing aggregate already groups by bare `col`.
 ///
@@ -383,7 +539,10 @@ fn restorable_cast_column<'a>(
             }
             _ => None,
         }?;
-        if !outer_cast && is_injective_date32_timestamp_udf(func, col, schema) {
+        if !outer_cast
+            && (is_injective_date32_timestamp_udf(func, col, schema)
+                || is_injective_container_temporal_cast_udf(func, col, schema))
+        {
             return Some(col);
         }
         if is_column_grouped(col, schema, grouped_columns) {
@@ -444,33 +603,158 @@ fn has_restorable_cast_below_aggregate(
     })
 }
 
+fn is_shielded_correlation_key_cast<'a>(
+    expr: &'a Expr,
+    schema: &DFSchema,
+) -> Option<(&'a Column, &'a FieldRef)> {
+    let Expr::Cast(cast) = expr else {
+        return None;
+    };
+    if !cast.field.metadata().is_empty() {
+        return None;
+    }
+    let Expr::Column(col) = cast.expr.as_ref() else {
+        return None;
+    };
+    if !col.name.starts_with(OPTIMIZER_CORRELATION_KEY_PREFIX) {
+        return None;
+    }
+    let (_, col_field) = schema.qualified_field_from_column(col).ok()?;
+    (col_field.data_type() == cast.field.data_type()).then_some((col, &cast.field))
+}
+
+fn has_shielded_exists_conjunct(expr: &Expr, schema: &DFSchema) -> bool {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::And,
+            right,
+        }) => {
+            has_shielded_exists_conjunct(left, schema)
+                || has_shielded_exists_conjunct(right, schema)
+        }
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Eq,
+            right,
+        }) => {
+            (is_outer_only(right) && is_shielded_correlation_key_cast(left, schema).is_some())
+                || (is_outer_only(left)
+                    && is_shielded_correlation_key_cast(right, schema).is_some())
+        }
+        _ => false,
+    }
+}
+
+fn subquery_expr_ref(expr: &Expr) -> Option<(&LogicalPlan, bool)> {
+    match expr {
+        Expr::Exists(exists) => Some((exists.subquery.subquery.as_ref(), true)),
+        Expr::InSubquery(in_subquery) => Some((in_subquery.subquery.subquery.as_ref(), false)),
+        Expr::ScalarSubquery(query) => Some((query.subquery.as_ref(), false)),
+        Expr::SetComparison(set_cmp) => Some((set_cmp.subquery.subquery.as_ref(), false)),
+        _ => None,
+    }
+}
+
+fn subquery_expr_mut(expr: &mut Expr) -> Option<(&mut Arc<LogicalPlan>, bool)> {
+    match expr {
+        Expr::Exists(exists) => Some((&mut exists.subquery.subquery, true)),
+        Expr::InSubquery(in_subquery) => Some((&mut in_subquery.subquery.subquery, false)),
+        Expr::ScalarSubquery(query) => Some((&mut query.subquery, false)),
+        Expr::SetComparison(set_cmp) => Some((&mut set_cmp.subquery.subquery, false)),
+        _ => None,
+    }
+}
+
+fn has_subquery_exprs(plan: &LogicalPlan) -> Result<bool> {
+    let mut found = false;
+    plan.apply_expressions(|expr| {
+        found = expr.exists(|e| Ok(subquery_expr_ref(e).is_some()))?;
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(found)
+}
+
+fn has_shielded_exists_key_below_ungrouped_agg(
+    plan: &LogicalPlan,
+    below_ungrouped_agg: bool,
+    allow_strip_here: bool,
+) -> Result<bool> {
+    if matches!(plan, LogicalPlan::Subquery(_)) {
+        return Ok(false);
+    }
+    if allow_strip_here
+        && below_ungrouped_agg
+        && let LogicalPlan::Filter(filter) = plan
+        && has_shielded_exists_conjunct(&filter.predicate, filter.input.schema())
+    {
+        return Ok(true);
+    }
+    // `DecorrelatePredicateSubquery` eagerly rewrites nested `EXISTS` subqueries via
+    // `plan.map_subqueries(...)` (which visits `Exists`, `InSubquery`, `ScalarSubquery`, and
+    // `SetComparison`), so check nested `Expr::Exists` recursively across all four forms.
+    let mut nested = false;
+    plan.apply_expressions(|expr| {
+        nested = expr.exists(|e| match subquery_expr_ref(e) {
+            Some((sq, is_exists)) => {
+                has_shielded_exists_key_below_ungrouped_agg(sq, false, is_exists)
+            }
+            None => Ok(false),
+        })?;
+        Ok(if nested {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    if nested {
+        return Ok(true);
+    }
+    let next_below = below_ungrouped_agg
+        || matches!(
+            plan,
+            LogicalPlan::Aggregate(agg) if agg.group_expr.is_empty() && !agg.aggr_expr.is_empty()
+        );
+    for child in plan.inputs() {
+        if has_shielded_exists_key_below_ungrouped_agg(child, next_below, allow_strip_here)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn has_restorable_subquery(plan: &LogicalPlan, kind: DecorrelateKind) -> Result<bool> {
     match kind {
         DecorrelateKind::Predicate | DecorrelateKind::Scalar => {
-            if !matches!(plan, LogicalPlan::Filter(_) | LogicalPlan::Projection(_)) {
+            if matches!(kind, DecorrelateKind::Scalar)
+                && !matches!(plan, LogicalPlan::Filter(_) | LogicalPlan::Projection(_))
+            {
                 return Ok(false);
             }
             let mut found = false;
             plan.apply_expressions(|expr| {
-                found = expr.exists(|e| {
-                    Ok(match (kind, e) {
-                        (DecorrelateKind::Scalar, Expr::ScalarSubquery(query)) => {
-                            has_restorable_cast_below_aggregate(query.subquery.as_ref(), None)
+                found = expr.exists(|e| match kind {
+                    DecorrelateKind::Scalar => Ok(matches!(
+                        e,
+                        Expr::ScalarSubquery(query)
+                            if has_restorable_cast_below_aggregate(query.subquery.as_ref(), None)
+                    )),
+                    DecorrelateKind::Predicate => match subquery_expr_ref(e) {
+                        Some((sq, is_exists)) => {
+                            let restorable = matches!(e, Expr::Exists(_) | Expr::InSubquery(_))
+                                && has_restorable_cast_below_aggregate(sq, None);
+                            Ok(restorable
+                                || has_shielded_exists_key_below_ungrouped_agg(
+                                    sq, false, is_exists,
+                                )?)
                         }
-                        (DecorrelateKind::Predicate, Expr::Exists(exists)) => {
-                            has_restorable_cast_below_aggregate(
-                                exists.subquery.subquery.as_ref(),
-                                None,
-                            )
-                        }
-                        (DecorrelateKind::Predicate, Expr::InSubquery(in_subquery)) => {
-                            has_restorable_cast_below_aggregate(
-                                in_subquery.subquery.subquery.as_ref(),
-                                None,
-                            )
-                        }
-                        _ => false,
-                    })
+                        None => Ok(false),
+                    },
+                    DecorrelateKind::Lateral => Ok(false),
                 })?;
                 Ok(if found {
                     TreeNodeRecursion::Stop
@@ -509,10 +793,132 @@ fn prepare_arc_subquery(subquery: &mut Arc<LogicalPlan>, saved: &mut Vec<Expr>) 
     Ok(result.transformed)
 }
 
+fn prepare_exists_shielded_keys(
+    subquery: &mut Arc<LogicalPlan>,
+    allow_strip_here: bool,
+    shielded_keys: &mut HashMap<String, FieldRef>,
+) -> Result<bool> {
+    if !has_shielded_exists_key_below_ungrouped_agg(subquery.as_ref(), false, allow_strip_here)? {
+        return Ok(false);
+    }
+    let result = strip_shielded_exists_keys(
+        subquery.as_ref().clone(),
+        false,
+        allow_strip_here,
+        shielded_keys,
+    )?;
+    if result.transformed {
+        *subquery = Arc::new(result.data);
+    }
+    Ok(result.transformed)
+}
+
+fn strip_shielded_exists_keys(
+    plan: LogicalPlan,
+    below_ungrouped_agg: bool,
+    allow_strip_here: bool,
+    shielded_keys: &mut HashMap<String, FieldRef>,
+) -> Result<Transformed<LogicalPlan>> {
+    if matches!(plan, LogicalPlan::Subquery(_)) {
+        return Ok(Transformed::no(plan));
+    }
+    let next_below = below_ungrouped_agg
+        || matches!(
+            &plan,
+            LogicalPlan::Aggregate(agg) if agg.group_expr.is_empty() && !agg.aggr_expr.is_empty()
+        );
+    plan.map_children(|child| {
+        strip_shielded_exists_keys(child, next_below, allow_strip_here, shielded_keys)
+    })?
+    .transform_data(|node| {
+        let mut transformed = false;
+        let node = if has_subquery_exprs(&node)? {
+            let names = NamePreserver::new(&node);
+            let mapped = node.map_expressions(|expression| {
+                let name = names.save(&expression);
+                expression
+                    .transform_up(|mut expr| {
+                        let Some((sq, is_exists)) = subquery_expr_mut(&mut expr) else {
+                            return Ok(Transformed::no(expr));
+                        };
+                        let changed = prepare_exists_shielded_keys(sq, is_exists, shielded_keys)?;
+                        Ok(Transformed::new_transformed(expr, changed))
+                    })
+                    .map(|result| result.update_data(|expr| name.restore(expr)))
+            })?;
+            transformed |= mapped.transformed;
+            mapped.data
+        } else {
+            node
+        };
+        let node = if allow_strip_here
+            && below_ungrouped_agg
+            && let LogicalPlan::Filter(mut filter) = node
+        {
+            let schema = Arc::clone(filter.input.schema());
+            let predicate = rewrite_conjuncts(filter.predicate, &mut |conjunct| {
+                strip_shielded_equality(conjunct, &schema, shielded_keys)
+            })?;
+            transformed |= predicate.transformed;
+            filter.predicate = predicate.data;
+            LogicalPlan::Filter(filter)
+        } else {
+            node
+        };
+        Ok(Transformed::new_transformed(node, transformed))
+    })
+}
+
+fn strip_shielded_equality(
+    expr: Expr,
+    schema: &DFSchema,
+    shielded_keys: &mut HashMap<String, FieldRef>,
+) -> Result<Transformed<Expr>> {
+    let Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Eq,
+        right,
+    }) = expr
+    else {
+        return Ok(Transformed::no(expr));
+    };
+    let mut record = |col: &Column, field: &FieldRef| -> bool {
+        match shielded_keys.get(&col.name) {
+            Some(existing) => existing.data_type() == field.data_type(),
+            None => {
+                shielded_keys.insert(col.name.clone(), Arc::clone(field));
+                true
+            }
+        }
+    };
+    let (left, right, transformed) = if is_outer_only(&right)
+        && let Some((col, field)) = is_shielded_correlation_key_cast(&left, schema)
+        && record(col, field)
+    {
+        (Expr::Column(col.clone()), *right, true)
+    } else if is_outer_only(&left)
+        && let Some((col, field)) = is_shielded_correlation_key_cast(&right, schema)
+        && record(col, field)
+    {
+        (*left, Expr::Column(col.clone()), true)
+    } else {
+        (*left, *right, false)
+    };
+    Ok(Transformed::new_transformed(
+        Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(left),
+            Operator::Eq,
+            Box::new(right),
+        )),
+        transformed,
+    ))
+}
+
 fn prepare_plan(
     plan: LogicalPlan,
     kind: DecorrelateKind,
     saved: &mut Vec<Expr>,
+    shielded_keys: &mut HashMap<String, FieldRef>,
 ) -> Result<LogicalPlan> {
     match kind {
         DecorrelateKind::Predicate | DecorrelateKind::Scalar => {
@@ -520,31 +926,33 @@ fn prepare_plan(
             plan.map_expressions(|expression| {
                 let name = names.save(&expression);
                 expression
-                    .transform_up(|expr| match (kind, expr) {
-                        (DecorrelateKind::Scalar, Expr::ScalarSubquery(mut query)) => {
+                    .transform_up(|mut expr| match kind {
+                        DecorrelateKind::Scalar => {
+                            let Expr::ScalarSubquery(mut query) = expr else {
+                                return Ok(Transformed::no(expr));
+                            };
                             let transformed = prepare_arc_subquery(&mut query.subquery, saved)?;
                             Ok(Transformed::new_transformed(
                                 Expr::ScalarSubquery(query),
                                 transformed,
                             ))
                         }
-                        (DecorrelateKind::Predicate, Expr::Exists(mut exists)) => {
-                            let transformed =
-                                prepare_arc_subquery(&mut exists.subquery.subquery, saved)?;
-                            Ok(Transformed::new_transformed(
-                                Expr::Exists(exists),
-                                transformed,
-                            ))
+                        DecorrelateKind::Predicate => {
+                            let is_predicate_sq =
+                                matches!(expr, Expr::Exists(_) | Expr::InSubquery(_));
+                            let Some((sq, is_exists)) = subquery_expr_mut(&mut expr) else {
+                                return Ok(Transformed::no(expr));
+                            };
+                            let mut transformed = if is_predicate_sq {
+                                prepare_arc_subquery(sq, saved)?
+                            } else {
+                                false
+                            };
+                            transformed |=
+                                prepare_exists_shielded_keys(sq, is_exists, shielded_keys)?;
+                            Ok(Transformed::new_transformed(expr, transformed))
                         }
-                        (DecorrelateKind::Predicate, Expr::InSubquery(mut in_subquery)) => {
-                            let transformed =
-                                prepare_arc_subquery(&mut in_subquery.subquery.subquery, saved)?;
-                            Ok(Transformed::new_transformed(
-                                Expr::InSubquery(in_subquery),
-                                transformed,
-                            ))
-                        }
-                        (_, other) => Ok(Transformed::no(other)),
+                        DecorrelateKind::Lateral => Ok(Transformed::no(expr)),
                     })
                     .map(|result| result.update_data(|expr| name.restore(expr)))
             })
@@ -707,36 +1115,152 @@ fn make_placeholder(
     )))
 }
 
-fn restore_plan(plan: LogicalPlan, saved: &[Expr]) -> Result<LogicalPlan> {
-    plan.transform_up_with_subqueries(|node| restore_node_casts(node, saved))
+fn restore_plan(
+    plan: LogicalPlan,
+    saved: &[Expr],
+    shielded_keys: &HashMap<String, FieldRef>,
+) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|node| restore_node_casts(node, saved, shielded_keys))
         .map(|result| result.data)
 }
 
-fn restore_node_casts(plan: LogicalPlan, saved: &[Expr]) -> Result<Transformed<LogicalPlan>> {
-    let mut has_tag = false;
-    plan.apply_expressions(|expr| {
-        has_tag = expr.exists(|e| {
-            Ok(matches!(
-                e,
-                Expr::Cast(Cast { field, .. })
-                    if field.metadata().contains_key(RESTORE_CAST_TAG_KEY)
-            ))
+fn restore_node_casts(
+    plan: LogicalPlan,
+    saved: &[Expr],
+    shielded_keys: &HashMap<String, FieldRef>,
+) -> Result<Transformed<LogicalPlan>> {
+    let mut transformed = false;
+    let plan = if !saved.is_empty() {
+        let mut has_tag = false;
+        plan.apply_expressions(|expr| {
+            has_tag = expr.exists(|e| {
+                Ok(matches!(
+                    e,
+                    Expr::Cast(Cast { field, .. })
+                        if field.metadata().contains_key(RESTORE_CAST_TAG_KEY)
+                ))
+            })?;
+            Ok(if has_tag {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
         })?;
-        Ok(if has_tag {
-            TreeNodeRecursion::Stop
+        if has_tag {
+            let schema = plan_expr_schema(&plan)?;
+            let names = NamePreserver::new(&plan);
+            let res = plan.map_expressions(|expr| {
+                let name = names.save(&expr);
+                expr.transform_up(|e| restore_cast_expr(e, saved, &schema))
+                    .map(|result| result.update_data(|expr| name.restore(expr)))
+            })?;
+            transformed |= res.transformed;
+            res.data
         } else {
-            TreeNodeRecursion::Continue
-        })
-    })?;
-    if !has_tag {
-        return Ok(Transformed::no(plan));
+            plan
+        }
+    } else {
+        plan
+    };
+
+    if shielded_keys.is_empty() {
+        return Ok(Transformed::new_transformed(plan, transformed));
     }
-    let schema = plan_expr_schema(&plan)?;
-    let names = NamePreserver::new(&plan);
-    plan.map_expressions(|expr| {
-        let name = names.save(&expr);
-        expr.transform_up(|e| restore_cast_expr(e, saved, &schema))
-            .map(|result| result.update_data(|expr| name.restore(expr)))
+
+    match plan {
+        LogicalPlan::Join(mut join) => {
+            let mut has_candidate = false;
+            for expr in join
+                .filter
+                .as_ref()
+                .into_iter()
+                .chain(join.on.iter().flat_map(|(l, r)| [l, r]))
+            {
+                if expr.exists(|e| {
+                    Ok(matches!(e, Expr::Column(c) if shielded_keys.contains_key(&c.name)))
+                })? {
+                    has_candidate = true;
+                    break;
+                }
+            }
+            if !has_candidate {
+                return Ok(Transformed::new_transformed(
+                    LogicalPlan::Join(join),
+                    transformed,
+                ));
+            }
+            let schema = merge_schema(&[join.left.as_ref(), join.right.as_ref()]);
+            let mut join_changed = false;
+            if let Some(filter) = join.filter.take() {
+                let res = restore_shielded_key_expr(filter, shielded_keys, &schema)?;
+                join_changed |= res.transformed;
+                join.filter = Some(res.data);
+            }
+            let mut on = Vec::with_capacity(join.on.len());
+            for (left, right) in join.on {
+                let left_res = restore_shielded_key_expr(left, shielded_keys, &schema)?;
+                join_changed |= left_res.transformed;
+                let right_res = restore_shielded_key_expr(right, shielded_keys, &schema)?;
+                join_changed |= right_res.transformed;
+                on.push((left_res.data, right_res.data));
+            }
+            join.on = on;
+            Ok(Transformed::new_transformed(
+                LogicalPlan::Join(join),
+                transformed || join_changed,
+            ))
+        }
+        LogicalPlan::Filter(mut filter) if filter.predicate.contains_outer() => {
+            let schema = Arc::clone(filter.input.schema());
+            let res = restore_shielded_key_expr(filter.predicate, shielded_keys, &schema)?;
+            filter.predicate = res.data;
+            Ok(Transformed::new_transformed(
+                LogicalPlan::Filter(filter),
+                transformed || res.transformed,
+            ))
+        }
+        other => Ok(Transformed::new_transformed(other, transformed)),
+    }
+}
+
+fn restore_shielded_key_expr(
+    expr: Expr,
+    shielded_keys: &HashMap<String, FieldRef>,
+    schema: &DFSchema,
+) -> Result<Transformed<Expr>> {
+    expr.transform_down(|e| match e {
+        Expr::Cast(cast)
+            if cast.field.metadata().is_empty()
+                && matches!(
+                    cast.expr.as_ref(),
+                    Expr::Column(col)
+                        if shielded_keys
+                            .get(&col.name)
+                            .is_some_and(|f| f.data_type() == cast.field.data_type())
+                ) =>
+        {
+            Ok(Transformed::new(
+                Expr::Cast(cast),
+                false,
+                TreeNodeRecursion::Jump,
+            ))
+        }
+        Expr::Column(col) => {
+            let Some(field) = shielded_keys.get(&col.name) else {
+                return Ok(Transformed::no(Expr::Column(col)));
+            };
+            let col_expr = Expr::Column(col);
+            if col_expr.get_type(schema).ok().as_ref() != Some(field.data_type()) {
+                return Ok(Transformed::no(col_expr));
+            }
+            let (synced_field, _) = sync_explicit_cast_field(Arc::clone(field), &col_expr, schema);
+            Ok(Transformed::new(
+                Expr::Cast(Cast::new_from_field(Box::new(col_expr), synced_field)),
+                true,
+                TreeNodeRecursion::Jump,
+            ))
+        }
+        other => Ok(Transformed::no(other)),
     })
 }
 

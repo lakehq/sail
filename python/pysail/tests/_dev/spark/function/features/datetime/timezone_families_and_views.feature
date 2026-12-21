@@ -250,6 +250,153 @@ Feature: Timezone families, Arrow wire labels, view scoping, container casts, an
         | 1  | 300     | true       |
         | 2  | NULL    | false      |
 
+    Scenario Outline: Non-UTC EXISTS count-bug compensation on CAST(ts AS TIMESTAMP_NTZ) in <tz>
+      Given config spark.sql.session.timeZone = <tz>
+      When query
+        """
+        WITH i(ts) AS (
+          VALUES
+            (timestamp_micros(1577880000000000L)),
+            (timestamp_micros(1577966400000000L)),
+            (CAST(NULL AS TIMESTAMP))
+        ),
+        o(id, ntz) AS (
+          VALUES
+            (0, TIMESTAMP_NTZ '<t1>'),
+            (1, TIMESTAMP_NTZ '<t2>'),
+            (2, TIMESTAMP_NTZ '<t3>'),
+            (3, CAST(NULL AS TIMESTAMP_NTZ))
+        )
+        SELECT 'hav0' AS kind, o.id FROM o
+        WHERE EXISTS (SELECT 1 FROM i WHERE CAST(i.ts AS TIMESTAMP_NTZ) = o.ntz HAVING COUNT(*) = 0)
+        UNION ALL
+        SELECT 'selcnt' AS kind, o.id FROM o
+        WHERE EXISTS (SELECT COUNT(*) FROM i WHERE CAST(i.ts AS TIMESTAMP_NTZ) = o.ntz)
+        UNION ALL
+        SELECT 'not_hav0' AS kind, o.id FROM o
+        WHERE NOT EXISTS (SELECT 1 FROM i WHERE CAST(i.ts AS TIMESTAMP_NTZ) = o.ntz HAVING COUNT(*) = 0)
+        ORDER BY kind, id
+        """
+      Then query result ordered
+        | kind     | id |
+        | hav0     | 2  |
+        | hav0     | 3  |
+        | not_hav0 | 0  |
+        | not_hav0 | 1  |
+        | selcnt   | 0  |
+        | selcnt   | 1  |
+        | selcnt   | 2  |
+        | selcnt   | 3  |
+
+      Examples:
+        | tz               | t1                  | t2                  | t3                  |
+        | America/New_York | 2020-01-01 07:00:00 | 2020-01-02 07:00:00 | 2020-01-03 07:00:00 |
+        | +05:30           | 2020-01-01 17:30:00 | 2020-01-02 17:30:00 | 2020-01-03 17:30:00 |
+
+    Scenario: Injective CAST(ARRAY<DATE> AS ARRAY<STRING>) decorrelates in nested EXISTS and volatile subqueries
+      When query
+        """
+        WITH s_in(seq, v, arr_d) AS (
+          VALUES
+            (0, 10, array(DATE '2020-01-01', CAST(NULL AS DATE))),
+            (1, 20, array(DATE '2020-01-01', CAST(NULL AS DATE))),
+            (2, 30, array(DATE '2020-01-02')),
+            (3, 40, CAST(NULL AS ARRAY<DATE>))
+        ),
+        s_out(id, arr_s) AS (
+          VALUES
+            (0, array('2020-01-01', CAST(NULL AS STRING))),
+            (1, array('2020-01-02')),
+            (2, array('2020-01-03')),
+            (3, CAST(NULL AS ARRAY<STRING>))
+        )
+        SELECT 'nested_ex' AS kind, o.id, CAST(NULL AS BIGINT) AS val
+        FROM s_out o
+        WHERE EXISTS (
+          SELECT 1 FROM s_in i
+          WHERE CAST(i.arr_d AS ARRAY<STRING>) = o.arr_s
+            AND EXISTS (SELECT 1 FROM s_in j WHERE j.v = i.v)
+          HAVING COUNT(*) = 2
+        )
+        UNION ALL
+        SELECT 'vol_ex' AS kind, o.id, CAST(NULL AS BIGINT) AS val
+        FROM s_out o
+        WHERE EXISTS (
+          SELECT 1 FROM s_in i
+          WHERE CAST(i.arr_d AS ARRAY<STRING>) = o.arr_s AND rand(1) >= 0
+          HAVING COUNT(*) = 2
+        )
+        UNION ALL
+        SELECT
+          'vol_sc' AS kind,
+          o.id,
+          (
+            SELECT SUM(i.v) + CAST(FLOOR(rand(1)) AS BIGINT)
+            FROM s_in i
+            WHERE CAST(i.arr_d AS ARRAY<STRING>) = o.arr_s
+          ) AS val
+        FROM s_out o
+        UNION ALL
+        SELECT 'vol_lat' AS kind, o.id, l.s AS val
+        FROM s_out o
+        LEFT JOIN LATERAL (
+          SELECT SUM(i.v) + CAST(FLOOR(rand(1)) AS BIGINT) AS s
+          FROM s_in i
+          WHERE CAST(i.arr_d AS ARRAY<STRING>) = o.arr_s
+        ) l ON true
+        ORDER BY kind, id
+        """
+      Then query result ordered
+        | kind      | id | val  |
+        | nested_ex | 0  | NULL |
+        | vol_ex    | 0  | NULL |
+        | vol_lat   | 0  | 30   |
+        | vol_lat   | 1  | 30   |
+        | vol_lat   | 2  | NULL |
+        | vol_lat   | 3  | NULL |
+        | vol_sc    | 0  | 30   |
+        | vol_sc    | 1  | 30   |
+        | vol_sc    | 2  | NULL |
+        | vol_sc    | 3  | NULL |
+
+    Scenario: Correlated scalar subqueries with ORDER BY below collect_list and nested ScalarSubquery over CAST(ts AS DATE)
+      Given config spark.sql.session.timeZone = America/New_York
+      When query
+        """
+        WITH i(id, ts, v) AS (
+          VALUES
+            (2, TIMESTAMP '2020-01-01 12:00:00', 'b'),
+            (1, TIMESTAMP '2020-01-01 06:00:00', 'a'),
+            (3, TIMESTAMP '2020-01-02 08:00:00', 'c')
+        ),
+        o(id, d) AS (
+          VALUES
+            (0, DATE '2020-01-01'),
+            (1, DATE '2020-01-02'),
+            (2, DATE '2020-01-03')
+        ),
+        other_t(x) AS (VALUES (10), (20))
+        SELECT
+          o.id,
+          (
+            SELECT collect_list(v)
+            FROM (
+              SELECT v FROM i WHERE CAST(i.ts AS DATE) = o.d ORDER BY i.id
+            )
+          ) AS ordered_vals,
+          (
+            SELECT COUNT(*) + (SELECT MAX(x) FROM other_t)
+            FROM i WHERE CAST(i.ts AS DATE) = o.d
+          ) AS nested_sum
+        FROM o
+        ORDER BY o.id
+        """
+      Then query result ordered
+        | id | ordered_vals | nested_sum |
+        | 0  | [a, b]       | 22         |
+        | 1  | [c]          | 21         |
+        | 2  | []           | 20         |
+
   Rule: CSV and JSON file data sources honor session and option timezones including sub-minute offsets
 
     Scenario: Explicit-schema CSV and JSON tables parse and write naive timestamps in session timezone
