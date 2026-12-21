@@ -35,6 +35,7 @@ use crate::offset::OffsetSafeRequirements;
 use crate::partition_sensitive::KeepPartitionSensitiveInputs;
 use crate::projection_pushdown::ContextSafeProjectionPushdown;
 use crate::select_semi_join_build_side::SelectSemiJoinBuildSide;
+use crate::sort_merge_join::SelectLargeSortMergeJoin;
 pub use crate::statistics::sail_statistics_registry;
 use crate::struct_field_pushdown::PushDownStructFieldAccess;
 use crate::window_topn::WindowTopN;
@@ -54,6 +55,7 @@ mod partition_sensitive;
 mod projection_pushdown;
 mod scan_partitions;
 mod select_semi_join_build_side;
+mod sort_merge_join;
 mod statistics;
 mod struct_field_pushdown;
 mod window_topn;
@@ -63,6 +65,7 @@ mod writer_input;
 pub struct PhysicalOptimizerOptions {
     pub enable_join_reorder: bool,
     pub join_reorder: JoinReorderOptions,
+    pub sort_merge_join_threshold_bytes: u64,
 }
 
 pub fn get_physical_optimizers(
@@ -80,6 +83,11 @@ pub fn get_physical_optimizers(
     }
     rules.push(Arc::new(JoinSelection::new()));
     rules.push(Arc::new(SelectSemiJoinBuildSide));
+    if options.sort_merge_join_threshold_bytes > 0 {
+        rules.push(Arc::new(SelectLargeSortMergeJoin::new(
+            options.sort_merge_join_threshold_bytes,
+        )));
+    }
     rules.push(Arc::new(LimitedDistinctAggregation::new()));
     rules.push(Arc::new(correlation_cast::OptimizeCorrelationCasts));
     rules.push(Arc::new(FilterPushdown::new()));
