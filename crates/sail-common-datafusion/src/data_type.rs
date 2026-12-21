@@ -180,6 +180,68 @@ pub fn ree_has_non_default_field_attrs(data_type: &adt::DataType) -> bool {
     }
 }
 
+/// Returns `true` when `data_type` has stacked encoding wrappers (`Dict(REE)`, `Dict(Dict)`,
+/// `REE(REE)`, `REE(Dict(Dict|REE))`) that Arrow's `cmp` and dictionary-packing kernels reject.
+pub fn has_stacked_encoding(data_type: &adt::DataType) -> bool {
+    let after_ree = match data_type {
+        adt::DataType::RunEndEncoded(_, values) => values.data_type(),
+        other => other,
+    };
+    let after_dict = match after_ree {
+        adt::DataType::Dictionary(_, values) => values.as_ref(),
+        other => other,
+    };
+    matches!(
+        after_dict,
+        adt::DataType::RunEndEncoded(_, _) | adt::DataType::Dictionary(_, _)
+    )
+}
+
+fn contains_encoding(data_type: &adt::DataType) -> bool {
+    use adt::DataType;
+    match data_type {
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _) => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => contains_encoding(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_encoding(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| contains_encoding(field.data_type())),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `data_type` cannot safely remain as a `Dictionary` value type during
+/// coercion — either because Arrow's `cast_to_dictionary` kernel cannot pack values of
+/// `data_type`, because nested `Struct` values cause `RowConverter` / dynamic-filter mismatches,
+/// or because `data_type` recursively contains a `RunEndEncoded` or `Dictionary` encoding.
+pub fn is_unpackable_dict_value(data_type: &adt::DataType) -> bool {
+    use adt::DataType;
+    matches!(
+        data_type,
+        DataType::Null
+            | DataType::Boolean
+            | DataType::Duration(_)
+            | DataType::Interval(_)
+            | DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(_, _)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_)
+            | DataType::Struct(_)
+            | DataType::Map(_, _)
+            | DataType::Union(_, _)
+            | DataType::RunEndEncoded(_, _)
+            | DataType::Dictionary(_, _)
+    ) || contains_encoding(data_type)
+}
+
 /// Returns the data type with the type of the values in place of each
 /// dictionary, at any depth. The fields of a union are returned as they are.
 pub fn without_dictionaries(data_type: &adt::DataType) -> adt::DataType {

@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::mem;
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::Field;
+use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result, internal_datafusion_err, internal_err};
-use datafusion_expr::expr::{BinaryExpr, Cast, TryCast};
+use datafusion_expr::expr::{BinaryExpr, Cast, GroupingSet, ScalarFunction, TryCast};
 use datafusion_expr::expr_rewriter::NamePreserver;
+use datafusion_expr::utils::enumerate_grouping_sets;
 use datafusion_expr::{Expr, ExprSchemable, JoinType, LogicalPlan, Operator};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_function::scalar::datetime::lower_cast::cast_udf_info;
+use sail_function::scalar::datetime::timestamp::Timestamp;
 
 use crate::scalar_subquery_keys::is_encoded_unpack_try_cast;
 use crate::simplify_expressions::plan_expr_schema;
@@ -98,82 +101,326 @@ impl OptimizerRule for DecorrelateWithCastRestore {
     }
 }
 
-/// Returns the single inner [`Column`] if `expr` is a cast chain containing at least one lossless
-/// encoded-column `TryCast` unpack (when `schema` is provided) or 1-argument non-try Sail cast
-/// UDF, with no other operators. Plain `Column`, single `Cast(Column)`, pure `Cast(Cast(Column))`,
-/// and fallible user `TRY_CAST` return `None`.
-pub(crate) fn restorable_cast_column<'a>(
+fn canonical_column(col: &Column, schema: &DFSchema) -> Option<Column> {
+    schema
+        .qualified_field_from_column(col)
+        .ok()
+        .map(|(qualifier, field)| Column::from((qualifier, field)))
+}
+
+fn aggregate_bare_group_columns(group_expr: &[Expr], input_schema: &DFSchema) -> HashSet<Column> {
+    let has_grouping_set = group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_)));
+    if !has_grouping_set {
+        return group_expr
+            .iter()
+            .filter_map(|e| match e {
+                Expr::Column(col) => canonical_column(col, input_schema),
+                _ => None,
+            })
+            .collect();
+    }
+    let Ok(expanded) = enumerate_grouping_sets(group_expr.to_vec()) else {
+        return HashSet::new();
+    };
+    let [Expr::GroupingSet(GroupingSet::GroupingSets(sets))] = expanded.as_slice() else {
+        return HashSet::new();
+    };
+    let mut common: Option<HashSet<Column>> = None;
+    for set in sets {
+        let cols: HashSet<Column> = set
+            .iter()
+            .filter_map(|e| match e {
+                Expr::Column(col) => canonical_column(col, input_schema),
+                _ => None,
+            })
+            .collect();
+        common = Some(match common {
+            Some(prev) => prev.intersection(&cols).cloned().collect(),
+            None => cols,
+        });
+    }
+    common.unwrap_or_default()
+}
+
+fn child_enclosing_group_cols(
+    plan: &LogicalPlan,
+    child: &LogicalPlan,
+    enclosing: Option<&HashSet<Column>>,
+) -> Option<HashSet<Column>> {
+    match plan {
+        LogicalPlan::Aggregate(agg) if !agg.aggr_expr.is_empty() => {
+            let bare = aggregate_bare_group_columns(&agg.group_expr, child.schema());
+            Some(match enclosing {
+                Some(outer) => bare
+                    .into_iter()
+                    .filter(|col| {
+                        canonical_column(col, plan.schema())
+                            .is_some_and(|out_col| outer.contains(&out_col))
+                    })
+                    .collect(),
+                None => bare,
+            })
+        }
+        _ => {
+            let outer = enclosing?;
+            if outer.is_empty() {
+                return Some(HashSet::new());
+            }
+            let mapped = match plan {
+                LogicalPlan::SubqueryAlias(alias) => outer
+                    .iter()
+                    .filter_map(|col| {
+                        let idx = alias.schema.index_of_column(col).ok()?;
+                        let (q, f) = child.schema().qualified_field(idx);
+                        Some(Column::from((q, f)))
+                    })
+                    .collect(),
+                LogicalPlan::Projection(proj) => outer
+                    .iter()
+                    .filter_map(|col| {
+                        let idx = proj.schema.index_of_column(col).ok()?;
+                        let mut expr = proj.expr.get(idx)?;
+                        while let Expr::Alias(alias) = expr {
+                            expr = &alias.expr;
+                        }
+                        match expr {
+                            Expr::Column(inner) => canonical_column(inner, child.schema()),
+                            _ => None,
+                        }
+                    })
+                    .collect(),
+                LogicalPlan::Filter(_)
+                | LogicalPlan::Sort(_)
+                | LogicalPlan::Limit(_)
+                | LogicalPlan::Repartition(_)
+                | LogicalPlan::Distinct(_)
+                | LogicalPlan::Window(_)
+                | LogicalPlan::Unnest(_)
+                | LogicalPlan::Join(_) => outer
+                    .iter()
+                    .filter_map(|col| canonical_column(col, child.schema()))
+                    .collect(),
+                _ => HashSet::new(),
+            };
+            Some(mapped)
+        }
+    }
+}
+
+fn is_column_grouped(col: &Column, schema: &DFSchema, grouped_columns: &HashSet<Column>) -> bool {
+    !grouped_columns.is_empty()
+        && canonical_column(col, schema).is_some_and(|c| grouped_columns.contains(&c))
+}
+
+/// Strictly 1-to-1 scalar casts where grouping by the uncast input column produces the exact
+/// same equivalence classes as grouping by the cast result (no rounding, downscaling, DST
+/// fall-back collisions, signed-zero/NaN splitting, or string parsing collisions).
+fn is_injective_scalar_cast(from: &DataType, to: &DataType) -> bool {
+    let signed_digits = |dt: &DataType| match dt {
+        DataType::Int8 => Some(3u8),
+        DataType::Int16 => Some(5),
+        DataType::Int32 => Some(10),
+        DataType::Int64 => Some(19),
+        _ => None,
+    };
+    let unsigned_digits = |dt: &DataType| match dt {
+        DataType::UInt8 => Some(3u8),
+        DataType::UInt16 => Some(5),
+        DataType::UInt32 => Some(10),
+        DataType::UInt64 => Some(20),
+        _ => None,
+    };
+    let unit_rank = |u: TimeUnit| match u {
+        TimeUnit::Second => 0u8,
+        TimeUnit::Millisecond => 1,
+        TimeUnit::Microsecond => 2,
+        TimeUnit::Nanosecond => 3,
+    };
+    match (from, to) {
+        _ if from == to => true,
+        (DataType::Null, _) => true,
+        (
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
+        ) => signed_digits(from) < signed_digits(to),
+        (
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64,
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64,
+        ) => unsigned_digits(from) < unsigned_digits(to),
+        (DataType::UInt8, DataType::Int16 | DataType::Int32 | DataType::Int64)
+        | (DataType::UInt16, DataType::Int32 | DataType::Int64)
+        | (DataType::UInt32, DataType::Int64) => true,
+        (DataType::Date32, DataType::Date64) => true,
+        (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
+            tz1.is_some() == tz2.is_some() && unit_rank(*u1) <= unit_rank(*u2)
+        }
+        (
+            DataType::Time32(u1) | DataType::Time64(u1),
+            DataType::Time32(u2) | DataType::Time64(u2),
+        ) => unit_rank(*u1) <= unit_rank(*u2),
+        (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        )
+        | (
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+        ) => true,
+        (
+            DataType::Decimal32(p1, s1)
+            | DataType::Decimal64(p1, s1)
+            | DataType::Decimal128(p1, s1)
+            | DataType::Decimal256(p1, s1),
+            DataType::Decimal32(p2, s2)
+            | DataType::Decimal64(p2, s2)
+            | DataType::Decimal128(p2, s2)
+            | DataType::Decimal256(p2, s2),
+        ) => i16::from(*p2) - i16::from(*s2) >= i16::from(*p1) - i16::from(*s1) && s2 >= s1,
+        (
+            _,
+            DataType::Decimal32(p, s)
+            | DataType::Decimal64(p, s)
+            | DataType::Decimal128(p, s)
+            | DataType::Decimal256(p, s),
+        ) => {
+            let needed = signed_digits(from).or_else(|| unsigned_digits(from));
+            needed.is_some_and(|n| *s >= 0 && i16::from(*p) - i16::from(*s) >= i16::from(n))
+        }
+        _ => false,
+    }
+}
+
+fn is_injective_date32_timestamp_udf(
+    func: &ScalarFunction,
+    col: &Column,
+    schema: &DFSchema,
+) -> bool {
+    let Some(ts) = func.func.inner().downcast_ref::<Timestamp>() else {
+        return false;
+    };
+    if ts.is_try() || ts.null_on_overflow() {
+        return false;
+    }
+    schema
+        .qualified_field_from_column(col)
+        .is_ok_and(|(_, field)| {
+            matches!(
+                unwrap_dictionary_and_ree(field.data_type()),
+                DataType::Date32
+            )
+        })
+}
+
+/// Returns the single inner [`Column`] if `expr` is a single-stage Sail cast rewrite that is safe
+/// for `PullUpCorrelatedExpr` to pull above enclosing non-distinct `Aggregate`s:
+/// - Lossless non-`Union` encoded-column unpack (`TRY_CAST(col AS unwrapped)`),
+/// - `CAST(TRY_CAST(col AS unwrapped) AS target)` when `unwrapped -> target` is strictly 1-to-1
+///   injective OR every enclosing aggregate already groups by bare `col`,
+/// - Single-arg non-try `Date32 -> Timestamp` (`Timestamp` UDF on `col` or encoded unpack of `col`),
+/// - Any single-arg non-try Sail cast UDF (optionally wrapped in a precision-carrying `Cast`) when
+///   every enclosing aggregate already groups by bare `col`.
+///
+/// Multi-stage cast chains and non-injective Sail cast UDFs (e.g. `ConvertTz` across DST
+/// fall-back, `TimestampUnitDownscale`, `Date(ts)`) return `None` whenever any enclosing aggregate
+/// does not already group by bare `col`, so `PullUpCorrelatedExpr` never splits groups by adding
+/// raw `col` to `Aggregate::group_expr`.
+fn restorable_cast_column<'a>(
     expr: &'a Expr,
-    schema: Option<&DFSchema>,
+    schema: &DFSchema,
+    grouped_columns: &HashSet<Column>,
 ) -> Option<&'a Column> {
-    fn visit<'a>(
-        expr: &'a Expr,
-        schema: Option<&DFSchema>,
-        has_sail_cast: bool,
-    ) -> Option<&'a Column> {
-        match expr {
-            Expr::Column(col) => has_sail_cast.then_some(col),
-            Expr::Cast(cast) => visit(&cast.expr, schema, has_sail_cast),
-            Expr::TryCast(try_cast)
-                if schema.is_some_and(|s| is_encoded_unpack_try_cast(try_cast, s)) =>
-            {
+    if let Expr::TryCast(try_cast) = expr
+        && is_encoded_unpack_try_cast(try_cast, schema)
+        && let Expr::Column(col) = try_cast.expr.as_ref()
+    {
+        return Some(col);
+    }
+    if let Expr::Cast(cast) = expr
+        && let Expr::TryCast(try_cast) = cast.expr.as_ref()
+        && is_encoded_unpack_try_cast(try_cast, schema)
+        && let Expr::Column(col) = try_cast.expr.as_ref()
+    {
+        let injective =
+            is_injective_scalar_cast(try_cast.field.data_type(), cast.field.data_type());
+        return (injective || is_column_grouped(col, schema, grouped_columns)).then_some(col);
+    }
+    let (outer_cast, inner_expr) = match expr {
+        Expr::Cast(cast) => (true, cast.expr.as_ref()),
+        other => (false, other),
+    };
+    if let Expr::ScalarFunction(func) = inner_expr
+        && func.args.len() == 1
+        && cast_udf_info(func.func.inner().as_ref()).is_some_and(|info| !info.is_try)
+    {
+        let col = match func.args.first()? {
+            Expr::Column(col) => Some(col),
+            Expr::TryCast(try_cast) if is_encoded_unpack_try_cast(try_cast, schema) => {
                 match try_cast.expr.as_ref() {
                     Expr::Column(col) => Some(col),
                     _ => None,
                 }
             }
-            Expr::ScalarFunction(func)
-                if func.args.len() == 1
-                    && cast_udf_info(func.func.inner().as_ref())
-                        .is_some_and(|info| !info.is_try) =>
-            {
-                func.args.first().and_then(|arg| visit(arg, schema, true))
-            }
             _ => None,
+        }?;
+        if !outer_cast && is_injective_date32_timestamp_udf(func, col, schema) {
+            return Some(col);
+        }
+        if is_column_grouped(col, schema, grouped_columns) {
+            return Some(col);
         }
     }
-
-    visit(expr, schema, false)
+    None
 }
 
 fn is_outer_only(expr: &Expr) -> bool {
     expr.contains_outer() && !expr.any_column_refs()
 }
 
-fn has_restorable_conjunct(expr: &Expr, schema: &DFSchema) -> bool {
+fn has_restorable_conjunct(
+    expr: &Expr,
+    schema: &DFSchema,
+    grouped_columns: &HashSet<Column>,
+) -> bool {
     match expr {
         Expr::BinaryExpr(BinaryExpr {
             left,
             op: Operator::And,
             right,
-        }) => has_restorable_conjunct(left, schema) || has_restorable_conjunct(right, schema),
+        }) => {
+            has_restorable_conjunct(left, schema, grouped_columns)
+                || has_restorable_conjunct(right, schema, grouped_columns)
+        }
         Expr::BinaryExpr(BinaryExpr {
             left,
             op: Operator::Eq,
             right,
         }) => {
-            (is_outer_only(right) && restorable_cast_column(left, Some(schema)).is_some())
-                || (is_outer_only(left) && restorable_cast_column(right, Some(schema)).is_some())
+            (is_outer_only(right)
+                && restorable_cast_column(left, schema, grouped_columns).is_some())
+                || (is_outer_only(left)
+                    && restorable_cast_column(right, schema, grouped_columns).is_some())
         }
         _ => false,
     }
 }
 
-fn has_restorable_cast_below_aggregate(plan: &LogicalPlan, below_aggregate: bool) -> bool {
+fn has_restorable_cast_below_aggregate(
+    plan: &LogicalPlan,
+    enclosing_group_cols: Option<&HashSet<Column>>,
+) -> bool {
     if matches!(plan, LogicalPlan::Subquery(_)) {
         return false;
     }
-    if below_aggregate
+    if let Some(grouped) = enclosing_group_cols
         && let LogicalPlan::Filter(filter) = plan
-        && has_restorable_conjunct(&filter.predicate, filter.input.schema())
+        && has_restorable_conjunct(&filter.predicate, filter.input.schema(), grouped)
     {
         return true;
     }
-    let below =
-        below_aggregate || matches!(plan, LogicalPlan::Aggregate(agg) if !agg.aggr_expr.is_empty());
-    plan.inputs()
-        .into_iter()
-        .any(|child| has_restorable_cast_below_aggregate(child, below))
+    plan.inputs().into_iter().any(|child| {
+        let child_cols = child_enclosing_group_cols(plan, child, enclosing_group_cols);
+        has_restorable_cast_below_aggregate(child, child_cols.as_ref())
+    })
 }
 
 fn has_restorable_subquery(plan: &LogicalPlan, kind: DecorrelateKind) -> Result<bool> {
@@ -187,18 +434,18 @@ fn has_restorable_subquery(plan: &LogicalPlan, kind: DecorrelateKind) -> Result<
                 found = expr.exists(|e| {
                     Ok(match (kind, e) {
                         (DecorrelateKind::Scalar, Expr::ScalarSubquery(query)) => {
-                            has_restorable_cast_below_aggregate(query.subquery.as_ref(), false)
+                            has_restorable_cast_below_aggregate(query.subquery.as_ref(), None)
                         }
                         (DecorrelateKind::Predicate, Expr::Exists(exists)) => {
                             has_restorable_cast_below_aggregate(
                                 exists.subquery.subquery.as_ref(),
-                                false,
+                                None,
                             )
                         }
                         (DecorrelateKind::Predicate, Expr::InSubquery(in_subquery)) => {
                             has_restorable_cast_below_aggregate(
                                 in_subquery.subquery.subquery.as_ref(),
-                                false,
+                                None,
                             )
                         }
                         _ => false,
@@ -227,17 +474,16 @@ fn has_restorable_subquery(plan: &LogicalPlan, kind: DecorrelateKind) -> Result<
                 },
                 _ => None,
             };
-            Ok(subquery.is_some_and(|sq| has_restorable_cast_below_aggregate(sq, false)))
+            Ok(subquery.is_some_and(|sq| has_restorable_cast_below_aggregate(sq, None)))
         }
     }
 }
 
 fn prepare_arc_subquery(subquery: &mut Arc<LogicalPlan>, saved: &mut Vec<Expr>) -> Result<bool> {
-    if !has_restorable_cast_below_aggregate(subquery.as_ref(), false) {
+    if !has_restorable_cast_below_aggregate(subquery.as_ref(), None) {
         return Ok(false);
     }
-    let owned = Arc::unwrap_or_clone(mem::take(subquery));
-    let result = prepare_subquery(owned, false, saved)?;
+    let result = prepare_subquery(subquery.as_ref().clone(), None, saved)?;
     *subquery = Arc::new(result.data);
     Ok(result.transformed)
 }
@@ -312,29 +558,39 @@ fn prepare_plan(
 
 fn prepare_subquery(
     plan: LogicalPlan,
-    below_aggregate: bool,
+    enclosing_group_cols: Option<&HashSet<Column>>,
     saved: &mut Vec<Expr>,
 ) -> Result<Transformed<LogicalPlan>> {
     if matches!(plan, LogicalPlan::Subquery(_)) {
         return Ok(Transformed::no(plan));
     }
-    let below = below_aggregate
-        || matches!(&plan, LogicalPlan::Aggregate(agg) if !agg.aggr_expr.is_empty());
-    plan.map_children(|child| prepare_subquery(child, below, saved))?
-        .transform_data(|node| match node {
-            LogicalPlan::Filter(mut filter) if below_aggregate => {
-                let schema = Arc::clone(filter.input.schema());
-                let predicate = rewrite_conjuncts(filter.predicate, &mut |conjunct| {
-                    prepare_correlated_equality(conjunct, &schema, saved)
-                })?;
-                filter.predicate = predicate.data;
-                Ok(Transformed::new_transformed(
-                    LogicalPlan::Filter(filter),
-                    predicate.transformed,
-                ))
-            }
-            other => Ok(Transformed::no(other)),
-        })
+    let child_groups: Vec<Option<HashSet<Column>>> = plan
+        .inputs()
+        .into_iter()
+        .map(|child| child_enclosing_group_cols(&plan, child, enclosing_group_cols))
+        .collect();
+    let mut child_iter = child_groups.into_iter();
+    plan.map_children(|child| {
+        let cols = child_iter.next().flatten();
+        prepare_subquery(child, cols.as_ref(), saved)
+    })?
+    .transform_data(|node| match node {
+        LogicalPlan::Filter(mut filter) => {
+            let Some(grouped) = enclosing_group_cols else {
+                return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+            };
+            let schema = Arc::clone(filter.input.schema());
+            let predicate = rewrite_conjuncts(filter.predicate, &mut |conjunct| {
+                prepare_correlated_equality(conjunct, &schema, grouped, saved)
+            })?;
+            filter.predicate = predicate.data;
+            Ok(Transformed::new_transformed(
+                LogicalPlan::Filter(filter),
+                predicate.transformed,
+            ))
+        }
+        other => Ok(Transformed::no(other)),
+    })
 }
 
 fn rewrite_conjuncts(
@@ -366,6 +622,7 @@ fn rewrite_conjuncts(
 fn prepare_correlated_equality(
     expr: Expr,
     schema: &DFSchema,
+    grouped_columns: &HashSet<Column>,
     saved: &mut Vec<Expr>,
 ) -> Result<Transformed<Expr>> {
     let Expr::BinaryExpr(BinaryExpr {
@@ -377,12 +634,12 @@ fn prepare_correlated_equality(
         return Ok(Transformed::no(expr));
     };
     let (left, right, transformed) = if is_outer_only(&right)
-        && let Some(column) = restorable_cast_column(&left, Some(schema)).cloned()
+        && let Some(column) = restorable_cast_column(&left, schema, grouped_columns).cloned()
     {
         let placeholder = make_placeholder(*left, column, schema, saved)?;
         (placeholder, *right, true)
     } else if is_outer_only(&left)
-        && let Some(column) = restorable_cast_column(&right, Some(schema)).cloned()
+        && let Some(column) = restorable_cast_column(&right, schema, grouped_columns).cloned()
     {
         let placeholder = make_placeholder(*right, column, schema, saved)?;
         (*left, placeholder, true)

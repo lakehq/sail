@@ -26,15 +26,17 @@ use sail_common_datafusion::array::transform::{
     can_relabel_zero_copy, equals_datatype_aligned, relabel_array,
 };
 use sail_common_datafusion::data_type::{
-    ree_has_non_default_field_attrs, unwrap_dictionary_and_ree, widen_ree_values_nullable,
+    has_stacked_encoding, is_unpackable_dict_value, ree_has_non_default_field_attrs,
+    unwrap_dictionary_and_ree, widen_ree_values_nullable,
 };
 use sail_common_datafusion::metadata::{
     coerce_nested_type, coerce_type_field_preserving_nested_metadata, coerced_type_field,
-    field_with_type_metadata, widest_interval_metadata,
+    field_time_precision, field_with_time_precision, field_with_type_metadata,
+    widest_interval_metadata,
 };
 use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
-    comparison_coercion, comparison_coercion_with_session_timezone,
+    comparison_coercion, comparison_coercion_with_session_timezone, sanitize_coerced_type,
 };
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 
@@ -51,7 +53,10 @@ fn cast_array_to_type(array: &ArrayRef, target_type: &DataType) -> Result<ArrayR
     if src_dt.is_null() {
         return Ok(new_null_array(target_type, array.len()));
     }
-    if equals_datatype_aligned(src_dt, target_type) && can_relabel_zero_copy(src_dt, target_type) {
+    if (equals_datatype_aligned(src_dt, target_type)
+        || &widen_ree_values_nullable(src_dt) == target_type)
+        && can_relabel_zero_copy(src_dt, target_type)
+    {
         return relabel_array(array, target_type);
     }
     // Upstream `arrow-cast 60.2.0` (`pack_array_to_dictionary_via_primitive`) casts non-dictionary
@@ -74,7 +79,8 @@ fn cast_array_to_type(array: &ArrayRef, target_type: &DataType) -> Result<ArrayR
         cast_with_options(array.as_ref(), target_type, &DEFAULT_CAST_OPTIONS)?
     };
     if casted.data_type() != target_type
-        && equals_datatype_aligned(casted.data_type(), target_type)
+        && (equals_datatype_aligned(casted.data_type(), target_type)
+            || &widen_ree_values_nullable(casted.data_type()) == target_type)
         && can_relabel_zero_copy(casted.data_type(), target_type)
     {
         relabel_array(&casted, target_type)
@@ -113,7 +119,9 @@ fn cast_scalar_to_type(scalar: ScalarValue, target_type: &DataType) -> Result<Sc
             Box::new(inner_casted),
         ));
     }
-    if equals_datatype_aligned(&src_dt, target_type) && can_relabel_zero_copy(&src_dt, target_type)
+    if (equals_datatype_aligned(&src_dt, target_type)
+        || &widen_ree_values_nullable(&src_dt) == target_type)
+        && can_relabel_zero_copy(&src_dt, target_type)
     {
         let array = scalar.to_array_of_size(1)?;
         let relabeled = relabel_array(&array, target_type)?;
@@ -537,9 +545,16 @@ impl ScalarUDFImpl for SparkNullIf {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let [lhs, _rhs] = take_function_args(self.name(), args.arg_fields)?;
         let mut field = field_with_type_metadata(self.name(), lhs.as_ref(), true);
-        let widened = widen_ree_values_nullable(field.data_type());
-        if &widened != field.data_type() {
-            field = field.with_data_type(widened);
+        if let Some(precision) = field_time_precision(lhs.as_ref()) {
+            field = field_with_time_precision(field, precision);
+        }
+        let target_dt = if nullif_needs_sanitize(field.data_type()) {
+            sanitize_coerced_type(field.data_type())
+        } else {
+            widen_ree_values_nullable(field.data_type())
+        };
+        if &target_dt != field.data_type() {
+            field = field.with_data_type(target_dt);
         }
         Ok(Arc::new(field))
     }
@@ -558,6 +573,7 @@ impl ScalarUDFImpl for SparkNullIf {
             let [lhs_field, _] = take_function_args(self.name(), &args.arg_fields)?;
             let lhs_field = Arc::clone(lhs_field);
             let [lhs, _] = take_function_args(self.name(), args.args)?;
+            let lhs = widen_ree_columnar(lhs)?;
             return align_nullif_output(
                 lhs,
                 lhs_field.as_ref(),
@@ -620,7 +636,16 @@ impl ScalarUDFImpl for SparkNullIf {
             lhs_cmp = unpack_if_encoded(lhs_cmp)?;
             rhs_cmp = unpack_if_encoded(rhs_cmp)?;
         }
-        let lhs = widen_ree_columnar(lhs)?;
+        let lhs = if lhs.data_type() != return_dt && nullif_needs_sanitize(&lhs.data_type()) {
+            align_nullif_output(
+                lhs,
+                lhs_field.as_ref(),
+                args.return_field.as_ref(),
+                &args.config_options,
+            )?
+        } else {
+            widen_ree_columnar(lhs)?
+        };
 
         let result = match (lhs, lhs_cmp, rhs_cmp) {
             (
@@ -691,21 +716,49 @@ impl ScalarUDFImpl for SparkNullIf {
         if unwrap_dictionary_and_ree(lhs).is_null() && unwrap_dictionary_and_ree(rhs).is_null() {
             return Ok(vec![DataType::Utf8View, DataType::Utf8View]);
         }
+        let lhs_needs_sanitize = nullif_needs_sanitize(lhs);
+        // Keep encoded `TIME` LHS unchanged in `coerce_types` (matching `CoalesceFunc` /
+        // `SparkGreatest` / `SparkLeast`) so upstream `fields_with_udf` does not discard inner
+        // `RunEndEncoded` `values` `sail:time_precision` metadata before `return_field_from_args`
+        // lifts it and sanitizes the return type.
+        let lhs_is_time = matches!(
+            unwrap_dictionary_and_ree(lhs),
+            DataType::Time32(_) | DataType::Time64(_)
+        );
         if lhs == rhs {
-            return Ok(vec![lhs.clone(), rhs.clone()]);
+            let target = if lhs_needs_sanitize && !lhs_is_time {
+                sanitize_coerced_type(lhs)
+            } else {
+                lhs.clone()
+            };
+            return Ok(vec![target.clone(), target]);
         }
         if (contains_time_type(lhs)
             || contains_time_type(rhs)
             || contains_struct_type(lhs)
             || contains_struct_type(rhs)
-            || ree_has_non_default_field_attrs(lhs))
+            || lhs_needs_sanitize)
             && let Some(common) = comparison_coercion(lhs, rhs)
         {
+            let lhs_target = if lhs_needs_sanitize && !lhs_is_time {
+                sanitize_coerced_type(lhs)
+            } else {
+                lhs.clone()
+            };
             if rhs.is_null() || equals_datatype_aligned(rhs, &common) {
-                return Ok(vec![lhs.clone(), rhs.clone()]);
+                let rhs_is_time = matches!(
+                    unwrap_dictionary_and_ree(rhs),
+                    DataType::Time32(_) | DataType::Time64(_)
+                );
+                let rhs_target = if nullif_needs_sanitize(rhs) && !rhs_is_time {
+                    sanitize_coerced_type(rhs)
+                } else {
+                    rhs.clone()
+                };
+                return Ok(vec![lhs_target, rhs_target]);
             }
             let common = coerce_nested_type(common, &[lhs, rhs])?;
-            return Ok(vec![lhs.clone(), common]);
+            return Ok(vec![lhs_target, common]);
         }
         let Some(common) = comparison_coercion(lhs, rhs) else {
             return plan_err!(
@@ -722,21 +775,15 @@ impl ScalarUDFImpl for SparkNullIf {
     }
 }
 
-/// Returns `true` when `dt` has stacked encoding wrappers that Arrow's single-layer `cmp::eq`
-/// kernel rejects (`REE(REE(...))`, `Dict(REE(...))`, `Dict(Dict(...))`, `REE(Dict(Dict|REE))`).
-fn has_stacked_encoding(dt: &DataType) -> bool {
-    let after_ree = match dt {
-        DataType::RunEndEncoded(_, values) => values.data_type(),
-        other => other,
-    };
-    let after_dict = match after_ree {
-        DataType::Dictionary(_, values) => values.as_ref(),
-        other => other,
-    };
-    matches!(
-        after_dict,
-        DataType::RunEndEncoded(_, _) | DataType::Dictionary(_, _)
-    )
+fn nullif_needs_sanitize(dt: &DataType) -> bool {
+    has_stacked_encoding(dt)
+        || ree_has_non_default_field_attrs(dt)
+        || matches!(
+            dt,
+            DataType::Dictionary(_, v)
+                if is_unpackable_dict_value(v)
+                    && !matches!(v.as_ref(), DataType::Null | DataType::Union(_, _))
+        )
 }
 
 fn widen_ree_columnar(value: ColumnarValue) -> Result<ColumnarValue> {
@@ -762,7 +809,8 @@ fn align_nullif_output(
         return Ok(value);
     }
     if let ColumnarValue::Array(arr) = &value
-        && equals_datatype_aligned(arr.data_type(), return_dt)
+        && (equals_datatype_aligned(arr.data_type(), return_dt)
+            || &widen_ree_values_nullable(arr.data_type()) == return_dt)
         && can_relabel_zero_copy(arr.data_type(), return_dt)
     {
         return Ok(ColumnarValue::Array(relabel_array(arr, return_dt)?));

@@ -18,14 +18,14 @@ use datafusion_expr::{
 };
 use itertools::Itertools;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::data_type::{is_unpackable_dict_value, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{
     coerce_nested_type, coerce_type_field_preserving_nested_metadata, field_time_precision,
-    widest_interval_metadata,
+    may_contain_nested_field_metadata, widest_interval_metadata,
 };
 use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
-    cast_forces_nullable, sanitize_coerced_type, try_type_union_resolution,
+    cast_forces_nullable, try_type_union_resolution,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -261,7 +261,9 @@ impl ScalarUDFImpl for CoalesceFunc {
 
         if let [arg] = args.as_slice() {
             let (_, arg_field) = arg.to_field(info.schema())?;
-            if !arg_field.metadata().is_empty() {
+            if !arg_field.metadata().is_empty()
+                || may_contain_nested_field_metadata(arg_field.data_type())
+            {
                 let scalar_argument = match arg {
                     Expr::Literal(v, _) => Some(v),
                     _ => None,
@@ -442,46 +444,31 @@ impl ScalarUDFImpl for CoalesceFunc {
         if is_all_null_or_fixed16(arg_types) || is_all_null_or_time(arg_types) {
             return Ok(arg_types.to_vec());
         }
-        let unwrapped: Vec<DataType>;
-        let inputs: &[DataType] = if should_unwrap_encoded_args(arg_types) {
-            unwrapped = arg_types
-                .iter()
-                .map(|t| unwrap_dictionary_and_ree(t).clone())
-                .collect();
-            &unwrapped
-        } else {
-            arg_types
-        };
+        let mut unwrapped = Vec::new();
+        let inputs = coalesce_union_inputs(arg_types, &mut unwrapped);
         let mut coerced = try_type_union_resolution(inputs)?;
         if let Some(common) = coerced.first() {
-            let common = if arg_types.len() > 1 {
-                sanitize_coerced_type(common)
-            } else {
-                common.clone()
-            };
             let sources = arg_types.iter().collect::<Vec<_>>();
-            let resolved = coerce_nested_type(common, &sources)?;
+            let resolved = coerce_nested_type(common.clone(), &sources)?;
             coerced.fill(resolved);
         }
         Ok(coerced)
     }
 }
 
-fn is_unpackable_dict_value(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Boolean
-            | DataType::Duration(_)
-            | DataType::Interval(_)
-            | DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::FixedSizeList(_, _)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_)
-            | DataType::Map(_, _)
-            | DataType::RunEndEncoded(_, _)
-            | DataType::Dictionary(_, _)
-    )
+fn coalesce_union_inputs<'a>(
+    arg_types: &'a [DataType],
+    unwrapped: &'a mut Vec<DataType>,
+) -> &'a [DataType] {
+    if should_unwrap_encoded_args(arg_types) {
+        *unwrapped = arg_types
+            .iter()
+            .map(|t| unwrap_dictionary_and_ree(t).clone())
+            .collect();
+        unwrapped.as_slice()
+    } else {
+        arg_types
+    }
 }
 
 fn should_unwrap_encoded_args(arg_types: &[DataType]) -> bool {
@@ -504,32 +491,24 @@ fn should_unwrap_encoded_args(arg_types: &[DataType]) -> bool {
         || rest.iter().any(|t| matches!(t, DataType::Dictionary(_, _)));
     if has_dict {
         return rest.iter().any(|t| *t != first)
-            || matches!(first, DataType::Dictionary(_, inner) if is_unpackable_dict_value(inner));
+            || matches!(
+                first,
+                DataType::Dictionary(_, inner)
+                    if is_unpackable_dict_value(inner)
+                        && !matches!(inner.as_ref(), DataType::Null | DataType::Union(_, _))
+            );
     }
     false
 }
 
 fn resolve_coalesce_type(arg_types: &[DataType]) -> Result<Option<DataType>> {
-    let unwrapped: Vec<DataType>;
-    let inputs: &[DataType] = if should_unwrap_encoded_args(arg_types) {
-        unwrapped = arg_types
-            .iter()
-            .map(|t| unwrap_dictionary_and_ree(t).clone())
-            .collect();
-        &unwrapped
-    } else {
-        arg_types
-    };
+    let mut unwrapped = Vec::new();
+    let inputs = coalesce_union_inputs(arg_types, &mut unwrapped);
     let Ok(coerced) = try_type_union_resolution(inputs) else {
         return Ok(None);
     };
     let Some(common) = coerced.into_iter().next() else {
         return Ok(None);
-    };
-    let common = if arg_types.len() > 1 {
-        sanitize_coerced_type(&common)
-    } else {
-        common
     };
     let sources = arg_types.iter().collect::<Vec<_>>();
     Ok(Some(coerce_nested_type(common, &sources)?))

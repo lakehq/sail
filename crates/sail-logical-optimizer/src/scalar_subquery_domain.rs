@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::functions::expr_fn::{coalesce, get_field, named_struct};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -10,10 +11,13 @@ use datafusion_common::{Column, DFSchema, Result};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::ContainerTemporalCast;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
-use crate::decorrelate_cast_keys::restorable_cast_column;
-use crate::scalar_subquery_keys::normalize_user_window_keys;
+use crate::scalar_subquery_keys::{is_encoded_unpack_try_cast, normalize_user_window_keys};
 
 /// Evaluate non-equality scalar aggregates over the distinct outer values.
 /// Native decorrelation can then pull up equality on those values without
@@ -70,9 +74,13 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                 let mut needs_domain = false;
                 let mut aggregates = 0;
                 let mut filters = 0;
+                let mut alias_above_aggregate = false;
                 let mut volatile_correlation = false;
                 query.subquery.apply(|node| {
                     match node {
+                        LogicalPlan::SubqueryAlias(_) if aggregates == 0 => {
+                            alias_above_aggregate = true;
+                        }
                         LogicalPlan::Aggregate(aggregate) => {
                             aggregates += 1;
                             if !unsupported {
@@ -94,12 +102,14 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                                 needs_domain =
                                     split_conjunction(&filter.predicate).iter().any(|expr| {
                                         expr.contains_outer()
-                                            && correlated_equality_key_with_schema(
+                                            && (correlated_equality_key_with_schema(
                                                 expr,
                                                 true,
                                                 Some(input_schema),
                                             )
                                             .is_none()
+                                                || (alias_above_aggregate
+                                                    && contains_container_temporal_cast(expr)))
                                     });
                             }
                         }
@@ -613,21 +623,111 @@ pub(crate) fn correlated_equality_key_with_schema<'a>(
     }
 }
 
-/// The column that a key casts. Sail plans strict `FLOAT`/`DOUBLE -> DECIMAL` and
-/// temporal/interval/string casts as 1-argument functions, so key them like the cast
-/// they replace; fallible `TRY_CAST` equivalents are not keys here, while lossless
-/// encoded-column `TRY_CAST` unpacks (`is_encoded_unpack_try_cast`) are recognized when
-/// `schema` is provided.
+fn contains_container_temporal_cast(expr: &Expr) -> bool {
+    let Expr::BinaryExpr(binary) = expr else {
+        return false;
+    };
+    let is_ctc = |e: &Expr| {
+        matches!(
+            e,
+            Expr::ScalarFunction(func) if func.func.inner().is::<ContainerTemporalCast>()
+        )
+    };
+    is_ctc(&binary.left) || is_ctc(&binary.right)
+}
+
+fn is_injective_list_date_to_string(from: &DataType, to: &DataType) -> bool {
+    match (from, to) {
+        (DataType::List(l), DataType::List(r))
+        | (DataType::LargeList(l), DataType::LargeList(r)) => {
+            matches!(unwrap_dictionary_and_ree(l.data_type()), DataType::Date32)
+                && matches!(
+                    r.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                )
+        }
+        (DataType::FixedSizeList(l, ls), DataType::FixedSizeList(r, rs)) => {
+            ls == rs
+                && matches!(unwrap_dictionary_and_ree(l.data_type()), DataType::Date32)
+                && matches!(
+                    r.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                )
+        }
+        _ => false,
+    }
+}
+
+/// The column that a key casts. Recognizes single `Expr::Cast(Column)`, lossless non-`Union`
+/// encoded-column `TRY_CAST` unpacks (`is_encoded_unpack_try_cast`), `Cast(TryCast(Column))`,
+/// strict `FloatToDecimal` (matching Merge Base), and 1-to-1 single-arg `Date32 -> Timestamp` /
+/// `ARRAY<DATE> -> ARRAY<STRING>` casts handled by `NormalizeScalarSubqueryKeys`. Multi-stage
+/// cast chains and non-injective Sail cast UDFs (`Date(ts)`, `ConvertTz(ts)`) return `None` so
+/// `NormalizeScalarSubqueryDomain` never skips them.
 fn cast_column_with_schema<'a>(
     expression: &'a Expr,
     schema: Option<&DFSchema>,
 ) -> Option<&'a Column> {
-    if let Expr::Cast(cast) = expression
-        && let Expr::Column(column) = cast.expr.as_ref()
-    {
-        return Some(column);
+    match expression {
+        Expr::Cast(cast) => match cast.expr.as_ref() {
+            Expr::Column(column) => Some(column),
+            Expr::TryCast(inner)
+                if schema.is_some_and(|s| is_encoded_unpack_try_cast(inner, s)) =>
+            {
+                match inner.expr.as_ref() {
+                    Expr::Column(column) => Some(column),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        Expr::TryCast(try_cast)
+            if schema.is_some_and(|s| is_encoded_unpack_try_cast(try_cast, s)) =>
+        {
+            match try_cast.expr.as_ref() {
+                Expr::Column(column) => Some(column),
+                _ => None,
+            }
+        }
+        Expr::ScalarFunction(function) => match function.args.as_slice() {
+            [Expr::Column(column)] => {
+                let inner = function.func.inner();
+                if inner
+                    .downcast_ref::<FloatToDecimal>()
+                    .is_some_and(|f| !f.null_on_overflow())
+                {
+                    return Some(column);
+                }
+                if let Some(ts) = inner.downcast_ref::<Timestamp>()
+                    && !ts.is_try()
+                    && !ts.null_on_overflow()
+                    && schema.is_some_and(|s| {
+                        s.qualified_field_from_column(column).is_ok_and(|(_, f)| {
+                            matches!(unwrap_dictionary_and_ree(f.data_type()), DataType::Date32)
+                        })
+                    })
+                {
+                    return Some(column);
+                }
+                if let Some(ctc) = inner.downcast_ref::<ContainerTemporalCast>()
+                    && !ctc.is_try()
+                    && schema.is_some_and(|s| {
+                        s.qualified_field_from_column(column).is_ok_and(|(_, f)| {
+                            is_injective_list_date_to_string(
+                                f.data_type(),
+                                ctc.target().data_type(),
+                            )
+                        })
+                    })
+                {
+                    return Some(column);
+                }
+                None
+            }
+            _ => None,
+        },
+        _ => None,
     }
-    restorable_cast_column(expression, schema)
 }
 
 fn has_unreproducible_volatile_expression(

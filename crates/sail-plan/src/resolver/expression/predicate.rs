@@ -778,9 +778,18 @@ fn coerce_case_result_values(
             .metadata()
             .contains_key(SAIL_TIME_PRECISION_METADATA_KEY)
         {
+            // Keep `case_field.data_type()` verbatim (preserving inner `RunEndEncoded` `values`
+            // metadata and field attributes) so this metadata-carrying `Cast` is a zero-copy
+            // no-op rather than invoking `arrow_cast` / `RunArray::try_new`.
+            let target_field = Field::new(
+                "cast",
+                case_field.data_type().clone(),
+                case_field.is_nullable(),
+            )
+            .with_metadata(unified.metadata().clone());
             return Ok(expr::Expr::Cast(expr::Cast::new_from_field(
                 Box::new(case_expr),
-                Arc::new(unified),
+                Arc::new(target_field),
             )));
         }
     }

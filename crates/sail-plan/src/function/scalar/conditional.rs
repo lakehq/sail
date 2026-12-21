@@ -6,7 +6,8 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
 use sail_common_datafusion::data_type::{
-    ree_has_non_default_field_attrs, unwrap_dictionary_and_ree, widen_ree_values_nullable,
+    has_stacked_encoding, ree_has_non_default_field_attrs, unwrap_dictionary_and_ree,
+    widen_ree_values_nullable,
 };
 use sail_common_datafusion::metadata::type_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -123,6 +124,7 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     if right_type == left_type
         || right_type.is_null()
         || ree_has_non_default_field_attrs(&left_type)
+        || has_stacked_encoding(&left_type)
     {
         return Ok(ScalarUDF::from(SparkNullIf::new()).call(vec![left, right]));
     }

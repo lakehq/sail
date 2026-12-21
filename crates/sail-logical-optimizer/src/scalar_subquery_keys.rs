@@ -224,7 +224,7 @@ fn normalize_lateral_subquery(
 
 /// Returns whether `try_cast` is a lossless encoded-column unpack emitted by
 /// `widen_encoded_cast_nullability` (unpacking a `Dictionary` or `RunEndEncoded` column to its
-/// underlying value type, all-`Null` cast, or exact `Union` child extraction).
+/// underlying non-`Union` value type or all-`Null` cast).
 pub(crate) fn is_encoded_unpack_try_cast(try_cast: &TryCast, schema: &DFSchema) -> bool {
     let Expr::Column(column) = try_cast.expr.as_ref() else {
         return false;
@@ -240,13 +240,11 @@ pub(crate) fn is_encoded_unpack_try_cast(try_cast: &TryCast, schema: &DFSchema) 
         return false;
     }
     let unwrapped = unwrap_dictionary_and_ree(src_dt);
+    if matches!(unwrapped, DataType::Union(_, _)) {
+        return false;
+    }
     let target = try_cast.field.data_type();
-    unwrapped.is_null()
-        || unwrapped == target
-        || matches!(
-            unwrapped,
-            DataType::Union(fields, _) if fields.iter().any(|(_, f)| f.data_type() == target)
-        )
+    unwrapped.is_null() || unwrapped == target
 }
 
 fn is_encoded_unpack_cast(expression: &Expr, schema: &DFSchema) -> bool {
@@ -1086,7 +1084,7 @@ struct Lift<'a> {
     masked: bool,
     /// How many grouping-set aggregates are above the current node.
     grouping_set_ancestors: usize,
-    /// Predicate subquery with `Window` and cast/UDF equalities but no `Aggregate`.
+    /// Predicate or lateral subquery with `Window` and cast/UDF equalities but no `Aggregate`.
     window_only: bool,
 }
 

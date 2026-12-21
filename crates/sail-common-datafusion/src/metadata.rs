@@ -853,7 +853,7 @@ fn with_nested_nullability(data_type: DataType, source: &DataType) -> DataType {
     }
 }
 
-pub(crate) fn may_contain_nested_field_metadata(data_type: &DataType) -> bool {
+pub fn may_contain_nested_field_metadata(data_type: &DataType) -> bool {
     match data_type {
         DataType::Dictionary(_, value_type) => may_contain_nested_field_metadata(value_type),
         DataType::RunEndEncoded(_, _) => true,
@@ -861,18 +861,23 @@ pub(crate) fn may_contain_nested_field_metadata(data_type: &DataType) -> bool {
     }
 }
 
-/// Coerces logical-type metadata for `target` from `sources`, keeping only type metadata on the
-/// top-level field while preserving nested non-type metadata from `target` (except when UUID
-/// consensus requires stripping nested non-type metadata for commutativity).
+/// Coerces logical-type metadata for `target` from `sources`, preserving non-type metadata from
+/// `target` (top-level and nested), except when distinct non-null sources contain UUIDs and
+/// require stripping nested non-type metadata for commutativity.
 pub fn coerce_type_field_preserving_nested_metadata(
     target: &Field,
     sources: &[&Field],
 ) -> Result<Field, DataFusionError> {
     let coerced = coerced_type_field(target, sources)?;
-    if crate::uuid::contains_uuid(target)
-        || sources
+    let same_non_null_target_type = sources.iter().any(|s| s.data_type() == target.data_type())
+        && sources
             .iter()
-            .any(|field| crate::uuid::contains_uuid(field))
+            .all(|s| s.data_type() == target.data_type() || s.data_type().is_null());
+    if !same_non_null_target_type
+        && (crate::uuid::contains_uuid(target)
+            || sources
+                .iter()
+                .any(|field| crate::uuid::contains_uuid(field)))
     {
         Ok(coerced)
     } else {

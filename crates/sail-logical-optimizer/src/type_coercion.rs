@@ -3176,6 +3176,14 @@ pub fn case_result_type(then_types: &[DataType], else_type: Option<&DataType>) -
         .try_fold(first_type.clone(), |common_type, data_type| {
             type_union_coercion(&common_type, data_type)
         })?;
+    let common_type = if else_type.is_none() && other_types.is_empty() {
+        // A 1-branch `CASE WHEN cond THEN x END` has an implicit `ELSE NULL` branch.
+        // Sanitize `x` via `null_coercion` so `CaseExpr::zip` / `RunArray::try_new` cannot
+        // strip custom `RunEndEncoded` field attributes or fail on non-nullable `REE` values.
+        type_union_coercion(&common_type, &DataType::Null).unwrap_or(common_type)
+    } else {
+        common_type
+    };
     let sources = then_types.iter().chain(else_type).collect::<Vec<_>>();
     coerce_nested_type(common_type, &sources).ok()
 }

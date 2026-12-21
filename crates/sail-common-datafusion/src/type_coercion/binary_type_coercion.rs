@@ -879,11 +879,25 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
 /// Handle type union resolution including struct type and others.
 pub fn try_type_union_resolution(data_types: &[DataType]) -> Result<Vec<DataType>> {
     let struct_err = match try_type_union_resolution_with_struct(data_types) {
-        Ok(struct_types) => return Ok(struct_types),
+        Ok(struct_types) => {
+            return Ok(if data_types.len() > 1 {
+                struct_types
+                    .into_iter()
+                    .map(|dt| sanitize_coerced_type(&dt))
+                    .collect()
+            } else {
+                struct_types
+            });
+        }
         Err(e) => e,
     };
 
     if let Some(new_type) = type_union_resolution(data_types) {
+        let new_type = if data_types.len() > 1 {
+            sanitize_coerced_type(&new_type)
+        } else {
+            new_type
+        };
         Ok(vec![new_type; data_types.len()])
     } else {
         exec_err!("Fail to find the coerced type, errors: {struct_err}")
@@ -1145,48 +1159,12 @@ fn overlay_coerced_field_time_precision(base: Field, lhs: &Field, rhs: &Field) -
     }
 }
 
-/// Returns `true` when `dt` has stacked encoding wrappers (`Dict(REE)`, `Dict(Dict)`,
-/// `REE(REE)`, `REE(Dict(Dict|REE))`) that Arrow's `cmp` and dictionary-packing kernels reject.
-fn has_stacked_encoding(dt: &DataType) -> bool {
-    let after_ree = match dt {
-        DataType::RunEndEncoded(_, values) => values.data_type(),
-        other => other,
-    };
-    let after_dict = match after_ree {
-        DataType::Dictionary(_, values) => values.as_ref(),
-        other => other,
-    };
-    matches!(
-        after_dict,
-        DataType::RunEndEncoded(_, _) | DataType::Dictionary(_, _)
-    )
-}
-
-/// Returns `true` when Arrow's `cast_to_dictionary` kernel cannot pack values of `dt`.
-fn is_unpackable_dict_value(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Null
-            | DataType::Boolean
-            | DataType::Duration(_)
-            | DataType::Interval(_)
-            | DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::FixedSizeList(_, _)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_)
-            | DataType::Map(_, _)
-            | DataType::Union(_, _)
-            | DataType::RunEndEncoded(_, _)
-            | DataType::Dictionary(_, _)
-    )
-}
-
 /// Recursively sanitizes two physically aligned types so coercion targets never retain stacked
-/// encodings, custom-attribute `RunEndEncoded` wrappers (which `RunArray::try_new` strips), or
-/// non-nullable `RunEndEncoded` `values` fields (which `RunArray::try_new` widens to nullable,
-/// causing schema mismatches or container panics). `Union` types and encodings wrapping `Union`
-/// leaves are returned unchanged because Arrow cannot cast `Union -> Union`.
+/// encodings, unpackable `Dictionary` values (such as `Struct` or containers wrapping encodings),
+/// custom-attribute `RunEndEncoded` wrappers (which `RunArray::try_new` strips), or non-nullable
+/// `RunEndEncoded` `values` fields (which `RunArray::try_new` widens to nullable, causing schema
+/// mismatches or container panics). `Union` types and encodings wrapping `Union` leaves are
+/// returned unchanged because Arrow cannot cast `Union -> Union`.
 fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
     if matches!(
         crate::data_type::unwrap_dictionary_and_ree(lhs),
@@ -1194,7 +1172,7 @@ fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
     ) {
         return lhs.clone();
     }
-    if has_stacked_encoding(lhs) {
+    if crate::data_type::has_stacked_encoding(lhs) {
         return sanitize_aligned_type(
             crate::data_type::unwrap_dictionary_and_ree(lhs),
             crate::data_type::unwrap_dictionary_and_ree(rhs),
@@ -1211,10 +1189,12 @@ fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
     match (lhs, rhs) {
         (DataType::Dictionary(k, lv), DataType::Dictionary(_, rv)) => {
             let inner = sanitize_aligned_type(lv, rv);
-            if &inner == lv.as_ref() {
+            if inner.is_null() && &inner == lv.as_ref() {
                 lhs.clone()
-            } else if is_unpackable_dict_value(&inner) {
+            } else if crate::data_type::is_unpackable_dict_value(&inner) {
                 inner
+            } else if &inner == lv.as_ref() {
+                lhs.clone()
             } else {
                 DataType::Dictionary(k.clone(), Box::new(inner))
             }
@@ -1341,19 +1321,12 @@ fn coerced_nested_type(target: DataType, lhs: &DataType, rhs: &DataType) -> Opti
         return Some(target);
     }
     let target_field = Field::new("", target, true);
-    let coerced =
-        crate::metadata::coerced_type_field(&target_field, &[&lhs_field, &rhs_field]).ok()?;
-    // UUID coercion strips non-type nested metadata via `coerced_type_field` so
-    // `coerce(a, b) == coerce(b, a)` holds even when column/Parquet field metadata differs.
-    if has_uuid {
-        Some(coerced.data_type().clone())
-    } else {
-        Some(
-            crate::metadata::overlay_type_metadata(&target_field, &coerced)
-                .data_type()
-                .clone(),
-        )
-    }
+    crate::metadata::coerce_type_field_preserving_nested_metadata(
+        &target_field,
+        &[&lhs_field, &rhs_field],
+    )
+    .ok()
+    .map(|field| field.data_type().clone())
 }
 
 /// Coerce `lhs_type` and `rhs_type` to a common type for comparison
@@ -2152,7 +2125,7 @@ where
         (d @ Dictionary(_, value_type), other_type)
         | (other_type, d @ Dictionary(_, value_type))
             if preserve_dictionaries
-                && !is_unpackable_dict_value(value_type)
+                && !crate::data_type::is_unpackable_dict_value(value_type)
                 && value_type.as_ref() == other_type
                 && sanitize_aligned_type(value_type, other_type) == *value_type.as_ref() =>
         {
@@ -2204,7 +2177,7 @@ where
         | (other_type, ree @ RunEndEncoded(_, values_field))
             if preserve_ree
                 && !crate::data_type::ree_has_non_default_field_attrs(ree)
-                && !has_stacked_encoding(ree)
+                && !crate::data_type::has_stacked_encoding(ree)
                 && values_field.is_nullable()
                 && values_field.data_type() == other_type
                 && sanitize_aligned_type(values_field.data_type(), other_type)
@@ -2700,8 +2673,9 @@ fn timeunit_coercion(lhs_unit: &TimeUnit, rhs_unit: &TimeUnit) -> TimeUnit {
 fn null_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     match (lhs_type, rhs_type) {
         (DataType::Null, other_type) | (other_type, DataType::Null) => {
-            if can_cast_types(&DataType::Null, other_type) {
-                Some(other_type.clone())
+            let target = sanitize_coerced_type(other_type);
+            if can_cast_types(&DataType::Null, &target) {
+                Some(target)
             } else {
                 None
             }
