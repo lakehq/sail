@@ -30,6 +30,7 @@ pub(crate) enum DeltaCommandType {
     Reorg,
     DropFeature,
     Restore,
+    Generate,
 }
 
 impl DeltaCommandType {
@@ -42,6 +43,7 @@ impl DeltaCommandType {
             Self::Reorg,
             Self::DropFeature,
             Self::Restore,
+            Self::Generate,
         ]
         .into_iter()
         .find(|kind| kind.name().eq_ignore_ascii_case(name))
@@ -56,6 +58,7 @@ impl DeltaCommandType {
             Self::Reorg => "reorg",
             Self::DropFeature => "drop_feature",
             Self::Restore => "restore",
+            Self::Generate => "generate",
         }
     }
 }

@@ -1,0 +1,726 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/scala/org/apache/spark/sql/delta/hooks/GenerateSymlinkManifest.scala
+// SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/scala/org/apache/spark/sql/delta/commands/DeltaGenerateCommand.scala
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use datafusion::arrow::array::RecordBatch;
+use datafusion::common::{DataFusionError, Result, internal_datafusion_err, plan_err};
+use datafusion::execution::SessionState;
+use futures::{StreamExt, TryStreamExt};
+use object_store::path::{Path, PathPart};
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use sail_common::utils::hive_partition::{escape_path_name, get_partition_value_string};
+use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
+use url::Url;
+
+use super::optional_string;
+use crate::delta_log::LogStoreRef;
+use crate::snapshot::DeltaSnapshot;
+use crate::spec::utils::{absolute_uri_parts, decode_path};
+use crate::spec::{ColumnMappingMode, DeltaError};
+
+pub(crate) const SYMLINK_FORMAT_MANIFEST_MODE: &str = "symlink_format_manifest";
+pub(crate) const MANIFEST_LOCATION: &str = "_symlink_format_manifest";
+const MANIFEST_FILE_NAME: &str = "manifest";
+
+pub(super) fn validate_mode(invocation: &LakeProcedureInvocation) -> Result<()> {
+    let Some(mode) = optional_string(invocation, "mode")? else {
+        return plan_err!("Missing GENERATE mode");
+    };
+    if !mode.eq_ignore_ascii_case(SYMLINK_FORMAT_MANIFEST_MODE) {
+        return plan_err!(
+            "[DELTA_MODE_NOT_SUPPORTED] Specified mode '{mode}' is not supported. Supported modes are: {SYMLINK_FORMAT_MANIFEST_MODE}"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn execute(
+    session: &SessionState,
+    snapshot: Arc<DeltaSnapshot>,
+    log_store: LogStoreRef,
+    invocation: &LakeProcedureInvocation,
+) -> Result<RecordBatch> {
+    validate_mode(invocation)?;
+    assert_table_is_dv_free(&snapshot)?;
+    check_column_mapping_mode(&snapshot)?;
+
+    let desired = build_desired_manifests(&snapshot)?;
+    let store = log_store.object_store(None);
+    let concurrency = session
+        .config_options()
+        .execution
+        .meta_fetch_concurrency
+        .get()
+        .max(1);
+    let schema = invocation.procedure.schema();
+
+    write_manifests(&store, &desired, concurrency).await?;
+    let deleted = cleanup_stale_manifests(&store, &desired, concurrency).await?;
+    cleanup_empty_local_dirs(snapshot.table_url(), &deleted);
+
+    Ok(RecordBatch::new_empty(schema))
+}
+
+fn assert_table_is_dv_free(snapshot: &DeltaSnapshot) -> Result<()> {
+    if snapshot
+        .adds()
+        .iter()
+        .any(|add| add.deletion_vector.is_some())
+    {
+        return plan_err!(
+            "[DELTA_UNSUPPORTED_GENERATE_WITH_DELETION_VECTORS] The 'GENERATE {SYMLINK_FORMAT_MANIFEST_MODE}' command is not supported on table versions with deletion vectors. If you need to generate manifests, consider disabling deletion vectors on this table using 'ALTER TABLE table SET TBLPROPERTIES (delta.enableDeletionVectors = false)'."
+        );
+    }
+    Ok(())
+}
+
+fn check_column_mapping_mode(snapshot: &DeltaSnapshot) -> Result<()> {
+    if snapshot.effective_column_mapping_mode() != ColumnMappingMode::None {
+        return plan_err!(
+            "[DELTA_UNSUPPORTED_MANIFEST_GENERATION_WITH_COLUMN_MAPPING] Manifest generation is not supported for tables that leverage column mapping, as external readers cannot read these Delta tables."
+        );
+    }
+    Ok(())
+}
+
+fn build_desired_manifests(snapshot: &DeltaSnapshot) -> Result<BTreeMap<Path, Vec<String>>> {
+    let partition_cols = snapshot.metadata().partition_columns();
+    let table_url = snapshot.table_url();
+    let mut manifests: BTreeMap<Path, Vec<String>> = BTreeMap::new();
+
+    if partition_cols.is_empty() {
+        let mut uris = Vec::with_capacity(snapshot.adds().len());
+        for add in snapshot.adds() {
+            uris.push(manifest_entry_uri(table_url, &add.path)?);
+        }
+        uris.sort();
+        let manifest_path = Path::from(MANIFEST_LOCATION).join(
+            PathPart::parse(MANIFEST_FILE_NAME).map_err(|e| {
+                internal_datafusion_err!("invalid manifest file name {MANIFEST_FILE_NAME}: {e}")
+            })?,
+        );
+        manifests.insert(manifest_path, uris);
+        return Ok(manifests);
+    }
+
+    for add in snapshot.adds() {
+        let mut manifest_path = Path::from(MANIFEST_LOCATION);
+        for column in partition_cols {
+            let value = partition_value(&add.partition_values, column);
+            let segment = format!(
+                "{}={}",
+                escape_path_name(column),
+                get_partition_value_string(value)
+            );
+            let part = PathPart::parse(&segment).map_err(|e| {
+                internal_datafusion_err!("invalid manifest partition segment {segment}: {e}")
+            })?;
+            manifest_path = manifest_path.join(part);
+        }
+        manifest_path = manifest_path.join(PathPart::parse(MANIFEST_FILE_NAME).map_err(|e| {
+            internal_datafusion_err!("invalid manifest file name {MANIFEST_FILE_NAME}: {e}")
+        })?);
+        let uri = manifest_entry_uri(table_url, &add.path)?;
+        manifests.entry(manifest_path).or_default().push(uri);
+    }
+
+    for uris in manifests.values_mut() {
+        uris.sort();
+    }
+    Ok(manifests)
+}
+
+fn partition_value<'a>(
+    partition_values: &'a HashMap<String, Option<String>>,
+    column: &str,
+) -> Option<&'a str> {
+    if let Some(value) = partition_values.get(column) {
+        return value.as_deref();
+    }
+    partition_values
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(column))
+        .and_then(|(_, value)| value.as_deref())
+}
+
+fn manifest_entry_uri(table_url: &Url, add_path: &str) -> Result<String> {
+    let is_absolute_uri = absolute_uri_parts(add_path).is_some();
+    let decoded = decode_path(add_path).map_err(DeltaError::generic_err)?;
+    if is_absolute_uri {
+        if let Some(rest) = decoded.strip_prefix("file:///") {
+            return Ok(format!("file:/{rest}"));
+        }
+        return Ok(decoded);
+    }
+    let is_local_file = table_url.scheme() == "file" && table_url.host_str().is_none();
+    let prefix = &table_url[..url::Position::BeforePath];
+    if decoded.starts_with('/') {
+        return Ok(format_hadoop_uri(prefix, is_local_file, &decoded));
+    }
+    let base_path = decode_path(table_url.path()).map_err(DeltaError::generic_err)?;
+    let base = base_path.trim_end_matches('/');
+    let rel = decoded.strip_prefix("./").unwrap_or(&decoded);
+    let joined = if rel.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}/{rel}")
+    };
+    Ok(format_hadoop_uri(prefix, is_local_file, &joined))
+}
+
+fn format_hadoop_uri(url_prefix: &str, is_local_file: bool, decoded_path: &str) -> String {
+    if is_local_file {
+        format!("file:{decoded_path}")
+    } else {
+        format!("{url_prefix}{decoded_path}")
+    }
+}
+
+async fn write_manifests(
+    store: &Arc<dyn ObjectStore>,
+    desired: &BTreeMap<Path, Vec<String>>,
+    concurrency: usize,
+) -> Result<()> {
+    let writes: Vec<(Path, PutPayload)> = desired
+        .iter()
+        .map(|(path, uris)| {
+            let payload = if uris.is_empty() {
+                PutPayload::from_bytes(Bytes::new())
+            } else {
+                let mut content = uris.join("\n");
+                content.push('\n');
+                PutPayload::from_bytes(Bytes::from(content))
+            };
+            (path.clone(), payload)
+        })
+        .collect();
+    futures::stream::iter(writes)
+        .map(|(path, payload)| {
+            let store = Arc::clone(store);
+            async move {
+                store
+                    .put(&path, payload)
+                    .await
+                    .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
+                Ok::<_, DataFusionError>(())
+            }
+        })
+        .buffer_unordered(concurrency)
+        .try_collect::<Vec<_>>()
+        .await?;
+    Ok(())
+}
+
+async fn cleanup_stale_manifests(
+    store: &Arc<dyn ObjectStore>,
+    desired: &BTreeMap<Path, Vec<String>>,
+    concurrency: usize,
+) -> Result<Vec<Path>> {
+    let manifest_root = Path::from(MANIFEST_LOCATION);
+    let mut existing = Vec::new();
+    let mut stream = store.list(Some(&manifest_root));
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(meta) => {
+                if !desired.contains_key(&meta.location) {
+                    existing.push(meta.location);
+                }
+            }
+            Err(object_store::Error::NotFound { .. }) => break,
+            Err(err) => return Err(DataFusionError::ObjectStore(Box::new(err))),
+        }
+    }
+    if existing.is_empty() {
+        return Ok(existing);
+    }
+    let to_delete = existing.clone();
+    futures::stream::iter(to_delete)
+        .map(|path| {
+            let store = Arc::clone(store);
+            async move {
+                match store.delete(&path).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+                    Err(err) => Err(DataFusionError::ObjectStore(Box::new(err))),
+                }
+            }
+        })
+        .buffer_unordered(concurrency)
+        .try_collect::<Vec<_>>()
+        .await?;
+    Ok(existing)
+}
+
+/// Remove empty partition directories left behind under `_symlink_format_manifest/` on local storage.
+fn cleanup_empty_local_dirs(table_url: &Url, deleted: &[Path]) {
+    if deleted.is_empty() || table_url.scheme() != "file" || table_url.host_str().is_some() {
+        return;
+    }
+    let Ok(table_dir) = table_url.to_file_path() else {
+        return;
+    };
+    let manifest_root_fs = table_dir.join(MANIFEST_LOCATION);
+    for path in deleted {
+        let mut fs_path = table_dir.clone();
+        for part in path.parts() {
+            fs_path.push(part.as_ref());
+        }
+        let mut current = fs_path.parent();
+        while let Some(dir) = current {
+            if dir == manifest_root_fs || !dir.starts_with(&manifest_root_fs) {
+                break;
+            }
+            if std::fs::remove_dir(dir).is_err() {
+                break;
+            }
+            current = dir.parent();
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use std::collections::HashMap;
+
+    use datafusion::prelude::SessionContext;
+    use object_store::local::LocalFileSystem;
+    use object_store::memory::InMemory;
+    use sail_common_datafusion::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::delta_log::{StorageConfig, default_logstore};
+    use crate::snapshot::{DeltaSnapshot, DeltaSnapshotConfig};
+    use crate::spec::inspection::DeltaCommandType;
+    use crate::spec::{
+        Add, ColumnMappingMode, ColumnMetadataKey, CommitAction, DataType,
+        DeletionVectorDescriptor, DeltaOperation, Metadata, MetadataValue, Protocol, Remove,
+        SaveMode, StorageType, StructField, StructType, TableFeature,
+    };
+    use crate::transaction::CommitBuilder;
+
+    fn generate_invocation(mode: &str) -> LakeProcedureInvocation {
+        let procedure = super::super::descriptor(DeltaCommandType::Generate);
+        LakeProcedureInvocation {
+            arguments: vec![
+                LakeProcedureValue::Utf8("t".to_string()),
+                LakeProcedureValue::Utf8(mode.to_string()),
+            ],
+            procedure,
+        }
+    }
+
+    #[test]
+    fn manifest_entry_uri_formats_local_and_object_store_paths() -> Result<()> {
+        let local_root = Url::parse("file:///tmp/table%20with%20%25%20space/").unwrap();
+        assert_eq!(
+            manifest_entry_uri(&local_root, "part-0.parquet")?,
+            "file:/tmp/table with % space/part-0.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&local_root, "p=100%2525/part-0.parquet")?,
+            "file:/tmp/table with % space/p=100%25/part-0.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&local_root, "p1=yes%20space/p2=a%252Fb/part-0.parquet")?,
+            "file:/tmp/table with % space/p1=yes space/p2=a%2Fb/part-0.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&local_root, "file:///other/a%20b/part-0.parquet")?,
+            "file:/other/a b/part-0.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&local_root, "file:/other/a%20b/part-0.parquet")?,
+            "file:/other/a b/part-0.parquet"
+        );
+
+        let s3_root = Url::parse("s3://my-bucket/warehouse/t/").unwrap();
+        assert_eq!(
+            manifest_entry_uri(&s3_root, "p=a%20b/part-0.parquet")?,
+            "s3://my-bucket/warehouse/t/p=a b/part-0.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&s3_root, "s3://other-bucket/p=1/part-0.parquet")?,
+            "s3://other-bucket/p=1/part-0.parquet"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn generate_manifest_writes_updates_and_cleans_local_partitions() -> Result<()> {
+        let base_tmp = std::env::temp_dir().join(format!("sail-symlink-test-{}", Uuid::new_v4()));
+        let table_dir = base_tmp.join("table with % space");
+        std::fs::create_dir_all(&table_dir)?;
+        let url = Url::from_directory_path(&table_dir)
+            .map_err(|()| DataFusionError::Plan("invalid temp dir url".into()))?;
+        let root_store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let prefixed_store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(&table_dir)?);
+        let log_store = default_logstore(prefixed_store, root_store, &url, &StorageConfig);
+
+        let protocol = Protocol::new(1, 2, None, None);
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([
+                StructField::nullable("id", DataType::LONG),
+                StructField::nullable("p1", DataType::STRING),
+                StructField::nullable("p2", DataType::STRING),
+            ])?,
+            vec!["p1".to_string(), "p2".to_string()],
+            0,
+            HashMap::new(),
+        )?;
+
+        let add1 = Add {
+            path: "p1=yes%20space/p2=100%2525/part-0.parquet".to_string(),
+            partition_values: HashMap::from([
+                ("p1".to_string(), Some("yes space".to_string())),
+                ("p2".to_string(), Some("100%".to_string())),
+            ]),
+            size: 10,
+            modification_time: 1,
+            data_change: true,
+            stats: None,
+            tags: None,
+            deletion_vector: None,
+            base_row_id: None,
+            default_row_commit_version: None,
+            clustering_provider: None,
+            commit_version: None,
+            commit_timestamp: None,
+        };
+        let add2 = Add {
+            path: "p1=__HIVE_DEFAULT_PARTITION__/p2=__HIVE_DEFAULT_PARTITION__/part-1.parquet"
+                .to_string(),
+            partition_values: HashMap::from([
+                ("p1".to_string(), None),
+                ("p2".to_string(), Some(String::new())),
+            ]),
+            size: 10,
+            modification_time: 1,
+            data_change: true,
+            stats: None,
+            tags: None,
+            deletion_vector: None,
+            base_row_id: None,
+            default_row_commit_version: None,
+            clustering_provider: None,
+            commit_version: None,
+            commit_timestamp: None,
+        };
+
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+                CommitAction::Add(add1.clone()),
+                CommitAction::Add(add2.clone()),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await?;
+
+        let session = SessionContext::new().state();
+        let inv = generate_invocation("symlink_ForMat_Manifest");
+        let snapshot = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                None,
+                None,
+            )
+            .await?,
+        );
+        let batch = execute(&session, snapshot, log_store.clone(), &inv).await?;
+        assert_eq!(batch.num_rows(), 0);
+        assert_eq!(batch.num_columns(), 0);
+
+        let mroot = table_dir.join(MANIFEST_LOCATION);
+        let m1 = mroot.join("p1=yes space/p2=100%25/manifest");
+        let m2 = mroot.join("p1=__HIVE_DEFAULT_PARTITION__/p2=__HIVE_DEFAULT_PARTITION__/manifest");
+        assert_eq!(
+            std::fs::read_to_string(&m1)?,
+            format!(
+                "file:{}/p1=yes space/p2=100%25/part-0.parquet\n",
+                table_dir.display()
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(&m2)?,
+            format!(
+                "file:{}/p1=__HIVE_DEFAULT_PARTITION__/p2=__HIVE_DEFAULT_PARTITION__/part-1.parquet\n",
+                table_dir.display()
+            )
+        );
+
+        // Remove add1 and verify its stale manifest and empty parent dir are cleaned up.
+        let remove1 = Remove {
+            path: add1.path.clone(),
+            deletion_timestamp: Some(2),
+            data_change: true,
+            extended_file_metadata: Some(true),
+            partition_values: Some(add1.partition_values.clone()),
+            size: Some(add1.size),
+            stats: None,
+            tags: None,
+            deletion_vector: None,
+            base_row_id: None,
+            default_row_commit_version: None,
+        };
+        let snapshot_v0 = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                None,
+                None,
+            )
+            .await?,
+        );
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Remove(remove1)])
+            .build(
+                Some(snapshot_v0),
+                log_store.clone(),
+                DeltaOperation::Delete { predicate: None },
+            )
+            .await?;
+
+        let snapshot_v1 = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                None,
+                None,
+            )
+            .await?,
+        );
+        execute(&session, snapshot_v1, log_store.clone(), &inv).await?;
+        assert!(!m1.exists());
+        assert!(!mroot.join("p1=yes space").exists());
+        assert!(m2.exists());
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn generate_manifest_rejects_dvs_column_mapping_and_invalid_mode() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let url = Url::parse("memory:///dv-check/").unwrap();
+        let log_store = default_logstore(store.clone(), store, &url, &StorageConfig);
+        let protocol = Protocol::new(
+            3,
+            7,
+            Some(vec![TableFeature::DeletionVectors]),
+            Some(vec![TableFeature::DeletionVectors]),
+        );
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::nullable("id", DataType::LONG)])?,
+            vec![],
+            0,
+            HashMap::from([("delta.enableDeletionVectors".into(), "true".into())]),
+        )?;
+        let add_with_dv = Add {
+            path: "part-0.parquet".to_string(),
+            partition_values: HashMap::new(),
+            size: 10,
+            modification_time: 1,
+            data_change: true,
+            stats: Some(r#"{"numRecords":10}"#.to_string()),
+            tags: None,
+            deletion_vector: Some(DeletionVectorDescriptor {
+                storage_type: StorageType::UuidRelativePath,
+                path_or_inline_dv: "ab^-aqEH.-t@S}K{vb[*k^".to_string(),
+                offset: Some(1),
+                size_in_bytes: 40,
+                cardinality: 1,
+            }),
+            base_row_id: None,
+            default_row_commit_version: None,
+            clustering_provider: None,
+            commit_version: None,
+            commit_timestamp: None,
+        };
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+                CommitAction::Add(add_with_dv),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await?;
+
+        let session = SessionContext::new().state();
+        let snapshot = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                None,
+                None,
+            )
+            .await?,
+        );
+
+        let invalid_err = execute(
+            &session,
+            Arc::clone(&snapshot),
+            log_store.clone(),
+            &generate_invocation("unknown_mode"),
+        )
+        .await
+        .unwrap_err();
+        assert!(invalid_err.to_string().contains("DELTA_MODE_NOT_SUPPORTED"));
+
+        let dv_err = execute(
+            &session,
+            snapshot,
+            log_store,
+            &generate_invocation("symlink_format_manifest"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            dv_err
+                .to_string()
+                .contains("DELTA_UNSUPPORTED_GENERATE_WITH_DELETION_VECTORS")
+        );
+
+        // Column mapping rejection check
+        let cm_store = Arc::new(InMemory::new());
+        let cm_url = Url::parse("memory:///cm-check/").unwrap();
+        let cm_log_store = default_logstore(cm_store.clone(), cm_store, &cm_url, &StorageConfig);
+        let cm_protocol = Protocol::new(2, 5, None, None);
+        let cm_metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::nullable("id", DataType::LONG).with_metadata([
+                (
+                    ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                    MetadataValue::String("col-1".to_string()),
+                ),
+                (
+                    ColumnMetadataKey::ColumnMappingId.as_ref(),
+                    MetadataValue::Number(1),
+                ),
+            ])])?,
+            vec![],
+            0,
+            HashMap::from([
+                (
+                    "delta.columnMapping.mode".into(),
+                    ColumnMappingMode::Name.as_ref().to_string(),
+                ),
+                ("delta.columnMapping.maxColumnId".into(), "1".into()),
+            ]),
+        )?;
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(cm_protocol.clone()),
+                CommitAction::Metadata(cm_metadata.clone()),
+            ])
+            .build(
+                None,
+                cm_log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: cm_url.to_string(),
+                    protocol: Box::new(cm_protocol),
+                    metadata: Box::new(cm_metadata),
+                },
+            )
+            .await?;
+        let cm_snapshot = Arc::new(
+            DeltaSnapshot::try_new(
+                cm_log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                None,
+                None,
+            )
+            .await?,
+        );
+        let cm_err = execute(
+            &session,
+            cm_snapshot,
+            cm_log_store,
+            &generate_invocation("symlink_format_manifest"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            cm_err
+                .to_string()
+                .contains("DELTA_UNSUPPORTED_MANIFEST_GENERATION_WITH_COLUMN_MAPPING")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_empty_local_dirs_prunes_shared_parents_for_sibling_subpartitions() -> Result<()> {
+        let base_tmp =
+            std::env::temp_dir().join(format!("sail-symlink-cleanup-test-{}", Uuid::new_v4()));
+
+        // 2-level (p1, p2): deleting >= 2 sibling sub-partitions under p1=a removes p1=a while keeping p1=b/p2=z.
+        let two_level = base_tmp.join("two_level");
+        let two_root = two_level.join(MANIFEST_LOCATION);
+        for rel in ["p1=a/p2=x", "p1=a/p2=y", "p1=b/p2=z"] {
+            std::fs::create_dir_all(two_root.join(rel))?;
+        }
+        std::fs::write(two_root.join("p1=b/p2=z/manifest"), "file:/kept\n")?;
+        let two_url = Url::from_directory_path(&two_level)
+            .map_err(|()| DataFusionError::Plan("invalid temp dir url".into()))?;
+        cleanup_empty_local_dirs(
+            &two_url,
+            &[
+                Path::from("_symlink_format_manifest/p1=a/p2=x/manifest"),
+                Path::from("_symlink_format_manifest/p1=a/p2=y/manifest"),
+            ],
+        );
+        assert!(!two_root.join("p1=a").exists());
+        assert!(two_root.join("p1=b/p2=z/manifest").is_file());
+
+        // 3-level (p1, p2, p3): deleting sibling sub-partitions across multiple levels leaves zero empty dirs.
+        let three_level = base_tmp.join("three_level");
+        let three_root = three_level.join(MANIFEST_LOCATION);
+        for rel in ["p1=a/p2=x/p3=1", "p1=a/p2=x/p3=2", "p1=a/p2=y/p3=1"] {
+            std::fs::create_dir_all(three_root.join(rel))?;
+        }
+        let three_url = Url::from_directory_path(&three_level)
+            .map_err(|()| DataFusionError::Plan("invalid temp dir url".into()))?;
+        cleanup_empty_local_dirs(
+            &three_url,
+            &[
+                Path::from("_symlink_format_manifest/p1=a/p2=x/p3=1/manifest"),
+                Path::from("_symlink_format_manifest/p1=a/p2=x/p3=2/manifest"),
+                Path::from("_symlink_format_manifest/p1=a/p2=y/p3=1/manifest"),
+            ],
+        );
+        assert!(!three_root.join("p1=a").exists());
+        assert_eq!(std::fs::read_dir(&three_root)?.count(), 0);
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        Ok(())
+    }
+}

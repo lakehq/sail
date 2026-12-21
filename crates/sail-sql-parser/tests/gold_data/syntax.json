@@ -5510,6 +5510,14 @@
               }
             },
             {
+              "name": "Keyword(Generate)",
+              "node": {
+                "terminal": {
+                  "keyword": "GENERATE"
+                }
+              }
+            },
+            {
               "name": "Keyword(Generated)",
               "node": {
                 "terminal": {
@@ -10675,6 +10683,25 @@
                       },
                       {
                         "nonTerminal": "Tuple(Operator(LeftParenthesis), Keyword(Purge), Operator(RightParenthesis))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Generate)"
+                      },
+                      {
+                        "nonTerminal": "Identifier"
+                      },
+                      {
+                        "nonTerminal": "Keyword(For)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Table)"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
                       }
                     ]
                   },
