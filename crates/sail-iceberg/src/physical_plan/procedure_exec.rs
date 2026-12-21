@@ -15,7 +15,7 @@ use sail_physical_plan::lake_procedure::prepare_lake_procedure_execution;
 
 use crate::datasource::predicate::Predicate;
 use crate::procedure::table::ProcedureTable;
-use crate::procedure::{RewriteDataFilesPlan, execute_iceberg_procedure};
+use crate::procedure::{RewriteDataFilesPlan, TableStatsPlan, execute_iceberg_procedure};
 
 /// Provider-owned leaf implementation of Iceberg procedures.
 ///
@@ -27,6 +27,7 @@ pub struct IcebergProcedureExec {
     planned_table: Option<ProcedureTable>,
     input: Option<Arc<dyn ExecutionPlan>>,
     rewrite_data_files: Option<RewriteDataFilesPlan>,
+    table_stats: Option<TableStatsPlan>,
     predicate: Option<Predicate>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -58,6 +59,7 @@ impl IcebergProcedureExec {
             planned_table,
             input: None,
             rewrite_data_files: None,
+            table_stats: None,
             predicate,
             schema,
             properties,
@@ -70,6 +72,7 @@ impl IcebergProcedureExec {
         call: LakeProcedureCall,
         input: Arc<dyn ExecutionPlan>,
         rewrite_data_files: Option<RewriteDataFilesPlan>,
+        table_stats: Option<TableStatsPlan>,
     ) -> Result<Self> {
         call.validate()?;
         let schema = call.invocation.procedure.schema();
@@ -84,6 +87,7 @@ impl IcebergProcedureExec {
             planned_table: None,
             input: Some(input),
             rewrite_data_files,
+            table_stats,
             predicate: None,
             schema,
             properties,
@@ -112,6 +116,7 @@ impl IcebergProcedureExec {
         call: LakeProcedureCall,
         planned_table: &str,
         rewrite_data_files: &str,
+        table_stats: &str,
         predicate: &str,
         input: Option<Arc<dyn ExecutionPlan>>,
     ) -> Result<Self> {
@@ -127,6 +132,9 @@ impl IcebergProcedureExec {
         let Some(input) = input else {
             if !rewrite_data_files.is_empty() {
                 return internal_err!("rewrite_data_files is missing its physical input");
+            }
+            if !table_stats.is_empty() {
+                return internal_err!("compute_table_stats is missing its physical input");
             }
             let planned_table = if planned_table.is_empty() {
                 None
@@ -154,7 +162,16 @@ impl IcebergProcedureExec {
                 ))
             })?)
         };
-        Self::try_new_with_input(call, input, rewrite_data_files)
+        let table_stats = if table_stats.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str(table_stats).map_err(|error| {
+                datafusion_common::DataFusionError::Plan(format!(
+                    "failed to decode Iceberg compute_table_stats plan: {error}"
+                ))
+            })?)
+        };
+        Self::try_new_with_input(call, input, rewrite_data_files, table_stats)
     }
 
     pub fn serialized_table(&self) -> Result<String> {
@@ -177,6 +194,19 @@ impl IcebergProcedureExec {
                 serde_json::to_string(plan).map_err(|error| {
                     datafusion_common::DataFusionError::Plan(format!(
                         "failed to encode Iceberg rewrite_data_files plan: {error}"
+                    ))
+                })
+            })
+            .unwrap_or_else(|| Ok(String::new()))
+    }
+
+    pub fn serialized_table_stats(&self) -> Result<String> {
+        self.table_stats
+            .as_ref()
+            .map(|plan| {
+                serde_json::to_string(plan).map_err(|error| {
+                    datafusion_common::DataFusionError::Plan(format!(
+                        "failed to encode Iceberg compute_table_stats plan: {error}"
                     ))
                 })
             })
@@ -214,16 +244,17 @@ impl IcebergProcedureExec {
             &self.planned_table,
             &self.input,
             &self.rewrite_data_files,
+            &self.table_stats,
         ) {
-            (LakeProcedureAccess::MetadataRead, Some(table), None, None) => {
+            (LakeProcedureAccess::MetadataRead, Some(table), None, None, None) => {
                 table.validate_for_call(&self.call)?;
             }
-            (LakeProcedureAccess::MetadataRead, _, _, _) => {
+            (LakeProcedureAccess::MetadataRead, _, _, _, _) => {
                 return internal_err!(
                     "distributed Iceberg metadata procedure is missing its planned table"
                 );
             }
-            (LakeProcedureAccess::MetadataCommit, None, input, None) => {
+            (LakeProcedureAccess::MetadataCommit, None, input, None, None) => {
                 let needs_input = self
                     .call
                     .invocation
@@ -238,19 +269,26 @@ impl IcebergProcedureExec {
                     return internal_err!("Iceberg procedure input does not match file_list_view");
                 }
             }
-            (LakeProcedureAccess::MetadataCommit, None, Some(_), Some(_))
+            (LakeProcedureAccess::MetadataCommit, None, Some(_), Some(_), None)
                 if self
                     .call
                     .invocation
                     .procedure
                     .name
                     .eq_ignore_ascii_case("rewrite_data_files") => {}
-            (LakeProcedureAccess::MetadataCommit, Some(_), _, _) => {
+            (LakeProcedureAccess::MetadataCommit, None, Some(_), None, Some(_))
+                if self
+                    .call
+                    .invocation
+                    .procedure
+                    .name
+                    .eq_ignore_ascii_case("compute_table_stats") => {}
+            (LakeProcedureAccess::MetadataCommit, Some(_), _, _, _) => {
                 return internal_err!(
                     "Iceberg metadata commit must reacquire its table at execution time"
                 );
             }
-            (LakeProcedureAccess::MetadataCommit, None, _, _) => {
+            (LakeProcedureAccess::MetadataCommit, None, _, _, _) => {
                 return internal_err!(
                     "Iceberg procedure input does not match its commit operation"
                 );
@@ -326,6 +364,7 @@ impl ExecutionPlan for IcebergProcedureExec {
                 self.call.clone(),
                 Arc::clone(input),
                 self.rewrite_data_files.clone(),
+                self.table_stats.clone(),
             )?)),
             _ => internal_err!("{} child count does not match its operation", self.name()),
         }
@@ -355,6 +394,7 @@ impl ExecutionPlan for IcebergProcedureExec {
         let planned_table = self.planned_table.clone();
         let input = self.input.clone();
         let rewrite_data_files = self.rewrite_data_files.clone();
+        let table_stats = self.table_stats.clone();
         let predicate = self.predicate.clone();
         let schema = self.schema.clone();
         let execution_schema = schema.clone();
@@ -389,6 +429,7 @@ impl ExecutionPlan for IcebergProcedureExec {
                 call.invocation,
                 predicate,
                 input,
+                table_stats,
             )
             .await?;
             Ok(batch)

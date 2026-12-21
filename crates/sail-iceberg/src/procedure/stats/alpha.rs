@@ -288,6 +288,176 @@ impl AlphaSketch {
     }
 }
 
+const EMPTY_FLAG: u8 = 0x04;
+const BIG_ENDIAN_FLAG: u8 = 0x01;
+const COMPACT_FAMILY: u8 = 3;
+const COMPACT_SER_VER: u8 = 3;
+const SEED_HASH_BYTES: [u8; 2] = [0xcc, 0x93];
+
+fn is_empty_compact_sketch(bytes: &[u8]) -> bool {
+    bytes.len() == 8
+        && bytes[0] == 1
+        && bytes[1] == COMPACT_SER_VER
+        && bytes[2] == COMPACT_FAMILY
+        && (bytes[5] & EMPTY_FLAG) != 0
+}
+
+pub(crate) fn decode_compact_sketch(bytes: &[u8]) -> Result<(u64, Vec<u64>), String> {
+    if bytes.len() < 8 {
+        return Err("Compact Theta sketch is truncated".into());
+    }
+    let pre_longs = bytes[0];
+    let ser_ver = bytes[1];
+    let family = bytes[2];
+    let flags = bytes[5];
+    if ser_ver != COMPACT_SER_VER || family != COMPACT_FAMILY {
+        return Err(format!(
+            "Unsupported Compact Theta sketch header: version={ser_ver}, family={family}"
+        ));
+    }
+    if (flags & BIG_ENDIAN_FLAG) != 0 {
+        return Err("Big-endian Compact Theta sketch is not supported".into());
+    }
+    if (flags & EMPTY_FLAG) != 0 {
+        if pre_longs != 1 || bytes.len() != 8 {
+            return Err("Invalid empty Compact Theta sketch".into());
+        }
+        return Ok((MAX_THETA, Vec::new()));
+    }
+    if bytes[6..8] != SEED_HASH_BYTES {
+        return Err("Compact Theta sketch seed hash mismatch".into());
+    }
+    match pre_longs {
+        1 => {
+            if bytes.len() != 16 {
+                return Err("Invalid single-item Compact Theta sketch length".into());
+            }
+            let hash = u64::from_le_bytes(
+                bytes[8..16]
+                    .try_into()
+                    .map_err(|_| "Invalid single-item Compact Theta sketch hash".to_string())?,
+            );
+            Ok((MAX_THETA, vec![hash]))
+        }
+        2 => {
+            if bytes.len() < 16 {
+                return Err("Truncated exact Compact Theta sketch".into());
+            }
+            let count = u32::from_le_bytes(
+                bytes[8..12]
+                    .try_into()
+                    .map_err(|_| "Invalid Compact Theta sketch count".to_string())?,
+            ) as usize;
+            let expected_len = 16usize
+                .checked_add(
+                    count
+                        .checked_mul(8)
+                        .ok_or("Compact Theta sketch overflow")?,
+                )
+                .ok_or("Compact Theta sketch overflow")?;
+            if bytes.len() != expected_len {
+                return Err(format!(
+                    "Compact Theta sketch length {} does not match count {count}",
+                    bytes.len()
+                ));
+            }
+            let (chunks, _) = bytes[16..].as_chunks::<8>();
+            let hashes = chunks.iter().map(|b| u64::from_le_bytes(*b)).collect();
+            Ok((MAX_THETA, hashes))
+        }
+        3 => {
+            if bytes.len() < 24 {
+                return Err("Truncated estimating Compact Theta sketch".into());
+            }
+            let count = u32::from_le_bytes(
+                bytes[8..12]
+                    .try_into()
+                    .map_err(|_| "Invalid Compact Theta sketch count".to_string())?,
+            ) as usize;
+            let theta = u64::from_le_bytes(
+                bytes[16..24]
+                    .try_into()
+                    .map_err(|_| "Invalid Compact Theta sketch theta".to_string())?,
+            );
+            let expected_len = 24usize
+                .checked_add(
+                    count
+                        .checked_mul(8)
+                        .ok_or("Compact Theta sketch overflow")?,
+                )
+                .ok_or("Compact Theta sketch overflow")?;
+            if bytes.len() != expected_len {
+                return Err(format!(
+                    "Compact Theta sketch length {} does not match count {count}",
+                    bytes.len()
+                ));
+            }
+            let (chunks, _) = bytes[24..].as_chunks::<8>();
+            let hashes = chunks.iter().map(|b| u64::from_le_bytes(*b)).collect();
+            Ok((theta, hashes))
+        }
+        other => Err(format!(
+            "Unsupported Compact Theta sketch preamble words: {other}"
+        )),
+    }
+}
+
+/// Merge compact Theta sketches produced across partitions/workers.
+/// Preserves exact single-partition AlphaSketch bytes without re-encoding when
+/// at most one non-empty sketch is present.
+pub(crate) fn merge_compact_sketches(
+    sketches: Vec<(Vec<u8>, i64)>,
+) -> Result<(Vec<u8>, i64), String> {
+    if sketches.is_empty() {
+        return Ok(AlphaSketch::default().compact());
+    }
+    if sketches.len() == 1 {
+        let mut iter = sketches.into_iter();
+        return Ok(iter
+            .next()
+            .unwrap_or_else(|| AlphaSketch::default().compact()));
+    }
+    let mut non_empty: Vec<(Vec<u8>, i64)> = sketches
+        .into_iter()
+        .filter(|(bytes, _)| !is_empty_compact_sketch(bytes))
+        .collect();
+    if non_empty.is_empty() {
+        return Ok(AlphaSketch::default().compact());
+    }
+    if non_empty.len() == 1 {
+        return Ok(non_empty.remove(0));
+    }
+
+    let mut decoded = Vec::with_capacity(non_empty.len());
+    let mut theta = MAX_THETA;
+    for (bytes, _) in non_empty {
+        let (part_theta, part_hashes) = decode_compact_sketch(&bytes)?;
+        theta = theta.min(part_theta);
+        decoded.push(part_hashes);
+    }
+
+    let mut merged = FastU64Set::default();
+    for part_hashes in decoded {
+        for hash in part_hashes {
+            if hash < theta {
+                merged.insert(hash);
+            } else {
+                // Compact sketches are ordered ascending; remaining hashes are >= theta.
+                break;
+            }
+        }
+    }
+
+    let mut hashes: Vec<u64> = merged.into_iter().collect();
+    if hashes.len() > K {
+        let (_, nth, _) = hashes.select_nth_unstable(K);
+        theta = *nth;
+        hashes.truncate(K);
+    }
+    hashes.sort_unstable();
+    Ok(serialize_compact(hashes, theta))
+}
+
 fn serialize_compact(hashes: Vec<u64>, theta: u64) -> (Vec<u8>, i64) {
     let estimate = (hashes.len() as f64 / (theta as f64 / MAX_THETA as f64)) as i64;
     let estimating = theta != MAX_THETA;
@@ -384,5 +554,51 @@ mod tests {
         assert_eq!(compact[0], 3);
         assert_eq!(compact[1], 3);
         assert_eq!(compact[2], 3);
+    }
+
+    #[test]
+    fn compact_sketch_decode_and_merge_match_in_memory_merge() {
+        // Empty, single-item, exact, and estimating sketches round-trip through decode.
+        for count in [0i64, 1, 50, 20_000] {
+            let mut sketch = AlphaSketch::default();
+            for v in 0..count {
+                sketch.update_u64_le(v as u64);
+            }
+            let (compact, est) = sketch.compact();
+            let (theta, hashes) = decode_compact_sketch(&compact).expect("decode compact");
+            let (reencoded, re_est) = serialize_compact(hashes, theta);
+            assert_eq!(reencoded, compact, "round-trip mismatch for count={count}");
+            assert_eq!(re_est, est);
+        }
+
+        // Merging a single non-empty sketch + empty sketches preserves exact bytes verbatim.
+        let mut single = AlphaSketch::default();
+        for v in 0..10_000i64 {
+            single.update_u64_le(v as u64);
+        }
+        let single_compact = single.compact();
+        let empty_compact = AlphaSketch::default().compact();
+        let merged_single = merge_compact_sketches(vec![
+            empty_compact.clone(),
+            single_compact.clone(),
+            empty_compact,
+        ])
+        .expect("merge single with empties");
+        assert_eq!(merged_single, single_compact);
+
+        // Multi-partition compact merge matches AlphaSketch::merge_all bit-for-bit.
+        let mut mem_parts: Vec<AlphaSketch> = (0..4).map(|_| AlphaSketch::default()).collect();
+        let mut compact_parts = Vec::new();
+        for p in 0..4 {
+            let mut s = AlphaSketch::default();
+            for v in (p..100_000i64).step_by(4) {
+                mem_parts[p as usize].update_u64_le(v as u64);
+                s.update_u64_le(v as u64);
+            }
+            compact_parts.push(s.compact());
+        }
+        let mem_merged = AlphaSketch::merge_all(mem_parts);
+        let wire_merged = merge_compact_sketches(compact_parts).expect("merge compact");
+        assert_eq!(wire_merged, mem_merged);
     }
 }

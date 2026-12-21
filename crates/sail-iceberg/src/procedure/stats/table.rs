@@ -4,26 +4,29 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Decimal32Array, Decimal64Array,
-    Decimal128Array, Decimal256Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, PrimitiveArray,
-    RecordBatch, StringArray, StringViewArray, StructArray, Time32MillisecondArray,
-    Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
-    UInt16Array, UInt32Array,
+    Array, ArrayRef, BinaryArray, BinaryBuilder, BooleanArray, Date32Array, Date64Array,
+    Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array, FixedSizeBinaryArray,
+    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
+    LargeStringArray, PrimitiveArray, RecordBatch, StringArray, StringViewArray, StructArray,
+    Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
 };
 use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, TimeUnit};
+use datafusion::arrow::datatypes::{
+    ArrowPrimitiveType, DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit,
+};
 use datafusion::common::{DataFusionError, Result, plan_datafusion_err, plan_err};
-use datafusion::execution::{SessionStateBuilder, TaskContext};
+use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder, TaskContext};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
 };
 use futures::TryStreamExt;
+use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use url::Url;
 
-use super::alpha::AlphaSketch;
+use super::alpha::{AlphaSketch, merge_compact_sketches};
 use crate::datasource::IcebergScan;
 use crate::io::puffin::{PUFFIN_MAGIC, append_puffin_footer};
 use crate::spec::{
@@ -31,6 +34,109 @@ use crate::spec::{
     TableMetadata, Type,
 };
 use crate::utils::conversions::array_value_to_literal;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TableStatsColumnSpec {
+    pub root_column: String,
+    pub nested_path: Vec<String>,
+    pub field_id: i32,
+    pub primitive: PrimitiveType,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct TableStatsPlan {
+    pub snapshot_id: i64,
+    pub sequence_number: i64,
+    pub field_ids: Vec<i32>,
+}
+
+pub(crate) struct PrecomputedTableStats {
+    pub(crate) snapshot_id: i64,
+    pub(crate) file_footer_size_in_bytes: i64,
+    pub(crate) blob_metadata: Vec<BlobMetadata>,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl PrecomputedTableStats {
+    pub(crate) fn to_statistics_file(&self, path: String) -> (StatisticsFile, Vec<u8>) {
+        (
+            StatisticsFile {
+                snapshot_id: self.snapshot_id,
+                statistics_path: path,
+                file_size_in_bytes: self.bytes.len() as i64,
+                file_footer_size_in_bytes: self.file_footer_size_in_bytes,
+                key_metadata: None,
+                blob_metadata: self.blob_metadata.clone(),
+            },
+            self.bytes.clone(),
+        )
+    }
+}
+
+pub(crate) fn table_stats_sketch_schema() -> SchemaRef {
+    Arc::new(ArrowSchema::new(vec![
+        Field::new("field_id", DataType::Int32, false),
+        Field::new("sketch_bytes", DataType::Binary, false),
+        Field::new("ndv", DataType::Int64, false),
+    ]))
+}
+
+pub(crate) struct TableStatsPartitionAccumulator {
+    columns: Vec<ColumnSketch>,
+}
+
+impl TableStatsPartitionAccumulator {
+    pub(crate) fn try_new(
+        input_schema: &ArrowSchema,
+        specs: &[TableStatsColumnSpec],
+    ) -> Result<Self> {
+        let columns = specs
+            .iter()
+            .map(|spec| {
+                let root_index = input_schema.index_of(&spec.root_column)?;
+                Ok(ColumnSketch {
+                    target: ColumnTarget {
+                        root_index,
+                        nested_path: spec.nested_path.clone(),
+                        field_id: spec.field_id,
+                        primitive: spec.primitive.clone(),
+                    },
+                    sketch: AlphaSketch::default(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { columns })
+    }
+
+    pub(crate) fn update(&mut self, batch: &RecordBatch) -> Result<()> {
+        for col in &mut self.columns {
+            col.update(batch)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<RecordBatch> {
+        let count = self.columns.len();
+        let mut field_ids = Vec::with_capacity(count);
+        let mut sketches = BinaryBuilder::with_capacity(count, count.saturating_mul(1024));
+        let mut ndvs = Vec::with_capacity(count);
+        for col in self.columns {
+            let field_id = col.target.field_id;
+            let (compact, ndv) = col.sketch.compact();
+            field_ids.push(field_id);
+            sketches.append_value(&compact);
+            ndvs.push(ndv);
+        }
+        Ok(RecordBatch::try_new(
+            table_stats_sketch_schema(),
+            vec![
+                Arc::new(Int32Array::from(field_ids)),
+                Arc::new(sketches.finish()),
+                Arc::new(Int64Array::from(ndvs)),
+            ],
+        )?)
+    }
+}
 
 #[derive(Clone)]
 struct ColumnTarget {
@@ -920,13 +1026,16 @@ impl ColumnSketch {
     }
 }
 
-struct SelectedColumn {
-    path: Vec<NestedFieldRef>,
-    field_id: i32,
-    primitive: PrimitiveType,
+pub(crate) struct SelectedColumn {
+    pub(crate) path: Vec<NestedFieldRef>,
+    pub(crate) field_id: i32,
+    pub(crate) primitive: PrimitiveType,
 }
 
-fn select_columns(schema: &Schema, names: Option<&[String]>) -> Result<Vec<SelectedColumn>> {
+pub(crate) fn select_columns(
+    schema: &Schema,
+    names: Option<&[String]>,
+) -> Result<Vec<SelectedColumn>> {
     let fields = match names {
         Some(names) => names
             .iter()
@@ -970,7 +1079,7 @@ fn select_columns(schema: &Schema, names: Option<&[String]>) -> Result<Vec<Selec
         .collect()
 }
 
-fn repartition_scan_for_stats(
+pub(crate) fn repartition_scan_for_stats(
     plan: Arc<dyn ExecutionPlan>,
     target_partitions: usize,
     config: &datafusion::config::ConfigOptions,
@@ -1141,6 +1250,19 @@ pub(super) async fn compute(
             .collect()
     };
 
+    let precomputed = build_puffin_payload(
+        snapshot.snapshot_id(),
+        snapshot.sequence_number(),
+        per_column_sketches,
+    )?;
+    Ok(precomputed.to_statistics_file(path))
+}
+
+pub(crate) fn build_puffin_payload(
+    snapshot_id: i64,
+    sequence_number: i64,
+    per_column_sketches: Vec<(i32, (Vec<u8>, i64))>,
+) -> Result<PrecomputedTableStats> {
     let mut bytes = PUFFIN_MAGIC.to_vec();
     let mut blob_metadata = Vec::with_capacity(per_column_sketches.len());
     let mut descriptors = Vec::with_capacity(per_column_sketches.len());
@@ -1148,8 +1270,8 @@ pub(super) async fn compute(
         let payload = zstd::bulk::compress(&compact, 0)?;
         let blob = BlobMetadata {
             r#type: "apache-datasketches-theta-v1".into(),
-            snapshot_id: snapshot.snapshot_id(),
-            sequence_number: snapshot.sequence_number(),
+            snapshot_id,
+            sequence_number,
             fields: vec![field_id],
             properties: HashMap::from([("ndv".into(), estimate.to_string())]),
         };
@@ -1163,17 +1285,65 @@ pub(super) async fn compute(
         blob_metadata.push(blob);
     }
     let footer = append_puffin_footer(&mut bytes, descriptors)?;
-    Ok((
-        StatisticsFile {
-            snapshot_id: snapshot.snapshot_id(),
-            statistics_path: path,
-            file_size_in_bytes: bytes.len() as i64,
-            file_footer_size_in_bytes: footer,
-            key_metadata: None,
-            blob_metadata,
-        },
+    Ok(PrecomputedTableStats {
+        snapshot_id,
+        file_footer_size_in_bytes: footer,
+        blob_metadata,
         bytes,
-    ))
+    })
+}
+
+pub(crate) async fn merge_sketch_stream(
+    plan: &TableStatsPlan,
+    mut stream: SendableRecordBatchStream,
+) -> Result<PrecomputedTableStats> {
+    let mut by_field: HashMap<i32, Vec<(Vec<u8>, i64)>> = plan
+        .field_ids
+        .iter()
+        .map(|&field_id| (field_id, Vec::new()))
+        .collect();
+    while let Some(batch) = stream.try_next().await? {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let field_ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or_else(|| {
+                DataFusionError::Internal("Table stats stream column 0 must be Int32".into())
+            })?;
+        let sketches = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(|| {
+                DataFusionError::Internal("Table stats stream column 1 must be Binary".into())
+            })?;
+        let ndvs = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| {
+                DataFusionError::Internal("Table stats stream column 2 must be Int64".into())
+            })?;
+        for row in 0..batch.num_rows() {
+            let field_id = field_ids.value(row);
+            let entry = by_field.get_mut(&field_id).ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "Unexpected field_id {field_id} in table stats sketch stream"
+                ))
+            })?;
+            entry.push((sketches.value(row).to_vec(), ndvs.value(row)));
+        }
+    }
+    let mut merged = Vec::with_capacity(plan.field_ids.len());
+    for &field_id in &plan.field_ids {
+        let parts = by_field.remove(&field_id).unwrap_or_default();
+        let sketch = merge_compact_sketches(parts).map_err(DataFusionError::Execution)?;
+        merged.push((field_id, sketch));
+    }
+    build_puffin_payload(plan.snapshot_id, plan.sequence_number, merged)
 }
 
 #[cfg(test)]

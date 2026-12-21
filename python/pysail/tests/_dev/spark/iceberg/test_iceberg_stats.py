@@ -564,3 +564,43 @@ def test_stats_reject_ambiguous_store_before_publication(spark, tmp_path, proced
         assert _find_latest_metadata(tmp_path) == before
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_table_stats_multi_partition_merge(spark, tmp_path):
+    name = "multi_part_table_stats"
+    spark.sql(
+        f"""
+        CREATE TABLE {name} (
+            p INT,
+            id BIGINT,
+            label STRING,
+            nested STRUCT<k: BIGINT>
+        ) USING iceberg
+        PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}'
+        """
+    )
+    try:
+        spark.sql(
+            f"""
+            INSERT INTO {name}
+            SELECT
+                CAST(id % 4 AS INT) AS p,
+                id,
+                CONCAT('lbl_', CAST(id % 5000 AS STRING)) AS label,
+                CASE WHEN id % 10 = 0 THEN NULL ELSE NAMED_STRUCT('k', id % 6000) END AS nested
+            FROM RANGE(0, 20000, 1, 4)
+            """
+        )
+        # Empty one partition via delete so both non-empty and empty partitions are merged.
+        spark.sql(f"DELETE FROM {name} WHERE p = 0")
+        spark.sql(
+            f"CALL system.compute_table_stats('{name}', columns => array('p', 'id', 'label', 'nested.k'))"
+        ).collect()
+        blobs = _blobs(_find_latest_metadata(tmp_path)["statistics"][-1])
+        assert blobs[1][0] == 3
+        assert abs(blobs[2][0] - 15000) / 15000 < 0.05
+        assert abs(blobs[3][0] - 3750) / 3750 < 0.05
+        assert abs(blobs[5][0] - 4200) / 4200 < 0.05
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
