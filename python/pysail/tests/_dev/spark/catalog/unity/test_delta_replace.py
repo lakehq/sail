@@ -526,12 +526,12 @@ def test_replace_as_select_replaces_the_properties_in_the_data_commit(
         assert _RETAINED_REPLACE_PROPERTIES.items() <= properties.items()
         assert _unity_table_info(unity_rest_url, table)["comment"] == "replaced"
 
-    # A replacement without properties keeps row tracking and drops the other properties.
+    # A replacement without properties keeps row tracking and table comments while dropping other properties.
     spark.createDataFrame([(20,)], schema="id BIGINT").writeTo(table).using("delta").createOrReplace()
     assert _rows(spark, table, "id") == [(20,)]
     _, actions = _latest_commit(location)
     (metadata,) = _actions(actions, "metaData")
-    assert metadata.get("description") is None
+    assert metadata.get("description") == "replaced"
     assert metadata["configuration"]["delta.enableRowTracking"] == "true"
     assert "owner-team" not in metadata["configuration"]
     (add,) = _actions(actions, "add")
@@ -606,7 +606,7 @@ def test_replace_as_select_applies_the_column_mapping_mode(spark: SparkSession, 
         if mode is None:
             assert not any(key.startswith("delta.columnMapping.") for key in metadata["configuration"])
             assert all(physical is None for physical, _, _ in mapping.values())
-            data_columns = {"id": "id", "point": "point"}
+            data_columns = {"id": "id", "point": "point", "grp": "grp"}
             nested_columns = ["x", "y"]
         else:
             assert metadata["configuration"]["delta.columnMapping.mode"] == mode
@@ -619,7 +619,7 @@ def test_replace_as_select_applies_the_column_mapping_mode(spark: SparkSession, 
             assert int(metadata["configuration"]["delta.columnMapping.maxColumnId"]) == max(ids)
             used_ids |= ids
             used_names |= names
-            data_columns = {"id": mapping["id"][0], "point": mapping["point"][0]}
+            data_columns = {name: mapping[name][0] for name in ("id", "point", "grp")}
             nested_columns = [mapping["point"][2][name][0] for name in ["x", "y"]]
             assert all(set(add["partitionValues"]) == {mapping["grp"][0]} for add in adds)
         for add in adds:
@@ -763,7 +763,7 @@ def test_replace_as_select_with_a_new_schema_assigns_new_column_mapping(spark: S
     (add,) = _actions(actions, "add")
     assert add["partitionValues"] == {mapping["part"][0]: "7"}
     schema = pq.read_schema(location / unquote(add["path"]))
-    assert schema.names == [mapping["id"][0], mapping["val"][0]]
+    assert schema.names == [mapping["id"][0], mapping["val"][0], mapping["part"][0]]
     assert [field.name for field in schema.field(mapping["val"][0]).type] == [mapping["val"][2]["z"][0]]
 
     # The statement without the property leaves the table without column mapping.
@@ -1657,8 +1657,9 @@ def test_replace_table_column_mapping_metadata_and_commit_info_protocol(
     unity_uses_delta_api: bool,  # noqa: FBT001
     database: str,
 ) -> None:
-    # 1. Query REPLACE TABLE on a column-mapped table must not leak old column DEFAULT or COMMENT
-    # metadata onto same-named replacement columns (both when keeping column mapping and when
+    # 1. Query REPLACE TABLE on a column-mapped table retains column comments when
+    # overwriteSchema is not set, but must not leak old column DEFAULT or other metadata
+    # onto same-named replacement columns (both when keeping column mapping and when
     # replacing to an unmapped table).
     cm_tbl = f"{database}.cm_query_replace_meta"
     spark.sql(
@@ -1683,14 +1684,14 @@ def test_replace_table_column_mapping_metadata_and_commit_info_protocol(
     _, actions = _latest_commit(cm_loc)
     (metadata,) = _actions(actions, "metaData")
     fields = {f["name"]: f for f in json.loads(metadata["schemaString"])["fields"]}
-    for name in ("id", "val"):
+    for name, expected_comment in (("id", "old id comment"), ("val", "old val comment")):
         meta = fields[name]["metadata"]
         assert "delta.columnMapping.id" in meta
         assert "delta.columnMapping.physicalName" in meta
+        assert meta.get("comment") == expected_comment
         for leaked_key in (
             "CURRENT_DEFAULT",
             "EXISTS_DEFAULT",
-            "comment",
             "delta.generationExpression",
             "delta.identity.start",
             "delta.typeChanges",
@@ -1712,7 +1713,7 @@ def test_replace_table_column_mapping_metadata_and_commit_info_protocol(
     _, actions = _latest_commit(cm_to_none_loc)
     (metadata,) = _actions(actions, "metaData")
     (id_field,) = json.loads(metadata["schemaString"])["fields"]
-    assert id_field["metadata"] == {}
+    assert id_field["metadata"] == {"comment": "old id"}
     assert _rows(spark, cm_to_none, "id") == [(3,)]
 
     # 2. Empty REPLACE TABLE CommitInfo.operationParameters.protocol records the merged protocol

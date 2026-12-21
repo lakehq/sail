@@ -503,6 +503,15 @@ impl MemoryCatalogProvider {
                         }
                         Ok(())
                     }
+                    AlterTableOptions::SyncIdentity { .. } => {
+                        if schema.is_none() {
+                            return Err(CatalogError::NotSupported(
+                                "[DELTA_IDENTITY_COLUMNS_ALTER_NON_DELTA_FORMAT] ALTER TABLE ALTER COLUMN SYNC IDENTITY is only supported by Delta."
+                                    .to_string(),
+                            ));
+                        }
+                        Ok(())
+                    }
                 },
                 _ => Err(CatalogError::NotSupported(
                     "ALTER TABLE is not supported for views".to_string(),

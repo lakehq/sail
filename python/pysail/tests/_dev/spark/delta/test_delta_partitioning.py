@@ -1,13 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from datetime import date
 from decimal import Decimal
+from urllib.parse import unquote
 
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 from pandas.testing import assert_frame_equal
+from pyspark.errors import PySparkException
 from pyspark.sql.functions import lit
-from pyspark.sql.types import Row
+from pyspark.sql.types import IntegerType, Row, StringType, StructField, StructType
+
+from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
+from pysail.tests._dev.spark.delta.utils import _active_files, _effective, _settings, _table_name, _tree
 
 
 @pytest.fixture(scope="module")
@@ -250,3 +257,311 @@ def test_delta_negative_decimal_partition_values(spark, tmp_path):
     assert rows() == expected
     spark.sql(f"UPDATE delta.`{path}` SET v = v + 100 WHERE id IN (1, 2)").collect()  # noqa: S608
     assert rows() == [(id_, v + 100 if id_ in {1, 2} else v, p) for id_, v, p in expected]
+
+
+# Delta Spark 4.5 derives the internal writePartitionColumns option from table state.
+@pytest.mark.parametrize(
+    ("option", "properties", "materialized", "feature"),
+    [
+        pytest.param("false", {}, True, False, id="default"),
+        pytest.param("true", {"delta.writePartitionColumnsToParquet": "false"}, False, False, id="opt-out"),
+        pytest.param("invalid", {"delta.writePartitionColumnsToParquet": "true"}, True, False, id="opt-in"),
+        pytest.param(
+            "false",
+            {"delta.writePartitionColumnsToParquet": "false", "delta.feature.materializePartitionColumns": "supported"},
+            True,
+            True,
+            id="writer-feature",
+        ),
+    ],
+)
+def test_partition_columns_in_parquet(spark, tmp_path, option, properties, materialized, feature):
+    path = tmp_path / "partitions"
+    frame = spark.createDataFrame([("a", 1, 2), ("", 2, 3), (None, 3, 4)], "p STRING, id INT, k INT")
+    frame.write.format("delta").option("writePartitionColumns", option).options(**properties).partitionBy(
+        "k", "p"
+    ).save(str(path))
+    metadata = _effective(path, "metaData")
+    assert metadata["partitionColumns"] == ["k", "p"]
+    assert metadata["configuration"] == {
+        key: value for key, value in properties.items() if not key.startswith("delta.feature.")
+    }
+    protocol = _effective(path, "protocol")
+    if feature:
+        assert set(protocol.pop("writerFeatures")) == {"appendOnly", "invariants", "materializePartitionColumns"}
+    assert protocol == {"minReaderVersion": 1, "minWriterVersion": 7 if feature else 2}
+    expected = [("a", 1, 2), (None, 2, 3), (None, 3, 4)]
+    files = _active_files(path)
+    assert {path / unquote(add.path) for add in files} == set(path.glob("k=*/p=*/*.parquet"))
+    observed = []
+    for add in files:
+        file = path / unquote(add.path)
+        assert file.stat().st_size == add.size
+        table = pq.ParquetFile(file).read()
+        assert table.column_names == (["id", "k", "p"] if materialized else ["id"])
+        (row,) = table.to_pylist()
+        value = row["id"]
+        p, _, k = expected[value - 1]
+        observed.append(value)
+        assert add.partitionValues == {"k": str(k), "p": p}
+        if materialized:
+            assert row == {"id": value, "k": k, "p": p}
+        assert json.loads(add.stats) == {
+            "numRecords": 1,
+            "minValues": {"id": value},
+            "maxValues": {"id": value},
+            "nullCount": {"id": 0},
+        }
+    assert sorted(observed) == [1, 2, 3]
+    reopened = spark.read.format("delta").load(str(path))
+    assert reopened.schema == frame.schema
+    assert reopened.orderBy("id").collect() == expected
+
+
+# Delta Spark MaterializePartitionColumnsFeatureSuite, writer-only upgrade of an existing table.
+def test_partition_materialization_upgrade_and_rewrite(spark, semantic_table):
+    name, path = semantic_table
+    spark.sql(
+        f"ALTER TABLE {name} SET TBLPROPERTIES "
+        "('DELTA.WRITEPARTITIONCOLUMNSTOPARQUET'='false', 'delta.enableMaterializePartitionColumnsFeature'='false')"
+    ).collect()
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # noqa: S608
+    assert _effective(path, "protocol") == {"minReaderVersion": 1, "minWriterVersion": 2}
+    (old,) = _active_files(path)
+    old_file = path / unquote(old.path)
+    before = old_file.read_bytes()
+    assert pq.ParquetFile(old_file).read().to_pydict() == {"id": [1]}
+
+    for value, enabled in [(2, "true"), (3, "false")]:
+        spark.sql(
+            f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.enableMaterializePartitionColumnsFeature'='{enabled}')"
+        ).collect()
+        protocol = _effective(path, "protocol")
+        assert set(protocol.pop("writerFeatures")) == {"appendOnly", "invariants", "materializePartitionColumns"}
+        assert protocol == {"minReaderVersion": 1, "minWriterVersion": 7}
+        spark.sql(f"INSERT INTO {name} VALUES ({value}, 'a')").collect()  # noqa: S608
+
+    assert old_file.read_bytes() == before
+    assert old in _active_files(path)
+    new = [pq.ParquetFile(path / unquote(add.path)).read().to_pylist() for add in _active_files(path) if add != old]
+    assert sorted(new, key=lambda rows: rows[0]["id"]) == [[{"id": 2, "part": "a"}], [{"id": 3, "part": "a"}]]
+    expected = [(1, "a"), (2, "a"), (3, "a")]
+    for replay in ("false", "true"):
+        frame = spark.read.format("delta").option("metadataAsDataRead", replay).load(str(path))
+        assert frame.where("part = 'a'").orderBy("id").collect() == expected
+    spark.sql(f"OPTIMIZE {name}").collect()
+    (rewritten,) = _active_files(path)
+    assert sorted(pq.ParquetFile(path / unquote(rewritten.path)).read().to_pylist(), key=lambda row: row["id"]) == [
+        {"id": value, "part": part} for value, part in expected
+    ]
+    assert spark.table(name).orderBy("id").collect() == expected
+
+
+def test_partition_values_from_log_override_parquet(spark, tmp_path):
+    path = tmp_path / "partition_constants"
+    frame = spark.createDataFrame([(1, "physical")], "id INT, part STRING")
+    frame.write.format("delta").option("delta.writeChecksumFile.enabled", "false").partitionBy("part").save(str(path))
+    # Simulate an external writer with stale partition data in the file.
+    commit = path / "_delta_log" / "00000000000000000000.json"
+    actions = [json.loads(line) for line in commit.read_text().splitlines()]
+    (add,) = [action["add"] for action in actions if "add" in action]
+    assert pq.ParquetFile(path / unquote(add["path"])).read().to_pydict() == {"id": [1], "part": ["physical"]}
+    add["partitionValues"]["part"] = None
+    commit.write_text("".join(json.dumps(action) + "\n" for action in actions))
+
+    for replay in ("false", "true"):
+        reopened = spark.read.format("delta").option("metadataAsDataRead", replay).load(str(path))
+        assert reopened.where("part IS NULL").collect() == [(1, None)]
+
+
+@pytest.mark.parametrize("feature", [False, True])
+def test_binary_partition_values_match_log_and_parquet(spark, tmp_path, feature):
+    path = tmp_path / "binary_partitions"
+    source = [(1, b"ab"), (2, b"\x01\x02"), (3, "café".encode()), (4, rb"\u0061"), (5, b"")]
+    schema = "id INT, part BINARY"
+    writer = spark.createDataFrame(source, schema).write.format("delta").partitionBy("part")
+    writer.option("delta.writePartitionColumnsToParquet", "false").option(
+        "delta.enableMaterializePartitionColumnsFeature", feature
+    ).save(str(path))
+
+    expected = [(i, part or None) for i, part in source]
+    files = _active_files(path)
+    for add in files:
+        (row,) = pq.ParquetFile(path / unquote(add.path)).read().to_pylist()
+        part = expected[row["id"] - 1][1]
+        assert ("part" in row) == feature
+        if feature:
+            assert row["part"] == part
+        assert add.partitionValues == {"part": part.decode() if part is not None else None}
+    assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == expected
+
+    # A lossy UTF-8 replacement would make the log disagree with the Parquet bytes.
+    before = _tree(path)
+    invalid = spark.createDataFrame([(6, b"\xff")], schema)
+    with pytest.raises(PySparkException, match="UTF-8"):
+        invalid.write.format("delta").mode("append").save(str(path))
+    assert _tree(path) == before
+
+
+@pytest.mark.parametrize(
+    "properties",
+    [
+        pytest.param({}, id="default"),
+        pytest.param({"delta.writePartitionColumnsToParquet": "false"}, id="opt-out"),
+        pytest.param({"delta.enableMaterializePartitionColumnsFeature": "true"}, id="writer-feature"),
+    ],
+)
+def test_materialization_requires_a_non_partition_column(spark, tmp_path, properties):
+    path = tmp_path / "all_partitions"
+    frame = spark.createDataFrame([(1, "a")], "id INT, part STRING")
+    with pytest.raises(PySparkException, match="Cannot use all columns for partition columns"):
+        frame.write.format("delta").options(**properties).partitionBy("part", "id").save(str(path))
+    assert _tree(path) == {}
+
+
+@pytest.mark.parametrize(
+    ("schema", "row", "error"),
+    [
+        ("p INT", (1,), "DELTA_NON_PARTITION_COLUMN_ABSENT"),
+        ("id INT, p ARRAY<INT>", (1, [2]), "INVALID_PARTITION_COLUMN_DATA_TYPE"),
+    ],
+)
+def test_append_inherits_invalid_partitions(spark, tmp_path, schema, row, error):
+    path = tmp_path / "invalid_partitions"
+    # Existing tables can supply partition columns without a new partition declaration.
+    spark.sql(
+        f"CREATE TABLE delta.`{path}` ({schema}) USING DELTA TBLPROPERTIES ('delta.writeChecksumFile.enabled'='false')"
+    ).collect()
+    commit = path / "_delta_log" / "00000000000000000000.json"
+    actions = [json.loads(line) for line in commit.read_text().splitlines()]
+    metadata = next(action["metaData"] for action in actions if "metaData" in action)
+    metadata["partitionColumns"] = ["p"]
+    commit.write_text("".join(json.dumps(action) + "\n" for action in actions))
+
+    before = _tree(path)
+    with pytest.raises(PySparkException, match=error):
+        spark.createDataFrame([row], schema).write.format("delta").mode("append").save(str(path))
+    assert _tree(path) == before
+
+
+@pytest.mark.parametrize("data_type", ["STRUCT<a: INT>", "ARRAY<INT>", "MAP<INT, INT>"])
+def test_materialized_partition_requires_a_primitive_type(spark, tmp_path, data_type):
+    path = tmp_path / "nested_partition"
+    with pytest.raises(PySparkException, match="INVALID_PARTITION_COLUMN_DATA_TYPE"):
+        spark.sql(
+            f"CREATE TABLE delta.`{path}` (id INT, p {data_type}) USING DELTA PARTITIONED BY (p) "
+            "TBLPROPERTIES ('delta.enableMaterializePartitionColumnsFeature'='true')"
+        ).collect()
+    assert _tree(path) == {}
+
+
+@pytest.mark.parametrize("feature", ["false", "true"])
+@pytest.mark.parametrize(("data_type", "value"), [("BINARY", b"a"), ("STRING", "a")])
+def test_empty_partition_respects_not_null(spark, tmp_path, feature, data_type, value):
+    path = tmp_path / "required_partition"
+    table = f"delta.`{path}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, p {data_type} NOT NULL) USING DELTA PARTITIONED BY (p) "
+        "TBLPROPERTIES ('delta.columnMapping.mode'='name', 'delta.writePartitionColumnsToParquet'='false', "
+        f"'delta.enableMaterializePartitionColumnsFeature'='{feature}')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, CAST('a' AS {data_type}))").collect()  # noqa: S608
+    before = _tree(path)
+    with pytest.raises(PySparkException, match=r"DELTA_NOT_NULL_CONSTRAINT_VIOLATED.*column: p"):
+        spark.sql(f"INSERT INTO {table} VALUES (2, CAST('' AS {data_type}))").collect()  # noqa: S608
+    assert _tree(path) == before
+    assert spark.read.format("delta").load(str(path)).collect() == [(1, value)]
+
+
+def test_show_delta_partitions(spark, tmp_path):
+    # Delta 4.5.0 ShowDeltaPartitionsSuite returns typed, distinct logical columns.
+    name = _table_name("show_partitions")
+    path = tmp_path / "mapped"
+    by_path = f"delta.`{escape_sql_identifier(str(path))}`"
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id INT, p INT, k STRING) USING delta PARTITIONED BY (p, k) "
+            f"LOCATION '{escape_sql_string_literal(str(path))}' TBLPROPERTIES ('delta.columnMapping.mode'='name')"
+        ).collect()
+        show = f"SHOW PARTITIONS {name}"
+        empty = spark.sql(show)
+        assert empty.schema == StructType([StructField("p", IntegerType()), StructField("k", StringType())])
+        assert empty.collect() == []
+        spark.sql(f"INSERT INTO {name} VALUES (1,1,'a/b'),(2,2,NULL)").collect()  # noqa: S608
+        spark.sql(f"INSERT INTO {name} VALUES (3,1,'a/b'),(4,1,'x')").collect()  # noqa: S608
+        assert spark.sql(show).orderBy("p", "k").collect() == [Row(1, "a/b"), Row(1, "x"), Row(2, None)]
+        assert spark.sql(f"{show} PARTITION (k=NULL)").collect() == [Row(2, None)]
+        assert spark.sql(f"{show} PARTITION (k='x', p=1)").collect() == [Row(1, "x")]
+        assert spark.sql(f"{show} PARTITION (p=3)").collect() == []
+        for column in ("id", "P"):
+            with pytest.raises(Exception, match="DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_COLUMN"):
+                spark.sql(f"{show} PARTITION ({column}=1)").collect()
+        spark.sql(f"DELETE FROM {name} WHERE p=2").collect()  # noqa: S608
+        assert spark.sql(f"SHOW PARTITIONS {by_path} PARTITION (p=1)").orderBy("k").collect() == [
+            Row(1, "a/b"),
+            Row(1, "x"),
+        ]
+        assert spark.sql(show).count() == 2
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_show_delta_partitions_requires_partitioning(spark, tmp_path):
+    path = tmp_path / "plain"
+    spark.range(1).write.format("delta").save(str(path))
+    with pytest.raises(Exception, match="DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_TABLE"):
+        spark.sql(f"SHOW PARTITIONS delta.`{escape_sql_identifier(str(path))}`").collect()
+
+
+def test_show_delta_partitions_preserves_declared_types(spark, tmp_path):
+    path = tmp_path / "typed"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, dt DATE, ts TIMESTAMP, n DECIMAL(10,2)) USING delta PARTITIONED BY (dt, ts, n)"
+    ).collect()
+    spark.sql(
+        f"INSERT INTO {table} VALUES (1, DATE '2024-01-02', TIMESTAMP '2024-01-02 03:04:05', 23.45)"  # noqa: S608
+    ).collect()
+    result = spark.sql(f"SHOW PARTITIONS {table} PARTITION (dt='2024-01-02', n=23.45)")
+    assert result.schema.simpleString() == "struct<dt:date,ts:timestamp,n:decimal(10,2)>"
+    assert all(field.nullable for field in result.schema)
+    assert result.selectExpr("dt", "unix_micros(ts)", "n").collect() == [
+        Row(date(2024, 1, 2), 1704164645000000, Decimal("23.45"))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("ansi", "spec", "expected"),
+    [
+        ("true", "m=3.141", []),
+        ("true", "n='2147483648'", []),
+        ("false", "n='invalid'", [Row(None, None)]),
+        ("false", "n='1.2'", [Row(1, Decimal("3.14"))]),
+    ],
+)
+def test_show_delta_partitions_comparison_casts(spark, tmp_path, ansi, spec, expected):
+    path = tmp_path / "comparisons"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(f"CREATE TABLE {table} (id INT, n INT, m DECIMAL(6,2)) USING delta PARTITIONED BY (n, m)").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1,1,3.14),(2,NULL,NULL)").collect()  # noqa: S608
+    with _settings(spark, **{"spark.sql.ansi.enabled": ansi}):
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION ({spec})").collect() == expected
+
+
+@pytest.mark.parametrize("ansi", ["true", "false"])
+def test_show_delta_partitions_binary_hive_default_literal(spark, tmp_path, ansi):
+    path = tmp_path / "binary_default_marker"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    marker = "__HIVE_DEFAULT_PARTITION__"
+    spark.sql(f"CREATE TABLE {table} (id INT, b BINARY) USING delta PARTITIONED BY (b)").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, CAST('abc' AS BINARY)), (2, NULL)").collect()  # noqa: S608
+    with _settings(spark, **{"spark.sql.ansi.enabled": ansi}):
+        # The quoted Hive marker is literal binary data, not a null marker.
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (b='{marker}')").collect() == []
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (b=NULL)").collect() == [Row(None)]
+    spark.sql(f"INSERT INTO {table} VALUES (3, CAST('{marker}' AS BINARY))").collect()  # noqa: S608
+    with _settings(spark, **{"spark.sql.ansi.enabled": ansi}):
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (b='{marker}')").collect() == [
+            Row(bytearray(marker.encode("utf-8")))
+        ]
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (b=NULL)").collect() == [Row(None)]

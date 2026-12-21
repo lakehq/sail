@@ -12,6 +12,9 @@ import pyspark.sql.functions as F  # noqa: N812
 import pytest
 from pyspark.sql.types import Row
 
+from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
+from pysail.tests._dev.spark.delta.utils import _active_files, _effective, _settings, _table_name, _tree
+
 
 def test_delta_write_option_write_batch_size(spark, tmp_path):
     """Test Delta Lake write with write_batch_size option"""
@@ -546,3 +549,719 @@ def test_delta_save_as_table_overwrite_preserves_table_definition_and_partition_
         spark.conf.set("spark.sql.sources.partitionOverwriteMode", old_mode)
         for name in (tbl, unpart_tbl):
             spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def _inspect_active_parquet_files(path):
+    results = []
+    for add in _active_files(path):
+        file = path / unquote(add.path)
+        assert file.stat().st_size == add.size
+        pf = pq.ParquetFile(file)
+        stats = json.loads(add.stats)
+        assert pf.metadata.num_rows == stats["numRecords"]
+        codecs = {
+            pf.metadata.row_group(rg).column(col).compression
+            for rg in range(pf.num_row_groups)
+            for col in range(pf.metadata.row_group(rg).num_columns)
+        }
+        results.append((add.path, pf.metadata.num_rows, codecs, stats, add.partitionValues))
+    return results
+
+
+def test_delta_compression_write_options(spark, tmp_path):
+    # Default compression without options or session config is snappy.
+    default_path = tmp_path / "default"
+    spark.range(10).coalesce(1).write.format("delta").save(str(default_path))
+    assert _effective(default_path, "metaData")["configuration"] == {}
+    ((rel_path, rows, codecs, _, _),) = _inspect_active_parquet_files(default_path)
+    assert rel_path.endswith("-c000.snappy.parquet")
+    assert rows == 10
+    assert codecs == {"SNAPPY"}
+
+    # All supported Spark/Parquet compression codecs and case-insensitive aliases.
+    for codec_opt, expected_codec, expected_suffix in [
+        ("uncompressed", "UNCOMPRESSED", "-c000.parquet"),
+        ("none", "UNCOMPRESSED", "-c000.parquet"),
+        ("NONE", "UNCOMPRESSED", "-c000.parquet"),
+        ("snappy", "SNAPPY", "-c000.snappy.parquet"),
+        ("gzip", "GZIP", "-c000.gz.parquet"),
+        ("brotli", "BROTLI", "-c000.br.parquet"),
+        ("lz4", "LZ4", "-c000.lz4raw.parquet"),
+        ("lz4_raw", "LZ4", "-c000.lz4raw.parquet"),
+        ("zstd", "ZSTD", "-c000.zstd.parquet"),
+        ("ZSTD", "ZSTD", "-c000.zstd.parquet"),
+    ]:
+        path = tmp_path / f"codec_{codec_opt}"
+        (
+            spark.range(10)
+            .selectExpr("id", "concat('val_', cast(id as string)) AS s")
+            .coalesce(1)
+            .write.format("delta")
+            .option("compression", codec_opt)
+            .save(str(path))
+        )
+        assert _effective(path, "metaData")["configuration"] == {}
+        ((rel_path, rows, codecs, _, _),) = _inspect_active_parquet_files(path)
+        assert rel_path.endswith(expected_suffix), (codec_opt, rel_path)
+        assert rows == 10
+        assert codecs == {expected_codec}, (codec_opt, codecs)
+        read_back = spark.read.format("delta").load(str(path)).orderBy("id").collect()
+        assert [(r.id, r.s) for r in read_back] == [(i, f"val_{i}") for i in range(10)]
+
+    # Case-insensitive key and same-key overwrite; parquet.compression is ignored by Delta.
+    case_path = tmp_path / "case_key"
+    spark.range(6).coalesce(1).write.format("delta").option("COMPRESSION", "zstd").save(str(case_path))
+    ((rel_path, _, codecs, _, _),) = _inspect_active_parquet_files(case_path)
+    assert rel_path.endswith("-c000.zstd.parquet")
+    assert codecs == {"ZSTD"}
+
+    override_path = tmp_path / "same_key_override"
+    (
+        spark.range(6)
+        .coalesce(1)
+        .write.format("delta")
+        .option("compression", "gzip")
+        .option("compression", "zstd")
+        .save(str(override_path))
+    )
+    ((rel_path, _, codecs, _, _),) = _inspect_active_parquet_files(override_path)
+    assert rel_path.endswith("-c000.zstd.parquet")
+    assert codecs == {"ZSTD"}
+
+    ignored_path = tmp_path / "ignored_parquet_compression"
+    spark.range(6).coalesce(1).write.format("delta").option("parquet.compression", "zstd").save(str(ignored_path))
+    ((rel_path, _, codecs, _, _),) = _inspect_active_parquet_files(ignored_path)
+    assert rel_path.endswith("-c000.snappy.parquet")
+    assert codecs == {"SNAPPY"}
+
+
+def test_delta_lz4_large_pages(spark, tmp_path):
+    # One value already exceeds Hadoop's default 256 KiB LZ4 decompression buffer.
+    path = tmp_path / "large_lz4"
+    payload = bytes(range(256)) * 1200
+    rows = [(i, payload) for i in range(3)]
+    with _settings(spark, **{"spark.sql.parquet.compression.codec": "lz4"}):
+        (
+            spark.createDataFrame(rows, "id long, payload binary")
+            .coalesce(1)
+            .write.format("delta")
+            .option("maxRecordsPerFile", 2)
+            .save(str(path))
+        )
+
+    files = _inspect_active_parquet_files(path)
+    assert sorted(count for _, count, _, _, _ in files) == [1, 2]
+    assert all(codecs == {"LZ4"} and name.endswith(".lz4raw.parquet") for name, _, codecs, _, _ in files)
+    assert sorted((r.id, r.payload) for r in spark.read.format("delta").load(str(path)).collect()) == rows
+
+
+@pytest.mark.parametrize("bad_codec", ["", "???", "invalid_codec", "lz4raw", "lzo", "zstd(3)"])
+def test_delta_compression_invalid_options_are_atomic(spark, tmp_path, bad_codec):
+    new_path = tmp_path / "new_table"
+    for row_count in (5, 0):
+        with pytest.raises(Exception, match=r"(?i)compression|invalid option"):
+            spark.range(row_count).write.format("delta").option("compression", bad_codec).save(str(new_path))
+        assert not _tree(new_path)
+
+    existing_path = tmp_path / "existing_table"
+    spark.range(3).coalesce(1).write.format("delta").save(str(existing_path))
+    before = _tree(existing_path)
+    with pytest.raises(Exception, match=r"(?i)compression|invalid option"):
+        spark.range(3, 6).write.format("delta").mode("append").option("compression", bad_codec).save(str(existing_path))
+    assert _tree(existing_path) == before
+
+
+def test_delta_max_records_per_file_write_options(spark, tmp_path):
+    # Exact multiple: 100 rows / 5 = 20 files of 5 rows each.
+    exact_path = tmp_path / "exact"
+    spark.range(100).coalesce(1).write.format("delta").option("maxRecordsPerFile", 5).save(str(exact_path))
+    assert _effective(exact_path, "metaData")["configuration"] == {}
+    info = _inspect_active_parquet_files(exact_path)
+    assert len(info) == 20
+    assert [rows for _, rows, _, _, _ in info] == [5] * 20
+    assert [r.id for r in spark.read.format("delta").load(str(exact_path)).orderBy("id").collect()] == list(range(100))
+
+    # Remainder and single-row cap.
+    rem_path = tmp_path / "remainder"
+    spark.range(12).coalesce(1).write.format("delta").option("maxRecordsPerFile", "5").save(str(rem_path))
+    rem_info = _inspect_active_parquet_files(rem_path)
+    assert sorted(rows for _, rows, _, _, _ in rem_info) == [2, 5, 5]
+    # Verify per-file min/max statistics match exact ranges.
+    ranges = sorted((stats["minValues"]["id"], stats["maxValues"]["id"], rows) for _, rows, _, stats, _ in rem_info)
+    assert ranges == [(0, 4, 5), (5, 9, 5), (10, 11, 2)]
+
+    one_path = tmp_path / "one_row"
+    spark.range(5).coalesce(1).write.format("delta").option("MAXRECORDSPERFILE", "1").save(str(one_path))
+    assert [rows for _, rows, _, _, _ in _inspect_active_parquet_files(one_path)] == [1] * 5
+
+    # Snake-case alias and zero/negative disabling the limit.
+    snake_path = tmp_path / "snake"
+    spark.range(7).coalesce(1).write.format("delta").option("max_records_per_file", "3").save(str(snake_path))
+    assert sorted(rows for _, rows, _, _, _ in _inspect_active_parquet_files(snake_path)) == [1, 3, 3]
+
+    for unlimited in ("0", "-1", "-100"):
+        unlimited_path = tmp_path / f"unlimited_{unlimited}"
+        spark.range(12).coalesce(1).write.format("delta").option("maxRecordsPerFile", unlimited).save(
+            str(unlimited_path)
+        )
+        assert [rows for _, rows, _, _, _ in _inspect_active_parquet_files(unlimited_path)] == [12]
+
+    # Multi-partition input (exercises multiple concurrent tasks in local and local-cluster).
+    multi_path = tmp_path / "multi_partition"
+    (
+        spark.range(40)
+        .repartition(4)
+        .write.format("delta")
+        .option("compression", "zstd")
+        .option("maxRecordsPerFile", "3")
+        .save(str(multi_path))
+    )
+    multi_info = _inspect_active_parquet_files(multi_path)
+    assert len(multi_info) >= 14
+    assert all(1 <= rows <= 3 and codecs == {"ZSTD"} for _, rows, codecs, _, _ in multi_info)
+    assert sum(rows for _, rows, _, _, _ in multi_info) == 40
+    assert [r.id for r in spark.read.format("delta").load(str(multi_path)).orderBy("id").collect()] == list(range(40))
+
+    # Partitioned table enforces maxRecordsPerFile independently per partition.
+    part_path = tmp_path / "partitioned"
+    (
+        spark.range(14)
+        .coalesce(1)
+        .selectExpr("id", "cast(id % 2 as string) AS p")
+        .write.format("delta")
+        .partitionBy("p")
+        .option("maxRecordsPerFile", "3")
+        .save(str(part_path))
+    )
+    part_info = _inspect_active_parquet_files(part_path)
+    by_part: dict[str, list[int]] = {}
+    for _, rows, _, _, part_values in part_info:
+        by_part.setdefault(part_values["p"], []).append(rows)
+    assert sorted(by_part["0"]) == [1, 3, 3]
+    assert sorted(by_part["1"]) == [1, 3, 3]
+    assert sorted((r.id, r.p) for r in spark.read.format("delta").load(str(part_path)).collect()) == [
+        (i, str(i % 2)) for i in range(14)
+    ]
+
+    # Interaction with targetFileSize: record cap and size cap both apply.
+    combo_path = tmp_path / "target_and_max"
+    (
+        spark.range(200)
+        .selectExpr("id", "repeat('x', 100) AS payload")
+        .coalesce(1)
+        .write.format("delta")
+        .option("write_batch_size", "20")
+        .option("targetFileSize", "2048")
+        .option("maxRecordsPerFile", "25")
+        .save(str(combo_path))
+    )
+    combo_info = _inspect_active_parquet_files(combo_path)
+    assert len(combo_info) >= 8
+    assert all(1 <= rows <= 25 for _, rows, _, _, _ in combo_info)
+    assert sum(rows for _, rows, _, _, _ in combo_info) == 200
+
+    # Invalid values are rejected atomically even for empty inputs.
+    for bad in ("", "abc", "1.5"):
+        bad_path = tmp_path / f"bad_{bad or 'empty'}"
+        for row_count in (5, 0):
+            with pytest.raises(Exception, match=r"(?i)maxRecordsPerFile|max_records_per_file|invalid option"):
+                spark.range(row_count).write.format("delta").option("maxRecordsPerFile", bad).save(str(bad_path))
+            assert not _tree(bad_path)
+
+
+def test_delta_compression_and_max_records_precedence_and_dml(spark, tmp_path):
+    path = tmp_path / "precedence"
+    table = _table_name("delta_file_sizing_dml")
+
+    with _settings(
+        spark,
+        **{
+            "spark.sql.parquet.compression.codec": "zstd",
+            "spark.sql.files.maxRecordsPerFile": "3",
+        },
+    ):
+        # Session configs apply when write options are omitted.
+        session_path = tmp_path / "session_only"
+        spark.range(10).coalesce(1).write.format("delta").save(str(session_path))
+        s_info = _inspect_active_parquet_files(session_path)
+        assert sorted(rows for _, rows, _, _, _ in s_info) == [1, 3, 3, 3]
+        assert all(codecs == {"ZSTD"} for _, _, codecs, _, _ in s_info)
+
+        # Write options override session configs, including 0 and negative disabling the row cap.
+        override_zero = tmp_path / "override_zero"
+        (
+            spark.range(10)
+            .coalesce(1)
+            .write.format("delta")
+            .option("compression", "gzip")
+            .option("maxRecordsPerFile", "0")
+            .save(str(override_zero))
+        )
+        ((rel_path, rows, codecs, _, _),) = _inspect_active_parquet_files(override_zero)
+        assert rel_path.endswith("-c000.gz.parquet")
+        assert rows == 10
+        assert codecs == {"GZIP"}
+
+        override_neg = tmp_path / "override_neg"
+        spark.range(10).coalesce(1).write.format("delta").option("maxRecordsPerFile", "-1").save(str(override_neg))
+        ((rel_path, rows, codecs, _, _),) = _inspect_active_parquet_files(override_neg)
+        assert rel_path.endswith("-c000.zstd.parquet")
+        assert rows == 10
+        assert codecs == {"ZSTD"}
+
+    # Invalid session configs fail atomically when not overridden.
+    with _settings(spark, **{"spark.sql.parquet.compression.codec": "bogus"}):
+        bad_session_path = tmp_path / "bad_session_codec"
+        with pytest.raises(Exception, match=r"(?i)compression|invalid option"):
+            spark.range(3).write.format("delta").save(str(bad_session_path))
+        assert not _tree(bad_session_path)
+
+    with _settings(spark, **{"spark.sql.files.maxRecordsPerFile": "not_a_number"}):
+        bad_limit_path = tmp_path / "bad_session_limit"
+        with pytest.raises(Exception, match=r"(?i)maxRecordsPerFile|invalid option"):
+            spark.range(3).write.format("delta").save(str(bad_limit_path))
+        assert not _tree(bad_limit_path)
+
+    # SQL INSERT, INSERT OVERWRITE, UPDATE, DELETE, MERGE, replaceWhere, and OPTIMIZE.
+    location = escape_sql_string_literal(str(path))
+    spark.sql(f"CREATE TABLE {table} (id BIGINT, v STRING) USING DELTA LOCATION '{location}'").collect()
+    try:
+        with _settings(
+            spark,
+            **{
+                "spark.sql.parquet.compression.codec": "gzip",
+                "spark.sql.files.maxRecordsPerFile": "3",
+            },
+        ):
+            spark.sql(f"INSERT INTO {table} SELECT id, 'a' FROM range(10)").collect()  # noqa: S608
+            insert_info = _inspect_active_parquet_files(path)
+            assert sum(rows for _, rows, _, _, _ in insert_info) == 10
+            assert all(1 <= rows <= 3 and codecs == {"GZIP"} for _, rows, codecs, _, _ in insert_info)
+
+        # UPDATE rewrites touched rows using the active session compression & maxRecordsPerFile.
+        with _settings(
+            spark,
+            **{
+                "spark.sql.parquet.compression.codec": "zstd",
+                "spark.sql.files.maxRecordsPerFile": "2",
+            },
+        ):
+            spark.sql(f"UPDATE {table} SET v = 'b' WHERE id < 5").collect()  # noqa: S608
+            update_info = _inspect_active_parquet_files(path)
+            zstd_files = [rows for _, rows, codecs, _, _ in update_info if codecs == {"ZSTD"}]
+            assert zstd_files
+            assert all(1 <= rows <= 2 for rows in zstd_files)
+            assert spark.table(table).where("v = 'b'").count() == 5
+
+        # DELETE rewrites surviving rows using the active session settings.
+        with _settings(
+            spark,
+            **{
+                "spark.sql.parquet.compression.codec": "uncompressed",
+                "spark.sql.files.maxRecordsPerFile": "2",
+            },
+        ):
+            spark.sql(f"DELETE FROM {table} WHERE id >= 8").collect()  # noqa: S608
+            delete_info = _inspect_active_parquet_files(path)
+            assert sum(rows for _, rows, _, _, _ in delete_info) == 8
+            uncompressed_files = [rows for _, rows, codecs, _, _ in delete_info if codecs == {"UNCOMPRESSED"}]
+            assert all(1 <= rows <= 2 for rows in uncompressed_files)
+
+        # MERGE rewrites touched rows using the active session settings.
+        with _settings(
+            spark,
+            **{
+                "spark.sql.parquet.compression.codec": "lz4_raw",
+                "spark.sql.files.maxRecordsPerFile": "2",
+            },
+        ):
+            spark.sql(
+                f"MERGE INTO {table} t USING (SELECT id FROM range(2, 6)) s ON t.id = s.id "  # noqa: S608
+                f"WHEN MATCHED THEN UPDATE SET t.v = 'm'"
+            ).collect()
+            merge_info = _inspect_active_parquet_files(path)
+            lz4_files = [rows for _, rows, codecs, _, _ in merge_info if codecs == {"LZ4"}]
+            assert lz4_files
+            assert all(1 <= rows <= 2 for rows in lz4_files)
+            assert spark.table(table).where("v = 'm'").count() == 4
+
+        # OPTIMIZE compacts active files using the active session compression & maxRecordsPerFile.
+        with _settings(
+            spark,
+            **{
+                "spark.sql.parquet.compression.codec": "zstd",
+                "spark.sql.files.maxRecordsPerFile": "4",
+            },
+        ):
+            spark.sql(f"OPTIMIZE {table}").collect()
+            opt_info = _inspect_active_parquet_files(path)
+            assert sum(rows for _, rows, _, _, _ in opt_info) == 8
+            assert all(1 <= rows <= 4 and codecs == {"ZSTD"} for _, rows, codecs, _, _ in opt_info)
+
+        # Overwrite with replaceWhere respects write options.
+        (
+            spark.range(10, 17)
+            .selectExpr("id", "'rw' AS v")
+            .coalesce(1)
+            .write.format("delta")
+            .mode("overwrite")
+            .option("replaceWhere", "id >= 10")
+            .option("compression", "gzip")
+            .option("maxRecordsPerFile", "3")
+            .save(str(path))
+        )
+        rw_info = _inspect_active_parquet_files(path)
+        gz_rows = sorted(rows for _, rows, codecs, _, _ in rw_info if codecs == {"GZIP"})
+        assert gz_rows == [1, 3, 3]
+        assert spark.table(table).count() == 15
+
+        # INSERT OVERWRITE after resetting session settings reverts to default snappy & unlimited.
+        spark.sql(f"INSERT OVERWRITE {table} SELECT id, 'final' FROM range(10)").collect()  # noqa: S608
+        final_info = _inspect_active_parquet_files(path)
+        assert sum(rows for _, rows, _, _, _ in final_info) == 10
+        assert all(codecs == {"SNAPPY"} for _, _, codecs, _, _ in final_info)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}").collect()
+
+
+@pytest.mark.parametrize("ctas", [False, True])
+def test_delta_create_and_replace_options_scope(spark, tmp_path, ctas):
+    table = _table_name("delta_create_opts")
+    path = tmp_path / "table"
+    location = escape_sql_string_literal(str(path))
+    schema = "" if ctas else "(id BIGINT)"
+    query = "AS SELECT id FROM range(10)" if ctas else ""
+
+    spark.sql(
+        f"CREATE TABLE {table} {schema} USING DELTA "
+        f"OPTIONS ('compression'='zstd', 'maxRecordsPerFile'='3') "
+        f"LOCATION '{location}' {query}"
+    ).collect()
+    try:
+        assert _effective(path, "metaData")["configuration"] == {}
+        if ctas:
+            ctas_info = _inspect_active_parquet_files(path)
+            assert sum(rows for _, rows, _, _, _ in ctas_info) == 10
+            assert all(1 <= rows <= 3 and codecs == {"ZSTD"} for _, rows, codecs, _, _ in ctas_info)
+
+        # Subsequent INSERT INTO does not inherit CREATE/CTAS compression or maxRecordsPerFile.
+        spark.sql(f"INSERT INTO {table} SELECT id FROM range(10, 20)").collect()  # noqa: S608
+        after_insert = _inspect_active_parquet_files(path)
+        snappy_files = [rows for _, rows, codecs, _, _ in after_insert if codecs == {"SNAPPY"}]
+        assert sum(snappy_files) == 10
+        assert any(rows > 3 for rows in snappy_files)
+
+        # REPLACE TABLE ... OPTIONS (...) AS SELECT applies options only to the replace write.
+        spark.sql(
+            f"REPLACE TABLE {table} USING DELTA "  # noqa: S608
+            f"OPTIONS ('compression'='gzip', 'maxRecordsPerFile'='2') "
+            f"LOCATION '{location}' AS SELECT id FROM range(5)"
+        ).collect()
+        assert _effective(path, "metaData")["configuration"] == {}
+        replace_info = _inspect_active_parquet_files(path)
+        assert sum(rows for _, rows, _, _, _ in replace_info) == 5
+        assert all(1 <= rows <= 2 and codecs == {"GZIP"} for _, rows, codecs, _, _ in replace_info)
+
+        spark.sql(f"INSERT INTO {table} SELECT id FROM range(5, 10)").collect()  # noqa: S608
+        after_replace_insert = _inspect_active_parquet_files(path)
+        snappy_after = [rows for _, rows, codecs, _, _ in after_replace_insert if codecs == {"SNAPPY"}]
+        assert sum(snappy_after) == 5
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}").collect()
+
+
+def test_delta_tblproperties_and_write_to_v2_options(spark, tmp_path):
+    # Plain TBLPROPERTIES compression/maxRecordsPerFile do not affect subsequent Delta writes.
+    tbl = _table_name("delta_tblprops_ignored")
+    tbl_path = tmp_path / "tblprops"
+    spark.sql(
+        f"CREATE TABLE {tbl} (id BIGINT) USING DELTA LOCATION '{escape_sql_string_literal(str(tbl_path))}' "
+        f"TBLPROPERTIES ('compression'='zstd', 'maxRecordsPerFile'='2')"
+    ).collect()
+    try:
+        spark.range(10).coalesce(1).write.format("delta").mode("append").saveAsTable(tbl)
+        ((rel_path, rows, codecs, _, _),) = _inspect_active_parquet_files(tbl_path)
+        assert rel_path.endswith("-c000.snappy.parquet")
+        assert rows == 10
+        assert codecs == {"SNAPPY"}
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}").collect()
+
+    # DataFrameWriterV2 writeTo honors compression and maxRecordsPerFile.
+    v2_tbl = _table_name("delta_v2_opts")
+    v2_path = tmp_path / "v2"
+    try:
+        (
+            spark.range(10)
+            .coalesce(1)
+            .writeTo(v2_tbl)
+            .using("delta")
+            .option("compression", "zstd")
+            .option("maxRecordsPerFile", "4")
+            .tableProperty("location", str(v2_path))
+            .create()
+        )
+        v2_info = _inspect_active_parquet_files(v2_path)
+        assert sorted(rows for _, rows, _, _, _ in v2_info) == [2, 4, 4]
+        assert all(codecs == {"ZSTD"} for _, _, codecs, _, _ in v2_info)
+        assert [r.id for r in spark.table(v2_tbl).orderBy("id").collect()] == list(range(10))
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {v2_tbl}").collect()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compression", ["zstd", "lz4"])
+def test_delta_compression_and_max_records_spark_interop(delta_jvm_spark, spark, tmp_path, compression):
+    from pysail.testing._dev.spark.utils.jvm import classic_spark_mode
+
+    path = tmp_path / "shared_file_sizing"
+    source = "x" * (300_000 if compression == "lz4" else 4)
+    (
+        spark.range(10)
+        .selectExpr("id", "cast(id % 2 as string) AS p", f"repeat('x', {len(source)}) AS src")
+        .coalesce(1)
+        .write.format("delta")
+        .partitionBy("p")
+        .option("compression", compression)
+        .option("maxRecordsPerFile", "3")
+        .save(str(path))
+    )
+    with classic_spark_mode():
+        spark_rows = delta_jvm_spark.read.format("delta").load(str(path)).orderBy("id").collect()
+        assert [(r.id, r.p, r.src) for r in spark_rows] == [(i, str(i % 2), source) for i in range(10)]
+        (
+            delta_jvm_spark.range(10, 20)
+            .selectExpr("id", "cast(id % 2 as string) AS p", "'spark' AS src")
+            .coalesce(1)
+            .write.format("delta")
+            .mode("append")
+            .option("compression", "gzip")
+            .option("maxRecordsPerFile", "2")
+            .save(str(path))
+        )
+    sail_rows = spark.read.format("delta").load(str(path)).orderBy("id").collect()
+    expected = [(i, str(i % 2), source) for i in range(10)] + [(i, str(i % 2), "spark") for i in range(10, 20)]
+    assert [(r.id, r.p, r.src) for r in sail_rows] == expected
+
+
+@pytest.mark.parametrize(
+    ("session_conf", "error_pattern"),
+    [
+        ({"spark.sql.parquet.compression.codec": "lzo"}, r"(?i)compression|invalid option"),
+        ({"spark.sql.parquet.compression.codec": "zstd(3)"}, r"(?i)compression|invalid option"),
+        ({"spark.sql.parquet.compression.codec": "bogus"}, r"(?i)compression|invalid option"),
+        ({"spark.sql.files.maxRecordsPerFile": "not_a_number"}, r"(?i)maxRecordsPerFile|invalid option"),
+    ],
+)
+def test_delta_non_writing_paths_ignore_session_parquet_write_configs(spark, tmp_path, session_conf, error_pattern):
+    part_tbl = _table_name("delta_nonwrite_part")
+    dv_tbl = _table_name("delta_nonwrite_dv")
+    dv_cdf_tbl = _table_name("delta_nonwrite_dv_cdf")
+    cow_tbl = _table_name("delta_nonwrite_cow")
+    part_path = tmp_path / "part_tbl"
+    dv_path = tmp_path / "dv_tbl"
+    dv_cdf_path = tmp_path / "dv_cdf_tbl"
+    cow_path = tmp_path / "cow_tbl"
+
+    spark.sql(
+        f"CREATE TABLE {part_tbl} (id BIGINT, p STRING) USING DELTA "
+        f"PARTITIONED BY (p) LOCATION '{escape_sql_string_literal(str(part_path))}'"
+    ).collect()
+    spark.sql(
+        f"CREATE TABLE {dv_tbl} (id BIGINT, v STRING) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(dv_path))}' "
+        f"TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+    ).collect()
+    spark.sql(
+        f"CREATE TABLE {dv_cdf_tbl} (id BIGINT, v STRING) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(dv_cdf_path))}' "
+        f"TBLPROPERTIES ('delta.enableDeletionVectors' = 'true', 'delta.enableChangeDataFeed' = 'true')"
+    ).collect()
+    spark.sql(
+        f"CREATE TABLE {cow_tbl} (id BIGINT, v STRING) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(cow_path))}'"
+    ).collect()
+
+    try:
+        spark.sql(f"INSERT INTO {part_tbl} SELECT id, cast(id % 2 as string) FROM range(10)").collect()  # noqa: S608
+        spark.sql(f"INSERT INTO {dv_tbl} SELECT id, 'a' FROM range(10)").collect()  # noqa: S608
+        spark.sql(f"INSERT INTO {dv_cdf_tbl} SELECT id, 'a' FROM range(10)").collect()  # noqa: S608
+        spark.sql(f"INSERT INTO {cow_tbl} SELECT id, 'a' FROM range(10)").collect()  # noqa: S608
+
+        with _settings(spark, **session_conf):
+            # 1. Pure reads with metadata_as_data_read=true (SELECT *, SELECT COUNT(*), filtered read).
+            mad_df = spark.read.format("delta").option("metadata_as_data_read", "true").load(str(part_path))
+            assert mad_df.count() == 10
+            assert len(mad_df.collect()) == 10
+            assert mad_df.where("p = '0'").count() == 5
+
+            # 2. Partition-only DELETE succeeds without writing Parquet files.
+            spark.sql(f"DELETE FROM {part_tbl} WHERE p = '0'").collect()  # noqa: S608
+            assert sorted(r.id for r in spark.table(part_tbl).collect()) == [1, 3, 5, 7, 9]
+
+            # 3. TRUNCATE TABLE succeeds without writing Parquet files.
+            spark.sql(f"TRUNCATE TABLE {part_tbl}").collect()
+            assert spark.table(part_tbl).count() == 0
+
+            # 4. DV-only DELETE writes a deletion vector without writing Parquet files.
+            spark.sql(f"DELETE FROM {dv_tbl} WHERE id < 3").collect()  # noqa: S608
+            assert sorted(r.id for r in spark.table(dv_tbl).collect()) == list(range(3, 10))
+
+            # 5. Deletion-only Merge-on-Read MERGE with CDF disabled writes only deletion vectors.
+            dv_files_before = sorted(add.path for add in _active_files(dv_path))
+            spark.sql(
+                f"MERGE INTO {dv_tbl} t USING (SELECT id FROM range(3, 5)) s ON t.id = s.id "  # noqa: S608
+                f"WHEN MATCHED THEN DELETE"
+            ).collect()
+            assert sorted(r.id for r in spark.table(dv_tbl).collect()) == list(range(5, 10))
+            assert sorted(add.path for add in _active_files(dv_path)) == dv_files_before
+
+            spark.sql(
+                f"MERGE INTO {dv_tbl} t USING (SELECT id FROM range(5, 8)) s ON t.id = s.id "  # noqa: S608
+                f"WHEN NOT MATCHED BY SOURCE THEN DELETE"
+            ).collect()
+            assert sorted(r.id for r in spark.table(dv_tbl).collect()) == [5, 6, 7]
+            assert sorted(add.path for add in _active_files(dv_path)) == dv_files_before
+
+            # 6. Schema-only Delta path DDL succeeds without writing Parquet files.
+            ddl_path = tmp_path / "ddl_create_path"
+            ddl_ifne_path = tmp_path / "ddl_ifne_path"
+            ddl_like_path = tmp_path / "ddl_like_path"
+            spark.sql(
+                f"CREATE TABLE delta.`{escape_sql_identifier(str(ddl_path))}` (id BIGINT, v STRING) USING DELTA"
+            ).collect()
+            assert _active_files(ddl_path) == []
+            assert spark.read.format("delta").load(str(ddl_path)).columns == ["id", "v"]
+            assert spark.read.format("delta").load(str(ddl_path)).count() == 0
+
+            spark.sql(
+                f"CREATE TABLE IF NOT EXISTS delta.`{escape_sql_identifier(str(ddl_ifne_path))}` "
+                f"(id BIGINT, v STRING) USING DELTA"
+            ).collect()
+            spark.sql(
+                f"CREATE TABLE IF NOT EXISTS delta.`{escape_sql_identifier(str(ddl_ifne_path))}` "
+                f"(id BIGINT, v STRING) USING DELTA"
+            ).collect()
+            assert _active_files(ddl_ifne_path) == []
+            assert spark.read.format("delta").load(str(ddl_ifne_path)).columns == ["id", "v"]
+
+            spark.sql(
+                f"CREATE TABLE delta.`{escape_sql_identifier(str(ddl_like_path))}` LIKE {dv_tbl} USING DELTA"
+            ).collect()
+            assert _active_files(ddl_like_path) == []
+            assert spark.read.format("delta").load(str(ddl_like_path)).columns == ["id", "v"]
+
+            spark.sql(
+                f"REPLACE TABLE delta.`{escape_sql_identifier(str(ddl_path))}` "
+                f"(id BIGINT, v STRING, extra INT) USING DELTA"
+            ).collect()
+            assert _active_files(ddl_path) == []
+            assert spark.read.format("delta").load(str(ddl_path)).columns == ["id", "v", "extra"]
+
+            # 7. mode("ignore") on an existing table is a no-op and succeeds.
+            spark.range(3).selectExpr("id", "'ignored' AS v").write.format("delta").mode("ignore").save(str(dv_path))
+            assert sorted(r.id for r in spark.table(dv_tbl).collect()) == [5, 6, 7]
+
+            # mode("error") on an existing table fails with table-exists rather than a session write-option error.
+            with pytest.raises(Exception, match=r"(?i)already exists"):
+                spark.range(3).selectExpr("id", "'err' AS v").write.format("delta").mode("error").save(str(dv_path))
+
+            # Explicit write options override the unsupported/invalid session config individually.
+            override_path = tmp_path / "override_ok"
+            writer = spark.range(7).coalesce(1).write.format("delta")
+            if "spark.sql.parquet.compression.codec" in session_conf:
+                writer = writer.option("compression", "gzip")
+            if "spark.sql.files.maxRecordsPerFile" in session_conf:
+                writer = writer.option("maxRecordsPerFile", "3")
+            writer.save(str(override_path))
+            ov_info = _inspect_active_parquet_files(override_path)
+            assert sum(rows for _, rows, _, _, _ in ov_info) == 7
+            if "spark.sql.parquet.compression.codec" in session_conf:
+                assert all(codecs == {"GZIP"} for _, _, codecs, _, _ in ov_info)
+            if "spark.sql.files.maxRecordsPerFile" in session_conf:
+                assert sorted(rows for _, rows, _, _, _ in ov_info) == [1, 3, 3]
+
+            # Actual Parquet writes (including 0-row DataFrame writes, 0-row CTAS, mode("ignore") on a
+            # non-existent path, non-partition-only CoW DELETE, CoW MERGE, MoR MERGE with INSERT/UPDATE
+            # or CDF enabled, and MoR UPDATE) fail cleanly and atomically.
+            new_path = tmp_path / "actual_write_fails"
+            with pytest.raises(Exception, match=error_pattern):
+                spark.range(3).write.format("delta").save(str(new_path))
+            assert not _tree(new_path)
+
+            empty_path = tmp_path / "empty_write_fails"
+            with pytest.raises(Exception, match=error_pattern):
+                spark.range(0).write.format("delta").save(str(empty_path))
+            assert not _tree(empty_path)
+
+            ctas_empty_path = tmp_path / "ctas_empty_fails"
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(
+                    f"CREATE TABLE delta.`{escape_sql_identifier(str(ctas_empty_path))}` "  # noqa: S608
+                    f"USING DELTA AS SELECT id FROM range(0)"
+                ).collect()
+            assert not _tree(ctas_empty_path)
+
+            ignore_new_path = tmp_path / "ignore_new_fails"
+            with pytest.raises(Exception, match=error_pattern):
+                spark.range(3).write.format("delta").mode("ignore").save(str(ignore_new_path))
+            assert not _tree(ignore_new_path)
+
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(f"DELETE FROM {cow_tbl} WHERE id < 3").collect()  # noqa: S608
+            assert spark.table(cow_tbl).count() == 10
+
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(
+                    f"MERGE INTO {cow_tbl} t USING (SELECT id FROM range(2)) s ON t.id = s.id "  # noqa: S608
+                    f"WHEN MATCHED THEN DELETE"
+                ).collect()
+            assert spark.table(cow_tbl).count() == 10
+
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(
+                    f"MERGE INTO {dv_tbl} t USING (SELECT id, 'x' AS v FROM range(5, 6)) s ON t.id = s.id "  # noqa: S608
+                    f"WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)"
+                ).collect()
+            assert sorted(r.id for r in spark.table(dv_tbl).collect()) == [5, 6, 7]
+
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(
+                    f"MERGE INTO {dv_tbl} t USING (SELECT id, 'u' AS v FROM range(5, 6)) s ON t.id = s.id "  # noqa: S608
+                    f"WHEN MATCHED THEN UPDATE SET v = s.v"
+                ).collect()
+            assert sorted((r.id, r.v) for r in spark.table(dv_tbl).collect()) == [(5, "a"), (6, "a"), (7, "a")]
+
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(
+                    f"MERGE INTO {dv_cdf_tbl} t USING (SELECT id FROM range(2)) s ON t.id = s.id "  # noqa: S608
+                    f"WHEN MATCHED THEN DELETE"
+                ).collect()
+            assert spark.table(dv_cdf_tbl).count() == 10
+
+            with pytest.raises(Exception, match=error_pattern):
+                spark.sql(f"UPDATE {dv_tbl} SET v = 'u' WHERE id = 5").collect()  # noqa: S608
+            assert sorted((r.id, r.v) for r in spark.table(dv_tbl).collect()) == [(5, "a"), (6, "a"), (7, "a")]
+
+            # Explicit invalid write options remain eagerly rejected even on no-op or schema-only DDL paths.
+            with pytest.raises(Exception, match=r"(?i)compression|invalid option"):
+                (
+                    spark.range(3)
+                    .selectExpr("id", "'x' AS v")
+                    .write.format("delta")
+                    .mode("ignore")
+                    .option("compression", "lzo")
+                    .save(str(dv_path))
+                )
+            bad_ddl_path = tmp_path / "bad_opt_ddl"
+            with pytest.raises(Exception, match=r"(?i)compression|invalid option"):
+                spark.sql(
+                    f"CREATE TABLE delta.`{escape_sql_identifier(str(bad_ddl_path))}` (id BIGINT) "
+                    f"USING DELTA OPTIONS ('compression' = 'lzo')"
+                ).collect()
+            assert not _tree(bad_ddl_path)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {part_tbl}").collect()
+        spark.sql(f"DROP TABLE IF EXISTS {dv_tbl}").collect()
+        spark.sql(f"DROP TABLE IF EXISTS {dv_cdf_tbl}").collect()
+        spark.sql(f"DROP TABLE IF EXISTS {cow_tbl}").collect()

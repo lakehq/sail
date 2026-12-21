@@ -32,7 +32,8 @@ def _dv_files(path):
     return {p for p in path.rglob("deletion_vector_*.bin") if "_delta_log" not in p.parts}
 
 
-def test_clone_with_deletion_vectors(spark, tmp_path):
+@pytest.mark.parametrize("mode", ["FULL", "LITE"])
+def test_clone_with_deletion_vectors(spark, tmp_path, mode):
     src_name = f"dv_src_{uuid.uuid4().hex}"
     dst_name = f"dv_dst_{uuid.uuid4().hex}"
     src_path = tmp_path / "dv_src"
@@ -77,7 +78,9 @@ def test_clone_with_deletion_vectors(spark, tmp_path):
 
         # Shallow clone references source DV via absolute path; VACUUM on clone must not corrupt source.
         spark.sql("SET spark.databricks.delta.retentionDurationCheck.enabled = false")
-        spark.sql(f"VACUUM {dst_name} RETAIN 0 HOURS")
+        before = _tree(src_path)
+        spark.sql(f"VACUUM {dst_name} {mode} RETAIN 0 HOURS")
+        assert _tree(src_path) == before
         assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {src_name} ORDER BY id").collect()] == [
             (1, "a"),
             (3, "c"),
@@ -1330,7 +1333,7 @@ def test_clone_refresh_skips_vacuumed_historical_files_in_cdf_footer_check(spark
         spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source}")
 
         # Remove locally written historical data files as VACUUM would.
-        local_parquet = list((tmp_path / "dest").glob("*.parquet"))
+        local_parquet = [p for p in (tmp_path / "dest").rglob("*.parquet") if "_delta_log" not in p.parts]
         assert local_parquet
         for file in local_parquet:
             file.unlink()
@@ -1500,3 +1503,34 @@ def test_clone_protocol_overrides_do_not_downgrade_existing_protocol(spark, tmp_
     assert protocol["minReaderVersion"] == 3
     assert protocol["minWriterVersion"] == 7
     assert [r.id for r in spark.table(dest).collect()] == [1]
+
+
+def test_clone_checkpoint_protection_is_local_to_destination(spark, tmp_path):
+    src = tmp_path / "source"
+    dst = tmp_path / "destination"
+    source = _identifier(src)
+    destination = _identifier(dst)
+    marker = "delta.requireCheckpointProtectionBeforeVersion"
+    props = "TBLPROPERTIES ('delta.enableDeletionVectors'='true')"
+    spark.sql(f"CREATE TABLE {source} (id INT) USING delta {props}")
+    spark.sql(f"INSERT INTO {source} VALUES (1)")
+    spark.sql(f"ALTER TABLE {source} DROP FEATURE deletionVectors")
+    source_boundary = _effective(src, "metaData")["configuration"][marker]
+    before = _tree(src)
+
+    spark.sql(f"CREATE TABLE {destination} SHALLOW CLONE {source}")
+    assert set(_commits(dst)) == {0}
+    assert "checkpointProtection" in _effective(dst, "protocol")["writerFeatures"]
+    assert marker not in _effective(dst, "metaData")["configuration"]
+    spark.sql(f"ALTER TABLE {destination} DROP FEATURE checkpointProtection TRUNCATE HISTORY")
+    assert "checkpointProtection" not in _effective(dst, "protocol").get("writerFeatures", [])
+    assert spark.sql(f"SELECT * FROM {destination}").collect() == [(1,)]
+
+    spark.sql(f"ALTER TABLE {destination} SET TBLPROPERTIES ('delta.enableDeletionVectors'='true')")
+    spark.sql(f"ALTER TABLE {destination} DROP FEATURE deletionVectors")
+    destination_boundary = _effective(dst, "metaData")["configuration"][marker]
+    assert destination_boundary != source_boundary
+    spark.sql(f"CREATE OR REPLACE TABLE {destination} SHALLOW CLONE {source}")
+    assert _effective(dst, "metaData")["configuration"][marker] == destination_boundary
+    assert spark.sql(f"SELECT * FROM {destination}").collect() == [(1,)]
+    assert _tree(src) == before

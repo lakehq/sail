@@ -157,6 +157,24 @@
         - option.metadataAsDataRead
       parser: crate::options::parsers::parse_bool
 
+- key: identifier_fields_rely
+  description: |
+    Rely on Iceberg identifier fields as a primary key constraint for query
+    optimization. Not enforced at write time. Overridden by session setting
+    spark.sql.iceberg.identifier-fields-rely.
+  default:
+    value: "false"
+    parser: crate::options::parse_lenient_bool
+  supported: true
+  rust_type: bool
+  scopes:
+    - read
+  origins:
+    - type: table_property
+      keys: [identifier-fields.rely]
+      case_sensitive: true
+      parser: crate::options::parse_lenient_bool
+
 ### Write-Only Options ###
 
 - key: snapshot_properties
@@ -883,7 +901,7 @@
       parser: crate::options::parsers::parse_u64
 
 - key: commit_manifest_target_size_bytes
-  description: Target manifest size for rewrite_manifests (not automatic write-time merging).
+  description: Target size in bytes for commit-time merging and rewrite_manifests.
   default:
     value: "8388608"
     parser: crate::options::parsers::parse_u64
@@ -897,8 +915,11 @@
       parser: crate::options::parsers::parse_u64
 
 - key: commit_manifest_min_count_to_merge
-  description: Iceberg table property controlling manifest merge threshold.
-  supported: false
+  description: Minimum count to merge the bin containing the first manifest of each content type.
+  default:
+    value: "100"
+    parser: crate::options::parsers::parse_usize
+  supported: true
   rust_type: usize
   scopes: [write]
   origins:
@@ -908,8 +929,11 @@
       parser: crate::options::parsers::parse_usize
 
 - key: commit_manifest_merge_enabled
-  description: Iceberg table property controlling manifest merge.
-  supported: false
+  description: Automatically merge compatible manifests during snapshot commits.
+  default:
+    value: "true"
+    parser: crate::options::parsers::parse_bool
+  supported: true
   rust_type: bool
   scopes: [write]
   origins:
@@ -1066,17 +1090,6 @@
       case_sensitive: true
       parser: crate::options::parsers::parse_string
 
-- key: identifier_fields_rely
-  description: Iceberg table property marking identifier fields as reliable for optimization.
-  supported: false
-  rust_type: bool
-  scopes: [read]
-  origins:
-    - type: table_property
-      keys: [identifier-fields.rely]
-      case_sensitive: true
-      parser: crate::options::parsers::parse_bool
-
 - key: write_object_storage_properties
   description: Iceberg table properties controlling object-storage write layout.
   supported: false
@@ -1159,10 +1172,36 @@
   scopes: [write]
   origins:
     - type: table_property
-      keys:
-        - write.metadata.compression-codec
-        - write.metadata.previous-versions-max
-        - write.metadata.delete-after-commit.enabled
+      keys: [write.metadata.compression-codec]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+# Retention is evaluated against the candidate table properties at commit time.
+- key: write_metadata_previous_versions_max
+  description: Number of previous metadata versions to retain in the metadata log (minimum one).
+  default:
+    value: "100"
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.metadata.previous-versions-max]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_metadata_delete_after_commit_enabled
+  description: Delete metadata files removed from the log after a successful commit.
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.metadata.delete-after-commit.enabled]
       case_sensitive: true
       parser: crate::options::parsers::parse_string
 

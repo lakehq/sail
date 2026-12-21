@@ -62,9 +62,10 @@ impl ExtensionPlanner for IcebergPhysicalPlanner {
                     "Iceberg rewrite runner requires one input"
                 );
             };
-            return Ok(Some(Arc::new(IcebergRewriteExec::try_new(
+            return Ok(Some(Arc::new(IcebergRewriteExec::try_new_with_progress(
                 input.clone(),
                 node.assignments.clone(),
+                node.group_schema.is_some(),
             )?)));
         }
 

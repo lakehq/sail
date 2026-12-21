@@ -334,6 +334,10 @@ pub enum CommandNode {
     ListCatalogs {
         pattern: Option<String>,
     },
+    ShowPartitions {
+        table: ObjectName,
+        partition: Vec<(Identifier, Option<Expr>)>,
+    },
     ShowTableProperties {
         table: ObjectName,
         property: Option<String>,
@@ -1200,6 +1204,15 @@ pub enum InsertMode {
     Replace {
         condition: Box<ExprWithSource>,
     },
+    ReplaceOn {
+        condition: Box<ExprWithSource>,
+        target_alias: Option<Identifier>,
+        by_name: bool,
+    },
+    ReplaceUsing {
+        columns: Vec<Identifier>,
+        by_name: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1472,6 +1485,9 @@ pub enum AlterTableOperation {
     AlterColumnDefault {
         name: ObjectName,
         default: Option<String>,
+    },
+    SyncIdentity {
+        name: ObjectName,
     },
     DropCheckConstraint {
         name: Identifier,

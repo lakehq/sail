@@ -263,7 +263,7 @@ data:
     numOutputBytes: 0
     numOutputFiles: 0
     numOutputRows: 0
-    numRemovedBytes: 456
+    numRemovedBytes: 720
     numRemovedFiles: 1
     numTouchedRows: 2
     rewriteTimeMs: <time_ms>

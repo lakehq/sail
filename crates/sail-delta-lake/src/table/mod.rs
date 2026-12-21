@@ -16,14 +16,14 @@ use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::prelude::SessionConfig;
 use datafusion_common::{DataFusionError, Result};
 use object_store::{ObjectMeta, ObjectStore};
-use sail_catalog::lakehouse::DeltaRatifiedCommitResponse;
+use sail_catalog::lakehouse::{DeltaRatifiedCommitResponse, ResolveLakehouseTableRequest};
 use sail_catalog::manager::CatalogManager;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaCatalogState, is_unity_table_id_key,
 };
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, LakehouseOperation, TableColumnStatus,
-    canonical_storage_key, identity_partition_fields,
+    CommitAuthority, LakehouseExecutionContext, LakehouseOperation, LakehouseTableBinding,
+    TableColumnStatus, canonical_storage_key, identity_partition_fields,
 };
 use sail_common_datafusion::datasource::LakeSnapshotPins;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -109,6 +109,29 @@ impl DeltaTable {
             self.state = None;
         }
         self.update_incremental(Some(version)).await
+    }
+
+    /// Loads the DeltaTable state for the given version authoritatively from the Delta log
+    /// without consulting `.crc` checksum fast paths.
+    pub(crate) async fn load_version_authoritative(
+        &mut self,
+        version: i64,
+    ) -> Result<(), DeltaTableError> {
+        if let Some(snapshot) = &self.state
+            && snapshot.version() == version
+            && snapshot.has_authoritative_header()
+            && snapshot.load_config().require_files == self.config.require_files
+        {
+            return Ok(());
+        }
+        let state = DeltaSnapshot::try_new_authoritative(
+            self.log_store.as_ref(),
+            self.config.clone(),
+            Some(version),
+        )
+        .await?;
+        self.state = Some(Arc::new(state));
+        Ok(())
     }
 
     /// Get the timestamp of a given version commit.
@@ -782,6 +805,49 @@ where
     })
 }
 
+pub(crate) fn check_layout_write_permission(
+    context: Option<&LakehouseExecutionContext>,
+) -> Result<()> {
+    if !context
+        .and_then(|context| context.delta.as_ref())
+        .is_some_and(|state| state.data_reorganization_allowed)
+    {
+        return datafusion_common::plan_err!(
+            "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] dataChange=false requires DATA_REORGANIZATION permission from the managing catalog"
+        );
+    }
+    Ok(())
+}
+
+/// A layout rewrite must take its maintenance grant and its write snapshot from the
+/// same catalog response. Refreshing only the commits could retain a revoked grant.
+pub(crate) async fn refresh_layout_write_context<C>(
+    ctx: &C,
+    mut context: LakehouseExecutionContext,
+) -> Result<LakehouseExecutionContext>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    let manager = ctx.extension::<CatalogManager>()?;
+    let fresh = manager
+        .resolve_lakehouse_table(
+            context.catalog_table(),
+            ResolveLakehouseTableRequest {
+                catalog_table: context.catalog_table.clone(),
+                operation: context.operation,
+                requested_format: Some(context.format.clone()),
+                options: vec![],
+            },
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    if !LakehouseTableBinding::from_execution(&fresh.execution).matches_access_context(&context) {
+        return datafusion_common::plan_err!("Delta table binding changed during layout rewrite");
+    }
+    context.delta = fresh.execution.delta;
+    Ok(context)
+}
+
 /// Returns the context of a catalog-managed table with the ratified commits that the catalog
 /// has now, for a table that the catalog resolved with its ratified commits.
 ///
@@ -1381,7 +1447,12 @@ pub(crate) async fn load_delta_read_state(
         _ => None,
     };
     let snapshot = match pinned {
-        Some(pinned) if pinned.load_config().require_files || !require_files => pinned,
+        Some(pinned)
+            if (pinned.load_config().require_files || !require_files)
+                && (metadata_only || pinned.has_authoritative_header()) =>
+        {
+            pinned
+        }
         Some(pinned) => {
             // The read loads the files of the version that the statement read, reusing the
             // pinned snapshot's catalog-managed commits without asking the catalog again.
@@ -1412,10 +1483,13 @@ pub(crate) async fn load_delta_read_state(
             snapshot
         }
         None => {
-            // Any snapshot inserted into `LakeSnapshotPins` must be loaded authoritatively
-            // from the Delta log (never via `.crc` checksum fast paths) so subsequent
-            // `reload_pinned_snapshot` calls always compare authoritative metadata/protocol.
+            // Any snapshot inserted into `LakeSnapshotPins` or used for data reads
+            // (`!metadata_only`, including `metadataAsDataRead = true` and time-travel reads)
+            // must be loaded authoritatively from the Delta log (never via `.crc` checksum
+            // fast paths) so `reload_pinned_snapshot` and `load_validated_checksum` always
+            // cross-check against authoritative protocol/metadata/domainMetadata.
             let will_pin = pin_access.insert_on_miss() && pins.is_some();
+            let authoritative = will_pin || !metadata_only;
             let timestamp_as_of = options
                 .version_as_of
                 .is_none()
@@ -1436,7 +1510,7 @@ pub(crate) async fn load_delta_read_state(
                 log_store.clone(),
                 initial_config,
                 options.version_as_of,
-                will_pin,
+                authoritative,
             )
             .await
             {
@@ -1470,8 +1544,13 @@ pub(crate) async fn load_delta_read_state(
             // The table is loaded at the version of the timestamp of the read, which is found
             // from the latest snapshot.
             if let Some(timestamp) = timestamp_as_of {
-                load_table_as_of_timestamp(&mut deltalake_table, timestamp, original_require_files)
-                    .await?;
+                load_table_as_of_timestamp(
+                    &mut deltalake_table,
+                    timestamp,
+                    original_require_files,
+                    authoritative,
+                )
+                .await?;
             }
 
             let snapshot = deltalake_table.snapshot()?.clone();
@@ -1681,6 +1760,7 @@ async fn load_table_as_of_timestamp(
     table: &mut DeltaTable,
     timestamp: &str,
     original_require_files: bool,
+    authoritative: bool,
 ) -> Result<()> {
     let datetime = parse_timestamp_as_of(timestamp)?;
     let (target_version, _) = find_commit_for_timestamp(table, datetime)
@@ -1715,7 +1795,11 @@ async fn load_table_as_of_timestamp(
     if original_require_files || trimmed {
         table.state = None;
     }
-    table.load_version(target_version).await?;
+    if authoritative {
+        table.load_version_authoritative(target_version).await?;
+    } else {
+        table.load_version(target_version).await?;
+    }
     Ok(())
 }
 
@@ -1837,7 +1921,7 @@ async fn binary_search_ict_timestamp(
     target.ok_or(DeltaError::MissingVersion)
 }
 
-fn earliest_searchable_version(
+pub(crate) fn earliest_searchable_version(
     entries: &[ObjectMeta],
     catalog: Option<&CatalogManagedCommitSet>,
     latest_version: i64,

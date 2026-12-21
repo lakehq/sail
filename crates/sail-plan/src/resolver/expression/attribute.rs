@@ -176,6 +176,9 @@ impl PlanResolver<'_> {
                 "user" | "session_user" => "current_user",
                 name => name,
             };
+            if let Some(validate) = state.config().validate_scalar_function {
+                validate(function_name)?;
+            }
             let expr = get_built_in_function(function_name)?(ScalarFunctionInput {
                 arguments: vec![],
                 function_context: FunctionContextInput {
@@ -600,7 +603,7 @@ impl PlanResolver<'_> {
         Ok(None)
     }
 
-    pub(super) fn resolve_potentially_nested_field<T: AsRef<str>>(
+    pub(in crate::resolver) fn resolve_potentially_nested_field<T: AsRef<str>>(
         &self,
         expr: expr::Expr,
         data_type: &DataType,

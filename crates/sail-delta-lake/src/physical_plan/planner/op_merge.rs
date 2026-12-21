@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use datafusion::arrow::compute::SortOptions;
-use datafusion::common::{DataFusionError, Result, ScalarValue, internal_err};
-use datafusion::logical_expr::Operator;
+use datafusion::common::{DataFusionError, Result, ScalarValue, ToDFSchema, internal_err};
+use datafusion::logical_expr::{Expr, Operator, col, lit, when};
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
@@ -19,7 +19,8 @@ use datafusion_common::{JoinType, NullEquality};
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{BinaryExpr, Column, IsNullExpr, Literal};
 use sail_common_datafusion::datasource::{
-    OPERATION_COLUMN, PhysicalSinkMode, RowLevelCommand, RowLevelOperationType, RowLevelTarget,
+    MERGE_ROW_INDEX_COLUMN, OPERATION_COLUMN, PhysicalSinkMode, RowLevelCommand,
+    RowLevelOperationType, RowLevelTarget,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
 
@@ -41,6 +42,8 @@ use crate::spec::DeltaOperation;
 pub struct RowLevelWriteInfo {
     pub command: RowLevelCommand,
     pub target: RowLevelTarget,
+    /// Logical aliases selected by the target scan, including any schema evolution.
+    pub row_tracking_columns: Option<(String, String)>,
     /// Condition for DELETE/UPDATE. `None` for MERGE.
     pub condition: Option<ExprWithSource>,
     /// Pre-expanded physical plan carrying row intent for MERGE and UPDATE.
@@ -53,18 +56,12 @@ pub struct RowLevelWriteInfo {
     pub deletion_vector_plan: Option<Arc<dyn ExecutionPlan>>,
     /// How rows in `deletion_vector_plan` map to UPDATE and DELETE invalidations.
     pub deletion_vector_operation_mode: Option<DeletionVectorRowOperationMode>,
+    /// Whether a MERGE statement includes any `WHEN NOT MATCHED ... THEN INSERT` clauses.
+    pub has_insert_actions: bool,
     pub with_schema_evolution: bool,
     /// Commit operation metadata.
     pub operation: Option<DeltaOperation>,
 }
-
-/// Internal metadata columns stripped before passing rows to DeltaWriterExec.
-///
-/// Operation/metric columns are intentionally preserved for DeltaWriterExec so it
-/// can populate MERGE operationMetrics before dropping them from Parquet output.
-/// TODO: Share this internal-column boundary with future row-level writers so
-/// each sink can consume row intent before stripping Sail metadata.
-const INTERNAL_ROW_LEVEL_COLUMNS: &[&str] = &[PATH_COLUMN];
 
 /// Entry point for MERGE execution. Expects the logical MERGE to be fully
 /// expanded during Delta logical MERGE planning and passed down as pre-expanded plans.
@@ -116,7 +113,7 @@ pub(crate) async fn build_row_level_rewrite_plan(
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let partition_columns = snapshot_state.metadata().partition_columns().clone();
 
-    let mut options = DeltaWriterExecOptions::from(ctx.options().clone());
+    let mut options = DeltaWriterExecOptions::try_from(ctx.options().clone())?;
     if row_level_info.with_schema_evolution {
         options.merge_schema = true;
     }
@@ -157,7 +154,12 @@ pub(crate) async fn build_row_level_rewrite_plan(
 
     // DeltaWriterExec consumes operation/metric columns for MERGE metrics. Drop only
     // metadata already used for targeted rewrite before handing rows to the writer.
-    let writer_input: Arc<dyn ExecutionPlan> = strip_internal_columns(writer_input)?;
+    let writer_input: Arc<dyn ExecutionPlan> = prepare_row_level_writer_rows(
+        ctx,
+        row_level_info.row_tracking_columns,
+        writer_input,
+        &mut options,
+    )?;
     let writer_input = prepare_delta_writer_input(writer_input, &partition_columns, None)?;
 
     // Build the remove source from the touched files, if any.
@@ -252,7 +254,13 @@ pub async fn build_merge_plan_mor(
         expanded
     };
 
-    assemble_row_level_mor_plan(ctx, merge_info, writer_input).await
+    let writes_parquet = merge_info.has_insert_actions
+        || has_update_actions
+        || merge_info.change_data_plan.is_some()
+        || merge_info.change_data_preimage.is_some()
+        || merge_info.deletion_vector_plan.is_none();
+
+    assemble_row_level_mor_plan(ctx, merge_info, writer_input, writes_parquet).await
 }
 
 /// Assemble a row-level Merge-on-Read commit from changed data rows and row-index deletes.
@@ -260,6 +268,7 @@ pub(crate) async fn assemble_row_level_mor_plan(
     ctx: &PlannerContext<'_>,
     row_level_info: RowLevelWriteInfo,
     writer_input: Arc<dyn ExecutionPlan>,
+    writes_parquet: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let table = ctx.open_table().await?;
     let snapshot_state = table
@@ -280,7 +289,11 @@ pub(crate) async fn assemble_row_level_mor_plan(
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let partition_columns = snapshot_state.metadata().partition_columns().clone();
 
-    let mut options = DeltaWriterExecOptions::from(ctx.options().clone());
+    let mut options = if writes_parquet {
+        DeltaWriterExecOptions::try_from(ctx.options().clone())?
+    } else {
+        DeltaWriterExecOptions::for_metadata_only(ctx.options().clone())
+    };
     if row_level_info.with_schema_evolution {
         options.merge_schema = true;
     }
@@ -295,7 +308,12 @@ pub(crate) async fn assemble_row_level_mor_plan(
     let deletion_vector_plan = row_level_info.deletion_vector_plan.clone();
     let deletion_vector_operation_mode = row_level_info.deletion_vector_operation_mode;
     let touched_file_plan = row_level_info.touched_file_plan.clone();
-    let writer_input = strip_internal_columns(writer_input)?;
+    let writer_input = prepare_row_level_writer_rows(
+        ctx,
+        row_level_info.row_tracking_columns,
+        writer_input,
+        &mut options,
+    )?;
     let writer_input = prepare_delta_writer_input(writer_input, &partition_columns, None)?;
     let writer_schema = writer_input.schema();
     let mut write_context = prepare_delta_write_context(
@@ -387,6 +405,9 @@ pub(crate) async fn assemble_row_level_mor_plan(
                     sail_common_datafusion::datasource::MERGE_ROW_INDEX_COLUMN,
                     deletion_vector_operation_mode,
                     version,
+                    snapshot_state
+                        .table_properties()
+                        .deletion_vector_prefix_length(),
                     Some(snapshot_state.physical_partition_columns()),
                     operation,
                 ),
@@ -635,30 +656,56 @@ fn build_merge_mor_changed_rows_input(
     )?))
 }
 
-/// Strip internal row-level metadata columns already consumed by the physical planner.
-fn strip_internal_columns(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+/// Consume target metadata before writing postimages. Source-only MERGE rows
+/// have a null target ID. Leave the version null for every changed row so it
+/// inherits the successful commit's default, including after a retry.
+fn prepare_row_level_writer_rows(
+    ctx: &PlannerContext<'_>,
+    tracking: Option<(String, String)>,
+    input: Arc<dyn ExecutionPlan>,
+    options: &mut DeltaWriterExecOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = input.schema();
-    let has_internal = INTERNAL_ROW_LEVEL_COLUMNS
-        .iter()
-        .any(|col| schema.column_with_name(col).is_some());
-    if has_internal {
-        let proj_exprs = schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| !INTERNAL_ROW_LEVEL_COLUMNS.contains(&f.name().as_str()))
-            .map(|(i, f)| {
-                (
-                    Arc::new(Column::new(f.name(), i))
-                        as Arc<dyn datafusion_physical_expr::PhysicalExpr>,
-                    f.name().clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        Ok(Arc::new(ProjectionExec::try_new(proj_exprs, input)?))
-    } else {
-        Ok(input)
+    // An insert-only MERGE never carries target metadata.
+    if schema.column_with_name(PATH_COLUMN).is_none() {
+        return Ok(input);
     }
+    options.materialized_row_tracking_columns = tracking;
+    // Only MERGE with extra metadata forwards the DV row index. A COW
+    // UPDATE can have a user column with that name.
+    let strip_index =
+        options.merge_on_read && options.row_level_command == Some(RowLevelCommand::Merge);
+    let mut projections = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            f.name() != PATH_COLUMN && !(strip_index && f.name() == MERGE_ROW_INDEX_COLUMN)
+        })
+        .map(|(i, f)| {
+            (
+                Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
+                f.name().clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    if let Some((id, version)) = &options.materialized_row_tracking_columns {
+        schema.index_of(id)?;
+        let copied = col(OPERATION_COLUMN).eq(lit(RowLevelOperationType::Copy.as_i32()));
+        let version_value = when(
+            copied,
+            Expr::Column(datafusion_common::Column::from_name(version)),
+        )
+        .otherwise(lit(ScalarValue::Int64(None)))?;
+        let value = ctx
+            .session()
+            .create_physical_expr(version_value, &schema.to_dfschema()?)?;
+        let Some(projection) = projections.iter_mut().find(|(_, name)| name == version) else {
+            return internal_err!("Delta rewrite is missing the target row commit version");
+        };
+        projection.0 = value;
+    }
+    Ok(Arc::new(ProjectionExec::try_new(projections, input)?))
 }
 
 pub(crate) fn merge_has_update_actions(info: &RowLevelWriteInfo) -> bool {

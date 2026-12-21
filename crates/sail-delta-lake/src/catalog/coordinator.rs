@@ -67,6 +67,7 @@ impl DeltaCatalogManagedTable {
 pub(crate) struct DeltaCatalogCommitCoordinator<'a, C: SessionExtensionAccessor + ?Sized> {
     context: &'a C,
     lakehouse_table: &'a LakehouseExecutionContext,
+    rearrange_only: bool,
 }
 
 impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a, C> {
@@ -74,7 +75,13 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         Self {
             context,
             lakehouse_table,
+            rearrange_only: false,
         }
+    }
+
+    pub(crate) fn with_rearrange_only(mut self, rearrange_only: bool) -> Self {
+        self.rearrange_only = rearrange_only;
+        self
     }
 
     /// Requests the ratified commits of the table from the catalog.
@@ -83,6 +90,16 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         start_version: i64,
         end_version: Option<i64>,
     ) -> Result<DeltaRatifiedCommitResponse> {
+        self.request_ratified_commits(start_version, end_version)
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+    }
+
+    async fn request_ratified_commits(
+        &self,
+        start_version: i64,
+        end_version: Option<i64>,
+    ) -> CatalogResult<DeltaRatifiedCommitResponse> {
         let manager = self.context.extension::<CatalogManager>()?;
         manager
             .get_delta_ratified_commits(
@@ -94,7 +111,6 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                 },
             )
             .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))
     }
 
     /// Commits the staged commit to the catalog, and returns whether the catalog ratified it
@@ -121,7 +137,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         let mut published_ratified_commits = false;
         let mut publish_failure = None;
         loop {
-            let answer = match manager
+            let mut answer = match manager
                 .commit_delta_table(self.lakehouse_table.catalog_table(), commit.clone())
                 .await
             {
@@ -166,6 +182,13 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                     }
                     Ok(StagedCommitState::Lost) => {
                         delete_staged_commit(log_store, staged).await;
+                        // A competing commit settles the earlier request, but a terminal
+                        // refusal of the resend must still prevent a rebase.
+                        if let Err(error) = answer {
+                            return Err(NonRetryableError::wrap(DataFusionError::External(
+                                Box::new(error),
+                            )));
+                        }
                         return Ok(StagedCommitOutcome::Conflict(format!(
                             "version {} of the table is the commit of another writer",
                             staged.version
@@ -179,12 +202,10 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                     Ok(StagedCommitState::Pending) => {
                         return Err(commit_state_unknown_error(staged, refusal(answer)));
                     }
-                    Err(e) => {
-                        warn!(
-                            "Failed to find the staged Delta commit `{}` in the commits of the table: {e}",
-                            staged.staged_path
-                        );
-                        return Err(commit_state_unknown_error(staged, refusal(answer)));
+                    Err(lookup_error) => {
+                        // Preserve a terminal write refusal, or the reason reconciliation failed.
+                        let cause = answer.err().unwrap_or(lookup_error);
+                        return Err(commit_state_unknown_error(staged, cause));
                     }
                 }
             }
@@ -215,35 +236,31 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                                 )
                                 .await
                             {
-                                Ok(DeltaCommitOutcome::Committed) => {}
-                                Ok(other) => warn!(
-                                    "Backfill-only Delta commit update for `{}` at version {published_version} returned {other:?}",
-                                    table.table_uri
-                                ),
-                                Err(e) => warn!(
-                                    "Failed to report backfilled Delta commits for `{}` at version {published_version}: {e}",
-                                    table.table_uri
-                                ),
+                                // A refusal or failed credential refresh is terminal. Use the
+                                // same staged-file cleanup as a directly rejected commit.
+                                Err(error) => answer = Err(error),
+                                Ok(outcome) => {
+                                    if !matches!(outcome, DeltaCommitOutcome::Committed) {
+                                        warn!(
+                                            "Backfill-only Delta commit update for `{}` at version {published_version} returned {outcome:?}",
+                                            table.table_uri
+                                        );
+                                    }
+                                    // Never report an unratified staged version as backfilled.
+                                    let max_version = staged.version.saturating_sub(1);
+                                    let clamped = published_version.min(max_version);
+                                    commit.latest_backfilled_version = Some(
+                                        commit
+                                            .latest_backfilled_version
+                                            .map_or(clamped, |v| v.max(clamped).min(max_version)),
+                                    );
+                                    continue;
+                                }
                             }
-                            // Clamp retried staged commit's `latest_backfilled_version` to at most
-                            // `staged.version - 1` so we never claim an unratified staged version
-                            // as backfilled.
-                            let max_commit_backfill = staged.version.saturating_sub(1);
-                            let clamped = published_version.min(max_commit_backfill);
-                            commit.latest_backfilled_version = Some(
-                                commit
-                                    .latest_backfilled_version
-                                    .map_or(clamped, |existing| {
-                                        existing.max(clamped).min(max_commit_backfill)
-                                    }),
-                            );
-                            continue;
                         }
                     }
-                    Err(e) => warn!(
-                        "Failed to publish the ratified Delta commits of `{}`: {e}",
-                        table.table_uri
-                    ),
+                    // A failed lookup supersedes the original backfill request.
+                    Err(error) => answer = Err(error),
                 }
             }
             // A request whose outcome is unknown may still be ratified, so preserve the staged
@@ -278,9 +295,9 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         &self,
         log_store: &LogStoreRef,
         staged: &CatalogManagedStagedCommit,
-    ) -> Result<StagedCommitState> {
-        let response = self.get_ratified_commits(staged.version, None).await?;
-        staged_commit_state_in(log_store, &response, staged).await
+    ) -> CatalogResult<StagedCommitState> {
+        let response = self.request_ratified_commits(staged.version, None).await?;
+        Ok(staged_commit_state_in(log_store, &response, staged).await?)
     }
 
     /// Publishes all ratified commits of the table up to the catalog's latest ratified version,
@@ -290,17 +307,17 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         table: &DeltaCatalogManagedTable,
         log_store: &LogStoreRef,
         staged_version: i64,
-    ) -> Result<PublishedCommits> {
-        let response = self.get_ratified_commits(1, None).await?;
+    ) -> CatalogResult<PublishedCommits> {
+        let response = self.request_ratified_commits(1, None).await?;
         let upper_exclusive = if response.latest_table_version >= 0 {
             response
                 .latest_table_version
                 .checked_add(1)
                 .ok_or_else(|| {
-                    DataFusionError::External(Box::new(DeltaError::Generic(format!(
+                    CatalogError::RemoteProtocol(format!(
                         "Delta table version overflow: {}",
                         response.latest_table_version
-                    ))))
+                    ))
                 })?
         } else {
             staged_version
@@ -358,6 +375,22 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         loop {
             let response = match resolved.take() {
                 Some(response) => response,
+                // Rebase a layout rewrite only with a grant from the new write snapshot.
+                // Reconciliation of a possibly ratified commit still uses the regular lookup.
+                None if self.rearrange_only => {
+                    let fresh = crate::table::refresh_layout_write_context(
+                        self.context,
+                        self.lakehouse_table.clone(),
+                    )
+                    .await?;
+                    crate::table::check_layout_write_permission(Some(&fresh))
+                        .map_err(NonRetryableError::wrap)?;
+                    fresh.delta.and_then(|state| state.commits).ok_or_else(|| {
+                        DataFusionError::Plan(
+                            "Missing catalog commits for Delta layout rewrite".into(),
+                        )
+                    })?
+                }
                 None => self.get_ratified_commits(1, None).await?,
             };
             let latest_version = if conflict.is_some()
@@ -384,7 +417,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                     reference.version()
                 ))));
             }
-            if latest_version > reference.version() {
+            if latest_version > reference.version() && properties.max_retries() > 0 {
                 reference = self
                     .rebase_reference(
                         log_store,

@@ -100,6 +100,7 @@ message ExtendedPhysicalPlanNode {
     StagedFileWriteCommitExecNode staged_file_write_commit = 83;
     StagedFileWriteExecNode staged_file_write = 84;
     AvroSinkExecNode avro_sink = 85;
+    IcebergStatisticsExecNode iceberg_statistics = 86;
   }
 }
 
@@ -477,6 +478,8 @@ message XpathTypedUdf {
 
 message SparkToJsonUdf {
   string session_timezone = 1;
+  // Applies to `SparkToJson` only (`None` for `VariantToJson`; defaults to true when unset).
+  optional bool ignore_null_fields = 2;
 }
 
 message SparkToXmlUdf {
@@ -1036,6 +1039,7 @@ message DeltaCommitContext {
   optional string transaction_json = 4;
   bool reads_target_table = 5;
   optional string domain_metadata_actions_json = 6;
+  bool rearrange_only = 7;
 }
 
 message DeltaWriteContext {
@@ -1469,8 +1473,7 @@ message IcebergCommitExecNode {
 }
 
 message IcebergOverwriteFilter {
-  bytes predicate = 1;
-  bytes probe_schema = 2;
+  string predicate_json = 1;
 }
 
 message IcebergRewriteDataFilesOutput {
@@ -1508,6 +1511,10 @@ message IcebergScanByDataFilesExecNode {
 }
 
 message IcebergMetadataScanExecNode {
+  bytes input = 1;
+}
+
+message IcebergStatisticsExecNode {
   bytes input = 1;
 }
 
@@ -1588,6 +1595,7 @@ message DeletionVectorRowsWriterExecNode {
   bytes adds_input = 7;
   optional string partition_value_columns_json = 8;
   DeletionVectorRowOperationMode operation_mode = 9;
+  uint32 random_prefix_length = 10;
 }
 
 message PythonDataSourceInputPartition {
@@ -1677,6 +1685,7 @@ message IcebergRewriteExecNode {
   bytes input = 1;
   // Group partition indices assigned to each sequential worker task.
   repeated IcebergRewriteGroupAssignment assignments = 2;
+  bool partial_progress = 3;
 }
 
 message IcebergRewriteGroupAssignment {

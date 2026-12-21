@@ -99,8 +99,12 @@ pub(crate) async fn alter_catalog_table(
         table_url
     };
     let store_ctx = StoreContext::new(store, &table_url)?;
-    let publication =
-        MetadataFileCommit::prepare(&table_url, &metadata, version, MetadataFileStyle::Unique)?;
+    let (publication, expired) = MetadataFileCommit::prepare_update(
+        &table_url,
+        &mut metadata,
+        version,
+        MetadataFileStyle::Unique,
+    )?;
     if publication.write_replacement(&store_ctx).await? != MetadataWriteOutcome::Written {
         return plan_err!(
             "Iceberg metadata file already exists at {}",
@@ -132,7 +136,9 @@ pub(crate) async fn alter_catalog_table(
                 changes.unwrap_or_default(),
             )
             .await
-    }
+    }?;
+    expired.delete(&store_ctx).await;
+    Ok(())
 }
 
 fn apply_catalog_operation(
@@ -254,6 +260,11 @@ fn catalog_alter_options(
         }
         LakeSourceAlterTableOperation::ClusterBy { .. } => {
             return not_impl_err!("CLUSTER BY for Iceberg tables");
+        }
+        LakeSourceAlterTableOperation::SyncIdentity { .. } => {
+            return not_impl_err!(
+                "[DELTA_IDENTITY_COLUMNS_ALTER_NON_DELTA_FORMAT] ALTER TABLE ALTER COLUMN SYNC IDENTITY is only supported by Delta."
+            );
         }
     })
 }
@@ -401,6 +412,11 @@ pub(crate) fn apply_operation(
         }
         LakeSourceAlterTableOperation::ClusterBy { .. } => {
             not_impl_err!("CLUSTER BY for Iceberg tables")
+        }
+        LakeSourceAlterTableOperation::SyncIdentity { .. } => {
+            not_impl_err!(
+                "[DELTA_IDENTITY_COLUMNS_ALTER_NON_DELTA_FORMAT] ALTER TABLE ALTER COLUMN SYNC IDENTITY is only supported by Delta."
+            )
         }
     }
 }

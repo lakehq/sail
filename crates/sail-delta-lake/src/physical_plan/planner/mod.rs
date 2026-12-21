@@ -17,6 +17,7 @@ pub mod utils;
 
 mod op_delete;
 mod op_merge;
+pub(crate) mod op_replace_matching;
 mod op_truncate;
 mod op_update;
 mod op_write;

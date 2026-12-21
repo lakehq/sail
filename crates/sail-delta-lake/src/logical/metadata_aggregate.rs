@@ -459,7 +459,8 @@ fn build_metadata_branch(
             values
         })
         .collect::<Vec<_>>();
-    let values = LogicalPlanBuilder::values(values)?.build()?;
+    // A group column stays nullable even when every selected file has a non-null key.
+    let values = LogicalPlanBuilder::values_with_schema(values, weighted_schema)?.build()?;
     let projection = values
         .schema()
         .columns()

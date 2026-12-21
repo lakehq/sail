@@ -16,20 +16,21 @@ use crate::ast::expression::{
 };
 use crate::ast::identifier::{Ident, ObjectName, table_ident};
 use crate::ast::keywords::{
-    Add, After, All, Alter, Always, Analyze, And, As, Buckets, By, Cache, Call, Cascade, Catalog,
-    Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collection, Column, Columns,
-    Comment, Compute, Constraint, Convert, Cost, Create, Data, Database, Databases, Dbproperties,
-    Default, Defined, Delete, Delimited, Delta, Desc, Describe, Detail, Directory, Distributed,
-    Drop, Dry, Escaped, Evolution, Exists, Explain, Extended, External, Fields, Fileformat, First,
-    For, Format, Formatted, From, Full, Function, Functions, Generated, Global, History, Hours,
-    Identity, If, In, Increment, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys,
-    Lazy, Like, Limit, Lines, Lite, Load, Local, Location, Map, Matched, Merge, Name, Namespace,
-    Namespaces, No, Noscan, Not, Null, On, Optimize, Options, Or, Outputformat, Overwrite,
-    Partition, Partitioned, Partitions, Properties, Purge, Recover, Refresh, Rename, Replace,
-    Reset, Restore, Restrict, Retain, Row, Run, Schema, Schemas, Serde, Serdeproperties, Set,
-    Shallow, Show, Sorted, Source, Start, Statistics, Stored, System, Table, Tables, Target,
-    Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache, Unset,
-    Update, Use, User, Using, Vacuum, Values, Verbose, View, Views, When, With, Zone, Zorder,
+    Add, After, All, Alter, Always, Analyze, And, Apply, As, Buckets, By, Cache, Call, Cascade,
+    Catalog, Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collection, Column,
+    Columns, Comment, Compute, Constraint, Convert, Cost, Create, Data, Database, Databases,
+    Dbproperties, Default, Defined, Delete, Delimited, Delta, Desc, Describe, Detail, Directory,
+    Distributed, Drop, Dry, Escaped, Evolution, Exists, Explain, Extended, External, Feature,
+    Fields, Fileformat, First, For, Format, Formatted, From, Full, Function, Functions, Generated,
+    Global, History, Hours, Identity, If, In, Increment, Inpath, Inputformat, Insert, Interval,
+    Into, Is, Items, Keys, Lazy, Like, Limit, Lines, Lite, Load, Local, Location, Map, Matched,
+    Merge, Name, Namespace, Namespaces, No, Noscan, Not, Null, On, Optimize, Options, Or,
+    Outputformat, Overwrite, Partition, Partitioned, Partitions, Properties, Purge, Recover,
+    Refresh, Rename, Reorg, Replace, Reset, Restore, Restrict, Retain, Row, Run, Schema, Schemas,
+    Serde, Serdeproperties, Set, Shallow, Show, Sorted, Source, Start, Statistics, Stored, Sync,
+    System, Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To,
+    Truncate, Type, Uncache, Unset, Update, Use, User, Using, Vacuum, Values, Verbose, View, Views,
+    When, With, Zone, Zorder,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
@@ -76,6 +77,15 @@ pub enum Statement {
         #[parser(function = |(_, _, e, _), o| compose(e, o))]
         predicate: Option<WhereClause>,
         zorder: Option<ZOrderClause>,
+    },
+    ReorgPurge {
+        reorg: Reorg,
+        table: Table,
+        target: ObjectName,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        predicate: Option<WhereClause>,
+        apply: Apply,
+        purge: (LeftParenthesis, Purge, RightParenthesis),
     },
     Vacuum {
         vacuum: Vacuum,
@@ -190,6 +200,15 @@ pub enum Statement {
         table: Table,
         name: ObjectName,
     },
+    AlterTableDropFeature {
+        alter: Alter,
+        table: Table,
+        target: ObjectName,
+        drop: Drop,
+        feature: Feature,
+        name: Either<Ident, StringLiteral>,
+        truncate_history: Option<(Truncate, History)>,
+    },
     AlterTable {
         alter: Alter,
         table: Table,
@@ -207,6 +226,13 @@ pub enum Statement {
     TruncateTable {
         truncate: Truncate,
         table: Table,
+        name: ObjectName,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        partition: Option<PartitionClause>,
+    },
+    ShowPartitions {
+        show: Show,
+        partitions: Partitions,
         name: ObjectName,
         #[parser(function = |(_, _, e, _), o| compose(e, o))]
         partition: Option<PartitionClause>,
@@ -300,6 +326,40 @@ pub enum Statement {
         local: Option<Local>,
         directory: Directory,
         destination: InsertDirectoryDestination,
+        #[parser(function = |(_, q, _, _), _| q)]
+        query: Query,
+    },
+    InsertIntoReplaceOn {
+        #[parser(function = |(_, q, _, _), o| compose(q, o))]
+        with: Option<WithClause>,
+        insert: Insert,
+        into: Into,
+        table: Option<Table>,
+        name: ObjectName,
+        // A bare alias must leave BY NAME or REPLACE for the next clause.
+        #[parser(function = |_, o| As::parser((), o).or_not().then(table_ident(o))
+            .then_ignore(By::parser((), o).ignored().or(Replace::parser((), o).ignored()).rewind()).or_not())]
+        target_alias: Option<(Option<As>, Ident)>,
+        by_name: Option<(By, Name)>,
+        replace: Replace,
+        #[parser(function = |_, o| boxed(unit(o).then(crate::parser::replace_on_expression(o))))]
+        on: Box<(On, Expr)>,
+        #[parser(function = |(_, q, _, _), _| q)]
+        query: Query,
+        #[parser(function = |_, o| As::parser((), o).or_not().then(table_ident(o)).or_not())]
+        source_alias: Option<(Option<As>, Ident)>,
+    },
+    InsertIntoReplaceUsing {
+        #[parser(function = |(_, q, _, _), o| compose(q, o))]
+        with: Option<WithClause>,
+        insert: Insert,
+        into: Into,
+        table: Option<Table>,
+        name: ObjectName,
+        by_name: Option<(By, Name)>,
+        replace: Replace,
+        using: Using,
+        columns: IdentList,
         #[parser(function = |(_, q, _, _), _| q)]
         query: Query,
     },
@@ -659,7 +719,7 @@ pub enum PartitionByItem {
     /// Hive-style typed partition column definition: `col_name <data_type>`
     ColumnDefinition(#[parser(function = |(_, _, d), o| compose(d, o))] ColumnTypeDefinition),
     /// DataSource partition expression: `years(ts)`, `bucket(16, b)`, `ts`, ...
-    Expression(#[parser(function = |(e, q, d), o| compose((e, q, d), o))] Expr),
+    Expression(#[parser(function = |(e, _, _), _| e)] Expr),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
@@ -799,7 +859,7 @@ pub struct SortColumnList {
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "(Expr, Query, DataType)")]
 pub struct SortColumn {
-    #[parser(function = |(e, q, d), o| compose((e, q, d), o))]
+    #[parser(function = |(e, _, _), _| e)]
     pub column: Expr,
     pub direction: Option<OrderDirection>,
 }
@@ -1053,10 +1113,8 @@ pub enum AlterTableOperation {
     },
     AlterColumn {
         alter: Either<Alter, Change>,
-        column: Column,
-        name: ObjectName,
         #[parser(function = |(e, d), o| compose((e, d), o))]
-        operation: AlterColumnOperation,
+        clause: AlterColumnClause,
     },
     ReplaceColumns {
         replace: Replace,
@@ -1137,6 +1195,22 @@ pub enum AlterViewOperation {
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "(Expr, DataType)")]
+pub enum AlterColumnClause {
+    WithKeyword {
+        column: Column,
+        name: ObjectName,
+        #[parser(function = |(e, d), o| compose((e, d), o))]
+        operation: AlterColumnOperation,
+    },
+    WithoutKeyword {
+        name: ObjectName,
+        #[parser(function = |(e, d), o| compose((e, d), o))]
+        operation: AlterColumnOperation,
+    },
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "(Expr, DataType)")]
 pub enum AlterColumnOperation {
     Type(Type, #[parser(function = |(_, d), _| d)] DataType),
     Comment(Comment, StringLiteral),
@@ -1145,6 +1219,7 @@ pub enum AlterColumnOperation {
     Position(ColumnPosition),
     SetDefault(Set, Default, #[parser(function = |(e, _), _| e)] Expr),
     DropDefault(Drop, Default),
+    SyncIdentity(Sync, Identity),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]

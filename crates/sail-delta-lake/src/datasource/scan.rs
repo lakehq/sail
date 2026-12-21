@@ -37,7 +37,7 @@ use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
 
 use crate::conversion::ScalarConverter;
 use crate::datasource::deletion_vector::{DeltaFileDeletionVector, DeltaParquetSource};
-use crate::datasource::file_metadata::{METADATA, metadata_field, metadata_value};
+use crate::datasource::file_metadata::{metadata_field, metadata_value};
 use crate::datasource::pruning::{
     arrow_type_contains_timestamp, canonicalize_float_nan_scalar, widen_timestamp_max_scalar,
 };
@@ -87,7 +87,16 @@ pub(crate) fn file_scan_logical_names(
     scan_config: &DeltaScanConfig,
     file_schema: &SchemaRef,
 ) -> Vec<String> {
-    let physical_to_logical = physical_to_logical_name_map(snapshot);
+    let mut physical_to_logical = physical_to_logical_name_map(snapshot);
+    if let Some(tracking) = &scan_config.row_tracking_columns {
+        let properties = snapshot.table_properties();
+        if let Some(id) = properties.materialized_row_id_column_name() {
+            physical_to_logical.insert(id.to_owned(), tracking.row_id.clone());
+        }
+        if let Some(version) = properties.materialized_row_commit_version_column_name() {
+            physical_to_logical.insert(version.to_owned(), tracking.commit_version.clone());
+        }
+    }
     let mut names = file_schema
         .fields()
         .iter()
@@ -99,8 +108,8 @@ pub(crate) fn file_scan_logical_names(
         })
         .collect::<Vec<_>>();
     names.extend(snapshot.metadata().partition_columns().iter().cloned());
-    if !scan_config.file_metadata.is_empty() {
-        names.push(METADATA.to_owned());
+    if !scan_config.file_constants().is_empty() {
+        names.push(scan_config.file_constants_name().to_owned());
     }
     if let Some(file_column_name) = &scan_config.file_column_name {
         names.push(file_column_name.clone());
@@ -247,7 +256,18 @@ pub async fn build_file_scan_config(
         Some(schema) => schema,
         None => Arc::new(snapshot.schema().clone()),
     };
-    let config = scan_config.clone();
+    let mut config = scan_config.clone();
+    // A materialized tracking column can have the same physical name as a
+    // generated path or row index. The scan restores logical names by position.
+    if let Some(tracking) = &mut config.row_tracking_columns {
+        let unique = |name: &str| super::RowTrackingScanColumns::unique_column(snapshot, name, &[]);
+        if let Some(path) = &mut config.file_column_name {
+            *path = unique(path);
+        }
+        if config.row_index_column_name.is_some() {
+            tracking.row_index = unique(&tracking.row_index);
+        }
+    }
     let partition_columns_mapped = snapshot.physical_partition_columns();
     let physical_to_logical = physical_to_logical_name_map(snapshot);
     let logical_file_schema = logical_file_schema_for_scan(
@@ -294,8 +314,8 @@ pub async fn build_file_scan_config(
             });
         }
 
-        if !config.file_metadata.is_empty() {
-            let metadata = metadata_value(&config.file_metadata, &object_store_url, &part)?;
+        if !config.file_constants().is_empty() {
+            let metadata = metadata_value(config.file_constants(), &object_store_url, &part)?;
             part.partition_values.push(metadata);
         }
         // Add file column if configured
@@ -373,8 +393,11 @@ pub async fn build_file_scan_config(
         ));
     }
 
-    if !config.file_metadata.is_empty() {
-        table_partition_cols_schema.push(metadata_field(&config.file_metadata));
+    if !config.file_constants().is_empty() {
+        table_partition_cols_schema.push(metadata_field(
+            config.file_constants_name(),
+            config.file_constants(),
+        ));
     }
     // Add file column to partition schema if configured
     if let Some(file_column_name) = &config.file_column_name {
@@ -500,6 +523,15 @@ pub async fn build_file_scan_config(
     }
 
     sanitize_statistics_for_schema(table_schema.table_schema(), &mut stats);
+    // FileScanConfig needs the full column vector even for a narrow scan. DataFusion
+    // cannot recalculate projected bytes for bit-packed booleans or fixed binary.
+    if matches!(params.table_stats_mode, TableStatsMode::Snapshot)
+        && let Some(indices) = params.projection
+        && indices.len() < expected_cols
+        && let Some(bytes) = projected_byte_size(&stats.column_statistics, indices.iter().copied())
+    {
+        stats.total_byte_size = Precision::Inexact(bytes);
+    }
 
     let metadata_size_hint = parquet_options.global.metadata_size_hint;
     let store = session.runtime_env().object_store(&object_store_url)?;
@@ -689,13 +721,22 @@ pub(crate) fn map_statistics_to_schema(
     map_statistics_to_schema_with_name_mapping(statistics, source_schema, target_schema, None)
 }
 
+pub(crate) fn projected_byte_size(
+    columns: &[ColumnStatistics],
+    mut indices: impl Iterator<Item = usize>,
+) -> Option<usize> {
+    indices.try_fold(0usize, |total, i| {
+        total.checked_add(*columns.get(i)?.byte_size.get_value()?)
+    })
+}
+
 pub(crate) fn map_statistics_to_schema_with_name_mapping(
     statistics: &Statistics,
     source_schema: &SchemaRef,
     target_schema: &SchemaRef,
     target_to_source_names: Option<&HashMap<String, String>>,
 ) -> Statistics {
-    let column_statistics = target_schema
+    let column_statistics: Vec<_> = target_schema
         .fields()
         .iter()
         .map(|field| {
@@ -711,13 +752,37 @@ pub(crate) fn map_statistics_to_schema_with_name_mapping(
                 field.name(),
                 field.data_type(),
             );
+            let bytes = statistics
+                .num_rows
+                .get_value()
+                .and_then(|rows| match field.data_type() {
+                    ArrowDataType::Boolean => Some(rows.div_ceil(8)),
+                    ArrowDataType::FixedSizeBinary(width) => {
+                        rows.checked_mul(usize::try_from(*width).ok()?)
+                    }
+                    ty => rows.checked_mul(ty.primitive_width()?),
+                });
+            if let Some(bytes) = bytes {
+                column_statistics.byte_size = Precision::Inexact(bytes);
+            }
             column_statistics
         })
         .collect();
 
+    // A full-schema remap (including physical names) retains the live file estimate.
+    // Empty projections need no value buffers even when row counts are missing.
+    let total_byte_size = if target_schema.fields().is_empty()
+        || target_schema.fields().len() < source_schema.fields().len()
+    {
+        projected_byte_size(&column_statistics, 0..column_statistics.len())
+            .map(Precision::Inexact)
+            .unwrap_or(statistics.total_byte_size)
+    } else {
+        statistics.total_byte_size
+    };
     Statistics {
         num_rows: statistics.num_rows,
-        total_byte_size: statistics.total_byte_size,
+        total_byte_size,
         column_statistics,
     }
 }
@@ -781,6 +846,17 @@ pub(crate) fn rewrite_data_file_location(table_root: &url::Url, location: &str) 
     Ok(Path::from_url_path(url.path())?)
 }
 
+fn arrow_type_has_inexact_delta_bounds(data_type: &ArrowDataType) -> bool {
+    match data_type {
+        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View => true,
+        ArrowDataType::Dictionary(_, value) => arrow_type_has_inexact_delta_bounds(value),
+        ArrowDataType::RunEndEncoded(_, values) => {
+            arrow_type_has_inexact_delta_bounds(values.data_type())
+        }
+        dt => dt.is_nested(),
+    }
+}
+
 fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Statistics>>> {
     let stats = action
         .get_stats()
@@ -792,8 +868,12 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
     let mut column_statistics = Vec::with_capacity(file_schema.fields().len());
     for field in file_schema.fields() {
         let field_name = field.name();
+        // Even with tight bounds, Delta string bounds may be truncated/padded and nested
+        // bounds combine independent per-leaf extrema rather than exact composite values.
+        let exact_bounds =
+            stats.tight_bounds && !arrow_type_has_inexact_delta_bounds(field.data_type());
         let bound = |value| {
-            if stats.tight_bounds {
+            if exact_bounds {
                 Precision::Exact(value)
             } else {
                 Precision::Inexact(value)
@@ -878,7 +958,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::array::{ArrayRef, Int32Array, StringArray, StructArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
     use datafusion::common::ScalarValue;
     use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
     use object_store::path::Path;
@@ -972,6 +1053,51 @@ mod tests {
     }
 
     #[test]
+    fn projected_bytes_require_known_widths_and_rows() {
+        let source = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let fixed = Arc::new(Schema::new(vec![
+            source.field(1).clone(),
+            source.field(0).clone(),
+        ]));
+        let mixed = Arc::new(Schema::new(vec![
+            source.field(0).clone(),
+            source.field(2).clone(),
+        ]));
+        let mut stats =
+            Statistics::new_unknown(&source).with_total_byte_size(Precision::Inexact(4096));
+        assert_eq!(
+            map_statistics_to_schema(&stats, &source, &Arc::new(Schema::empty())).total_byte_size,
+            Precision::Inexact(0)
+        );
+        for rows in [Precision::Absent, Precision::Inexact(usize::MAX)] {
+            stats.num_rows = rows;
+            assert_eq!(
+                map_statistics_to_schema(&stats, &source, &fixed).total_byte_size,
+                stats.total_byte_size
+            );
+        }
+        stats.num_rows = Precision::Inexact(9);
+        let projected = map_statistics_to_schema(&stats, &source, &fixed);
+        assert_eq!(
+            projected.column_statistics[0].byte_size,
+            Precision::Inexact(2)
+        );
+        assert_eq!(
+            projected.column_statistics[1].byte_size,
+            Precision::Inexact(36)
+        );
+        assert_eq!(projected.total_byte_size, Precision::Inexact(38));
+        assert_eq!(
+            map_statistics_to_schema(&stats, &source, &mixed).total_byte_size,
+            stats.total_byte_size
+        );
+    }
+
+    #[test]
     fn test_map_statistics_to_schema_reorders_partition_columns_by_name() {
         let source_schema = Arc::new(Schema::new(vec![
             Field::new("load_date", DataType::Date32, true),
@@ -1041,7 +1167,7 @@ mod tests {
             mapped.column_statistics[2].min_value,
             Precision::Exact(ScalarValue::Utf8(Some("foo".to_string())))
         );
-        assert_eq!(mapped.column_statistics[3], ColumnStatistics::new_unknown());
+        assert_eq!(mapped.column_statistics[3].byte_size, Precision::Inexact(8));
     }
 
     #[test]
@@ -1119,6 +1245,170 @@ mod tests {
             rewrite_data_file_location(&root, "file:///source/a.parquet").unwrap(),
             Path::from("source/a.parquet")
         );
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used)]
+    fn string_prefix_bounds_are_inexact_even_without_deletions() {
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+        let add = Add {
+            stats: Some(
+                r#"{"numRecords":1,"minValues":{"s":"ab"},"maxValues":{"s":"ab\u007f"},"nullCount":{"s":0}}"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let stats = stats_for_add(&add, &schema).unwrap().unwrap();
+        let column = &stats.column_statistics[0];
+        assert_eq!(
+            column.min_value,
+            Precision::Inexact(ScalarValue::from("ab"))
+        );
+        assert_eq!(
+            column.max_value,
+            Precision::Inexact(ScalarValue::from("ab\x7f"))
+        );
+        assert_eq!(column.null_count, Precision::Exact(0));
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used)]
+    fn nested_and_wrapped_string_bounds_are_inexact_even_without_deletions() {
+        let inner_fields = Fields::from(vec![Field::new("s", DataType::Utf8, true)]);
+        let outer_fields = Fields::from(vec![Field::new(
+            "inner",
+            DataType::Struct(inner_fields.clone()),
+            true,
+        )]);
+        let pair_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("nested", DataType::Struct(inner_fields.clone()), true),
+            Field::new("outer", DataType::Struct(outer_fields.clone()), true),
+            Field::new("pair", DataType::Struct(pair_fields.clone()), true),
+            Field::new(
+                "dict_s",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+            Field::new("id", DataType::Int32, true),
+        ]));
+        let add = Add {
+            stats: Some(
+                r#"{
+                    "numRecords": 2,
+                    "minValues": {
+                        "nested": {"s": "ab"},
+                        "outer": {"inner": {"s": "ab"}},
+                        "pair": {"a": 1, "b": 50},
+                        "dict_s": "ab",
+                        "id": 1
+                    },
+                    "maxValues": {
+                        "nested": {"s": "ab\u007f"},
+                        "outer": {"inner": {"s": "ab\u007f"}},
+                        "pair": {"a": 2, "b": 100},
+                        "dict_s": "ab\u007f",
+                        "id": 2
+                    },
+                    "nullCount": {
+                        "nested": {"s": 0},
+                        "outer": {"inner": {"s": 0}},
+                        "pair": {"a": 0, "b": 0},
+                        "dict_s": 0,
+                        "id": 0
+                    }
+                }"#
+                .to_string(),
+            ),
+            ..Default::default()
+        };
+        let stats = stats_for_add(&add, &schema).unwrap().unwrap();
+
+        let make_nested_s = |val: &str| {
+            ScalarValue::Struct(Arc::new(StructArray::new(
+                inner_fields.clone(),
+                vec![Arc::new(StringArray::from(vec![Some(val)])) as ArrayRef],
+                None,
+            )))
+        };
+        let make_outer_s = |val: &str| {
+            let inner = Arc::new(StructArray::new(
+                inner_fields.clone(),
+                vec![Arc::new(StringArray::from(vec![Some(val)])) as ArrayRef],
+                None,
+            )) as ArrayRef;
+            ScalarValue::Struct(Arc::new(StructArray::new(
+                outer_fields.clone(),
+                vec![inner],
+                None,
+            )))
+        };
+        let make_pair = |a: i32, b: i32| {
+            ScalarValue::Struct(Arc::new(StructArray::new(
+                pair_fields.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![Some(a)])) as ArrayRef,
+                    Arc::new(Int32Array::from(vec![Some(b)])) as ArrayRef,
+                ],
+                None,
+            )))
+        };
+
+        assert_eq!(
+            stats.column_statistics[0].min_value,
+            Precision::Inexact(make_nested_s("ab"))
+        );
+        assert_eq!(
+            stats.column_statistics[0].max_value,
+            Precision::Inexact(make_nested_s("ab\x7f"))
+        );
+
+        assert_eq!(
+            stats.column_statistics[1].min_value,
+            Precision::Inexact(make_outer_s("ab"))
+        );
+        assert_eq!(
+            stats.column_statistics[1].max_value,
+            Precision::Inexact(make_outer_s("ab\x7f"))
+        );
+
+        assert_eq!(
+            stats.column_statistics[2].min_value,
+            Precision::Inexact(make_pair(1, 50))
+        );
+        assert_eq!(
+            stats.column_statistics[2].max_value,
+            Precision::Inexact(make_pair(2, 100))
+        );
+
+        assert_eq!(
+            stats.column_statistics[3].min_value,
+            Precision::Inexact(ScalarValue::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(ScalarValue::Utf8(Some("ab".to_string()))),
+            ))
+        );
+        assert_eq!(
+            stats.column_statistics[3].max_value,
+            Precision::Inexact(ScalarValue::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(ScalarValue::Utf8(Some("ab\x7f".to_string()))),
+            ))
+        );
+        assert_eq!(stats.column_statistics[3].null_count, Precision::Exact(0));
+
+        assert_eq!(
+            stats.column_statistics[4].min_value,
+            Precision::Exact(ScalarValue::Int32(Some(1)))
+        );
+        assert_eq!(
+            stats.column_statistics[4].max_value,
+            Precision::Exact(ScalarValue::Int32(Some(2)))
+        );
+        assert_eq!(stats.column_statistics[4].null_count, Precision::Exact(0));
     }
 
     #[test]

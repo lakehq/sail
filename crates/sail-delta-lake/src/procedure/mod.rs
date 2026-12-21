@@ -7,10 +7,9 @@
 //! TODO: Consider `CALL delta.checkpoint(...)` and `CALL delta.compact_log(...)` for explicit
 //! log maintenance, `CALL delta.upgrade_table_protocol(...)` for validated protocol upgrades,
 //! and `CALL delta.add_feature_support(...)` / `CALL delta.drop_feature(...)` for feature changes.
-//! TODO: Implement native GENERATE and REORG before
+//! TODO: Implement native GENERATE before
 //! considering `CALL delta.restore(...)`, `CALL delta.convert_to_delta(...)`,
 //! `CALL delta.generate(...)`, `CALL delta.clone(...)`, and `CALL delta.reorg(...)` aliases.
-//! Native ALTER TABLE DROP FEATURE also needs feature-removal and history-protection support.
 //! All CALL aliases above are intentionally deferred and are not registered.
 
 use std::sync::Arc;
@@ -32,8 +31,11 @@ use crate::spec::inspection::{
     restore_schema, vacuum_schema,
 };
 
+mod drop_feature;
 mod maintenance;
+mod managed;
 pub(crate) mod optimize;
+mod reorg;
 mod restore;
 mod rewrite_exec;
 mod vacuum;
@@ -60,7 +62,7 @@ impl LakeProcedureProvider for DeltaLakeSource {
         call.validate()?;
         if matches!(
             call.invocation.procedure.name.as_str(),
-            "optimize" | "vacuum" | "restore"
+            "optimize" | "reorg" | "drop_feature" | "vacuum" | "restore"
         ) {
             let LakeProcedurePlanningTarget::Table {
                 info, predicates, ..
@@ -68,12 +70,6 @@ impl LakeProcedureProvider for DeltaLakeSource {
             else {
                 return plan_err!("Delta maintenance requires a table");
             };
-            if optional_string(&call.invocation, "mode")?
-                .is_some_and(|mode| !mode.eq_ignore_ascii_case("FULL"))
-            {
-                // TODO: Add log-based VACUUM LITE discovery with retained-history validation.
-                return not_impl_err!("VACUUM currently supports FULL mode only");
-            }
             return Ok(LakeProcedurePlan::coordinator(LogicalPlan::Extension(
                 Extension {
                     node: Arc::new(DeltaMaintenanceNode::try_new(
@@ -143,6 +139,23 @@ fn descriptor(kind: DeltaCommandType) -> LakeProcedure {
             ]);
             optimize_schema()
         }
+        DeltaCommandType::DropFeature => {
+            parameters.extend([
+                LakeProcedureParameter::required("feature", LakeProcedureDataType::Utf8),
+                LakeProcedureParameter::required(
+                    "truncate_history",
+                    LakeProcedureDataType::Boolean,
+                ),
+            ]);
+            Arc::new(datafusion::arrow::datatypes::Schema::empty())
+        }
+        DeltaCommandType::Reorg => {
+            parameters.push(LakeProcedureParameter::optional(
+                "predicate",
+                LakeProcedureDataType::SqlPredicate,
+            ));
+            optimize_schema()
+        }
         DeltaCommandType::Vacuum => {
             parameters.extend([
                 LakeProcedureParameter::optional("retention_hours", LakeProcedureDataType::Utf8),
@@ -178,7 +191,11 @@ fn descriptor(kind: DeltaCommandType) -> LakeProcedure {
             .collect(),
         access: if matches!(
             kind,
-            DeltaCommandType::Optimize | DeltaCommandType::Vacuum | DeltaCommandType::Restore
+            DeltaCommandType::Optimize
+                | DeltaCommandType::Reorg
+                | DeltaCommandType::DropFeature
+                | DeltaCommandType::Vacuum
+                | DeltaCommandType::Restore
         ) {
             LakeProcedureAccess::MetadataCommit
         } else {

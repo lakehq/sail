@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{TaskKey, TaskKeyDisplay};
-use crate::plan::{ShuffleReadExec, ShuffleWriteExec, StageInputExec};
+use crate::plan::{ShuffleReadExec, ShuffleWriteExec, StageInputExec, requires_eager_shuffle};
 use crate::proto::{RemoteExecutionCodec, proto_to_physical_plan};
 use crate::stream::accessor::TaskStreamFactory;
 use crate::task::definition::{TaskDefinition, TaskInput, TaskOutput};
@@ -174,7 +174,10 @@ impl TaskPreparation {
             output.clone(),
             partitioning.payload_schema(&schema),
         );
-        Ok(Arc::new(ShuffleWriteExec::new(plan, writer, partitioning)))
+        let eager = requires_eager_shuffle(plan.as_ref());
+        Ok(Arc::new(
+            ShuffleWriteExec::new(plan, writer, partitioning).with_eager_flush(eager),
+        ))
     }
 }
 

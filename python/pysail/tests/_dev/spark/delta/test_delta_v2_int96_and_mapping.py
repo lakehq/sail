@@ -400,9 +400,7 @@ def test_nested_column_mapping_parquet_field_ids_and_replace_continuation(spark:
 
         for top_field in arrow_schema:
             _walk_arrow(top_field)
-        # Partition column `p` is not written inside the Parquet file; every non-partition field ID must be present.
-        p_id = next(int(f["metadata"]["delta.columnMapping.id"]) for f in schema0["fields"] if f["name"] == "p")
-        expected_pq_ids = set(old_ids) - {p_id}
+        expected_pq_ids = set(old_ids)
         assert expected_pq_ids.issubset(pq_field_ids), f"missing field_ids: {expected_pq_ids - pq_field_ids}"
 
         # REPLACE TABLE under dynamic partition overwrite mode must still do a full table replacement,

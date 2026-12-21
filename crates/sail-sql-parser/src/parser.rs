@@ -50,7 +50,10 @@ where
     // `recursive()` are weak, so the mutually recursive grammar is freed on drop.
     recursive(|query| {
         let expression = recursive(|expression| {
-            Expr::parser((expression, query.clone(), data_type(options)), options)
+            Expr::parser(
+                (expression, query.clone(), data_type(options), false),
+                options,
+            )
         });
         let table_with_joins = recursive(|table_with_joins| {
             TableWithJoins::parser(
@@ -101,6 +104,31 @@ where
     E: ParserExtra<'a, I> + 'a,
     E::Error: LabelError<'a, I, TokenLabel>,
 {
+    standalone_expression(options, false)
+}
+
+pub(crate) fn replace_on_expression<'a, I, E>(
+    options: &'a ParserOptions,
+) -> impl Parser<'a, I, Expr, E> + Clone
+where
+    I: Input<'a, Token = Token<'a>> + ValueInput<'a>,
+    I::Span: Into<TokenSpan> + Clone,
+    E: ParserExtra<'a, I> + 'a,
+    E::Error: LabelError<'a, I, TokenLabel>,
+{
+    standalone_expression(options, true)
+}
+
+fn standalone_expression<'a, I, E>(
+    options: &'a ParserOptions,
+    bare_literal_names: bool,
+) -> impl Parser<'a, I, Expr, E> + Clone
+where
+    I: Input<'a, Token = Token<'a>> + ValueInput<'a>,
+    I::Span: Into<TokenSpan> + Clone,
+    E: ParserExtra<'a, I> + 'a,
+    E::Error: LabelError<'a, I, TokenLabel>,
+{
     // Expressions can also be parsed independently. Give this entry point its
     // own ownership root, with weak references back from subqueries and joins.
     recursive(|expression| {
@@ -113,7 +141,10 @@ where
             });
             Query::parser((query, expression.clone(), table_with_joins), options)
         });
-        Expr::parser((expression, query, data_type(options)), options)
+        Expr::parser(
+            (expression, query, data_type(options), bare_literal_names),
+            options,
+        )
     })
 }
 
@@ -206,6 +237,11 @@ define_sub_parser!(
     qualified_wildcard,
 );
 define_sub_parser!(create_expression_parser, Expr, expression);
+define_sub_parser!(
+    create_replace_on_expression_parser,
+    Expr,
+    replace_on_expression
+);
 define_sub_parser!(create_sort_order_parser, Vec<OrderByExpr>, sort_order);
 define_sub_parser!(create_named_expression_parser, NamedExpr, named_expression);
 define_sub_parser!(

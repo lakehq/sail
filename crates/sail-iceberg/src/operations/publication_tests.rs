@@ -437,6 +437,221 @@ async fn writers_from_one_base_share_a_codec_key() -> TestResult {
     Ok(())
 }
 
+async fn advance_with_retention(
+    f: &Fixture,
+    store: Arc<dyn object_store::ObjectStore>,
+    revisions: std::ops::RangeInclusive<i32>,
+) -> TestResult {
+    let session = SessionContext::new();
+    session.runtime_env().register_object_store(&f.url, store);
+    for version in revisions {
+        IcebergLakeSource
+            .alter_table(
+                &session.task_ctx(),
+                f.url.as_str(),
+                LakeSourceAlterTableOperation::SetTableProperties {
+                    changes: vec![
+                        (
+                            "write.metadata.previous-versions-max".into(),
+                            Some("1".into()),
+                        ),
+                        (
+                            "write.metadata.delete-after-commit.enabled".into(),
+                            Some("true".into()),
+                        ),
+                        ("revision".into(), Some(version.to_string())),
+                    ],
+                    if_exists: false,
+                },
+                None,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn schema_replacement_preserves_history_until_catalog_publication() -> TestResult {
+    use sail_common_datafusion::lakesource::{
+        LakeSourceCreateTableColumn, LakeSourceCreateTableInfo,
+    };
+
+    let f = fixture("none", true).await?;
+    f.store.disabled.store(true, Ordering::SeqCst);
+    let original =
+        load_metadata_file_bytes(&f.context.base, "table/metadata/v1.metadata.json").await?;
+    let staged = IcebergLakeSource
+        .create_table_metadata(
+            &f.task,
+            LakeSourceCreateTableInfo {
+                path: f.url.to_string(),
+                columns: vec![LakeSourceCreateTableColumn {
+                    name: "replacement".into(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                    metadata: Default::default(),
+                    comment: None,
+                    default: None,
+                    generated_always_as: None,
+                    identity: None,
+                }],
+                comment: None,
+                partition_by: vec![],
+                cluster_by: None,
+                properties: vec![
+                    ("write.metadata.previous-versions-max".into(), "1".into()),
+                    (
+                        "write.metadata.delete-after-commit.enabled".into(),
+                        "true".into(),
+                    ),
+                ],
+                replace: true,
+                lakehouse_table: None,
+                delta_create: None,
+            },
+        )
+        .await?;
+    // Rejected or uncertain catalog publication drops the staged result.
+    drop(staged);
+    assert_eq!(metadata_files_for_version(&f.context, 3).await?.len(), 1);
+    assert_eq!(
+        load_metadata_file_bytes(&f.context.base, "table/metadata/v1.metadata.json").await?,
+        original
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_hadoop_hint_preserves_the_chain_to_the_latest_version() -> TestResult {
+    use crate::io::test_store::{PutFault, TestStore};
+
+    let f = fixture("none", false).await?;
+    let mut store = TestStore::new(Arc::new(f.store.inner.clone()));
+    store.fault = Some(("version-hint.text".into(), PutFault::Reject));
+    advance_with_retention(&f, Arc::new(store), 2..=4).await?;
+    let hint = f
+        .context
+        .prefixed
+        .get(&Path::from("metadata/version-hint.text"))
+        .await?
+        .bytes()
+        .await?;
+    assert_eq!(hint.as_ref(), b"1");
+    for version in 1..=4 {
+        assert_eq!(
+            metadata_files_for_version(&f.context, version).await?.len(),
+            1
+        );
+    }
+    let latest = find_latest_metadata_file(&f.context.base, &f.url).await?;
+    let metadata =
+        TableMetadata::from_json(&load_metadata_file_bytes(&f.context.base, &latest).await?)?;
+    assert_eq!(metadata.metadata_log.len(), 1);
+    assert_eq!(metadata.properties["revision"], "4");
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_hint_cannot_point_hadoop_readers_to_an_evicted_version() -> TestResult {
+    use crate::io::test_store::{PutFault, TestStore};
+
+    let create = |lose_ack| PutFault::PauseWithoutConditionalUpdate { lose_ack };
+    for (fault, missing) in [
+        (PutFault::Pause, false),
+        (create(false), false),
+        (create(true), false),
+        (create(false), true),
+        (create(true), true),
+    ] {
+        let f = fixture("none", false).await?;
+        let hint = Path::from("table/metadata/version-hint.text");
+        if missing {
+            f.store.inner.delete(&hint).await?;
+        }
+        let mut store = TestStore::new(Arc::new(f.store.inner.clone()));
+        store.fault = Some(("version-hint.text".into(), fault));
+        let store = Arc::new(store);
+        let slow = advance_with_retention(&f, store.clone(), 2..=2);
+        let fast = async {
+            store.paused.notified().await;
+            advance_with_retention(&f, Arc::new(f.store.inner.clone()), 3..=4).await?;
+            if matches!(fault, PutFault::Pause) {
+                assert!(metadata_files_for_version(&f.context, 2).await?.is_empty());
+            } else {
+                // The pending Create could become visible before any post-write check.
+                for version in 2..=4 {
+                    assert_eq!(
+                        metadata_files_for_version(&f.context, version).await?.len(),
+                        1
+                    );
+                }
+                assert!(matches!(
+                    f.store.inner.head(&hint).await,
+                    Err(object_store::Error::NotFound { .. })
+                ));
+            }
+            store.resume.notify_one();
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        timeout(Duration::from_secs(20), async {
+            tokio::try_join!(slow, fast)
+        })
+        .await??;
+        let expected = if matches!(fault, PutFault::Pause) {
+            b"4"
+        } else {
+            b"2"
+        };
+        assert_eq!(
+            f.store.inner.get(&hint).await?.bytes().await?.as_ref(),
+            expected
+        );
+        // A confirmed Create, even after losing the acknowledgement, releases
+        // its own reservation so the next missing hint can be published.
+        f.store.inner.delete(&hint).await?;
+        advance_with_retention(&f, Arc::new(f.store.inner.clone()), 5..=5).await?;
+        assert_eq!(
+            f.store.inner.get(&hint).await?.bytes().await?.as_ref(),
+            b"5"
+        );
+        assert!(metadata_files_for_version(&f.context, 3).await?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_append_cannot_publish_an_evicted_version() -> TestResult {
+    timeout(Duration::from_secs(20), async {
+        let f = fixture("none", false).await?;
+        let pending = tokio::spawn(append(&f, 7).await?);
+        f.store.bootstrap_entered.wait().await;
+
+        // An independent writer advances v1 to v4 and evicts the paused writer's v2 key.
+        advance_with_retention(&f, Arc::new(f.store.inner.clone()), 2..=4).await?;
+        assert!(metadata_files_for_version(&f.context, 2).await?.is_empty());
+        f.store.bootstrap_release.wait().await;
+        let result = pending.await?;
+        let latest = find_latest_metadata_file(&f.context.base, &f.url).await?;
+        let metadata =
+            TableMetadata::from_json(&load_metadata_file_bytes(&f.context.base, &latest).await?)?;
+        assert_eq!(metadata.properties["revision"], "4");
+        assert_eq!(rows(&f.context, &metadata).await?, Vec::<i64>::new());
+        let error = result.err().ok_or("acknowledged invisible append")?;
+        crate::io::test_store::assert_commit_retryability(&error, true);
+        let hint = f
+            .context
+            .prefixed
+            .get(&Path::from("metadata/version-hint.text"))
+            .await?
+            .bytes()
+            .await?;
+        assert_eq!(hint.as_ref(), b"4");
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn competing_creations_share_uncompressed_initial_key() -> TestResult {
     for (slow_codec, fast_codec) in [("none", "gzip"), ("gzip", "none"), ("gzip", "gzip")] {
@@ -643,7 +858,7 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
         ))
     };
 
-    let commit = |value: i64| {
+    let commit = |value: i64, kind: SnapshotUpdateKind| {
         let session = &session;
         let lakehouse_table = &lakehouse_table;
         let f = &f;
@@ -664,8 +879,13 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
                 ],
             )?;
             let input = MemorySourceConfig::try_new_exec(&[vec![actions]], schema, None)?;
-            IcebergCommitExec::new(input, f.url.clone(), None, SnapshotUpdateKind::FastAppend)
-                .execute(0, session.task_ctx())?
+            let mut exec = IcebergCommitExec::new(input, f.url.clone(), None, kind);
+            if kind == SnapshotUpdateKind::RewriteDataFiles {
+                exec = exec.with_removed_data_file_paths(vec![
+                    "memory:///table/data/old-0.parquet".into(),
+                ]);
+            }
+            exec.execute(0, session.task_ctx())?
                 .try_collect::<Vec<_>>()
                 .await?;
             TestResult::Ok(())
@@ -688,7 +908,7 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
                 )
                 .await?;
         }
-        commit(value).await?;
+        commit(value, SnapshotUpdateKind::FastAppend).await?;
 
         let latest = find_latest_metadata_file(&f.context.base, &f.url).await?;
         assert_eq!(metadata_file_version_from_path(&latest), Some(committed));
@@ -703,20 +923,22 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
     // one under the same name, or that no longer records a location although the write was
     // planned with one, is left unchanged and the commit state is unknown.
     let other = "file:///other/metadata/v1.metadata.json".to_string();
-    let replacements = [
-        AlterTableOptions::SetTableProperties {
-            properties: vec![("metadata-location".into(), other.clone())],
-        },
-        AlterTableOptions::UnsetTableProperties {
-            keys: vec!["metadata-location".into()],
-            if_exists: false,
-        },
-    ];
-    for (value, (replacement, expected)) in
-        (3..).zip(replacements.into_iter().zip([Some(other), None]))
-    {
+    for (value, kind, expected) in [
+        (3, SnapshotUpdateKind::FastAppend, Some(other.clone())),
+        (4, SnapshotUpdateKind::RewriteDataFiles, Some(other)),
+        (5, SnapshotUpdateKind::FastAppend, None),
+    ] {
+        let replacement = match &expected {
+            Some(location) => AlterTableOptions::SetTableProperties {
+                properties: vec![("metadata-location".into(), location.clone())],
+            },
+            None => AlterTableOptions::UnsetTableProperties {
+                keys: vec!["metadata-location".into()],
+                if_exists: false,
+            },
+        };
         provider.alter_table(&namespace, "t", replacement).await?;
-        let error = commit(value)
+        let error = commit(value, kind)
             .await
             .err()
             .ok_or("commit into a replaced entry")?;

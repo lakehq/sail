@@ -77,6 +77,9 @@ pub struct LakeSourceCloneOptions {
     pub properties: Vec<(String, String)>,
 }
 
+/// Best-effort storage maintenance to run only after successful publication.
+pub type LakeSourcePostCommit = futures::future::BoxFuture<'static, ()>;
+
 /// A validated clone snapshot and its deferred storage publication.
 /// Preparation must not mutate storage. Publication must never delete shared data.
 pub struct LakeSourceClone {
@@ -84,7 +87,7 @@ pub struct LakeSourceClone {
     pub metadata: LakeSourceMetadata,
     pub publish: futures::future::BoxFuture<'static, Result<()>>,
     /// Best-effort storage maintenance to run after successful publication.
-    pub post_commit: futures::future::BoxFuture<'static, ()>,
+    pub post_commit: LakeSourcePostCommit,
 }
 
 /// Information needed by a lake source to convert an existing Parquet table
@@ -109,7 +112,7 @@ pub struct LakeSourceConvertToDelta {
     pub metadata: LakeSourceMetadata,
     pub publish: futures::future::BoxFuture<'static, Result<()>>,
     /// Best-effort storage maintenance to run after successful publication.
-    pub post_commit: futures::future::BoxFuture<'static, ()>,
+    pub post_commit: LakeSourcePostCommit,
 }
 
 /// A column definition used when catalog DDL asks a lake source to create
@@ -191,8 +194,10 @@ impl LakeSourceCreateTableInfo {
 }
 
 /// Storage metadata created by a lake source before catalog registration.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Default)]
 pub struct LakeSourceCreateTableResult {
+    /// Best-effort storage maintenance to run only after catalog publication succeeds.
+    pub post_commit: Option<LakeSourcePostCommit>,
     pub iceberg_display: Option<Box<crate::catalog::iceberg::IcebergTableDisplay>>,
     pub properties: Vec<(String, String)>,
     /// Authoritative schema and partitioning when registering an existing table.
@@ -438,6 +443,11 @@ pub enum LakeSourceAlterTableOperation {
         columns: Vec<Vec<String>>,
         case_sensitive: bool,
     },
+    /// Synchronizes a Delta IDENTITY column's high-water mark with existing table data.
+    SyncIdentity {
+        column_path: Vec<String>,
+        case_sensitive: bool,
+    },
 }
 
 /// A lakehouse data source with table metadata, DML, and DDL semantics.
@@ -464,6 +474,12 @@ pub trait LakeSource: DataSource {
     /// Whether a read with the given options pins a table snapshot for the statement.
     fn pins_snapshot(&self, options: &[(String, String)]) -> bool {
         !self.selects_table_version(options)
+    }
+
+    /// Whether the format supports widening a column to the incoming type.
+    /// The writer still validates the table's protocol and properties.
+    fn supports_type_widening(&self, _from: &DataType, _to: &DataType) -> bool {
+        false
     }
 
     /// Returns whether CTAS writes can be pre-staged in the catalog before physical planning
@@ -650,6 +666,11 @@ pub trait LakeSource: DataSource {
                 not_impl_err!(
                     "CLUSTER BY alteration not supported for lake source '{}'",
                     self.name()
+                )
+            }
+            LakeSourceAlterTableOperation::SyncIdentity { .. } => {
+                not_impl_err!(
+                    "[DELTA_IDENTITY_COLUMNS_ALTER_NON_DELTA_FORMAT] ALTER TABLE ALTER COLUMN SYNC IDENTITY is only supported by Delta."
                 )
             }
         }?;

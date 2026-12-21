@@ -37,6 +37,8 @@ pub(crate) struct ReplayedTableHeader {
     pub txns: Arc<HashMap<String, Transaction>>,
     pub domain_metadata: Arc<HashMap<String, DomainMetadata>>,
     pub commit_timestamps: Arc<BTreeMap<i64, i64>>,
+    /// Exact validated `.crc` for `version`, populated only on exact checksum hits.
+    pub version_checksum: Option<Arc<VersionChecksum>>,
 }
 
 #[derive(Debug)]
@@ -120,6 +122,12 @@ impl<'a> LogSegmentResolver<'a> {
                         ))
                     })?;
                     meta.location = path;
+                    // A missing modification timestamp need not discard a known size.
+                    if let Ok(size) = u64::try_from(commit.file_size)
+                        && size > 0
+                    {
+                        meta.size = size;
+                    }
                     meta
                 }
             };
@@ -399,15 +407,18 @@ fn validate_and_build_header(
     version: i64,
     checksum: VersionChecksum,
 ) -> Option<ReplayedTableHeader> {
-    if checksum.num_metadata != 1 || checksum.num_protocol != 1 {
+    if !checksum.validate_invariants() {
         debug!(
             "crc-header: invalid checksum at version {version}: \
-             num_metadata={}, num_protocol={}",
-            checksum.num_metadata, checksum.num_protocol
+             num_files={}, table_size_bytes={}, num_metadata={}, num_protocol={}",
+            checksum.num_files,
+            checksum.table_size_bytes,
+            checksum.num_metadata,
+            checksum.num_protocol
         );
         return None;
     }
-    let domain_metadata = match checksum.domain_metadata {
+    let domain_metadata = match checksum.domain_metadata.clone() {
         Some(domains) => {
             let Some(map) = crate::spec::checksum::parse_checksum_domain_metadata(domains) else {
                 debug!(
@@ -429,6 +440,7 @@ fn validate_and_build_header(
     };
     let txns = checksum
         .set_transactions
+        .clone()
         .unwrap_or_default()
         .into_iter()
         .map(|txn| (txn.app_id.clone(), txn))
@@ -443,13 +455,16 @@ fn validate_and_build_header(
         } else {
             BTreeMap::new()
         };
+    let protocol = checksum.protocol.clone();
+    let metadata = checksum.metadata.clone();
     Some(ReplayedTableHeader {
         version,
-        protocol: checksum.protocol,
-        metadata: checksum.metadata,
+        protocol,
+        metadata,
         txns: Arc::new(txns),
         domain_metadata: Arc::new(domain_metadata),
         commit_timestamps: Arc::new(commit_timestamps),
+        version_checksum: Some(Arc::new(checksum)),
     })
 }
 
@@ -770,6 +785,8 @@ mod tests {
             txn_id: None,
             table_size_bytes: 0,
             num_files: 0,
+            num_deleted_records_opt: None,
+            num_deletion_vectors_opt: None,
             num_metadata,
             num_protocol,
             in_commit_timestamp_opt,
@@ -778,6 +795,7 @@ mod tests {
             metadata,
             protocol,
             file_size_histogram: None,
+            deleted_record_counts_histogram_opt: None,
             all_files: None,
         }
     }
