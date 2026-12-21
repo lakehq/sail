@@ -846,7 +846,9 @@ mod tests {
         let input = RecordBatchStreamAdapter::new(
             Arc::new(Schema::empty()),
             stream::once(async {
-                Err(datafusion::common::DataFusionError::Execution("boom".into()))
+                Err(datafusion::common::DataFusionError::Execution(
+                    "boom".into(),
+                ))
             }),
         );
         let (executor, _cancel_rx) = Executor::preparing(ExecutorMetadata {
