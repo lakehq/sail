@@ -42,8 +42,7 @@ impl PlanResolver<'_> {
                 .map(|row| row.into_iter().map(|value| value.expr).collect())
                 .collect::<Vec<Vec<Expr>>>();
             let _nan_column_indices = Self::resolve_values_nan_types(&mut results, &schema)?;
-            self.resolve_values_map_types(&mut results, &schema)?;
-            self.resolve_values_temporal_types(&mut results, &schema)?;
+            self.resolve_values_map_and_temporal_types(&mut results, &schema)?;
             Ok::<_, PlanError>(results)
         }
         .await?;
@@ -202,86 +201,20 @@ impl PlanResolver<'_> {
         Ok(nan_positions)
     }
 
-    fn resolve_values_map_types(
+    fn resolve_values_map_and_temporal_types(
         &self,
         values: &mut [Vec<Expr>],
         schema: &DFSchemaRef,
     ) -> PlanResult<()> {
-        let Some(first_row) = values.first() else {
+        let Some(num_cols) = values.first().map(Vec::len) else {
             return Ok(());
         };
-        if values.len() < 2 {
+        if values.len() < 2 || values.iter().any(|row| row.len() != num_cols) {
             return Ok(());
         }
-        let num_cols = first_row.len();
         for col_idx in 0..num_cols {
             let mut col_fields: Vec<Arc<Field>> = Vec::with_capacity(values.len());
             let mut has_map = false;
-            let mut all_same_type = true;
-            let mut all_same_meta = true;
-            for row in values.iter() {
-                let Some(expr) = row.get(col_idx) else {
-                    continue;
-                };
-                let (_, field) = expr.to_field(schema)?;
-                if let Some(first_field) = col_fields.first() {
-                    if first_field.data_type() != field.data_type() {
-                        all_same_type = false;
-                    }
-                    if first_field.metadata() != field.metadata() {
-                        all_same_meta = false;
-                    }
-                }
-                has_map |= matches!(field.data_type(), DataType::Map(..));
-                col_fields.push(field);
-            }
-            if !has_map || (all_same_type && all_same_meta) {
-                continue;
-            }
-            let contributing_fields: Vec<&Field> = col_fields
-                .iter()
-                .map(AsRef::as_ref)
-                .filter(|field| {
-                    !field.data_type().is_null() && !is_empty_null_key_map(field.data_type())
-                })
-                .collect();
-            let Some((first_field, rest_fields)) = contributing_fields.split_first() else {
-                continue;
-            };
-            let Some(common_dt) = rest_fields
-                .iter()
-                .try_fold(first_field.data_type().clone(), |acc, next| {
-                    set_operation_coercion(&acc, next.data_type(), self.config.ansi_mode)
-                })
-            else {
-                continue;
-            };
-            let contributing_types: Vec<&DataType> = contributing_fields
-                .iter()
-                .map(|field| field.data_type())
-                .collect();
-            let common_dt = coerce_nested_type(common_dt, &contributing_types)?;
-            let unified_field =
-                coerced_type_field(&Field::new("cast", common_dt, true), &contributing_fields)?;
-            apply_values_column_coercion(values, col_idx, &col_fields, &unified_field);
-        }
-        Ok(())
-    }
-
-    fn resolve_values_temporal_types(
-        &self,
-        values: &mut [Vec<Expr>],
-        schema: &DFSchemaRef,
-    ) -> PlanResult<()> {
-        let Some(first_row) = values.first() else {
-            return Ok(());
-        };
-        if values.len() < 2 {
-            return Ok(());
-        }
-        let num_cols = first_row.len();
-        for col_idx in 0..num_cols {
-            let mut col_fields: Vec<Arc<Field>> = Vec::with_capacity(values.len());
             let mut has_temporal = false;
             let mut all_same_type = true;
             let mut all_same_meta = true;
@@ -298,33 +231,42 @@ impl PlanResolver<'_> {
                         all_same_meta = false;
                     }
                 }
+                has_map |= matches!(field.data_type(), DataType::Map(..));
                 has_temporal |= contains_temporal_or_interval_type(field.data_type());
                 col_fields.push(field);
             }
-            if !has_temporal || (all_same_type && all_same_meta) {
+            if (!has_map && !has_temporal) || (all_same_type && all_same_meta) {
                 continue;
             }
-            let Some(first_dt) = col_fields.first().map(|field| field.data_type().clone()) else {
-                continue;
-            };
-            let common = if all_same_type {
-                Some(first_dt)
-            } else {
-                col_fields.iter().skip(1).try_fold(first_dt, |acc, next| {
-                    set_operation_coercion(&acc, next.data_type(), self.config.ansi_mode)
+            let contributing_fields: Vec<&Field> = col_fields
+                .iter()
+                .map(AsRef::as_ref)
+                .filter(|field| {
+                    !field.data_type().is_null()
+                        && (!has_map || !is_empty_null_key_map(field.data_type()))
                 })
-            };
-            let Some(common_dt) = common else {
+                .collect();
+            let Some((first_field, rest_fields)) = contributing_fields.split_first() else {
                 continue;
             };
-            let source_types = col_fields
+            let Some(common_dt) = (if all_same_type {
+                Some(first_field.data_type().clone())
+            } else {
+                rest_fields
+                    .iter()
+                    .try_fold(first_field.data_type().clone(), |acc, next| {
+                        set_operation_coercion(&acc, next.data_type(), self.config.ansi_mode)
+                    })
+            }) else {
+                continue;
+            };
+            let contributing_types: Vec<&DataType> = contributing_fields
                 .iter()
                 .map(|field| field.data_type())
-                .collect::<Vec<_>>();
-            let common_dt = coerce_nested_type(common_dt, &source_types)?;
-            let source_fields = col_fields.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+                .collect();
+            let common_dt = coerce_nested_type(common_dt, &contributing_types)?;
             let unified_field =
-                coerced_type_field(&Field::new("cast", common_dt, true), &source_fields)?;
+                coerced_type_field(&Field::new("cast", common_dt, true), &contributing_fields)?;
             apply_values_column_coercion(values, col_idx, &col_fields, &unified_field);
         }
         Ok(())

@@ -20,6 +20,7 @@ use sail_common_datafusion::type_coercion::binary_type_coercion::{
 };
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
+use sail_function::scalar::conditional::SparkNullIf;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
@@ -28,6 +29,7 @@ use sail_logical_optimizer::type_coercion::{
     coerce_array_signature_time_arguments, pin_nested_comparison_value,
 };
 
+use super::cast::build_rename_target_type;
 use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal};
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
@@ -357,6 +359,53 @@ pub(super) fn coerce_comparison_predicate(
             let (left, right) = coerce_comparison_pair(*left, *right, op, schema, config)?;
             expr::Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))
         }
+        expr::Expr::Case(mut case) if case.expr.is_none() => {
+            case.when_then_expr = case
+                .when_then_expr
+                .into_iter()
+                .map(|(when, then)| {
+                    Ok((
+                        Box::new(coerce_comparison_predicate(*when, schema, config)?),
+                        then,
+                    ))
+                })
+                .collect::<PlanResult<Vec<_>>>()?;
+            expr::Expr::Case(case)
+        }
+        expr::Expr::ScalarFunction(mut func) if func.func.inner().is::<SparkNullIf>() => {
+            let (left, right) = func.args.two()?;
+            let orig_left_type = left.get_type(schema.as_ref())?;
+            let ((aligned_left, left_renamed), (aligned_right, _)) = align_comparison_inputs(
+                vec![(left, schema.as_ref()), (right, schema.as_ref())],
+                config.case_sensitive,
+            )?
+            .two()?;
+            let restore_type = if left_renamed {
+                let aligned_left_type = aligned_left.get_type(schema.as_ref())?;
+                let aligned_right_type = aligned_right.get_type(schema.as_ref())?;
+                let target = if let Ok(coerced) = func
+                    .func
+                    .inner()
+                    .coerce_types(&[aligned_left_type, aligned_right_type])
+                    && let Some(coerced_lhs) = coerced.into_iter().next()
+                {
+                    build_rename_target_type(&coerced_lhs, &orig_left_type)
+                } else {
+                    orig_left_type
+                };
+                Some(target)
+            } else {
+                None
+            };
+            func.args = vec![aligned_left, aligned_right];
+            let nullif_expr = expr::Expr::ScalarFunction(func);
+            match restore_type {
+                Some(target_type) => {
+                    ScalarUDF::from(StructRename::new(target_type)).call(vec![nullif_expr])
+                }
+                None => nullif_expr,
+            }
+        }
         expr::Expr::InList(InList {
             expr,
             list,
@@ -678,22 +727,15 @@ fn coerce_case_result_values(
     };
     let coerce =
         |value: Box<expr::Expr>, source_field: &Field| -> DataFusionResult<Box<expr::Expr>> {
-            let data_type = source_field.data_type();
-            if data_type.is_null() {
+            if source_field.data_type().is_null() {
                 // The analyzer casts NULL values, including parameters that are not bound yet.
                 Ok(value)
-            } else if data_type != &common_type && is_time_type(&common_type) {
-                Ok(Box::new(cast_with_coerced_time_precision(
-                    *value,
-                    &common_type,
-                    &time_peers,
-                    schema,
-                )?))
             } else {
                 Ok(Box::new(cast_case_result_value(
                     *value,
-                    data_type,
+                    source_field,
                     &common_type,
+                    &time_peers,
                     schema,
                 )?))
             }

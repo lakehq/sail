@@ -188,8 +188,8 @@ impl ScalarUDFImpl for CoalesceFunc {
                 match arg {
                     ColumnarValue::Array(array) => {
                         let masked_holder;
-                        let array_to_cast = if remainder.true_count() < remainder.len()
-                            && needs_fallible_cast(array.data_type(), &return_type)
+                        let array_to_cast = if needs_fallible_cast(array.data_type(), &return_type)
+                            && remainder.true_count() < remainder.len()
                         {
                             masked_holder = mask_inactive_rows(&array, &remainder)?;
                             &masked_holder
@@ -344,7 +344,13 @@ impl ScalarUDFImpl for CoalesceFunc {
                 return Ok(ExprSimplifyResult::Simplified(CoalesceLazy::call(args)?));
             }
             Some(i) => {
-                if !tail_matches_return(&arg_fields, i, return_type)? {
+                if !tail_matches_return(
+                    self,
+                    &arg_fields,
+                    &scalar_arguments,
+                    i,
+                    return_field.as_ref(),
+                )? {
                     return Ok(ExprSimplifyResult::Simplified(CoalesceLazy::call(args)?));
                 }
                 let prefix = args.get(..i).unwrap_or_default();
@@ -465,7 +471,6 @@ fn is_unpackable_dict_value(dt: &DataType) -> bool {
             | DataType::ListView(_)
             | DataType::LargeListView(_)
             | DataType::Map(_, _)
-            | DataType::Union(_, _)
             | DataType::RunEndEncoded(_, _)
             | DataType::Dictionary(_, _)
     )
@@ -586,17 +591,33 @@ fn all_rest_infallible(
 }
 
 fn tail_matches_return(
+    func: &CoalesceFunc,
     arg_fields: &[FieldRef],
+    scalar_arguments: &[Option<&ScalarValue>],
     start: usize,
-    return_type: &DataType,
+    return_field: &Field,
 ) -> Result<bool> {
-    let tail_types = arg_fields
-        .get(start..)
-        .unwrap_or_default()
+    let Some((tail_fields, tail_scalars)) =
+        arg_fields.get(start..).zip(scalar_arguments.get(start..))
+    else {
+        return Ok(false);
+    };
+    if tail_fields.is_empty() {
+        return Ok(false);
+    }
+    let tail_types = tail_fields
         .iter()
         .map(|f| f.data_type().clone())
         .collect::<Vec<_>>();
-    Ok(resolve_coalesce_type(&tail_types)?.as_ref() == Some(return_type))
+    if resolve_coalesce_type(&tail_types)?.as_ref() != Some(return_field.data_type()) {
+        return Ok(false);
+    }
+    let tail_field = func.return_field_from_args(ReturnFieldArgs {
+        arg_fields: tail_fields,
+        scalar_arguments: tail_scalars,
+    })?;
+    Ok(tail_field.data_type() == return_field.data_type()
+        && tail_field.metadata() == return_field.metadata())
 }
 
 #[cfg(test)]

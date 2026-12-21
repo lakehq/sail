@@ -108,7 +108,9 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let left_type = left_field.data_type().clone();
     // The CASE lowering below evaluates the first argument twice, so a volatile first argument
     // delegates to `SparkNullIf` (which preserves the first argument's `TIME` type/precision while
-    // delegating non-`TIME` inputs to DataFusion's `NullIfFunc`).
+    // delegating non-`TIME` inputs to DataFusion's `NullIfFunc`). Struct comparison alignment
+    // (swapped, disjoint, and duplicate field names) is applied uniformly to both paths by
+    // `coerce_comparison_predicate`.
     if left.is_volatile() {
         return Ok(ScalarUDF::from(SparkNullIf::new()).call(vec![left, right]));
     }

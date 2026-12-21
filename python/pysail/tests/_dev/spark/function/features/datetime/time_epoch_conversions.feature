@@ -824,29 +824,142 @@ Feature: Epoch timestamp/date/time conversions and non-null current temporal fun
         | IN subquery | SELECT count(*) FROM (SELECT TIME '00:00:01.1234567' AS t) WHERE t IN (SELECT 'invalid') |
 
     @spark-4.1
-    Scenario: Volatile NULLIF compares structs positionally for swapped and disjoint leaf-widened fields
+    Scenario: NULLIF compares structs positionally for swapped and duplicate leaf-widened fields
       Given config spark.sql.timeType.enabled = true
       When query
         """
         SELECT
+          typeof(NULLIF(
+            named_struct('a', TIME '00:00:01', 'b', TIME '00:00:02'),
+            named_struct('b', TIME '00:00:02', 'a', TIME '00:00:01')
+          )) AS nv_swap_tp,
+          CAST(NULLIF(
+            named_struct('a', TIME '00:00:01', 'b', TIME '00:00:02'),
+            named_struct('b', TIME '00:00:02', 'a', TIME '00:00:01')
+          ) AS STRING) AS nv_swap_str,
+          typeof(NULLIF(
+            CASE WHEN rand() >= 0
+              THEN named_struct('a', TIME '00:00:01', 'b', TIME '00:00:02')
+              ELSE named_struct('a', TIME '00:00:03', 'b', TIME '00:00:04')
+            END,
+            named_struct('b', TIME '00:00:02', 'a', TIME '00:00:01')
+          )) AS vol_swap_tp,
           CAST(NULLIF(
             CASE WHEN rand() >= 0
               THEN named_struct('a', TIME '00:00:01', 'b', TIME '00:00:02')
               ELSE named_struct('a', TIME '00:00:03', 'b', TIME '00:00:04')
             END,
             named_struct('b', TIME '00:00:02', 'a', TIME '00:00:01')
-          ) AS STRING) AS swapped_str,
-          NULLIF(
+          ) AS STRING) AS vol_swap_str,
+          typeof(NULLIF(
+            named_struct('a', TIME '00:00:05', 'a', 1),
+            named_struct('a', TIME '00:00:05', 'a', 1L)
+          )) AS nv_dup_tp,
+          CAST(NULLIF(
+            named_struct('a', TIME '00:00:05', 'a', 1),
+            named_struct('a', TIME '00:00:05', 'a', 1L)
+          ) AS STRING) AS nv_dup_str,
+          typeof(NULLIF(
             CASE WHEN rand() >= 0
-              THEN named_struct('a', TIME '00:00:01', 'b', 1)
-              ELSE named_struct('a', TIME '00:00:03', 'b', 2)
+              THEN named_struct('a', TIME '00:00:05', 'a', 1)
+              ELSE named_struct('a', TIME '00:00:06', 'a', 2)
             END,
-            named_struct('x', TIME '00:00:01', 'y', 1L)
-          ) AS disjoint_widen
+            named_struct('a', TIME '00:00:05', 'a', 1L)
+          )) AS vol_dup_tp,
+          CAST(NULLIF(
+            CASE WHEN rand() >= 0
+              THEN named_struct('a', TIME '00:00:05', 'a', 1)
+              ELSE named_struct('a', TIME '00:00:06', 'a', 2)
+            END,
+            named_struct('a', TIME '00:00:05', 'a', 1L)
+          ) AS STRING) AS vol_dup_str
         """
       Then query result
-        | swapped_str          | disjoint_widen |
-        | {00:00:01, 00:00:02} | NULL           |
+        | nv_swap_tp                  | nv_swap_str          | vol_swap_tp                 | vol_swap_str         | nv_dup_tp               | nv_dup_str | vol_dup_tp              | vol_dup_str |
+        | struct<a:time(6),b:time(6)> | {00:00:01, 00:00:02} | struct<a:time(6),b:time(6)> | {00:00:01, 00:00:02} | struct<a:time(6),a:int> | NULL       | struct<a:time(6),a:int> | NULL        |
+
+    @spark-4.1
+    Scenario Outline: NULLIF rejects disjoint-name leaf-widened structs: <case>
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT <expr>
+        """
+      Then query error (?i)cannot coerce struct fields|DATATYPE_MISMATCH
+
+      Examples:
+        | case         | expr                                                                                                                                                                     |
+        | non-volatile | NULLIF(named_struct('a', TIME '00:00:01', 'b', 1), named_struct('x', TIME '00:00:01', 'y', 1L))                                                                          |
+        | volatile     | NULLIF(CASE WHEN rand() >= 0 THEN named_struct('a', TIME '00:00:01', 'b', 1) ELSE named_struct('a', TIME '00:00:03', 'b', 2) END, named_struct('x', TIME '00:00:01', 'y', 1L)) |
+
+    @spark-4.1
+    Scenario: COALESCE with TIME(9), volatile TIME(7), and STRING preserves TIME(9) precision
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          id,
+          typeof(COALESCE(
+            CASE WHEN id = 0 THEN TIME '00:00:01.123456789' END,
+            CASE WHEN id = 1 AND rand() >= 0 THEN TIME '00:00:02.1234567' END,
+            '00:00:03.123456789'
+          )) AS tp,
+          CAST(COALESCE(
+            CASE WHEN id = 0 THEN TIME '00:00:01.123456789' END,
+            CASE WHEN id = 1 AND rand() >= 0 THEN TIME '00:00:02.1234567' END,
+            '00:00:03.123456789'
+          ) AS STRING) AS v
+        FROM range(3)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | tp      | v                  |
+        | 0  | time(9) | 00:00:01.123456789 |
+        | 1  | time(9) | 00:00:02.1234567   |
+        | 2  | time(9) | 00:00:03.123456789 |
+
+    @spark-4.1
+    @sail-only
+    Scenario: array_position coerces STRING against ARRAY<TIME(7)> at TIME(7) precision
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          array_position(array(TIME '00:00:01.1234567'), '00:00:01.12345678') AS pos_arr_t7,
+          array_position(array('00:00:01.12345678'), TIME '00:00:01.1234567') AS pos_elem_t7
+        """
+      Then query result
+        | pos_arr_t7 | pos_elem_t7 |
+        | 1          | 1           |
+
+    @spark-4.1
+    @sail-only
+    Scenario: Non-ANSI STRING to TIME(7) coercion in COALESCE, array_union, concat, and map_concat widens nested nullability
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          id,
+          CAST(COALESCE(
+            CASE WHEN id = 0 THEN named_struct('t', TIME '00:00:01.1234567') ELSE NULL END,
+            named_struct('t', 'not-a-time')
+          ) AS STRING) AS coal_struct,
+          CAST(array_union(
+            array(named_struct('t', TIME '00:00:01.1234567')),
+            array(named_struct('t', 'not-a-time'))
+          ) AS STRING) AS au_struct,
+          concat(array(TIME '00:00:01.1234567'), array('not-a-time')) AS cat_arr,
+          map_concat(map(1, TIME '00:00:01.1234567'), map(2, 'not-a-time')) AS mc_map
+        FROM range(2)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | coal_struct        | au_struct                    | cat_arr                  | mc_map                             |
+        | 0  | {00:00:01.1234567} | [{00:00:01.1234567}, {null}] | [00:00:01.1234567, NULL] | {1 -> 00:00:01.1234567, 2 -> NULL} |
+        | 1  | {null}             | [{00:00:01.1234567}, {null}] | [00:00:01.1234567, NULL] | {1 -> 00:00:01.1234567, 2 -> NULL} |
 
     @spark-4.1
     Scenario: VALUES of Map widens TIME precision, DATE to TIMESTAMP, NULL rows, and map value nullability

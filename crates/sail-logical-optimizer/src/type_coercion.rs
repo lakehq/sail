@@ -2478,6 +2478,28 @@ pub fn coerce_array_signature_time_arguments(
     Ok(result.update_data(|args| Expr::ScalarFunction(ScalarFunction::new_udf(func, args))))
 }
 
+fn list_element_field(data_type: &DataType) -> Option<&FieldRef> {
+    match unwrap_dictionary_and_ree(data_type) {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field) => Some(field),
+        _ => None,
+    }
+}
+
+fn with_list_element_field(data_type: &DataType, elem_field: FieldRef) -> DataType {
+    match data_type {
+        DataType::List(_) => DataType::List(elem_field),
+        DataType::LargeList(_) => DataType::LargeList(elem_field),
+        DataType::FixedSizeList(_, size) => DataType::FixedSizeList(elem_field, *size),
+        DataType::ListView(_) => DataType::ListView(elem_field),
+        DataType::LargeListView(_) => DataType::LargeListView(elem_field),
+        _ => data_type.clone(),
+    }
+}
+
 /// Coerces scalar function arguments while materializing successful implicit
 /// casts of literals. This preserves the literal for subsequent calls to
 /// `return_field_from_args` without treating user-written `Cast` or `TryCast`
@@ -2498,36 +2520,71 @@ fn coerce_scalar_function_arguments_for_signature<F: UDFCoercionExt>(
         .into_iter()
         .map(|field| field.data_type().clone())
         .collect::<Vec<_>>();
-    let has_time_source = current_fields
+    let time_source_peers: Vec<(FieldRef, &DataType)> = current_fields
         .iter()
-        .any(|field| is_time_data_type(field.data_type()));
+        .zip(&coerced_types)
+        .filter_map(|(src, tgt)| {
+            if is_time_data_type(src.data_type()) {
+                Some((Arc::clone(src), unwrap_dictionary_and_ree(tgt)))
+            } else if let (Some(src_elem), Some(tgt_elem)) =
+                (list_element_field(src.data_type()), list_element_field(tgt))
+                && is_time_data_type(src_elem.data_type())
+            {
+                Some((
+                    Arc::clone(src_elem),
+                    unwrap_dictionary_and_ree(tgt_elem.data_type()),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
 
     expressions
         .into_iter()
         .zip(&current_fields)
         .zip(&coerced_types)
         .map(|((expr, current_field), data_type)| {
-            let peer_fields: Vec<FieldRef> = if has_time_source
+            let mut target_type = None;
+            let mut peer_fields: Vec<FieldRef> = Vec::new();
+            if !time_source_peers.is_empty()
                 && !is_time_data_type(current_field.data_type())
                 && is_time_data_type(data_type)
             {
-                current_fields
+                let target_leaf = unwrap_dictionary_and_ree(data_type);
+                peer_fields = time_source_peers
                     .iter()
-                    .zip(&coerced_types)
-                    .filter(|&(src, tgt)| {
-                        is_time_data_type(src.data_type())
-                            && unwrap_dictionary_and_ree(tgt)
-                                == unwrap_dictionary_and_ree(data_type)
-                    })
+                    .filter(|&(_, peer_tgt)| *peer_tgt == target_leaf)
                     .map(|(src, _)| Arc::clone(src))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+                    .collect();
+            } else if !time_source_peers.is_empty()
+                && let (Some(src_elem), Some(tgt_elem)) = (
+                    list_element_field(current_field.data_type()),
+                    list_element_field(data_type),
+                )
+                && !is_time_data_type(src_elem.data_type())
+                && is_time_data_type(tgt_elem.data_type())
+            {
+                let target_leaf = unwrap_dictionary_and_ree(tgt_elem.data_type());
+                let elem_peers: Vec<&Field> = time_source_peers
+                    .iter()
+                    .filter(|&(_, peer_tgt)| *peer_tgt == target_leaf)
+                    .map(|(src, _)| src.as_ref())
+                    .collect();
+                if !elem_peers.is_empty() {
+                    let coerced = coerced_type_field(tgt_elem.as_ref(), &elem_peers)?;
+                    let nullable = tgt_elem.is_nullable()
+                        || cast_forces_nullable(src_elem.data_type(), tgt_elem.data_type());
+                    let new_elem = Arc::new(
+                        overlay_type_metadata(tgt_elem.as_ref(), &coerced).with_nullable(nullable),
+                    );
+                    target_type = Some(with_list_element_field(data_type, new_elem));
+                }
+            }
             coerce_scalar_function_argument(
                 expr,
                 current_field.as_ref(),
-                data_type,
+                target_type.as_ref().unwrap_or(data_type),
                 &peer_fields,
                 schema,
             )
@@ -2571,6 +2628,12 @@ fn is_time_data_type(data_type: &DataType) -> bool {
     )
 }
 
+/// Returns whether `field` represents an explicit target field on `Expr::Cast` rather than
+/// DataFusion's type-only cast sentinel (`name.is_empty() && is_nullable() && metadata.is_empty()`).
+pub(crate) fn is_explicit_cast_target(field: &Field) -> bool {
+    !(field.name().is_empty() && field.is_nullable() && field.metadata().is_empty())
+}
+
 /// Synchronizes an explicit-target `Expr::Cast` field's nullability with DataFusion's logical
 /// `Expr::Cast::to_field` nullability (`inner.nullable(schema)`), so physical
 /// `CastExpr::resolved_target_field` (which uses `field.is_nullable()` verbatim) cannot diverge
@@ -2585,14 +2648,12 @@ pub(crate) fn sync_explicit_cast_field(
     inner: &Expr,
     schema: &DFSchema,
 ) -> (FieldRef, bool) {
-    let is_explicit_target =
-        !(field.name().is_empty() && field.is_nullable() && field.metadata().is_empty());
-    if is_explicit_target
+    if is_explicit_cast_target(&field)
         && let Ok(inner_nullable) = inner.nullable(schema)
         && inner_nullable != field.is_nullable()
     {
         let mut synced = field.as_ref().clone().with_nullable(inner_nullable);
-        if synced.name().is_empty() && synced.is_nullable() && synced.metadata().is_empty() {
+        if !is_explicit_cast_target(&synced) {
             synced = synced.with_name("cast");
         }
         return (Arc::new(synced), true);
@@ -2913,7 +2974,7 @@ fn coerce_case_expression(
                     Box::new(e),
                 )
             })?;
-            let then = cast_case_result_value_with_peers(
+            let then = cast_case_result_value(
                 *then,
                 then_field.as_ref(),
                 &then_else_coerce_type,
@@ -2927,7 +2988,7 @@ fn coerce_case_expression(
         .else_expr
         .zip(else_field.as_ref())
         .map(|(expr, else_field)| {
-            cast_case_result_value_with_peers(
+            cast_case_result_value(
                 *expr,
                 else_field.as_ref(),
                 &then_else_coerce_type,
@@ -2967,7 +3028,12 @@ pub fn case_result_type(then_types: &[DataType], else_type: Option<&DataType>) -
     coerce_nested_type(common_type, &sources).ok()
 }
 
-fn cast_case_result_value_with_peers(
+/// Casts a result value of a CASE expression from its type to the common type of the values.
+///
+/// A value of a nested type is cast even if it already has the common type. Constant folding can
+/// make nested fields of the value non-nullable later (e.g. `array(named_struct('a', 1))`), but
+/// CASE evaluation requires every value to have exactly the type of the expression.
+pub fn cast_case_result_value(
     value: Expr,
     source_field: &Field,
     common_type: &DataType,
@@ -2985,24 +3051,6 @@ fn cast_case_result_value_with_peers(
             peer_fields,
             schema,
         )
-    }
-}
-
-/// Casts a result value of a CASE expression from its type to the common type of the values.
-///
-/// A value of a nested type is cast even if it already has the common type. Constant folding can
-/// make nested fields of the value non-nullable later (e.g. `array(named_struct('a', 1))`), but
-/// CASE evaluation requires every value to have exactly the type of the expression.
-pub fn cast_case_result_value(
-    value: Expr,
-    data_type: &DataType,
-    common_type: &DataType,
-    schema: &DFSchema,
-) -> Result<Expr> {
-    if data_type == common_type {
-        Ok(cast_nested_value(value, common_type))
-    } else {
-        value.cast_to(common_type, schema)
     }
 }
 

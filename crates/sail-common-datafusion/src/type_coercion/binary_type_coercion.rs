@@ -944,8 +944,10 @@ pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<
     }
 
     let mut widened_fields: Vec<Option<Field>> = Vec::with_capacity(struct_types.len());
+    let mut field_nullables: Vec<bool> = Vec::with_capacity(struct_types.len());
     for (i, target_dt) in struct_types.iter().enumerate() {
         let mut has_time_meta = false;
+        let mut nullable = false;
         let mut source_fields: Vec<&Field> = Vec::with_capacity(data_types.len());
         for s in data_types {
             if let DataType::Struct(fields) = s
@@ -954,6 +956,7 @@ pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<
                 if crate::metadata::contains_time_precision_metadata(f) {
                     has_time_meta = true;
                 }
+                nullable |= f.is_nullable() || cast_forces_nullable(f.data_type(), target_dt);
                 source_fields.push(f.as_ref());
             }
         }
@@ -964,6 +967,7 @@ pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<
             None
         };
         widened_fields.push(widened);
+        field_nullables.push(nullable);
     }
 
     let mut final_struct_types = Vec::with_capacity(data_types.len());
@@ -972,8 +976,7 @@ pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<
         if let DataType::Struct(fields) = s {
             for (i, f) in fields.iter().enumerate() {
                 if let Some(target_dt) = struct_types.get(i) {
-                    let nullable =
-                        f.is_nullable() || cast_forces_nullable(f.data_type(), target_dt);
+                    let nullable = field_nullables.get(i).copied().unwrap_or(true);
                     let field = Arc::unwrap_or_clone(Arc::clone(f))
                         .with_data_type(target_dt.to_owned())
                         .with_nullable(nullable);

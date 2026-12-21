@@ -1026,7 +1026,7 @@ fn needs_struct_field_rename(from: &DataType, to: &DataType) -> bool {
 /// Build a target type that has the names from `to` but the data types from
 /// `from`. The result is what `StructRename` produces; the subsequent
 /// regular CAST then handles any leaf-type conversion.
-fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
+pub(super) fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
     let renamed_child = |src: &Field, tgt: &Field| {
         Arc::new(
             Field::new(
@@ -1082,18 +1082,17 @@ fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
         (DataType::Union(src_fields, src_mode), DataType::Union(tgt_fields, tgt_mode))
             if src_mode == tgt_mode
                 && src_fields.len() == tgt_fields.len()
-                && src_fields
+                && tgt_fields
                     .iter()
-                    .all(|(id_a, _)| tgt_fields.iter().any(|(id_b, _)| id_b == id_a)) =>
+                    .all(|(id_b, _)| src_fields.iter().any(|(id_a, _)| id_a == id_b)) =>
         {
-            let (type_ids, new_fields): (Vec<i8>, Vec<Arc<Field>>) = src_fields
+            let (type_ids, new_fields): (Vec<i8>, Vec<Arc<Field>>) = tgt_fields
                 .iter()
-                .map(|(id, src)| {
-                    let new_dt = tgt_fields.iter().find(|(id_b, _)| *id_b == id).map_or_else(
-                        || src.data_type().clone(),
-                        |(_, tgt)| build_rename_target_type(src.data_type(), tgt.data_type()),
-                    );
-                    let new_field = Arc::new(src.as_ref().clone().with_data_type(new_dt));
+                .map(|(id, tgt)| {
+                    let new_field = src_fields
+                        .iter()
+                        .find(|(id_a, _)| *id_a == id)
+                        .map_or_else(|| Arc::clone(tgt), |(_, src)| renamed_child(src, tgt));
                     (id, new_field)
                 })
                 .unzip();

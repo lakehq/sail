@@ -21,7 +21,9 @@ use sail_common_datafusion::array::transform::equals_datatype_aligned;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
-use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
+use sail_common_datafusion::type_coercion::binary_type_coercion::{
+    cast_forces_nullable, try_type_union_resolution,
+};
 use sail_common_datafusion::utils::items::ItemTaker;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -510,11 +512,11 @@ fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType
             let Some(data_type) = merge_list_types(left.data_type(), right.data_type())? else {
                 return Ok(None);
             };
-            let target = Field::new(
-                left.name(),
-                data_type,
-                left.is_nullable() || right.is_nullable(),
-            );
+            let nullable = left.is_nullable()
+                || right.is_nullable()
+                || cast_forces_nullable(left.data_type(), &data_type)
+                || cast_forces_nullable(right.data_type(), &data_type);
+            let target = Field::new(left.name(), data_type, nullable);
             let merged = coerced_type_field(&target, &[left.as_ref(), right.as_ref()])?;
             Ok(Some(DataType::List(Arc::new(merged))))
         }

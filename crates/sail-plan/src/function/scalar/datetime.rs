@@ -80,8 +80,34 @@ fn canonical_ts_ltz() -> DataType {
 fn unpack_if_wrapped(expr: Expr, dt: &DataType, raw: &DataType) -> Expr {
     if dt == raw {
         expr
+    } else if unpacked_values_nullable(dt) {
+        try_cast(expr, raw.clone())
     } else {
         cast(expr, raw.clone())
+    }
+}
+
+/// Emits a lossless cast to `target` while widening logical and physical nullability whenever
+/// unpacking an encoded column (such as non-nullable-outer `RunEndEncoded` or `Dictionary` with
+/// nullable values) or `force_nullable` requires a nullable output. Uses `Expr::TryCast` because
+/// DataFusion's `Expr::Cast::to_field` always inherits the input expression's outer nullability.
+fn cast_lossless_nullable(
+    expr: Expr,
+    field: &Field,
+    target: DataType,
+    force_nullable: bool,
+) -> Expr {
+    if unpacked_values_nullable(field.data_type()) || force_nullable {
+        try_cast(expr, target)
+    } else {
+        Expr::Cast(Cast::new_from_field(
+            Box::new(expr),
+            Arc::new(Field::new(
+                field.name(),
+                target,
+                field.is_nullable() || field.data_type().is_null(),
+            )),
+        ))
     }
 }
 
@@ -319,17 +345,10 @@ fn coerce_spark_int(
     let (_, field) = expr.to_field(ctx.schema)?;
     let dt = field.data_type();
     let leaf = unwrap_dictionary_and_ree(dt);
-    let input_nullable = field.is_nullable() || dt.is_null() || unpacked_values_nullable(dt);
     let ansi_mode = ctx.plan_config.ansi_mode;
     let target = match mode {
         IntCoercion::ExpectsInt32 | IntCoercion::ImplicitInt32 => DataType::Int32,
         IntCoercion::ImplicitInt64 => DataType::Int64,
-    };
-    let cast_preserving_nullability = |e: Expr, to: DataType| {
-        Expr::Cast(Cast::new_from_field(
-            Box::new(e),
-            Arc::new(Field::new(field.name(), to, input_nullable)),
-        ))
     };
 
     if leaf.is_null() {
@@ -339,7 +358,7 @@ fn coerce_spark_int(
         return Ok(if dt == &target {
             expr
         } else {
-            cast_preserving_nullability(expr, target)
+            cast_lossless_nullable(expr, field.as_ref(), target, false)
         });
     }
     let is_widening = match mode {
@@ -358,7 +377,7 @@ fn coerce_spark_int(
         ),
     };
     if is_widening {
-        return Ok(cast_preserving_nullability(expr, target));
+        return Ok(cast_lossless_nullable(expr, field.as_ref(), target, false));
     }
     if leaf.is_string() {
         return match mode {
@@ -398,7 +417,6 @@ fn coerce_ansi_store_assign_decimal_sec(
     let (_, field) = expr.to_field(ctx.schema)?;
     let dt = field.data_type();
     let leaf = unwrap_dictionary_and_ree(dt);
-    let input_nullable = field.is_nullable() || dt.is_null() || unpacked_values_nullable(dt);
     let ansi_mode = ctx.plan_config.ansi_mode;
 
     match leaf {
@@ -408,13 +426,15 @@ fn coerce_ansi_store_assign_decimal_sec(
         | DataType::Int32
         | DataType::UInt8
         | DataType::UInt16
-        | DataType::UInt32 => Ok(Expr::Cast(Cast::new_from_field(
-            Box::new(expr),
-            Arc::new(Field::new(field.name(), target_dt, input_nullable)),
-        ))),
+        | DataType::UInt32 => Ok(cast_lossless_nullable(
+            expr,
+            field.as_ref(),
+            target_dt,
+            false,
+        )),
         DataType::Float16 | DataType::Float32 | DataType::Float64 => {
             let float_expr = if matches!(leaf, DataType::Float16) {
-                cast(expr, DataType::Float32)
+                cast_lossless_nullable(expr, field.as_ref(), DataType::Float32, false)
             } else {
                 unpack_if_wrapped(expr, dt, leaf)
             };
@@ -443,14 +463,12 @@ fn coerce_ansi_store_assign_decimal_sec(
             } else {
                 let force_nullable =
                     !(*p <= precision && *s == 6) && target_int_digits <= src_int_digits;
-                Ok(Expr::Cast(Cast::new_from_field(
-                    Box::new(expr),
-                    Arc::new(Field::new(
-                        field.name(),
-                        target_dt,
-                        input_nullable || force_nullable,
-                    )),
-                )))
+                Ok(cast_lossless_nullable(
+                    expr,
+                    field.as_ref(),
+                    target_dt,
+                    force_nullable,
+                ))
             }
         }
         DataType::Int64 | DataType::UInt64 => Ok(if ansi_mode {

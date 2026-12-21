@@ -21,7 +21,7 @@ use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::hll_sketch::HllSketchAgg;
 
 use crate::nested_cast::rewrite_plan_casts;
-use crate::type_coercion::sync_explicit_cast_field;
+use crate::type_coercion::{is_explicit_cast_target, sync_explicit_cast_field};
 
 /// Extend the existing simplification pass with exact numeric widening comparisons.
 #[derive(Debug, Default)]
@@ -125,10 +125,7 @@ fn sync_explicit_cast_nullability(plan: LogicalPlan) -> Result<Transformed<Logic
         has_explicit_cast = expr.exists(|e| {
             Ok(matches!(
                 e,
-                Expr::Cast(Cast { field, .. })
-                    if !(field.name().is_empty()
-                        && field.is_nullable()
-                        && field.metadata().is_empty())
+                Expr::Cast(Cast { field, .. }) if is_explicit_cast_target(field)
             ))
         })?;
         Ok(if has_explicit_cast {
