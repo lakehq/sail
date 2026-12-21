@@ -312,9 +312,9 @@ pub(super) async fn compute(
     if !incremental {
         pending = vec![snapshot];
     }
-    let ordered_snapshots: Vec<&Snapshot> = pending.into_iter().rev().collect();
-    let snapshot_list_futures: Vec<_> = ordered_snapshots
+    let snapshot_list_futures: Vec<_> = pending
         .into_iter()
+        .rev()
         .map(|s| {
             let input_remaining = &input_remaining;
             async move {
@@ -324,13 +324,10 @@ pub(super) async fn compute(
             }
         })
         .collect();
-    let snapshot_lists: Vec<(&Snapshot, Bytes)> = stream::iter(snapshot_list_futures)
-        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-        .try_collect()
-        .await?;
-
+    let mut snapshot_lists =
+        stream::iter(snapshot_list_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
     let mut manifests_to_read: Vec<ManifestFile> = Vec::new();
-    for (s, data) in snapshot_lists {
+    while let Some((s, data)) = snapshot_lists.try_next().await? {
         let list =
             ManifestList::read_entries(&data, usize::MAX).map_err(DataFusionError::Execution)?;
         for manifest in list {
@@ -342,19 +339,16 @@ pub(super) async fn compute(
         }
     }
 
-    let manifest_futures: Vec<_> = manifests_to_read
-        .into_iter()
-        .map(|manifest| {
-            let input_remaining = &input_remaining;
-            let part = &part;
-            async move {
-                let (source, path) = store.resolve(&manifest.manifest_path)?;
-                let data = read_input(source.get(&path).await?, input_remaining).await?;
-                let entries = partition_entries(&data, &manifest, metadata, part)?;
-                Ok::<_, DataFusionError>((manifest.partition_spec_id, entries))
-            }
-        })
-        .collect();
+    let manifest_futures = manifests_to_read.into_iter().map(|manifest| {
+        let input_remaining = &input_remaining;
+        let part = &part;
+        async move {
+            let (source, path) = store.resolve(&manifest.manifest_path)?;
+            let data = read_input(source.get(&path).await?, input_remaining).await?;
+            let entries = partition_entries(&data, &manifest, metadata, part)?;
+            Ok::<_, DataFusionError>((manifest.partition_spec_id, entries))
+        }
+    });
     let mut decoded_stream =
         stream::iter(manifest_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
 

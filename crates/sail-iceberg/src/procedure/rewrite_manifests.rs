@@ -312,12 +312,11 @@ impl RewriteManifests {
                     }
                 })
                 .collect();
-            let loaded_manifests: Vec<(usize, ManifestMetadata, Vec<ManifestEntry>, bool)> =
-                stream::iter(load_futures)
-                    .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-                    .try_collect()
-                    .await?;
-            for (idx, mut manifest_metadata, entries, mut needs_normalization) in loaded_manifests {
+            let mut loaded_manifests =
+                stream::iter(load_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+            while let Some((idx, mut manifest_metadata, entries, mut needs_normalization)) =
+                loaded_manifests.try_next().await?
+            {
                 let descriptor = &mut manifests[idx];
                 needs_normalization |= manifest_metadata.format_version != metadata.format_version;
                 if metadata.format_version != FormatVersion::V1 && missing_counts(descriptor) {
@@ -485,11 +484,9 @@ impl RewriteManifests {
                     }
                 })
                 .collect();
-            let counted: Vec<(usize, Vec<ManifestEntry>)> = stream::iter(count_futures)
-                .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-                .try_collect()
-                .await?;
-            for (idx, entries) in counted {
+            let mut counted =
+                stream::iter(count_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+            while let Some((idx, entries)) = counted.try_next().await? {
                 populate_counts(&mut manifests[idx], &entries)?;
             }
         }

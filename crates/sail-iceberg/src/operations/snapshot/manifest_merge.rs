@@ -223,18 +223,12 @@ pub(crate) async fn merge_bin(
     let mut metadata: Option<ManifestMetadata> = None;
     let mut entries = Vec::new();
     let budget = ManifestReadBudget::new(u64::MAX, usize::MAX);
-    let entry_futures: Vec<_> = bin
+    let entry_futures = bin
         .into_iter()
-        .map(|input| {
-            let budget = &budget;
-            async move { input.into_entries(store, budget).await }
-        })
-        .collect();
-    let loaded = futures::stream::iter(entry_futures)
-        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    for (header, source) in loaded {
+        .map(|input| input.into_entries(store, &budget));
+    let mut loaded =
+        futures::stream::iter(entry_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+    while let Some((header, source)) = loaded.try_next().await? {
         if header.partition_spec.spec_id() != spec_id
             || header.content != content
             || metadata

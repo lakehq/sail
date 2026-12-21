@@ -26,8 +26,8 @@ use uuid::Uuid;
 
 use super::arguments::{optional_bool, optional_string, required_string};
 use super::manifest::{
-    MAX_ENTRIES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, missing_counts, populate_counts,
-    read_all_entries,
+    MAX_ENTRIES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, decode_all_entries, missing_counts,
+    populate_counts, read_manifest_bytes,
 };
 use super::table::ProcedureTable;
 use crate::catalog_support::commit::{CatalogTableInfo, IcebergCatalogCommitCoordinator};
@@ -71,7 +71,10 @@ const POS_DELETE_ROW_FIELD_ID_STR: &str = "2147483544";
 
 const PUFFIN_FLAG_FOOTER_COMPRESSED: u32 = 1;
 
-type DecodedManifest = (ManifestMetadata, Vec<ManifestEntry>);
+enum CachedDeleteManifest {
+    Decoded(ManifestMetadata, Vec<ManifestEntry>),
+    Encoded(Bytes, usize),
+}
 
 struct PayloadBudget {
     remaining_input_bytes: Mutex<u64>,
@@ -352,12 +355,9 @@ pub(super) async fn execute(
             }
         })
         .collect();
-    let loaded_manifest_lists = futures::stream::iter(list_futures)
-        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-
-    for (snapshot_id, entries) in loaded_manifest_lists {
+    let mut loaded_manifest_lists =
+        futures::stream::iter(list_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+    while let Some((snapshot_id, entries)) = loaded_manifest_lists.try_next().await? {
         for mf in &entries {
             if manifest_committed_after(mf, start_sequence_number, &start_snapshot_ids) {
                 manifests_to_rewrite
@@ -393,22 +393,23 @@ pub(super) async fn execute(
             let store = &store;
             let read_budget = &read_budget;
             async move {
-                let decoded = read_all_entries(store, mf, read_budget).await?;
-                Ok::<_, DataFusionError>((is_rewritten, mf.manifest_path.clone(), decoded))
+                let bytes = read_manifest_bytes(store, mf, read_budget).await?;
+                let decoded = decode_all_entries(&bytes, mf, read_budget.remaining_entries()?)?;
+                read_budget.consume_entries(decoded.1.len())?;
+                Ok::<_, DataFusionError>((is_rewritten, mf.manifest_path.clone(), decoded, bytes))
             }
         })
         .collect();
-    let loaded_delete_manifests = futures::stream::iter(delete_manifest_futures)
-        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
+    let mut loaded_delete_manifests =
+        futures::stream::iter(delete_manifest_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
 
-    let mut cached_delete_manifests: HashMap<String, DecodedManifest> =
-        HashMap::with_capacity(loaded_delete_manifests.len());
-    let mut delete_files_by_identity: HashMap<(String, Option<i64>, Option<i64>), DataFile> =
-        HashMap::new();
-    let mut sizing_only_delete_files: BTreeMap<String, DataFile> = BTreeMap::new();
-    for (is_rewritten, manifest_path, (manifest_metadata, entries)) in loaded_delete_manifests {
+    let mut cached_delete_manifests = HashMap::new();
+    let mut delete_files_by_identity = HashSet::new();
+    let mut physical_delete_files = BTreeMap::new();
+    let mut sizing_only_delete_files = BTreeMap::new();
+    while let Some((is_rewritten, manifest_path, (manifest_metadata, entries), bytes)) =
+        loaded_delete_manifests.try_next().await?
+    {
         for entry in &entries {
             if matches!(
                 entry.status,
@@ -423,36 +424,42 @@ pub(super) async fn execute(
                         entry.data_file.content_offset,
                         entry.data_file.content_size_in_bytes,
                     );
-                    delete_files_by_identity
-                        .entry(key)
-                        .or_insert_with(|| entry.data_file.clone());
+                    delete_files_by_identity.insert(key);
+                    physical_delete_files
+                        .entry(entry.data_file.file_path.clone())
+                        .or_insert(entry.data_file.file_format);
                 } else {
                     sizing_only_delete_files
                         .entry(entry.data_file.file_path.clone())
-                        .or_insert_with(|| entry.data_file.clone());
+                        .or_insert(entry.data_file.file_format);
                 }
             }
         }
-        cached_delete_manifests.insert(manifest_path, (manifest_metadata, entries));
+        // Retain at most one batch of decoded manifests. Further inputs stay in their
+        // original Avro form, bounded by the existing byte budget and fetched once.
+        let cached = if cached_delete_manifests.len() < DEFAULT_MANIFEST_FETCH_CONCURRENCY {
+            CachedDeleteManifest::Decoded(manifest_metadata, entries)
+        } else {
+            CachedDeleteManifest::Encoded(bytes, entries.len())
+        };
+        cached_delete_manifests.insert(manifest_path, cached);
     }
+    drop(loaded_delete_manifests);
 
+    // Multiple DVs may share a physical file. Count each identity and stage the file once.
     let rewritten_delete_file_paths_count = i32::try_from(delete_files_by_identity.len())
         .map_err(|_| DataFusionError::Execution("Rewritten delete file count overflow".into()))?;
-
-    // Multiple DVs can share one Puffin file at different blob offsets; rewrite each physical file once.
-    let mut physical_delete_files: BTreeMap<String, &DataFile> = BTreeMap::new();
-    for df in delete_files_by_identity.values() {
-        physical_delete_files
-            .entry(df.file_path.clone())
-            .or_insert(df);
-    }
+    drop(delete_files_by_identity);
     sizing_only_delete_files.retain(|path, _| !physical_delete_files.contains_key(path));
 
     let mut rewritten_delete_file_sizes: HashMap<String, u64> =
         HashMap::with_capacity(physical_delete_files.len() + sizing_only_delete_files.len());
-    let staged_size_futures: Vec<_> = physical_delete_files
-        .into_iter()
-        .map(|(source_path, delete_file)| {
+    // Measure pre-start and reused files too, so their manifest lengths reflect the target paths.
+    for (files, stage_output) in [
+        (physical_delete_files, true),
+        (sizing_only_delete_files, false),
+    ] {
+        let size_futures = files.into_iter().map(|(source_path, format)| {
             let store = &store;
             let args = &args;
             let staging_dir = &staging_dir;
@@ -462,70 +469,40 @@ pub(super) async fn execute(
                     ctx,
                     store,
                     table_url,
-                    delete_file,
+                    &source_path,
+                    format,
                     &args.source_prefix,
                     &args.target_prefix,
                     staging_dir,
-                    true,
+                    stage_output,
                     payload_budget,
                 )
                 .await?;
                 Ok::<_, DataFusionError>((source_path, rewritten_size))
             }
-        })
-        .collect();
-    let staged_sizes = futures::stream::iter(staged_size_futures)
-        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    rewritten_delete_file_sizes.extend(staged_sizes);
-
-    // Also measure rewritten delete file sizes for pre-start_version and reused position delete entries
-    // (without staging them) so rewritten manifest lengths and file_size_in_bytes match target files.
-    let uncopied_size_futures: Vec<_> = sizing_only_delete_files
-        .into_iter()
-        .map(|(source_path, delete_file)| {
-            let store = &store;
-            let args = &args;
-            let staging_dir = &staging_dir;
-            let payload_budget = &payload_budget;
-            async move {
-                let rewritten_size = rewrite_position_delete_file(
-                    ctx,
-                    store,
-                    table_url,
-                    &delete_file,
-                    &args.source_prefix,
-                    &args.target_prefix,
-                    staging_dir,
-                    false,
-                    payload_budget,
-                )
-                .await?;
-                Ok::<_, DataFusionError>((source_path, rewritten_size))
-            }
-        })
-        .collect();
-    let uncopied_sizes = futures::stream::iter(uncopied_size_futures)
-        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    rewritten_delete_file_sizes.extend(uncopied_sizes);
+        });
+        let mut sizes =
+            futures::stream::iter(size_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+        while let Some((path, size)) = sizes.try_next().await? {
+            rewritten_delete_file_sizes.insert(path, size);
+        }
+    }
 
     // 4. Rebuild manifest files to staging concurrently (and compute rewritten lengths/counts for reused manifests).
     let mut manifest_lengths: HashMap<String, i64> =
         HashMap::with_capacity(manifests_to_rewrite.len() + reused_manifests.len());
     let mut manifest_entries_for_counts: HashMap<String, Vec<ManifestEntry>> = HashMap::new();
 
-    let rewrite_tasks: Vec<(&ManifestFile, Option<DecodedManifest>, bool)> = manifests_to_rewrite
-        .values()
-        .map(|mf| {
-            let cached = cached_delete_manifests.remove(&mf.manifest_path);
-            let need_entries =
-                end_metadata.format_version >= FormatVersion::V2 && missing_counts(mf);
-            (mf, cached, need_entries)
-        })
-        .collect();
+    let rewrite_tasks: Vec<(&ManifestFile, Option<CachedDeleteManifest>, bool)> =
+        manifests_to_rewrite
+            .values()
+            .map(|mf| {
+                let cached = cached_delete_manifests.remove(&mf.manifest_path);
+                let need_entries =
+                    end_metadata.format_version >= FormatVersion::V2 && missing_counts(mf);
+                (mf, cached, need_entries)
+            })
+            .collect();
     let rewrite_futures: Vec<_> = rewrite_tasks
         .into_iter()
         .map(|(mf, cached, need_entries)| {
@@ -565,11 +542,11 @@ pub(super) async fn execute(
             }
         })
         .collect();
-    let rewritten_results = futures::stream::iter(rewrite_futures)
-        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    for (path, rewritten_len, need_entries, entries, local_copy_plan) in rewritten_results {
+    let mut rewritten_results =
+        futures::stream::iter(rewrite_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+    while let Some((path, rewritten_len, need_entries, entries, local_copy_plan)) =
+        rewritten_results.try_next().await?
+    {
         copy_plan.extend(local_copy_plan);
         if need_entries {
             manifest_entries_for_counts.insert(path.clone(), entries);
@@ -577,7 +554,7 @@ pub(super) async fn execute(
         manifest_lengths.insert(path, rewritten_len);
     }
 
-    let reused_tasks: Vec<(&ManifestFile, Option<DecodedManifest>, bool)> = reused_manifests
+    let reused_tasks: Vec<(&ManifestFile, Option<CachedDeleteManifest>, bool)> = reused_manifests
         .values()
         .map(|mf| {
             let cached = cached_delete_manifests.remove(&mf.manifest_path);
@@ -624,11 +601,10 @@ pub(super) async fn execute(
             }
         })
         .collect();
-    let reused_results = futures::stream::iter(reused_futures)
-        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    for (path, rewritten_len, need_entries, entries) in reused_results {
+    let mut reused_results =
+        futures::stream::iter(reused_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+    while let Some((path, rewritten_len, need_entries, entries)) = reused_results.try_next().await?
+    {
         if need_entries {
             manifest_entries_for_counts.insert(path.clone(), entries);
         }
@@ -698,11 +674,9 @@ pub(super) async fn execute(
             }
         })
         .collect();
-    let manifest_list_copy_plans = futures::stream::iter(manifest_list_futures)
-        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    for local_copy_plan in manifest_list_copy_plans {
+    let mut manifest_list_copy_plans =
+        futures::stream::iter(manifest_list_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+    while let Some(local_copy_plan) = manifest_list_copy_plans.try_next().await? {
         copy_plan.extend(local_copy_plan);
     }
 
@@ -1134,13 +1108,31 @@ async fn rewrite_version_files(
         .map(|entry| entry.metadata_file.clone())
         .collect();
 
-    let previous_read_futures: Vec<_> = previous_paths
-        .into_iter()
-        .map(|version_path| async move {
+    // Check that the full history exists before staging any previous version. The
+    // first batch's GETs already check existence, so only probe later batches.
+    let checks: Vec<_> = previous_paths
+        .iter()
+        .skip(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .map(|path| async move {
+            if !object_exists(ctx, store, path).await? {
+                return plan_err!("Version file {path} doesn't exist");
+            }
+            Ok::<_, DataFusionError>(())
+        })
+        .collect();
+    futures::stream::iter(checks)
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect::<()>()
+        .await?;
+
+    // Each version may repeat the entire snapshot history. Retain only one
+    // batch of decoded tables, even when the metadata log is very long.
+    for batch in previous_paths.chunks(DEFAULT_MANIFEST_FETCH_CONCURRENCY) {
+        let reads = batch.iter().map(|version_path| async move {
             if version_path.trim().is_empty() {
                 return plan_err!("Version file {version_path} doesn't exist");
             }
-            let (obj_store, path) = resolve_io(ctx, store, &version_path).await?;
+            let (obj_store, path) = resolve_io(ctx, store, version_path).await?;
             let raw = match obj_store.get(&path).await {
                 Ok(result) => result
                     .bytes()
@@ -1151,47 +1143,38 @@ async fn rewrite_version_files(
                 }
                 Err(error) => return Err(DataFusionError::External(Box::new(error))),
             };
-            let decoded = decode_metadata_file(&version_path, &raw)
+            let decoded = decode_metadata_file(version_path, &raw)
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             let metadata = TableMetadata::from_json(&decoded)
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             Ok::<_, DataFusionError>((version_path, metadata))
-        })
-        .collect();
-    let loaded_previous = futures::stream::iter(previous_read_futures)
-        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
+        });
+        let versions = futures::future::try_join_all(reads).await?;
+        for (_, metadata) in &versions {
+            collect_metadata_statistics_paths(metadata, statistics_paths);
+        }
 
-    for (_, metadata) in &loaded_previous {
-        collect_metadata_statistics_paths(metadata, statistics_paths);
-    }
-
-    let staged_pair_futures: Vec<_> = loaded_previous
-        .iter()
-        .map(|(version_path, metadata)| async move {
-            let mut local_copy_plan = BTreeSet::new();
-            rewrite_version_file(
-                ctx,
-                store,
-                table_url,
-                metadata,
-                version_path,
-                source_prefix,
-                target_prefix,
-                staging_dir,
-                &mut local_copy_plan,
-            )
-            .await?;
-            Ok::<_, DataFusionError>(local_copy_plan)
-        })
-        .collect();
-    let staged_pairs = futures::stream::iter(staged_pair_futures)
-        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    for local_copy_plan in staged_pairs {
-        copy_plan.extend(local_copy_plan);
+        let writes = versions
+            .into_iter()
+            .map(|(version_path, metadata)| async move {
+                let mut local_copy_plan = BTreeSet::new();
+                rewrite_version_file(
+                    ctx,
+                    store,
+                    table_url,
+                    &metadata,
+                    version_path,
+                    source_prefix,
+                    target_prefix,
+                    staging_dir,
+                    &mut local_copy_plan,
+                )
+                .await?;
+                Ok::<_, DataFusionError>(local_copy_plan)
+            });
+        for local_copy_plan in futures::future::try_join_all(writes).await? {
+            copy_plan.extend(local_copy_plan);
+        }
     }
 
     Ok(())
@@ -1360,7 +1343,7 @@ async fn rewrite_manifest_file(
     store: &StoreContext,
     table_url: &Url,
     descriptor: &ManifestFile,
-    cached_manifest: Option<(ManifestMetadata, Vec<ManifestEntry>)>,
+    cached_manifest: Option<CachedDeleteManifest>,
     need_entries: bool,
     start_sequence_number: i64,
     start_snapshot_ids: &HashSet<i64>,
@@ -1373,8 +1356,16 @@ async fn rewrite_manifest_file(
     copy_plan: &mut BTreeSet<(String, String)>,
 ) -> Result<(i64, Vec<ManifestEntry>)> {
     let (manifest_metadata, entries) = match cached_manifest {
-        Some(decoded) => decoded,
-        None => read_all_entries(store, descriptor, read_budget).await?,
+        Some(CachedDeleteManifest::Decoded(metadata, entries)) => (metadata, entries),
+        Some(CachedDeleteManifest::Encoded(bytes, count)) => {
+            decode_all_entries(&bytes, descriptor, count)?
+        }
+        None => {
+            let bytes = read_manifest_bytes(store, descriptor, read_budget).await?;
+            let decoded = decode_all_entries(&bytes, descriptor, read_budget.remaining_entries()?)?;
+            read_budget.consume_entries(decoded.1.len())?;
+            decoded
+        }
     };
     let mut writer = ManifestWriter::new(
         Some(descriptor.added_snapshot_id),
@@ -1583,20 +1574,20 @@ async fn rewrite_position_delete_file(
     ctx: &TaskContext,
     store: &StoreContext,
     table_url: &Url,
-    delete_file: &DataFile,
+    path: &str,
+    format: DataFileFormat,
     source_prefix: &str,
     target_prefix: &str,
     staging_dir: &str,
     stage_output: bool,
     payload_budget: &PayloadBudget,
 ) -> Result<u64> {
-    let path = &delete_file.file_path;
     if !path.starts_with(source_prefix) {
         return plan_err!("Expected delete file {path} to start with prefix: {source_prefix}");
     }
     let raw_bytes = read_object_bytes_bounded(ctx, store, path, payload_budget).await?;
 
-    let rewritten_bytes = match delete_file.file_format {
+    let rewritten_bytes = match format {
         DataFileFormat::Puffin => rewrite_puffin_dv_bytes(
             &raw_bytes,
             source_prefix,

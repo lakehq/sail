@@ -148,18 +148,9 @@ pub(super) async fn plan_table_stats(
     scan.set_table_metadata(metadata)?;
     let projection: Vec<usize> = selected
         .iter()
-        .map(|col| scan.schema().index_of(&col.path[0].name))
+        .map(|col| scan.schema().index_of(&col.root_column))
         .collect::<std::result::Result<BTreeSet<_>, _>>()?
         .into_iter()
-        .collect();
-    let column_specs: Vec<TableStatsColumnSpec> = selected
-        .iter()
-        .map(|col| TableStatsColumnSpec {
-            root_column: col.path[0].name.clone(),
-            nested_path: col.path[1..].iter().map(|f| f.name.clone()).collect(),
-            field_id: col.field_id,
-            primitive: col.primitive.clone(),
-        })
         .collect();
     let field_ids: Vec<i32> = selected.iter().map(|col| col.field_id).collect();
     let scan_plan = LogicalPlan::TableScan(
@@ -171,7 +162,7 @@ pub(super) async fn plan_table_stats(
         .build()?,
     );
     let worker_plan = LogicalPlan::Extension(Extension {
-        node: Arc::new(IcebergTableStatsNode::try_new(scan_plan, column_specs)?),
+        node: Arc::new(IcebergTableStatsNode::try_new(scan_plan, selected)?),
     });
     Ok(Some((
         worker_plan,

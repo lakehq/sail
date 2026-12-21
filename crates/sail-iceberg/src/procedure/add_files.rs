@@ -346,13 +346,13 @@ impl AddFiles {
                                         }
                                     })
                                     .collect();
-                                let listings = futures::stream::iter(dir_futures)
-                                    .buffered(list_concurrency)
-                                    .try_collect::<Vec<_>>()
-                                    .await?;
+                                let mut listings =
+                                    futures::stream::iter(dir_futures).buffered(list_concurrency);
 
                                 let mut next_frontier = Vec::new();
-                                for (directory, selected, listing) in listings {
+                                while let Some((directory, selected, listing)) =
+                                    listings.try_next().await?
+                                {
                                     if selected {
                                         // S3 can list a zero-byte directory marker as the prefix itself.
                                         files.extend(
@@ -443,15 +443,12 @@ impl AddFiles {
                 },
             )
             .collect();
-        let listed_sources = futures::stream::iter(source_futures)
-            .buffered(list_concurrency)
-            .try_collect::<Vec<_>>()
-            .await?;
+        let mut listed_sources = futures::stream::iter(source_futures).buffered(list_concurrency);
 
         let mut pruned_directory = false;
         let mut candidates = vec![];
         let mut inferred_names = declared_parts;
-        for (
+        while let Some((
             objects,
             local_pruned,
             source_url,
@@ -459,7 +456,7 @@ impl AddFiles {
             registered_partition,
             source_store,
             prefix,
-        ) in listed_sources
+        )) = listed_sources.try_next().await?
         {
             pruned_directory |= local_pruned;
             for object in objects {

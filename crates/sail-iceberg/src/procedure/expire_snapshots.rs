@@ -689,22 +689,18 @@ async fn scan_inventory(
         }
 
         let format_version = metadata.format_version;
-        let list_futures: Vec<_> = lists_to_fetch
-            .into_iter()
-            .map(|path| async move {
-                let bytes = store.base.get(&path).await?.bytes().await?;
-                let list = ManifestList::parse_with_version(&bytes, format_version)
-                    .map_err(DataFusionError::Execution)?;
-                Ok::<_, DataFusionError>((path, list))
-            })
-            .collect();
-        let fetched_lists: Vec<(Path, ManifestList)> = stream::iter(list_futures)
-            .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-            .try_collect()
-            .await?;
-
+        let list_futures = lists_to_fetch.into_iter().map(|path| async move {
+            let bytes = store.base.get(&path).await?.bytes().await?;
+            let list = ManifestList::parse_with_version(&bytes, format_version)
+                .map_err(DataFusionError::Execution)?;
+            Ok::<_, DataFusionError>((path, list))
+        });
+        // Consume each list before fetching more. Successive snapshots can share
+        // most descriptors, so collecting all lists retains a quadratic history.
+        let mut fetched_lists =
+            stream::iter(list_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
         let mut manifests_to_fetch: Vec<Path> = Vec::new();
-        for (list_path, manifest_list) in fetched_lists {
+        while let Some((list_path, manifest_list)) = fetched_lists.try_next().await? {
             let mut specs = HashSet::new();
             for descriptor in manifest_list.entries() {
                 if descriptor.key_metadata.is_some() {
@@ -744,13 +740,10 @@ async fn scan_inventory(
             }
         }
 
-        let manifest_futures: Vec<_> = manifests_to_fetch
-            .into_iter()
-            .map(|path| async move {
-                let bytes = store.base.get(&path).await?.bytes().await?;
-                Manifest::decode_inventory_entries(&bytes).map_err(DataFusionError::Execution)
-            })
-            .collect();
+        let manifest_futures = manifests_to_fetch.into_iter().map(|path| async move {
+            let bytes = store.base.get(&path).await?.bytes().await?;
+            Manifest::decode_inventory_entries(&bytes).map_err(DataFusionError::Execution)
+        });
         let mut decoded_manifests =
             stream::iter(manifest_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
 

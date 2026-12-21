@@ -129,11 +129,9 @@ pub(crate) async fn scan_manifests_with_budget(
         .into_iter()
         .map(|snapshot| load_snapshot_manifest_list_with_budget(store, snapshot, input))
         .collect();
-    let lists: Vec<_> = stream::iter(list_futures)
-        .buffered(crate::io::DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-        .try_collect()
-        .await?;
-    for list in lists {
+    let mut lists =
+        stream::iter(list_futures).buffered(crate::io::DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+    while let Some(list) = lists.try_next().await? {
         for manifest in list.into_entries() {
             if scope
                 .content

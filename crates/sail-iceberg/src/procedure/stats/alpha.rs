@@ -258,7 +258,8 @@ impl AlphaSketch {
 
     /// Merge multiple partition sketches via Apache DataSketches Theta Union semantics.
     /// A single sketch compacts directly to preserve exact AlphaSketch output.
-    pub(crate) fn merge_all(mut sketches: Vec<Self>) -> (Vec<u8>, i64) {
+    #[cfg(test)]
+    fn merge_all(mut sketches: Vec<Self>) -> (Vec<u8>, i64) {
         if sketches.is_empty() {
             return Self::default().compact();
         }
@@ -293,14 +294,6 @@ const BIG_ENDIAN_FLAG: u8 = 0x01;
 const COMPACT_FAMILY: u8 = 3;
 const COMPACT_SER_VER: u8 = 3;
 const SEED_HASH_BYTES: [u8; 2] = [0xcc, 0x93];
-
-fn is_empty_compact_sketch(bytes: &[u8]) -> bool {
-    bytes.len() == 8
-        && bytes[0] == 1
-        && bytes[1] == COMPACT_SER_VER
-        && bytes[2] == COMPACT_FAMILY
-        && (bytes[5] & EMPTY_FLAG) != 0
-}
 
 pub(crate) fn decode_compact_sketch(bytes: &[u8]) -> Result<(u64, Vec<u64>), String> {
     if bytes.len() < 8 {
@@ -402,60 +395,55 @@ pub(crate) fn decode_compact_sketch(bytes: &[u8]) -> Result<(u64, Vec<u64>), Str
     }
 }
 
-/// Merge compact Theta sketches produced across partitions/workers.
-/// Preserves exact single-partition AlphaSketch bytes without re-encoding when
-/// at most one non-empty sketch is present.
-pub(crate) fn merge_compact_sketches(
-    sketches: Vec<(Vec<u8>, i64)>,
-) -> Result<(Vec<u8>, i64), String> {
-    if sketches.is_empty() {
-        return Ok(AlphaSketch::default().compact());
-    }
-    if sketches.len() == 1 {
-        let mut iter = sketches.into_iter();
-        return Ok(iter
-            .next()
-            .unwrap_or_else(|| AlphaSketch::default().compact()));
-    }
-    let mut non_empty: Vec<(Vec<u8>, i64)> = sketches
-        .into_iter()
-        .filter(|(bytes, _)| !is_empty_compact_sketch(bytes))
-        .collect();
-    if non_empty.is_empty() {
-        return Ok(AlphaSketch::default().compact());
-    }
-    if non_empty.len() == 1 {
-        return Ok(non_empty.remove(0));
-    }
+/// Ordered Theta union. A single non-empty partition keeps its original Alpha
+/// sketch, which can retain more than K hashes. Subsequent merges keep only the
+/// lowest K distinct hashes and use the next hash as the exclusive threshold.
+#[derive(Default)]
+pub(super) struct CompactSketchUnion {
+    state: Option<(u64, Vec<u64>)>,
+}
 
-    let mut decoded = Vec::with_capacity(non_empty.len());
-    let mut theta = MAX_THETA;
-    for (bytes, _) in non_empty {
-        let (part_theta, part_hashes) = decode_compact_sketch(&bytes)?;
-        theta = theta.min(part_theta);
-        decoded.push(part_hashes);
-    }
-
-    let mut merged = FastU64Set::default();
-    for part_hashes in decoded {
-        for hash in part_hashes {
-            if hash < theta {
-                merged.insert(hash);
-            } else {
-                // Compact sketches are ordered ascending; remaining hashes are >= theta.
+impl CompactSketchUnion {
+    pub(super) fn update(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let (theta, hashes) = decode_compact_sketch(bytes)?;
+        if theta == MAX_THETA && hashes.is_empty() {
+            return Ok(());
+        }
+        let Some((old_theta, previous)) = self.state.take() else {
+            self.state = Some((theta, hashes));
+            return Ok(());
+        };
+        let mut theta = theta.min(old_theta);
+        let mut merged = Vec::with_capacity(K.min(previous.len() + hashes.len()));
+        let mut left = previous.into_iter().peekable();
+        let mut right = hashes.into_iter().peekable();
+        loop {
+            let next = match (left.peek(), right.peek()) {
+                (Some(a), Some(b)) if b < a => right.next(),
+                (Some(_), _) => left.next(),
+                (None, _) => right.next(),
+            };
+            let Some(hash) = next else { break };
+            if hash >= theta {
                 break;
             }
+            if merged.last() == Some(&hash) {
+                continue;
+            }
+            if merged.len() == K {
+                theta = hash;
+                break;
+            }
+            merged.push(hash);
         }
+        self.state = Some((theta, merged));
+        Ok(())
     }
 
-    let mut hashes: Vec<u64> = merged.into_iter().collect();
-    if hashes.len() > K {
-        let (_, nth, _) = hashes.select_nth_unstable(K);
-        theta = *nth;
-        hashes.truncate(K);
+    pub(super) fn compact(self) -> (Vec<u8>, i64) {
+        let (theta, hashes) = self.state.unwrap_or_else(|| (MAX_THETA, Vec::new()));
+        serialize_compact(hashes, theta)
     }
-    hashes.sort_unstable();
-    Ok(serialize_compact(hashes, theta))
 }
 
 fn serialize_compact(hashes: Vec<u64>, theta: u64) -> (Vec<u8>, i64) {
@@ -557,6 +545,22 @@ mod tests {
     }
 
     #[test]
+    fn compact_union_bounds_retained_hashes_across_overlapping_partitions() {
+        let mut union = CompactSketchUnion::default();
+        for offset in (1..=64u64).rev() {
+            let hashes = (offset..offset + K as u64).collect();
+            union
+                .update(&serialize_compact(hashes, MAX_THETA).0)
+                .expect("add partition");
+            assert_eq!(union.state.as_ref().expect("non-empty").1.len(), K);
+        }
+        let (bytes, _) = union.compact();
+        let (theta, hashes) = decode_compact_sketch(&bytes).expect("decode union");
+        assert_eq!(theta, K as u64 + 1);
+        assert_eq!(hashes, (1..=K as u64).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn compact_sketch_decode_and_merge_match_in_memory_merge() {
         // Empty, single-item, exact, and estimating sketches round-trip through decode.
         for count in [0i64, 1, 50, 20_000] {
@@ -578,13 +582,13 @@ mod tests {
         }
         let single_compact = single.compact();
         let empty_compact = AlphaSketch::default().compact();
-        let merged_single = merge_compact_sketches(vec![
-            empty_compact.clone(),
-            single_compact.clone(),
-            empty_compact,
-        ])
-        .expect("merge single with empties");
-        assert_eq!(merged_single, single_compact);
+        let mut merged_single = CompactSketchUnion::default();
+        for (bytes, _) in [&empty_compact, &single_compact, &empty_compact] {
+            merged_single
+                .update(bytes)
+                .expect("merge single with empties");
+        }
+        assert_eq!(merged_single.compact(), single_compact);
 
         // Multi-partition compact merge matches AlphaSketch::merge_all bit-for-bit.
         let mut mem_parts: Vec<AlphaSketch> = (0..4).map(|_| AlphaSketch::default()).collect();
@@ -598,7 +602,10 @@ mod tests {
             compact_parts.push(s.compact());
         }
         let mem_merged = AlphaSketch::merge_all(mem_parts);
-        let wire_merged = merge_compact_sketches(compact_parts).expect("merge compact");
-        assert_eq!(wire_merged, mem_merged);
+        let mut wire_merged = CompactSketchUnion::default();
+        for (bytes, _) in compact_parts.iter().rev().chain(&compact_parts) {
+            wire_merged.update(bytes).expect("merge compact");
+        }
+        assert_eq!(wire_merged.compact(), mem_merged);
     }
 }

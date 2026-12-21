@@ -19,21 +19,21 @@ use datafusion::arrow::datatypes::{
 use datafusion::common::{DataFusionError, Result, plan_datafusion_err, plan_err};
 use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder, TaskContext};
 use datafusion::physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
+    ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions, execute_stream,
 };
 use futures::TryStreamExt;
 use object_store::ObjectStoreExt;
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinSet;
 use url::Url;
 
-use super::alpha::{AlphaSketch, merge_compact_sketches};
+use super::alpha::{AlphaSketch, CompactSketchUnion};
 use crate::datasource::IcebergScan;
 use crate::io::StoreContext;
 use crate::io::puffin::{PUFFIN_MAGIC, append_puffin_footer, read_puffin_blobs};
+use crate::physical_plan::IcebergTableStatsExec;
 use crate::spec::{
-    BlobMetadata, Datum, Literal, NestedFieldRef, PrimitiveType, Schema, Snapshot, StatisticsFile,
-    TableMetadata, Type,
+    BlobMetadata, Datum, Literal, PrimitiveType, Schema, Snapshot, StatisticsFile, TableMetadata,
+    Type,
 };
 use crate::utils::conversions::array_value_to_literal;
 
@@ -83,7 +83,6 @@ pub(crate) fn table_stats_sketch_schema() -> SchemaRef {
     Arc::new(ArrowSchema::new(vec![
         Field::new("field_id", DataType::Int32, false),
         Field::new("sketch_bytes", DataType::Binary, false),
-        Field::new("ndv", DataType::Int64, false),
     ]))
 }
 
@@ -125,20 +124,17 @@ impl TableStatsPartitionAccumulator {
         let count = self.columns.len();
         let mut field_ids = Vec::with_capacity(count);
         let mut sketches = BinaryBuilder::with_capacity(count, count.saturating_mul(1024));
-        let mut ndvs = Vec::with_capacity(count);
         for col in self.columns {
             let field_id = col.target.field_id;
-            let (compact, ndv) = col.sketch.compact();
+            let (compact, _) = col.sketch.compact();
             field_ids.push(field_id);
             sketches.append_value(&compact);
-            ndvs.push(ndv);
         }
         Ok(RecordBatch::try_new(
             table_stats_sketch_schema(),
             vec![
                 Arc::new(Int32Array::from(field_ids)),
                 Arc::new(sketches.finish()),
-                Arc::new(Int64Array::from(ndvs)),
             ],
         )?)
     }
@@ -1032,16 +1028,10 @@ impl ColumnSketch {
     }
 }
 
-pub(crate) struct SelectedColumn {
-    pub(crate) path: Vec<NestedFieldRef>,
-    pub(crate) field_id: i32,
-    pub(crate) primitive: PrimitiveType,
-}
-
 pub(crate) fn select_columns(
     schema: &Schema,
     names: Option<&[String]>,
-) -> Result<Vec<SelectedColumn>> {
+) -> Result<Vec<TableStatsColumnSpec>> {
     let fields = match names {
         Some(names) => names
             .iter()
@@ -1074,12 +1064,14 @@ pub(crate) fn select_columns(
                     );
                 }
             };
-            Ok(SelectedColumn {
+            let path = schema
+                .field_path_by_id(f.id)
+                .ok_or_else(|| plan_datafusion_err!("Expected a row-level field: {}", f.name))?;
+            Ok(TableStatsColumnSpec {
                 field_id: f.id,
                 primitive: primitive.clone(),
-                path: schema.field_path_by_id(f.id).ok_or_else(|| {
-                    plan_datafusion_err!("Expected a row-level field: {}", f.name)
-                })?,
+                root_column: path[0].name.clone(),
+                nested_path: path[1..].iter().map(|field| field.name.clone()).collect(),
             })
         })
         .collect()
@@ -1127,29 +1119,6 @@ pub(crate) fn repartition_scan_for_stats(
     }
 }
 
-async fn execute_partition_sketches(
-    plan: Arc<dyn ExecutionPlan>,
-    partition: usize,
-    task_ctx: Arc<TaskContext>,
-    targets: Arc<Vec<ColumnTarget>>,
-) -> Result<Vec<AlphaSketch>> {
-    let mut columns: Vec<ColumnSketch> = targets
-        .iter()
-        .cloned()
-        .map(|target| ColumnSketch {
-            target,
-            sketch: AlphaSketch::default(),
-        })
-        .collect();
-    let mut stream = plan.execute(partition, task_ctx)?;
-    while let Some(batch) = stream.try_next().await? {
-        for col in &mut columns {
-            col.update(&batch)?;
-        }
-    }
-    Ok(columns.into_iter().map(|col| col.sketch).collect())
-}
-
 // [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/NDVSketchUtil.java
 pub(super) async fn compute(
     ctx: &TaskContext,
@@ -1181,7 +1150,7 @@ pub(super) async fn compute(
     scan.set_table_metadata(metadata)?;
     let projection: Vec<usize> = selected
         .iter()
-        .map(|col| scan.schema().index_of(&col.path[0].name))
+        .map(|col| scan.schema().index_of(&col.root_column))
         .collect::<std::result::Result<BTreeSet<_>, _>>()?
         .into_iter()
         .collect();
@@ -1199,74 +1168,17 @@ pub(super) async fn compute(
         session.config().target_partitions(),
         session.config_options(),
     )?;
-    let plan_schema = plan.schema();
-    let targets: Vec<ColumnTarget> = selected
-        .into_iter()
-        .map(|col| {
-            let root_index = plan_schema.index_of(&col.path[0].name)?;
-            Ok(ColumnTarget {
-                root_index,
-                nested_path: col.path[1..].iter().map(|f| f.name.clone()).collect(),
-                field_id: col.field_id,
-                primitive: col.primitive,
-            })
-        })
-        .collect::<Result<_>>()?;
-
-    let partition_count = plan.output_partitioning().partition_count();
-    let task_ctx = session.task_ctx();
-    let per_column_sketches: Vec<(i32, (Vec<u8>, i64))> = if partition_count == 0 {
-        targets
-            .iter()
-            .map(|target| (target.field_id, AlphaSketch::default().compact()))
-            .collect()
-    } else if partition_count == 1 {
-        let targets_arc = Arc::new(targets);
-        let sketches =
-            execute_partition_sketches(plan, 0, task_ctx, Arc::clone(&targets_arc)).await?;
-        targets_arc
-            .iter()
-            .zip(sketches)
-            .map(|(target, sketch)| (target.field_id, sketch.compact()))
-            .collect()
-    } else {
-        let targets_arc = Arc::new(targets);
-        let mut join_set = JoinSet::new();
-        for partition in 0..partition_count {
-            let plan = Arc::clone(&plan);
-            let task_ctx = Arc::clone(&task_ctx);
-            let targets = Arc::clone(&targets_arc);
-            join_set.spawn(async move {
-                execute_partition_sketches(plan, partition, task_ctx, targets).await
-            });
-        }
-        let mut per_column: Vec<Vec<AlphaSketch>> = (0..targets_arc.len())
-            .map(|_| Vec::with_capacity(partition_count))
-            .collect();
-        while let Some(joined) = join_set.join_next().await {
-            let partition_sketches =
-                joined.map_err(|error| DataFusionError::External(Box::new(error)))??;
-            for (column_sketches, sketch) in per_column.iter_mut().zip(partition_sketches) {
-                column_sketches.push(sketch);
-            }
-        }
-        targets_arc
-            .iter()
-            .zip(per_column)
-            .map(|(target, sketches)| (target.field_id, AlphaSketch::merge_all(sketches)))
-            .collect()
+    let stats_plan = TableStatsPlan {
+        snapshot_id: snapshot.snapshot_id(),
+        sequence_number: snapshot.sequence_number(),
+        field_ids: selected.iter().map(|col| col.field_id).collect(),
     };
-
-    build_puffin_file(
-        ctx,
-        store,
-        metadata,
-        snapshot.snapshot_id(),
-        snapshot.sequence_number(),
-        &per_column_sketches,
-        path,
-    )
-    .await
+    let worker = Arc::new(IcebergTableStatsExec::try_new(plan, selected)?);
+    let stream = execute_stream(worker, session.task_ctx())?;
+    merge_sketch_stream(&stats_plan, stream)
+        .await?
+        .to_statistics_file(ctx, store, metadata, path)
+        .await
 }
 
 async fn build_puffin_file(
@@ -1345,10 +1257,10 @@ pub(crate) async fn merge_sketch_stream(
     plan: &TableStatsPlan,
     mut stream: SendableRecordBatchStream,
 ) -> Result<PrecomputedTableStats> {
-    let mut by_field: HashMap<i32, Vec<(Vec<u8>, i64)>> = plan
+    let mut by_field: HashMap<i32, CompactSketchUnion> = plan
         .field_ids
         .iter()
-        .map(|&field_id| (field_id, Vec::new()))
+        .map(|&field_id| (field_id, CompactSketchUnion::default()))
         .collect();
     while let Some(batch) = stream.try_next().await? {
         if batch.num_rows() == 0 {
@@ -1368,13 +1280,6 @@ pub(crate) async fn merge_sketch_stream(
             .ok_or_else(|| {
                 DataFusionError::Internal("Table stats stream column 1 must be Binary".into())
             })?;
-        let ndvs = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .ok_or_else(|| {
-                DataFusionError::Internal("Table stats stream column 2 must be Int64".into())
-            })?;
         for row in 0..batch.num_rows() {
             let field_id = field_ids.value(row);
             let entry = by_field.get_mut(&field_id).ok_or_else(|| {
@@ -1382,14 +1287,15 @@ pub(crate) async fn merge_sketch_stream(
                     "Unexpected field_id {field_id} in table stats sketch stream"
                 ))
             })?;
-            entry.push((sketches.value(row).to_vec(), ndvs.value(row)));
+            entry
+                .update(sketches.value(row))
+                .map_err(DataFusionError::Execution)?;
         }
     }
     let mut merged = Vec::with_capacity(plan.field_ids.len());
     for &field_id in &plan.field_ids {
-        let parts = by_field.remove(&field_id).unwrap_or_default();
-        let sketch = merge_compact_sketches(parts).map_err(DataFusionError::Execution)?;
-        merged.push((field_id, sketch));
+        let union = by_field.remove(&field_id).unwrap_or_default();
+        merged.push((field_id, union.compact()));
     }
     Ok(PrecomputedTableStats {
         snapshot_id: plan.snapshot_id,

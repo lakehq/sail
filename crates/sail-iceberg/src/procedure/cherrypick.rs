@@ -336,49 +336,46 @@ impl<'a> Replay<'a> {
                 m.content == ManifestContentType::Data && m.added_snapshot_id == source.snapshot_id
             })
             .collect();
-        let load_futures: Vec<_> = descriptors
-            .into_iter()
-            .map(|descriptor| {
-                let input = &self.input;
-                async move { read_entries(store, &descriptor, input).await }
-            })
-            .collect();
-        let loaded: Vec<_> = stream::iter(load_futures)
-            .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-            .try_collect()
+        for batch in descriptors.chunks(DEFAULT_MANIFEST_FETCH_CONCURRENCY) {
+            let loaded = futures::future::try_join_all(
+                batch
+                    .iter()
+                    .map(|descriptor| read_entries(store, descriptor, &self.input)),
+            )
             .await?;
-        for (mut header, entries, _) in loaded {
-            header.format_version = self.context.version;
-            let spec = UnboundPartitionSpec::from(&header.partition_spec);
-            let schema = header.schema.clone();
-            let mut writer = ManifestWriter::new(Some(self.context.snapshot_id), None, header);
-            let mut has_additions = false;
-            for mut entry in entries {
-                match entry.status {
-                    ManifestStatus::Added
-                        if added_paths.insert((
-                            entry.data_file.partition_spec_id,
-                            entry.data_file.file_path.clone(),
-                        )) =>
-                    {
-                        // Replayed additions inherit fresh row IDs from the publishing snapshot.
-                        entry.data_file.first_row_id = None;
-                        self.record(&entry.data_file, true, &spec, &schema)?;
-                        entry.status = ManifestStatus::Added;
-                        entry.snapshot_id = Some(self.context.snapshot_id);
-                        entry.sequence_number = None;
-                        entry.file_sequence_number = None;
-                        writer.add_entry(entry);
-                        has_additions = true;
+            for (mut header, entries, _) in loaded {
+                header.format_version = self.context.version;
+                let spec = UnboundPartitionSpec::from(&header.partition_spec);
+                let schema = header.schema.clone();
+                let mut writer = ManifestWriter::new(Some(self.context.snapshot_id), None, header);
+                let mut has_additions = false;
+                for mut entry in entries {
+                    match entry.status {
+                        ManifestStatus::Added
+                            if added_paths.insert((
+                                entry.data_file.partition_spec_id,
+                                entry.data_file.file_path.clone(),
+                            )) =>
+                        {
+                            // Replayed additions inherit fresh row IDs from the publishing snapshot.
+                            entry.data_file.first_row_id = None;
+                            self.record(&entry.data_file, true, &spec, &schema)?;
+                            entry.status = ManifestStatus::Added;
+                            entry.snapshot_id = Some(self.context.snapshot_id);
+                            entry.sequence_number = None;
+                            entry.file_sequence_number = None;
+                            writer.add_entry(entry);
+                            has_additions = true;
+                        }
+                        ManifestStatus::Deleted if dynamic => {
+                            self.deleted_paths.insert(entry.data_file.file_path);
+                        }
+                        _ => {}
                     }
-                    ManifestStatus::Deleted if dynamic => {
-                        self.deleted_paths.insert(entry.data_file.file_path);
-                    }
-                    _ => {}
                 }
-            }
-            if has_additions {
-                self.write_manifest(writer)?;
+                if has_additions {
+                    self.write_manifest(writer)?;
+                }
             }
         }
         Ok(())
@@ -503,50 +500,45 @@ impl<'a> Replay<'a> {
             }
             to_read.push((descriptor, fill_counts));
         }
-        let loaded: Vec<_> = stream::iter(
-            to_read
-                .into_iter()
-                .map(|(descriptor, fill_counts)| {
-                    let input = &self.input;
-                    async move {
-                        let (header, entries, _) = read_entries(store, &descriptor, input).await?;
-                        Ok::<_, DataFusionError>((descriptor, fill_counts, header, entries))
-                    }
-                })
-                .collect::<Vec<_>>(),
-        )
-        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
-        .try_collect()
-        .await?;
-        for (mut descriptor, fill_counts, mut header, entries) in loaded {
-            if fill_counts {
-                populate_counts(&mut descriptor, &entries)?;
+        for batch in to_read.chunks_mut(DEFAULT_MANIFEST_FETCH_CONCURRENCY) {
+            let loaded = futures::future::try_join_all(
+                batch
+                    .iter()
+                    .map(|(descriptor, _)| read_entries(store, descriptor, &self.input)),
+            )
+            .await?;
+            for ((descriptor, fill_counts), (mut header, entries, _)) in
+                batch.iter_mut().zip(loaded)
+            {
+                if *fill_counts {
+                    populate_counts(descriptor, &entries)?;
+                }
+                let (deleted, kept): (Vec<_>, Vec<_>) = entries
+                    .into_iter()
+                    .filter(|e| e.status != ManifestStatus::Deleted)
+                    .partition(&mut remove);
+                if deleted.is_empty() {
+                    self.manifests.push(descriptor.clone());
+                    continue;
+                }
+                header.format_version = self.context.version;
+                let spec = UnboundPartitionSpec::from(&header.partition_spec);
+                let schema = header.schema.clone();
+                let mut writer = ManifestWriter::new(Some(self.context.snapshot_id), None, header);
+                for entry in kept {
+                    writer
+                        .add_existing_entry(entry)
+                        .map_err(DataFusionError::Execution)?;
+                }
+                for entry in deleted {
+                    self.record(&entry.data_file, false, &spec, &schema)?;
+                    writer
+                        .add_deleted_entry(entry)
+                        .map_err(DataFusionError::Execution)?;
+                }
+                self.replaced_manifests += 1;
+                self.write_manifest(writer)?;
             }
-            let (deleted, kept): (Vec<_>, Vec<_>) = entries
-                .into_iter()
-                .filter(|e| e.status != ManifestStatus::Deleted)
-                .partition(&mut remove);
-            if deleted.is_empty() {
-                self.manifests.push(descriptor);
-                continue;
-            }
-            header.format_version = self.context.version;
-            let spec = UnboundPartitionSpec::from(&header.partition_spec);
-            let schema = header.schema.clone();
-            let mut writer = ManifestWriter::new(Some(self.context.snapshot_id), None, header);
-            for entry in kept {
-                writer
-                    .add_existing_entry(entry)
-                    .map_err(DataFusionError::Execution)?;
-            }
-            for entry in deleted {
-                self.record(&entry.data_file, false, &spec, &schema)?;
-                writer
-                    .add_deleted_entry(entry)
-                    .map_err(DataFusionError::Execution)?;
-            }
-            self.replaced_manifests += 1;
-            self.write_manifest(writer)?;
         }
         Ok(())
     }
@@ -873,6 +865,36 @@ mod tests {
                 result.expect("inline descriptors and replayed entries fit");
                 assert_eq!(pick.artifacts.len(), 1);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_stops_fetching_manifests_when_output_budget_is_exhausted() {
+        let version = FormatVersion::V2;
+        let count = DEFAULT_MANIFEST_FETCH_CONCURRENCY + 1;
+        let inputs = (1..=count)
+            .map(|i| (0, vec![entry(i as i64, version)]))
+            .collect();
+        let (store, url, metadata, _) = rewrite_fixture(version, inputs, false).await;
+        let snapshot = metadata.current_snapshot().expect("source");
+        for parent in [false, true] {
+            let mut pick = replay(&url, version);
+            // Allow the full list and all file entries, but fail the first output write.
+            pick.input = ManifestReadBudget::new(u64::MAX, count * 2);
+            pick.remaining_output_bytes = 0;
+            let result = if parent {
+                pick.deleted_paths.insert("data/1.parquet".into());
+                pick.apply_to_parent(&store, Some(snapshot), 1).await
+            } else {
+                pick.pick_changes(&store, snapshot, false).await
+            };
+            let err = result.expect_err("first manifest should exceed the output budget");
+            assert!(
+                err.to_string()
+                    .contains("Manifest output byte limit exceeded"),
+                "{err}"
+            );
+            assert!(pick.input.remaining_entries().expect("input budget") > 0);
         }
     }
 

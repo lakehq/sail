@@ -236,7 +236,7 @@ impl ManifestReadBudget {
         Ok(guard.1)
     }
 
-    async fn read_bytes(
+    pub(crate) async fn read_bytes(
         &self,
         store: &StoreContext,
         path: &str,
@@ -266,7 +266,7 @@ impl ManifestReadBudget {
         Ok((header, entries, bytes.len()))
     }
 
-    fn consume_entries(&self, count: usize) -> Result<(), DataFusionError> {
+    pub(crate) fn consume_entries(&self, count: usize) -> Result<(), DataFusionError> {
         let mut guard = self
             .remaining
             .lock()
