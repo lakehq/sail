@@ -132,6 +132,7 @@ impl Actor for DriverActor {
                     celeborn_streams,
                 },
                 placement: TaskRunnerPlacement::Driver { driver },
+                prepared_hash_build_cache: self.options.prepared_hash_build_cache,
             },
         ));
     }

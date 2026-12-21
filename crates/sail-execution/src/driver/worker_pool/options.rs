@@ -9,6 +9,7 @@ use sail_common::utils::retry::RetryStrategy;
 use crate::driver::DriverOptions;
 use crate::id::DriverId;
 use crate::shuffle::ShuffleBackendKind;
+use crate::task_runner::PreparedHashBuildCacheOptions;
 
 #[readonly::make]
 pub struct WorkerPoolOptions {
@@ -23,6 +24,7 @@ pub struct WorkerPoolOptions {
     pub worker_heartbeat_timeout: Duration,
     pub worker_launch_timeout: Duration,
     pub task_stream_buffer: usize,
+    pub prepared_hash_build_cache: PreparedHashBuildCacheOptions,
     pub task_stream_memory_limit: usize,
     pub shuffle_write_buffer_size: usize,
     pub task_stream_stall_timeout: Duration,
@@ -46,6 +48,7 @@ impl From<&DriverOptions> for WorkerPoolOptions {
             worker_heartbeat_timeout: options.worker_heartbeat_timeout,
             worker_launch_timeout: options.worker_launch_timeout,
             task_stream_buffer: options.task_stream_buffer,
+            prepared_hash_build_cache: options.prepared_hash_build_cache,
             task_stream_memory_limit: options.task_stream_memory_limit,
             shuffle_write_buffer_size: options.shuffle_write_buffer_size,
             task_stream_stall_timeout: options.task_stream_stall_timeout,

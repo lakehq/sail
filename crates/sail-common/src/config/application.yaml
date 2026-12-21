@@ -243,6 +243,26 @@
     output partitions.
   experimental: true
 
+- key: cluster.prepared_hash_build_cache_max_entry_bytes
+  type: number
+  default: "67108864"
+  description: |
+    The maximum reserved memory size in bytes for a single shared broadcast hash-join
+    build entry retained on a worker across sibling tasks (default: 64 MiB). This is a
+    retention budget enforced after a build completes, not a hard allocation bound.
+    Set to `0` to disable shared broadcast hash-join build caching.
+  experimental: true
+
+- key: cluster.prepared_hash_build_cache_max_total_bytes
+  type: number
+  default: "268435456"
+  description: |
+    The maximum total reserved memory size in bytes across all shared broadcast hash-join
+    build entries retained on a worker (default: 256 MiB). This is a retention budget
+    enforced after builds complete; older entries are evicted in FIFO order when exceeded.
+    Set to `0` to disable shared broadcast hash-join build caching.
+  experimental: true
+
 - key: cluster.task_stream_memory_limit
   type: number
   default: "0"

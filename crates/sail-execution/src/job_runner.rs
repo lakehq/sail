@@ -934,6 +934,8 @@ mod tests {
                         retry_strategy,
                         context: self.session.task_ctx(),
                     },
+                    prepared_hash_build_cache:
+                        crate::task_runner::PreparedHashBuildCacheOptions::default(),
                 });
                 let mode = Arc::clone(&self.mode);
                 let tracker = Arc::clone(&self.tracker);
