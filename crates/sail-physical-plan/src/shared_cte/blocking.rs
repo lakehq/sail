@@ -22,6 +22,7 @@ use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion_common::JoinType;
 
 use crate::shared_cte::SharedCteScanExec;
+use crate::spillable_hash_join::SpillableHashJoinExec;
 
 /// Returns whether the plan holds its whole output before it returns any row of it, in
 /// memory that the plan itself takes, so that the rows that a shared CTE keeps for a
@@ -41,6 +42,8 @@ pub fn holds_output(plan: &Arc<dyn ExecutionPlan>) -> bool {
     } else if let Some(window) = plan.downcast_ref::<WindowAggExec>() {
         holds_window(plan, window.window_expr())
     } else if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+        holds_semi_join(join.join_type(), join.left(), join.right())
+    } else if let Some(join) = plan.downcast_ref::<SpillableHashJoinExec>() {
         holds_semi_join(join.join_type(), join.left(), join.right())
     } else if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>() {
         holds_semi_join(join.join_type(), join.left(), join.right())
@@ -103,6 +106,9 @@ pub fn ctes_read_without_holding(plan: &Arc<dyn ExecutionPlan>) -> HashSet<usize
                 ids.insert(scan.cte().id());
             }
         } else if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+            visit(join.left(), true, ids);
+            visit(join.right(), false, ids);
+        } else if let Some(join) = plan.downcast_ref::<SpillableHashJoinExec>() {
             visit(join.left(), true, ids);
             visit(join.right(), false, ids);
         } else {
