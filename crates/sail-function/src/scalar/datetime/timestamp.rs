@@ -450,7 +450,9 @@ impl ScalarUDFImpl for Timestamp {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let field_null = |f: &Field| {
-            f.is_nullable() || unpacked_values_nullable(f.data_type()) || f.data_type().is_null()
+            f.is_nullable()
+                || unpacked_values_nullable(f.data_type())
+                || unwrap_dictionary_and_ree(f.data_type()).is_null()
         };
         let nullable = match args.arg_fields {
             [arg1] => self.typed_1arg_nullable(
@@ -594,8 +596,10 @@ impl ScalarUDFImpl for Timestamp {
                 unwrap_dictionary_and_ree(&info.get_data_type(&arg1)?),
                 DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
             ) {
-                let fmt_nullable =
-                    info.nullable(&fmt)? || unpacked_values_nullable(&info.get_data_type(&fmt)?);
+                let fmt_dt = info.get_data_type(&fmt)?;
+                let fmt_nullable = info.nullable(&fmt)?
+                    || unwrap_dictionary_and_ree(&fmt_dt).is_null()
+                    || unpacked_values_nullable(&fmt_dt);
                 let pruned = self.clone_updated(
                     self.current_date_days,
                     self.force_nullable || self.is_try || !self.ansi_mode || fmt_nullable,

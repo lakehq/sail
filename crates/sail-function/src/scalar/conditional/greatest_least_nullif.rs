@@ -643,11 +643,12 @@ impl ScalarUDFImpl for SparkNullIf {
             || contains_struct_type(rhs))
             && let Some(common) = comparison_coercion(lhs, rhs)
         {
+            let lhs_coerced = widen_ree_values_nullable(lhs);
             if rhs.is_null() || equals_datatype_aligned(rhs, &common) {
-                return Ok(vec![lhs.clone(), rhs.clone()]);
+                return Ok(vec![lhs_coerced, rhs.clone()]);
             }
             let common = coerce_nested_type(common, &[lhs, rhs])?;
-            return Ok(vec![lhs.clone(), common]);
+            return Ok(vec![lhs_coerced, common]);
         }
         if lhs.is_null() && rhs.is_null() {
             return Ok(vec![DataType::Utf8View, DataType::Utf8View]);
@@ -664,5 +665,32 @@ impl ScalarUDFImpl for SparkNullIf {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.delegate.documentation()
+    }
+}
+
+/// Widens any non-nullable `values` field on outer `RunEndEncoded` wrappers to `nullable = true`
+/// so `arrow_select::nullif::nullif` can introduce `NULL`s when `lhs == rhs`.
+fn widen_ree_values_nullable(dt: &DataType) -> DataType {
+    match dt {
+        DataType::RunEndEncoded(run_ends, values) => {
+            let inner_dt = widen_ree_values_nullable(values.data_type());
+            if values.is_nullable() && &inner_dt == values.data_type() {
+                dt.clone()
+            } else {
+                DataType::RunEndEncoded(
+                    Arc::new(Field::new(
+                        Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME,
+                        run_ends.data_type().clone(),
+                        false,
+                    )),
+                    Arc::new(Field::new(
+                        Field::REE_VALUES_FIELD_DEFAULT_NAME,
+                        inner_dt,
+                        true,
+                    )),
+                )
+            }
+        }
+        other => other.clone(),
     }
 }

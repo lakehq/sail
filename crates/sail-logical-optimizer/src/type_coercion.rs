@@ -72,7 +72,7 @@ use datafusion_expr::{
 };
 use itertools::Itertools as _;
 use sail_common_datafusion::array::record_batch::normalize_field_timestamps_to_utc;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{
     SAIL_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, coerce_nested_type, coerced_type_field,
     contains_time_precision_metadata, field_time_precision, overlay_type_metadata,
@@ -337,9 +337,6 @@ impl<'a> TypeCoercionRewriter<'a> {
     }
 
     fn rewrite_subquery_projection(&self, mut subquery: Subquery) -> Result<(Subquery, bool)> {
-        let Some(config) = self.config else {
-            return Ok((subquery, false));
-        };
         if !matches!(subquery.subquery.as_ref(), LogicalPlan::Projection(_)) {
             return Ok((subquery, false));
         }
@@ -354,7 +351,7 @@ impl<'a> TypeCoercionRewriter<'a> {
             .into_iter()
             .map(|e| {
                 let saved = names.save(&e);
-                let res = rewrite_session_timestamp_expr_transformed(e, input_schema, config)?;
+                let res = rewrite_expr_casts_transformed(e, input_schema, self.config)?;
                 changed |= res.transformed;
                 Ok(saved.restore(res.data))
             })
@@ -377,19 +374,27 @@ impl<'a> TypeCoercionRewriter<'a> {
         expr: Expr,
         schema: &DFSchema,
     ) -> Result<Transformed<Expr>> {
-        let Some(config) = self.config else {
-            return Ok(Transformed::no(expr));
-        };
-        match expr {
-            Expr::ScalarSubquery(subquery) => {
-                let (subquery, changed) = self.rewrite_subquery_projection(subquery)?;
-                Ok(Transformed::new_transformed(
-                    Expr::ScalarSubquery(subquery),
-                    changed,
-                ))
-            }
-            other => rewrite_session_timestamp_node(other, schema, config),
+        if let Expr::ScalarSubquery(subquery) = expr {
+            let (subquery, changed) = self.rewrite_subquery_projection(subquery)?;
+            return Ok(Transformed::new_transformed(
+                Expr::ScalarSubquery(subquery),
+                changed,
+            ));
         }
+        let res = match self.config {
+            Some(config) => rewrite_session_timestamp_node(expr, schema, config)?,
+            None => Transformed::no(expr),
+        };
+        let widened = if res.transformed {
+            res.data
+                .transform_up(|node| widen_encoded_cast_nullability(node, schema))?
+        } else {
+            widen_encoded_cast_nullability(res.data, schema)?
+        };
+        Ok(Transformed::new_transformed(
+            widened.data,
+            res.transformed || widened.transformed,
+        ))
     }
 
     fn rewrite_temporal_node(&self, expr: Expr, schema: &DFSchema) -> Result<Expr> {
@@ -1845,23 +1850,16 @@ fn coerce_union_with_config(
             match plan {
                 LogicalPlan::Projection(Projection { expr, input, .. }) => {
                     let input_schema = input.schema();
-                    let expr = if let Some(config) = config {
-                        let names = NamePreserver::new_for_projection();
-                        expr.into_iter()
-                            .map(|e| {
-                                let saved = names.save(&e);
-                                let res = rewrite_session_timestamp_expr_transformed(
-                                    e,
-                                    input_schema,
-                                    config,
-                                )?;
-                                rewritten_any |= res.transformed;
-                                Ok(saved.restore(res.data))
-                            })
-                            .collect::<Result<Vec<_>>>()?
-                    } else {
-                        expr
-                    };
+                    let names = NamePreserver::new_for_projection();
+                    let expr = expr
+                        .into_iter()
+                        .map(|e| {
+                            let saved = names.save(&e);
+                            let res = rewrite_expr_casts_transformed(e, input_schema, config)?;
+                            rewritten_any |= res.transformed;
+                            Ok(saved.restore(res.data))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
                     let fields = expr
                         .iter()
                         .map(|e| Ok(e.to_field(input_schema)?.1))
@@ -2659,6 +2657,77 @@ pub(crate) fn sync_explicit_cast_field(
         return (Arc::new(synced), true);
     }
     (field, false)
+}
+
+fn rewrite_expr_casts_transformed(
+    expr: Expr,
+    schema: &DFSchema,
+    config: Option<&ConfigOptions>,
+) -> Result<Transformed<Expr>> {
+    let res = match config {
+        Some(config) => rewrite_session_timestamp_expr_transformed(expr, schema, config)?,
+        None => Transformed::no(expr),
+    };
+    let widened = res
+        .data
+        .transform_up(|node| widen_encoded_cast_nullability(node, schema))?;
+    Ok(Transformed::new_transformed(
+        widened.data,
+        res.transformed || widened.transformed,
+    ))
+}
+
+/// Widens an `Expr::Cast` whose non-nullable input is a `Dictionary` or `RunEndEncoded` column
+/// carrying nullable (or `Null`-typed) inner values (`unpacked_values_nullable`), because
+/// DataFusion's `Expr::Cast::to_field` inherits only the outer field's `nullable = false` and
+/// would otherwise fail `RecordBatch::try_new` when unpacking exposes inner `NULL`s.
+///
+/// - Lossless unpack or all-`Null` casts (`unwrapped_src.is_null() || unwrapped_src == target_dt`):
+///   rewrite directly to `Expr::TryCast` (preserving explicit `Field` metadata).
+/// - Potentially fallible casts from an encoded source (`unwrapped_src != target_dt`):
+///   unpack losslessly first via `Expr::TryCast` to `unwrapped_src` inside the strict `Expr::Cast`
+///   (syncing explicit target field nullability to `true`), preserving ANSI overflow and parse
+///   errors.
+fn widen_encoded_cast_nullability(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let Expr::Cast(Cast { expr: inner, field }) = expr else {
+        return Ok(Transformed::no(expr));
+    };
+    let target_dt = field.data_type();
+    if matches!(
+        target_dt,
+        DataType::RunEndEncoded(_, _) | DataType::Dictionary(_, _)
+    ) || matches!(inner.as_ref(), Expr::Literal(..))
+        || inner.nullable(schema)?
+    {
+        return Ok(Transformed::no(Expr::Cast(Cast::new_from_field(
+            inner, field,
+        ))));
+    }
+    let src_dt = inner.get_type(schema)?;
+    if !unpacked_values_nullable(&src_dt) {
+        return Ok(Transformed::no(Expr::Cast(Cast::new_from_field(
+            inner, field,
+        ))));
+    }
+    let unwrapped_src = unwrap_dictionary_and_ree(&src_dt);
+    if unwrapped_src.is_null() || unwrapped_src == target_dt {
+        let try_cast_expr = if is_explicit_cast_target(&field) {
+            let mut try_field = field.as_ref().clone().with_nullable(true);
+            if !is_explicit_cast_target(&try_field) {
+                try_field = try_field.with_name("cast");
+            }
+            Expr::TryCast(TryCast::new_from_field(inner, Arc::new(try_field)))
+        } else {
+            Expr::TryCast(TryCast::new(inner, target_dt.clone()))
+        };
+        return Ok(Transformed::yes(try_cast_expr));
+    }
+    let unpacked = Box::new(Expr::TryCast(TryCast::new(inner, unwrapped_src.clone())));
+    let (synced_field, _) = sync_explicit_cast_field(field, &unpacked, schema);
+    Ok(Transformed::yes(Expr::Cast(Cast::new_from_field(
+        unpacked,
+        synced_field,
+    ))))
 }
 
 /// Returns an explicit target [`FieldRef`] carrying `sail:time_precision` when widening a

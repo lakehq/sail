@@ -12,7 +12,7 @@ use datafusion_expr::{
 };
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
-use crate::scalar::datetime::utils::common::unpack_array_if_encoded;
+use crate::scalar::datetime::utils::common::unpack_columnar_to_array;
 
 /// Computes Spark `window` candidates at execute time, so the plan stays bounded
 /// regardless of the `windowDuration / slideDuration` ratio. For each input
@@ -103,7 +103,7 @@ impl ScalarUDFImpl for WindowBuckets {
             [t] => t,
             _ => return exec_err!("window_buckets requires 1 argument"),
         };
-        let array = unpack_array_if_encoded(&time.to_array(number_rows)?)?;
+        let array = unpack_columnar_to_array(time, number_rows)?;
         let times = as_timestamp_microsecond_array(&array)?;
 
         let DataType::List(item_field) = return_field.data_type() else {

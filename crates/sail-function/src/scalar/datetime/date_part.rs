@@ -770,7 +770,7 @@ impl ScalarUDFImpl for DatePart {
         let [field_opt, _] = take_function_args(self.name(), args.scalar_arguments)?;
         let [part_field, temporal_field] = take_function_args(self.name(), args.arg_fields)?;
         let input_nullable = temporal_field.is_nullable()
-            || temporal_field.data_type().is_null()
+            || unwrap_dictionary_and_ree(temporal_field.data_type()).is_null()
             || unpacked_values_nullable(temporal_field.data_type());
         if part_field.data_type().is_null() {
             return Ok(Arc::new(Field::new(self.name(), DataType::Float64, true)));

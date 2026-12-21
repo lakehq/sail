@@ -115,12 +115,15 @@ pub fn unwrap_dictionary_and_ree(mut data_type: &adt::DataType) -> &adt::DataTyp
 
 /// Returns `true` when unpacking `Dictionary` or `RunEndEncoded` can expose inner `NULL` values
 /// even if the outer `Field` is declared non-nullable (`DictionaryArray::nulls()` inspects only
-/// `keys`, allowing `NULL` entries in `values()`).
+/// `keys`, allowing `NULL` entries in `values()`, and `RunEndEncoded` carries no top-level null
+/// bitmap so inner nullable or `Null`-typed `values` arrays produce `NULL`s when unpacked).
 pub fn unpacked_values_nullable(data_type: &adt::DataType) -> bool {
     match data_type {
         adt::DataType::Dictionary(_, _) => true,
         adt::DataType::RunEndEncoded(_, values) => {
-            values.is_nullable() || unpacked_values_nullable(values.data_type())
+            values.is_nullable()
+                || values.data_type().is_null()
+                || unpacked_values_nullable(values.data_type())
         }
         _ => false,
     }

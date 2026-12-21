@@ -382,8 +382,10 @@ impl ScalarUDFImpl for Time {
         let nullable = if self.is_cast {
             match args.arg_fields {
                 [arg] => {
-                    let arg_null = arg.is_nullable() || unpacked_values_nullable(arg.data_type());
                     let leaf = unwrap_dictionary_and_ree(arg.data_type());
+                    let arg_null = arg.is_nullable()
+                        || leaf.is_null()
+                        || unpacked_values_nullable(arg.data_type());
                     if !self.is_try {
                         arg_null || leaf.is_string()
                     } else {

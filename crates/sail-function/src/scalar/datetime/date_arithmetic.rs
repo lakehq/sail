@@ -28,7 +28,7 @@ use sail_common_datafusion::session::time_zone::session_ansi_mode;
 use crate::error::invalid_arg_count_exec_err;
 use crate::scalar::datetime::utils::common::{
     DateCol, StrMemo, StringArgAccessor, cast_arg_to_int32, int_arg_forces_nullable,
-    resolve_required_spark_tz, timestamp_ticks_and_nulls, unpack_array_if_encoded,
+    resolve_required_spark_tz, timestamp_ticks_and_nulls, unpack_columnar_to_array,
     wrap_columnar_output,
 };
 
@@ -146,7 +146,7 @@ fn extract_boolean_arg(col: &ColumnarValue, ansi_mode: bool, rows: usize) -> Res
         }
         return Ok(b.finish());
     }
-    let unpacked = unpack_array_if_encoded(&col.to_array(rows)?)?;
+    let unpacked = unpack_columnar_to_array(col, rows)?;
     match unpacked.data_type() {
         DataType::Null => Ok(BooleanArray::new_null(rows)),
         DataType::Boolean => unpacked
@@ -317,8 +317,8 @@ impl ScalarUDFImpl for TimestampDiff {
             return wrap_columnar_output(new_null_array(&DataType::Int64, rows), all_scalars);
         }
         let unit_acc = StringArgAccessor::try_from_columnar(unit_arg, rows)?;
-        let s_arr = unpack_array_if_encoded(&start_arg.to_array(rows)?)?;
-        let e_arr = unpack_array_if_encoded(&end_arg.to_array(rows)?)?;
+        let s_arr = unpack_columnar_to_array(start_arg, rows)?;
+        let e_arr = unpack_columnar_to_array(end_arg, rows)?;
         let (s_view, e_view) = (
             TsView::from_array(&s_arr, self.name())?,
             TsView::from_array(&e_arr, self.name())?,
@@ -595,8 +595,8 @@ impl ScalarUDFImpl for MonthsBetween {
         let tz = resolve_required_spark_tz(self.parsed_tz, &self.session_timezone)?;
         let ansi = session_ansi_mode(&args.config_options);
         let (a1, a2) = (
-            unpack_array_if_encoded(&ts1_arg.to_array(rows)?)?,
-            unpack_array_if_encoded(&ts2_arg.to_array(rows)?)?,
+            unpack_columnar_to_array(ts1_arg, rows)?,
+            unpack_columnar_to_array(ts2_arg, rows)?,
         );
         let (v1, v2) = (
             TsView::from_array(&a1, self.name())?,

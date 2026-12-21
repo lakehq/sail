@@ -26,7 +26,7 @@ use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::time::time_data_type_for_precision;
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, cast_arg_to_int64, resolve_required_spark_tz, scalar_str_ref,
-    short_circuit_empty_or_null, to_primitive_array, unpack_array_if_encoded, with_time_array,
+    short_circuit_empty_or_null, to_primitive_array, unpack_columnar_to_array, with_time_array,
     with_timestamp_array, wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::{DateTimeFormat, WideDateTimeFormatInput};
@@ -76,10 +76,7 @@ fn prep_unary(
     }
     let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
     let rows = if is_scalar { 1 } else { args.number_rows };
-    Ok(Ok((
-        unpack_array_if_encoded(&arg.to_array(rows)?)?,
-        is_scalar,
-    )))
+    Ok(Ok((unpack_columnar_to_array(arg, rows)?, is_scalar)))
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +328,7 @@ impl ScalarUDFImpl for FromUnixTime {
         let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
         let rows = if all_scalars { 1 } else { number_rows };
         let sec_prim = if *sec_leaf == DataType::Int64 {
-            let sec_arr = unpack_array_if_encoded(&sec_arg.to_array(rows)?)?;
+            let sec_arr = unpack_columnar_to_array(sec_arg, rows)?;
             to_primitive_array::<Int64Type>(&sec_arr, "seconds", self.name())?
         } else {
             cast_arg_to_int64(sec_arg, false, rows, self.name())?

@@ -210,7 +210,9 @@ impl ScalarUDFImpl for Date {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let field_nullable = |f: &Field| {
-            f.is_nullable() || unpacked_values_nullable(f.data_type()) || f.data_type().is_null()
+            f.is_nullable()
+                || unpacked_values_nullable(f.data_type())
+                || unwrap_dictionary_and_ree(f.data_type()).is_null()
         };
         let typed_nullable = |dt: &DataType, arg_null: bool, force: bool| match dt {
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, Some(_)) => {
@@ -287,14 +289,15 @@ impl ScalarUDFImpl for Date {
                 unwrap_dictionary_and_ree(&info.get_data_type(&arg1)?),
                 DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
             ) {
+                let fmt_dt = info.get_data_type(&format)?;
+                let fmt_nullable = info.nullable(&format)?
+                    || unwrap_dictionary_and_ree(&fmt_dt).is_null()
+                    || unpacked_values_nullable(&fmt_dt);
                 let pruned = Self::from_parts(
                     self.is_try,
                     self.timezone.clone(),
                     self.ansi_mode,
-                    self.force_nullable
-                        || self.is_try
-                        || !self.ansi_mode
-                        || info.nullable(&format)?,
+                    self.force_nullable || self.is_try || !self.ansi_mode || fmt_nullable,
                     self.null_on_overflow,
                 );
                 return Ok(ExprSimplifyResult::Simplified(

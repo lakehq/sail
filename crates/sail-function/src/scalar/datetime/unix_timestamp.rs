@@ -138,10 +138,11 @@ impl ScalarUDFImpl for UnixTimestamp {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let nullable = self.force_nullable
             || !self.ansi_mode
-            || args
-                .arg_fields
-                .iter()
-                .any(|field| field.is_nullable() || unpacked_values_nullable(field.data_type()));
+            || args.arg_fields.iter().any(|field| {
+                field.is_nullable()
+                    || unwrap_dictionary_and_ree(field.data_type()).is_null()
+                    || unpacked_values_nullable(field.data_type())
+            });
         Ok(Arc::new(Field::new(self.name(), DataType::Int64, nullable)))
     }
 
@@ -153,8 +154,10 @@ impl ScalarUDFImpl for UnixTimestamp {
                 unwrap_dictionary_and_ree(&arg1_dt),
                 DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
             ) {
-                let fmt_nullable =
-                    info.nullable(&fmt)? || unpacked_values_nullable(&info.get_data_type(&fmt)?);
+                let fmt_dt = info.get_data_type(&fmt)?;
+                let fmt_nullable = info.nullable(&fmt)?
+                    || unwrap_dictionary_and_ree(&fmt_dt).is_null()
+                    || unpacked_values_nullable(&fmt_dt);
                 let pruned = UnixTimestamp::from_parts(
                     Arc::clone(&self.session_timezone),
                     self.ansi_mode,

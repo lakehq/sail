@@ -37,7 +37,7 @@ use sail_common_datafusion::metadata::{
 use crate::error::{unsupported_data_type_exec_err, unsupported_data_types_exec_err};
 use crate::scalar::datetime::time::time_data_type_for_precision;
 use crate::scalar::datetime::utils::common::{
-    resolve_required_spark_tz, timestamp_ticks_and_nulls, unpack_array_if_encoded,
+    resolve_required_spark_tz, timestamp_ticks_and_nulls, unpack_columnar_to_array,
 };
 
 #[inline]
@@ -59,8 +59,8 @@ fn expand_arrays(left: &ColumnarValue, right: &ColumnarValue) -> Result<(ArrayRe
         (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_)) => 1,
     };
     Ok((
-        unpack_array_if_encoded(&left.to_array(len)?)?,
-        unpack_array_if_encoded(&right.to_array(len)?)?,
+        unpack_columnar_to_array(left, len)?,
+        unpack_columnar_to_array(right, len)?,
     ))
 }
 

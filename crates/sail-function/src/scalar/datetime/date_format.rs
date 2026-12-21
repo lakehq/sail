@@ -20,7 +20,7 @@ use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_diction
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::datetime::utils::common::{
-    StringArgAccessor, is_empty_or_any_all_null, unpack_array_if_encoded,
+    StringArgAccessor, is_empty_or_any_all_null, unpack_columnar_to_array,
 };
 use crate::scalar::datetime::utils::format::{DateTimeFormat, WideDateTimeFormatInput};
 
@@ -123,7 +123,7 @@ impl ScalarUDFImpl for DateFormat {
             };
         }
 
-        let val_array = unpack_array_if_encoded(&value_arg.to_array(rows)?)?;
+        let val_array = unpack_columnar_to_array(&value_arg, rows)?;
         let fmt_acc = StringArgAccessor::try_from_columnar(&format_arg, val_array.len())?;
         if val_array.len() != fmt_acc.len() {
             return exec_err!(

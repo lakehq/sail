@@ -38,6 +38,17 @@ fn unpack_scalar_if_encoded(scalar: ScalarValue) -> ScalarValue {
     }
 }
 
+fn unpack_scalar_ref_if_encoded(mut scalar: &ScalarValue) -> &ScalarValue {
+    loop {
+        match scalar {
+            ScalarValue::Dictionary(_, inner) | ScalarValue::RunEndEncoded(_, _, inner) => {
+                scalar = inner.as_ref();
+            }
+            other => return other,
+        }
+    }
+}
+
 fn unpack_dict_take<K: ArrowDictionaryKeyType>(array: &ArrayRef) -> Result<ArrayRef> {
     let dict = array.as_dictionary_opt::<K>().ok_or_else(|| {
         exec_datafusion_err!("expected DictionaryArray, got {}", array.data_type())
@@ -92,6 +103,17 @@ pub fn unpack_if_encoded(arg: ColumnarValue) -> Result<ColumnarValue> {
     match arg {
         ColumnarValue::Scalar(s) => Ok(ColumnarValue::Scalar(unpack_scalar_if_encoded(s))),
         ColumnarValue::Array(a) => Ok(ColumnarValue::Array(unpack_array_if_encoded(&a)?)),
+    }
+}
+
+/// Unpacks `Dictionary` and `RunEndEncoded` wrappers before materializing a scalar to
+/// `num_rows`, avoiding `Int16` run-end overflow when `num_rows > i16::MAX`.
+pub(crate) fn unpack_columnar_to_array(col: &ColumnarValue, num_rows: usize) -> Result<ArrayRef> {
+    match col {
+        ColumnarValue::Scalar(s) => {
+            Ok(unpack_scalar_if_encoded(s.clone()).to_array_of_size(num_rows)?)
+        }
+        ColumnarValue::Array(arr) => unpack_array_if_encoded(arr),
     }
 }
 
@@ -371,7 +393,7 @@ impl DateCol {
     }
 
     pub(crate) fn from_col(col: &ColumnarValue, rows: usize, fn_name: &str) -> Result<Self> {
-        let array = unpack_array_if_encoded(&col.to_array(rows)?)?;
+        let array = unpack_columnar_to_array(col, rows)?;
         Self::from_array(&array, fn_name)
     }
 
@@ -390,7 +412,7 @@ impl DateCol {
 trait IntArgType: ArrowPrimitiveType {
     const SQL_TYPE: &'static str;
     const ARG_NAME: &'static str;
-    fn scalar_fast(col: &ColumnarValue) -> Option<Self::Native>;
+    fn scalar_fast(scalar: &ScalarValue) -> Option<Self::Native>;
     fn parse_ansi(s: &str) -> Option<Self::Native>;
     fn parse_legacy(s: &str) -> Option<Self::Native>;
 }
@@ -400,9 +422,9 @@ impl IntArgType for Int32Type {
     const ARG_NAME: &'static str = "delta";
 
     #[inline]
-    fn scalar_fast(col: &ColumnarValue) -> Option<i32> {
-        match col {
-            ColumnarValue::Scalar(ScalarValue::Int32(Some(v))) => Some(*v),
+    fn scalar_fast(scalar: &ScalarValue) -> Option<i32> {
+        match scalar {
+            ScalarValue::Int32(Some(v)) => Some(*v),
             _ => None,
         }
     }
@@ -423,9 +445,9 @@ impl IntArgType for Int64Type {
     const ARG_NAME: &'static str = "quantity";
 
     #[inline]
-    fn scalar_fast(col: &ColumnarValue) -> Option<i64> {
-        match col {
-            ColumnarValue::Scalar(ScalarValue::Int64(Some(v))) => Some(*v),
+    fn scalar_fast(scalar: &ScalarValue) -> Option<i64> {
+        match scalar {
+            ScalarValue::Int64(Some(v)) => Some(*v),
             _ => None,
         }
     }
@@ -447,13 +469,14 @@ fn cast_arg_to_int<T: IntArgType>(
     rows: usize,
     fn_name: &str,
 ) -> Result<PrimitiveArray<T>> {
-    if let Some(v) = T::scalar_fast(col) {
-        return Ok(PrimitiveArray::<T>::from_value(v, rows));
-    }
-    if let ColumnarValue::Scalar(s) = col
-        && s.is_null()
-    {
-        return Ok(PrimitiveArray::<T>::new_null(rows));
+    if let ColumnarValue::Scalar(s) = col {
+        let inner = unpack_scalar_ref_if_encoded(s);
+        if let Some(v) = T::scalar_fast(inner) {
+            return Ok(PrimitiveArray::<T>::from_value(v, rows));
+        }
+        if inner.is_null() {
+            return Ok(PrimitiveArray::<T>::new_null(rows));
+        }
     }
     if unwrap_dictionary_and_ree(&col.data_type()).is_string() {
         let acc = StringArgAccessor::try_from_columnar(col, rows)?;
@@ -478,7 +501,7 @@ fn cast_arg_to_int<T: IntArgType>(
         }
         return Ok(b.finish());
     }
-    let unpacked = unpack_array_if_encoded(&col.to_array(rows)?)?;
+    let unpacked = unpack_columnar_to_array(col, rows)?;
     if unpacked.data_type() == &DataType::Null {
         return Ok(PrimitiveArray::<T>::new_null(rows));
     }

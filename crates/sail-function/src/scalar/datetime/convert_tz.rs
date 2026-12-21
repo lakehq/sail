@@ -31,7 +31,7 @@ use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_diction
 pub(crate) use crate::scalar::datetime::utils::common::make_timestamp_scalar;
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, is_empty_or_any_all_null, is_valid_spark_timezone_const,
-    parse_spark_tz_cached, scalar_str_ref, unpack_array_if_encoded, with_timestamp_array,
+    parse_spark_tz_cached, scalar_str_ref, unpack_columnar_to_array, with_timestamp_array,
     wrap_columnar_output,
 };
 use crate::scalar::utils::lambda::{evaluate_lambdas_until_null, scatter_active_rows};
@@ -393,7 +393,7 @@ impl ConvertTz {
             return wrap_null_output(&out_dt, rows, is_scalar);
         }
         let (src_tz, tgt_tz) = self.resolve_fixed_pair()?;
-        let array = unpack_array_if_encoded(&value.to_array(rows)?)?;
+        let array = unpack_columnar_to_array(value, rows)?;
         let out = convert_static_pair(
             &array,
             src_tz,
@@ -460,7 +460,7 @@ impl ConvertTz {
             return wrap_null_output(&out_dt, rows, all_scalar);
         }
 
-        let ts_arr = unpack_array_if_encoded(&ts_col.to_array(rows)?)?;
+        let ts_arr = unpack_columnar_to_array(ts_col, rows)?;
         let null_on_overflow = self.mode == ConvertTzMode::TryCast;
         let out_tz = self.out_tz();
 

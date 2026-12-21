@@ -13,7 +13,7 @@ use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_diction
 
 use crate::error::invalid_arg_count_exec_err;
 use crate::scalar::datetime::utils::common::{
-    cast_arg_to_int32, int_arg_forces_nullable, unpack_array_if_encoded, wrap_columnar_output,
+    cast_arg_to_int32, int_arg_forces_nullable, unpack_columnar_to_array, wrap_columnar_output,
 };
 
 pub(crate) const MIN_SPARK_YEAR: i32 = -999_999_999;
@@ -192,7 +192,7 @@ pub(crate) fn to_decimal128_sec_col(
             Ok(Decimal128Array::new_null(number_rows).with_precision_and_scale(precision, 6)?)
         }
         _ => {
-            let array = unpack_array_if_encoded(&col.to_array(number_rows)?)?;
+            let array = unpack_columnar_to_array(col, number_rows)?;
             match array.data_type() {
                 DataType::Null => Ok(Decimal128Array::new_null(number_rows)
                     .with_precision_and_scale(precision, 6)?),

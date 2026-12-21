@@ -23,7 +23,7 @@ use crate::scalar::datetime::make_date::{
 };
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, cast_arg_to_int32, int_arg_forces_nullable, parse_spark_tz_cached,
-    resolve_optional_spark_tz, unpack_array_if_encoded, with_time_array, wrap_columnar_output,
+    resolve_optional_spark_tz, unpack_columnar_to_array, with_time_array, wrap_columnar_output,
 };
 
 const SECONDS_PRECISION: u8 = 16;
@@ -315,7 +315,7 @@ fn resolve_row_tz(
 }
 
 fn extract_date_days_arg(col: &ColumnarValue, number_rows: usize) -> Result<Int64Array> {
-    let array = unpack_array_if_encoded(&col.to_array(number_rows)?)?;
+    let array = unpack_columnar_to_array(col, number_rows)?;
     match array.data_type() {
         DataType::Null => Ok(Int64Array::new_null(number_rows)),
         DataType::Date32 => Ok(array
@@ -331,7 +331,7 @@ fn extract_date_days_arg(col: &ColumnarValue, number_rows: usize) -> Result<Int6
 }
 
 fn extract_time_micros_arg(col: &ColumnarValue, number_rows: usize) -> Result<Int64Array> {
-    let array = unpack_array_if_encoded(&col.to_array(number_rows)?)?;
+    let array = unpack_columnar_to_array(col, number_rows)?;
     if matches!(array.data_type(), DataType::Null) {
         return Ok(Int64Array::new_null(number_rows));
     }
