@@ -3,9 +3,10 @@
 
 use std::sync::Arc;
 
-use arrow::array::{BooleanArray, new_null_array};
+use arrow::array::{ArrayRef, BooleanArray, new_null_array};
+use arrow::compute::kernels::nullif::nullif;
 use arrow::compute::kernels::zip::zip;
-use arrow::compute::{and, is_not_null, is_null};
+use arrow::compute::{and, is_not_null, is_null, not};
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
 use datafusion_expr::conditional_expressions::CaseBuilder;
@@ -31,7 +32,9 @@ use crate::scalar::conditional::coalesce_lazy::CoalesceLazy;
 use crate::scalar::conditional::greatest_least_nullif::{
     cast_array_to_field, cast_scalar_to_field,
 };
+use crate::scalar::datetime::lower_cast::is_session_timezone_sensitive_cast;
 use crate::scalar::datetime::time::Time;
+use crate::scalar::datetime::utils::common::unpack_array_if_encoded;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct CoalesceFunc {
@@ -170,6 +173,9 @@ impl ScalarUDFImpl for CoalesceFunc {
         if let Some(size) = return_array.next() {
             // start with nulls as default output
             let mut current_value = new_null_array(&return_type, size);
+            if size == 0 {
+                return Ok(ColumnarValue::Array(current_value));
+            }
             let mut remainder = BooleanArray::from(vec![true; size]);
 
             for (idx, arg) in args.into_iter().enumerate() {
@@ -181,8 +187,17 @@ impl ScalarUDFImpl for CoalesceFunc {
                 let source_field = arg_fields.get(idx).map(Arc::as_ref);
                 match arg {
                     ColumnarValue::Array(array) => {
+                        let masked_holder;
+                        let array_to_cast = if remainder.true_count() < remainder.len()
+                            && needs_fallible_cast(array.data_type(), &return_type)
+                        {
+                            masked_holder = mask_inactive_rows(&array, &remainder)?;
+                            &masked_holder
+                        } else {
+                            &array
+                        };
                         let array = cast_array_to_field(
-                            &array,
+                            array_to_cast,
                             source_field,
                             return_field.as_ref(),
                             &config_options,
@@ -278,18 +293,16 @@ impl ScalarUDFImpl for CoalesceFunc {
             arg_fields: &arg_fields,
             scalar_arguments: &scalar_arguments,
         })?;
+        let return_type = return_field.data_type();
         if !return_field.metadata().is_empty() {
             // Upstream DataFusion 56's `Expr::Case::to_field` drops top-level field
             // metadata (e.g. `arrow.uuid`, `geoarrow.wkb`, `SAIL::spark::interval`,
             // `SAIL::spark::udt`, `sail:time_precision`). Keep `CoalesceFunc` when all
-            // later arguments are columns or literals (cheap and cannot fail, same
-            // invariant as the volatile path below); otherwise rewrite to `CoalesceLazy`
-            // carrying the resolved return metadata so both short-circuit evaluation and
-            // top-level metadata are preserved.
-            if args
-                .get(1..)
-                .is_some_and(|rest| rest.iter().all(is_column_or_literal))
-            {
+            // later arguments are columns or literals that need no fallible cast (cheap
+            // and cannot fail, same invariant as the volatile path below); otherwise
+            // rewrite to `CoalesceLazy` carrying the resolved return metadata so both
+            // short-circuit evaluation and top-level metadata are preserved.
+            if all_rest_infallible(&args, &arg_fields, 1, return_type) {
                 return Ok(ExprSimplifyResult::Original(args));
             }
             let metadata = return_field
@@ -308,33 +321,53 @@ impl ScalarUDFImpl for CoalesceFunc {
         // twice, so the rewrite stops at the first volatile non-final argument
         // and the rest is left to the `invoke_with_args` kernel, which evaluates
         // each argument once. See https://github.com/apache/datafusion/issues/25477
-        let (init, last) = args.split_at(args.len() - 1);
-        let (prefix, rest) = match init.iter().position(|arg| arg.is_volatile()) {
-            None => (init, last[0].clone()),
+        let volatile_idx = args
+            .split_last()
+            .and_then(|(_, init)| init.iter().position(|arg| arg.is_volatile()));
+        let (prefix, rest) = match volatile_idx {
+            None => {
+                let Some((last, init)) = args.split_last() else {
+                    return plan_err!("coalesce must have at least one argument");
+                };
+                (init, last.clone())
+            }
             // The kernel evaluates every argument eagerly, so an argument
             // after a non-NULL volatile one would still be evaluated (and could
             // fail), unlike Spark's lazy `Coalesce`. Use `CoalesceLazy` for the
-            // rest unless every later argument is a column or a literal, which
-            // is cheap and cannot fail (this also keeps the plan shape of
+            // rest unless every later argument is a column or literal requiring
+            // no fallible cast (this also keeps the plan shape of
             // `coalesce(input_file_name(), '')`).
-            Some(i) if !args[i + 1..].iter().all(is_column_or_literal) => {
-                if i == 0 {
+            Some(0) => {
+                if all_rest_infallible(&args, &arg_fields, 1, return_type) {
+                    return Ok(ExprSimplifyResult::Original(args));
+                }
+                return Ok(ExprSimplifyResult::Simplified(CoalesceLazy::call(args)?));
+            }
+            Some(i) => {
+                if !tail_matches_return(&arg_fields, i, return_type)? {
                     return Ok(ExprSimplifyResult::Simplified(CoalesceLazy::call(args)?));
                 }
-                (&init[..i], CoalesceLazy::call(args[i..].to_vec())?)
+                let prefix = args.get(..i).unwrap_or_default();
+                let tail = args.get(i..).unwrap_or_default().to_vec();
+                if !all_rest_infallible(&args, &arg_fields, i + 1, return_type) {
+                    (prefix, CoalesceLazy::call(tail)?)
+                } else {
+                    (
+                        prefix,
+                        Expr::ScalarFunction(ScalarFunction::new_udf(
+                            Arc::new(ScalarUDF::new_from_impl(CoalesceFunc::new())),
+                            tail,
+                        )),
+                    )
+                }
             }
-            Some(0) => return Ok(ExprSimplifyResult::Original(args)),
-            Some(i) => (
-                &init[..i],
-                Expr::ScalarFunction(ScalarFunction::new_udf(
-                    Arc::new(ScalarUDF::new_from_impl(CoalesceFunc::new())),
-                    args[i..].to_vec(),
-                )),
-            ),
         };
 
-        let return_type = return_field.data_type();
-        let time_precision = field_time_precision(&return_field);
+        // Only emit `Time::new_cast` when `return_type` is an unwrapped `Time32`/`Time64`
+        // so `CaseBuilder` never mixes plain `Time` and `Dictionary`/`RunEndEncoded` branches.
+        let time_precision = matches!(return_type, DataType::Time32(_) | DataType::Time64(_))
+            .then(|| field_time_precision(&return_field))
+            .flatten();
         let cast_if_needed = |expr: Expr| -> Result<Expr> {
             let expr_dt = expr.get_type(info.schema())?;
             if expr_dt == *return_type {
@@ -423,12 +456,18 @@ impl ScalarUDFImpl for CoalesceFunc {
 fn is_unpackable_dict_value(dt: &DataType) -> bool {
     matches!(
         dt,
-        DataType::List(_)
+        DataType::Boolean
+            | DataType::Duration(_)
+            | DataType::Interval(_)
+            | DataType::List(_)
             | DataType::LargeList(_)
             | DataType::FixedSizeList(_, _)
             | DataType::ListView(_)
             | DataType::LargeListView(_)
             | DataType::Map(_, _)
+            | DataType::Union(_, _)
+            | DataType::RunEndEncoded(_, _)
+            | DataType::Dictionary(_, _)
     )
 }
 
@@ -451,20 +490,8 @@ fn should_unwrap_encoded_args(arg_types: &[DataType]) -> bool {
     let has_dict = matches!(first, DataType::Dictionary(_, _))
         || rest.iter().any(|t| matches!(t, DataType::Dictionary(_, _)));
     if has_dict {
-        let mixed_with_non_dict = !matches!(first, DataType::Dictionary(_, _))
-            || rest
-                .iter()
-                .any(|t| !matches!(t, DataType::Dictionary(_, _)));
-        if mixed_with_non_dict {
-            return true;
-        }
-        let has_unpackable_dict = matches!(first, DataType::Dictionary(_, inner) if is_unpackable_dict_value(inner))
-            || rest.iter().any(
-                |t| matches!(t, DataType::Dictionary(_, inner) if is_unpackable_dict_value(inner)),
-            );
-        if has_unpackable_dict {
-            return true;
-        }
+        return rest.iter().any(|t| *t != first)
+            || matches!(first, DataType::Dictionary(_, inner) if is_unpackable_dict_value(inner));
     }
     false
 }
@@ -512,9 +539,64 @@ pub(super) fn is_all_null_or_time(arg_types: &[DataType]) -> bool {
     })
 }
 
+fn needs_fallible_cast(source_type: &DataType, target_type: &DataType) -> bool {
+    !source_type.is_null()
+        && source_type != target_type
+        && (is_session_timezone_sensitive_cast(source_type, target_type)
+            || cast_forces_nullable(source_type, target_type))
+}
+
+fn mask_inactive_rows(array: &ArrayRef, remainder: &BooleanArray) -> Result<ArrayRef> {
+    let inactive = not(remainder)?;
+    let array = match array.data_type() {
+        DataType::RunEndEncoded(_, values) if !values.is_nullable() => {
+            unpack_array_if_encoded(array)?
+        }
+        _ => Arc::clone(array),
+    };
+    if matches!(
+        array.data_type(),
+        DataType::Union(fields, _) if !fields.iter().any(|(_, f)| f.is_nullable())
+    ) {
+        return Ok(array);
+    }
+    Ok(nullif(array.as_ref(), &inactive)?)
+}
+
 // See `CoalesceFunc::simplify`.
-fn is_column_or_literal(expr: &Expr) -> bool {
+fn is_infallible_column_or_literal(expr: &Expr, arg_field: &Field, return_type: &DataType) -> bool {
     matches!(expr, Expr::Column(_) | Expr::Literal(..))
+        && !needs_fallible_cast(arg_field.data_type(), return_type)
+}
+
+fn all_rest_infallible(
+    args: &[Expr],
+    arg_fields: &[FieldRef],
+    start: usize,
+    return_type: &DataType,
+) -> bool {
+    args.get(start..)
+        .zip(arg_fields.get(start..))
+        .is_some_and(|(exprs, fields)| {
+            exprs
+                .iter()
+                .zip(fields.iter())
+                .all(|(expr, field)| is_infallible_column_or_literal(expr, field, return_type))
+        })
+}
+
+fn tail_matches_return(
+    arg_fields: &[FieldRef],
+    start: usize,
+    return_type: &DataType,
+) -> Result<bool> {
+    let tail_types = arg_fields
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect::<Vec<_>>();
+    Ok(resolve_coalesce_type(&tail_types)?.as_ref() == Some(return_type))
 }
 
 #[cfg(test)]

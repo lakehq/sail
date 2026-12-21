@@ -730,6 +730,239 @@ Feature: Epoch timestamp/date/time conversions and non-null current temporal fun
         | [1]         | {a -> 1}     | [00:00:01.1234567] | [NULL, 00:00:01.1234567] | {a -> NULL, b -> 00:00:01.1234567} |
 
     @spark-4.1
+    Scenario: Projection simplification syncs explicit TIME(7) cast nullability inside transform and transform_values
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        WITH base AS (
+          SELECT
+            id,
+            CASE WHEN id = 0 THEN TIME '00:00:01.1234567' ELSE TIME '00:00:02.1234567' END AS t
+          FROM range(2)
+        )
+        SELECT
+          id,
+          transform(array(CASE WHEN 1 = 1 THEN t END), x -> x) AS tr_arr,
+          transform_values(map(1, CASE WHEN 1 = 1 THEN t END), (k, v) -> v) AS tr_map
+        FROM base
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | tr_arr             | tr_map                  |
+        | 0  | [00:00:01.1234567] | {1 -> 00:00:01.1234567} |
+        | 1  | [00:00:02.1234567] | {1 -> 00:00:02.1234567} |
+
+    @spark-4.1
+    Scenario: ANSI COALESCE with TIME(7) and STRING short-circuits active rows in multi-row batches
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        WITH t AS (
+          SELECT
+            id,
+            CASE WHEN id % 2 = 0 THEN TIME '00:00:01.1234567' ELSE NULL END AS t7,
+            CASE WHEN id % 2 = 0 THEN 'abc' ELSE '00:00:02.1234567' END AS s
+          FROM range(4)
+        )
+        SELECT
+          id,
+          typeof(COALESCE(t7, s)) AS tp,
+          COALESCE(t7, s) AS v
+        FROM t
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | tp      | v                |
+        | 0  | time(7) | 00:00:01.1234567 |
+        | 1  | time(7) | 00:00:02.1234567 |
+        | 2  | time(7) | 00:00:01.1234567 |
+        | 3  | time(7) | 00:00:02.1234567 |
+
+    @spark-4.1
+    Scenario: STRING coerced against TIME(7) parses at TIME(7) across comparisons, joins, IN, BETWEEN, CASE, and NULLIF
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          TIME '00:00:01.1234567' = '00:00:01.12345678' AS eq_lr,
+          '00:00:01.12345678' = TIME '00:00:01.1234567' AS eq_rl,
+          TIME '00:00:01.1234567' < '00:00:01.12345678' AS lt_lr,
+          TIME '00:00:01.1234567' IN ('00:00:01.12345678') AS in_list_lr,
+          '00:00:01.12345678' IN (TIME '00:00:01.1234567') AS in_list_rl,
+          TIME '00:00:01.1234567' BETWEEN '00:00:01.12345678' AND '00:00:01.12345679' AS bet_lr,
+          CASE TIME '00:00:01.1234567' WHEN '00:00:01.12345678' THEN 1 ELSE 0 END AS case_when,
+          (SELECT count(*) FROM (SELECT TIME '00:00:01.1234567' AS t) a JOIN (SELECT '00:00:01.12345678' AS s) b ON a.t = b.s) AS join_cnt,
+          (SELECT count(*) FROM (SELECT TIME '00:00:01.1234567' AS t) WHERE t IN (SELECT '00:00:01.12345678')) AS in_subq_lr,
+          (SELECT count(*) FROM (SELECT '00:00:01.12345678' AS s) WHERE s IN (SELECT TIME '00:00:01.1234567')) AS in_subq_rl,
+          NULLIF(TIME '00:00:01.1234567', '00:00:01.12345678') AS ni_nv_lr,
+          NULLIF('00:00:01.12345678', TIME '00:00:01.1234567') AS ni_nv_rl,
+          NULLIF(CASE WHEN rand() >= 0 THEN TIME '00:00:01.1234567' END, '00:00:01.12345678') AS ni_vol_lr,
+          NULLIF(CASE WHEN rand() >= 0 THEN '00:00:01.12345678' END, TIME '00:00:01.1234567') AS ni_vol_rl
+        """
+      Then query result
+        | eq_lr | eq_rl | lt_lr | in_list_lr | in_list_rl | bet_lr | case_when | join_cnt | in_subq_lr | in_subq_rl | ni_nv_lr | ni_nv_rl | ni_vol_lr | ni_vol_rl |
+        | true  | true  | false | true       | true       | true   | 1         | 1        | 1          | 1          | NULL     | NULL     | NULL      | NULL      |
+
+    @spark-4.1
+    Scenario Outline: ANSI invalid STRING coerced against TIME(7) reports TIME(7) target: <case>
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        <query>
+        """
+      Then query error (?i)TIME\(7\)
+
+      Examples:
+        | case        | query                                                                                 |
+        | binary eq   | SELECT TIME '00:00:01.1234567' = 'invalid'                                            |
+        | CASE result | SELECT CASE WHEN id = 0 THEN 'invalid' ELSE TIME '00:00:01.1234567' END FROM range(2) |
+        | NULLIF      | SELECT NULLIF('invalid', TIME '00:00:01.1234567')                                     |
+        | IN list     | SELECT TIME '00:00:01.1234567' IN ('invalid')                                         |
+        | IN subquery | SELECT count(*) FROM (SELECT TIME '00:00:01.1234567' AS t) WHERE t IN (SELECT 'invalid') |
+
+    @spark-4.1
+    Scenario: Volatile NULLIF compares structs positionally for swapped and disjoint leaf-widened fields
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          CAST(NULLIF(
+            CASE WHEN rand() >= 0
+              THEN named_struct('a', TIME '00:00:01', 'b', TIME '00:00:02')
+              ELSE named_struct('a', TIME '00:00:03', 'b', TIME '00:00:04')
+            END,
+            named_struct('b', TIME '00:00:02', 'a', TIME '00:00:01')
+          ) AS STRING) AS swapped_str,
+          NULLIF(
+            CASE WHEN rand() >= 0
+              THEN named_struct('a', TIME '00:00:01', 'b', 1)
+              ELSE named_struct('a', TIME '00:00:03', 'b', 2)
+            END,
+            named_struct('x', TIME '00:00:01', 'y', 1L)
+          ) AS disjoint_widen
+        """
+      Then query result
+        | swapped_str          | disjoint_widen |
+        | {00:00:01, 00:00:02} | NULL           |
+
+    @spark-4.1
+    Scenario: VALUES of Map widens TIME precision, DATE to TIMESTAMP, NULL rows, and map value nullability
+      Given config spark.sql.session.timeZone = UTC
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT id, m_val, m_key, m_dt, m_null, m_empty, m_null_val
+        FROM VALUES
+          (
+            1,
+            map(1, TIME '00:00:01'),
+            map(TIME '00:00:01', 1),
+            map(1, DATE '2024-01-15'),
+            NULL,
+            map(),
+            map(1, CAST(NULL AS VOID))
+          ),
+          (
+            2,
+            map(1, TIME '00:00:02.1234567'),
+            map(TIME '00:00:02.1234567', 2),
+            map(1, TIMESTAMP '2024-01-15 12:34:56'),
+            map(1, TIME '00:00:01.1234567'),
+            map(1, 2),
+            map(1, 2)
+          ) AS t(id, m_val, m_key, m_dt, m_null, m_empty, m_null_val)
+        ORDER BY id
+        """
+      Then query schema
+        """
+        root
+         |-- id: integer (nullable = false)
+         |-- m_val: map (nullable = false)
+         |    |-- key: integer
+         |    |-- value: time(7) (valueContainsNull = false)
+         |-- m_key: map (nullable = false)
+         |    |-- key: time(7)
+         |    |-- value: integer (valueContainsNull = false)
+         |-- m_dt: map (nullable = false)
+         |    |-- key: integer
+         |    |-- value: timestamp (valueContainsNull = false)
+         |-- m_null: map (nullable = true)
+         |    |-- key: integer
+         |    |-- value: time(7) (valueContainsNull = false)
+         |-- m_empty: map (nullable = false)
+         |    |-- key: integer
+         |    |-- value: integer (valueContainsNull = false)
+         |-- m_null_val: map (nullable = false)
+         |    |-- key: integer
+         |    |-- value: integer (valueContainsNull = true)
+        """
+      And query result ordered
+        | id | m_val                   | m_key                   | m_dt                       | m_null                  | m_empty  | m_null_val  |
+        | 1  | {1 -> 00:00:01}         | {00:00:01 -> 1}         | {1 -> 2024-01-15 00:00:00} | NULL                    | {}       | {1 -> NULL} |
+        | 2  | {1 -> 00:00:02.1234567} | {00:00:02.1234567 -> 2} | {1 -> 2024-01-15 12:34:56} | {1 -> 00:00:01.1234567} | {1 -> 2} | {1 -> 2}    |
+
+    @spark-4.1
+    @sail-only
+    Scenario: VALUES of Map aligns reordered structs by field name and preserves widened TIME precision
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          id,
+          typeof(mv) AS mv_tp,
+          CAST(mv AS STRING) AS mv_str,
+          typeof(mk) AS mk_tp,
+          CAST(mk AS STRING) AS mk_str
+        FROM VALUES
+          (
+            1,
+            map(1, named_struct('a', TIME '00:00:01.1234567', 'b', TIME '00:00:02')),
+            map(named_struct('a', TIME '00:00:01.1234567', 'b', TIME '00:00:02'), 1)
+          ),
+          (
+            2,
+            map(1, named_struct('b', TIME '00:00:03.12345678', 'a', TIME '00:00:04')),
+            map(named_struct('b', TIME '00:00:03.12345678', 'a', TIME '00:00:04'), 2)
+          ) AS t(id, mv, mk)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | mv_tp                                | mv_str                             | mk_tp                                | mk_str                             |
+        | 1  | map<int,struct<a:time(7),b:time(8)>> | {1 -> {00:00:01.1234567, 00:00:02}} | map<struct<a:time(7),b:time(8)>,int> | {{00:00:01.1234567, 00:00:02} -> 1} |
+        | 2  | map<int,struct<a:time(7),b:time(8)>> | {1 -> {00:00:04, 00:00:03.12345678}} | map<struct<a:time(7),b:time(8)>,int> | {{00:00:04, 00:00:03.12345678} -> 2} |
+
+    @spark-4.1
+    Scenario: Dynamic-index element_at and try_element_at preserve TIME(7) precision
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          id,
+          element_at(array(TIME '00:00:01.1234567', TIME '00:00:02.1234567'), CAST(id + 1 AS INT)) AS elem_val,
+          typeof(element_at(array(TIME '00:00:01.1234567', TIME '00:00:02.1234567'), CAST(id + 1 AS INT))) AS elem_tp,
+          try_element_at(array(TIME '00:00:01.1234567'), CAST(id + 1 AS INT)) AS try_val,
+          typeof(try_element_at(array(TIME '00:00:01.1234567'), CAST(id + 1 AS INT))) AS try_tp
+        FROM range(2)
+        ORDER BY id
+        """
+      Then query schema
+        """
+        root
+         |-- id: long (nullable = false)
+         |-- elem_val: time(7) (nullable = true)
+         |-- elem_tp: string (nullable = false)
+         |-- try_val: time(7) (nullable = true)
+         |-- try_tp: string (nullable = false)
+        """
+      And query result ordered
+        | id | elem_val         | elem_tp | try_val          | try_tp  |
+        | 0  | 00:00:01.1234567 | time(7) | 00:00:01.1234567 | time(7) |
+        | 1  | 00:00:02.1234567 | time(7) | NULL             | time(7) |
+
+    @spark-4.1
     Scenario Outline: time_from_* raises DATETIME_FIELD_OUT_OF_BOUNDS even when ANSI is false: <case>
       Given config spark.sql.timeType.enabled = true
       Given config spark.sql.ansi.enabled = false

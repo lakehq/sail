@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, new_null_array};
-use arrow::compute::cast_with_options;
+use arrow::array::{Array, ArrayRef, BooleanArray, new_null_array};
+use arrow::buffer::NullBuffer;
 use arrow::compute::kernels::nullif::nullif;
-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
+use arrow::compute::{CastOptions, cast_with_options};
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, UnionFields};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use datafusion_common::nested_struct::{cast_column, requires_nested_struct_cast};
@@ -23,11 +25,13 @@ use datafusion_functions::core::nullif::NullIfFunc;
 use datafusion_physical_expr_common::datum::compare_with_eq;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
 use sail_common_datafusion::array::transform::{
-    can_relabel_zero_copy, equals_datatype_aligned, relabel_array,
+    MapArrayOptions, can_relabel_zero_copy, equals_datatype_aligned, map_arrow_array_with_fields,
+    mask_primitive_inactive_slots, relabel_array,
 };
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    coerce_nested_type, coerced_type_field, field_with_type_metadata, widest_interval_metadata,
+    coerce_nested_type, coerced_type_field, field_time_precision, field_with_type_metadata,
+    widest_interval_metadata,
 };
 use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
@@ -38,6 +42,7 @@ use sail_common_datafusion::utils::scalar::scalar_from_array;
 use crate::scalar::conditional::coalesce::{is_all_null_or_fixed16, is_all_null_or_time};
 use crate::scalar::datetime::lower_cast::is_session_timezone_sensitive_cast;
 use crate::scalar::datetime::timestamp_cast::ContainerTemporalCast;
+use crate::scalar::datetime::utils::common::unpack_array_if_encoded;
 
 fn cast_array_to_type(array: &ArrayRef, target_type: &DataType) -> Result<ArrayRef> {
     let src_dt = array.data_type();
@@ -232,6 +237,463 @@ fn align_columnar_to_field(
             target_field,
             config_options,
         )?)),
+    }
+}
+
+fn has_mismatched_struct_field_names(lhs: &DataType, rhs: &DataType) -> bool {
+    let lhs = unwrap_dictionary_and_ree(lhs);
+    let rhs = unwrap_dictionary_and_ree(rhs);
+    match (lhs, rhs) {
+        (DataType::Struct(lf), DataType::Struct(rf)) => {
+            lf.len() == rf.len()
+                && lf.iter().zip(rf.iter()).any(|(l, r)| {
+                    l.name() != r.name()
+                        || has_mismatched_struct_field_names(l.data_type(), r.data_type())
+                })
+        }
+        (
+            DataType::List(l)
+            | DataType::LargeList(l)
+            | DataType::FixedSizeList(l, _)
+            | DataType::ListView(l)
+            | DataType::LargeListView(l),
+            DataType::List(r)
+            | DataType::LargeList(r)
+            | DataType::FixedSizeList(r, _)
+            | DataType::ListView(r)
+            | DataType::LargeListView(r),
+        ) => has_mismatched_struct_field_names(l.data_type(), r.data_type()),
+        (DataType::Map(l, _), DataType::Map(r, _)) => match (l.data_type(), r.data_type()) {
+            // Map entry structs are always positional (key at 0, value at 1); check structs
+            // nested inside map keys or values.
+            (DataType::Struct(lf), DataType::Struct(rf)) if lf.len() == rf.len() => lf
+                .iter()
+                .zip(rf.iter())
+                .any(|(l, r)| has_mismatched_struct_field_names(l.data_type(), r.data_type())),
+            (lt, rt) => has_mismatched_struct_field_names(lt, rt),
+        },
+        (DataType::Union(lf, _), DataType::Union(rf, _)) => lf.iter().any(|(lid, l)| {
+            rf.iter()
+                .find(|(rid, _)| *rid == lid)
+                .is_some_and(|(_, r)| {
+                    has_mismatched_struct_field_names(l.data_type(), r.data_type())
+                })
+        }),
+        _ => false,
+    }
+}
+
+fn has_duplicate_struct_field_names(dt: &DataType) -> bool {
+    match dt {
+        DataType::Struct(fields) => {
+            let mut seen = HashSet::with_capacity(fields.len());
+            fields.iter().any(|f| {
+                !seen.insert(f.name().as_str()) || has_duplicate_struct_field_names(f.data_type())
+            })
+        }
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::RunEndEncoded(_, f) => has_duplicate_struct_field_names(f.data_type()),
+        DataType::Map(f, _) => match f.data_type() {
+            DataType::Struct(fields) => fields
+                .iter()
+                .any(|f| has_duplicate_struct_field_names(f.data_type())),
+            other => has_duplicate_struct_field_names(other),
+        },
+        DataType::Dictionary(_, v) => has_duplicate_struct_field_names(v),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| has_duplicate_struct_field_names(f.data_type())),
+        _ => false,
+    }
+}
+
+fn needs_positional_struct_walk(src: &DataType, tgt: &DataType) -> bool {
+    has_mismatched_struct_field_names(src, tgt)
+        || (has_duplicate_struct_field_names(src)
+            && !matches!(
+                tgt,
+                DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+            ))
+}
+
+fn list_elem_field(dt: &DataType) -> Option<&FieldRef> {
+    match dt {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f) => Some(f),
+        _ => None,
+    }
+}
+
+fn same_or_view_list_shell(src: &DataType, tgt: &DataType) -> bool {
+    matches!(
+        (src, tgt),
+        (DataType::List(_), DataType::List(_))
+            | (DataType::LargeList(_), DataType::LargeList(_))
+            | (
+                DataType::ListView(_),
+                DataType::List(_) | DataType::ListView(_)
+            )
+            | (
+                DataType::LargeListView(_),
+                DataType::LargeList(_) | DataType::LargeListView(_)
+            )
+    ) || matches!(
+        (src, tgt),
+        (DataType::FixedSizeList(_, a), DataType::FixedSizeList(_, b)) if a == b
+    )
+}
+
+fn with_list_elem(dt: &DataType, elem: FieldRef) -> DataType {
+    match dt {
+        DataType::List(_) => DataType::List(elem),
+        DataType::LargeList(_) => DataType::LargeList(elem),
+        DataType::FixedSizeList(_, n) => DataType::FixedSizeList(elem, *n),
+        DataType::ListView(_) => DataType::ListView(elem),
+        DataType::LargeListView(_) => DataType::LargeListView(elem),
+        other => other.clone(),
+    }
+}
+
+fn unwrap_encoded_field(field: &Field) -> Field {
+    let mut dt = field.data_type();
+    let mut nullable = field.is_nullable();
+    let mut meta = field.metadata().clone();
+    loop {
+        match dt {
+            DataType::Dictionary(_, value_type) => {
+                dt = value_type.as_ref();
+            }
+            DataType::RunEndEncoded(_, value_field) => {
+                nullable |= value_field.is_nullable();
+                for (k, v) in value_field.metadata() {
+                    if !meta.contains_key(k) {
+                        meta.insert(k.clone(), v.clone());
+                    }
+                }
+                dt = value_field.data_type();
+            }
+            _ => {
+                return Field::new(field.name(), dt.clone(), nullable).with_metadata(meta);
+            }
+        }
+    }
+}
+
+fn positional_comparison_field(
+    lhs: &Field,
+    rhs: &Field,
+    session_time_zone: Option<&str>,
+) -> Result<Option<Field>> {
+    if !has_mismatched_struct_field_names(lhs.data_type(), rhs.data_type()) {
+        let Some(cmp_dt) = comparison_coercion_with_session_timezone(
+            lhs.data_type(),
+            rhs.data_type(),
+            session_time_zone,
+        ) else {
+            return Ok(None);
+        };
+        let cmp_dt = coerce_nested_type(cmp_dt, &[lhs.data_type(), rhs.data_type()])?;
+        let nullable = lhs.is_nullable()
+            || rhs.is_nullable()
+            || lhs.data_type() != &cmp_dt
+            || rhs.data_type() != &cmp_dt;
+        let cmp_field = coerced_type_field(&Field::new(lhs.name(), cmp_dt, nullable), &[lhs, rhs])?;
+        return Ok(Some(cmp_field));
+    }
+
+    let lhs_unwrapped;
+    let lhs = if matches!(
+        lhs.data_type(),
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+    ) {
+        lhs_unwrapped = unwrap_encoded_field(lhs);
+        &lhs_unwrapped
+    } else {
+        lhs
+    };
+    let rhs_unwrapped;
+    let rhs = if matches!(
+        rhs.data_type(),
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+    ) {
+        rhs_unwrapped = unwrap_encoded_field(rhs);
+        &rhs_unwrapped
+    } else {
+        rhs
+    };
+
+    let nullable = lhs.is_nullable() || rhs.is_nullable();
+    let target_dt = match (lhs.data_type(), rhs.data_type()) {
+        (DataType::Struct(lf), DataType::Struct(rf)) => {
+            if lf.len() != rf.len() {
+                return Ok(None);
+            }
+            let mut fields = Vec::with_capacity(lf.len());
+            for (l, r) in lf.iter().zip(rf.iter()) {
+                let Some(child) = positional_comparison_field(l, r, session_time_zone)? else {
+                    return Ok(None);
+                };
+                let child_nullable = l.is_nullable()
+                    || r.is_nullable()
+                    || child.is_nullable()
+                    || l.data_type() != child.data_type()
+                    || r.data_type() != child.data_type();
+                fields.push(Arc::new(
+                    child
+                        .with_name(l.name().clone())
+                        .with_nullable(child_nullable),
+                ));
+            }
+            DataType::Struct(fields.into())
+        }
+        (l_dt, r_dt)
+            if let (Some(l_elem), Some(r_elem)) =
+                (list_elem_field(l_dt), list_elem_field(r_dt)) =>
+        {
+            let Some(elem) = positional_comparison_field(l_elem, r_elem, session_time_zone)? else {
+                return Ok(None);
+            };
+            let elem_nullable = l_elem.is_nullable()
+                || r_elem.is_nullable()
+                || elem.is_nullable()
+                || l_elem.data_type() != elem.data_type()
+                || r_elem.data_type() != elem.data_type();
+            let elem_field = Arc::new(
+                elem.with_name(l_elem.name().clone())
+                    .with_nullable(elem_nullable),
+            );
+            match (l_dt, r_dt) {
+                (DataType::FixedSizeList(_, ls), DataType::FixedSizeList(_, rs)) if ls == rs => {
+                    DataType::FixedSizeList(elem_field, *ls)
+                }
+                (DataType::LargeList(_) | DataType::LargeListView(_), _)
+                | (_, DataType::LargeList(_) | DataType::LargeListView(_)) => {
+                    DataType::LargeList(elem_field)
+                }
+                _ => DataType::List(elem_field),
+            }
+        }
+        (DataType::Map(l_entry, l_sorted), DataType::Map(r_entry, r_sorted)) => {
+            let (DataType::Struct(lf), DataType::Struct(rf)) =
+                (l_entry.data_type(), r_entry.data_type())
+            else {
+                return Ok(None);
+            };
+            if lf.len() != 2 || rf.len() != 2 {
+                return Ok(None);
+            }
+            let (Some(l_key), Some(l_val)) = (lf.first(), lf.get(1)) else {
+                return Ok(None);
+            };
+            let (Some(r_key), Some(r_val)) = (rf.first(), rf.get(1)) else {
+                return Ok(None);
+            };
+            let Some(key) = positional_comparison_field(l_key, r_key, session_time_zone)? else {
+                return Ok(None);
+            };
+            let Some(val) = positional_comparison_field(l_val, r_val, session_time_zone)? else {
+                return Ok(None);
+            };
+            let val_nullable = l_val.is_nullable()
+                || r_val.is_nullable()
+                || val.is_nullable()
+                || l_val.data_type() != val.data_type()
+                || r_val.data_type() != val.data_type();
+            let entry_fields = vec![
+                Arc::new(key.with_name(l_key.name().clone()).with_nullable(false)),
+                Arc::new(
+                    val.with_name(l_val.name().clone())
+                        .with_nullable(val_nullable),
+                ),
+            ];
+            let entry = Arc::new(Field::new(
+                l_entry.name(),
+                DataType::Struct(entry_fields.into()),
+                false,
+            ));
+            DataType::Map(entry, *l_sorted && *r_sorted)
+        }
+        (DataType::Union(lf, lm), DataType::Union(rf, rm))
+            if lm == rm
+                && lf.len() == rf.len()
+                && lf
+                    .iter()
+                    .zip(rf.iter())
+                    .all(|((lid, _), (rid, _))| lid == rid) =>
+        {
+            let mut type_ids = Vec::with_capacity(lf.len());
+            let mut fields = Vec::with_capacity(lf.len());
+            for ((id, l), (_, r)) in lf.iter().zip(rf.iter()) {
+                let Some(child) = positional_comparison_field(l, r, session_time_zone)? else {
+                    return Ok(None);
+                };
+                let child_nullable = l.is_nullable()
+                    || r.is_nullable()
+                    || child.is_nullable()
+                    || l.data_type() != child.data_type()
+                    || r.data_type() != child.data_type();
+                type_ids.push(id);
+                fields.push(Arc::new(
+                    child
+                        .with_name(l.name().clone())
+                        .with_nullable(child_nullable),
+                ));
+            }
+            DataType::Union(UnionFields::try_new(type_ids, fields)?, *lm)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Field::new(lhs.name(), target_dt, nullable)))
+}
+
+fn mask_inactive_slots_for_cast(
+    array: &ArrayRef,
+    target_field: &Field,
+    active: Option<&NullBuffer>,
+) -> Result<ArrayRef> {
+    let Some(mask) = active.filter(|m| m.null_count() > 0) else {
+        return Ok(Arc::clone(array));
+    };
+    if !target_field.is_nullable() {
+        return mask_primitive_inactive_slots(array, mask);
+    }
+    let array = match array.data_type() {
+        DataType::RunEndEncoded(_, values) if !values.is_nullable() => {
+            unpack_array_if_encoded(array)?
+        }
+        _ => Arc::clone(array),
+    };
+    if matches!(
+        array.data_type(),
+        DataType::Union(fields, _) if !fields.iter().any(|(_, f)| f.is_nullable())
+    ) {
+        return Ok(array);
+    }
+    Ok(nullif(
+        array.as_ref(),
+        &BooleanArray::new(!mask.inner(), None),
+    )?)
+}
+
+fn cast_array_to_field_positionally(
+    array: &ArrayRef,
+    source_field: Option<&Field>,
+    target_field: &Field,
+    config_options: &Arc<ConfigOptions>,
+) -> Result<ArrayRef> {
+    let target_type = target_field.data_type();
+    if array.data_type() == target_type {
+        return Ok(Arc::clone(array));
+    }
+    if array.data_type().is_null() {
+        return Ok(new_null_array(target_type, array.len()));
+    }
+    if !needs_positional_struct_walk(array.data_type(), target_type) {
+        return cast_array_to_field(array, source_field, target_field, config_options);
+    }
+    let (_, _, ansi_mode) = SparkSessionTimeZone::resolve(config_options)?;
+    let options = MapArrayOptions {
+        cast_options: CastOptions {
+            safe: !ansi_mode,
+            ..Default::default()
+        },
+        mask_inactive_slots: true,
+        mask_same_type: false,
+        match_struct_fields_by_name: false,
+    };
+    let fallback_source = Field::new("arg", array.data_type().clone(), true);
+    let source_field = source_field.unwrap_or(&fallback_source);
+    map_arrow_array_with_fields(
+        array,
+        source_field,
+        target_field,
+        None,
+        &options,
+        &|leaf, sf, tf, active| {
+            if leaf.data_type() == tf.data_type()
+                && !matches!(
+                    (field_time_precision(sf), field_time_precision(tf)),
+                    (Some(sp), Some(tp)) if sp > tp
+                )
+            {
+                return Ok(Some(Arc::clone(leaf)));
+            }
+            if needs_positional_struct_walk(leaf.data_type(), tf.data_type()) {
+                if list_elem_field(leaf.data_type()).is_some()
+                    && let Some(tgt_elem) = list_elem_field(tf.data_type())
+                    && !same_or_view_list_shell(leaf.data_type(), tf.data_type())
+                {
+                    let same_shell_dt = with_list_elem(leaf.data_type(), Arc::clone(tgt_elem));
+                    let same_shell_field = tf.clone().with_data_type(same_shell_dt);
+                    let inner_aligned = cast_array_to_field_positionally(
+                        leaf,
+                        Some(sf),
+                        &same_shell_field,
+                        config_options,
+                    )?;
+                    let masked = mask_inactive_slots_for_cast(&inner_aligned, tf, active)?;
+                    return Ok(Some(cast_array_to_field(
+                        &masked,
+                        Some(&same_shell_field),
+                        tf,
+                        config_options,
+                    )?));
+                }
+                return Ok(None);
+            }
+            let masked = mask_inactive_slots_for_cast(leaf, tf, active)?;
+            let casted = cast_array_to_field(&masked, Some(sf), tf, config_options)?;
+            Ok(Some(casted))
+        },
+    )
+}
+
+fn cast_scalar_to_field_positionally(
+    scalar: ScalarValue,
+    source_field: Option<&Field>,
+    target_field: &Field,
+    config_options: &Arc<ConfigOptions>,
+) -> Result<ScalarValue> {
+    let target_type = target_field.data_type();
+    let src_dt = scalar.data_type();
+    if &src_dt == target_type {
+        return Ok(scalar);
+    }
+    if scalar.is_null() {
+        return ScalarValue::try_new_null(target_type);
+    }
+    if !needs_positional_struct_walk(&src_dt, target_type) {
+        return cast_scalar_to_field(scalar, source_field, target_field, config_options);
+    }
+    let array = scalar.to_array_of_size(1)?;
+    let casted =
+        cast_array_to_field_positionally(&array, source_field, target_field, config_options)?;
+    scalar_from_array(&casted, 0)
+}
+
+fn align_columnar_to_field_positionally(
+    value: ColumnarValue,
+    source_field: Option<&Field>,
+    target_field: &Field,
+    config_options: &Arc<ConfigOptions>,
+) -> Result<ColumnarValue> {
+    match value {
+        ColumnarValue::Array(array) => Ok(ColumnarValue::Array(cast_array_to_field_positionally(
+            &array,
+            source_field,
+            target_field,
+            config_options,
+        )?)),
+        ColumnarValue::Scalar(scalar) => Ok(ColumnarValue::Scalar(
+            cast_scalar_to_field_positionally(scalar, source_field, target_field, config_options)?,
+        )),
     }
 }
 
@@ -516,35 +978,65 @@ impl ScalarUDFImpl for SparkNullIf {
             return self.delegate.invoke_with_args(args);
         }
         let (tz_id, _, _) = SparkSessionTimeZone::resolve(&args.config_options)?;
-        let cmp_dt = comparison_coercion_with_session_timezone(&lhs_dt, &rhs_dt, Some(tz_id))
-            .ok_or_else(|| {
+        let [lhs_field, rhs_field] = take_function_args(self.name(), &args.arg_fields)?;
+        let lhs_field = Arc::clone(lhs_field);
+        let rhs_field = Arc::clone(rhs_field);
+        let positional = has_mismatched_struct_field_names(&lhs_dt, &rhs_dt);
+        let cmp_field = if positional {
+            positional_comparison_field(lhs_field.as_ref(), rhs_field.as_ref(), Some(tz_id))?
+                .ok_or_else(|| {
+                    exec_datafusion_err!(
+                        "Cannot find a common type for arguments to {}: {lhs_dt} and {rhs_dt}",
+                        self.name()
+                    )
+                })?
+        } else {
+            let cmp_dt = comparison_coercion_with_session_timezone(&lhs_dt, &rhs_dt, Some(tz_id))
+                .ok_or_else(|| {
                 exec_datafusion_err!(
                     "Cannot find a common type for arguments to {}: {lhs_dt} and {rhs_dt}",
                     self.name()
                 )
             })?;
-        let cmp_dt = coerce_nested_type(cmp_dt, &[&lhs_dt, &rhs_dt])?;
-        let [lhs_field, rhs_field] = take_function_args(self.name(), &args.arg_fields)?;
-        let lhs_field = Arc::clone(lhs_field);
-        let rhs_field = Arc::clone(rhs_field);
-        let cmp_field = coerced_type_field(
-            &Field::new("cmp", cmp_dt.clone(), true),
-            &[lhs_field.as_ref(), rhs_field.as_ref()],
-        )?;
-        let is_nested = unwrap_dictionary_and_ree(&cmp_dt).is_nested();
+            let cmp_dt = coerce_nested_type(cmp_dt, &[&lhs_dt, &rhs_dt])?;
+            coerced_type_field(
+                &Field::new("cmp", cmp_dt, true),
+                &[lhs_field.as_ref(), rhs_field.as_ref()],
+            )?
+        };
+        let is_nested = unwrap_dictionary_and_ree(cmp_field.data_type()).is_nested();
         let [lhs, rhs] = take_function_args(self.name(), args.args)?;
-        let lhs_cmp = align_columnar_to_field(
-            lhs.clone(),
-            Some(lhs_field.as_ref()),
-            &cmp_field,
-            &args.config_options,
-        )?;
-        let rhs_cmp = align_columnar_to_field(
-            rhs,
-            Some(rhs_field.as_ref()),
-            &cmp_field,
-            &args.config_options,
-        )?;
+        let (lhs_cmp, rhs_cmp) = if positional {
+            (
+                align_columnar_to_field_positionally(
+                    lhs.clone(),
+                    Some(lhs_field.as_ref()),
+                    &cmp_field,
+                    &args.config_options,
+                )?,
+                align_columnar_to_field_positionally(
+                    rhs,
+                    Some(rhs_field.as_ref()),
+                    &cmp_field,
+                    &args.config_options,
+                )?,
+            )
+        } else {
+            (
+                align_columnar_to_field(
+                    lhs.clone(),
+                    Some(lhs_field.as_ref()),
+                    &cmp_field,
+                    &args.config_options,
+                )?,
+                align_columnar_to_field(
+                    rhs,
+                    Some(rhs_field.as_ref()),
+                    &cmp_field,
+                    &args.config_options,
+                )?,
+            )
+        };
 
         let result = match (lhs, lhs_cmp, rhs_cmp) {
             (
@@ -616,21 +1108,25 @@ impl ScalarUDFImpl for SparkNullIf {
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         let [lhs, rhs] = take_function_args(self.name(), arg_types)?;
-        if (contains_time_type(lhs) || contains_time_type(rhs))
-            && let Some(common) = comparison_coercion(lhs, rhs)
-        {
-            let rhs_is_scalar_string_for_time = matches!(
-                unwrap_dictionary_and_ree(lhs),
-                DataType::Time32(_) | DataType::Time64(_)
-            ) && unwrap_dictionary_and_ree(rhs).is_string();
-            if rhs.is_null()
-                || equals_datatype_aligned(rhs, &common)
-                || rhs_is_scalar_string_for_time
-            {
-                return Ok(vec![lhs.clone(), rhs.clone()]);
+        if contains_time_type(lhs) || contains_time_type(rhs) {
+            if has_mismatched_struct_field_names(lhs, rhs) {
+                let lhs_field = Field::new("lhs", lhs.clone(), true);
+                let rhs_field = Field::new("rhs", rhs.clone(), true);
+                if positional_comparison_field(&lhs_field, &rhs_field, None)?.is_some() {
+                    return Ok(vec![lhs.clone(), rhs.clone()]);
+                }
+                return plan_err!(
+                    "Cannot find a common type for arguments to {}: {lhs} and {rhs}",
+                    self.name()
+                );
             }
-            let common = coerce_nested_type(common, &[lhs, rhs])?;
-            return Ok(vec![lhs.clone(), common]);
+            if let Some(common) = comparison_coercion(lhs, rhs) {
+                if rhs.is_null() || equals_datatype_aligned(rhs, &common) {
+                    return Ok(vec![lhs.clone(), rhs.clone()]);
+                }
+                let common = coerce_nested_type(common, &[lhs, rhs])?;
+                return Ok(vec![lhs.clone(), common]);
+            }
         }
         if lhs.is_null() && rhs.is_null() {
             return Ok(vec![DataType::Utf8View, DataType::Utf8View]);

@@ -128,10 +128,9 @@ fn has_aligned_struct_fields(lhs: &DataType, rhs: &DataType) -> bool {
             }
             (lt, rt) => has_aligned_struct_fields(lt, rt),
         },
-        (DataType::Union(lf, _), DataType::Union(rf, _)) => lf
-            .iter()
-            .zip(rf.iter())
-            .all(|((_, l), (_, r))| has_aligned_struct_fields(l.data_type(), r.data_type())),
+        // Arrow cannot cast `Union -> Union` and Sail has no `(Union, Union)` coercion fallback,
+        // so defer `Union` pairs to `DataType::equals_datatype`.
+        (DataType::Union(_, _), DataType::Union(_, _)) => true,
         (DataType::Dictionary(_, lv), DataType::Dictionary(_, rv)) => {
             has_aligned_struct_fields(lv, rv)
         }

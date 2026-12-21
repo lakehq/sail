@@ -1008,10 +1008,13 @@ fn needs_struct_field_rename(from: &DataType, to: &DataType) -> bool {
             ma == mb
                 && a.len() == b.len()
                 && a.iter()
-                    .zip(b.iter())
-                    .all(|((id_a, _), (id_b, _))| id_a == id_b)
-                && a.iter().zip(b.iter()).any(|((_, fa), (_, fb))| {
-                    needs_struct_field_rename(fa.data_type(), fb.data_type())
+                    .all(|(id_a, _)| b.iter().any(|(id_b, _)| id_b == id_a))
+                && a.iter().any(|(id_a, fa)| {
+                    b.iter()
+                        .find(|(id_b, _)| *id_b == id_a)
+                        .is_some_and(|(_, fb)| {
+                            needs_struct_field_rename(fa.data_type(), fb.data_type())
+                        })
                 })
         }
         _ => list_item_field(from)
@@ -1081,16 +1084,16 @@ fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
                 && src_fields.len() == tgt_fields.len()
                 && src_fields
                     .iter()
-                    .zip(tgt_fields.iter())
-                    .all(|((id_a, _), (id_b, _))| id_a == id_b) =>
+                    .all(|(id_a, _)| tgt_fields.iter().any(|(id_b, _)| id_b == id_a)) =>
         {
             let (type_ids, new_fields): (Vec<i8>, Vec<Arc<Field>>) = src_fields
                 .iter()
-                .zip(tgt_fields.iter())
-                .map(|((id, src), (_, tgt))| {
-                    let new_field = Arc::new(src.as_ref().clone().with_data_type(
-                        build_rename_target_type(src.data_type(), tgt.data_type()),
-                    ));
+                .map(|(id, src)| {
+                    let new_dt = tgt_fields.iter().find(|(id_b, _)| *id_b == id).map_or_else(
+                        || src.data_type().clone(),
+                        |(_, tgt)| build_rename_target_type(src.data_type(), tgt.data_type()),
+                    );
+                    let new_field = Arc::new(src.as_ref().clone().with_data_type(new_dt));
                     (id, new_field)
                 })
                 .unzip();

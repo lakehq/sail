@@ -13,7 +13,7 @@ use datafusion_expr::logical_plan::Projection;
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     AggregateUDF, BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, WindowFunctionDefinition,
-    lit,
+    WriteOp, lit,
 };
 use sail_common_datafusion::array::transform::{can_relabel_zero_copy, relabel_array};
 use sail_common_datafusion::utils::scalar::scalar_from_array;
@@ -21,6 +21,7 @@ use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::hll_sketch::HllSketchAgg;
 
 use crate::nested_cast::rewrite_plan_casts;
+use crate::type_coercion::sync_explicit_cast_field;
 
 /// Extend the existing simplification pass with exact numeric widening comparisons.
 #[derive(Debug, Default)]
@@ -44,9 +45,12 @@ impl OptimizerRule for SimplifyExpressions {
         rewrite_plan_casts(plan)?
             .transform_data(|plan| {
                 let orig_nested_fields = capture_projection_nested_fields(&plan);
-                self.0.rewrite(plan, config)?.transform_data(|plan| {
-                    restore_projection_nested_types(plan, orig_nested_fields)
-                })
+                self.0
+                    .rewrite(plan, config)?
+                    .transform_data(sync_explicit_cast_nullability)?
+                    .transform_data(|plan| {
+                        restore_projection_nested_types(plan, orig_nested_fields)
+                    })
             })?
             .transform_data(|plan| {
                 let mut candidate = false;
@@ -76,13 +80,7 @@ impl OptimizerRule for SimplifyExpressions {
                 if !candidate {
                     return Ok(Transformed::no(plan));
                 }
-                let schema = match &plan {
-                    LogicalPlan::TableScan(scan) => DFSchema::try_from_qualified_schema(
-                        scan.table_name.clone(),
-                        &scan.source.schema(),
-                    )?,
-                    _ => merge_schema(&plan.inputs()),
-                };
+                let schema = plan_expr_schema(&plan)?;
                 let names = NamePreserver::new(&plan);
                 let rewrite = |expr: Expr| {
                     let name = names.save(&expr);
@@ -101,8 +99,93 @@ impl OptimizerRule for SimplifyExpressions {
     }
 }
 
+fn plan_expr_schema(plan: &LogicalPlan) -> Result<DFSchema> {
+    if let LogicalPlan::Dml(dml) = plan
+        && let WriteOp::MergeInto(_) = &dml.op
+    {
+        dml.merge_schema()
+    } else if !plan.inputs().is_empty() {
+        Ok(merge_schema(&plan.inputs()))
+    } else if let LogicalPlan::TableScan(scan) = plan {
+        DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())
+    } else {
+        Ok(DFSchema::empty())
+    }
+}
+
+/// Keeps every explicit-target `Expr::Cast` field's nullability aligned with DataFusion's logical
+/// `Expr::Cast::to_field` nullability (`inner.nullable(schema)`) after expression simplification
+/// narrows or changes sub-expression nullability (e.g. folding `CASE WHEN 1 = 1 THEN col END` to
+/// non-null `col`). Without this sync, physical `CastExpr::resolved_target_field` continues to
+/// emit the stale `field.is_nullable()` while logical typing and `ResolveLambdaVariables` derive
+/// the narrowed nullability from `inner`.
+fn sync_explicit_cast_nullability(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let mut has_explicit_cast = false;
+    plan.apply_expressions(|expr| {
+        has_explicit_cast = expr.exists(|e| {
+            Ok(matches!(
+                e,
+                Expr::Cast(Cast { field, .. })
+                    if !(field.name().is_empty()
+                        && field.is_nullable()
+                        && field.metadata().is_empty())
+            ))
+        })?;
+        Ok(if has_explicit_cast {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    if !has_explicit_cast {
+        return Ok(Transformed::no(plan));
+    }
+    let schema = plan_expr_schema(&plan)?;
+    let names = NamePreserver::new(&plan);
+    let sync_casts = |expr: Expr| -> Result<Transformed<Expr>> {
+        expr.transform_up(|expr| match expr {
+            Expr::Cast(Cast { expr: inner, field }) => {
+                let (field, changed) = sync_explicit_cast_field(field, &inner, &schema);
+                Ok(Transformed::new_transformed(
+                    Expr::Cast(Cast::new_from_field(inner, field)),
+                    changed,
+                ))
+            }
+            other => Ok(Transformed::no(other)),
+        })
+    };
+    let rewrite = |expr: Expr| {
+        let name = names.save(&expr);
+        let mut result = sync_casts(expr)?;
+        if result
+            .data
+            .exists(|e| Ok(matches!(e, Expr::HigherOrderFunction(_))))?
+        {
+            let resolved = result.data.resolve_lambda_variables(&schema)?;
+            if resolved.transformed {
+                let synced = sync_casts(resolved.data)?;
+                result = Transformed::yes(synced.data);
+            } else {
+                result.data = resolved.data;
+            }
+        }
+        Ok(result.update_data(|expr| name.restore(expr)))
+    };
+    plan.map_expressions(|expr| {
+        if matches!(expr, Expr::GroupingSet(_)) {
+            expr.map_children(rewrite)
+        } else {
+            rewrite(expr)
+        }
+    })
+}
+
 fn is_nested_or_ree(data_type: &DataType) -> bool {
-    data_type.is_nested() || matches!(data_type, DataType::RunEndEncoded(_, _))
+    match data_type {
+        DataType::Dictionary(_, value) => is_nested_or_ree(value),
+        DataType::RunEndEncoded(_, _) => true,
+        other => other.is_nested(),
+    }
 }
 
 fn capture_projection_nested_fields(plan: &LogicalPlan) -> Option<Vec<Option<FieldRef>>> {

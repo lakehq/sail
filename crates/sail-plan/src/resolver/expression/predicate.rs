@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use datafusion::arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::expr::{BinaryExpr, HigherOrderFunction, InList, Lambda, LambdaVariable};
@@ -24,9 +24,8 @@ use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_logical_optimizer::type_coercion::{
-    case_result_type, cast_case_result_value, cast_nested_value,
-    cast_with_preserved_time_precision, coerce_array_signature_time_arguments,
-    pin_nested_comparison_value,
+    case_result_type, cast_case_result_value, cast_nested_value, cast_with_coerced_time_precision,
+    coerce_array_signature_time_arguments, pin_nested_comparison_value,
 };
 
 use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal};
@@ -667,30 +666,38 @@ fn coerce_case_result_values(
     let Some(common_type) = case_result_type(&then_types, else_type.as_ref()) else {
         return Ok(expr::Expr::Case(case));
     };
-    let coerce = |value: Box<expr::Expr>,
-                  source_field: &Field|
-     -> DataFusionResult<Box<expr::Expr>> {
-        let data_type = source_field.data_type();
-        if data_type.is_null() {
-            // The analyzer casts NULL values, including parameters that are not bound yet.
-            Ok(value)
-        } else if data_type != &common_type && is_time_type(data_type) && is_time_type(&common_type)
-        {
-            Ok(Box::new(cast_with_preserved_time_precision(
-                *value,
-                source_field,
-                &common_type,
-                schema,
-            )?))
-        } else {
-            Ok(Box::new(cast_case_result_value(
-                *value,
-                data_type,
-                &common_type,
-                schema,
-            )?))
-        }
+    let time_peers: Vec<FieldRef> = if is_time_type(&common_type) {
+        then_fields
+            .iter()
+            .chain(else_field.iter())
+            .filter(|field| is_time_type(field.data_type()))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
     };
+    let coerce =
+        |value: Box<expr::Expr>, source_field: &Field| -> DataFusionResult<Box<expr::Expr>> {
+            let data_type = source_field.data_type();
+            if data_type.is_null() {
+                // The analyzer casts NULL values, including parameters that are not bound yet.
+                Ok(value)
+            } else if data_type != &common_type && is_time_type(&common_type) {
+                Ok(Box::new(cast_with_coerced_time_precision(
+                    *value,
+                    &common_type,
+                    &time_peers,
+                    schema,
+                )?))
+            } else {
+                Ok(Box::new(cast_case_result_value(
+                    *value,
+                    data_type,
+                    &common_type,
+                    schema,
+                )?))
+            }
+        };
     case.when_then_expr = case
         .when_then_expr
         .into_iter()
@@ -1138,7 +1145,8 @@ pub(super) fn coerce_in_subquery_pair(
         )
     };
     let (left, right, left_type, right_type, left_time, right_time) =
-        if has_mixed_time_units(&left_type, &right_type)
+        if (has_mixed_time_units(&left_type, &right_type)
+            || is_time_type(&left_type) != is_time_type(&right_type))
             && let Some(common_type) = comparison_coercion_with_session_timezone(
                 &left_type,
                 &right_type,
@@ -1147,8 +1155,28 @@ pub(super) fn coerce_in_subquery_pair(
         {
             let left_was_cast = matches!(left, expr::Expr::Cast(_) | expr::Expr::TryCast(_));
             let right_was_cast = matches!(right, expr::Expr::Cast(_) | expr::Expr::TryCast(_));
-            let left_coerced = pin_nested_comparison_value(left, &left_type, &common_type);
-            let right_coerced = pin_nested_comparison_value(right, &right_type, &common_type);
+            let (left_coerced, right_coerced) = if is_time_type(&common_type) {
+                let (_, left_field) = left.to_field(left_schema.as_ref())?;
+                let (_, right_field) = right.to_field(right_schema.as_ref())?;
+                let left_coerced = cast_with_coerced_time_precision(
+                    left,
+                    &common_type,
+                    std::slice::from_ref(&right_field),
+                    left_schema.as_ref(),
+                )?;
+                let right_coerced = cast_with_coerced_time_precision(
+                    right,
+                    &common_type,
+                    std::slice::from_ref(&left_field),
+                    right_schema.as_ref(),
+                )?;
+                (left_coerced, right_coerced)
+            } else {
+                (
+                    pin_nested_comparison_value(left, &left_type, &common_type),
+                    pin_nested_comparison_value(right, &right_type, &common_type),
+                )
+            };
             let left_changed = left_type != common_type
                 || (!left_was_cast && matches!(left_coerced, expr::Expr::Cast(_)));
             let right_changed = right_type != common_type

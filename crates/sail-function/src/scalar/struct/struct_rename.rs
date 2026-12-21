@@ -351,10 +351,9 @@ fn rename_positionally(
                 );
             }
             if src_fields.len() != tgt_fields.len()
-                || src_fields
+                || tgt_fields
                     .iter()
-                    .zip(tgt_fields.iter())
-                    .any(|((s_id, _), (t_id, _))| s_id != t_id)
+                    .any(|(t_id, _)| !src_fields.iter().any(|(s_id, _)| s_id == t_id))
             {
                 return exec_err!(
                     "spark_struct_rename: union fields mismatch: {src_fields:?} vs {tgt_fields:?}"
@@ -366,7 +365,8 @@ fn rename_positionally(
                 )
             })?;
             let mut new_children = Vec::with_capacity(tgt_fields.len());
-            let mut new_union_fields = Vec::with_capacity(tgt_fields.len());
+            let mut new_type_ids = Vec::with_capacity(tgt_fields.len());
+            let mut new_fields = Vec::with_capacity(tgt_fields.len());
             for (type_id, tgt_field) in tgt_fields.iter() {
                 let child = src.child(type_id);
                 let renamed_child =
@@ -377,10 +377,11 @@ fn rename_positionally(
                         .clone()
                         .with_data_type(renamed_child.data_type().clone()),
                 );
-                new_union_fields.push((type_id, new_field));
+                new_type_ids.push(type_id);
+                new_fields.push(new_field);
                 new_children.push(renamed_child);
             }
-            let union_fields: UnionFields = new_union_fields.into_iter().collect();
+            let union_fields = UnionFields::try_new(new_type_ids, new_fields)?;
             let renamed = UnionArray::try_new(
                 union_fields,
                 src.type_ids().clone(),
