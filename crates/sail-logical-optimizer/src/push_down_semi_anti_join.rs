@@ -627,4 +627,55 @@ mod tests {
         assert_eq!(pushed_agg.join_type, JoinType::LeftSemi);
         Ok(())
     }
+
+    #[test]
+    fn full_pipeline_pushes_filter_before_semi_join_pushdown_check() -> Result<()> {
+        let nation = scan("nation", &["n_key", "n_name"])?;
+        let supplier = scan("supplier", &["s_key", "s_nkey"])?;
+        let fact1 = scan("fact1", &["f1_key", "f1_skey"])?;
+        let fact2 = scan("fact2", &["f2_key"])?;
+
+        let plan = LogicalPlanBuilder::from(nation)
+            .join(
+                supplier,
+                JoinType::Inner,
+                (vec!["n_key"], vec!["s_nkey"]),
+                None,
+            )?
+            .join(
+                fact1,
+                JoinType::Inner,
+                (vec!["s_key"], vec!["f1_skey"]),
+                None,
+            )?
+            .join_with_expr_keys(
+                fact2,
+                JoinType::LeftSemi,
+                (vec![col("f1_key")], vec![col("f2_key")]),
+                None,
+            )?
+            .filter(col("n_name").eq(lit(1_i64)))?
+            .build()?;
+
+        let optimizer =
+            datafusion::optimizer::Optimizer::with_rules(crate::default_optimizer_rules());
+        let optimized = optimizer.optimize(
+            plan,
+            &datafusion::optimizer::OptimizerContext::new(),
+            |_, _| {},
+        )?;
+        let top = as_join(&optimized)?;
+        assert_eq!(
+            top.join_type,
+            JoinType::LeftSemi,
+            "PushDownFilter must run before PushLeftSemiLeftAntiThroughJoin so the filtered sibling blocks unaggregated semi-join pushdown"
+        );
+        let rendered = optimized.display_indent().to_string();
+        assert!(
+            rendered.contains("TableScan: nation")
+                && rendered.contains("full_filters=[nation.n_name = Int64(1)]"),
+            "expected selective filter pushed down onto nation scan, got:\n{rendered}"
+        );
+        Ok(())
+    }
 }

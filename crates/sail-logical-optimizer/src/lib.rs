@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
+use datafusion::optimizer::push_down_filter::PushDownFilter;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
@@ -77,6 +78,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     // Projection expressions (e.g. `LATERAL (SELECT t1.a + 1)`), rewriting
     // it into a CrossJoin + Projection. The remaining complex cases (OuterRef
     // in Filter/Aggregate) are left for DataFusion's `DecorrelateLateralJoin`.
+    let push_down_filter = PushDownFilter::new();
     let mut custom: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
         vec![Arc::new(DecorrelateLateralProjection::new())];
     for rule in rules {
@@ -106,6 +108,13 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             custom.push(Arc::new(NormalizePredicateSubqueryKeys));
             custom.push(Arc::new(RestorePredicateSubqueryCastKeys));
             custom.push(rule);
+            continue;
+        }
+        if rule.name() == push_down_filter.name() {
+            custom.push(rule);
+            // Run after `PushDownFilter` so selective sibling filters (e.g. dimension
+            // predicates) have already been pushed down below joins before deciding
+            // whether an unaggregated semi/anti join should push past them.
             custom.push(Arc::new(PushLeftSemiLeftAntiThroughJoin));
             continue;
         }
@@ -180,6 +189,10 @@ mod tests {
             position("decorrelate_limit") < position(DecorrelatePredicateSubquery::new().name())
         );
         assert!(position("decorrelate_limit") < position(ScalarSubqueryToJoin::new().name()));
+        assert!(
+            position(PushDownFilter::new().name())
+                < position(PushLeftSemiLeftAntiThroughJoin.name())
+        );
     }
 
     #[test]
