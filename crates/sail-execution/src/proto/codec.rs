@@ -9350,6 +9350,8 @@ mod tests {
             .map_err(|error| plan_datafusion_err!("{error}"))?;
         let options = IcebergWriterExecOptions {
             write_data_path: Some("pinned-data".to_string()),
+            delete_granularity: Some("file".to_string()),
+            target_delete_file_size_bytes: Some(4096),
             snapshot_properties: std::collections::BTreeMap::from([
                 ("run.id".to_string(), "CaseValue".to_string()),
                 ("empty".to_string(), "".to_string()),
@@ -9387,6 +9389,8 @@ mod tests {
             writer.options().snapshot_properties,
             expected_snapshot_properties
         );
+        assert_eq!(writer.options().delete_granularity.as_deref(), Some("file"));
+        assert_eq!(writer.options().target_delete_file_size_bytes, Some(4096));
         assert!(writer.write_context().base_table.is_none());
         assert_eq!(writer.write_context().data_location, expected_data_location);
         assert!(writer.write_context().commit_writer_schema);
@@ -9477,6 +9481,85 @@ mod tests {
                 .and_then(|base| base.current_snapshot_id),
             Some(42)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_iceberg_merge_on_read_delete_options() -> Result<()> {
+        use std::collections::HashMap;
+
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::physical_plan::empty::EmptyExec;
+        use sail_common_datafusion::datasource::{
+            MERGE_FILE_COLUMN, MERGE_ROW_INDEX_COLUMN, OPERATION_COLUMN, RowLevelWriteMode,
+        };
+        use sail_iceberg::physical_plan::IcebergBaseWriteContext;
+        use sail_iceberg::spec::FormatVersion;
+
+        let data_schema = Schema::new(vec![Field::new("id", DataType::Int64, true)]);
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new(MERGE_FILE_COLUMN, DataType::Utf8, true),
+            Field::new(MERGE_ROW_INDEX_COLUMN, DataType::Int64, true),
+            Field::new(OPERATION_COLUMN, DataType::Int32, false),
+        ]));
+        let table_url = Url::parse("file:///tmp/iceberg-mor-codec/")
+            .map_err(|error| plan_datafusion_err!("{error}"))?;
+        let options = IcebergWriterExecOptions {
+            delete_granularity: Some("file".to_string()),
+            target_delete_file_size_bytes: Some(4096),
+            ..Default::default()
+        };
+        let mut write_context = sail_iceberg::physical_plan::prepare_iceberg_write_context(
+            &table_url,
+            None,
+            &options,
+            &[],
+            &PhysicalSinkMode::Append,
+            &data_schema,
+        )?;
+        write_context.base_table = Some(IcebergBaseWriteContext {
+            format_version: FormatVersion::V2,
+            partition_specs: vec![],
+            default_spec_id: 0,
+            properties: HashMap::from([
+                (
+                    "write.delete.granularity".to_string(),
+                    "partition".to_string(),
+                ),
+                (
+                    "write.delete.target-file-size-bytes".to_string(),
+                    "67108864".to_string(),
+                ),
+            ]),
+            last_column_id: 1,
+            current_schema_id: 0,
+            last_partition_id: 999,
+            current_snapshot_id: Some(42),
+        });
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(IcebergWriterExec::new_merge(
+            Arc::new(EmptyExec::new(input_schema)),
+            table_url,
+            vec![],
+            PhysicalSinkMode::Append,
+            true,
+            options,
+            write_context,
+        )?);
+
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let writer = decoded
+            .downcast_ref::<IcebergWriterExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not an IcebergWriterExec"))?;
+
+        assert_eq!(
+            writer.row_level_mode(),
+            Some(RowLevelWriteMode::MergeOnRead)
+        );
+        assert_eq!(writer.options().delete_granularity.as_deref(), Some("file"));
+        assert_eq!(writer.options().target_delete_file_size_bytes, Some(4096));
         Ok(())
     }
 
