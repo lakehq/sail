@@ -1178,12 +1178,35 @@ fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
             crate::data_type::unwrap_dictionary_and_ree(rhs),
         );
     }
-    let sanitize_field = |l: &FieldRef, r: &FieldRef| -> FieldRef {
+    let sanitize_field = |l: &FieldRef, r: &FieldRef, allow_widen_nullable: bool| -> FieldRef {
         let dt = sanitize_aligned_type(l.data_type(), r.data_type());
         if &dt == l.data_type() {
             Arc::clone(l)
         } else {
-            Arc::new(l.as_ref().clone().with_data_type(dt))
+            let encoding_stripped = !matches!(
+                &dt,
+                DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+            );
+            let mut field = l.as_ref().clone().with_data_type(dt);
+            if allow_widen_nullable
+                && encoding_stripped
+                && (crate::data_type::unpacked_values_nullable(l.data_type())
+                    || crate::data_type::unpacked_values_nullable(r.data_type()))
+            {
+                field = field.with_nullable(true);
+            }
+            if matches!(field.data_type(), DataType::Time32(_) | DataType::Time64(_))
+                && !field
+                    .metadata()
+                    .contains_key(crate::metadata::SAIL_TIME_PRECISION_METADATA_KEY)
+                && let Some(precision) = crate::metadata::field_time_precision(l.as_ref())
+                    .into_iter()
+                    .chain(crate::metadata::field_time_precision(r.as_ref()))
+                    .max()
+            {
+                field = crate::metadata::field_with_time_precision(field, precision);
+            }
+            Arc::new(field)
         }
     };
     match (lhs, rhs) {
@@ -1227,7 +1250,7 @@ fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
                 .iter()
                 .zip(rf.iter())
                 .map(|(l, r)| {
-                    let f = sanitize_field(l, r);
+                    let f = sanitize_field(l, r, true);
                     if !Arc::ptr_eq(&f, l) {
                         changed = true;
                     }
@@ -1241,7 +1264,7 @@ fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
             }
         }
         (DataType::List(l), DataType::List(r)) => {
-            let f = sanitize_field(l, r);
+            let f = sanitize_field(l, r, true);
             if Arc::ptr_eq(&f, l) {
                 lhs.clone()
             } else {
@@ -1249,7 +1272,7 @@ fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
             }
         }
         (DataType::LargeList(l), DataType::LargeList(r)) => {
-            let f = sanitize_field(l, r);
+            let f = sanitize_field(l, r, true);
             if Arc::ptr_eq(&f, l) {
                 lhs.clone()
             } else {
@@ -1257,7 +1280,7 @@ fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
             }
         }
         (DataType::FixedSizeList(l, size), DataType::FixedSizeList(r, _)) => {
-            let f = sanitize_field(l, r);
+            let f = sanitize_field(l, r, true);
             if Arc::ptr_eq(&f, l) {
                 lhs.clone()
             } else {
@@ -1265,7 +1288,7 @@ fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
             }
         }
         (DataType::ListView(l), DataType::ListView(r)) => {
-            let f = sanitize_field(l, r);
+            let f = sanitize_field(l, r, true);
             if Arc::ptr_eq(&f, l) {
                 lhs.clone()
             } else {
@@ -1273,21 +1296,52 @@ fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
             }
         }
         (DataType::LargeListView(l), DataType::LargeListView(r)) => {
-            let f = sanitize_field(l, r);
+            let f = sanitize_field(l, r, true);
             if Arc::ptr_eq(&f, l) {
                 lhs.clone()
             } else {
                 DataType::LargeListView(f)
             }
         }
-        (DataType::Map(l, sorted), DataType::Map(r, _)) => {
-            let f = sanitize_field(l, r);
-            if Arc::ptr_eq(&f, l) {
-                lhs.clone()
-            } else {
-                DataType::Map(f, *sorted)
+        (DataType::Map(l, sorted), DataType::Map(r, _)) => match (l.data_type(), r.data_type()) {
+            (DataType::Struct(lf), DataType::Struct(rf)) => {
+                let mut changed = false;
+                let fields: Vec<FieldRef> = lf
+                    .iter()
+                    .zip(rf.iter())
+                    .enumerate()
+                    .map(|(idx, (lk, rk))| {
+                        // Arrow `MapArray` requires the entries struct and key field (`idx == 0`)
+                        // to remain non-nullable.
+                        let f = sanitize_field(lk, rk, idx != 0);
+                        if !Arc::ptr_eq(&f, lk) {
+                            changed = true;
+                        }
+                        f
+                    })
+                    .collect();
+                if changed {
+                    DataType::Map(
+                        Arc::new(
+                            l.as_ref()
+                                .clone()
+                                .with_data_type(DataType::Struct(fields.into())),
+                        ),
+                        *sorted,
+                    )
+                } else {
+                    lhs.clone()
+                }
             }
-        }
+            _ => {
+                let f = sanitize_field(l, r, false);
+                if Arc::ptr_eq(&f, l) {
+                    lhs.clone()
+                } else {
+                    DataType::Map(f, *sorted)
+                }
+            }
+        },
         _ => lhs.clone(),
     }
 }
@@ -2122,12 +2176,17 @@ where
             crate::data_type::unwrap_dictionary_and_ree(lhs_value_type),
             crate::data_type::unwrap_dictionary_and_ree(rhs_value_type),
         ),
+        (d @ Dictionary(_, _), Null) | (Null, d @ Dictionary(_, _))
+            if preserve_dictionaries
+                && matches!(crate::data_type::unwrap_dictionary_and_ree(d), Union(_, _)) =>
+        {
+            Some(d.clone())
+        }
         (d @ Dictionary(_, value_type), other_type)
         | (other_type, d @ Dictionary(_, value_type))
             if preserve_dictionaries
                 && !crate::data_type::is_unpackable_dict_value(value_type)
-                && value_type.as_ref() == other_type
-                && sanitize_aligned_type(value_type, other_type) == *value_type.as_ref() =>
+                && value_type.as_ref() == other_type =>
         {
             Some(d.clone())
         }
@@ -2172,6 +2231,15 @@ where
     match (lhs_type, rhs_type) {
         (RunEndEncoded(_, lhs_values_field), RunEndEncoded(_, rhs_values_field)) => {
             coerce_fn(lhs_values_field.data_type(), rhs_values_field.data_type())
+        }
+        (ree @ RunEndEncoded(_, _), Null) | (Null, ree @ RunEndEncoded(_, _))
+            if preserve_ree
+                && matches!(
+                    crate::data_type::unwrap_dictionary_and_ree(ree),
+                    Union(_, _)
+                ) =>
+        {
+            Some(ree.clone())
         }
         (ree @ RunEndEncoded(_, values_field), other_type)
         | (other_type, ree @ RunEndEncoded(_, values_field))

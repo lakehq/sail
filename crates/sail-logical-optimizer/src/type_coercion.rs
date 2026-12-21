@@ -81,7 +81,8 @@ use sail_common_datafusion::metadata::{
 use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
     BinaryTypeCoercer, cast_forces_nullable, comparison_coercion_with_session_timezone,
-    like_coercion, regex_coercion, try_type_union_resolution, type_union_coercion,
+    like_coercion, regex_coercion, sanitize_coerced_type, try_type_union_resolution,
+    type_union_coercion,
 };
 use sail_function::scalar::datetime::lower_cast::{
     cast_udf_info, contains_temporal_or_interval_type, rewrite_session_timestamp_expr_transformed,
@@ -3178,9 +3179,10 @@ pub fn case_result_type(then_types: &[DataType], else_type: Option<&DataType>) -
         })?;
     let common_type = if else_type.is_none() && other_types.is_empty() {
         // A 1-branch `CASE WHEN cond THEN x END` has an implicit `ELSE NULL` branch.
-        // Sanitize `x` via `null_coercion` so `CaseExpr::zip` / `RunArray::try_new` cannot
-        // strip custom `RunEndEncoded` field attributes or fail on non-nullable `REE` values.
-        type_union_coercion(&common_type, &DataType::Null).unwrap_or(common_type)
+        // Sanitize `x` directly so `CaseExpr::zip` / `RunArray::try_new` cannot strip custom
+        // `RunEndEncoded` field attributes, fail on non-nullable `REE` values, or hit stacked
+        // encodings, while preserving plain `Dictionary` and default nullable `REE` columns.
+        sanitize_coerced_type(&common_type)
     } else {
         common_type
     };

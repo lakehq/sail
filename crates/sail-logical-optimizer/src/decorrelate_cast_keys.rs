@@ -11,6 +11,7 @@ use datafusion_expr::expr::{BinaryExpr, Cast, GroupingSet, ScalarFunction, TryCa
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::enumerate_grouping_sets;
 use datafusion_expr::{Expr, ExprSchemable, JoinType, LogicalPlan, Operator};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_function::scalar::datetime::lower_cast::cast_udf_info;
 use sail_function::scalar::datetime::timestamp::Timestamp;
@@ -171,7 +172,7 @@ fn child_enclosing_group_cols(
                     .iter()
                     .filter_map(|col| {
                         let idx = alias.schema.index_of_column(col).ok()?;
-                        let (q, f) = child.schema().qualified_field(idx);
+                        let (q, f) = child.schema().iter().nth(idx)?;
                         Some(Column::from((q, f)))
                     })
                     .collect(),
@@ -215,7 +216,7 @@ fn is_column_grouped(col: &Column, schema: &DFSchema, grouped_columns: &HashSet<
 /// Strictly 1-to-1 scalar casts where grouping by the uncast input column produces the exact
 /// same equivalence classes as grouping by the cast result (no rounding, downscaling, DST
 /// fall-back collisions, signed-zero/NaN splitting, or string parsing collisions).
-fn is_injective_scalar_cast(from: &DataType, to: &DataType) -> bool {
+pub(crate) fn is_injective_scalar_cast(from: &DataType, to: &DataType) -> bool {
     let signed_digits = |dt: &DataType| match dt {
         DataType::Int8 => Some(3u8),
         DataType::Int16 => Some(5),
@@ -290,7 +291,11 @@ fn is_injective_scalar_cast(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-fn is_injective_date32_timestamp_udf(
+/// Returns `true` when `func` is a strict non-try `Date32 -> Timestamp` cast UDF that is
+/// guaranteed 1-to-1 injective (`TIMESTAMP_NTZ`, or `TIMESTAMP_LTZ` with a constant fixed-offset
+/// timezone; full-day-skip IANA timezones such as `Pacific/Apia` can map two distinct dates to
+/// the same UTC instant).
+pub(crate) fn is_injective_date32_timestamp_udf(
     func: &ScalarFunction,
     col: &Column,
     schema: &DFSchema,
@@ -299,6 +304,14 @@ fn is_injective_date32_timestamp_udf(
         return false;
     };
     if ts.is_try() || ts.null_on_overflow() {
+        return false;
+    }
+    if ts.is_ltz()
+        && !ts
+            .timezone()
+            .and_then(|tz| SparkTimeZone::parse(tz).ok())
+            .is_some_and(|tz| tz.fixed_offset_secs().is_some())
+    {
         return false;
     }
     schema
@@ -311,12 +324,20 @@ fn is_injective_date32_timestamp_udf(
         })
 }
 
+/// Returns `true` when `DecorrelateWithCastRestore` can safely prepare and restore `expr` below
+/// an ungrouped aggregate (without relying on any enclosing `GROUP BY` columns).
+pub(crate) fn is_injective_restorable_cast(expr: &Expr, schema: &DFSchema) -> bool {
+    let empty = HashSet::new();
+    restorable_cast_column(expr, schema, &empty).is_some()
+}
+
 /// Returns the single inner [`Column`] if `expr` is a single-stage Sail cast rewrite that is safe
 /// for `PullUpCorrelatedExpr` to pull above enclosing non-distinct `Aggregate`s:
 /// - Lossless non-`Union` encoded-column unpack (`TRY_CAST(col AS unwrapped)`),
 /// - `CAST(TRY_CAST(col AS unwrapped) AS target)` when `unwrapped -> target` is strictly 1-to-1
 ///   injective OR every enclosing aggregate already groups by bare `col`,
-/// - Single-arg non-try `Date32 -> Timestamp` (`Timestamp` UDF on `col` or encoded unpack of `col`),
+/// - Single-arg non-try injective `Date32 -> Timestamp` (`TIMESTAMP_NTZ` or fixed-offset
+///   `TIMESTAMP_LTZ` `Timestamp` UDF on `col` or encoded unpack of `col`),
 /// - Any single-arg non-try Sail cast UDF (optionally wrapped in a precision-carrying `Cast`) when
 ///   every enclosing aggregate already groups by bare `col`.
 ///

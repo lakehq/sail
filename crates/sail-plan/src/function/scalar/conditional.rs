@@ -5,11 +5,9 @@ use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
-use sail_common_datafusion::data_type::{
-    has_stacked_encoding, ree_has_non_default_field_attrs, unwrap_dictionary_and_ree,
-    widen_ree_values_nullable,
-};
+use sail_common_datafusion::data_type::{unwrap_dictionary_and_ree, widen_ree_values_nullable};
 use sail_common_datafusion::metadata::type_metadata;
+use sail_common_datafusion::type_coercion::binary_type_coercion::sanitize_coerced_type;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::SparkNullIf;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
@@ -110,21 +108,22 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (_, left_field) = left.to_field(schema)?;
     let left_type = left_field.data_type().clone();
     // The CASE lowering below evaluates the first argument twice, so a volatile first argument
-    // delegates to `SparkNullIf` (which handles mismatched types, structs, stacked encodings, and
-    // zero-copy `RunEndEncoded` widening across all types, while delegating identical unstacked
-    // inputs to DataFusion's `NullIfFunc`). Non-default `RunEndEncoded` field attributes (custom
-    // names or metadata such as `sail:time_precision` on `values`) also delegate to `SparkNullIf`
-    // because `ScalarValue::try_from` / `CastExpr` cannot preserve them. Struct comparison
-    // alignment (swapped, disjoint, and duplicate field names) is applied uniformly to both paths
-    // by `coerce_comparison_predicate`.
+    // delegates to `SparkNullIf` (which preserves the first argument's type across all inputs
+    // while comparing arguments in their common type, handling structs, nested containers, and
+    // encoded inputs, and delegating identical already-sanitized inputs to DataFusion's
+    // `NullIfFunc`). Types requiring sanitization (stacked encodings, unpackable dictionaries,
+    // non-default `RunEndEncoded` attributes, or non-nullable `RunEndEncoded` `values` at any
+    // depth) also delegate to `SparkNullIf` so `ScalarValue::try_from` / `CastExpr` cannot drop
+    // attributes or leave unsanitized nested encodings. Struct comparison alignment (swapped,
+    // disjoint, and duplicate field names) is applied uniformly to both paths by
+    // `coerce_comparison_predicate`.
     if left.is_volatile() {
         return Ok(ScalarUDF::from(SparkNullIf::new()).call(vec![left, right]));
     }
     let right_type = right.get_type(schema)?;
     if right_type == left_type
         || right_type.is_null()
-        || ree_has_non_default_field_attrs(&left_type)
-        || has_stacked_encoding(&left_type)
+        || sanitize_coerced_type(&left_type) != left_type
     {
         return Ok(ScalarUDF::from(SparkNullIf::new()).call(vec![left, right]));
     }

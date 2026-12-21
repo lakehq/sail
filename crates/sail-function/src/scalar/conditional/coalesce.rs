@@ -153,18 +153,37 @@ impl ScalarUDFImpl for CoalesceFunc {
                 args.len()
             );
         }
-        if let [arg] = args.as_slice() {
-            let arg_matches_return = match arg {
-                ColumnarValue::Array(array) => {
-                    !array.data_type().is_null() && array.data_type() == return_field.data_type()
+        if args.len() == 1 {
+            let arg = args.one()?;
+            let source_field = arg_fields.first().map(Arc::as_ref);
+            return match arg {
+                ColumnarValue::Array(array) if array.data_type().is_null() => Ok(
+                    ColumnarValue::Array(new_null_array(return_field.data_type(), array.len())),
+                ),
+                ColumnarValue::Array(array) if array.data_type() == return_field.data_type() => {
+                    Ok(ColumnarValue::Array(array))
                 }
-                ColumnarValue::Scalar(scalar) => {
-                    !scalar.data_type().is_null() && scalar.data_type() == *return_field.data_type()
+                ColumnarValue::Array(array) => Ok(ColumnarValue::Array(cast_array_to_field(
+                    &array,
+                    source_field,
+                    return_field.as_ref(),
+                    &config_options,
+                )?)),
+                ColumnarValue::Scalar(scalar) if scalar.data_type().is_null() => Ok(
+                    ColumnarValue::Scalar(ScalarValue::try_from(return_field.data_type())?),
+                ),
+                ColumnarValue::Scalar(scalar)
+                    if &scalar.data_type() == return_field.data_type() =>
+                {
+                    Ok(ColumnarValue::Scalar(scalar))
                 }
+                ColumnarValue::Scalar(scalar) => Ok(ColumnarValue::Scalar(cast_scalar_to_field(
+                    scalar,
+                    source_field,
+                    return_field.as_ref(),
+                    &config_options,
+                )?)),
             };
-            if arg_matches_return {
-                return args.one();
-            }
         }
         let return_type = return_field.data_type().clone();
 

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::nested_struct::requires_nested_struct_cast;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{DFSchema, Result, ScalarValue, internal_err};
 use datafusion_expr::expr::{Cast, ScalarFunction, TryCast};
@@ -415,6 +416,58 @@ pub fn cast_timestamp_tz_and_unit(
     }
 }
 
+/// Returns `true` when `requires_nested_struct_cast(source, target)` holds and casting
+/// `source` to `target` must unpack a nested `Dictionary` or `RunEndEncoded` wrapper targeting
+/// `DataType::Struct`, which upstream DataFusion 56's `nested_struct::cast_column` rejects.
+pub fn requires_encoded_struct_container_cast(source: &DataType, target: &DataType) -> bool {
+    requires_nested_struct_cast(source, target) && has_encoded_to_struct_pair(source, target)
+}
+
+fn has_encoded_to_struct_pair(source: &DataType, target: &DataType) -> bool {
+    match (source, target) {
+        (DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _), DataType::Struct(tf)) => {
+            matches!(unwrap_dictionary_and_ree(source), DataType::Struct(sf) if sf.len() == tf.len())
+        }
+        (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => {
+            if let Some(reorder) = match_reordered_struct_fields(sf, tf) {
+                tf.iter().enumerate().any(|(tgt_i, t)| {
+                    reorder
+                        .get(tgt_i)
+                        .and_then(|&src_i| sf.get(src_i))
+                        .is_some_and(|s| has_encoded_to_struct_pair(s.data_type(), t.data_type()))
+                })
+            } else {
+                sf.iter()
+                    .zip(tf.iter())
+                    .any(|(s, t)| has_encoded_to_struct_pair(s.data_type(), t.data_type()))
+            }
+        }
+        (DataType::List(s), DataType::List(t))
+        | (DataType::LargeList(s), DataType::LargeList(t))
+        | (DataType::ListView(s), DataType::ListView(t))
+        | (DataType::LargeListView(s), DataType::LargeListView(t))
+        | (DataType::FixedSizeList(s, _), DataType::FixedSizeList(t, _)) => {
+            has_encoded_to_struct_pair(s.data_type(), t.data_type())
+        }
+        (DataType::Map(se, _), DataType::Map(te, _)) => match (se.data_type(), te.data_type()) {
+            (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => sf
+                .iter()
+                .zip(tf.iter())
+                .any(|(s, t)| has_encoded_to_struct_pair(s.data_type(), t.data_type())),
+            _ => has_encoded_to_struct_pair(se.data_type(), te.data_type()),
+        },
+        (DataType::Dictionary(_, sv), DataType::Dictionary(_, tv)) => {
+            has_encoded_to_struct_pair(sv, tv)
+        }
+        (DataType::Union(sf, sm), DataType::Union(tf, tm)) if sm == tm && sf.len() == tf.len() => {
+            sf.iter().zip(tf.iter()).any(|((sl, s), (tl, t))| {
+                sl == tl && has_encoded_to_struct_pair(s.data_type(), t.data_type())
+            })
+        }
+        _ => false,
+    }
+}
+
 fn lower_temporal_cast_transformed(
     expr: Expr,
     source_field: &Field,
@@ -426,6 +479,13 @@ fn lower_temporal_cast_transformed(
 ) -> Result<Transformed<Expr>> {
     let source_type = source_field.data_type();
     let target_type = target_field.data_type();
+    if requires_encoded_struct_container_cast(source_type, target_type) {
+        let field_ref: FieldRef = Arc::new(target_field.clone());
+        let normalized = normalize_field_timestamps_to_utc(&field_ref);
+        let udf =
+            ContainerTemporalCast::new(normalized, Some(Arc::from(session_tz)), ansi_mode, is_try);
+        return Ok(Transformed::yes(ScalarUDF::from(udf).call(vec![expr])));
+    }
     if !contains_temporal_or_interval_type(source_type)
         && !contains_temporal_or_interval_type(target_type)
     {

@@ -12,11 +12,10 @@ use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
-use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::ContainerTemporalCast;
+use sail_function::scalar::datetime::lower_cast::cast_udf_info;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
+use crate::decorrelate_cast_keys::{is_injective_restorable_cast, is_injective_scalar_cast};
 use crate::scalar_subquery_keys::{is_encoded_unpack_try_cast, normalize_user_window_keys};
 
 /// Evaluate non-equality scalar aggregates over the distinct outer values.
@@ -71,16 +70,24 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                     return Ok(Transformed::yes(Expr::ScalarSubquery(query)));
                 }
                 let mut unsupported = false;
-                let mut needs_domain = false;
+                let mut needs_domain_if_liftable = false;
+                let mut needs_domain_if_not_liftable = false;
                 let mut aggregates = 0;
                 let mut filters = 0;
-                let mut alias_above_aggregate = false;
+                let mut liftable_by_keys = true;
                 let mut volatile_correlation = false;
                 query.subquery.apply(|node| {
+                    if aggregates == 0
+                        && !matches!(
+                            node,
+                            LogicalPlan::Projection(_)
+                                | LogicalPlan::Filter(_)
+                                | LogicalPlan::Aggregate(_)
+                        )
+                    {
+                        liftable_by_keys = false;
+                    }
                     match node {
-                        LogicalPlan::SubqueryAlias(_) if aggregates == 0 => {
-                            alias_above_aggregate = true;
-                        }
                         LogicalPlan::Aggregate(aggregate) => {
                             aggregates += 1;
                             if !unsupported {
@@ -97,20 +104,34 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                             volatile_correlation |= split_conjunction(&filter.predicate)
                                 .iter()
                                 .any(|expr| expr.contains_outer() && expr.is_volatile());
-                            if !needs_domain {
-                                let input_schema = filter.input.schema();
-                                needs_domain =
-                                    split_conjunction(&filter.predicate).iter().any(|expr| {
-                                        expr.contains_outer()
-                                            && (correlated_equality_key_with_schema(
-                                                expr,
-                                                true,
-                                                Some(input_schema),
-                                            )
-                                            .is_none()
-                                                || (alias_above_aggregate
-                                                    && contains_container_temporal_cast(expr)))
-                                    });
+                            let input_schema = filter.input.schema();
+                            for expr in split_conjunction(&filter.predicate)
+                                .into_iter()
+                                .filter(|expr| expr.contains_outer())
+                            {
+                                if !needs_domain_if_liftable
+                                    && correlated_equality_key_with_schema(
+                                        expr,
+                                        true,
+                                        Some(input_schema),
+                                    )
+                                    .is_none()
+                                {
+                                    needs_domain_if_liftable = true;
+                                }
+                                if !needs_domain_if_not_liftable
+                                    && !is_injective_correlated_equality(expr, input_schema)
+                                {
+                                    needs_domain_if_not_liftable = true;
+                                }
+                            }
+                        }
+                        LogicalPlan::Extension(extension)
+                            if extension.node.as_any().is::<SeededRandomNode>() =>
+                        {
+                            liftable_by_keys = false;
+                            if !unsupported {
+                                unsupported = node.contains_outer_reference();
                             }
                         }
                         // The domain joins the input of the correlated filter, so a join below
@@ -141,6 +162,11 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                         TreeNodeRecursion::Continue
                     })
                 })?;
+                let needs_domain = if liftable_by_keys {
+                    needs_domain_if_liftable
+                } else {
+                    needs_domain_if_not_liftable
+                };
                 // Rewriting a volatile window predicate needs one evaluation per outer
                 // row. Only build a value domain when its exact bindings are distinct.
                 if unsupported
@@ -623,110 +649,79 @@ pub(crate) fn correlated_equality_key_with_schema<'a>(
     }
 }
 
-fn contains_container_temporal_cast(expr: &Expr) -> bool {
+/// Returns `true` when `expr` is a correlated equality whose inner side can be safely pulled above
+/// an ungrouped aggregate by native `ScalarSubqueryToJoin` or `DecorrelateWithCastRestore` without
+/// `NormalizeScalarSubqueryKeys` (i.e. bare column, strictly injective `Expr::Cast(Column)`, or an
+/// injective restorable cast rewrite handled by `DecorrelateWithCastRestore`).
+fn is_injective_correlated_equality(expr: &Expr, schema: &DFSchema) -> bool {
     let Expr::BinaryExpr(binary) = expr else {
         return false;
     };
-    let is_ctc = |e: &Expr| {
-        matches!(
-            e,
-            Expr::ScalarFunction(func) if func.func.inner().is::<ContainerTemporalCast>()
-        )
-    };
-    is_ctc(&binary.left) || is_ctc(&binary.right)
+    if binary.op != Operator::Eq {
+        return false;
+    }
+    let outer = |e: &Expr| e.contains_outer() && !e.any_column_refs();
+    (outer(&binary.right) && is_injective_native_or_restorable_key(&binary.left, schema))
+        || (outer(&binary.left) && is_injective_native_or_restorable_key(&binary.right, schema))
 }
 
-fn is_injective_list_date_to_string(from: &DataType, to: &DataType) -> bool {
-    match (from, to) {
-        (DataType::List(l), DataType::List(r))
-        | (DataType::LargeList(l), DataType::LargeList(r)) => {
-            matches!(unwrap_dictionary_and_ree(l.data_type()), DataType::Date32)
-                && matches!(
-                    r.data_type(),
-                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                )
+fn is_injective_native_or_restorable_key(expr: &Expr, schema: &DFSchema) -> bool {
+    match expr {
+        Expr::Column(_) => true,
+        Expr::Cast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)) => {
+            let Expr::Column(column) = cast.expr.as_ref() else {
+                return false;
+            };
+            schema
+                .qualified_field_from_column(column)
+                .is_ok_and(|(_, field)| {
+                    let from = unwrap_dictionary_and_ree(field.data_type());
+                    !matches!(from, DataType::Union(_, _))
+                        && is_injective_scalar_cast(from, cast.field.data_type())
+                })
         }
-        (DataType::FixedSizeList(l, ls), DataType::FixedSizeList(r, rs)) => {
-            ls == rs
-                && matches!(unwrap_dictionary_and_ree(l.data_type()), DataType::Date32)
-                && matches!(
-                    r.data_type(),
-                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                )
-        }
-        _ => false,
+        _ => is_injective_restorable_cast(expr, schema),
     }
 }
 
-/// The column that a key casts. Recognizes single `Expr::Cast(Column)`, lossless non-`Union`
-/// encoded-column `TRY_CAST` unpacks (`is_encoded_unpack_try_cast`), `Cast(TryCast(Column))`,
-/// strict `FloatToDecimal` (matching Merge Base), and 1-to-1 single-arg `Date32 -> Timestamp` /
-/// `ARRAY<DATE> -> ARRAY<STRING>` casts handled by `NormalizeScalarSubqueryKeys`. Multi-stage
-/// cast chains and non-injective Sail cast UDFs (`Date(ts)`, `ConvertTz(ts)`) return `None` so
-/// `NormalizeScalarSubqueryDomain` never skips them.
+/// Returns the single leaf [`Column`] if `expression` is a non-empty chain of non-try
+/// single-column casts (`Expr::Cast`, lossless non-`Union` encoded-column `TRY_CAST` unpacks
+/// from `widen_encoded_cast_nullability` when `schema` is provided, and 1-argument non-try Sail
+/// cast UDFs such as strict `FloatToDecimal`, `Timestamp`, `Date`, `ConvertTz`,
+/// `TimestampUnitDownscale`, `ToUtf8`, or `ContainerTemporalCast`) that
+/// `NormalizeScalarSubqueryKeys` lifts into a computed grouping key.
 fn cast_column_with_schema<'a>(
     expression: &'a Expr,
     schema: Option<&DFSchema>,
 ) -> Option<&'a Column> {
-    match expression {
-        Expr::Cast(cast) => match cast.expr.as_ref() {
-            Expr::Column(column) => Some(column),
-            Expr::TryCast(inner)
-                if schema.is_some_and(|s| is_encoded_unpack_try_cast(inner, s)) =>
+    let mut current = expression;
+    let mut depth = 0usize;
+    loop {
+        match current {
+            Expr::Cast(cast) => {
+                current = cast.expr.as_ref();
+                depth += 1;
+            }
+            Expr::TryCast(try_cast)
+                if schema.is_some_and(|s| is_encoded_unpack_try_cast(try_cast, s)) =>
             {
-                match inner.expr.as_ref() {
-                    Expr::Column(column) => Some(column),
-                    _ => None,
-                }
+                current = try_cast.expr.as_ref();
+                depth += 1;
             }
-            _ => None,
-        },
-        Expr::TryCast(try_cast)
-            if schema.is_some_and(|s| is_encoded_unpack_try_cast(try_cast, s)) =>
-        {
-            match try_cast.expr.as_ref() {
-                Expr::Column(column) => Some(column),
-                _ => None,
+            Expr::ScalarFunction(function)
+                if function.args.len() == 1
+                    && cast_udf_info(function.func.inner().as_ref())
+                        .is_some_and(|info| !info.is_try) =>
+            {
+                let [arg] = function.args.as_slice() else {
+                    return None;
+                };
+                current = arg;
+                depth += 1;
             }
+            Expr::Column(column) if depth > 0 => return Some(column),
+            _ => return None,
         }
-        Expr::ScalarFunction(function) => match function.args.as_slice() {
-            [Expr::Column(column)] => {
-                let inner = function.func.inner();
-                if inner
-                    .downcast_ref::<FloatToDecimal>()
-                    .is_some_and(|f| !f.null_on_overflow())
-                {
-                    return Some(column);
-                }
-                if let Some(ts) = inner.downcast_ref::<Timestamp>()
-                    && !ts.is_try()
-                    && !ts.null_on_overflow()
-                    && schema.is_some_and(|s| {
-                        s.qualified_field_from_column(column).is_ok_and(|(_, f)| {
-                            matches!(unwrap_dictionary_and_ree(f.data_type()), DataType::Date32)
-                        })
-                    })
-                {
-                    return Some(column);
-                }
-                if let Some(ctc) = inner.downcast_ref::<ContainerTemporalCast>()
-                    && !ctc.is_try()
-                    && schema.is_some_and(|s| {
-                        s.qualified_field_from_column(column).is_ok_and(|(_, f)| {
-                            is_injective_list_date_to_string(
-                                f.data_type(),
-                                ctc.target().data_type(),
-                            )
-                        })
-                    })
-                {
-                    return Some(column);
-                }
-                None
-            }
-            _ => None,
-        },
-        _ => None,
     }
 }
 
