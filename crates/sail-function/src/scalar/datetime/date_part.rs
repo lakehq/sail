@@ -33,8 +33,7 @@ use sail_common_datafusion::metadata::{field_spark_interval_metadata, field_time
 use crate::scalar::datetime::convert_tz::is_offset_stable_36h;
 use crate::scalar::datetime::utils::common::{
     make_timestamp_scalar, resolve_optional_spark_tz, scalar_str_ref, short_circuit_empty_or_null,
-    strip_dict_and_ree, unpack_array_if_encoded, with_time_array, with_timestamp_array,
-    wrap_columnar_output,
+    unpack_array_if_encoded, with_time_array, with_timestamp_array, wrap_columnar_output,
 };
 
 macro_rules! with_duration_array {
@@ -736,7 +735,7 @@ impl ScalarUDFImpl for DatePart {
         };
         let part_coerced = match unwrap_dictionary_and_ree(part_dt) {
             DataType::Null => DataType::Utf8,
-            dt if dt.is_string() => strip_dict_and_ree(part_dt),
+            dt if dt.is_string() => part_dt.clone(),
             _ => {
                 return plan_err!(
                     "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `date_part` field parameter must be STRING, got {part_dt}"
@@ -751,7 +750,7 @@ impl ScalarUDFImpl for DatePart {
             | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
             | DataType::Duration(_)
             | DataType::Interval(_)
-            | DataType::Null => strip_dict_and_ree(val_dt),
+            | DataType::Null => val_dt.clone(),
             _ => {
                 return plan_err!(
                     "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `date_part` source must be DATE, TIMESTAMP, TIME, or INTERVAL, got {val_dt}"

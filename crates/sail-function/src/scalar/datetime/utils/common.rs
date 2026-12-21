@@ -29,11 +29,6 @@ use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
 use crate::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
 
-#[inline]
-pub fn strip_dict_and_ree(dt: &DataType) -> DataType {
-    unwrap_dictionary_and_ree(dt).clone()
-}
-
 fn unpack_scalar_if_encoded(scalar: ScalarValue) -> ScalarValue {
     match scalar {
         ScalarValue::Dictionary(_, inner) | ScalarValue::RunEndEncoded(_, _, inner) => {

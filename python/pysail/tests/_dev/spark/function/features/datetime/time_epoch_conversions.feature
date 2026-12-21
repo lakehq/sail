@@ -892,6 +892,21 @@ Feature: Epoch timestamp/date/time conversions and non-null current temporal fun
         | non-volatile | NULLIF(named_struct('a', TIME '00:00:01', 'b', 1), named_struct('x', TIME '00:00:01', 'y', 1L))                                                                          |
         | volatile     | NULLIF(CASE WHEN rand() >= 0 THEN named_struct('a', TIME '00:00:01', 'b', 1) ELSE named_struct('a', TIME '00:00:03', 'b', 2) END, named_struct('x', TIME '00:00:01', 'y', 1L)) |
 
+    Scenario: Volatile NULLIF with NULL or void array left operand and duplicate-name struct right operand preserves left type
+      When query
+        """
+        SELECT
+          typeof(NULLIF(CASE WHEN rand() >= 0 THEN NULL END, named_struct('a', 1, 'a', 2))) AS null_tp,
+          NULLIF(CASE WHEN rand() >= 0 THEN NULL END, named_struct('a', 1, 'a', 2)) AS null_val,
+          typeof(NULLIF(CASE WHEN rand() >= 0 THEN array(NULL) END, array(named_struct('a', 1, 'a', 2)))) AS arr_null_tp,
+          NULLIF(CASE WHEN rand() >= 0 THEN array(NULL) END, array(named_struct('a', 1, 'a', 2))) AS arr_null_val,
+          typeof(NULLIF(CASE WHEN rand() >= 0 THEN array() END, array(named_struct('a', 1, 'a', 2)))) AS arr_empty_tp,
+          NULLIF(CASE WHEN rand() >= 0 THEN array() END, array(named_struct('a', 1, 'a', 2))) AS arr_empty_val
+        """
+      Then query result
+        | null_tp | null_val | arr_null_tp | arr_null_val | arr_empty_tp | arr_empty_val |
+        | void    | NULL     | array<void> | [NULL]       | array<void>  | []            |
+
     @spark-4.1
     Scenario: COALESCE with TIME(9), volatile TIME(7), and STRING preserves TIME(9) precision
       Given config spark.sql.timeType.enabled = true

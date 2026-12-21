@@ -15,7 +15,7 @@ use sail_common::datetime::calendar::{MILLIS_PER_DAY, civil_from_days, date32_fr
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
-use crate::scalar::datetime::utils::common::{strip_dict_and_ree, unpack_array_if_encoded};
+use crate::scalar::datetime::utils::common::unpack_array_if_encoded;
 
 /// Spark-compatible `year` expression backed by wide proleptic Gregorian `calendar.rs` (`±5.88M` years).
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -126,7 +126,7 @@ impl ScalarUDFImpl for Year {
             return Err(invalid_arg_count_exec_err("year", (1, 1), arg_types.len()));
         };
         match unwrap_dictionary_and_ree(dt) {
-            DataType::Date32 | DataType::Date64 => Ok(vec![strip_dict_and_ree(dt)]),
+            DataType::Date32 | DataType::Date64 => Ok(vec![dt.clone()]),
             DataType::Null | DataType::Timestamp(_, _) => Ok(vec![DataType::Date32]),
             t if t.is_string() => Ok(vec![DataType::Date32]),
             _ => plan_err!(

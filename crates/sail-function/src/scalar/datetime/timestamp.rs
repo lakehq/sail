@@ -34,8 +34,8 @@ use crate::scalar::datetime::convert_tz::{bijective_monotone_local_ticks, is_off
 use crate::scalar::datetime::timestamp_cast::cast_time_array_to_timestamp;
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, is_empty_or_any_all_null, make_timestamp_scalar,
-    resolve_optional_spark_tz, scalar_str_ref, strip_dict_and_ree, unpack_array_if_encoded,
-    with_timestamp_array, with_timestamp_unit, wrap_columnar_output,
+    resolve_optional_spark_tz, scalar_str_ref, unpack_array_if_encoded, with_timestamp_array,
+    with_timestamp_unit, wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 
@@ -498,19 +498,15 @@ impl ScalarUDFImpl for Timestamp {
             return Err(invalid_arg_count_exec_err(self.name(), (1, 2), 0));
         };
         let first_coerced = match unwrap_dictionary_and_ree(first) {
-            dt if dt.is_numeric() && arg_types.len() == 1 && self.is_ltz => {
-                strip_dict_and_ree(first)
-            }
-            DataType::Time32(_) | DataType::Time64(_) if arg_types.len() == 1 => {
-                strip_dict_and_ree(first)
-            }
+            dt if dt.is_numeric() && arg_types.len() == 1 && self.is_ltz => first.clone(),
+            DataType::Time32(_) | DataType::Time64(_) if arg_types.len() == 1 => first.clone(),
             DataType::Date32
             | DataType::Date64
             | DataType::Timestamp(_, _)
             | DataType::Utf8
             | DataType::LargeUtf8
             | DataType::Utf8View
-            | DataType::Null => strip_dict_and_ree(first),
+            | DataType::Null => first.clone(),
             other => {
                 return Err(unsupported_data_type_exec_err(
                     self.name(),
@@ -522,7 +518,7 @@ impl ScalarUDFImpl for Timestamp {
         let mut coerced = vec![first_coerced];
         if let Some(format) = arg_types.get(1) {
             match unwrap_dictionary_and_ree(format) {
-                dt if dt.is_string() => coerced.push(strip_dict_and_ree(format)),
+                dt if dt.is_string() => coerced.push(format.clone()),
                 DataType::Null => coerced.push(DataType::Utf8),
                 other => return Err(unsupported_data_type_exec_err(self.name(), "STRING", other)),
             }
@@ -598,9 +594,11 @@ impl ScalarUDFImpl for Timestamp {
                 unwrap_dictionary_and_ree(&info.get_data_type(&arg1)?),
                 DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
             ) {
+                let fmt_nullable =
+                    info.nullable(&fmt)? || unpacked_values_nullable(&info.get_data_type(&fmt)?);
                 let pruned = self.clone_updated(
                     self.current_date_days,
-                    self.force_nullable || self.is_try || !self.ansi_mode || info.nullable(&fmt)?,
+                    self.force_nullable || self.is_try || !self.ansi_mode || fmt_nullable,
                 );
                 return Ok(ExprSimplifyResult::Simplified(
                     ScalarUDF::from(pruned).call(vec![arg1]),

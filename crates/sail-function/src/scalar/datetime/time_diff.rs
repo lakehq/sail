@@ -18,7 +18,7 @@ use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, invalid_time_unit_err, scalar_str_ref, short_circuit_empty_or_null,
-    strip_dict_and_ree, unpack_array_if_encoded,
+    unpack_array_if_encoded,
 };
 
 /// Returns the divisor in nanoseconds for a `time_diff` unit string, matching Spark's
@@ -253,7 +253,7 @@ impl ScalarUDFImpl for TimeDiff {
         };
         let unit_coerced = match unwrap_dictionary_and_ree(unit_dt) {
             DataType::Null => DataType::Utf8,
-            dt if dt.is_string() => strip_dict_and_ree(unit_dt),
+            dt if dt.is_string() => unit_dt.clone(),
             _ => {
                 return plan_err!(
                     "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `time_diff` requires STRING type for parameter 1, got {unit_dt}"
@@ -263,9 +263,7 @@ impl ScalarUDFImpl for TimeDiff {
         let coerce_time = |dt: &DataType, pos: usize| -> Result<DataType> {
             match unwrap_dictionary_and_ree(dt) {
                 DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
-                | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => {
-                    Ok(strip_dict_and_ree(dt))
-                }
+                | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => Ok(dt.clone()),
                 DataType::Null | DataType::Timestamp(_, _) => {
                     Ok(DataType::Time64(TimeUnit::Microsecond))
                 }

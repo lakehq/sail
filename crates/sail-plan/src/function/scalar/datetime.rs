@@ -170,8 +170,8 @@ fn coerce_timestamp_ltz(
                 Ok(value)
             } else {
                 Ok(cast_timestamp_tz_and_unit(
-                    value,
-                    dt,
+                    unpack_if_wrapped(value, dt, raw),
+                    raw,
                     &canonical_ts_ltz(),
                     zone,
                 ))
@@ -316,7 +316,7 @@ fn coerce_timezone_arg(
     if raw.is_string() || raw.is_null() {
         Ok(expr)
     } else if allow_cast && !raw.is_nested() && can_cast_types(raw, &DataType::Utf8) {
-        Ok(cast(expr, DataType::Utf8))
+        Ok(cast(unpack_if_wrapped(expr, dt, raw), DataType::Utf8))
     } else {
         Err(PlanError::AnalysisError(format!(
             "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `{fn_name}` requires STRING time zone type, got {dt}"
@@ -456,7 +456,7 @@ fn coerce_ansi_store_assign_decimal_sec(
                 || (target_int_digits == src_int_digits && 6 < *s);
             if can_overflow {
                 Ok(if ansi_mode {
-                    expr
+                    unpack_if_wrapped(expr, dt, leaf)
                 } else {
                     try_cast(expr, target_dt)
                 })
@@ -472,7 +472,7 @@ fn coerce_ansi_store_assign_decimal_sec(
             }
         }
         DataType::Int64 | DataType::UInt64 => Ok(if ansi_mode {
-            expr
+            unpack_if_wrapped(expr, dt, leaf)
         } else {
             try_cast(expr, target_dt)
         }),
@@ -845,11 +845,7 @@ fn from_unixtime(input: ScalarFunctionInput) -> PlanResult<Expr> {
         if raw.is_null() {
             sec
         } else if raw.is_string() {
-            let unpacked = if dt == raw {
-                sec
-            } else {
-                cast(sec, DataType::Utf8)
-            };
+            let unpacked = unpack_if_wrapped(sec, dt, raw);
             if ansi_mode {
                 cast(spark_trim_control_and_whitespace(unpacked), DataType::Int64)
             } else {
@@ -989,11 +985,7 @@ fn date_from_unix_date(input: ScalarFunctionInput) -> PlanResult<Expr> {
         if raw.is_null() {
             cast(arg, DataType::Int32)
         } else if raw.is_string() {
-            let unpacked = if dt == raw {
-                arg
-            } else {
-                cast(arg, DataType::Utf8)
-            };
+            let unpacked = unpack_if_wrapped(arg, dt, raw);
             if ansi_mode {
                 cast(spark_trim_control_and_whitespace(unpacked), DataType::Int32)
             } else {
@@ -1845,8 +1837,8 @@ fn window_time_argument(time: Expr, ctx: &FunctionContextInput) -> PlanResult<Ex
     match raw {
         DataType::Timestamp(TimeUnit::Microsecond, None) if &dt == raw => Ok(time),
         DataType::Timestamp(_, None) => Ok(cast_timestamp_tz_and_unit(
-            time,
-            &dt,
+            unpack_if_wrapped(time, &dt, raw),
+            raw,
             &DataType::Timestamp(TimeUnit::Microsecond, None),
             &ctx.plan_config.session_timezone,
         )),

@@ -16,7 +16,7 @@ use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use crate::error::invalid_arg_count_exec_err;
 use crate::scalar::datetime::utils::common::{
     DateCol, StrMemo, StringArgAccessor, scalar_str_ref, short_circuit_empty_or_null,
-    strip_dict_and_ree, unpack_array_if_encoded, wrap_columnar_output,
+    unpack_array_if_encoded, wrap_columnar_output,
 };
 
 /// Spark-compatible `next_day` expression across the full `±5.88M`-year `Date32` / `Date64` range.
@@ -160,7 +160,7 @@ impl ScalarUDFImpl for NextDay {
             ));
         };
         let date_coerced = match unwrap_dictionary_and_ree(date_dt) {
-            DataType::Date32 | DataType::Date64 => strip_dict_and_ree(date_dt),
+            DataType::Date32 | DataType::Date64 => date_dt.clone(),
             DataType::Null | DataType::Timestamp(_, _) => DataType::Date32,
             t if t.is_string() => DataType::Date32,
             _ => {
@@ -171,7 +171,7 @@ impl ScalarUDFImpl for NextDay {
         };
         let dow_coerced = match unwrap_dictionary_and_ree(dow_dt) {
             DataType::Null => DataType::Utf8,
-            t if t.is_string() => strip_dict_and_ree(dow_dt),
+            t if t.is_string() => dow_dt.clone(),
             _ => {
                 return plan_err!(
                     "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The second argument of the Spark `next_day` function must be a string, but got {dow_dt}"

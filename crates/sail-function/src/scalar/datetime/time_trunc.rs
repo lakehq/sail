@@ -16,7 +16,7 @@ use sail_common_datafusion::metadata::{field_time_precision, field_with_time_pre
 
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, invalid_time_unit_err, scalar_str_ref, short_circuit_empty_or_null,
-    strip_dict_and_ree, unpack_array_if_encoded, with_time_array, wrap_columnar_output,
+    unpack_array_if_encoded, with_time_array, wrap_columnar_output,
 };
 
 trait TimeTick: Copy {
@@ -246,7 +246,7 @@ impl ScalarUDFImpl for TimeTrunc {
         };
         let unit_coerced = match unwrap_dictionary_and_ree(unit_dt) {
             DataType::Null => DataType::Utf8,
-            dt if dt.is_string() => strip_dict_and_ree(unit_dt),
+            dt if dt.is_string() => unit_dt.clone(),
             _ => {
                 return plan_err!(
                     "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `time_trunc` requires STRING type for parameter 1, got {unit_dt}"
@@ -255,9 +255,7 @@ impl ScalarUDFImpl for TimeTrunc {
         };
         let time_coerced = match unwrap_dictionary_and_ree(time_dt) {
             DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
-            | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => {
-                strip_dict_and_ree(time_dt)
-            }
+            | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => time_dt.clone(),
             DataType::Null | DataType::Timestamp(_, _) => DataType::Time64(TimeUnit::Microsecond),
             dt if dt.is_string() => DataType::Time64(TimeUnit::Microsecond),
             _ => {

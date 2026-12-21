@@ -637,7 +637,10 @@ impl ScalarUDFImpl for SparkNullIf {
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         let [lhs, rhs] = take_function_args(self.name(), arg_types)?;
-        if (contains_time_type(lhs) || contains_time_type(rhs) || contains_struct_type(lhs))
+        if (contains_time_type(lhs)
+            || contains_time_type(rhs)
+            || contains_struct_type(lhs)
+            || contains_struct_type(rhs))
             && let Some(common) = comparison_coercion(lhs, rhs)
         {
             if rhs.is_null() || equals_datatype_aligned(rhs, &common) {

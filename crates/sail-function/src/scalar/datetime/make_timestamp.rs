@@ -23,8 +23,7 @@ use crate::scalar::datetime::make_date::{
 };
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, cast_arg_to_int32, int_arg_forces_nullable, parse_spark_tz_cached,
-    resolve_optional_spark_tz, strip_dict_and_ree, unpack_array_if_encoded, with_time_array,
-    wrap_columnar_output,
+    resolve_optional_spark_tz, unpack_array_if_encoded, with_time_array, wrap_columnar_output,
 };
 
 const SECONDS_PRECISION: u8 = 16;
@@ -92,18 +91,16 @@ impl ScalarUDFImpl for MakeTimestamp {
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         let date_dt = |dt: &DataType| match unwrap_dictionary_and_ree(dt) {
-            DataType::Date32 | DataType::Date64 => strip_dict_and_ree(dt),
+            DataType::Date32 | DataType::Date64 => dt.clone(),
             _ => DataType::Date32,
         };
         let time_dt = |dt: &DataType| match unwrap_dictionary_and_ree(dt) {
             DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
-            | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => {
-                strip_dict_and_ree(dt)
-            }
+            | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => dt.clone(),
             _ => DataType::Time64(TimeUnit::Microsecond),
         };
         let str_dt = |dt: &DataType| match unwrap_dictionary_and_ree(dt) {
-            leaf if leaf.is_string() => strip_dict_and_ree(dt),
+            leaf if leaf.is_string() => dt.clone(),
             _ => DataType::Utf8,
         };
         match arg_types {

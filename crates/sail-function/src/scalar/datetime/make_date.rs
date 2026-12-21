@@ -13,19 +13,19 @@ use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_diction
 
 use crate::error::invalid_arg_count_exec_err;
 use crate::scalar::datetime::utils::common::{
-    cast_arg_to_int32, int_arg_forces_nullable, strip_dict_and_ree, unpack_array_if_encoded,
-    wrap_columnar_output,
+    cast_arg_to_int32, int_arg_forces_nullable, unpack_array_if_encoded, wrap_columnar_output,
 };
 
 pub(crate) const MIN_SPARK_YEAR: i32 = -999_999_999;
 pub(crate) const MAX_SPARK_YEAR: i32 = 999_999_999;
 
-/// Preserves numeric and string inputs (stripping dictionary/REE encoding) so
-/// `return_field_from_args` observes Spark `Cast.forceNullable` before runtime `Int32` coercion.
+/// Preserves numeric and string inputs (including dictionary/REE encodings) so
+/// `return_field_from_args` observes Spark `Cast.forceNullable` and `unpacked_values_nullable`
+/// before runtime `Int32` coercion.
 pub(crate) fn coerce_int32_arg_type(dt: &DataType) -> DataType {
     match unwrap_dictionary_and_ree(dt) {
         DataType::Null => DataType::Int32,
-        leaf if leaf.is_numeric() || leaf.is_string() => strip_dict_and_ree(dt),
+        leaf if leaf.is_numeric() || leaf.is_string() => dt.clone(),
         _ => DataType::Int32,
     }
 }

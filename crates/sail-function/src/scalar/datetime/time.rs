@@ -24,8 +24,7 @@ use sail_common_datafusion::metadata::{field_time_precision, field_with_time_pre
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, resolve_optional_spark_tz, short_circuit_empty_or_null,
-    strip_dict_and_ree, unpack_array_if_encoded, with_time_array, with_timestamp_array,
-    wrap_columnar_output,
+    unpack_array_if_encoded, with_time_array, with_timestamp_array, wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 
@@ -434,7 +433,7 @@ impl ScalarUDFImpl for Time {
                 | DataType::Time32(_)
                 | DataType::Time64(_)
                 | DataType::Timestamp(_, _)
-                | DataType::Null => strip_dict_and_ree(first),
+                | DataType::Null => first.clone(),
                 other => {
                     return Err(unsupported_data_type_exec_err(
                         self.name(),
@@ -445,7 +444,7 @@ impl ScalarUDFImpl for Time {
             }
         } else {
             match unwrap_dictionary_and_ree(first) {
-                dt if dt.is_string() => strip_dict_and_ree(first),
+                dt if dt.is_string() => first.clone(),
                 DataType::Null => DataType::Utf8,
                 other => {
                     return exec_err!(
@@ -458,7 +457,7 @@ impl ScalarUDFImpl for Time {
         let mut coerced = vec![first_coerced];
         if let Some(format) = arg_types.get(1) {
             match unwrap_dictionary_and_ree(format) {
-                dt if dt.is_string() => coerced.push(strip_dict_and_ree(format)),
+                dt if dt.is_string() => coerced.push(format.clone()),
                 DataType::Null => coerced.push(DataType::Utf8),
                 other => {
                     return exec_err!(

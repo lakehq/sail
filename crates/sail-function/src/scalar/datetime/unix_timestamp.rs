@@ -21,7 +21,7 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, resolve_required_spark_tz, scalar_str_ref,
-    short_circuit_empty_or_null, strip_dict_and_ree, unpack_array_if_encoded, with_timestamp_array,
+    short_circuit_empty_or_null, unpack_array_if_encoded, with_timestamp_array,
     wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
@@ -110,7 +110,7 @@ impl ScalarUDFImpl for UnixTimestamp {
             | DataType::Date32
             | DataType::Date64
             | DataType::Timestamp(_, _)
-            | DataType::Null => strip_dict_and_ree(first),
+            | DataType::Null => first.clone(),
             other => {
                 return Err(unsupported_data_type_exec_err(
                     self.name(),
@@ -124,7 +124,7 @@ impl ScalarUDFImpl for UnixTimestamp {
         if let Some(format) = arg_types.get(1) {
             match unwrap_dictionary_and_ree(format) {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-                    coerced.push(strip_dict_and_ree(format));
+                    coerced.push(format.clone());
                 }
                 DataType::Null => coerced.push(DataType::Utf8),
                 other => {
@@ -153,7 +153,8 @@ impl ScalarUDFImpl for UnixTimestamp {
                 unwrap_dictionary_and_ree(&arg1_dt),
                 DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
             ) {
-                let fmt_nullable = info.nullable(&fmt)?;
+                let fmt_nullable =
+                    info.nullable(&fmt)? || unpacked_values_nullable(&info.get_data_type(&fmt)?);
                 let pruned = UnixTimestamp::from_parts(
                     Arc::clone(&self.session_timezone),
                     self.ansi_mode,

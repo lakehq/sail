@@ -30,7 +30,7 @@ use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use crate::scalar::datetime::utils::common::{
     StrMemo, StringArgAccessor, finish_timestamp_array, resolve_optional_spark_tz, scalar_str_ref,
-    short_circuit_empty_or_null, strip_dict_and_ree, unpack_array_if_encoded, with_timestamp_array,
+    short_circuit_empty_or_null, unpack_array_if_encoded, with_timestamp_array,
     wrap_columnar_output,
 };
 
@@ -357,7 +357,7 @@ impl ScalarUDFImpl for DateTrunc {
         };
         let part_coerced = match unwrap_dictionary_and_ree(part_dt) {
             DataType::Null => DataType::Utf8,
-            dt if dt.is_string() => strip_dict_and_ree(part_dt),
+            dt if dt.is_string() => part_dt.clone(),
             _ => {
                 return plan_err!(
                     "The granularity argument of date_trunc must be a string, got {part_dt}"
@@ -365,12 +365,7 @@ impl ScalarUDFImpl for DateTrunc {
             }
         };
         let val_coerced = match unwrap_dictionary_and_ree(val_dt) {
-            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None) => {
-                strip_dict_and_ree(val_dt)
-            }
-            DataType::Timestamp(unit, Some(_)) => {
-                DataType::Timestamp(*unit, Some(Arc::from("UTC")))
-            }
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => val_dt.clone(),
             DataType::Null => DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
             dt if dt.is_string() => {
                 DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
