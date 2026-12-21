@@ -129,9 +129,9 @@ pub fn unpacked_values_nullable(data_type: &adt::DataType) -> bool {
     }
 }
 
-/// Widens any non-nullable `values` field on outer `RunEndEncoded` wrappers to `nullable = true`
-/// while preserving `run_ends` and `values` field names and metadata (such as
-/// `sail:time_precision`).
+/// Widens any non-nullable `values` field on outer `RunEndEncoded` (or `Dictionary`-wrapped
+/// `RunEndEncoded`) wrappers to `nullable = true` while preserving `run_ends` and `values` field
+/// names and metadata (such as `sail:time_precision`).
 pub fn widen_ree_values_nullable(data_type: &adt::DataType) -> adt::DataType {
     match data_type {
         adt::DataType::RunEndEncoded(run_ends, values) => {
@@ -151,12 +151,21 @@ pub fn widen_ree_values_nullable(data_type: &adt::DataType) -> adt::DataType {
                 )
             }
         }
+        adt::DataType::Dictionary(key, values) => {
+            let inner = widen_ree_values_nullable(values);
+            if &inner == values.as_ref() {
+                data_type.clone()
+            } else {
+                adt::DataType::Dictionary(key.clone(), Box::new(inner))
+            }
+        }
         other => other.clone(),
     }
 }
 
-/// Returns `true` when any outer `RunEndEncoded` wrapper carries non-default field names or
-/// field metadata that `arrow_cast`'s `RunArray::try_new` would strip if coerced via `Expr::Cast`.
+/// Returns `true` when any outer `RunEndEncoded` (or `Dictionary`-wrapped `RunEndEncoded`)
+/// wrapper carries non-default field names or field metadata that `arrow_cast`'s
+/// `RunArray::try_new` would strip if coerced via `Expr::Cast`.
 pub fn ree_has_non_default_field_attrs(data_type: &adt::DataType) -> bool {
     match data_type {
         adt::DataType::RunEndEncoded(run_ends, values) => {
@@ -166,6 +175,7 @@ pub fn ree_has_non_default_field_attrs(data_type: &adt::DataType) -> bool {
                 || !values.metadata().is_empty()
                 || ree_has_non_default_field_attrs(values.data_type())
         }
+        adt::DataType::Dictionary(_, values) => ree_has_non_default_field_attrs(values),
         _ => false,
     }
 }

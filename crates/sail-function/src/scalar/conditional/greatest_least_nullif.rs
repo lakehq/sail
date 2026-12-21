@@ -25,9 +25,7 @@ use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
 use sail_common_datafusion::array::transform::{
     can_relabel_zero_copy, equals_datatype_aligned, relabel_array,
 };
-use sail_common_datafusion::data_type::{
-    ree_has_non_default_field_attrs, unwrap_dictionary_and_ree, widen_ree_values_nullable,
-};
+use sail_common_datafusion::data_type::{unwrap_dictionary_and_ree, widen_ree_values_nullable};
 use sail_common_datafusion::metadata::{
     coerce_nested_type, coerced_type_field, field_with_type_metadata, widest_interval_metadata,
 };
@@ -99,6 +97,16 @@ fn cast_scalar_to_type(scalar: ScalarValue, target_type: &DataType) -> Result<Sc
         return Ok(ScalarValue::RunEndEncoded(
             Arc::clone(run_ends_field),
             Arc::clone(values_field),
+            Box::new(inner_casted),
+        ));
+    }
+    if let (ScalarValue::Dictionary(key_type, inner), DataType::Dictionary(target_key, target_val)) =
+        (&scalar, target_type)
+        && key_type == target_key
+    {
+        let inner_casted = cast_scalar_to_type((**inner).clone(), target_val)?;
+        return Ok(ScalarValue::Dictionary(
+            key_type.clone(),
             Box::new(inner_casted),
         ));
     }
@@ -537,10 +545,12 @@ impl ScalarUDFImpl for SparkNullIf {
         let lhs_dt = lhs.data_type();
         let rhs_dt = rhs.data_type();
         let return_dt = args.return_field.data_type().clone();
+        if args.number_rows == 0
+            && (matches!(lhs, ColumnarValue::Array(_)) || matches!(rhs, ColumnarValue::Array(_)))
+        {
+            return Ok(ColumnarValue::Array(new_empty_array(&return_dt)));
+        }
         if rhs_dt.is_null() || matches!(rhs, ColumnarValue::Scalar(s) if s.is_null()) {
-            if args.number_rows == 0 && matches!(rhs, ColumnarValue::Array(_)) {
-                return Ok(ColumnarValue::Array(new_empty_array(&return_dt)));
-            }
             let [lhs_field, _] = take_function_args(self.name(), &args.arg_fields)?;
             let lhs_field = Arc::clone(lhs_field);
             let [lhs, _] = take_function_args(self.name(), args.args)?;
@@ -552,7 +562,17 @@ impl ScalarUDFImpl for SparkNullIf {
             );
         }
         if lhs_dt == rhs_dt && lhs_dt == return_dt && !has_stacked_encoding(&lhs_dt) {
-            return self.delegate.invoke_with_args(args);
+            let [lhs_field, _] = take_function_args(self.name(), &args.arg_fields)?;
+            let lhs_field = Arc::clone(lhs_field);
+            let return_field = Arc::clone(&args.return_field);
+            let config_options = Arc::clone(&args.config_options);
+            let result = self.delegate.invoke_with_args(args)?;
+            return align_nullif_output(
+                result,
+                lhs_field.as_ref(),
+                return_field.as_ref(),
+                &config_options,
+            );
         }
         let (tz_id, _, _) = SparkSessionTimeZone::resolve(&args.config_options)?;
         let cmp_dt = comparison_coercion_with_session_timezone(&lhs_dt, &rhs_dt, Some(tz_id))
@@ -621,14 +641,10 @@ impl ScalarUDFImpl for SparkNullIf {
                 ColumnarValue::Scalar(lhs_cmp_s),
                 ColumnarValue::Array(rhs_cmp_arr),
             ) => {
-                if rhs_cmp_arr.is_empty() {
-                    ColumnarValue::Array(new_empty_array(&return_dt))
-                } else {
-                    let lhs_cmp_scalar = lhs_cmp_s.to_scalar()?;
-                    let eq_array = compare_with_eq(&lhs_cmp_scalar, &rhs_cmp_arr, is_nested)?;
-                    let lhs_arr = lhs_s.to_array_of_size(rhs_cmp_arr.len())?;
-                    ColumnarValue::Array(nullif(lhs_arr.as_ref(), &eq_array)?)
-                }
+                let lhs_cmp_scalar = lhs_cmp_s.to_scalar()?;
+                let eq_array = compare_with_eq(&lhs_cmp_scalar, &rhs_cmp_arr, is_nested)?;
+                let lhs_arr = lhs_s.to_array_of_size(rhs_cmp_arr.len())?;
+                ColumnarValue::Array(nullif(lhs_arr.as_ref(), &eq_array)?)
             }
             (
                 ColumnarValue::Scalar(lhs_s),
@@ -668,27 +684,23 @@ impl ScalarUDFImpl for SparkNullIf {
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         let [lhs, rhs] = take_function_args(self.name(), arg_types)?;
+        if unwrap_dictionary_and_ree(lhs).is_null() && unwrap_dictionary_and_ree(rhs).is_null() {
+            return Ok(vec![DataType::Utf8View, DataType::Utf8View]);
+        }
+        if lhs == rhs {
+            return Ok(vec![lhs.clone(), rhs.clone()]);
+        }
         if (contains_time_type(lhs)
             || contains_time_type(rhs)
             || contains_struct_type(lhs)
             || contains_struct_type(rhs))
             && let Some(common) = comparison_coercion(lhs, rhs)
         {
-            let lhs_coerced = widen_ree_for_coercion(lhs);
             if rhs.is_null() || equals_datatype_aligned(rhs, &common) {
-                let rhs_coerced = if rhs == lhs {
-                    lhs_coerced.clone()
-                } else {
-                    rhs.clone()
-                };
-                return Ok(vec![lhs_coerced, rhs_coerced]);
+                return Ok(vec![lhs.clone(), rhs.clone()]);
             }
             let common = coerce_nested_type(common, &[lhs, rhs])?;
-            let common = widen_ree_for_coercion(&common);
-            return Ok(vec![lhs_coerced, common]);
-        }
-        if lhs.is_null() && rhs.is_null() {
-            return Ok(vec![DataType::Utf8View, DataType::Utf8View]);
+            return Ok(vec![lhs.clone(), common]);
         }
         let Some(common) = comparison_coercion(lhs, rhs) else {
             return plan_err!(
@@ -697,7 +709,6 @@ impl ScalarUDFImpl for SparkNullIf {
             );
         };
         let common = coerce_nested_type(common, &[lhs, rhs])?;
-        let common = widen_ree_for_coercion(&common);
         Ok(vec![common.clone(), common])
     }
 
@@ -723,17 +734,6 @@ fn has_stacked_encoding(dt: &DataType) -> bool {
     )
 }
 
-/// Widens outer `RunEndEncoded` `values` nullability during type coercion when `arrow_cast`
-/// can produce the widened type verbatim (avoiding a `CastExpr` whose `RunArray::try_new` would
-/// strip `values`-field metadata such as `sail:time_precision` under CSE).
-fn widen_ree_for_coercion(dt: &DataType) -> DataType {
-    if ree_has_non_default_field_attrs(dt) && !contains_struct_type(dt) {
-        dt.clone()
-    } else {
-        widen_ree_values_nullable(dt)
-    }
-}
-
 fn widen_ree_columnar(value: ColumnarValue) -> Result<ColumnarValue> {
     let dt = value.data_type();
     let widened = widen_ree_values_nullable(&dt);
@@ -757,7 +757,9 @@ fn align_nullif_output(
         return Ok(value);
     }
     if let ColumnarValue::Array(arr) = &value
-        && &widen_ree_values_nullable(arr.data_type()) == return_dt
+        && (&widen_ree_values_nullable(arr.data_type()) == return_dt
+            || (equals_datatype_aligned(arr.data_type(), return_dt)
+                && can_relabel_zero_copy(arr.data_type(), return_dt)))
     {
         return Ok(ColumnarValue::Array(relabel_array(arr, return_dt)?));
     }

@@ -1017,7 +1017,7 @@ pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<D
 /// without coercing strings with numeric or temporal types.
 pub fn tightest_common_type(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     if crate::array::transform::equals_datatype_aligned(lhs_type, rhs_type) {
-        return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
+        return coerced_aligned_type(lhs_type, rhs_type);
     }
     binary_numeric_coercion(lhs_type, rhs_type)
         .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, tightest_common_type))
@@ -1116,7 +1116,7 @@ where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
     if crate::array::transform::equals_datatype_aligned(lhs_type, rhs_type) {
-        return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
+        return coerced_aligned_type(lhs_type, rhs_type);
     }
     binary_numeric_coercion(lhs_type, rhs_type)
         .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, coerce_fn))
@@ -1143,6 +1143,37 @@ fn overlay_coerced_field_time_precision(base: Field, lhs: &Field, rhs: &Field) -
         Ok(coerced) => crate::metadata::overlay_type_metadata(&base, &coerced),
         Err(_) => base,
     }
+}
+
+/// Resolve the common type for two physically aligned inputs, avoiding non-nullable
+/// `RunEndEncoded` `values` targets (which `arrow_cast`/`arrow_select` kernels always emit as
+/// nullable via `RunArray::try_new`) and mismatched custom `RunEndEncoded` field attributes.
+fn coerced_aligned_type(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    let target = if !matches!(
+        crate::data_type::unwrap_dictionary_and_ree(lhs_type),
+        DataType::Union(_, _)
+    ) {
+        let widened = crate::data_type::widen_ree_values_nullable(lhs_type);
+        if &widened != lhs_type {
+            if !crate::data_type::ree_has_non_default_field_attrs(lhs_type)
+                && !crate::data_type::ree_has_non_default_field_attrs(rhs_type)
+            {
+                widened
+            } else {
+                crate::data_type::unwrap_dictionary_and_ree(lhs_type).clone()
+            }
+        } else if lhs_type != rhs_type
+            && (crate::data_type::ree_has_non_default_field_attrs(lhs_type)
+                || crate::data_type::ree_has_non_default_field_attrs(rhs_type))
+        {
+            crate::data_type::unwrap_dictionary_and_ree(lhs_type).clone()
+        } else {
+            lhs_type.clone()
+        }
+    } else {
+        lhs_type.clone()
+    };
+    coerced_nested_type(target, lhs_type, rhs_type)
 }
 
 /// Retain physical coercion while resolving nested logical identity from both inputs.
@@ -1208,7 +1239,7 @@ where
 {
     if crate::array::transform::equals_datatype_aligned(lhs_type, rhs_type) {
         // Physical equality does not imply agreement on nested logical types.
-        return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
+        return coerced_aligned_type(lhs_type, rhs_type);
     }
     binary_numeric_coercion(lhs_type, rhs_type)
         .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, coerce_fn))
@@ -1994,14 +2025,11 @@ where
         (RunEndEncoded(_, lhs_values_field), RunEndEncoded(_, rhs_values_field)) => {
             coerce_fn(lhs_values_field.data_type(), rhs_values_field.data_type())
         }
-        (ree @ RunEndEncoded(run_ends_field, values_field), other_type)
-        | (other_type, ree @ RunEndEncoded(run_ends_field, values_field))
+        (ree @ RunEndEncoded(_, values_field), other_type)
+        | (other_type, ree @ RunEndEncoded(_, values_field))
             if preserve_ree
-                && run_ends_field.name() == Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME
-                && run_ends_field.metadata().is_empty()
-                && values_field.name() == Field::REE_VALUES_FIELD_DEFAULT_NAME
+                && !crate::data_type::ree_has_non_default_field_attrs(ree)
                 && values_field.is_nullable()
-                && values_field.metadata().is_empty()
                 && values_field.data_type() == other_type =>
         {
             Some(ree.clone())

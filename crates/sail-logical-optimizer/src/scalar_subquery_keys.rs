@@ -29,7 +29,7 @@ use crate::float_decimal_keys::restore_cast_keys;
 
 mod projection;
 
-/// Normalize grouping keys for native correlated scalar aggregates.
+/// Normalize grouping keys for native correlated scalar aggregates and lateral join subqueries.
 #[derive(Debug)]
 pub struct NormalizeScalarSubqueryKeys;
 
@@ -668,16 +668,44 @@ fn lift_keys(
     if !has_cast && regrouped.is_empty() && !windowed_correlation {
         return Ok(Transformed::no(plan.clone()));
     }
+    let mut group_replace_cols = HashSet::new();
     if matches!(kind, SubqueryKind::Scalar) {
-        for aggregate in keyed {
-            let correlated = collect_subquery_cols(&correlations, aggregate.input.schema())?;
-            if aggregate
-                .group_expr
-                .iter()
-                .flat_map(Expr::column_refs)
-                .any(|column| !correlated.contains(column))
-            {
-                return Ok(Transformed::no(plan.clone()));
+        for entry in keyed {
+            let correlated = collect_subquery_cols(&correlations, entry.aggregate.input.schema())?;
+            if has_grouping_set(&entry.aggregate.group_expr) {
+                if entry
+                    .aggregate
+                    .group_expr
+                    .iter()
+                    .flat_map(Expr::column_refs)
+                    .any(|column| !correlated.contains(column))
+                {
+                    return Ok(Transformed::no(plan.clone()));
+                }
+                continue;
+            }
+            for group_expr in &entry.aggregate.group_expr {
+                if group_expr
+                    .column_refs()
+                    .iter()
+                    .all(|column| correlated.contains(*column))
+                {
+                    continue;
+                }
+                if let Expr::Column(column) = group_expr
+                    && entry.lifted_encoded_cols.contains(column)
+                    && !entry.above.iter().try_fold(false, |used, node| {
+                        Ok::<_, datafusion_common::DataFusionError>(
+                            used || expressions_exist(node, |expr| {
+                                expr.column_refs().contains(column)
+                            })?,
+                        )
+                    })?
+                {
+                    group_replace_cols.insert(column.clone());
+                } else {
+                    return Ok(Transformed::no(plan.clone()));
+                }
             }
         }
     }
@@ -687,6 +715,8 @@ fn lift_keys(
         reserved,
         pinned: &pinned,
         domains: &domains,
+        group_replace_cols: &group_replace_cols,
+        lifted_group_keys: HashMap::new(),
         hidden: HashSet::new(),
         reads_grouping_id,
         grouping_ids_fit: true,
@@ -965,6 +995,49 @@ pub(super) fn normalize_user_window_keys(plan: LogicalPlan) -> Result<Transforme
     visit(plan, false).map(|(result, _)| result)
 }
 
+/// Returns whether `cast` over `column` is an injective lossless encoded-column unpack (plus an
+/// optional injective cast on the unwrapped type), so grouping by the lifted key preserves the
+/// exact grouping equivalence classes of grouping by `column`.
+fn is_injective_encoded_unpack_key(
+    cast: Option<&KeyCast>,
+    column: &Column,
+    schema: &DFSchema,
+) -> bool {
+    let Some(cast) = cast else {
+        return false;
+    };
+    let Ok((_, src_field)) = schema.qualified_field_from_column(column) else {
+        return false;
+    };
+    let src_dt = src_field.data_type();
+    if !matches!(
+        src_dt,
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+    ) {
+        return false;
+    }
+    let unwrapped = unwrap_dictionary_and_ree(src_dt);
+    match cast {
+        KeyCast::TryCast(target_field) => {
+            unwrapped.is_null() || unwrapped == target_field.data_type()
+        }
+        KeyCast::CastAfterTryCast {
+            unpack_field,
+            cast_field,
+        } => {
+            (unwrapped.is_null() || unwrapped == unpack_field.data_type())
+                && injective_cast(unpack_field.data_type(), cast_field.data_type())
+        }
+        KeyCast::Cast(_) | KeyCast::Udf { .. } => false,
+    }
+}
+
+struct KeyedAggregate<'a> {
+    aggregate: &'a Aggregate,
+    above: Vec<&'a LogicalPlan>,
+    lifted_encoded_cols: HashSet<Column>,
+}
+
 /// Collect the correlations that stay in their filters after cast equalities are
 /// lifted, and the outermost aggregate above each lifted equality. Return false
 /// if native pull-up could not carry a lifted key to the subquery's output.
@@ -973,7 +1046,7 @@ fn lifted_scope<'a>(
     ancestors: &mut Vec<&'a LogicalPlan>,
     pinned: &HashSet<String>,
     correlations: &mut Vec<Expr>,
-    keyed: &mut Vec<&'a Aggregate>,
+    keyed: &mut Vec<KeyedAggregate<'a>>,
     domains: &BTreeSet<Column>,
     window_only: bool,
 ) -> bool {
@@ -1031,10 +1104,56 @@ fn lifted_scope<'a>(
                         _ => false,
                     })
                 });
-                keyed.extend(ancestors.iter().find_map(|node| match *node {
-                    LogicalPlan::Aggregate(aggregate) => Some(aggregate),
-                    _ => None,
-                }));
+                if let Some((outermost_idx, aggregate)) =
+                    ancestors
+                        .iter()
+                        .enumerate()
+                        .find_map(|(idx, node)| match *node {
+                            LogicalPlan::Aggregate(aggregate) => Some((idx, aggregate)),
+                            _ => None,
+                        })
+                {
+                    let entry = if let Some(existing) = keyed
+                        .iter_mut()
+                        .find(|entry| std::ptr::eq(entry.aggregate, aggregate))
+                    {
+                        existing
+                    } else {
+                        let above = ancestors
+                            .get(..outermost_idx)
+                            .map(<[_]>::to_vec)
+                            .unwrap_or_default();
+                        keyed.push(KeyedAggregate {
+                            aggregate,
+                            above,
+                            lifted_encoded_cols: HashSet::new(),
+                        });
+                        // Just pushed above; `last_mut` is guaranteed to return `Some`.
+                        match keyed.last_mut() {
+                            Some(entry) => entry,
+                            None => return false,
+                        }
+                    };
+                    if nearest == outermost_idx {
+                        let between = ancestors.get(nearest + 1..).unwrap_or_default();
+                        for (cast, col, _) in &lifted {
+                            if is_injective_encoded_unpack_key(
+                                cast.as_ref(),
+                                col,
+                                filter.input.schema(),
+                            ) {
+                                let mut mapped = (*col).clone();
+                                for node in between.iter().rev() {
+                                    if let LogicalPlan::SubqueryAlias(alias) = node {
+                                        mapped =
+                                            Column::new(Some(alias.alias.clone()), mapped.name);
+                                    }
+                                }
+                                entry.lifted_encoded_cols.insert(mapped);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1073,6 +1192,12 @@ struct Lift<'a> {
     reserved: &'a mut BTreeSet<String>,
     pinned: &'a HashSet<String>,
     domains: &'a BTreeSet<Column>,
+    /// Grouping columns on the outermost scalar aggregate that can be rewritten to their lifted
+    /// injective encoded-unpack correlation keys.
+    group_replace_cols: &'a HashSet<Column>,
+    /// Mapping populated by `materialize` from original column to lifted key column for
+    /// `group_replace_cols`.
+    lifted_group_keys: HashMap<Column, Column>,
     /// Names of the keys computed for lifted cast equalities.
     hidden: HashSet<String>,
     /// Whether GROUPING or GROUPING_ID reads a grouping ID in the subquery.
@@ -1236,6 +1361,19 @@ impl Lift<'_> {
                 if !pending.is_empty() {
                     aggregate.input =
                         self.materialize(aggregate.input, &mut pending, &mut keys, false)?;
+                    let replacements = std::mem::take(&mut self.lifted_group_keys);
+                    if !aggregated
+                        && !replacements.is_empty()
+                        && !has_grouping_set(&aggregate.group_expr)
+                    {
+                        for group_expr in &mut aggregate.group_expr {
+                            if let Expr::Column(column) = group_expr
+                                && let Some(lifted) = replacements.get(column)
+                            {
+                                *column = lifted.clone();
+                            }
+                        }
+                    }
                     changed = true;
                 }
                 if has_grouping_set(&aggregate.group_expr) {
@@ -1353,6 +1491,10 @@ impl Lift<'_> {
         } in pending.drain(..)
         {
             let has_cast = cast.is_some();
+            let replace_group_col = (!windowed
+                && self.group_replace_cols.contains(&column)
+                && is_injective_encoded_unpack_key(cast.as_ref(), &column, input.schema()))
+            .then(|| column.clone());
             let data_type = match &cast {
                 Some(cast) => cast.field().data_type().clone(),
                 None => input
@@ -1437,6 +1579,11 @@ impl Lift<'_> {
                 self.hidden.insert(column.name.clone());
                 column
             };
+            if let Some(orig) = replace_group_col {
+                self.lifted_group_keys
+                    .entry(orig)
+                    .or_insert_with(|| column.clone());
+            }
             // Keep bare keys as columns so native EXISTS decorrelation can preserve
             // empty aggregates. Only cast keys need protection from filter pushdown.
             let compared = if has_cast {
@@ -1663,11 +1810,14 @@ mod tests {
                     let mut reserved = BTreeSet::new();
                     let pinned = HashSet::new();
                     let domains = BTreeSet::new();
+                    let group_replace_cols = HashSet::new();
                     let mut lift = Lift {
                         aliases: &aliases,
                         reserved: &mut reserved,
                         pinned: &pinned,
                         domains: &domains,
+                        group_replace_cols: &group_replace_cols,
+                        lifted_group_keys: HashMap::new(),
                         hidden: HashSet::new(),
                         reads_grouping_id: false,
                         grouping_ids_fit: true,

@@ -109,31 +109,24 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (_, left_field) = left.to_field(schema)?;
     let left_type = left_field.data_type().clone();
     // The CASE lowering below evaluates the first argument twice, so a volatile first argument
-    // delegates to `SparkNullIf` (which preserves the first argument's `TIME` type/precision while
-    // delegating non-`TIME` inputs to DataFusion's `NullIfFunc`). Struct comparison alignment
-    // (swapped, disjoint, and duplicate field names) is applied uniformly to both paths by
-    // `coerce_comparison_predicate`.
+    // delegates to `SparkNullIf` (which handles mismatched types, structs, stacked encodings, and
+    // zero-copy `RunEndEncoded` widening across all types, while delegating identical unstacked
+    // inputs to DataFusion's `NullIfFunc`). Non-default `RunEndEncoded` field attributes (custom
+    // names or metadata such as `sail:time_precision` on `values`) also delegate to `SparkNullIf`
+    // because `ScalarValue::try_from` / `CastExpr` cannot preserve them. Struct comparison
+    // alignment (swapped, disjoint, and duplicate field names) is applied uniformly to both paths
+    // by `coerce_comparison_predicate`.
     if left.is_volatile() {
         return Ok(ScalarUDF::from(SparkNullIf::new()).call(vec![left, right]));
     }
     let right_type = right.get_type(schema)?;
-    if right_type == left_type || right_type.is_null() {
-        return Ok(ScalarUDF::from(SparkNullIf::new()).call(vec![left, right]));
-    }
-    let null_type = widen_ree_values_nullable(&left_type);
-    // When widening non-nullable `values` on a `RunEndEncoded` `TIME` column whose inner
-    // `values`/`run_ends` field carries custom attributes (e.g. `sail:time_precision` on
-    // `values`), delegate to `SparkNullIf` (which relabels zero-copy without `CastExpr`'s
-    // `RunArray::try_new` stripping `values`-field metadata).
-    if null_type != left_type
-        && ree_has_non_default_field_attrs(&left_type)
-        && matches!(
-            unwrap_dictionary_and_ree(&left_type),
-            DataType::Time32(_) | DataType::Time64(_)
-        )
+    if right_type == left_type
+        || right_type.is_null()
+        || ree_has_non_default_field_attrs(&left_type)
     {
         return Ok(ScalarUDF::from(SparkNullIf::new()).call(vec![left, right]));
     }
+    let null_type = widen_ree_values_nullable(&left_type);
     let left_type_meta = type_metadata(&FieldMetadata::from(left_field.metadata().clone()));
     let null_metadata = (!left_type_meta.is_empty()).then_some(left_type_meta);
     Ok(when(

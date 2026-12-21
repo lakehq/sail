@@ -10,7 +10,7 @@ use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit}
 use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use sail_common::spec;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::data_type::{unwrap_dictionary_and_ree, widen_ree_values_nullable};
 use sail_common_datafusion::metadata::{
     SAIL_TIME_PRECISION_METADATA_KEY, coerce_nested_type, coerced_type_field,
     field_spark_interval_metadata_raw,
@@ -389,9 +389,12 @@ pub(super) fn coerce_comparison_predicate(
                     .coerce_types(&[aligned_left_type, aligned_right_type])
                     && let Some(coerced_lhs) = coerced.into_iter().next()
                 {
-                    build_rename_target_type(&coerced_lhs, &orig_left_type)
+                    build_rename_target_type(
+                        &widen_ree_values_nullable(&coerced_lhs),
+                        &orig_left_type,
+                    )
                 } else {
-                    orig_left_type
+                    widen_ree_values_nullable(&orig_left_type)
                 };
                 Some(target)
             } else {
