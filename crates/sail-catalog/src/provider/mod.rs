@@ -10,7 +10,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 pub use namespace::*;
 pub use options::*;
 pub use runtime::*;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogResult};
@@ -372,6 +372,21 @@ pub trait CatalogProvider: Send + Sync {
         Err(CatalogError::UnsupportedCapability(
             "Delta ratified commits".to_string(),
         ))
+    }
+
+    /// Synchronizes post-commit Delta metadata for a non-catalog-managed (for example, external)
+    /// Delta table after the Delta transaction log has been committed on storage.
+    ///
+    /// Returns `Ok(true)` when the provider handled synchronization (including when the catalog
+    /// intentionally leaves the Delta transaction log as the sole metadata authority), or
+    /// `Ok(false)` when callers should fall back to `alter_table` / `alter_table_with_schema`.
+    async fn sync_delta_table_metadata(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        Ok(false)
     }
 
     /// Gets the status of a table in the catalog.

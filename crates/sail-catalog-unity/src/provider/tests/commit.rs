@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use sail_catalog::error::CatalogError;
+use std::collections::BTreeMap;
+
+use sail_catalog::error::{CatalogError, CatalogObject};
 use sail_catalog::lakehouse::DeltaCommitOutcome;
-use sail_catalog::provider::{CatalogProvider, Namespace};
+use sail_catalog::provider::{AlterTableOptions, CatalogProvider, Namespace};
+use sail_common_datafusion::catalog::delta::{
+    DeltaCatalogMetadataSync, DeltaCommitActions, DeltaDomainMetadataInfo, DeltaMetadataInfo,
+    DeltaProtocolInfo,
+};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -172,5 +178,605 @@ async fn test_legacy_commit_rejects_non_integer_row_tracking_high_water_mark() {
     assert!(
         matches!(&error, CatalogError::InvalidArgument(message) if message.contains("delta.rowTracking")),
         "{error}"
+    );
+}
+
+fn sample_external_metadata_sync(is_external: bool) -> DeltaCatalogMetadataSync {
+    let base_schema = serde_json::json!({
+        "type": "struct",
+        "fields": [
+            {"name": "id", "type": "integer", "nullable": false, "metadata": {}}
+        ]
+    })
+    .to_string();
+    let new_schema = serde_json::json!({
+        "type": "struct",
+        "fields": [
+            {"name": "id", "type": "long", "nullable": false, "metadata": {"comment": "pk"}},
+            {"name": "extra", "type": "string", "nullable": true, "metadata": {}}
+        ]
+    })
+    .to_string();
+    DeltaCatalogMetadataSync {
+        table_id: Some("00000000-0000-0000-0000-000000000123".to_string()),
+        is_external,
+        version: 4,
+        timestamp: 1_700_000_004_000,
+        delta_log: DeltaCommitActions {
+            base_metadata: Some(DeltaMetadataInfo {
+                schema_string: base_schema,
+                partition_columns: vec![],
+                configuration: BTreeMap::from([("old.key".to_string(), "old".to_string())]),
+                description: Some("before".to_string()),
+            }),
+            metadata: Some(DeltaMetadataInfo {
+                schema_string: new_schema,
+                partition_columns: vec![],
+                configuration: BTreeMap::from([("new.key".to_string(), "new".to_string())]),
+                description: Some("after".to_string()),
+            }),
+            base_protocol: Some(DeltaProtocolInfo {
+                min_reader_version: 1,
+                min_writer_version: 2,
+                reader_features: None,
+                writer_features: None,
+            }),
+            protocol: Some(DeltaProtocolInfo {
+                min_reader_version: 3,
+                min_writer_version: 7,
+                reader_features: Some(vec!["typeWidening".to_string()]),
+                writer_features: Some(vec![
+                    "typeWidening".to_string(),
+                    "domainMetadata".to_string(),
+                    "clustering".to_string(),
+                ]),
+            }),
+            domain_metadata: vec![DeltaDomainMetadataInfo {
+                domain: "delta.clustering".to_string(),
+                configuration: r#"{"clusteringColumns":[["id"]]}"#.to_string(),
+                removed: false,
+            }],
+            base_domain_metadata: vec![],
+        },
+    }
+}
+
+#[tokio::test]
+async fn test_external_delta_sync_v1_sends_metadata_protocol_domain_and_snapshot_version() {
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    Mock::given(method("POST"))
+        .and(path(DELTA_TABLE_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let handled = provider
+        .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))
+        .await
+        .unwrap();
+    assert!(handled);
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let body: serde_json::Value = requests[1].body_json().unwrap();
+    assert_eq!(
+        body["requirements"],
+        serde_json::json!([{
+            "type": "assert-table-uuid",
+            "uuid": "00000000-0000-0000-0000-000000000123"
+        }])
+    );
+    let actions: Vec<&str> = body["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            "set-columns",
+            "set-table-comment",
+            "set-properties",
+            "remove-properties",
+            "set-protocol",
+            "set-domain-metadata",
+            "update-metadata-snapshot-version",
+        ]
+    );
+    let snap = body["updates"].as_array().unwrap().last().unwrap();
+    assert_eq!(snap["last-commit-version"], 4);
+    assert_eq!(snap["last-commit-timestamp-ms"], 1_700_000_004_000_i64);
+}
+
+#[tokio::test]
+async fn test_external_delta_sync_non_external_omits_snapshot_version() {
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    Mock::given(method("POST"))
+        .and(path(DELTA_TABLE_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let handled = provider
+        .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(false))
+        .await
+        .unwrap();
+    assert!(handled);
+
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = requests[1].body_json().unwrap();
+    let actions: Vec<&str> = body["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["action"].as_str().unwrap())
+        .collect();
+    assert!(!actions.contains(&"update-metadata-snapshot-version"));
+}
+
+#[tokio::test]
+async fn test_external_delta_sync_noop_metadata_skips_update_request() {
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let unchanged = DeltaMetadataInfo {
+        schema_string: serde_json::json!({
+            "type": "struct",
+            "fields": [{"name": "id", "type": "integer", "nullable": false, "metadata": {}}]
+        })
+        .to_string(),
+        partition_columns: vec![],
+        configuration: BTreeMap::new(),
+        description: None,
+    };
+    let sync = DeltaCatalogMetadataSync {
+        table_id: Some("00000000-0000-0000-0000-000000000123".to_string()),
+        is_external: true,
+        version: 2,
+        timestamp: 1_700_000_002_000,
+        delta_log: DeltaCommitActions {
+            base_metadata: Some(unchanged.clone()),
+            metadata: Some(unchanged),
+            ..Default::default()
+        },
+    };
+    assert!(
+        provider
+            .sync_delta_table_metadata(&database, "events", sync)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        received_targets(&server).await,
+        vec!["GET /delta/v1/config?catalog=main&protocol-versions=1.0"]
+    );
+}
+
+#[tokio::test]
+async fn test_external_delta_sync_preview_skips_http_updates() {
+    let server = MockServer::start().await;
+    let provider = mock_provider(&server, "main").with_legacy_delta_api();
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    assert!(
+        provider
+            .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))
+            .await
+            .unwrap()
+    );
+    assert!(received_targets(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_external_delta_sync_missing_table_id_handling() {
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+
+    // Preview / legacy catalog returns Ok(true) without requiring table_id.
+    {
+        let server = MockServer::start().await;
+        let provider = mock_provider(&server, "main").with_legacy_delta_api();
+        for missing_id in [None, Some(String::new())] {
+            let mut sync = sample_external_metadata_sync(true);
+            sync.table_id = missing_id;
+            assert!(
+                provider
+                    .sync_delta_table_metadata(&database, "events", sync)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(received_targets(&server).await.is_empty());
+    }
+
+    // Latched managed-only catalog returns Ok(true) without requiring table_id or sending HTTP.
+    {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_TABLE_PATH))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "type": "InvalidParameterValueException",
+                    "message": "At least one of 'add-commit' or 'set-latest-backfilled-version' is required."
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = mock_provider(&server, "main");
+        assert!(
+            provider
+                .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))
+                .await
+                .unwrap()
+        );
+        let mut missing = sample_external_metadata_sync(true);
+        missing.table_id = None;
+        assert!(
+            provider
+                .sync_delta_table_metadata(&database, "events", missing)
+                .await
+                .unwrap()
+        );
+        server.verify().await;
+    }
+
+    // Active /delta/v1 server requires non-empty table_id when building AssertTableUuid updates.
+    {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        let provider = mock_provider(&server, "main");
+        for missing_id in [None, Some(String::new())] {
+            let mut sync = sample_external_metadata_sync(true);
+            sync.table_id = missing_id;
+            let err = provider
+                .sync_delta_table_metadata(&database, "events", sync)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CatalogError::InvalidArgument(msg) if msg.contains("has no table ID")),
+                "{err}"
+            );
+        }
+        // No-op metadata diff on active /delta/v1 does not need table_id or a POST.
+        let noop = DeltaCatalogMetadataSync {
+            table_id: None,
+            is_external: true,
+            version: 2,
+            timestamp: 1_700_000_002_000,
+            delta_log: DeltaCommitActions::default(),
+        };
+        assert!(
+            provider
+                .sync_delta_table_metadata(&database, "events", noop)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            received_targets(&server).await,
+            vec!["GET /delta/v1/config?catalog=main&protocol-versions=1.0"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_non_catalog_managed_table_sync_falls_back_on_managed_only_v1() {
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    Mock::given(method("POST"))
+        .and(path(DELTA_TABLE_PATH))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error": {
+                "code": 400,
+                "type": "InvalidParameterValueException",
+                "message": "At least one of 'add-commit' or 'set-latest-backfilled-version' is required."
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    // Classic non-catalog-managed MANAGED table (is_external = false) falls back cleanly and latches.
+    assert!(
+        provider
+            .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(false))
+            .await
+            .unwrap()
+    );
+    assert!(
+        provider
+            .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(false))
+            .await
+            .unwrap()
+    );
+    assert!(
+        provider
+            .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))
+            .await
+            .unwrap()
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_external_delta_sync_managed_only_v1_falls_back_and_caches_per_catalog() {
+    let cases = [
+        (
+            400,
+            serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "type": "UnsupportedTableFormatException",
+                    "message": "Table is EXTERNAL DELTA; this endpoint (/delta/v1) supports only Managed Delta tables."
+                }
+            }),
+        ),
+        (
+            400,
+            serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "type": "InvalidParameterValueException",
+                    "message": "At least one of 'add-commit' or 'set-latest-backfilled-version' is required for table main.default.events."
+                }
+            }),
+        ),
+        (
+            400,
+            serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "type": "BadRequestException",
+                    "message": "Invalid request body: Could not resolve type id 'update-metadata-snapshot-version' as a subtype of DeltaTableUpdate"
+                }
+            }),
+        ),
+        (
+            403,
+            serde_json::json!({
+                "error": {
+                    "code": 403,
+                    "type": "PermissionDeniedException",
+                    "message": "A table's Delta metadata can only be changed from a cluster or warehouse"
+                }
+            }),
+        ),
+        (
+            501,
+            serde_json::json!({
+                "error": {
+                    "code": 501,
+                    "type": "NotImplementedException",
+                    "message": "External table updates are not implemented"
+                }
+            }),
+        ),
+    ];
+
+    for (status, body) in cases {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_TABLE_PATH))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = mock_provider(&server, "main");
+        let database = Namespace::try_from(vec!["default"]).unwrap();
+        // First call probes, observes managed-only / unsupported external response, returns Ok(true).
+        assert!(
+            provider
+                .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))
+                .await
+                .unwrap()
+        );
+        // Second call uses the latched per-catalog flag and does not send another doomed POST.
+        assert!(
+            provider
+                .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))
+                .await
+                .unwrap()
+        );
+        server.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn test_external_delta_sync_surfaces_genuine_catalog_errors() {
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+
+    // 403 normal permission denied must surface Forbidden (not silently treated as unsupported).
+    {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_TABLE_PATH))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 403,
+                    "type": "PermissionDeniedException",
+                    "message": "User lacks MODIFY permission on table main.default.events"
+                }
+            })))
+            .mount(&server)
+            .await;
+        let provider = mock_provider(&server, "main");
+        let err = provider
+            .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CatalogError::Forbidden(msg) if msg.contains("Delta log commit succeeded")),
+            "{err}"
+        );
+    }
+
+    // 403 per-table permission denial mentioning UPDATE_DELTA_METADATA must surface Forbidden
+    // and must NOT latch external Delta sync off for the catalog.
+    {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_TABLE_PATH))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 403,
+                    "type": "PermissionDeniedException",
+                    "message": "Principal alice lacks UPDATE_DELTA_METADATA permission on table main.default.events"
+                }
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_TABLE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = mock_provider(&server, "main");
+        let err = provider
+            .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CatalogError::Forbidden(msg) if msg.contains("UPDATE_DELTA_METADATA")),
+            "{err}"
+        );
+        // Subsequent call must still hit /delta/v1 rather than being silently latched off.
+        assert!(
+            provider
+                .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))
+                .await
+                .unwrap()
+        );
+        server.verify().await;
+    }
+
+    // 404 NoSuchTableException must surface NotFound(Table).
+    {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_TABLE_PATH))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 404,
+                    "type": "NoSuchTableException",
+                    "message": "Table main.default.events not found"
+                }
+            })))
+            .mount(&server)
+            .await;
+        let provider = mock_provider(&server, "main");
+        let err = provider
+            .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::NotFound(CatalogObject::Table, _)),
+            "{err}"
+        );
+    }
+
+    // 409 UpdateRequirementConflictException must surface Conflict.
+    {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_TABLE_PATH))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 409,
+                    "type": "UpdateRequirementConflictException",
+                    "message": "assert-table-uuid failed"
+                }
+            })))
+            .mount(&server)
+            .await;
+        let provider = mock_provider(&server, "main");
+        let err = provider
+            .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::Conflict(_)), "{err}");
+    }
+
+    // 400 schema validation error (not managed-only) must surface InvalidArgument and not latch.
+    {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_TABLE_PATH))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "type": "InvalidParameterValueException",
+                    "message": "Only a single top-level column rename is supported per request"
+                }
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let provider = mock_provider(&server, "main");
+        for _ in 0..2 {
+            let err = provider
+                .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CatalogError::InvalidArgument(msg) if msg.contains("single top-level column rename")),
+                "{err}"
+            );
+        }
+        server.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn test_validate_and_alter_table_rejects_set_location_and_non_delta() {
+    let provider = UnityCatalogProvider::new("unity".to_string(), empty_options("main")).unwrap();
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+
+    let set_location = AlterTableOptions::SetLocation {
+        location: "s3://bucket/new".to_string(),
+    };
+    let err = provider.validate_alter_table(&set_location).unwrap_err();
+    assert!(
+        matches!(&err, CatalogError::NotSupported(msg) if msg.contains("SET LOCATION")),
+        "{err}"
+    );
+    let err = provider
+        .alter_table(&database, "t", set_location)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CatalogError::NotSupported(msg) if msg.contains("SET LOCATION")),
+        "{err}"
+    );
+
+    let set_props = AlterTableOptions::SetTableProperties {
+        properties: vec![("k".to_string(), "v".to_string())],
+    };
+    // Validation allows Delta tables to proceed; direct alter_table (used by non-Delta tables) rejects.
+    provider.validate_alter_table(&set_props).unwrap();
+    let err = provider
+        .alter_table(&database, "t", set_props)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CatalogError::NotSupported(msg) if msg.contains("non-Delta")),
+        "{err}"
     );
 }

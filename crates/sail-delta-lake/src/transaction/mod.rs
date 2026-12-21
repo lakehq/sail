@@ -3245,6 +3245,12 @@ pub(crate) fn should_create_checkpoint(version: i64, checkpoint_interval: i64) -
 
 /// A commit that successfully completed
 pub struct FinalizedCommit {
+    /// The committed Delta log version.
+    pub version: i64,
+
+    /// The commit timestamp in epoch milliseconds, when recorded on the commit's `CommitInfo`.
+    pub commit_timestamp: Option<i64>,
+
     /// The new table state after a commit, if available.
     ///
     /// `None` when the post-commit state could not be loaded (e.g. transient I/O
@@ -3494,7 +3500,13 @@ impl std::future::IntoFuture for PostCommit {
             }
 
             let created_commit = created_commit_from_actions(this.version, &this.data.actions)?;
+            let commit_timestamp = this.data.actions.iter().find_map(|action| match action {
+                CommitAction::CommitInfo(info) => info.in_commit_timestamp.or(info.timestamp),
+                _ => None,
+            });
             Ok(FinalizedCommit {
+                version: this.version,
+                commit_timestamp,
                 snapshot: state,
                 created_commit,
                 metrics: Metrics {

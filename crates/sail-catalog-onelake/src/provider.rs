@@ -25,7 +25,7 @@ use sail_catalog_iceberg::{
 };
 use sail_catalog_unity::{UnityCatalogOptions, UnityCatalogProvider};
 use sail_common::utils::http::SAIL_USER_AGENT;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 use tokio::sync::OnceCell;
 use url::Url;
@@ -503,6 +503,17 @@ impl CatalogProvider for OneLakeCatalogProvider {
             .await
     }
 
+    async fn sync_delta_table_metadata(
+        &self,
+        database: &Namespace,
+        table: &str,
+        sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        self.inner
+            .sync_delta_table_metadata(database, table, sync)
+            .await
+    }
+
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
         let status = self.inner.get_table(database, table).await?;
         Ok(self.normalize_table_status(status))
@@ -532,6 +543,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner
             .rename_table(database, table, destination_database, destination_table)
             .await
+    }
+
+    fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
+        self.inner.validate_alter_table(options)
     }
 
     async fn alter_table(

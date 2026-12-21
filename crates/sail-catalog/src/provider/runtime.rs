@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use sail_common::runtime::HandleExt;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 use tokio::runtime::Handle;
 
@@ -456,6 +456,22 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.run_read("get_delta_ratified_commits", move |inner| async move {
             inner
                 .get_delta_ratified_commits(&database, &table, request)
+                .await
+        })
+        .await
+    }
+
+    async fn sync_delta_table_metadata(
+        &self,
+        database: &Namespace,
+        table: &str,
+        sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_write("sync_delta_table_metadata", move |inner| async move {
+            inner
+                .sync_delta_table_metadata(&database, &table, sync)
                 .await
         })
         .await

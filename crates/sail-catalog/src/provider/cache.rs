@@ -8,7 +8,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use moka::future::Cache;
 use moka::policy::EvictionPolicy;
 use sail_common::config::CatalogCacheConfig;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogResult};
@@ -572,6 +572,22 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             .await
     }
 
+    async fn sync_delta_table_metadata(
+        &self,
+        database: &Namespace,
+        table: &str,
+        sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        let result = self
+            .inner
+            .sync_delta_table_metadata(database, table, sync)
+            .await;
+        if let Some(cache) = &self.table_cache {
+            cache.invalidate(database).await;
+        }
+        result
+    }
+
     fn tracks_file_partitions(&self) -> bool {
         self.inner.tracks_file_partitions()
     }
@@ -786,6 +802,7 @@ mod tests {
         scan_calls: AtomicUsize,
         commit_calls: AtomicUsize,
         delta_commit_calls: AtomicUsize,
+        delta_metadata_sync_calls: AtomicUsize,
         last_commit_format: Mutex<Option<String>>,
         create_with_creds_error: Mutex<Option<CatalogError>>,
         vended_credentials: bool,
@@ -801,6 +818,7 @@ mod tests {
                 scan_calls: AtomicUsize::new(0),
                 commit_calls: AtomicUsize::new(0),
                 delta_commit_calls: AtomicUsize::new(0),
+                delta_metadata_sync_calls: AtomicUsize::new(0),
                 last_commit_format: Mutex::new(None),
                 create_with_creds_error: Mutex::new(None),
                 vended_credentials: false,
@@ -973,6 +991,17 @@ mod tests {
                 latest_table_version: request.start_version,
                 commits: vec![],
             })
+        }
+
+        async fn sync_delta_table_metadata(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _sync: DeltaCatalogMetadataSync,
+        ) -> CatalogResult<bool> {
+            self.delta_metadata_sync_calls
+                .fetch_add(1, Ordering::SeqCst);
+            Ok(true)
         }
 
         async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
@@ -1481,5 +1510,33 @@ mod tests {
             .unwrap();
         let _ = provider.list_tables(&ns).await.unwrap();
         assert_eq!(mock.table_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_sync_delta_table_metadata_invalidates_table_cache() {
+        let mock = mock_provider();
+        let config = CatalogCacheConfig {
+            table_cache_type: sail_common::config::CacheType::Session,
+            table_cache_size: Some(10),
+            table_cache_ttl_secs: Some(60),
+            ..Default::default()
+        };
+        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        let ns = Namespace::try_from(vec!["db1"]).unwrap();
+
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+
+        let handled = provider
+            .sync_delta_table_metadata(&ns, "t1", DeltaCatalogMetadataSync::default())
+            .await
+            .unwrap();
+        assert!(handled);
+        assert_eq!(mock.delta_metadata_sync_calls.load(Ordering::SeqCst), 1);
+
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
     }
 }

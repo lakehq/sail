@@ -2,10 +2,17 @@
 
 use std::sync::Arc;
 
+use chrono::Utc;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
+use sail_catalog::manager::CatalogManager;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::catalog::delta::{
+    DeltaCatalogMetadataSync, DeltaCommitActions, DeltaDomainMetadataInfo,
+};
+use sail_common_datafusion::catalog::{
+    LakehouseAuthority, LakehouseExecutionContext, TableLifecycle,
+};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
@@ -480,7 +487,8 @@ pub(crate) async fn alter_clustering(
     .map_err(|e| DataFusionError::Plan(e.to_string()))?;
 
     if columns.is_empty() && !crate::clustering::is_liquid_clustered(&snapshot) {
-        return Ok(false);
+        // True no-op: no Delta commit or catalog fallback update is needed.
+        return Ok(true);
     }
 
     if !physical_cols.is_empty() {
@@ -1383,22 +1391,38 @@ where
     C: SessionExtensionAccessor + ?Sized,
 {
     crate::table::ensure_not_upgrading_to_catalog_managed(Some(snapshot.as_ref()), &actions)?;
-    let Some(lakehouse) = resolved_delta_catalog_context(lakehouse)
+    let Some(managed_lakehouse) = resolved_delta_catalog_context(lakehouse)
         .filter(|_| is_catalog_managed_commit(Some(snapshot.as_ref()), &actions))
     else {
-        return CommitBuilder::from(commit_properties)
+        let base_snapshot = Arc::clone(&snapshot);
+        let fallback_actions = delta_commit_actions_from_actions(&base_snapshot, &actions);
+        let has_metadata_change = actions
+            .iter()
+            .any(|action| matches!(action, CommitAction::Metadata(_)));
+        let has_protocol_change = actions
+            .iter()
+            .any(|action| matches!(action, CommitAction::Protocol(_)));
+        let finalized = CommitBuilder::from(commit_properties)
             .with_actions(actions)
             .build(Some(snapshot), log_store, operation)
             .await
-            .map(|_| false)
-            .map_err(|error| DataFusionError::External(Box::new(error)));
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        return sync_filesystem_delta_metadata(
+            ctx,
+            lakehouse,
+            &finalized,
+            fallback_actions,
+            has_metadata_change,
+            has_protocol_change,
+        )
+        .await;
     };
-    let Some(table) = DeltaCatalogManagedTable::from_context(lakehouse) else {
+    let Some(table) = DeltaCatalogManagedTable::from_context(managed_lakehouse) else {
         return plan_err!("Missing catalog table identity for catalog-managed Delta commit");
     };
     // The coordinator deletes the staged file when the catalog rejects the commit. An
     // uncertain catalog response must retain the staged file for reconciliation.
-    DeltaCatalogCommitCoordinator::new(ctx, lakehouse)
+    DeltaCatalogCommitCoordinator::new(ctx, managed_lakehouse)
         .commit_actions(
             &table,
             &log_store,
@@ -1409,6 +1433,125 @@ where
         )
         .await?;
     Ok(true)
+}
+
+fn delta_commit_actions_from_actions(
+    base: &DeltaSnapshot,
+    actions: &[CommitAction],
+) -> DeltaCommitActions {
+    let metadata = actions.iter().rev().find_map(|action| match action {
+        CommitAction::Metadata(m) => Some(crate::lake_source::delta_metadata_info(m)),
+        _ => None,
+    });
+    let protocol = actions.iter().rev().find_map(|action| match action {
+        CommitAction::Protocol(p) => Some(crate::lake_source::delta_protocol_info(p)),
+        _ => None,
+    });
+    let domain_info = |action: &crate::spec::DomainMetadata| DeltaDomainMetadataInfo {
+        domain: action.domain.clone(),
+        configuration: action.configuration.clone(),
+        removed: action.removed,
+    };
+    let domain_metadata: Vec<DeltaDomainMetadataInfo> = actions
+        .iter()
+        .filter_map(|action| match action {
+            CommitAction::DomainMetadata(dm) => Some(domain_info(dm)),
+            _ => None,
+        })
+        .collect();
+    let changes_definition =
+        metadata.is_some() || protocol.is_some() || !domain_metadata.is_empty();
+    DeltaCommitActions {
+        metadata,
+        base_metadata: changes_definition
+            .then(|| crate::lake_source::delta_metadata_info(base.metadata())),
+        protocol,
+        base_protocol: changes_definition
+            .then(|| crate::lake_source::delta_protocol_info(base.protocol())),
+        domain_metadata,
+        base_domain_metadata: if changes_definition {
+            [
+                crate::spec::CLUSTERING_DOMAIN_NAME,
+                crate::spec::ROW_TRACKING_DOMAIN_NAME,
+            ]
+            .iter()
+            .filter_map(|name| base.domain_metadata().get(*name))
+            .map(domain_info)
+            .collect()
+        } else {
+            vec![]
+        },
+    }
+}
+
+async fn sync_filesystem_delta_metadata<C>(
+    ctx: &C,
+    lakehouse: Option<&LakehouseExecutionContext>,
+    finalized: &crate::transaction::FinalizedCommit,
+    mut delta_log: DeltaCommitActions,
+    has_metadata_change: bool,
+    has_protocol_change: bool,
+) -> Result<bool>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    let Some(context) = lakehouse else {
+        return Ok(false);
+    };
+    if context.catalog_table().is_empty() {
+        return Ok(false);
+    }
+    let table_id = context
+        .table_identity
+        .table_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let Ok(manager) = ctx.extension::<CatalogManager>() else {
+        return Ok(false);
+    };
+    if let Some(post_snapshot) = finalized.snapshot.as_ref() {
+        if has_metadata_change {
+            delta_log.metadata = Some(crate::lake_source::delta_metadata_info(
+                post_snapshot.metadata(),
+            ));
+        }
+        if has_protocol_change {
+            delta_log.protocol = Some(crate::lake_source::delta_protocol_info(
+                post_snapshot.protocol(),
+            ));
+        }
+    }
+    let is_external = matches!(
+        context.authority,
+        LakehouseAuthority::CatalogRegistered {
+            lifecycle: TableLifecycle::External,
+            ..
+        } | LakehouseAuthority::CatalogAuthoritative {
+            lifecycle: TableLifecycle::External,
+            ..
+        }
+    );
+    let timestamp = finalized
+        .commit_timestamp
+        .or_else(|| {
+            finalized
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.version_timestamp(finalized.version))
+        })
+        .unwrap_or_else(|| Utc::now().timestamp_millis());
+    let sync = DeltaCatalogMetadataSync {
+        table_id,
+        is_external,
+        version: finalized.version,
+        timestamp,
+        delta_log,
+    };
+    manager
+        .sync_delta_table_metadata(context.catalog_table(), sync)
+        .await
+        .map_err(|error| DataFusionError::External(Box::new(error)))
 }
 
 fn column_position(position: &sail_common::spec::ColumnPosition) -> String {
@@ -1564,8 +1707,9 @@ mod tests {
         session.register_object_store(&Url::parse("memory:///").unwrap(), store.clone());
         let task_ctx = session.task_ctx();
 
-        let changed = alter_clustering(&task_ctx, url.as_str(), None, vec![], false).await?;
-        assert!(!changed);
+        let catalog_updated =
+            alter_clustering(&task_ctx, url.as_str(), None, vec![], false).await?;
+        assert!(catalog_updated);
 
         let log_store = create_logstore_with_object_store(store, url, Default::default())?;
         let snapshot = DeltaSnapshot::try_new(

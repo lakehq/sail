@@ -99,6 +99,36 @@ When Sail runs in the `local-cluster` or `kubernetes-cluster` mode, the driver r
 - A worker sends the token to the driver to get the storage credentials for a location when it first reads or writes the location, and again before the credentials expire.
 - With the token, a worker can get the storage credentials for reading or writing every table that the session has used, as far as the catalog issues them to the user of the session.
 
+## External Table Metadata and Updates
+
+Unity Catalog distinguishes between **managed** and **external** tables for metadata ownership:
+
+- **Managed catalog-managed Delta tables**: Unity Catalog acts as the commit coordinator. Data writes and DDL (`ALTER TABLE`, `COMMENT ON`, `CREATE OR REPLACE`) commit atomically through the catalog's Delta commit API (`POST /delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}` with `add-commit`, or the legacy `/delta/preview/commits` endpoint).
+- **External Delta tables**: The Delta transaction log (`_delta_log/`) at the table's storage location is the authoritative source of truth for schema, column metadata, table properties, comments, protocol, constraints, and domain metadata.
+
+### Supported Operations on External Delta Tables
+
+When Sail executes `ALTER TABLE` or `COMMENT ON` on an external Delta table (including `ADD`/`DROP`/`RENAME`/`ALTER` column, `REPLACE COLUMNS`, `SET`/`UNSET TBLPROPERTIES`, `COMMENT ON TABLE`/`COLUMN`, `ADD`/`DROP CONSTRAINT`, `CLUSTER BY`, and `SYNC IDENTITY`):
+
+1. Sail commits the change to the authoritative `_delta_log/` on storage.
+2. Sail then synchronizes the updated Delta metadata to Unity Catalog when the server supports external Delta table updates over the Unity Catalog Delta REST API (`/delta/v1`):
+
+| Server Capability | Catalog Sync Path | Behavior |
+| --- | --- | --- |
+| Unity Catalog Delta REST API with external table support (for example, OSS Unity Catalog `v0.7.0+`) | `POST /delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}` (`set-columns`, `set-properties`, `remove-properties`, `set-table-comment`, `set-protocol`, `set-domain-metadata`, `remove-domain-metadata`, `set-partition-columns`, `update-metadata-snapshot-version`) | Syncs schema, properties, comments, protocol, clustering metadata, and snapshot version to Unity Catalog immediately after the Delta log commit. Changes are visible on both `/delta/v1` and `/tables/{full_name}`. Genuine catalog failures (authentication, permission denial, missing table, conflict, or schema validation rejection) are surfaced as errors. |
+| Managed-only Unity Catalog Delta REST API (servers where `/delta/v1` only accepts managed Delta tables, and where `PATCH /tables/{full_name}` also rejects Delta metadata edits from external engines) | Delta log only (`_delta_log/`) | Sail only calls `/delta/v1` for Delta metadata updates; when it detects that `/delta/v1` does not accept external-table metadata writes, it completes the operation as Delta-log-only without failing the committed alter. |
+| Legacy Unity Catalog API without `/delta/v1` (for example, OSS Unity Catalog `v0.4.0` or Unity-compatible endpoints without `/delta/v1`) | Delta log only (`_delta_log/`) | Sail only calls `/delta/v1` for Delta metadata updates, and legacy servers provide no external Delta metadata update endpoint (`PATCH /tables/{full_name}` returns `405` or `501`); Sail commits to `_delta_log/` only. |
+
+### Metadata Reads and Refresh Behavior
+
+- In Sail, reads, `DESCRIBE TABLE`, and `SHOW TBLPROPERTIES` on external Delta tables hydrate authoritative metadata from `_delta_log/`, so Sail always observes the latest schema, comments, and properties regardless of whether the catalog server accepts external metadata writes.
+- External catalog explorers or compute engines that read cached external table metadata from Unity Catalog instead of `_delta_log/` may observe stale metadata after external-engine DDL on servers that do not accept external `/delta/v1` updates. On platforms that support it, run `REPAIR TABLE <table> SYNC METADATA` (or `MSCK REPAIR TABLE <table> SYNC METADATA`) to refresh the catalog's cached metadata from `_delta_log/`.
+
+### Unsupported Alter Operations
+
+- `ALTER TABLE ... SET LOCATION` is rejected with an unsupported error on Unity Catalog tables.
+- `ALTER TABLE` metadata mutations (`ADD`/`DROP`/`ALTER` column, `SET`/`UNSET TBLPROPERTIES`, `COMMENT ON`) on non-Delta external tables (such as Parquet, CSV, or JSON) are rejected with an unsupported error, because Unity Catalog does not expose a general-purpose schema/property update endpoint for non-Delta tables.
+
 ## Example
 
 ```bash

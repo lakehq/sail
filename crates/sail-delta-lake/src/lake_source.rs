@@ -2488,7 +2488,8 @@ impl DeltaLakeSource {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
         if type_changes.is_empty() {
-            return Ok(false);
+            // True no-op: no Delta commit or catalog fallback update is needed.
+            return Ok(true);
         }
         if !snapshot.table_properties().enable_type_widening() {
             return plan_err!(
@@ -2566,7 +2567,8 @@ impl DeltaLakeSource {
             alter_delta_column_default(&current_kernel, &column_path, default.clone())
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
         if candidate_kernel == current_kernel {
-            return Ok(false);
+            // True no-op: no Delta commit or catalog fallback update is needed.
+            return Ok(true);
         }
 
         let updated_metadata = snapshot

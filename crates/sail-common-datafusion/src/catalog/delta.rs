@@ -83,6 +83,19 @@ pub struct DeltaCatalogCommit {
     pub delta_log: DeltaCommitActions,
 }
 
+/// Post-commit metadata synchronization for a filesystem-committed (non-catalog-managed)
+/// Delta table (such as an external Delta table in Unity Catalog).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct DeltaCatalogMetadataSync {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_id: Option<String>,
+    pub is_external: bool,
+    pub version: i64,
+    pub timestamp: i64,
+    #[serde(default)]
+    pub delta_log: DeltaCommitActions,
+}
+
 /// The staged commit file of a Delta commit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct DeltaCatalogCommitInfo {
