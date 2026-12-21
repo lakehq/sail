@@ -341,20 +341,20 @@ pub(super) async fn compute(
 
     let manifest_futures = manifests_to_read.into_iter().map(|manifest| {
         let input_remaining = &input_remaining;
-        let part = &part;
         async move {
             let (source, path) = store.resolve(&manifest.manifest_path)?;
             let data = read_input(source.get(&path).await?, input_remaining).await?;
-            let entries = partition_entries(&data, &manifest, metadata, part)?;
-            Ok::<_, DataFusionError>((manifest.partition_spec_id, entries))
+            Ok::<_, DataFusionError>((manifest, data))
         }
     });
-    let mut decoded_stream =
+    let mut manifest_bytes =
         stream::iter(manifest_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
 
-    while let Some((partition_spec_id, entries)) = decoded_stream.try_next().await? {
+    // Prefetch only the raw bytes. Each decoded manifest has its own materialization budget.
+    while let Some((manifest, data)) = manifest_bytes.try_next().await? {
+        let entries = partition_entries(&data, &manifest, metadata, &part)?;
         for entry in entries {
-            let counters = groups.counters(entry.key, partition_spec_id)?;
+            let counters = groups.counters(entry.key, manifest.partition_spec_id)?;
             let sign = match (entry.status, incremental) {
                 (ManifestStatus::Deleted, true) => -1,
                 (ManifestStatus::Existing, true) => continue,

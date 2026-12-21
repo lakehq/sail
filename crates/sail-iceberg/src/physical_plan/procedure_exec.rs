@@ -10,6 +10,7 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_common::{Result, exec_err, internal_err};
+use sail_common_datafusion::extension::{EagerShuffleRead, task_context_with_extension};
 use sail_common_datafusion::lakeprocedure::{LakeProcedureAccess, LakeProcedureCall};
 use sail_physical_plan::lake_procedure::prepare_lake_procedure_execution;
 
@@ -421,7 +422,15 @@ impl ExecutionPlan for IcebergProcedureExec {
                     .await;
             }
             let input = input
-                .map(|input| input.execute(0, Arc::clone(&context)))
+                .map(|input| {
+                    // A single sketch can be tens of KiB. Merge worker batches as they arrive.
+                    let input_context = if table_stats.is_some() {
+                        task_context_with_extension(&context, Arc::new(EagerShuffleRead))
+                    } else {
+                        Arc::clone(&context)
+                    };
+                    input.execute(0, input_context)
+                })
                 .transpose()?;
             let batch = execute_iceberg_procedure(
                 context.as_ref(),
