@@ -20,11 +20,12 @@ use itertools::Itertools;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    coerce_nested_type, coerced_type_field, field_time_precision, widest_interval_metadata,
+    coerce_nested_type, coerce_type_field_preserving_nested_metadata, field_time_precision,
+    widest_interval_metadata,
 };
 use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
-    cast_forces_nullable, try_type_union_resolution,
+    cast_forces_nullable, sanitize_coerced_type, try_type_union_resolution,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -102,8 +103,10 @@ impl ScalarUDFImpl for CoalesceFunc {
             .iter()
             .map(AsRef::as_ref)
             .collect::<Vec<_>>();
-        let mut field =
-            coerced_type_field(&Field::new(self.name(), return_type, nullable), &sources)?;
+        let mut field = coerce_type_field_preserving_nested_metadata(
+            &Field::new(self.name(), return_type, nullable),
+            &sources,
+        )?;
         if matches!(
             unwrap_dictionary_and_ree(field.data_type()),
             DataType::Duration(_)
@@ -451,8 +454,13 @@ impl ScalarUDFImpl for CoalesceFunc {
         };
         let mut coerced = try_type_union_resolution(inputs)?;
         if let Some(common) = coerced.first() {
+            let common = if arg_types.len() > 1 {
+                sanitize_coerced_type(common)
+            } else {
+                common.clone()
+            };
             let sources = arg_types.iter().collect::<Vec<_>>();
-            let resolved = coerce_nested_type(common.clone(), &sources)?;
+            let resolved = coerce_nested_type(common, &sources)?;
             coerced.fill(resolved);
         }
         Ok(coerced)
@@ -517,6 +525,11 @@ fn resolve_coalesce_type(arg_types: &[DataType]) -> Result<Option<DataType>> {
     };
     let Some(common) = coerced.into_iter().next() else {
         return Ok(None);
+    };
+    let common = if arg_types.len() > 1 {
+        sanitize_coerced_type(&common)
+    } else {
+        common
     };
     let sources = arg_types.iter().collect::<Vec<_>>();
     Ok(Some(coerce_nested_type(common, &sources)?))

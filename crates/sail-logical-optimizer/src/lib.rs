@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use datafusion::optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
@@ -12,6 +13,7 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_expr::LogicalPlan;
 
 mod correlated_limit;
+mod decorrelate_cast_keys;
 mod deduplicate;
 mod eliminate_sorts;
 mod float_decimal_keys;
@@ -31,6 +33,7 @@ mod subquery_aliases;
 pub mod type_coercion;
 
 pub use correlated_limit::exists_by_count;
+use decorrelate_cast_keys::DecorrelateWithCastRestore;
 use eliminate_sorts::EliminateSorts;
 pub use eliminate_sorts::{is_order_irrelevant_aggregate, push_down_left_semi_anti_join};
 use float_decimal_keys::RestorePredicateSubqueryCastKeys;
@@ -117,7 +120,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             custom.push(Arc::new(correlated_limit::DecorrelateLimit));
             custom.push(Arc::new(NormalizePredicateSubqueryKeys));
             custom.push(Arc::new(RestorePredicateSubqueryCastKeys));
-            custom.push(rule);
+            custom.push(Arc::new(DecorrelateWithCastRestore::predicate(rule)));
             continue;
         }
         if rule.name() == ScalarSubqueryToJoin::new().name() {
@@ -125,7 +128,11 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
                 scalar_subquery_domain::NormalizeScalarSubqueryDomain,
             ));
             custom.push(Arc::new(NormalizeScalarSubqueryKeys));
-            custom.push(rule);
+            custom.push(Arc::new(DecorrelateWithCastRestore::scalar(rule)));
+            continue;
+        }
+        if rule.name() == DecorrelateLateralJoin::new().name() {
+            custom.push(Arc::new(DecorrelateWithCastRestore::lateral(rule)));
             continue;
         }
         if rule.name() == OptimizeProjections::new().name() {

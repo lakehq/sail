@@ -25,9 +25,12 @@ use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
 use sail_common_datafusion::array::transform::{
     can_relabel_zero_copy, equals_datatype_aligned, relabel_array,
 };
-use sail_common_datafusion::data_type::{unwrap_dictionary_and_ree, widen_ree_values_nullable};
+use sail_common_datafusion::data_type::{
+    ree_has_non_default_field_attrs, unwrap_dictionary_and_ree, widen_ree_values_nullable,
+};
 use sail_common_datafusion::metadata::{
-    coerce_nested_type, coerced_type_field, field_with_type_metadata, widest_interval_metadata,
+    coerce_nested_type, coerce_type_field_preserving_nested_metadata, coerced_type_field,
+    field_with_type_metadata, widest_interval_metadata,
 };
 use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
@@ -321,7 +324,8 @@ fn greatest_least_return_field(name: &str, args: ReturnFieldArgs) -> Result<Fiel
         .iter()
         .map(AsRef::as_ref)
         .collect::<Vec<_>>();
-    let mut field = coerced_type_field(&Field::new(name, common, true), &sources)?;
+    let mut field =
+        coerce_type_field_preserving_nested_metadata(&Field::new(name, common, true), &sources)?;
     if matches!(
         unwrap_dictionary_and_ree(field.data_type()),
         DataType::Duration(_) | DataType::Interval(IntervalUnit::YearMonth | IntervalUnit::DayTime)
@@ -693,7 +697,8 @@ impl ScalarUDFImpl for SparkNullIf {
         if (contains_time_type(lhs)
             || contains_time_type(rhs)
             || contains_struct_type(lhs)
-            || contains_struct_type(rhs))
+            || contains_struct_type(rhs)
+            || ree_has_non_default_field_attrs(lhs))
             && let Some(common) = comparison_coercion(lhs, rhs)
         {
             if rhs.is_null() || equals_datatype_aligned(rhs, &common) {
@@ -757,9 +762,8 @@ fn align_nullif_output(
         return Ok(value);
     }
     if let ColumnarValue::Array(arr) = &value
-        && (&widen_ree_values_nullable(arr.data_type()) == return_dt
-            || (equals_datatype_aligned(arr.data_type(), return_dt)
-                && can_relabel_zero_copy(arr.data_type(), return_dt)))
+        && equals_datatype_aligned(arr.data_type(), return_dt)
+        && can_relabel_zero_copy(arr.data_type(), return_dt)
     {
         return Ok(ColumnarValue::Array(relabel_array(arr, return_dt)?));
     }

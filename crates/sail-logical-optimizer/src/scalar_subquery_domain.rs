@@ -10,10 +10,10 @@ use datafusion_common::{Column, DFSchema, Result};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator};
-use sail_function::scalar::datetime::lower_cast::cast_udf_info;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
-use crate::scalar_subquery_keys::{is_encoded_unpack_try_cast, normalize_user_window_keys};
+use crate::decorrelate_cast_keys::restorable_cast_column;
+use crate::scalar_subquery_keys::normalize_user_window_keys;
 
 /// Evaluate non-equality scalar aggregates over the distinct outer values.
 /// Native decorrelation can then pull up equality on those values without
@@ -622,39 +622,12 @@ fn cast_column_with_schema<'a>(
     expression: &'a Expr,
     schema: Option<&DFSchema>,
 ) -> Option<&'a Column> {
-    match expression {
-        Expr::Cast(cast) => match cast.expr.as_ref() {
-            Expr::Column(column) => Some(column),
-            Expr::TryCast(inner)
-                if schema.is_some_and(|s| is_encoded_unpack_try_cast(inner, s)) =>
-            {
-                match inner.expr.as_ref() {
-                    Expr::Column(column) => Some(column),
-                    _ => None,
-                }
-            }
-            _ => None,
-        },
-        Expr::TryCast(try_cast)
-            if schema.is_some_and(|s| is_encoded_unpack_try_cast(try_cast, s)) =>
-        {
-            match try_cast.expr.as_ref() {
-                Expr::Column(column) => Some(column),
-                _ => None,
-            }
-        }
-        Expr::ScalarFunction(function)
-            if function.args.len() == 1
-                && cast_udf_info(function.func.inner().as_ref())
-                    .is_some_and(|info| !info.is_try) =>
-        {
-            match function.args.first()? {
-                Expr::Column(column) => Some(column),
-                _ => None,
-            }
-        }
-        _ => None,
+    if let Expr::Cast(cast) = expression
+        && let Expr::Column(column) = cast.expr.as_ref()
+    {
+        return Some(column);
     }
+    restorable_cast_column(expression, schema)
 }
 
 fn has_unreproducible_volatile_expression(

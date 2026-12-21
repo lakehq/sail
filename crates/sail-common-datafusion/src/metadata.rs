@@ -861,6 +861,25 @@ pub(crate) fn may_contain_nested_field_metadata(data_type: &DataType) -> bool {
     }
 }
 
+/// Coerces logical-type metadata for `target` from `sources`, keeping only type metadata on the
+/// top-level field while preserving nested non-type metadata from `target` (except when UUID
+/// consensus requires stripping nested non-type metadata for commutativity).
+pub fn coerce_type_field_preserving_nested_metadata(
+    target: &Field,
+    sources: &[&Field],
+) -> Result<Field, DataFusionError> {
+    let coerced = coerced_type_field(target, sources)?;
+    if crate::uuid::contains_uuid(target)
+        || sources
+            .iter()
+            .any(|field| crate::uuid::contains_uuid(field))
+    {
+        Ok(coerced)
+    } else {
+        Ok(overlay_type_metadata(target, &coerced))
+    }
+}
+
 /// Resolves nested field nullability and logical-type metadata (interval qualifiers, extension
 /// types, UUID consensus, Variant markers) for a coerced common type across `sources`.
 pub fn coerce_nested_type(
@@ -868,6 +887,10 @@ pub fn coerce_nested_type(
     sources: &[&DataType],
 ) -> Result<DataType, DataFusionError> {
     if !may_contain_nested_field_metadata(&target) {
+        return Ok(target);
+    }
+    if sources.iter().any(|s| **s == target) && sources.iter().all(|s| **s == target || s.is_null())
+    {
         return Ok(target);
     }
     let target = sources
@@ -878,8 +901,12 @@ pub fn coerce_nested_type(
         .map(|data_type| Field::new("", (*data_type).clone(), true))
         .collect::<Vec<_>>();
     let source_refs = source_fields.iter().collect::<Vec<_>>();
-    let coerced = coerced_type_field(&Field::new("", target, true), &source_refs)?;
-    Ok(coerced.data_type().clone())
+    let target_field = Field::new("", target, true);
+    Ok(
+        coerce_type_field_preserving_nested_metadata(&target_field, &source_refs)?
+            .data_type()
+            .clone(),
+    )
 }
 
 /// The Spark interval metadata of a value that may come from any one of the fields, such as

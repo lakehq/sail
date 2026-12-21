@@ -99,7 +99,7 @@ impl OptimizerRule for SimplifyExpressions {
     }
 }
 
-fn plan_expr_schema(plan: &LogicalPlan) -> Result<DFSchema> {
+pub(crate) fn plan_expr_schema(plan: &LogicalPlan) -> Result<DFSchema> {
     if let LogicalPlan::Dml(dml) = plan
         && let WriteOp::MergeInto(_) = &dml.op
     {

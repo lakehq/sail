@@ -1145,34 +1145,185 @@ fn overlay_coerced_field_time_precision(base: Field, lhs: &Field, rhs: &Field) -
     }
 }
 
-/// Resolve the common type for two physically aligned inputs, avoiding non-nullable
-/// `RunEndEncoded` `values` targets (which `arrow_cast`/`arrow_select` kernels always emit as
-/// nullable via `RunArray::try_new`) and mismatched custom `RunEndEncoded` field attributes.
-fn coerced_aligned_type(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    let target = if !matches!(
-        crate::data_type::unwrap_dictionary_and_ree(lhs_type),
+/// Returns `true` when `dt` has stacked encoding wrappers (`Dict(REE)`, `Dict(Dict)`,
+/// `REE(REE)`, `REE(Dict(Dict|REE))`) that Arrow's `cmp` and dictionary-packing kernels reject.
+fn has_stacked_encoding(dt: &DataType) -> bool {
+    let after_ree = match dt {
+        DataType::RunEndEncoded(_, values) => values.data_type(),
+        other => other,
+    };
+    let after_dict = match after_ree {
+        DataType::Dictionary(_, values) => values.as_ref(),
+        other => other,
+    };
+    matches!(
+        after_dict,
+        DataType::RunEndEncoded(_, _) | DataType::Dictionary(_, _)
+    )
+}
+
+/// Returns `true` when Arrow's `cast_to_dictionary` kernel cannot pack values of `dt`.
+fn is_unpackable_dict_value(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Null
+            | DataType::Boolean
+            | DataType::Duration(_)
+            | DataType::Interval(_)
+            | DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(_, _)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_)
+            | DataType::Map(_, _)
+            | DataType::Union(_, _)
+            | DataType::RunEndEncoded(_, _)
+            | DataType::Dictionary(_, _)
+    )
+}
+
+/// Recursively sanitizes two physically aligned types so coercion targets never retain stacked
+/// encodings, custom-attribute `RunEndEncoded` wrappers (which `RunArray::try_new` strips), or
+/// non-nullable `RunEndEncoded` `values` fields (which `RunArray::try_new` widens to nullable,
+/// causing schema mismatches or container panics). `Union` types and encodings wrapping `Union`
+/// leaves are returned unchanged because Arrow cannot cast `Union -> Union`.
+fn sanitize_aligned_type(lhs: &DataType, rhs: &DataType) -> DataType {
+    if matches!(
+        crate::data_type::unwrap_dictionary_and_ree(lhs),
         DataType::Union(_, _)
     ) {
-        let widened = crate::data_type::widen_ree_values_nullable(lhs_type);
-        if &widened != lhs_type {
-            if !crate::data_type::ree_has_non_default_field_attrs(lhs_type)
-                && !crate::data_type::ree_has_non_default_field_attrs(rhs_type)
-            {
-                widened
-            } else {
-                crate::data_type::unwrap_dictionary_and_ree(lhs_type).clone()
-            }
-        } else if lhs_type != rhs_type
-            && (crate::data_type::ree_has_non_default_field_attrs(lhs_type)
-                || crate::data_type::ree_has_non_default_field_attrs(rhs_type))
-        {
-            crate::data_type::unwrap_dictionary_and_ree(lhs_type).clone()
+        return lhs.clone();
+    }
+    if has_stacked_encoding(lhs) {
+        return sanitize_aligned_type(
+            crate::data_type::unwrap_dictionary_and_ree(lhs),
+            crate::data_type::unwrap_dictionary_and_ree(rhs),
+        );
+    }
+    let sanitize_field = |l: &FieldRef, r: &FieldRef| -> FieldRef {
+        let dt = sanitize_aligned_type(l.data_type(), r.data_type());
+        if &dt == l.data_type() {
+            Arc::clone(l)
         } else {
-            lhs_type.clone()
+            Arc::new(l.as_ref().clone().with_data_type(dt))
         }
-    } else {
-        lhs_type.clone()
     };
+    match (lhs, rhs) {
+        (DataType::Dictionary(k, lv), DataType::Dictionary(_, rv)) => {
+            let inner = sanitize_aligned_type(lv, rv);
+            if &inner == lv.as_ref() {
+                lhs.clone()
+            } else if is_unpackable_dict_value(&inner) {
+                inner
+            } else {
+                DataType::Dictionary(k.clone(), Box::new(inner))
+            }
+        }
+        (DataType::RunEndEncoded(l_re, l_val), DataType::RunEndEncoded(_, r_val)) => {
+            if crate::data_type::ree_has_non_default_field_attrs(lhs)
+                || crate::data_type::ree_has_non_default_field_attrs(rhs)
+            {
+                return sanitize_aligned_type(l_val.data_type(), r_val.data_type());
+            }
+            let inner = sanitize_aligned_type(l_val.data_type(), r_val.data_type());
+            if l_val.is_nullable() && &inner == l_val.data_type() {
+                lhs.clone()
+            } else {
+                DataType::RunEndEncoded(
+                    Arc::clone(l_re),
+                    Arc::new(
+                        l_val
+                            .as_ref()
+                            .clone()
+                            .with_data_type(inner)
+                            .with_nullable(true),
+                    ),
+                )
+            }
+        }
+        (DataType::Struct(lf), DataType::Struct(rf)) => {
+            let mut changed = false;
+            let fields: Vec<FieldRef> = lf
+                .iter()
+                .zip(rf.iter())
+                .map(|(l, r)| {
+                    let f = sanitize_field(l, r);
+                    if !Arc::ptr_eq(&f, l) {
+                        changed = true;
+                    }
+                    f
+                })
+                .collect();
+            if changed {
+                DataType::Struct(fields.into())
+            } else {
+                lhs.clone()
+            }
+        }
+        (DataType::List(l), DataType::List(r)) => {
+            let f = sanitize_field(l, r);
+            if Arc::ptr_eq(&f, l) {
+                lhs.clone()
+            } else {
+                DataType::List(f)
+            }
+        }
+        (DataType::LargeList(l), DataType::LargeList(r)) => {
+            let f = sanitize_field(l, r);
+            if Arc::ptr_eq(&f, l) {
+                lhs.clone()
+            } else {
+                DataType::LargeList(f)
+            }
+        }
+        (DataType::FixedSizeList(l, size), DataType::FixedSizeList(r, _)) => {
+            let f = sanitize_field(l, r);
+            if Arc::ptr_eq(&f, l) {
+                lhs.clone()
+            } else {
+                DataType::FixedSizeList(f, *size)
+            }
+        }
+        (DataType::ListView(l), DataType::ListView(r)) => {
+            let f = sanitize_field(l, r);
+            if Arc::ptr_eq(&f, l) {
+                lhs.clone()
+            } else {
+                DataType::ListView(f)
+            }
+        }
+        (DataType::LargeListView(l), DataType::LargeListView(r)) => {
+            let f = sanitize_field(l, r);
+            if Arc::ptr_eq(&f, l) {
+                lhs.clone()
+            } else {
+                DataType::LargeListView(f)
+            }
+        }
+        (DataType::Map(l, sorted), DataType::Map(r, _)) => {
+            let f = sanitize_field(l, r);
+            if Arc::ptr_eq(&f, l) {
+                lhs.clone()
+            } else {
+                DataType::Map(f, *sorted)
+            }
+        }
+        _ => lhs.clone(),
+    }
+}
+
+/// Sanitizes a coerced target type so value-producing kernels (`zip`, `take`, `concat`, `cmp`)
+/// never receive stacked encodings, custom-attribute `RunEndEncoded` wrappers, or non-nullable
+/// `RunEndEncoded` `values` fields (including inside nested containers).
+pub fn sanitize_coerced_type(data_type: &DataType) -> DataType {
+    sanitize_aligned_type(data_type, data_type)
+}
+
+/// Resolve the common type for two physically aligned inputs, avoiding stacked encodings,
+/// custom-attribute `RunEndEncoded` targets, and non-nullable `RunEndEncoded` `values` targets
+/// (including inside nested containers).
+fn coerced_aligned_type(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    let target = sanitize_aligned_type(lhs_type, rhs_type);
     coerced_nested_type(target, lhs_type, rhs_type)
 }
 
@@ -1994,15 +2145,39 @@ where
         (
             Dictionary(_lhs_index_type, lhs_value_type),
             Dictionary(_rhs_index_type, rhs_value_type),
-        ) => coerce_fn(lhs_value_type, rhs_value_type),
+        ) => coerce_fn(
+            crate::data_type::unwrap_dictionary_and_ree(lhs_value_type),
+            crate::data_type::unwrap_dictionary_and_ree(rhs_value_type),
+        ),
         (d @ Dictionary(_, value_type), other_type)
         | (other_type, d @ Dictionary(_, value_type))
-            if preserve_dictionaries && value_type.as_ref() == other_type =>
+            if preserve_dictionaries
+                && !is_unpackable_dict_value(value_type)
+                && value_type.as_ref() == other_type
+                && sanitize_aligned_type(value_type, other_type) == *value_type.as_ref() =>
         {
             Some(d.clone())
         }
-        (Dictionary(_index_type, value_type), _) => coerce_fn(value_type, rhs_type),
-        (_, Dictionary(_index_type, value_type)) => coerce_fn(lhs_type, value_type),
+        (Dictionary(_index_type, value_type), _) => {
+            if matches!(value_type.as_ref(), Dictionary(_, _) | RunEndEncoded(_, _)) {
+                coerce_fn(
+                    crate::data_type::unwrap_dictionary_and_ree(value_type),
+                    crate::data_type::unwrap_dictionary_and_ree(rhs_type),
+                )
+            } else {
+                coerce_fn(value_type, rhs_type)
+            }
+        }
+        (_, Dictionary(_index_type, value_type)) => {
+            if matches!(value_type.as_ref(), Dictionary(_, _) | RunEndEncoded(_, _)) {
+                coerce_fn(
+                    crate::data_type::unwrap_dictionary_and_ree(lhs_type),
+                    crate::data_type::unwrap_dictionary_and_ree(value_type),
+                )
+            } else {
+                coerce_fn(lhs_type, value_type)
+            }
+        }
         _ => None,
     }
 }
@@ -2029,8 +2204,11 @@ where
         | (other_type, ree @ RunEndEncoded(_, values_field))
             if preserve_ree
                 && !crate::data_type::ree_has_non_default_field_attrs(ree)
+                && !has_stacked_encoding(ree)
                 && values_field.is_nullable()
-                && values_field.data_type() == other_type =>
+                && values_field.data_type() == other_type
+                && sanitize_aligned_type(values_field.data_type(), other_type)
+                    == *values_field.data_type() =>
         {
             Some(ree.clone())
         }
