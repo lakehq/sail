@@ -20,7 +20,6 @@ use sail_common_datafusion::schema::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::error::{SparkError, SparkResult};
@@ -184,14 +183,14 @@ pub(crate) type CommandCompletionHandler =
 impl ExecutorTaskContext {
     async fn send_output(
         buffer: &Arc<Mutex<ExecutorBuffer>>,
-        tx: &mpsc::Sender<SparkResult<ExecutorOutput>>,
+        tx: &mpsc::Sender<ExecutorOutput>,
         output: ExecutorOutput,
     ) -> SparkResult<()> {
         {
             let mut buffer = buffer.lock()?;
             buffer.add(output.clone());
         }
-        tx.send(Ok(output)).await?;
+        tx.send(output).await?;
         Ok(())
     }
 }
@@ -324,14 +323,14 @@ impl Executor {
 
     async fn run_internal(
         context: &mut ExecutorTaskContext,
-        tx: &mpsc::Sender<SparkResult<ExecutorOutput>>,
+        tx: &mpsc::Sender<ExecutorOutput>,
     ) -> SparkResult<()> {
         let outputs = {
             let buffer = context.buffer.lock()?;
             buffer.iter().cloned().collect::<Vec<_>>()
         };
         for output in outputs {
-            tx.send(Ok(output)).await?;
+            tx.send(output).await?;
         }
         // Spark clients expect the query schema before any heartbeat, even when
         // compute cannot poll the first batch yet.
@@ -372,7 +371,8 @@ impl Executor {
     async fn run(
         mut context: ExecutorTaskContext,
         listener: oneshot::Receiver<ExecutorSignal>,
-        tx: mpsc::Sender<SparkResult<ExecutorOutput>>,
+        tx: mpsc::Sender<ExecutorOutput>,
+        err_tx: oneshot::Sender<SparkError>,
     ) -> ExecutorTaskResult {
         let out = tokio::select! {
             x = Executor::run_internal(&mut context, &tx) => x,
@@ -380,7 +380,7 @@ impl Executor {
                 Ok(ExecutorSignal::Pause) => return ExecutorTaskResult::Paused(context),
                 Ok(ExecutorSignal::Cancel) => {
                     drop(context);
-                    let _ = tx.try_send(Err(SparkError::internal("operation interrupted")));
+                    let _ = err_tx.send(SparkError::internal("operation interrupted"));
                     return ExecutorTaskResult::Cancelled;
                 }
                 Err(_) => Err(SparkError::internal("query cancelled because its executor was dropped")),
@@ -390,7 +390,7 @@ impl Executor {
             Ok(()) => ExecutorTaskResult::Completed,
             Err(SparkError::SendError(_)) => ExecutorTaskResult::Paused(context),
             Err(e) => {
-                let _ = tx.send(Err(e)).await;
+                let _ = err_tx.send(e);
                 // TODO: track the original error in the task result
                 ExecutorTaskResult::Failed(SparkError::internal(
                     "task failed while executing the plan",
@@ -473,7 +473,8 @@ impl Executor {
                 return Err(SparkError::internal("operation interrupted"));
             }
         };
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(1);
+        let (err_tx, err_rx) = oneshot::channel();
         let (notifier, listener) = oneshot::channel();
         let buffer = Arc::clone(&context.buffer);
         let runtime = context.runtime.clone();
@@ -481,7 +482,7 @@ impl Executor {
             let span = Span::enter_with_parent("Executor::run", &span);
             runtime
                 .primary()
-                .spawn(Executor::run(context, listener, tx).in_span(span))
+                .spawn(Executor::run(context, listener, tx, err_tx).in_span(span))
         };
         *state = ExecutorState::Running {
             task: ExecutorTask {
@@ -491,7 +492,15 @@ impl Executor {
             },
             span,
         };
-        Ok(Box::pin(ReceiverStream::new(rx)))
+        let responses = async_stream::stream! {
+            while let Some(output) = rx.recv().await {
+                yield Ok(output);
+            }
+            if let Ok(err) = err_rx.await {
+                yield Err(err);
+            }
+        };
+        Ok(Box::pin(responses))
     }
 
     pub(crate) async fn pause_if_running(&self) -> SparkResult<()> {
@@ -757,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_running_executor_drops_stream_without_blocking_on_unread_channel()
+    fn cancel_running_executor_drops_stream_and_delivers_error_when_channel_is_full()
     -> Result<(), Box<dyn std::error::Error>> {
         let primary = Builder::new_multi_thread()
             .worker_threads(1)
@@ -768,33 +777,122 @@ mod tests {
             .enable_all()
             .build()?;
         let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
-        let (started_tx, started_rx) = oneshot::channel();
-        let (dropped_tx, dropped_rx) = oneshot::channel();
+        for reattachable in [false, true] {
+            let (started_tx, started_rx) = oneshot::channel();
+            let (dropped_tx, dropped_rx) = oneshot::channel();
+            let input = RecordBatchStreamAdapter::new(
+                Arc::new(Schema::empty()),
+                async_stream::try_stream! {
+                    let _guard = DropSignal(Some(dropped_tx));
+                    let _ = started_tx.send(());
+                    futures::future::pending::<()>().await;
+                    yield RecordBatch::new_empty(Arc::new(Schema::empty()));
+                },
+            );
+            let (executor, _cancel_rx) = Executor::preparing(ExecutorMetadata {
+                operation_id: format!("test-running-cancel-{reattachable}"),
+                tags: vec![],
+                reattachable,
+            });
+            let mut responses = executor.attach_and_start(
+                Box::pin(input),
+                Duration::from_secs(5),
+                ExecutorMode::Query,
+                runtime.clone(),
+            )?;
+            primary.block_on(async {
+                // `started_rx` fires only after `run_internal` has already sent the initial
+                // `Schema` into the capacity-1 response channel.
+                tokio::time::timeout(Duration::from_secs(5), started_rx).await??;
+                tokio::time::timeout(Duration::from_secs(5), executor.cancel()).await??;
+                tokio::time::timeout(Duration::from_secs(5), dropped_rx).await??;
+                assert!(executor.start().is_err());
+
+                let first = responses
+                    .next()
+                    .await
+                    .ok_or("missing initial schema response")??;
+                assert!(matches!(first.batch, ExecutorBatch::Schema(_)));
+                let second = responses
+                    .next()
+                    .await
+                    .ok_or("missing interruption error after buffered schema")?;
+                let error = second
+                    .err()
+                    .ok_or("expected interruption error instead of clean EOF")?;
+                assert!(
+                    error.to_string().contains("operation interrupted"),
+                    "unexpected error: {error}"
+                );
+                assert!(responses.next().await.is_none());
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_does_not_block_when_execution_fails_with_full_response_channel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let compute = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
         let input = RecordBatchStreamAdapter::new(
             Arc::new(Schema::empty()),
-            async_stream::try_stream! {
-                let _guard = DropSignal(Some(dropped_tx));
-                let _ = started_tx.send(());
-                futures::future::pending::<()>().await;
-                yield RecordBatch::new_empty(Arc::new(Schema::empty()));
-            },
+            stream::once(async {
+                Err(datafusion::common::DataFusionError::Execution("boom".into()))
+            }),
         );
         let (executor, _cancel_rx) = Executor::preparing(ExecutorMetadata {
-            operation_id: "test-running-cancel".into(),
+            operation_id: "test-fail-with-full-channel".into(),
             tags: vec![],
-            reattachable: true,
+            reattachable: false,
         });
-        let _responses = executor.attach_and_start(
+        let mut responses = executor.attach_and_start(
             Box::pin(input),
             Duration::from_secs(5),
             ExecutorMode::Query,
             runtime,
         )?;
         primary.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), started_rx).await??;
+            // Even without draining the initial `Schema` from the capacity-1 channel,
+            // `Executor::run` must finish delivering the terminal error without blocking.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let finished = matches!(
+                        &*executor.state.lock().map_err(|e| e.to_string())?,
+                        ExecutorState::Running { task, .. } if task.handle.is_finished()
+                    );
+                    if finished {
+                        break Ok::<_, String>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await??;
             tokio::time::timeout(Duration::from_secs(5), executor.cancel()).await??;
-            tokio::time::timeout(Duration::from_secs(5), dropped_rx).await??;
-            assert!(executor.start().is_err());
+
+            let first = responses
+                .next()
+                .await
+                .ok_or("missing initial schema response")??;
+            assert!(matches!(first.batch, ExecutorBatch::Schema(_)));
+            let second = responses
+                .next()
+                .await
+                .ok_or("missing execution error response")?;
+            let error = second.err().ok_or("expected execution error")?;
+            assert!(
+                error.to_string().contains("boom"),
+                "unexpected error: {error}"
+            );
+            assert!(responses.next().await.is_none());
             Ok(())
         })
     }
