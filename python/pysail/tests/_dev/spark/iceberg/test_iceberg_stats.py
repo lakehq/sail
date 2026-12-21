@@ -68,7 +68,8 @@ def test_table_stats_snapshot_schema_and_sketches(spark, tmp_path):
         assert after["snapshots"] == before["snapshots"]
         files = {f["snapshot-id"]: f for f in after["statistics"]}
         assert files[old]["statistics-path"] == result.statistics_file
-        assert {k: v[0] for k, v in _blobs(files[old]).items()} == {4: 2, 1: 4}
+        # The sketch of `p` was not recomputed, so it is kept.
+        assert {k: v[0] for k, v in _blobs(files[old]).items()} == {4: 2, 1: 4, 2: 2}
         assert _blobs(files[latest])[1][0] == 5
         for args, error in [
             ("snapshot_id => -42", "Snapshot not found"),
@@ -81,6 +82,59 @@ def test_table_stats_snapshot_schema_and_sketches(spark, tmp_path):
         assert _find_latest_metadata(path) == after
         with pytest.raises(Exception, match="Table must be partitioned"):
             spark.sql(f"CALL system.compute_partition_stats('{name}')").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_table_stats_keeps_blobs_of_other_writers(spark, tmp_path):
+    name = "ndv_stats_foreign_blobs"
+    path = tmp_path / name
+    spark.sql(f"""CREATE TABLE {name} (id INT, p STRING)
+        USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'""")
+    call = f"CALL system.compute_table_stats(table => '{name}', columns => array('{{}}'))"
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b')")
+        spark.sql(call.format("id")).collect()
+        file = _find_latest_metadata(path)["statistics"][0]
+        stats = _local_file_path(file["statistics-path"])
+        content = stats.read_bytes()
+        start = len(content) - file["file-footer-size-in-bytes"]
+        body, footer = content[:start], json.loads(content[start + 4 : -12])
+        # Two blobs that differ only in their properties. The table metadata lists the first.
+        for payload in (b"first", b"second"):
+            footer["blobs"].append(
+                {
+                    "type": "custom-v1",
+                    "snapshot-id": file["snapshot-id"],
+                    "sequence-number": 1,
+                    "fields": [],
+                    "offset": len(body),
+                    "length": len(payload),
+                    "properties": {"key": payload.decode()},
+                }
+            )
+            body += payload
+        listed = {k: v for k, v in footer["blobs"][-2].items() if k not in {"offset", "length"}}
+        metadata_file = max((path / "metadata").glob("*.metadata.json"), key=lambda p: p.stat().st_mtime_ns)
+        metadata = json.loads(metadata_file.read_text())
+        metadata["statistics"][0]["blob-metadata"].append(listed)
+        metadata_file.write_text(json.dumps(metadata))
+        encoded = json.dumps(footer).encode()
+        stats.write_bytes(body + b"PFA1" + encoded + struct.pack("<ii", len(encoded), 0) + b"PFA1")
+
+        for column in ("p", "id"):
+            spark.sql(call.format(column)).collect()
+        file = _find_latest_metadata(path)["statistics"][0]
+        content = _local_file_path(file["statistics-path"]).read_bytes()
+        assert len(content) == file["file-size-in-bytes"]
+        blobs = json.loads(content[-file["file-footer-size-in-bytes"] + 4 : -12])["blobs"]
+        custom = [b for b in blobs if b["type"] == "custom-v1"]
+        assert [content[b["offset"] : b["offset"] + b["length"]] for b in custom] == [b"first", b"second"]
+        assert [b["properties"] for b in custom] == [{"key": "first"}, {"key": "second"}]
+        assert sorted(b["fields"] for b in blobs if b not in custom) == [[1], [2]]
+        # The second is still left out of the table metadata, where some readers would reject it.
+        assert [b for b in file["blob-metadata"] if b["type"] == "custom-v1"] == [listed]
+        assert sorted(b["fields"] for b in file["blob-metadata"] if b != listed) == [[1], [2]]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
@@ -353,7 +407,11 @@ def test_stats_custom_metadata_path_and_avro_ancestor(spark, tmp_path, directory
         spark.sql(
             f"ALTER TABLE {name} SET TBLPROPERTIES ('write.format.default'='avro', 'write.metadata.path'='{escape_sql_string_literal(configured)}')"
         )
-        ndv = _local_file_path(spark.sql(f"CALL system.compute_table_stats('{name}')").first()[0])
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        # The second call has to find the file of the first one to keep the sketch of `p`.
+        result = spark.sql(f"CALL system.compute_table_stats(table => '{name}', columns => array('id'))").first()
+        ndv = _local_file_path(result.statistics_file)
+        assert b'"fields":[2]' in ndv.read_bytes()
         file = _local_file_path(spark.sql(f"CALL system.compute_partition_stats('{name}')").first()[0])
         assert ndv.parent == file.parent == metadata
         assert file.suffix == ".avro"

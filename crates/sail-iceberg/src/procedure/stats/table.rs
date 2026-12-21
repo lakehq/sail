@@ -7,11 +7,13 @@ use datafusion::common::{DataFusionError, Result, plan_datafusion_err, plan_err}
 use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::physical_plan::execute_stream;
 use futures::TryStreamExt;
+use object_store::ObjectStoreExt;
 use url::Url;
 
 use super::alpha::AlphaSketch;
 use crate::datasource::IcebergScan;
-use crate::io::puffin::{PUFFIN_MAGIC, append_puffin_footer};
+use crate::io::StoreContext;
+use crate::io::puffin::{PUFFIN_MAGIC, append_puffin_footer, read_puffin_blobs};
 use crate::spec::{
     BlobMetadata, Datum, Literal, NestedFieldRef, PrimitiveType, Schema, Snapshot, StatisticsFile,
     TableMetadata, Type,
@@ -106,6 +108,7 @@ fn select_columns(schema: &Schema, names: Option<&[String]>) -> Result<Vec<Colum
 // [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/NDVSketchUtil.java
 pub(super) async fn compute(
     ctx: &TaskContext,
+    store: &StoreContext,
     url: &Url,
     metadata: &TableMetadata,
     snapshot: &Snapshot,
@@ -173,6 +176,34 @@ pub(super) async fn compute(
         bytes.extend_from_slice(&payload);
         descriptors.push(descriptor);
         blob_metadata.push(blob);
+    }
+    // A snapshot has one statistics file, so blobs that are not recomputed must be copied.
+    if let Some(existing) = metadata
+        .statistics
+        .iter()
+        .find(|file| file.snapshot_id == snapshot.snapshot_id())
+    {
+        let computed = blob_metadata.len();
+        let (storage, object) = store.statistics_object(ctx, &existing.statistics_path)?;
+        let content = storage.get(&object).await?.bytes().await?;
+        for (mut descriptor, payload) in read_puffin_blobs(&content)? {
+            let blob: BlobMetadata = serde_json::from_value(descriptor.clone())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if blob_metadata[..computed]
+                .iter()
+                .any(|new| new.r#type == blob.r#type && new.fields == blob.fields)
+            {
+                continue;
+            }
+            descriptor["offset"] = bytes.len().into();
+            bytes.extend_from_slice(&payload);
+            descriptors.push(descriptor);
+            // Some readers reject blob types they do not know, so a blob that its writer left out
+            // of the table metadata stays out.
+            if existing.blob_metadata.contains(&blob) {
+                blob_metadata.push(blob);
+            }
+        }
     }
     let footer = append_puffin_footer(&mut bytes, descriptors)?;
     Ok((
