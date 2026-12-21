@@ -531,25 +531,26 @@ data:
                                 FilterExec: d_year@1 = 2002 AND d_moy@2 >= 3 AND d_moy@2 <= 6, projection=[d_date_sk@0]
                                   DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_moy], file_type=parquet, predicate=d_year@6 = 2002 AND d_moy@8 >= 3 AND d_moy@8 <= 6, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2002 AND 2002 <= d_year_max@1 AND d_moy_null_count@5 != row_count@3 AND d_moy_max@4 >= 3 AND d_moy_null_count@5 != row_count@3 AND d_moy_min@6 <= 6, required_guarantees=[d_year in (2002)]
                             DataSourceExec: file_groups={256 groups: [web_sales.parquet]}, projection=[ws_sold_date_sk@0 as #142, ws_bill_customer_sk@4 as #146], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                        HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#0@0, #43@0)]
-                          RepartitionExec: partitioning=Hash([#0@0], 256), input_partitions=256
-                            ProjectionExec: expr=[c_customer_sk@8 as #0, cd_gender@0 as #32, cd_marital_status@1 as #33, cd_education_status@2 as #34, cd_purchase_estimate@3 as #35, cd_credit_rating@4 as #36, cd_dep_count@5 as #37, cd_dep_employed_count@6 as #38, cd_dep_college_count@7 as #39]
-                              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(cd_demo_sk@0, c_current_cdemo_sk@1)], projection=[cd_gender@1, cd_marital_status@2, cd_education_status@3, cd_purchase_estimate@4, cd_credit_rating@5, cd_dep_count@6, cd_dep_employed_count@7, cd_dep_college_count@8, c_customer_sk@9]
-                                RepartitionExec: partitioning=Hash([cd_demo_sk@0], 256), input_partitions=1
-                                  DataSourceExec: file_groups={1 group: [customer_demographics.parquet]}, projection=[cd_demo_sk, cd_gender, cd_marital_status, cd_education_status, cd_purchase_estimate, cd_credit_rating, cd_dep_count, cd_dep_employed_count, cd_dep_college_count], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                RepartitionExec: partitioning=Hash([c_current_cdemo_sk@1], 256), input_partitions=7
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ca_address_sk@0, c_current_addr_sk@2)], projection=[c_customer_sk@1, c_current_cdemo_sk@2]
+                        RepartitionExec: partitioning=Hash([#0@0], 256), input_partitions=256
+                          HashJoinExec: mode=Partitioned, join_type=Inner, on=[(#31@0, #2@1)], projection=[#0@9, #32@1, #33@2, #34@3, #35@4, #36@5, #37@6, #38@7, #39@8]
+                            RepartitionExec: partitioning=Hash([#31@0], 256), input_partitions=1
+                              DataSourceExec: file_groups={1 group: [customer_demographics.parquet]}, projection=[cd_demo_sk@0 as #31, cd_gender@1 as #32, cd_marital_status@2 as #33, cd_education_status@3 as #34, cd_purchase_estimate@4 as #35, cd_credit_rating@5 as #36, cd_dep_count@6 as #37, cd_dep_employed_count@7 as #38, cd_dep_college_count@8 as #39], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                            RepartitionExec: partitioning=Hash([#2@1], 256), input_partitions=256
+                              HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#0@0, #43@0)]
+                                RepartitionExec: partitioning=Hash([#0@0], 256), input_partitions=7
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#18@0, #4@2)], projection=[#0@1, #2@2]
                                     CoalescePartitionsExec
-                                      FilterExec: ca_county@1 IN (SET) ([Clinton County, Platte County, Franklin County, Louisa County, Harmon County]), projection=[ca_address_sk@0]
-                                        DataSourceExec: file_groups={2 groups: [customer_address.parquet]}, projection=[ca_address_sk, ca_county], file_type=parquet, predicate=ca_county@7 IN (SET) ([Clinton County, Platte County, Franklin County, Louisa County, Harmon County]), pruning_predicate=ca_county_null_count@2 != row_count@3 AND ca_county_min@0 <= Clinton County AND Clinton County <= ca_county_max@1 OR ca_county_null_count@2 != row_count@3 AND ca_county_min@0 <= Platte County AND Platte County <= ca_county_max@1 OR ca_county_null_count@2 != row_count@3 AND ca_county_min@0 <= Franklin County AND Franklin County <= ca_county_max@1 OR ca_county_null_count@2 != row_count@3 AND ca_county_min@0 <= Louisa County AND Louisa County <= ca_county_max@1 OR ca_county_null_count@2 != row_count@3 AND ca_county_min@0 <= Harmon County AND Harmon County <= ca_county_max@1, required_guarantees=[ca_county in (Clinton County, Franklin County, Harmon County, Louisa County, Platte County)]
-                                    DataSourceExec: file_groups={7 groups: [customer.parquet]}, projection=[c_customer_sk, c_current_cdemo_sk, c_current_addr_sk], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                          RepartitionExec: partitioning=Hash([#43@0], 256), input_partitions=256
-                            HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#63@0, #40@0)], projection=[#43@1]
-                              CoalescePartitionsExec
-                                ProjectionExec: expr=[d_date_sk@0 as #63]
-                                  FilterExec: d_year@1 = 2002 AND d_moy@2 >= 3 AND d_moy@2 <= 6, projection=[d_date_sk@0]
-                                    DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_moy], file_type=parquet, predicate=d_year@6 = 2002 AND d_moy@8 >= 3 AND d_moy@8 <= 6, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2002 AND 2002 <= d_year_max@1 AND d_moy_null_count@5 != row_count@3 AND d_moy_max@4 >= 3 AND d_moy_null_count@5 != row_count@3 AND d_moy_min@6 <= 6, required_guarantees=[d_year in (2002)]
-                              DataSourceExec: file_groups={256 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk@0 as #40, ss_customer_sk@3 as #43], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                      ProjectionExec: expr=[ca_address_sk@0 as #18]
+                                        FilterExec: ca_county@1 IN (SET) ([Clinton County, Platte County, Franklin County, Louisa County, Harmon County]), projection=[ca_address_sk@0]
+                                          DataSourceExec: file_groups={2 groups: [customer_address.parquet]}, projection=[ca_address_sk, ca_county], file_type=parquet, predicate=ca_county@7 IN (SET) ([Clinton County, Platte County, Franklin County, Louisa County, Harmon County]), pruning_predicate=ca_county_null_count@2 != row_count@3 AND ca_county_min@0 <= Clinton County AND Clinton County <= ca_county_max@1 OR ca_county_null_count@2 != row_count@3 AND ca_county_min@0 <= Platte County AND Platte County <= ca_county_max@1 OR ca_county_null_count@2 != row_count@3 AND ca_county_min@0 <= Franklin County AND Franklin County <= ca_county_max@1 OR ca_county_null_count@2 != row_count@3 AND ca_county_min@0 <= Louisa County AND Louisa County <= ca_county_max@1 OR ca_county_null_count@2 != row_count@3 AND ca_county_min@0 <= Harmon County AND Harmon County <= ca_county_max@1, required_guarantees=[ca_county in (Clinton County, Franklin County, Harmon County, Louisa County, Platte County)]
+                                    DataSourceExec: file_groups={7 groups: [customer.parquet]}, projection=[c_customer_sk@0 as #0, c_current_cdemo_sk@2 as #2, c_current_addr_sk@4 as #4], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                RepartitionExec: partitioning=Hash([#43@0], 256), input_partitions=256
+                                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#63@0, #40@0)], projection=[#43@1]
+                                    CoalescePartitionsExec
+                                      ProjectionExec: expr=[d_date_sk@0 as #63]
+                                        FilterExec: d_year@1 = 2002 AND d_moy@2 >= 3 AND d_moy@2 <= 6, projection=[d_date_sk@0]
+                                          DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_moy], file_type=parquet, predicate=d_year@6 = 2002 AND d_moy@8 >= 3 AND d_moy@8 <= 6, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2002 AND 2002 <= d_year_max@1 AND d_moy_null_count@5 != row_count@3 AND d_moy_max@4 >= 3 AND d_moy_null_count@5 != row_count@3 AND d_moy_min@6 <= 6, required_guarantees=[d_year in (2002)]
+                                    DataSourceExec: file_groups={256 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk@0 as #40, ss_customer_sk@3 as #43], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                       RepartitionExec: partitioning=Hash([#273@0], 256), input_partitions=256
                         HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#300@0, #266@0)], projection=[#273@1]
                           CoalescePartitionsExec
@@ -2042,25 +2043,26 @@ data:
                                 FilterExec: d_year@1 = 2000 AND d_qoy@2 < 4, projection=[d_date_sk@0]
                                   DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_qoy], file_type=parquet, predicate=d_year@6 = 2000 AND d_qoy@10 < 4, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2000 AND 2000 <= d_year_max@1 AND d_qoy_null_count@5 != row_count@3 AND d_qoy_min@4 < 4, required_guarantees=[d_year in (2000)]
                             DataSourceExec: file_groups={256 groups: [web_sales.parquet]}, projection=[ws_sold_date_sk@0 as #142, ws_bill_customer_sk@4 as #146], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                        HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#0@0, #43@0)]
-                          RepartitionExec: partitioning=Hash([#0@0], 256), input_partitions=256
-                            ProjectionExec: expr=[c_customer_sk@6 as #0, ca_state@5 as #26, cd_gender@0 as #32, cd_marital_status@1 as #33, cd_dep_count@2 as #37, cd_dep_employed_count@3 as #38, cd_dep_college_count@4 as #39]
-                              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(cd_demo_sk@0, c_current_cdemo_sk@2)], projection=[cd_gender@1, cd_marital_status@2, cd_dep_count@3, cd_dep_employed_count@4, cd_dep_college_count@5, ca_state@6, c_customer_sk@7]
-                                RepartitionExec: partitioning=Hash([cd_demo_sk@0], 256), input_partitions=1
-                                  DataSourceExec: file_groups={1 group: [customer_demographics.parquet]}, projection=[cd_demo_sk, cd_gender, cd_marital_status, cd_dep_count, cd_dep_employed_count, cd_dep_college_count], file_type=parquet
-                                RepartitionExec: partitioning=Hash([c_current_cdemo_sk@2], 256), input_partitions=256
-                                  HashJoinExec: mode=Partitioned, join_type=Inner, on=[(ca_address_sk@0, c_current_addr_sk@2)], projection=[ca_state@1, c_customer_sk@2, c_current_cdemo_sk@3]
-                                    RepartitionExec: partitioning=Hash([ca_address_sk@0], 256), input_partitions=2
-                                      DataSourceExec: file_groups={2 groups: [customer_address.parquet]}, projection=[ca_address_sk, ca_state], file_type=parquet
-                                    RepartitionExec: partitioning=Hash([c_current_addr_sk@2], 256), input_partitions=7
-                                      DataSourceExec: file_groups={7 groups: [customer.parquet]}, projection=[c_customer_sk, c_current_cdemo_sk, c_current_addr_sk], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                          RepartitionExec: partitioning=Hash([#43@0], 256), input_partitions=256
-                            HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#63@0, #40@0)], projection=[#43@1]
-                              CoalescePartitionsExec
-                                ProjectionExec: expr=[d_date_sk@0 as #63]
-                                  FilterExec: d_year@1 = 2000 AND d_qoy@2 < 4, projection=[d_date_sk@0]
-                                    DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_qoy], file_type=parquet, predicate=d_year@6 = 2000 AND d_qoy@10 < 4, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2000 AND 2000 <= d_year_max@1 AND d_qoy_null_count@5 != row_count@3 AND d_qoy_min@4 < 4, required_guarantees=[d_year in (2000)]
-                              DataSourceExec: file_groups={256 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk@0 as #40, ss_customer_sk@3 as #43], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                        RepartitionExec: partitioning=Hash([#0@0], 256), input_partitions=256
+                          ProjectionExec: expr=[#0@6 as #0, ca_state@5 as #26, cd_gender@0 as #32, cd_marital_status@1 as #33, cd_dep_count@2 as #37, cd_dep_employed_count@3 as #38, cd_dep_college_count@4 as #39]
+                            HashJoinExec: mode=Partitioned, join_type=Inner, on=[(cd_demo_sk@0, #2@2)], projection=[cd_gender@1, cd_marital_status@2, cd_dep_count@3, cd_dep_employed_count@4, cd_dep_college_count@5, ca_state@6, #0@7]
+                              RepartitionExec: partitioning=Hash([cd_demo_sk@0], 256), input_partitions=1
+                                DataSourceExec: file_groups={1 group: [customer_demographics.parquet]}, projection=[cd_demo_sk, cd_gender, cd_marital_status, cd_dep_count, cd_dep_employed_count, cd_dep_college_count], file_type=parquet
+                              RepartitionExec: partitioning=Hash([#2@2], 256), input_partitions=256
+                                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(ca_address_sk@0, #4@2)], projection=[ca_state@1, #0@2, #2@3]
+                                  RepartitionExec: partitioning=Hash([ca_address_sk@0], 256), input_partitions=2
+                                    DataSourceExec: file_groups={2 groups: [customer_address.parquet]}, projection=[ca_address_sk, ca_state], file_type=parquet
+                                  RepartitionExec: partitioning=Hash([#4@2], 256), input_partitions=256
+                                    HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#0@0, #43@0)]
+                                      RepartitionExec: partitioning=Hash([#0@0], 256), input_partitions=7
+                                        DataSourceExec: file_groups={7 groups: [customer.parquet]}, projection=[c_customer_sk@0 as #0, c_current_cdemo_sk@2 as #2, c_current_addr_sk@4 as #4], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                      RepartitionExec: partitioning=Hash([#43@0], 256), input_partitions=256
+                                        HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#63@0, #40@0)], projection=[#43@1]
+                                          CoalescePartitionsExec
+                                            ProjectionExec: expr=[d_date_sk@0 as #63]
+                                              FilterExec: d_year@1 = 2000 AND d_qoy@2 < 4, projection=[d_date_sk@0]
+                                                DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_qoy], file_type=parquet, predicate=d_year@6 = 2000 AND d_qoy@10 < 4, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2000 AND 2000 <= d_year_max@1 AND d_qoy_null_count@5 != row_count@3 AND d_qoy_min@4 < 4, required_guarantees=[d_year in (2000)]
+                                          DataSourceExec: file_groups={256 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk@0 as #40, ss_customer_sk@3 as #43], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
 ---
 name: "test_tpcds_sf1000_query_plan[36]"
 data:
@@ -3043,56 +3045,56 @@ data:
                         AggregateExec: mode=FinalPartitioned, gby=[#168@0 as #168], aggr=[sum(catalog_sales.#156)]
                           RepartitionExec: partitioning=Hash([#168@0], 256), input_partitions=256
                             AggregateExec: mode=Partial, gby=[#168@1 as #168], aggr=[sum(catalog_sales.#156)]
-                              HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#274@0, #191@2)], projection=[#156@0, #168@1]
-                                CoalescePartitionsExec
-                                  ProjectionExec: expr=[d_date@0 as #274]
-                                    FilterExec: d_week_seq@1 = scalar_subquery(<pending>), projection=[d_date@0]
-                                      DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date, d_week_seq], file_type=parquet, predicate=d_week_seq@4 = scalar_subquery(<pending>), pruning_predicate=d_week_seq_null_count@2 != row_count@3 AND d_week_seq_min@0 <= scalar_subquery(<pending>) AND scalar_subquery(<pending>) <= d_week_seq_max@1, required_guarantees=[]
-                                ProjectionExec: expr=[cs_ext_sales_price@2 as #156, i_item_id@1 as #168, d_date@0 as #191]
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, cs_sold_date_sk@1)], projection=[d_date@1, i_item_id@2, cs_ext_sales_price@4]
-                                    CoalescePartitionsExec
-                                      DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_date], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                    HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, cs_item_sk@1)], projection=[i_item_id@1, cs_sold_date_sk@2, cs_ext_sales_price@4]
-                                      RepartitionExec: partitioning=Hash([i_item_sk@0], 256), input_partitions=1
-                                        DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                      RepartitionExec: partitioning=Hash([cs_item_sk@1], 256), input_partitions=256
-                                        DataSourceExec: file_groups={256 groups: [catalog_sales.parquet]}, projection=[cs_sold_date_sk, cs_item_sk, cs_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                              ProjectionExec: expr=[cs_ext_sales_price@1 as #156, i_item_id@0 as #168]
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#189@0, cs_sold_date_sk@1)], projection=[i_item_id@1, cs_ext_sales_price@3]
+                                  CoalescePartitionsExec
+                                    HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#274@0, #191@1)], projection=[#189@0]
+                                      CoalescePartitionsExec
+                                        ProjectionExec: expr=[d_date@0 as #274]
+                                          FilterExec: d_week_seq@1 = scalar_subquery(<pending>), projection=[d_date@0]
+                                            DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date, d_week_seq], file_type=parquet, predicate=d_week_seq@4 = scalar_subquery(<pending>), pruning_predicate=d_week_seq_null_count@2 != row_count@3 AND d_week_seq_min@0 <= scalar_subquery(<pending>) AND scalar_subquery(<pending>) <= d_week_seq_max@1, required_guarantees=[]
+                                      DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk@0 as #189, d_date@2 as #191], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                  HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, cs_item_sk@1)], projection=[i_item_id@1, cs_sold_date_sk@2, cs_ext_sales_price@4]
+                                    RepartitionExec: partitioning=Hash([i_item_sk@0], 256), input_partitions=1
+                                      DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                    RepartitionExec: partitioning=Hash([cs_item_sk@1], 256), input_partitions=256
+                                      DataSourceExec: file_groups={256 groups: [catalog_sales.parquet]}, projection=[cs_sold_date_sk, cs_item_sk, cs_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                       ProjectionExec: expr=[#24@0 as #131, sum(store_sales.#15)@1 as #132]
                         AggregateExec: mode=FinalPartitioned, gby=[#24@0 as #24], aggr=[sum(store_sales.#15)]
                           RepartitionExec: partitioning=Hash([#24@0], 256), input_partitions=256
                             AggregateExec: mode=Partial, gby=[#24@1 as #24], aggr=[sum(store_sales.#15)]
-                              HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#130@0, #47@2)], projection=[#15@0, #24@1]
-                                CoalescePartitionsExec
-                                  ProjectionExec: expr=[d_date@0 as #130]
-                                    FilterExec: d_week_seq@1 = scalar_subquery(<pending>), projection=[d_date@0]
-                                      DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date, d_week_seq], file_type=parquet, predicate=d_week_seq@4 = scalar_subquery(<pending>), pruning_predicate=d_week_seq_null_count@2 != row_count@3 AND d_week_seq_min@0 <= scalar_subquery(<pending>) AND scalar_subquery(<pending>) <= d_week_seq_max@1, required_guarantees=[]
-                                ProjectionExec: expr=[ss_ext_sales_price@2 as #15, i_item_id@1 as #24, d_date@0 as #47]
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@1)], projection=[d_date@1, i_item_id@2, ss_ext_sales_price@4]
-                                    CoalescePartitionsExec
-                                      DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_date], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                    HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@1)], projection=[i_item_id@1, ss_sold_date_sk@2, ss_ext_sales_price@4]
-                                      RepartitionExec: partitioning=Hash([i_item_sk@0], 256), input_partitions=1
-                                        DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                      RepartitionExec: partitioning=Hash([ss_item_sk@1], 256), input_partitions=256
-                                        DataSourceExec: file_groups={256 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk, ss_item_sk, ss_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                              ProjectionExec: expr=[ss_ext_sales_price@1 as #15, i_item_id@0 as #24]
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#45@0, ss_sold_date_sk@1)], projection=[i_item_id@1, ss_ext_sales_price@3]
+                                  CoalescePartitionsExec
+                                    HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#130@0, #47@1)], projection=[#45@0]
+                                      CoalescePartitionsExec
+                                        ProjectionExec: expr=[d_date@0 as #130]
+                                          FilterExec: d_week_seq@1 = scalar_subquery(<pending>), projection=[d_date@0]
+                                            DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date, d_week_seq], file_type=parquet, predicate=d_week_seq@4 = scalar_subquery(<pending>), pruning_predicate=d_week_seq_null_count@2 != row_count@3 AND d_week_seq_min@0 <= scalar_subquery(<pending>) AND scalar_subquery(<pending>) <= d_week_seq_max@1, required_guarantees=[]
+                                      DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk@0 as #45, d_date@2 as #47], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                  HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@1)], projection=[i_item_id@1, ss_sold_date_sk@2, ss_ext_sales_price@4]
+                                    RepartitionExec: partitioning=Hash([i_item_sk@0], 256), input_partitions=1
+                                      DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                    RepartitionExec: partitioning=Hash([ss_item_sk@1], 256), input_partitions=256
+                                      DataSourceExec: file_groups={256 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk, ss_item_sk, ss_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                     ProjectionExec: expr=[#312@0 as #419, sum(web_sales.#300)@1 as #420]
                       AggregateExec: mode=FinalPartitioned, gby=[#312@0 as #312], aggr=[sum(web_sales.#300)]
                         RepartitionExec: partitioning=Hash([#312@0], 256), input_partitions=256
                           AggregateExec: mode=Partial, gby=[#312@1 as #312], aggr=[sum(web_sales.#300)]
-                            HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#418@0, #335@2)], projection=[#300@0, #312@1]
-                              CoalescePartitionsExec
-                                ProjectionExec: expr=[d_date@0 as #418]
-                                  FilterExec: d_week_seq@1 = scalar_subquery(<pending>), projection=[d_date@0]
-                                    DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date, d_week_seq], file_type=parquet, predicate=d_week_seq@4 = scalar_subquery(<pending>), pruning_predicate=d_week_seq_null_count@2 != row_count@3 AND d_week_seq_min@0 <= scalar_subquery(<pending>) AND scalar_subquery(<pending>) <= d_week_seq_max@1, required_guarantees=[]
-                              ProjectionExec: expr=[ws_ext_sales_price@2 as #300, i_item_id@1 as #312, d_date@0 as #335]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ws_sold_date_sk@1)], projection=[d_date@1, i_item_id@2, ws_ext_sales_price@4]
-                                  CoalescePartitionsExec
-                                    DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_date], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                  HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, ws_item_sk@1)], projection=[i_item_id@1, ws_sold_date_sk@2, ws_ext_sales_price@4]
-                                    RepartitionExec: partitioning=Hash([i_item_sk@0], 256), input_partitions=1
-                                      DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                    RepartitionExec: partitioning=Hash([ws_item_sk@1], 256), input_partitions=256
-                                      DataSourceExec: file_groups={256 groups: [web_sales.parquet]}, projection=[ws_sold_date_sk, ws_item_sk, ws_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                            ProjectionExec: expr=[ws_ext_sales_price@1 as #300, i_item_id@0 as #312]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#333@0, ws_sold_date_sk@1)], projection=[i_item_id@1, ws_ext_sales_price@3]
+                                CoalescePartitionsExec
+                                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#418@0, #335@1)], projection=[#333@0]
+                                    CoalescePartitionsExec
+                                      ProjectionExec: expr=[d_date@0 as #418]
+                                        FilterExec: d_week_seq@1 = scalar_subquery(<pending>), projection=[d_date@0]
+                                          DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date, d_week_seq], file_type=parquet, predicate=d_week_seq@4 = scalar_subquery(<pending>), pruning_predicate=d_week_seq_null_count@2 != row_count@3 AND d_week_seq_min@0 <= scalar_subquery(<pending>) AND scalar_subquery(<pending>) <= d_week_seq_max@1, required_guarantees=[]
+                                    DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk@0 as #333, d_date@2 as #335], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, ws_item_sk@1)], projection=[i_item_id@1, ws_sold_date_sk@2, ws_ext_sales_price@4]
+                                  RepartitionExec: partitioning=Hash([i_item_sk@0], 256), input_partitions=1
+                                    DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                  RepartitionExec: partitioning=Hash([ws_item_sk@1], 256), input_partitions=256
+                                    DataSourceExec: file_groups={256 groups: [web_sales.parquet]}, projection=[ws_sold_date_sk, ws_item_sk, ws_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
         ProjectionExec: expr=[d_week_seq@0 as #129]
           FilterExec: d_date@0 = 2000-02-12, projection=[d_week_seq@1]
             DataSourceExec: file_groups={256 groups: [date_dim.parquet]}, projection=[d_date, d_week_seq], file_type=parquet, predicate=d_date@2 = 2000-02-12, pruning_predicate=d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-02-12 AND 2000-02-12 <= d_date_max@1, required_guarantees=[d_date in (2000-02-12)]
@@ -3689,25 +3691,26 @@ data:
                                 FilterExec: d_year@1 = 2002 AND d_moy@2 >= 2 AND d_moy@2 <= 4, projection=[d_date_sk@0]
                                   DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_moy], file_type=parquet, predicate=d_year@6 = 2002 AND d_moy@8 >= 2 AND d_moy@8 <= 4, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2002 AND 2002 <= d_year_max@1 AND d_moy_null_count@5 != row_count@3 AND d_moy_max@4 >= 2 AND d_moy_null_count@5 != row_count@3 AND d_moy_min@6 <= 4, required_guarantees=[d_year in (2002)]
                             DataSourceExec: file_groups={256 groups: [web_sales.parquet]}, projection=[ws_sold_date_sk@0 as #142, ws_bill_customer_sk@4 as #146], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                        HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#0@0, #43@0)]
-                          RepartitionExec: partitioning=Hash([#0@0], 256), input_partitions=256
-                            ProjectionExec: expr=[c_customer_sk@5 as #0, cd_gender@0 as #32, cd_marital_status@1 as #33, cd_education_status@2 as #34, cd_purchase_estimate@3 as #35, cd_credit_rating@4 as #36]
-                              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(cd_demo_sk@0, c_current_cdemo_sk@1)], projection=[cd_gender@1, cd_marital_status@2, cd_education_status@3, cd_purchase_estimate@4, cd_credit_rating@5, c_customer_sk@6]
-                                RepartitionExec: partitioning=Hash([cd_demo_sk@0], 256), input_partitions=1
-                                  DataSourceExec: file_groups={1 group: [customer_demographics.parquet]}, projection=[cd_demo_sk, cd_gender, cd_marital_status, cd_education_status, cd_purchase_estimate, cd_credit_rating], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                RepartitionExec: partitioning=Hash([c_current_cdemo_sk@1], 256), input_partitions=7
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ca_address_sk@0, c_current_addr_sk@2)], projection=[c_customer_sk@1, c_current_cdemo_sk@2]
+                        RepartitionExec: partitioning=Hash([#0@0], 256), input_partitions=256
+                          HashJoinExec: mode=Partitioned, join_type=Inner, on=[(#31@0, #2@1)], projection=[#0@6, #32@1, #33@2, #34@3, #35@4, #36@5]
+                            RepartitionExec: partitioning=Hash([#31@0], 256), input_partitions=1
+                              DataSourceExec: file_groups={1 group: [customer_demographics.parquet]}, projection=[cd_demo_sk@0 as #31, cd_gender@1 as #32, cd_marital_status@2 as #33, cd_education_status@3 as #34, cd_purchase_estimate@4 as #35, cd_credit_rating@5 as #36], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                            RepartitionExec: partitioning=Hash([#2@1], 256), input_partitions=256
+                              HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#0@0, #43@0)]
+                                RepartitionExec: partitioning=Hash([#0@0], 256), input_partitions=7
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#18@0, #4@2)], projection=[#0@1, #2@2]
                                     CoalescePartitionsExec
-                                      FilterExec: ca_state@1 = IN OR ca_state@1 = VA OR ca_state@1 = MS, projection=[ca_address_sk@0]
-                                        DataSourceExec: file_groups={2 groups: [customer_address.parquet]}, projection=[ca_address_sk, ca_state], file_type=parquet, predicate=ca_state@8 = IN OR ca_state@8 = VA OR ca_state@8 = MS, pruning_predicate=ca_state_null_count@2 != row_count@3 AND ca_state_min@0 <= IN AND IN <= ca_state_max@1 OR ca_state_null_count@2 != row_count@3 AND ca_state_min@0 <= VA AND VA <= ca_state_max@1 OR ca_state_null_count@2 != row_count@3 AND ca_state_min@0 <= MS AND MS <= ca_state_max@1, required_guarantees=[ca_state in (IN, MS, VA)]
-                                    DataSourceExec: file_groups={7 groups: [customer.parquet]}, projection=[c_customer_sk, c_current_cdemo_sk, c_current_addr_sk], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                          RepartitionExec: partitioning=Hash([#43@0], 256), input_partitions=256
-                            HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#63@0, #40@0)], projection=[#43@1]
-                              CoalescePartitionsExec
-                                ProjectionExec: expr=[d_date_sk@0 as #63]
-                                  FilterExec: d_year@1 = 2002 AND d_moy@2 >= 2 AND d_moy@2 <= 4, projection=[d_date_sk@0]
-                                    DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_moy], file_type=parquet, predicate=d_year@6 = 2002 AND d_moy@8 >= 2 AND d_moy@8 <= 4, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2002 AND 2002 <= d_year_max@1 AND d_moy_null_count@5 != row_count@3 AND d_moy_max@4 >= 2 AND d_moy_null_count@5 != row_count@3 AND d_moy_min@6 <= 4, required_guarantees=[d_year in (2002)]
-                              DataSourceExec: file_groups={256 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk@0 as #40, ss_customer_sk@3 as #43], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                      ProjectionExec: expr=[ca_address_sk@0 as #18]
+                                        FilterExec: ca_state@1 = IN OR ca_state@1 = VA OR ca_state@1 = MS, projection=[ca_address_sk@0]
+                                          DataSourceExec: file_groups={2 groups: [customer_address.parquet]}, projection=[ca_address_sk, ca_state], file_type=parquet, predicate=ca_state@8 = IN OR ca_state@8 = VA OR ca_state@8 = MS, pruning_predicate=ca_state_null_count@2 != row_count@3 AND ca_state_min@0 <= IN AND IN <= ca_state_max@1 OR ca_state_null_count@2 != row_count@3 AND ca_state_min@0 <= VA AND VA <= ca_state_max@1 OR ca_state_null_count@2 != row_count@3 AND ca_state_min@0 <= MS AND MS <= ca_state_max@1, required_guarantees=[ca_state in (IN, MS, VA)]
+                                    DataSourceExec: file_groups={7 groups: [customer.parquet]}, projection=[c_customer_sk@0 as #0, c_current_cdemo_sk@2 as #2, c_current_addr_sk@4 as #4], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                RepartitionExec: partitioning=Hash([#43@0], 256), input_partitions=256
+                                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#63@0, #40@0)], projection=[#43@1]
+                                    CoalescePartitionsExec
+                                      ProjectionExec: expr=[d_date_sk@0 as #63]
+                                        FilterExec: d_year@1 = 2002 AND d_moy@2 >= 2 AND d_moy@2 <= 4, projection=[d_date_sk@0]
+                                          DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_moy], file_type=parquet, predicate=d_year@6 = 2002 AND d_moy@8 >= 2 AND d_moy@8 <= 4, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2002 AND 2002 <= d_year_max@1 AND d_moy_null_count@5 != row_count@3 AND d_moy_max@4 >= 2 AND d_moy_null_count@5 != row_count@3 AND d_moy_min@6 <= 4, required_guarantees=[d_year in (2002)]
+                                    DataSourceExec: file_groups={256 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk@0 as #40, ss_customer_sk@3 as #43], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                     HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#300@0, #266@0)], projection=[#273@1]
                       CoalescePartitionsExec
                         ProjectionExec: expr=[d_date_sk@0 as #300]
@@ -3730,29 +3733,29 @@ data:
                     AggregateExec: mode=FinalPartitioned, gby=[#75@0 as #75, #74@1 as #74, __grouping_id@2 as __grouping_id], aggr=[sum(store_sales.#22)]
                       RepartitionExec: partitioning=Hash([#75@0, #74@1, __grouping_id@2], 256), input_partitions=256
                         AggregateExec: mode=Partial, gby=[(NULL as #75, NULL as #74), (#75@2 as #75, NULL as #74), (#75@2 as #75, #74@1 as #74)], aggr=[sum(store_sales.#22)]
-                          HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#163@0, #75@2)]
-                            ProjectionExec: expr=[#127@0 as #163]
-                              PartitionedTopKExec: fn=rank, fetch=5, partition=[#127@0], order=[sum(store_sales.#102)@1 DESC NULLS LAST], emit=[rank() PARTITION BY [store.#127] ORDER BY [sum(store_sales.#102) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
-                                AggregateExec: mode=FinalPartitioned, gby=[#127@0 as #127], aggr=[sum(store_sales.#102)]
-                                  RepartitionExec: partitioning=Hash([#127@0], 256), input_partitions=256
-                                    AggregateExec: mode=Partial, gby=[#127@1 as #127], aggr=[sum(store_sales.#102)]
-                                      ProjectionExec: expr=[ss_net_profit@1 as #102, s_state@0 as #127]
-                                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_store_sk@0, ss_store_sk@0)], projection=[s_state@1, ss_net_profit@3]
-                                          DataSourceExec: file_groups={1 group: [store.parquet]}, projection=[s_store_sk, s_state], file_type=parquet
-                                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_store_sk@2, ss_net_profit@3]
-                                            CoalescePartitionsExec
-                                              FilterExec: d_month_seq@1 >= 1180 AND d_month_seq@1 <= 1191, projection=[d_date_sk@0]
-                                                DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_month_seq], file_type=parquet, predicate=d_month_seq@3 >= 1180 AND d_month_seq@3 <= 1191, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1180 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1191, required_guarantees=[]
-                                            DataSourceExec: file_groups={256 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk, ss_store_sk, ss_net_profit], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                            RepartitionExec: partitioning=Hash([#75@2], 256), input_partitions=256
-                              ProjectionExec: expr=[ss_net_profit@2 as #22, s_county@0 as #74, s_state@1 as #75]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_store_sk@0, ss_store_sk@0)], projection=[s_county@1, s_state@2, ss_net_profit@4]
-                                  DataSourceExec: file_groups={1 group: [store.parquet]}, projection=[s_store_sk, s_county, s_state], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_store_sk@2, ss_net_profit@3]
-                                    CoalescePartitionsExec
-                                      FilterExec: d_month_seq@1 >= 1180 AND d_month_seq@1 <= 1191, projection=[d_date_sk@0]
-                                        DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_month_seq], file_type=parquet, predicate=d_month_seq@3 >= 1180 AND d_month_seq@3 <= 1191, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1180 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1191, required_guarantees=[]
-                                    DataSourceExec: file_groups={256 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk, ss_store_sk, ss_net_profit], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                          ProjectionExec: expr=[ss_net_profit@2 as #22, #74@0 as #74, #75@1 as #75]
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#51@0, ss_store_sk@0)], projection=[#74@1, #75@2, ss_net_profit@4]
+                              CoalescePartitionsExec
+                                HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#75@2, #163@0)]
+                                  DataSourceExec: file_groups={1 group: [store.parquet]}, projection=[s_store_sk@0 as #51, s_county@23 as #74, s_state@24 as #75], file_type=parquet
+                                  ProjectionExec: expr=[#127@0 as #163]
+                                    PartitionedTopKExec: fn=rank, fetch=5, partition=[#127@0], order=[sum(store_sales.#102)@1 DESC NULLS LAST], emit=[rank() PARTITION BY [store.#127] ORDER BY [sum(store_sales.#102) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                                      AggregateExec: mode=FinalPartitioned, gby=[#127@0 as #127], aggr=[sum(store_sales.#102)]
+                                        RepartitionExec: partitioning=Hash([#127@0], 256), input_partitions=256
+                                          AggregateExec: mode=Partial, gby=[#127@1 as #127], aggr=[sum(store_sales.#102)]
+                                            ProjectionExec: expr=[ss_net_profit@1 as #102, s_state@0 as #127]
+                                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_store_sk@0, ss_store_sk@0)], projection=[s_state@1, ss_net_profit@3]
+                                                DataSourceExec: file_groups={1 group: [store.parquet]}, projection=[s_store_sk, s_state], file_type=parquet
+                                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_store_sk@2, ss_net_profit@3]
+                                                  CoalescePartitionsExec
+                                                    FilterExec: d_month_seq@1 >= 1180 AND d_month_seq@1 <= 1191, projection=[d_date_sk@0]
+                                                      DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_month_seq], file_type=parquet, predicate=d_month_seq@3 >= 1180 AND d_month_seq@3 <= 1191, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1180 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1191, required_guarantees=[]
+                                                  DataSourceExec: file_groups={256 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk, ss_store_sk, ss_net_profit], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_store_sk@2, ss_net_profit@3]
+                                CoalescePartitionsExec
+                                  FilterExec: d_month_seq@1 >= 1180 AND d_month_seq@1 <= 1191, projection=[d_date_sk@0]
+                                    DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_month_seq], file_type=parquet, predicate=d_month_seq@3 >= 1180 AND d_month_seq@3 <= 1191, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1180 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1191, required_guarantees=[]
+                                DataSourceExec: file_groups={256 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk, ss_store_sk, ss_net_profit], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
 ---
 name: "test_tpcds_sf1000_query_plan[71]"
 data:
@@ -4468,69 +4471,69 @@ data:
                     AggregateExec: mode=FinalPartitioned, gby=[#292@0 as #292], aggr=[sum(web_returns.#281)]
                       RepartitionExec: partitioning=Hash([#292@0], 256), input_partitions=256
                         AggregateExec: mode=Partial, gby=[#292@1 as #292], aggr=[sum(web_returns.#281)]
-                          HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#398@0, #315@2)], projection=[#281@0, #292@1]
-                            CoalescePartitionsExec
-                              ProjectionExec: expr=[#343@0 as #398]
-                                HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#397@0, #345@1)], projection=[#343@0]
+                          ProjectionExec: expr=[wr_return_quantity@1 as #281, i_item_id@0 as #292]
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#313@0, wr_returned_date_sk@1)], projection=[i_item_id@1, wr_return_quantity@3]
+                              CoalescePartitionsExec
+                                HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#398@0, #315@1)], projection=[#313@0]
                                   CoalescePartitionsExec
-                                    ProjectionExec: expr=[d_week_seq@0 as #397]
-                                      FilterExec: d_date@0 = 2000-04-29 OR d_date@0 = 2000-09-09 OR d_date@0 = 2000-11-02, projection=[d_week_seq@1]
-                                        DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date, d_week_seq], file_type=parquet, predicate=d_date@2 = 2000-04-29 OR d_date@2 = 2000-09-09 OR d_date@2 = 2000-11-02, pruning_predicate=d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-04-29 AND 2000-04-29 <= d_date_max@1 OR d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-09-09 AND 2000-09-09 <= d_date_max@1 OR d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-11-02 AND 2000-11-02 <= d_date_max@1, required_guarantees=[d_date in (2000-04-29, 2000-09-09, 2000-11-02)]
-                                  DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date@2 as #343, d_week_seq@4 as #345], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                            ProjectionExec: expr=[wr_return_quantity@2 as #281, i_item_id@1 as #292, d_date@0 as #315]
-                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, wr_returned_date_sk@1)], projection=[d_date@1, i_item_id@2, wr_return_quantity@4]
-                                CoalescePartitionsExec
-                                  DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_date], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, wr_item_sk@1)], projection=[i_item_id@1, wr_returned_date_sk@2, wr_return_quantity@4]
-                                  RepartitionExec: partitioning=Hash([i_item_sk@0], 256), input_partitions=1
-                                    DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                  RepartitionExec: partitioning=Hash([wr_item_sk@1], 256), input_partitions=39
-                                    DataSourceExec: file_groups={39 groups: [web_returns.parquet]}, projection=[wr_returned_date_sk, wr_item_sk, wr_return_quantity], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                    ProjectionExec: expr=[#343@0 as #398]
+                                      HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#397@0, #345@1)], projection=[#343@0]
+                                        CoalescePartitionsExec
+                                          ProjectionExec: expr=[d_week_seq@0 as #397]
+                                            FilterExec: d_date@0 = 2000-04-29 OR d_date@0 = 2000-09-09 OR d_date@0 = 2000-11-02, projection=[d_week_seq@1]
+                                              DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date, d_week_seq], file_type=parquet, predicate=d_date@2 = 2000-04-29 OR d_date@2 = 2000-09-09 OR d_date@2 = 2000-11-02, pruning_predicate=d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-04-29 AND 2000-04-29 <= d_date_max@1 OR d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-09-09 AND 2000-09-09 <= d_date_max@1 OR d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-11-02 AND 2000-11-02 <= d_date_max@1, required_guarantees=[d_date in (2000-04-29, 2000-09-09, 2000-11-02)]
+                                        DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date@2 as #343, d_week_seq@4 as #345], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                  DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk@0 as #313, d_date@2 as #315], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, wr_item_sk@1)], projection=[i_item_id@1, wr_returned_date_sk@2, wr_return_quantity@4]
+                                RepartitionExec: partitioning=Hash([i_item_sk@0], 256), input_partitions=1
+                                  DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                RepartitionExec: partitioning=Hash([wr_item_sk@1], 256), input_partitions=39
+                                  DataSourceExec: file_groups={39 groups: [web_returns.parquet]}, projection=[wr_returned_date_sk, wr_item_sk, wr_return_quantity], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                   HashJoinExec: mode=Partitioned, join_type=Inner, on=[(#265@0, #128@0)], projection=[#128@2, #129@3, #266@1]
                     ProjectionExec: expr=[#158@0 as #265, sum(catalog_returns.#147)@1 as #266]
                       AggregateExec: mode=FinalPartitioned, gby=[#158@0 as #158], aggr=[sum(catalog_returns.#147)]
                         RepartitionExec: partitioning=Hash([#158@0], 256), input_partitions=256
                           AggregateExec: mode=Partial, gby=[#158@1 as #158], aggr=[sum(catalog_returns.#147)]
-                            HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#264@0, #181@2)], projection=[#147@0, #158@1]
-                              CoalescePartitionsExec
-                                ProjectionExec: expr=[#209@0 as #264]
-                                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#263@0, #211@1)], projection=[#209@0]
+                            ProjectionExec: expr=[cr_return_quantity@1 as #147, i_item_id@0 as #158]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#179@0, cr_returned_date_sk@1)], projection=[i_item_id@1, cr_return_quantity@3]
+                                CoalescePartitionsExec
+                                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#264@0, #181@1)], projection=[#179@0]
                                     CoalescePartitionsExec
-                                      ProjectionExec: expr=[d_week_seq@0 as #263]
-                                        FilterExec: d_date@0 = 2000-04-29 OR d_date@0 = 2000-09-09 OR d_date@0 = 2000-11-02, projection=[d_week_seq@1]
-                                          DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date, d_week_seq], file_type=parquet, predicate=d_date@2 = 2000-04-29 OR d_date@2 = 2000-09-09 OR d_date@2 = 2000-11-02, pruning_predicate=d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-04-29 AND 2000-04-29 <= d_date_max@1 OR d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-09-09 AND 2000-09-09 <= d_date_max@1 OR d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-11-02 AND 2000-11-02 <= d_date_max@1, required_guarantees=[d_date in (2000-04-29, 2000-09-09, 2000-11-02)]
-                                    DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date@2 as #209, d_week_seq@4 as #211], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                              ProjectionExec: expr=[cr_return_quantity@2 as #147, i_item_id@1 as #158, d_date@0 as #181]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, cr_returned_date_sk@1)], projection=[d_date@1, i_item_id@2, cr_return_quantity@4]
-                                  CoalescePartitionsExec
-                                    DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_date], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                  HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, cr_item_sk@1)], projection=[i_item_id@1, cr_returned_date_sk@2, cr_return_quantity@4]
-                                    RepartitionExec: partitioning=Hash([i_item_sk@0], 256), input_partitions=1
-                                      DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                    RepartitionExec: partitioning=Hash([cr_item_sk@1], 256), input_partitions=79
-                                      DataSourceExec: file_groups={79 groups: [catalog_returns.parquet]}, projection=[cr_returned_date_sk, cr_item_sk, cr_return_quantity], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                      ProjectionExec: expr=[#209@0 as #264]
+                                        HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#263@0, #211@1)], projection=[#209@0]
+                                          CoalescePartitionsExec
+                                            ProjectionExec: expr=[d_week_seq@0 as #263]
+                                              FilterExec: d_date@0 = 2000-04-29 OR d_date@0 = 2000-09-09 OR d_date@0 = 2000-11-02, projection=[d_week_seq@1]
+                                                DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date, d_week_seq], file_type=parquet, predicate=d_date@2 = 2000-04-29 OR d_date@2 = 2000-09-09 OR d_date@2 = 2000-11-02, pruning_predicate=d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-04-29 AND 2000-04-29 <= d_date_max@1 OR d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-09-09 AND 2000-09-09 <= d_date_max@1 OR d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-11-02 AND 2000-11-02 <= d_date_max@1, required_guarantees=[d_date in (2000-04-29, 2000-09-09, 2000-11-02)]
+                                          DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date@2 as #209, d_week_seq@4 as #211], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                    DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk@0 as #179, d_date@2 as #181], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, cr_item_sk@1)], projection=[i_item_id@1, cr_returned_date_sk@2, cr_return_quantity@4]
+                                  RepartitionExec: partitioning=Hash([i_item_sk@0], 256), input_partitions=1
+                                    DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                  RepartitionExec: partitioning=Hash([cr_item_sk@1], 256), input_partitions=79
+                                    DataSourceExec: file_groups={79 groups: [catalog_returns.parquet]}, projection=[cr_returned_date_sk, cr_item_sk, cr_return_quantity], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                     ProjectionExec: expr=[#21@0 as #128, sum(store_returns.#10)@1 as #129]
                       AggregateExec: mode=FinalPartitioned, gby=[#21@0 as #21], aggr=[sum(store_returns.#10)]
                         RepartitionExec: partitioning=Hash([#21@0], 256), input_partitions=256
                           AggregateExec: mode=Partial, gby=[#21@1 as #21], aggr=[sum(store_returns.#10)]
-                            HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#127@0, #44@2)], projection=[#10@0, #21@1]
-                              CoalescePartitionsExec
-                                ProjectionExec: expr=[#72@0 as #127]
-                                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#126@0, #74@1)], projection=[#72@0]
+                            ProjectionExec: expr=[sr_return_quantity@1 as #10, i_item_id@0 as #21]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#42@0, sr_returned_date_sk@1)], projection=[i_item_id@1, sr_return_quantity@3]
+                                CoalescePartitionsExec
+                                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#127@0, #44@1)], projection=[#42@0]
                                     CoalescePartitionsExec
-                                      ProjectionExec: expr=[d_week_seq@0 as #126]
-                                        FilterExec: d_date@0 = 2000-04-29 OR d_date@0 = 2000-09-09 OR d_date@0 = 2000-11-02, projection=[d_week_seq@1]
-                                          DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date, d_week_seq], file_type=parquet, predicate=d_date@2 = 2000-04-29 OR d_date@2 = 2000-09-09 OR d_date@2 = 2000-11-02, pruning_predicate=d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-04-29 AND 2000-04-29 <= d_date_max@1 OR d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-09-09 AND 2000-09-09 <= d_date_max@1 OR d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-11-02 AND 2000-11-02 <= d_date_max@1, required_guarantees=[d_date in (2000-04-29, 2000-09-09, 2000-11-02)]
-                                    DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date@2 as #72, d_week_seq@4 as #74], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                              ProjectionExec: expr=[sr_return_quantity@2 as #10, i_item_id@1 as #21, d_date@0 as #44]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, sr_returned_date_sk@1)], projection=[d_date@1, i_item_id@2, sr_return_quantity@4]
-                                  CoalescePartitionsExec
-                                    DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_date], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                  HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, sr_item_sk@1)], projection=[i_item_id@1, sr_returned_date_sk@2, sr_return_quantity@4]
-                                    RepartitionExec: partitioning=Hash([i_item_sk@0], 256), input_partitions=1
-                                      DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                    RepartitionExec: partitioning=Hash([sr_item_sk@1], 256), input_partitions=119
-                                      DataSourceExec: file_groups={119 groups: [store_returns.parquet]}, projection=[sr_returned_date_sk, sr_item_sk, sr_return_quantity], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                      ProjectionExec: expr=[#72@0 as #127]
+                                        HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#126@0, #74@1)], projection=[#72@0]
+                                          CoalescePartitionsExec
+                                            ProjectionExec: expr=[d_week_seq@0 as #126]
+                                              FilterExec: d_date@0 = 2000-04-29 OR d_date@0 = 2000-09-09 OR d_date@0 = 2000-11-02, projection=[d_week_seq@1]
+                                                DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date, d_week_seq], file_type=parquet, predicate=d_date@2 = 2000-04-29 OR d_date@2 = 2000-09-09 OR d_date@2 = 2000-11-02, pruning_predicate=d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-04-29 AND 2000-04-29 <= d_date_max@1 OR d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-09-09 AND 2000-09-09 <= d_date_max@1 OR d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 2000-11-02 AND 2000-11-02 <= d_date_max@1, required_guarantees=[d_date in (2000-04-29, 2000-09-09, 2000-11-02)]
+                                          DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date@2 as #72, d_week_seq@4 as #74], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                    DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk@0 as #42, d_date@2 as #44], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, sr_item_sk@1)], projection=[i_item_id@1, sr_returned_date_sk@2, sr_return_quantity@4]
+                                  RepartitionExec: partitioning=Hash([i_item_sk@0], 256), input_partitions=1
+                                    DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                  RepartitionExec: partitioning=Hash([sr_item_sk@1], 256), input_partitions=119
+                                    DataSourceExec: file_groups={119 groups: [store_returns.parquet]}, projection=[sr_returned_date_sk, sr_item_sk, sr_return_quantity], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
 ---
 name: "test_tpcds_sf1000_query_plan[84]"
 data:
