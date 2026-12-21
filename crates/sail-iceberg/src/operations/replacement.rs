@@ -1477,7 +1477,8 @@ pub(crate) async fn commit_empty_replacement(
                 }
             }
         }
-        ReplacementAuthority::Path { .. } => {
+        ReplacementAuthority::Path { .. }
+        | ReplacementAuthority::DeltaCatalogMetadataSync { .. } => {
             plan_err!("empty Iceberg table replacement requires catalog authority")
         }
     }
@@ -1524,10 +1525,12 @@ mod tests {
                 false,
                 Default::default(),
             )],
+            comment: None,
             location: "memory:///table".into(),
             format: "iceberg".into(),
             partition_by: vec![],
             sort_by: vec![],
+            cluster_by: None,
             properties: vec![("owner".into(), "old".into())],
             property_updates: vec![("owner".into(), "new".into())],
             is_external: true,

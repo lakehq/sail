@@ -20,13 +20,14 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::stream::{self, StreamExt};
+use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::RegisterStagedDeltaTableRequest;
 use sail_catalog::manager::CatalogManager;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::catalog::delta::{DeltaCatalogManaged, DeltaCreatedVersion};
+use sail_common_datafusion::catalog::{LakehouseExecutionContext, TableReplacement};
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
-use sail_common_datafusion::error::NonRetryableError;
+use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use url::Url;
 
@@ -131,6 +132,7 @@ pub struct DeltaCommitExec {
     commit_context: DeltaCommitContext,
     lakehouse_table: Option<LakehouseExecutionContext>,
     staged_create: Option<DeltaStagedCreate>,
+    table_replacement: Option<TableReplacement>,
     metrics: ExecutionPlanMetricsSet,
     output: CommandOutput,
     cache: Arc<PlanProperties>,
@@ -188,6 +190,7 @@ impl DeltaCommitExec {
             commit_context,
             lakehouse_table,
             staged_create: None,
+            table_replacement: None,
             metrics: ExecutionPlanMetricsSet::new(),
             output,
             cache,
@@ -205,12 +208,21 @@ impl DeltaCommitExec {
         self
     }
 
+    pub fn with_table_replacement(mut self, table_replacement: Option<TableReplacement>) -> Self {
+        self.table_replacement = table_replacement;
+        self
+    }
+
     pub fn output(&self) -> CommandOutput {
         self.output
     }
 
     pub fn staged_create(&self) -> Option<&DeltaStagedCreate> {
         self.staged_create.as_ref()
+    }
+
+    pub fn table_replacement(&self) -> Option<&TableReplacement> {
+        self.table_replacement.as_ref()
     }
 
     fn compute_properties(schema: SchemaRef) -> Arc<PlanProperties> {
@@ -562,7 +574,8 @@ impl ExecutionPlan for DeltaCommitExec {
                 self.lakehouse_table.clone(),
             )
             .with_output(self.output)
-            .with_staged_create(self.staged_create.clone()),
+            .with_staged_create(self.staged_create.clone())
+            .with_table_replacement(self.table_replacement.clone()),
         ))
     }
 
@@ -586,6 +599,7 @@ impl ExecutionPlan for DeltaCommitExec {
         // The write creates the table that the catalog staged, and the catalog registers
         // the table after the version 0 commit succeeds.
         let staged_create = self.staged_create.clone().filter(|_| !self.table_exists);
+        let table_replacement = self.table_replacement.clone();
 
         let properties = CommitProperties::with_checksum_config(context.session_config())?;
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
@@ -859,6 +873,7 @@ impl ExecutionPlan for DeltaCommitExec {
 
             if !table_exists
                 && staged_create.is_none()
+                && table_replacement.is_none()
                 && matches!(sink_mode, PhysicalSinkMode::IgnoreIfExists)
             {
                 match log_store.get_latest_version(-1).await {
@@ -870,6 +885,7 @@ impl ExecutionPlan for DeltaCommitExec {
 
             if !table_exists
                 && staged_create.is_none()
+                && table_replacement.is_none()
                 && is_create_bootstrap_only_commit(&final_actions)
                 && Self::existing_create_bootstrap_commit_matches(
                     &log_store,
@@ -1203,6 +1219,65 @@ impl ExecutionPlan for DeltaCommitExec {
                         created_commit: None,
                     }
                 }
+            } else if let Some(mut replacement) = table_replacement {
+                operation_metrics.finalize_for(&operation);
+                result = commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
+                let effective_metadata = final_actions
+                    .iter()
+                    .rev()
+                    .find_map(|action| match action {
+                        CommitAction::Metadata(metadata) => Some(metadata),
+                        _ => None,
+                    })
+                    .or_else(|| reference.as_deref().map(|snapshot| snapshot.metadata()));
+                if let Some(metadata) = effective_metadata {
+                    crate::lake_source::populate_replacement_from_delta_metadata(
+                        &mut replacement,
+                        metadata,
+                    )?;
+                }
+                let mut commit_properties = properties
+                    .with_operation_metrics(operation_metrics)
+                    .with_user_metadata(user_metadata)
+                    .with_reads_target_table(commit_context.reads_target_table);
+                if identity_only_metadata_update {
+                    commit_properties = commit_properties.with_tag(IDENTITY_COMMITINFO_TAG, "true");
+                }
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let mut builder =
+                    CommitBuilder::from(commit_properties).with_actions(final_actions);
+                if let Some(read_scope) = explicit_read_scope {
+                    builder = builder.with_read_scope(read_scope);
+                }
+                let reference_for_commit = reference.clone();
+                let log_store_for_commit = log_store.clone();
+                let publication = Box::pin(async move {
+                    let finalized = builder
+                        .build(reference_for_commit, log_store_for_commit, operation)
+                        .await
+                        .map_err(delta_error_to_catalog_error)?;
+                    let _ = tx.send(finalized);
+                    Ok(())
+                });
+                let manager = context.extension::<CatalogManager>()?;
+                manager
+                    .publish_table_replacement(replacement, publication)
+                    .await
+                    .map_err(|err| {
+                        let is_unknown = matches!(&err, CatalogError::CommitStateUnknown(_));
+                        let df_err = DataFusionError::External(Box::new(err));
+                        if is_unknown {
+                            NonRetryableError::wrap(df_err)
+                        } else {
+                            df_err
+                        }
+                    })?;
+                rx.await.map_err(|_| {
+                    DataFusionError::Internal(
+                        "Delta replacement publication completed without commit metrics"
+                            .to_string(),
+                    )
+                })?
             } else {
                 operation_metrics.finalize_for(&operation);
                 result = commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
@@ -1260,6 +1335,28 @@ impl ExecutionPlan for DeltaCommitExec {
             self.schema(),
             stream,
         )))
+    }
+}
+
+pub(crate) fn delta_error_to_catalog_error(err: DeltaError) -> CatalogError {
+    match &err {
+        DeltaError::Transaction(crate::spec::TransactionError::CommitConflict(conflict)) => {
+            return CatalogError::Conflict(conflict.to_string());
+        }
+        DeltaError::Transaction(crate::spec::TransactionError::VersionAlreadyExists(version)) => {
+            return CatalogError::Conflict(format!("Delta version {version} already exists"));
+        }
+        _ => {}
+    }
+    let mut cause: &(dyn std::error::Error + 'static) = &err;
+    loop {
+        if cause.is::<CommitStateUnknownError>() {
+            return CatalogError::CommitStateUnknown(err.to_string().into());
+        }
+        match cause.source() {
+            Some(source) => cause = source,
+            None => return CatalogError::External(err.to_string()),
+        }
     }
 }
 

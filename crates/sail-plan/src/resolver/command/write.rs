@@ -1166,16 +1166,21 @@ impl PlanResolver<'_> {
                             None => manager.resolve_fully_qualified_object_name(table.parts())?,
                         };
                     target_catalog_table = Some(catalog_table.clone());
-                    let uses_delta_in_place_replace = write_format.eq_ignore_ascii_case("delta")
-                        && is_replace
-                        && resolved_info.is_some()
+                    let is_delta = write_format.eq_ignore_ascii_case("delta");
+                    let has_delta_ratified_commits = is_delta
                         && manager.has_lakehouse_capability(
                             &catalog_table,
                             LakehouseCapability::DeltaRatifiedCommits,
                         )?;
+                    let uses_delta_in_place_replace = is_delta
+                        && is_replace
+                        && resolved_info.is_some()
+                        && has_delta_ratified_commits;
+                    let stage_delta_replace = is_delta && is_replace && !has_delta_ratified_commits;
                     let (table_location, mut location_reservation) =
                         if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
                             if !uses_delta_in_place_replace
+                                && !stage_delta_replace
                                 && is_replace
                                 && let Some(requested) = requested_location.as_deref()
                                 && !same_write_location(&write_format, requested, location)?
@@ -1218,7 +1223,6 @@ impl PlanResolver<'_> {
                         _ => CreateTableMode::Create,
                     };
                     let is_iceberg = write_format.eq_ignore_ascii_case("iceberg");
-                    let is_delta = write_format.eq_ignore_ascii_case("delta");
                     let columns: Vec<CreateTableColumnOptions> = input
                         .schema()
                         .inner()
@@ -1353,7 +1357,60 @@ impl PlanResolver<'_> {
                             in_place_delta_replace = true;
                         }
                     }
-                    if !in_place_delta_replace {
+                    if !in_place_delta_replace && stage_delta_replace {
+                        let mut stage_options = create_options.clone();
+                        if let Some(requested) = &requested_location {
+                            stage_options.location = Some(requested.clone());
+                        } else if !stage_options.is_external
+                            && let Some(existing_location) =
+                                info.as_ref().and_then(|x| x.location.as_ref())
+                        {
+                            stage_options.location = Some(existing_location.clone());
+                        }
+                        let Some(mut staged) = manager
+                            .stage_table_replacement(&catalog_table, stage_options)
+                            .await?
+                        else {
+                            return Err(CatalogError::UnsupportedCapability(
+                                "atomic Delta table replacement".to_string(),
+                            )
+                            .into());
+                        };
+                        let cleanup =
+                            sail_catalog::storage_credentials::install_replacement_storage_credentials(
+                                self.ctx,
+                                &catalog_table,
+                                &mut staged,
+                            )
+                            .await?;
+                        access_cleanups.extend(cleanup);
+                        let replacement = staged.replacement;
+                        if let Some(execution) = replacement.authority.execution() {
+                            let mut execution = execution.clone();
+                            execution.location_reservation = location_reservation.clone();
+                            sink_info.lakehouse_table = Some(execution);
+                        } else if location_reservation.is_some() {
+                            let create_plan = manager
+                                .plan_lakehouse_create(
+                                    &catalog_table,
+                                    LakehouseCreateRequest {
+                                        catalog_table: catalog_table.clone(),
+                                        options: create_options.clone(),
+                                    },
+                                )
+                                .await?;
+                            let mut execution = create_plan
+                                .table
+                                .execution
+                                .for_operation(LakehouseOperation::Write);
+                            execution.location_reservation = location_reservation.clone();
+                            sink_info.lakehouse_table = Some(execution);
+                        }
+                        sink_info.options.push(OptionLayer::OptionList {
+                            items: vec![("path".to_string(), replacement.location.clone())],
+                        });
+                        table_replacement = Some(replacement);
+                    } else if !in_place_delta_replace {
                         if uses_delta_in_place_replace
                             && let Some(location) = info.as_ref().and_then(|x| x.location.as_ref())
                             && let Some(requested) = requested_location.as_deref()
@@ -4795,6 +4852,531 @@ mod tests {
         let ds_mode =
             PlanResolver::take_listing_partition_overwrite_mode(&mut ds_options, true, true)?;
         assert_eq!(ds_mode, Some(true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delta_create_or_replace_keeps_memory_location_reservation_alive_in_plan()
+    -> PlanResult<()> {
+        use datafusion_common::DFSchemaRef;
+        use datafusion_expr::{TableSource, UserDefinedLogicalNodeCore};
+        use sail_catalog_memory::MemoryCatalogProvider;
+        use sail_common_datafusion::datasource::{DataSource, DataSourceRegistry, SourceInfo};
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct ReservationHoldingNode {
+            schema: DFSchemaRef,
+            lakehouse_table: Option<LakehouseExecutionContext>,
+        }
+
+        impl PartialOrd for ReservationHoldingNode {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                self.lakehouse_table.partial_cmp(&other.lakehouse_table)
+            }
+        }
+
+        impl UserDefinedLogicalNodeCore for ReservationHoldingNode {
+            fn name(&self) -> &str {
+                "ReservationHoldingNode"
+            }
+
+            fn inputs(&self) -> Vec<&LogicalPlan> {
+                vec![]
+            }
+
+            fn schema(&self) -> &DFSchemaRef {
+                &self.schema
+            }
+
+            fn expressions(&self) -> Vec<Expr> {
+                vec![]
+            }
+
+            fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(f, "ReservationHoldingNode")
+            }
+
+            fn with_exprs_and_inputs(
+                &self,
+                _exprs: Vec<Expr>,
+                _inputs: Vec<LogicalPlan>,
+            ) -> datafusion_common::Result<Self> {
+                Ok(Self {
+                    schema: self.schema.clone(),
+                    lakehouse_table: self.lakehouse_table.clone(),
+                })
+            }
+        }
+
+        struct MockDeltaSource {
+            recorded_location: Mutex<Option<String>>,
+        }
+
+        #[async_trait]
+        impl DataSource for MockDeltaSource {
+            fn name(&self) -> &str {
+                "delta"
+            }
+
+            async fn create_source(
+                &self,
+                _ctx: &dyn datafusion::catalog::Session,
+                _info: SourceInfo,
+            ) -> datafusion_common::Result<Arc<dyn TableSource>> {
+                datafusion_common::not_impl_err!("unused in reservation test")
+            }
+
+            async fn create_writer(
+                &self,
+                _ctx: &dyn datafusion::catalog::Session,
+                info: SinkInfo,
+            ) -> datafusion_common::Result<LogicalPlan> {
+                if let SinkMode::ReplaceTable { replacement, .. } = &info.mode {
+                    *self.recorded_location.lock().unwrap() = Some(replacement.location.clone());
+                }
+                Ok(LogicalPlan::Extension(Extension {
+                    node: Arc::new(ReservationHoldingNode {
+                        schema: info.input.schema().clone(),
+                        lakehouse_table: info.lakehouse_table,
+                    }),
+                }))
+            }
+        }
+
+        let warehouse_dir = std::env::temp_dir().join(format!(
+            "sail_delta_replace_reservation_test_{}",
+            std::process::id()
+        ));
+        let default_db = Namespace::try_from(vec!["default".to_string()])?;
+        let managed_db = Namespace::try_from(vec!["managed_db".to_string()])?;
+        let provider = Arc::new(MemoryCatalogProvider::new(
+            "sail".to_string(),
+            default_db,
+            None,
+        ));
+        provider
+            .create_database(
+                &managed_db,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: Some(warehouse_dir.to_string_lossy().into_owned()),
+                    properties: vec![],
+                },
+            )
+            .await?;
+        let manager = CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: std::iter::once((
+                "sail".to_string(),
+                provider.clone() as Arc<dyn CatalogProvider>,
+            ))
+            .collect(),
+            default_catalog: "sail".to_string(),
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+        let mock_delta = Arc::new(MockDeltaSource {
+            recorded_location: Mutex::new(None),
+        });
+        let registry = DataSourceRegistry::new();
+        registry.register_data_source(mock_delta.clone())?;
+        let config = SessionConfig::new()
+            .with_extension(Arc::new(manager))
+            .with_extension(Arc::new(registry));
+        let ctx = SessionContext::new_with_config(config);
+
+        let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new()?));
+        let table = spec::ObjectName::from(vec!["managed_db", "new_managed_delta"]);
+        let builder = WritePlanBuilder::new()
+            .with_target(WriteTarget::Table {
+                table,
+                column_match: WriteColumnMatch::ByPosition,
+            })
+            .with_format("delta".to_string())
+            .with_mode(WriteMode::Replace {
+                error_if_absent: false,
+            });
+        let plan = resolver
+            .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
+            .await?;
+
+        let reserved_location = mock_delta
+            .recorded_location
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| PlanError::internal("replacement location should be recorded"))?;
+
+        // While the resolved plan is alive, the location reservation must remain active
+        // so concurrent location checks or DROP TABLE PURGE see the in-flight target.
+        let local_dir = std::path::PathBuf::from(&reserved_location);
+        assert!(
+            provider
+                .reserve_managed_table_location(
+                    &managed_db,
+                    "other_table",
+                    &reserved_location,
+                    Some(&local_dir),
+                    true,
+                )
+                .await?
+                .is_none(),
+            "location reservation must remain held while the planned write is alive"
+        );
+
+        // Once the plan is dropped, the reservation is released cleanly.
+        drop(plan);
+        assert!(
+            provider
+                .reserve_managed_table_location(
+                    &managed_db,
+                    "other_table",
+                    &reserved_location,
+                    Some(&local_dir),
+                    true,
+                )
+                .await?
+                .is_some(),
+            "location reservation must be released when the plan is dropped"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delta_create_or_replace_rtas_delegates_location_equivalence_to_staging()
+    -> PlanResult<()> {
+        use sail_catalog::hive_format::{file_source_location, hadoop_storage_location};
+        use sail_catalog::lakehouse::StagedTableReplacement;
+        use sail_catalog::provider::StageTableOptions;
+        use sail_catalog::utils::normalize_location_for_comparison;
+        use sail_common_datafusion::catalog::{ReplacementAuthority, TableReplacement};
+        use sail_common_datafusion::datasource::{DataSource, DataSourceRegistry, SourceInfo};
+
+        struct GlueLikeRawLocationCatalog {
+            raw_location: String,
+            staged_locations: Mutex<Vec<Option<String>>>,
+        }
+
+        impl GlueLikeRawLocationCatalog {
+            fn canonical_location(&self) -> String {
+                file_source_location(self.raw_location.clone())
+            }
+        }
+
+        #[async_trait]
+        impl CatalogProvider for GlueLikeRawLocationCatalog {
+            fn get_name(&self) -> &str {
+                "glue"
+            }
+
+            async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+                Ok(DatabaseStatus {
+                    catalog: self.get_name().to_string(),
+                    database: database.clone().into(),
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                })
+            }
+
+            async fn get_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+            ) -> CatalogResult<TableStatus> {
+                Ok(TableStatus {
+                    catalog: Some(self.get_name().to_string()),
+                    database: database.clone().into(),
+                    name: table.to_string(),
+                    kind: TableKind::Table {
+                        columns: vec![sail_common_datafusion::catalog::TableColumnStatus {
+                            metadata: Default::default(),
+                            name: "id".to_string(),
+                            data_type: arrow::datatypes::DataType::Int64,
+                            nullable: true,
+                            comment: None,
+                            default: None,
+                            generated_always_as: None,
+                            identity: None,
+                            is_partition: false,
+                            is_bucket: false,
+                            is_cluster: false,
+                        }],
+                        comment: None,
+                        constraints: vec![],
+                        location: Some(self.canonical_location()),
+                        format: "delta".to_string(),
+                        partition_by: vec![],
+                        sort_by: vec![],
+                        bucket_by: None,
+                        properties: vec![],
+                        is_external: true,
+                    },
+                    catalog_metadata: vec![],
+                })
+            }
+
+            async fn stage_table_replacement(
+                &self,
+                database: &Namespace,
+                table: &str,
+                options: StageTableOptions,
+            ) -> CatalogResult<Option<StagedTableReplacement>> {
+                let StageTableOptions::Definition(options) = options else {
+                    return unsupported();
+                };
+                self.staged_locations
+                    .lock()
+                    .unwrap()
+                    .push(options.location.clone());
+                let existing_location = self.canonical_location();
+                if options.location.as_ref().is_some_and(|location| {
+                    let normalized_requested = normalize_location_for_comparison(location);
+                    let normalized_requested_raw = normalize_location_for_comparison(
+                        &hadoop_storage_location(location.clone()),
+                    );
+                    let normalized_existing = normalize_location_for_comparison(&existing_location);
+                    let normalized_existing_raw =
+                        normalize_location_for_comparison(&self.raw_location);
+                    normalized_requested != normalized_existing
+                        && normalized_requested != normalized_existing_raw
+                        && normalized_requested_raw != normalized_existing_raw
+                }) {
+                    return Err(CatalogError::NotSupported(
+                        "relocating a Delta table during replacement".into(),
+                    ));
+                }
+                let mut catalog_table = vec![self.get_name().to_string()];
+                catalog_table.extend(Vec::<String>::from(database.clone()));
+                catalog_table.push(table.to_string());
+                Ok(Some(StagedTableReplacement::without_credentials(
+                    TableReplacement {
+                        migration_backup: None,
+                        catalog_table,
+                        authority: ReplacementAuthority::Path {
+                            catalog_generation: 0,
+                            database_generation: 0,
+                            table_generation: 0,
+                        },
+                        require_existing: options.mode.replace_requires_existing(),
+                        existing: true,
+                        columns: vec![],
+                        comment: options.comment,
+                        location: existing_location,
+                        format: options.format,
+                        partition_by: options.partition_by,
+                        sort_by: options.sort_by,
+                        cluster_by: options.cluster_by,
+                        properties: vec![],
+                        property_updates: options.properties,
+                        is_external: true,
+                    },
+                )))
+            }
+
+            async fn alter_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                unsupported()
+            }
+            async fn create_database(
+                &self,
+                _: &Namespace,
+                _: CreateDatabaseOptions,
+            ) -> CatalogResult<DatabaseStatus> {
+                unsupported()
+            }
+            async fn list_databases(
+                &self,
+                _: Option<&Namespace>,
+            ) -> CatalogResult<Vec<DatabaseStatus>> {
+                unsupported()
+            }
+            async fn drop_database(
+                &self,
+                _: &Namespace,
+                _: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                unsupported()
+            }
+            async fn create_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                unsupported()
+            }
+            async fn list_tables(&self, _: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                unsupported()
+            }
+            async fn drop_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: DropTableOptions,
+            ) -> CatalogResult<()> {
+                unsupported()
+            }
+            async fn create_view(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                unsupported()
+            }
+            async fn get_view(&self, _: &Namespace, _: &str) -> CatalogResult<TableStatus> {
+                unsupported()
+            }
+            async fn list_views(&self, _: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                unsupported()
+            }
+            async fn drop_view(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: DropViewOptions,
+            ) -> CatalogResult<()> {
+                unsupported()
+            }
+        }
+
+        struct RecordingDeltaSink {
+            recorded: Mutex<Option<(String, Option<String>)>>,
+        }
+
+        #[async_trait]
+        impl DataSource for RecordingDeltaSink {
+            fn name(&self) -> &str {
+                "delta"
+            }
+
+            async fn create_source(
+                &self,
+                _ctx: &dyn datafusion::catalog::Session,
+                _info: SourceInfo,
+            ) -> datafusion_common::Result<Arc<dyn datafusion_expr::TableSource>> {
+                datafusion_common::not_impl_err!("unused in RTAS location test")
+            }
+
+            async fn create_writer(
+                &self,
+                _ctx: &dyn datafusion::catalog::Session,
+                info: SinkInfo,
+            ) -> datafusion_common::Result<LogicalPlan> {
+                let path_option = find_write_option(&info.options, "path").map(str::to_string);
+                if let SinkMode::ReplaceTable { replacement, .. } = &info.mode {
+                    *self.recorded.lock().unwrap() =
+                        Some((replacement.location.clone(), path_option));
+                }
+                Ok(info.input)
+            }
+        }
+
+        let raw_location = "s3://bucket/literal%20root/a#1?x=2/t";
+        let canonical_location = file_source_location(raw_location.to_string());
+        assert_ne!(raw_location, canonical_location);
+
+        let catalog = Arc::new(GlueLikeRawLocationCatalog {
+            raw_location: raw_location.to_string(),
+            staged_locations: Mutex::new(Vec::new()),
+        });
+        let manager = CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: std::iter::once((
+                "glue".to_string(),
+                catalog.clone() as Arc<dyn CatalogProvider>,
+            ))
+            .collect(),
+            default_catalog: "glue".to_string(),
+            default_database: vec!["db".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+        let sink = Arc::new(RecordingDeltaSink {
+            recorded: Mutex::new(None),
+        });
+        let registry = DataSourceRegistry::new();
+        registry.register_data_source(sink.clone())?;
+        let config = SessionConfig::new()
+            .with_extension(Arc::new(manager))
+            .with_extension(Arc::new(registry));
+        let ctx = SessionContext::new_with_config(config);
+        let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new()?));
+        let table = spec::ObjectName::from(vec!["glue", "db", "t"]);
+
+        // 1. RTAS with explicit raw Glue LOCATION containing literal %20/#/? succeeds,
+        // forwards the raw location to stage_table_replacement, and writes to the canonical URL.
+        for error_if_absent in [true, false] {
+            *sink.recorded.lock().unwrap() = None;
+            let builder = WritePlanBuilder::new()
+                .with_target(WriteTarget::Table {
+                    table: table.clone(),
+                    column_match: WriteColumnMatch::ByPosition,
+                })
+                .with_format("delta".to_string())
+                .with_options(vec![("path".to_string(), raw_location.to_string())])
+                .with_mode(WriteMode::Replace { error_if_absent });
+            resolver
+                .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
+                .await?;
+            assert_eq!(
+                *sink.recorded.lock().unwrap(),
+                Some((canonical_location.clone(), Some(canonical_location.clone())))
+            );
+        }
+
+        // 2. RTAS with omitted LOCATION forwards existing canonical location and succeeds.
+        *sink.recorded.lock().unwrap() = None;
+        let builder = WritePlanBuilder::new()
+            .with_target(WriteTarget::Table {
+                table: table.clone(),
+                column_match: WriteColumnMatch::ByPosition,
+            })
+            .with_format("delta".to_string())
+            .with_mode(WriteMode::Replace {
+                error_if_absent: true,
+            });
+        resolver
+            .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
+            .await?;
+        assert_eq!(
+            *sink.recorded.lock().unwrap(),
+            Some((canonical_location.clone(), Some(canonical_location.clone())))
+        );
+
+        // 3. RTAS with a genuinely different LOCATION is rejected as relocation.
+        let relocated = "s3://bucket/other_dir/t";
+        let builder = WritePlanBuilder::new()
+            .with_target(WriteTarget::Table {
+                table: table.clone(),
+                column_match: WriteColumnMatch::ByPosition,
+            })
+            .with_format("delta".to_string())
+            .with_options(vec![("path".to_string(), relocated.to_string())])
+            .with_mode(WriteMode::Replace {
+                error_if_absent: true,
+            });
+        let err = resolver
+            .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("relocating"),
+            "expected relocation rejection, got: {err}"
+        );
+
+        assert_eq!(
+            *catalog.staged_locations.lock().unwrap(),
+            vec![
+                Some(raw_location.to_string()),
+                Some(raw_location.to_string()),
+                Some(canonical_location),
+                Some(relocated.to_string()),
+            ]
+        );
         Ok(())
     }
 }

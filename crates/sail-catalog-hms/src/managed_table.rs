@@ -5,21 +5,27 @@ use std::time::{Duration, Instant};
 
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::lakehouse::iceberg_catalog_metadata_location;
-use sail_catalog::provider::{AlterTableOptions, CreateTableColumnOptions};
+use sail_catalog::provider::{AlterTableOptions, CreateTableColumnOptions, TablePublication};
 use sail_common_datafusion::catalog::iceberg::{ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE};
 use sail_common_datafusion::catalog::managed::{
     metadata_location_update, previous_metadata_location_update,
 };
 use sail_common_hms::hms::{
     CheckLockRequest, DataOperationType, LockComponent, LockLevel, LockRequest, LockState,
-    LockType, StorageDescriptor, Table, ThriftHiveMetastoreCheckLockException,
+    LockType, SerDeInfo, StorageDescriptor, Table, ThriftHiveMetastoreCheckLockException,
     ThriftHiveMetastoreClient, ThriftHiveMetastoreLockException,
     ThriftHiveMetastoreUnlockException, UnlockRequest,
 };
 use sail_thrift::MaybeException;
 
-use crate::convert::{build_columns, is_iceberg_table_parameters, is_view_table};
-use crate::provider::{HmsCatalogProvider, apply_alter_table_options};
+use crate::convert::{
+    COMMENT_KEY, EXTERNAL_KEY, EXTERNAL_TABLE_TYPE, EXTERNAL_TRUE, SPARK_DATASOURCE_PATH_KEY,
+    SPARK_DATASOURCE_PROVIDER_KEY, build_columns, inject_spark_metadata, is_delta_table_parameters,
+    is_iceberg_table_parameters, is_view_table, table_location,
+};
+use crate::provider::{
+    HmsCatalogProvider, apply_alter_table_options, normalize_location_for_comparison,
+};
 
 const HMS_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 const HMS_LOCK_CHECK_INTERVAL: Duration = Duration::from_millis(200);
@@ -202,6 +208,189 @@ pub(crate) async fn replace_table_with_lock(
                 )),
             }
         }
+    }
+}
+
+pub(crate) struct HmsDeltaTableReplacement<'a> {
+    pub db_name: &'a str,
+    pub table_name: &'a str,
+    pub expected_table_id: Option<&'a str>,
+    pub columns: Vec<CreateTableColumnOptions>,
+    pub comment: Option<String>,
+    pub location: &'a str,
+    pub properties: Vec<(String, String)>,
+}
+
+/// Replaces an existing Delta table in HMS under an exclusive table lock:
+/// 1. Acquires HMS exclusive lock and verifies the table still exists, is Delta,
+///    has the expected identity/location.
+/// 2. Runs `publication` to commit the Delta transaction atomically to `_delta_log`.
+///    If storage publication fails, HMS is left untouched.
+/// 3. Updates the HMS table entry in-place via `alter_table` (never dropping it).
+///    If `alter_table` fails or times out after `_delta_log` committed, returns
+///    `CommitStateUnknown` so callers do not assume rollback or delete committed files.
+pub(crate) async fn replace_delta_table_with_lock(
+    provider: &HmsCatalogProvider,
+    replacement: HmsDeltaTableReplacement<'_>,
+    publication: TablePublication,
+) -> CatalogResult<()> {
+    let HmsDeltaTableReplacement {
+        db_name,
+        table_name,
+        expected_table_id,
+        columns,
+        comment,
+        location,
+        properties,
+    } = replacement;
+    let (_, client) = provider.current_client().await?;
+    let lock_id = acquire_table_lock(&client, db_name, table_name).await?;
+    let mut storage_committed = false;
+    let result = async {
+        let mut hms_table = match HmsCatalogProvider::get_table_with_client(
+            &client,
+            db_name,
+            table_name,
+            "Failed to fetch HMS table for locked Delta replacement",
+        )
+        .await
+        {
+            Ok(table) => table,
+            Err(CatalogError::NotFound(_, _)) => {
+                return Err(CatalogError::Conflict(format!(
+                    "Cannot replace Delta table '{db_name}.{table_name}' because it was dropped"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
+        if is_view_table(&hms_table) || !is_delta_table_parameters(hms_table.parameters.as_ref()) {
+            return Err(CatalogError::Conflict(format!(
+                "Cannot replace Delta table '{db_name}.{table_name}' because the catalog entry is no longer a Delta table"
+            )));
+        }
+        if let Some(expected_id) = expected_table_id {
+            let current_id = hms_table.id.map(|id| id.to_string());
+            if current_id.as_deref() != Some(expected_id) {
+                return Err(CatalogError::Conflict(format!(
+                    "Cannot replace Delta table '{db_name}.{table_name}' because the catalog table identity changed"
+                )));
+            }
+        }
+        let current_location = table_location(&hms_table);
+        if current_location.as_deref().map(normalize_location_for_comparison)
+            != Some(normalize_location_for_comparison(location))
+        {
+            return Err(CatalogError::Conflict(format!(
+                "Cannot replace Delta table '{db_name}.{table_name}' because the table location changed"
+            )));
+        }
+
+        // Commit to `_delta_log` atomically while holding the HMS table lock.
+        publication.await?;
+        storage_committed = true;
+
+        // Hive Metastore forbids changing `partition_keys` via `alter_table`.
+        // Newly created Sail and Spark+Delta-Spark HMS Delta tables leave `partition_keys`
+        // empty, so all columns go into `sd.cols`. If an existing legacy table already has
+        // non-empty `partition_keys`, preserve them in HMS and exclude overlapping names from
+        // `sd.cols` so HMS does not reject duplicate columns while `spark.sql.sources.schema`
+        // and `_delta_log` carry the authoritative schema.
+        let existing_part_names: Vec<String> = hms_table
+            .partition_keys
+            .as_ref()
+            .into_iter()
+            .flatten()
+            .filter_map(|field| field.name.as_ref().map(ToString::to_string))
+            .collect();
+        let columns_for_sd: Vec<CreateTableColumnOptions> = if existing_part_names.is_empty() {
+            columns.clone()
+        } else {
+            columns
+                .iter()
+                .filter(|col| {
+                    !existing_part_names
+                        .iter()
+                        .any(|part| part.eq_ignore_ascii_case(&col.name))
+                })
+                .cloned()
+                .collect()
+        };
+        let (regular_columns, _) = build_columns(columns_for_sd, &[])?;
+        let sd = hms_table.sd.get_or_insert_with(StorageDescriptor::default);
+        sd.cols = Some(regular_columns);
+        sd.location = Some(location.to_string());
+        let serde = sd.serde_info.get_or_insert_with(SerDeInfo::default);
+        serde
+            .parameters
+            .get_or_insert_with(HashMap::new)
+            .insert(SPARK_DATASOURCE_PATH_KEY.to_string(), location.to_string());
+
+        const PRESERVED_HMS_LIFECYCLE_KEYS: [&str; 2] =
+            ["TRANSLATED_TO_EXTERNAL", "external.table.purge"];
+        let existing_external_param = hms_table.parameters.as_ref().and_then(|params| {
+            params
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(EXTERNAL_KEY))
+                .map(|(k, v)| (k.clone(), v.clone()))
+        });
+        let preserved_lifecycle_params: Vec<(String, String)> = hms_table
+            .parameters
+            .as_ref()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| {
+                PRESERVED_HMS_LIFECYCLE_KEYS
+                    .iter()
+                    .any(|preserved| k.eq_ignore_ascii_case(preserved))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut parameters: HashMap<String, String> = properties
+            .into_iter()
+            .filter(|(key, _)| !key.eq_ignore_ascii_case(COMMENT_KEY))
+            .collect();
+        if let Some(comment) = comment {
+            parameters.insert(COMMENT_KEY.to_string(), comment);
+        }
+        parameters.insert(
+            SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
+            "delta".to_string(),
+        );
+        if hms_table.table_type.as_deref() == Some(EXTERNAL_TABLE_TYPE) {
+            parameters.retain(|k, _| !k.eq_ignore_ascii_case(EXTERNAL_KEY));
+            parameters.insert(EXTERNAL_KEY.to_string(), EXTERNAL_TRUE.to_string());
+        } else if let Some((key, value)) = existing_external_param
+            && !parameters
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(EXTERNAL_KEY))
+        {
+            parameters.insert(key, value);
+        }
+        for (key, value) in preserved_lifecycle_params {
+            if !parameters
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(&key))
+            {
+                parameters.insert(key, value);
+            }
+        }
+        hms_table.parameters = Some(parameters);
+        inject_spark_metadata(&mut hms_table, &columns, &[], "delta")?;
+
+        HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
+    }
+    .await;
+    let _ = release_table_lock(&client, db_name, table_name, lock_id).await;
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if !storage_committed => Err(error),
+        Err(error) => Err(CatalogError::CommitStateUnknown(
+            format!(
+                "Delta log commit succeeded for '{db_name}.{table_name}', \
+                 but updating HMS catalog metadata failed: {error}"
+            )
+            .into(),
+        )),
     }
 }
 

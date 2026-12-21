@@ -1301,6 +1301,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 lakehouse_table_json,
                 output,
                 staged_create,
+                table_replacement_json,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -1339,6 +1340,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         ignore_if_exists,
                     }
                 });
+                let table_replacement = table_replacement_json
+                    .map(|json| {
+                        serde_json::from_str::<sail_common_datafusion::catalog::TableReplacement>(
+                            &json,
+                        )
+                    })
+                    .transpose()
+                    .map_err(|e| {
+                        plan_datafusion_err!(
+                            "failed to decode DeltaCommitExec table_replacement: {e}"
+                        )
+                    })?;
                 Ok(Arc::new(
                     DeltaCommitExec::new(
                         input,
@@ -1352,7 +1365,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         lakehouse_table,
                     )
                     .with_output(Self::try_decode_command_output(output)?)
-                    .with_staged_create(staged_create),
+                    .with_staged_create(staged_create)
+                    .with_table_replacement(table_replacement),
                 ))
             }
             NodeKind::DeltaScanByAdds(r#gen::DeltaScanByAddsExecNode {
@@ -3504,6 +3518,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     staging_context: staged.staging_context.clone(),
                 })
             });
+            let table_replacement_json = delta_commit_exec
+                .table_replacement()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| {
+                    plan_datafusion_err!("failed to encode DeltaCommitExec table_replacement: {e}")
+                })?;
             NodeKind::DeltaCommit(r#gen::DeltaCommitExecNode {
                 input,
                 table_url: delta_commit_exec.table_url().to_string(),
@@ -3519,6 +3540,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 lakehouse_table_json: self
                     .try_encode_lakehouse_table(delta_commit_exec.lakehouse_table())?,
                 staged_create,
+                table_replacement_json,
             })
         } else if let Some(delta_scan_by_adds_exec) = node.downcast_ref::<DeltaScanByAddsExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -9499,10 +9521,11 @@ mod tests {
                         (UUID_METADATA_KEY.into(), UUID_EXTENSION_NAME.into()),
                         ("custom".into(), "retained".into()),
                     ]))],
+                comment: None,
                 location: "file:///tmp/replacement-codec/".into(),
                 format: "iceberg".into(),
                 partition_by: vec![CatalogPartitionField { column: "id".into(), transform: Some(PartitionTransform::Identity) }],
-                sort_by: vec![], properties: vec![("owner".into(), "test".into())],
+                sort_by: vec![], cluster_by: None, properties: vec![("owner".into(), "test".into())],
                 property_updates: vec![("owner".into(), "requested".into())], is_external: true,
             },
             "base_metadata_file": "tmp/replacement-codec/metadata/v7.metadata.json",
@@ -9640,6 +9663,113 @@ mod tests {
                 commit.properties().output_partitioning().partition_count(),
                 1
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delta_replacement_round_trip_preserves_authority_and_metadata() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+        use sail_common_datafusion::catalog::{
+            CatalogPartitionField, CatalogProviderId, CatalogTableIdentity, CommitAuthority,
+            LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
+            MetadataPointerAuthority, PartitionTransform, ReplacementAuthority, ScanAuthority,
+            TableLifecycle, TableReplacement,
+        };
+        use sail_common_datafusion::datasource::PhysicalSinkMode;
+
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let url = Url::parse("file:///tmp/delta-replacement-codec/")
+            .map_err(|e| plan_datafusion_err!("{e}"))?;
+        let base_columns = vec![(
+            "id".into(),
+            DataType::Int64,
+            false,
+            std::collections::BTreeMap::from([("comment".into(), "primary id".into())]),
+        )];
+        let execution = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("hms".into()),
+            vec!["hms".into(), "db".into(), "events".into()],
+            CatalogTableIdentity {
+                table_id: Some("42".into()),
+                table_uri: Some(url.to_string()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Delta,
+            LakehouseAuthority::CatalogRegistered {
+                lifecycle: TableLifecycle::External,
+                pointer: MetadataPointerAuthority::StorageDiscovery,
+                commit: CommitAuthority::Filesystem,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        let cases = vec![
+            TableReplacement {
+                migration_backup: None,
+                catalog_table: vec!["memory".into(), "default".into(), "events".into()],
+                authority: ReplacementAuthority::Path {
+                    catalog_generation: 1,
+                    database_generation: 2,
+                    table_generation: 3,
+                },
+                require_existing: true,
+                existing: true,
+                columns: base_columns.clone(),
+                comment: Some("table comment".into()),
+                location: url.to_string(),
+                format: "delta".into(),
+                partition_by: vec![CatalogPartitionField {
+                    column: "id".into(),
+                    transform: Some(PartitionTransform::Identity),
+                }],
+                sort_by: vec![],
+                cluster_by: Some(vec![vec!["id".into()]]),
+                properties: vec![("custom.a".into(), "1".into())],
+                property_updates: vec![("custom.b".into(), "2".into())],
+                is_external: true,
+            },
+            TableReplacement {
+                migration_backup: None,
+                catalog_table: vec!["hms".into(), "db".into(), "events".into()],
+                authority: ReplacementAuthority::DeltaCatalogMetadataSync {
+                    expected_version: Some("v7".into()),
+                    execution,
+                },
+                require_existing: false,
+                existing: true,
+                columns: base_columns,
+                comment: None,
+                location: url.to_string(),
+                format: "delta".into(),
+                partition_by: vec![],
+                sort_by: vec![],
+                cluster_by: None,
+                properties: vec![],
+                property_updates: vec![("delta.enableDeletionVectors".into(), "true".into())],
+                is_external: false,
+            },
+        ];
+
+        let codec = RemoteExecutionCodec;
+        for replacement in cases {
+            let plan = DeltaCommitExec::new(
+                Arc::clone(&input),
+                url.clone(),
+                vec![],
+                true,
+                Arc::new(Schema::empty()),
+                PhysicalSinkMode::Overwrite,
+                None,
+                Default::default(),
+                None,
+            )
+            .with_table_replacement(Some(replacement.clone()));
+            let bytes = try_encode_physical_plan(&codec, Arc::new(plan))?;
+            let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+            let commit = decoded
+                .downcast_ref::<DeltaCommitExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not a DeltaCommitExec"))?;
+            assert_eq!(commit.table_replacement(), Some(&replacement));
         }
         Ok(())
     }

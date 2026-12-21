@@ -61,10 +61,11 @@ impl MemoryCatalogProvider {
         if options.mode.replace_requires_existing() && existing.is_none() {
             return Err(CatalogError::NotFound(CatalogObject::Table, table.into()));
         }
-        let location = options.location.ok_or_else(|| {
+        let mut location = options.location.ok_or_else(|| {
             CatalogError::InvalidArgument("replacement requires a table location".into())
         })?;
         let mut properties = Vec::new();
+        let mut is_external = options.is_external;
         if let Some(status) = existing
             && !migration
         {
@@ -73,14 +74,22 @@ impl MemoryCatalogProvider {
                     format,
                     location: old_location,
                     properties: old_properties,
+                    is_external: existing_is_external,
                     ..
                 } if format.eq_ignore_ascii_case(&options.format) => {
-                    if old_location.as_deref() != Some(location.as_str()) {
+                    let Some(old_location) = old_location.as_deref() else {
+                        return Err(CatalogError::NotSupported(
+                            "relocating a lakehouse table during replacement".into(),
+                        ));
+                    };
+                    if !same_replacement_location(old_location, &location) {
                         return Err(CatalogError::NotSupported(
                             "relocating a lakehouse table during replacement".into(),
                         ));
                     }
+                    location = old_location.to_string();
                     properties = old_properties.clone();
+                    is_external = *existing_is_external;
                 }
                 _ => {
                     return Err(CatalogError::NotSupported(
@@ -106,6 +115,17 @@ impl MemoryCatalogProvider {
         let mut catalog_table = vec![self.name.clone()];
         catalog_table.extend(Vec::<String>::from(database.clone()));
         catalog_table.push(table.to_string());
+        let comment = options.comment.clone();
+        let cluster_by = options.cluster_by.clone();
+        let property_updates = if is_delta {
+            options.properties
+        } else {
+            options
+                .properties
+                .into_iter()
+                .chain(options.comment.map(|value| ("comment".to_string(), value)))
+                .collect()
+        };
         Ok(TableReplacement {
             migration_backup,
             catalog_table,
@@ -119,7 +139,39 @@ impl MemoryCatalogProvider {
             columns: options
                 .columns
                 .into_iter()
-                .map(|column| {
+                .map(|mut column| {
+                    if let Some(comment) = column.comment {
+                        column.metadata.entry("comment".into()).or_insert(comment);
+                    }
+                    if let Some(default) = column.default {
+                        column
+                            .metadata
+                            .entry(
+                                sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
+                                    .as_str()
+                                    .into(),
+                            )
+                            .or_insert(default);
+                    }
+                    if let Some(expr) = column.generated_always_as {
+                        column
+                            .metadata
+                            .entry(
+                                sail_common_datafusion::column_features::ColumnFeatureKey::GenerationExpression
+                                    .as_str()
+                                    .into(),
+                            )
+                            .or_insert(expr);
+                    }
+                    if let Some(identity) = &column.identity {
+                        let identity_meta =
+                            sail_common_datafusion::column_features::ColumnFeaturesBuilder::new()
+                                .with_identity(identity)
+                                .build();
+                        for (k, v) in identity_meta {
+                            column.metadata.entry(k).or_insert(v);
+                        }
+                    }
                     (
                         column.name,
                         column.data_type,
@@ -128,17 +180,15 @@ impl MemoryCatalogProvider {
                     )
                 })
                 .collect(),
+            comment,
             location,
             format: options.format,
             partition_by: options.partition_by,
             sort_by: options.sort_by,
+            cluster_by,
             properties,
-            property_updates: options
-                .properties
-                .into_iter()
-                .chain(options.comment.map(|value| ("comment".to_string(), value)))
-                .collect(),
-            is_external: options.is_external,
+            property_updates,
+            is_external,
         })
     }
 
@@ -289,6 +339,26 @@ impl MemoryCatalogProvider {
     }
 }
 
+fn same_replacement_location(left: &str, right: &str) -> bool {
+    if left == right || sail_common_datafusion::catalog::same_storage_location(left, right) {
+        return true;
+    }
+    if let (Some(left), Some(right)) = (
+        normalize_remote_table_location(left),
+        normalize_remote_table_location(right),
+    ) {
+        return left == right;
+    }
+    if let (Ok(Some(left)), Ok(Some(right))) = (
+        resolve_local_table_dir(left, "REPLACE TABLE"),
+        resolve_local_table_dir(right, "REPLACE TABLE"),
+    ) {
+        return sail_catalog::utils::normalize_local_table_dir(left)
+            == sail_catalog::utils::normalize_local_table_dir(right);
+    }
+    false
+}
+
 fn validate_delta_replacement_properties<'a>(
     properties: impl IntoIterator<Item = &'a (String, String)>,
 ) -> CatalogResult<()> {
@@ -308,6 +378,14 @@ fn prepared_status(
     database: &Namespace,
     table: &str,
 ) -> TableStatus {
+    let comment = replacement.comment.clone().or_else(|| {
+        replacement
+            .properties
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "comment")
+            .map(|(_, value)| value.clone())
+    });
     TableStatus {
         catalog: replacement.catalog_table.first().cloned(),
         database: database.clone().into(),
@@ -316,28 +394,34 @@ fn prepared_status(
             columns: replacement
                 .columns
                 .iter()
-                .map(|(name, data_type, nullable, metadata)| TableColumnStatus {
-                    metadata: metadata.clone(),
-                    name: name.clone(),
-                    data_type: data_type.clone(),
-                    nullable: *nullable,
-                    comment: None,
-                    default: None,
-                    generated_always_as: None,
-                    identity: None,
-                    is_partition: replacement
-                        .partition_by
-                        .iter()
-                        .any(|field| field.column.eq_ignore_ascii_case(name)),
-                    is_bucket: false,
-                    is_cluster: false,
+                .map(|(name, data_type, nullable, metadata)| {
+                    let features =
+                        sail_common_datafusion::column_features::ColumnFeatures::from_metadata_map(
+                            metadata,
+                        );
+                    let is_cluster = replacement.cluster_by.as_ref().is_some_and(|cols| {
+                        cols.iter()
+                            .any(|path| path.len() == 1 && path[0].eq_ignore_ascii_case(name))
+                    });
+                    TableColumnStatus {
+                        metadata: metadata.clone(),
+                        name: name.clone(),
+                        data_type: data_type.clone(),
+                        nullable: *nullable,
+                        comment: features.comment(),
+                        default: features.current_default(),
+                        generated_always_as: features.generation_expression(),
+                        identity: features.identity(),
+                        is_partition: replacement
+                            .partition_by
+                            .iter()
+                            .any(|field| field.column.eq_ignore_ascii_case(name)),
+                        is_bucket: false,
+                        is_cluster,
+                    }
                 })
                 .collect(),
-            comment: replacement
-                .properties
-                .iter()
-                .find(|(key, _)| key == "comment")
-                .map(|(_, value)| value.clone()),
+            comment,
             constraints: vec![],
             location: Some(replacement.location.clone()),
             format: replacement.format.clone(),
@@ -888,6 +972,218 @@ mod tests {
                 "unknown outcome poisoned catalog access: {error}"
             ))
         })??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delta_replacement_preserves_comment_features_and_cluster_by() -> CatalogResult<()> {
+        let namespace = Namespace::try_from(vec!["db".to_string()])?;
+        let provider = MemoryCatalogProvider::new("memory".into(), namespace.clone(), None);
+        let initial = CreateTableOptions {
+            columns: vec![CreateTableColumnOptions {
+                metadata: Default::default(),
+                name: "old_col".into(),
+                data_type: DataType::Int32,
+                nullable: true,
+                comment: Some("old comment".into()),
+                default: None,
+                generated_always_as: None,
+                identity: None,
+            }],
+            comment: Some("initial table".into()),
+            constraints: vec![],
+            location: Some("file:///delta_replace_test".into()),
+            format: "delta".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: CreateTableMode::Create,
+            properties: vec![("k".into(), "v1".into())],
+            is_external: true,
+            is_write_precondition: false,
+        };
+        provider.create_table(&namespace, "t", initial).await?;
+
+        // Reject format mismatch and relocation without mutating existing table.
+        let mut wrong_format = options();
+        wrong_format.format = "parquet".into();
+        wrong_format.location = Some("file:///delta_replace_test".into());
+        assert!(matches!(
+            provider
+                .stage_replacement(&namespace, "t", wrong_format)
+                .await,
+            Err(CatalogError::NotSupported(_))
+        ));
+        let mut relocated = options();
+        relocated.format = "delta".into();
+        relocated.location = Some("file:///other_location".into());
+        assert!(matches!(
+            provider.stage_replacement(&namespace, "t", relocated).await,
+            Err(CatalogError::NotSupported(_))
+        ));
+
+        // Valid Delta replacement preserves column comments, defaults, identity, table comment, cluster_by.
+        let replace_opts = CreateTableOptions {
+            columns: vec![
+                CreateTableColumnOptions {
+                    metadata: Default::default(),
+                    name: "id".into(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                    comment: Some("identifier".into()),
+                    default: None,
+                    generated_always_as: None,
+                    identity: Some(
+                        sail_common_datafusion::catalog::CatalogTableColumnIdentity {
+                            start: 1,
+                            step: 2,
+                            allow_explicit_insert: false,
+                            high_water_mark: None,
+                        },
+                    ),
+                },
+                CreateTableColumnOptions {
+                    metadata: Default::default(),
+                    name: "note".into(),
+                    data_type: DataType::Utf8,
+                    nullable: true,
+                    comment: Some("note col".into()),
+                    default: Some("'abc'".into()),
+                    generated_always_as: None,
+                    identity: None,
+                },
+            ],
+            comment: Some("replaced table".into()),
+            constraints: vec![],
+            location: Some("file:///delta_replace_test".into()),
+            format: "delta".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: Some(vec![vec!["id".into()]]),
+            mode: CreateTableMode::Replace,
+            properties: vec![("k".into(), "v2".into())],
+            is_external: true,
+            is_write_precondition: false,
+        };
+        let mut staged = provider
+            .stage_replacement(&namespace, "t", replace_opts)
+            .await?;
+        assert!(staged.existing);
+        assert!(staged.require_existing);
+        assert_eq!(staged.comment.as_deref(), Some("replaced table"));
+        assert_eq!(staged.cluster_by, Some(vec![vec!["id".into()]]));
+        staged.properties = vec![("k".into(), "v2".into())];
+        provider
+            .publish_replacement(staged, Box::pin(async { Ok(()) }))
+            .await?;
+
+        let status = provider.get_table(&namespace, "t").await?;
+        let TableKind::Table {
+            columns,
+            comment,
+            properties,
+            ..
+        } = status.kind
+        else {
+            return Err(CatalogError::InvalidArgument("expected table".into()));
+        };
+        assert_eq!(comment.as_deref(), Some("replaced table"));
+        assert_eq!(properties, vec![("k".into(), "v2".into())]);
+        assert_eq!(columns.len(), 2);
+        assert_eq!(columns[0].comment.as_deref(), Some("identifier"));
+        assert!(columns[0].is_cluster);
+        assert_eq!(
+            columns[0].identity.as_ref().map(|i| (i.start, i.step)),
+            Some((1, 2))
+        );
+        assert_eq!(columns[1].comment.as_deref(), Some("note col"));
+        assert_eq!(columns[1].default.as_deref(), Some("'abc'"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delta_replacement_preserves_is_external_and_normalizes_equivalent_locations()
+    -> CatalogResult<()> {
+        let namespace = Namespace::try_from(vec!["db".to_string()])?;
+        let provider = MemoryCatalogProvider::new("memory".into(), namespace.clone(), None);
+
+        // 1. Existing EXTERNAL table replaced with is_external=false (omitted LOCATION)
+        //    or normalized equivalent locations remains EXTERNAL and retains its original location.
+        let mut ext_initial = options();
+        ext_initial.format = "delta".into();
+        ext_initial.mode = CreateTableMode::Create;
+        ext_initial.location = Some("/tmp/memory_delta_ext_table".into());
+        ext_initial.is_external = true;
+        provider
+            .create_table(&namespace, "ext_t", ext_initial)
+            .await?;
+
+        for (candidate_loc, req_is_external) in [
+            ("/tmp/memory_delta_ext_table", false),
+            ("/tmp/memory_delta_ext_table/", true),
+            ("file:///tmp/memory_delta_ext_table", true),
+            ("file:///tmp/memory_delta_ext_table/", false),
+        ] {
+            let mut replace_opts = options();
+            replace_opts.format = "delta".into();
+            replace_opts.mode = CreateTableMode::Replace;
+            replace_opts.location = Some(candidate_loc.into());
+            replace_opts.is_external = req_is_external;
+            let staged = provider
+                .stage_replacement(&namespace, "ext_t", replace_opts)
+                .await?;
+            assert!(staged.is_external, "location={candidate_loc}");
+            assert_eq!(staged.location, "/tmp/memory_delta_ext_table");
+            provider
+                .publish_replacement(staged, Box::pin(async { Ok(()) }))
+                .await?;
+            let TableKind::Table {
+                is_external,
+                location,
+                ..
+            } = provider.get_table(&namespace, "ext_t").await?.kind
+            else {
+                return Err(CatalogError::InvalidArgument("expected table".into()));
+            };
+            assert!(is_external, "location={candidate_loc}");
+            assert_eq!(location.as_deref(), Some("/tmp/memory_delta_ext_table"));
+        }
+
+        // 2. Existing MANAGED table replaced while repeating the same LOCATION remains MANAGED.
+        let mut managed_initial = options();
+        managed_initial.format = "delta".into();
+        managed_initial.mode = CreateTableMode::Create;
+        managed_initial.location = Some("/tmp/memory_delta_managed_table".into());
+        managed_initial.is_external = false;
+        provider
+            .create_table(&namespace, "managed_t", managed_initial)
+            .await?;
+
+        let mut replace_managed = options();
+        replace_managed.format = "delta".into();
+        replace_managed.mode = CreateTableMode::Replace;
+        replace_managed.location = Some("file:///tmp/memory_delta_managed_table/".into());
+        replace_managed.is_external = true;
+        let staged = provider
+            .stage_replacement(&namespace, "managed_t", replace_managed)
+            .await?;
+        assert!(!staged.is_external);
+        assert_eq!(staged.location, "/tmp/memory_delta_managed_table");
+        provider
+            .publish_replacement(staged, Box::pin(async { Ok(()) }))
+            .await?;
+        let TableKind::Table {
+            is_external,
+            location,
+            ..
+        } = provider.get_table(&namespace, "managed_t").await?.kind
+        else {
+            return Err(CatalogError::InvalidArgument("expected table".into()));
+        };
+        assert!(!is_external);
+        assert_eq!(location.as_deref(), Some("/tmp/memory_delta_managed_table"));
         Ok(())
     }
 }

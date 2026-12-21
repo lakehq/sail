@@ -39,6 +39,7 @@ use sail_common_datafusion::datasource::{
     SourceInfo, TableDefinitionReplace, create_sort_order, find_path_in_options, find_write_option,
 };
 use sail_common_datafusion::error::NonRetryableError;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     DeltaCreateOptions, LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
     LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
@@ -178,6 +179,7 @@ impl DataSource for DeltaLakeSource {
             Some(path) => path,
             None => match &info.mode {
                 SinkMode::CreateStagedTable { info: create, .. } => create.path.clone(),
+                SinkMode::ReplaceTable { replacement, .. } => replacement.location.clone(),
                 _ => return plan_err!("missing path in Delta table options"),
             },
         };
@@ -198,9 +200,6 @@ impl DataSource for DeltaLakeSource {
             overwrite_static_partition: _,
             catalog_commit: _,
         } = info;
-        if matches!(mode, SinkMode::ReplaceTable { .. }) {
-            return plan_err!("staged table replacement is not supported for Delta format");
-        }
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Delta format");
         }
@@ -208,6 +207,21 @@ impl DataSource for DeltaLakeSource {
             return not_impl_err!("partition transforms for Delta format");
         }
         match &mode {
+            SinkMode::ReplaceTable { replacement, .. } => {
+                if replacement
+                    .partition_by
+                    .iter()
+                    .any(|field| field.transform.is_some())
+                {
+                    return not_impl_err!("partition transforms for Delta format");
+                }
+                let (clean_options, _, _) = split_delta_write_option_layers(options.clone(), None)?;
+                let delta_options = DeltaWriteOptions::resolve(ctx, clean_options)?;
+                reject_overwrite_schema_false_on_replace(delta_options.overwrite_schema)?;
+                if delta_options.overwrite_schema.is_none() {
+                    validate_replace_overwrite_schema_properties(&replacement.property_updates)?;
+                }
+            }
             SinkMode::ReplaceTableDefinition(replace) => {
                 if replace
                     .partition_by
@@ -590,6 +604,14 @@ impl LakeSource for DeltaLakeSource {
         self.create_or_replace_table_metadata(ctx, info).await
     }
 
+    async fn replace_empty_table(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+        replacement: sail_common_datafusion::catalog::TableReplacement,
+    ) -> Result<()> {
+        self.replace_empty_delta_table(ctx, replacement).await
+    }
+
     async fn plan_row_level_operation(
         &self,
         _ctx: &dyn Session,
@@ -886,6 +908,7 @@ pub(crate) async fn plan_delta_write(
     let mut create_table: Option<Box<LakeSourceCreateTableInfo>> = None;
     let mut staged_ignore_if_exists = false;
     let mut table_definition_replace: Option<TableDefinitionReplace> = None;
+    let mut table_replacement: Option<sail_common_datafusion::catalog::TableReplacement> = None;
     let mut replace = None;
     let mut predicate_columns = 0;
     let mut mode = match mode {
@@ -945,8 +968,28 @@ pub(crate) async fn plan_delta_write(
             }
         }
         SinkMode::OverwritePartitions => PhysicalSinkMode::OverwritePartitions,
-        SinkMode::ReplaceTable { .. } => {
-            return plan_err!("staged table replacement is not supported for Delta format");
+        SinkMode::ReplaceTable { replacement, .. } => {
+            if replacement
+                .partition_by
+                .iter()
+                .any(|field| field.transform.is_some())
+            {
+                return not_impl_err!("partition transforms for Delta format");
+            }
+            let columns = unpack_replacement_to_create_columns(&replacement.columns);
+            let comment = replacement.comment.clone();
+            let properties = replacement.property_updates.clone();
+            let partition_by = replacement.partition_by.clone();
+            table_definition_replace = Some(TableDefinitionReplace {
+                columns,
+                comment,
+                properties,
+                partition_by,
+                replace_metadata: true,
+                existing_catalog_schema: None,
+            });
+            table_replacement = Some(*replacement);
+            PhysicalSinkMode::Overwrite
         }
         SinkMode::CreateStagedTable {
             info,
@@ -1649,6 +1692,7 @@ pub(crate) async fn plan_delta_write(
     .with_table_definition_replace(table_definition_replace)
     .with_create_actions(create_actions)
     .with_staged_create(staged_create)
+    .with_table_replacement(table_replacement)
     .with_reads_target_table(reads_target_table);
     let planner_ctx = PlannerContext::new(ctx, table_config);
     if let Some((criteria, case_sensitive)) = replace {
@@ -2176,6 +2220,297 @@ impl DeltaLakeSource {
         Ok(result)
     }
 
+    async fn replace_empty_delta_table(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+        mut replacement: sail_common_datafusion::catalog::TableReplacement,
+    ) -> Result<()> {
+        let columns = unpack_replacement_to_create_columns(&replacement.columns);
+        let properties = replacement.property_updates.clone();
+        let comment = replacement.comment.clone();
+        let partition_by = replacement.partition_by.clone();
+        let cluster_by = replacement.cluster_by.clone();
+
+        for (key, _) in &properties {
+            validate_user_ict_property(key)?;
+        }
+        if replacement.existing {
+            validate_replace_overwrite_schema_properties(&properties)?;
+        }
+        if partition_by.iter().any(|field| field.transform.is_some()) {
+            return not_impl_err!("partition transforms for Delta CREATE TABLE");
+        }
+        if let Some((key, _)) = properties
+            .iter()
+            .find(|(key, _)| is_user_forbidden_reserved_delta_property(key))
+        {
+            return plan_err!("Cannot set reserved table property '{key}'");
+        }
+
+        let table_url = parse_location_to_url(&replacement.location)?;
+        let object_store = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&table_url)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let log_store = create_logstore_with_object_store(
+            object_store.clone(),
+            table_url.clone(),
+            StorageConfig,
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let existing_table = try_open_catalog_table(
+            ctx,
+            None,
+            log_store,
+            DeltaSnapshotConfig {
+                require_files: replacement.existing,
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+
+        let declared_schema = delta_create_table_arrow_schema(&columns)?;
+        if declared_schema.fields().is_empty() {
+            return plan_err!("schema is not provided");
+        }
+
+        let manager = ctx.extension::<sail_catalog::manager::CatalogManager>()?;
+
+        // Delta verifies an existing location when the name is being registered for
+        // the first time (`CREATE OR REPLACE` on a missing catalog table). Only a
+        // replacement of an existing catalog entry can truncate it.
+        if !replacement.existing
+            && let Some(table) = existing_table.as_ref()
+        {
+            let snapshot = table
+                .snapshot()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            ensure_not_catalog_managed_delta(
+                snapshot,
+                "CREATE OR REPLACE TABLE without the catalog",
+            )?;
+            let existing_schema = Arc::new(snapshot.schema().clone());
+            validate_existing_delta_create_table_schema(
+                existing_schema.as_ref(),
+                declared_schema.as_ref(),
+                &replacement.location,
+            )?;
+            let declared_partitions = partition_by
+                .iter()
+                .map(|field| field.column.clone())
+                .collect::<Vec<_>>();
+            let existing_partitions = snapshot.metadata().partition_columns();
+            if !partition_columns_match(existing_partitions, &declared_partitions) {
+                return plan_err!(
+                    "[DELTA_CREATE_TABLE_WITH_DIFFERENT_PARTITIONING] Delta table already exists at {} with different partition columns: \
+                     existing {existing_partitions:?}, declared {declared_partitions:?}",
+                    replacement.location
+                );
+            }
+            let declared = delta_create_table_metadata_configuration(properties, &BTreeMap::new())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            validate_existing_delta_create_table_properties(
+                snapshot,
+                declared,
+                cluster_by.as_deref(),
+                true,
+                &replacement.location,
+            )?;
+            populate_replacement_from_delta_metadata(&mut replacement, snapshot.metadata())?;
+            if crate::clustering::is_liquid_clustered(snapshot) {
+                replacement.cluster_by = Some(
+                    crate::clustering::extract_logical_clustering_columns(snapshot)?,
+                );
+            }
+            manager
+                .publish_table_replacement(replacement, Box::pin(async { Ok(()) }))
+                .await
+                .map_err(|err| {
+                    let is_unknown = matches!(
+                        &err,
+                        sail_catalog::error::CatalogError::CommitStateUnknown(_)
+                    );
+                    let df_err = DataFusionError::External(Box::new(err));
+                    if is_unknown {
+                        NonRetryableError::wrap(df_err)
+                    } else {
+                        df_err
+                    }
+                })?;
+            return Ok(());
+        }
+
+        let replace_snapshot = if let Some(table) = existing_table.as_ref() {
+            Some(
+                table
+                    .snapshot()
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        if let Some(snapshot) = replace_snapshot.as_ref() {
+            ensure_not_catalog_managed_delta(snapshot, "REPLACE TABLE without the catalog")?;
+        }
+
+        let empty_required = BTreeMap::new();
+        let mode = match replace_snapshot.as_deref() {
+            Some(snapshot) => CreateTableMetadataMode::Replace {
+                snapshot,
+                enforce_v1_required_properties: false,
+            },
+            None => CreateTableMetadataMode::Create {
+                catalog_managed_table_id: None,
+                required_properties: &empty_required,
+                required_protocol: None,
+            },
+        };
+        let built = create_table_protocol_and_metadata(CreateTableMetadataSpec {
+            config: ctx.session_config(),
+            declared_schema: &declared_schema,
+            columns: &columns,
+            comment,
+            partition_by: &partition_by,
+            cluster_by: cluster_by.as_deref(),
+            properties,
+            mode,
+        })?;
+
+        populate_replacement_from_delta_metadata(&mut replacement, &built.metadata)?;
+
+        let log_store = if let Some(table) = existing_table.as_ref() {
+            table.log_store()
+        } else {
+            create_delta_table_with_object_store(
+                table_url.clone(),
+                object_store,
+                Default::default(),
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .log_store()
+        };
+        let operation = DeltaOperation::Create {
+            mode: if replacement.existing {
+                SaveMode::Overwrite
+            } else {
+                SaveMode::ErrorIfExists
+            },
+            location: table_url.to_string(),
+            protocol: Box::new(built.protocol.clone()),
+            metadata: Box::new(built.metadata.clone()),
+        };
+
+        let mut actions = Vec::new();
+        if built.emit_protocol {
+            actions.push(CommitAction::Protocol(built.protocol));
+        }
+        actions.push(CommitAction::Metadata(built.metadata));
+        if let Some(dm) = built.clustering_domain_metadata {
+            actions.push(CommitAction::DomainMetadata(dm));
+        }
+        if let Some(snapshot) = replace_snapshot.as_ref() {
+            actions.extend(
+                adds_to_remove_actions(snapshot.adds().to_vec())
+                    .into_iter()
+                    .map(CommitAction::Remove),
+            );
+        }
+
+        let commit_properties = CommitProperties::from_session_config(ctx.session_config())?;
+        let publication = Box::pin(async move {
+            CommitBuilder::from(commit_properties)
+                .with_actions(actions)
+                .build(replace_snapshot, log_store, operation)
+                .await
+                .map(|_| ())
+                .map_err(crate::physical_plan::delta_error_to_catalog_error)
+        });
+        manager
+            .publish_table_replacement(replacement, publication)
+            .await
+            .map_err(|err| {
+                let is_unknown = matches!(
+                    &err,
+                    sail_catalog::error::CatalogError::CommitStateUnknown(_)
+                );
+                let df_err = DataFusionError::External(Box::new(err));
+                if is_unknown {
+                    NonRetryableError::wrap(df_err)
+                } else {
+                    df_err
+                }
+            })?;
+        Ok(())
+    }
+}
+
+pub(crate) fn populate_replacement_from_delta_metadata(
+    replacement: &mut sail_common_datafusion::catalog::TableReplacement,
+    metadata: &Metadata,
+) -> Result<()> {
+    let delta_schema = metadata
+        .parse_schema()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let arrow_schema =
+        Schema::try_from(&delta_schema).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let arrow_schema = strip_column_mapping_metadata(&Arc::new(arrow_schema));
+    replacement.columns = arrow_schema
+        .fields()
+        .iter()
+        .map(|field| {
+            (
+                field.name().clone(),
+                field.data_type().clone(),
+                field.is_nullable(),
+                field
+                    .metadata()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            )
+        })
+        .collect();
+    replacement.partition_by =
+        sail_common_datafusion::catalog::identity_partition_fields(metadata.partition_columns());
+    replacement.comment = metadata.description().map(str::to_owned);
+    let mut properties: Vec<(String, String)> = metadata
+        .configuration()
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("comment"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    properties.sort();
+    replacement.properties = properties;
+    Ok(())
+}
+
+fn unpack_replacement_to_create_columns(
+    columns: &[(String, ArrowDataType, bool, BTreeMap<String, String>)],
+) -> Vec<LakeSourceCreateTableColumn> {
+    use sail_common_datafusion::column_features::ColumnFeatures;
+    columns
+        .iter()
+        .map(|(name, data_type, nullable, metadata)| {
+            let features = ColumnFeatures::from_metadata_map(metadata);
+            LakeSourceCreateTableColumn {
+                name: name.clone(),
+                data_type: data_type.clone(),
+                nullable: *nullable,
+                comment: features.comment(),
+                default: features.current_default(),
+                generated_always_as: features.generation_expression(),
+                identity: features.identity(),
+                metadata: metadata.clone(),
+            }
+        })
+        .collect()
+}
+
+impl DeltaLakeSource {
     async fn alter_table_properties(
         &self,
         ctx: &datafusion::execution::TaskContext,

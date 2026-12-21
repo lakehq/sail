@@ -34,11 +34,11 @@ use sail_thrift::{Client, ClientError, Connector, MaybeException, ReadHalf, Tran
 use tokio::sync::Mutex;
 
 use crate::convert::{
-    GenericDataSourceFormat, alter_spark_column_default, alter_spark_column_type, build_database,
-    build_generic_table, build_view, database_to_status, inject_spark_metadata,
-    is_iceberg_table_parameters, is_view_table, reject_spark_properties,
-    reject_spark_property_keys, table_location, table_to_status, validate_namespace,
-    view_to_status,
+    EXTERNAL_TABLE_TYPE, GenericDataSourceFormat, alter_spark_column_default,
+    alter_spark_column_type, build_database, build_generic_table, build_view, database_to_status,
+    inject_spark_metadata, is_delta_table_parameters, is_iceberg_table_parameters, is_view_table,
+    reject_spark_properties, reject_spark_property_keys, table_location, table_to_status,
+    validate_namespace, view_to_status,
 };
 use crate::data_type::arrow_to_hive_type;
 use crate::managed_table;
@@ -900,23 +900,88 @@ impl HmsCatalogProvider {
     }
 }
 
-fn normalize_location_for_comparison(location: &str) -> String {
-    let trimmed = location.trim().trim_end_matches('/');
-    if let Some(path) = trimmed.strip_prefix("file://") {
-        format!("file://{}", path.trim_end_matches('/'))
-    } else if trimmed.starts_with('/') {
-        format!("file://{trimmed}")
-    } else {
-        trimmed.to_string()
-    }
+fn pack_replacement_columns(
+    columns: Vec<CreateTableColumnOptions>,
+) -> Vec<(
+    String,
+    arrow::datatypes::DataType,
+    bool,
+    std::collections::BTreeMap<String, String>,
+)> {
+    use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeaturesBuilder};
+    columns
+        .into_iter()
+        .map(|mut column| {
+            if let Some(comment) = column.comment {
+                column.metadata.entry("comment".into()).or_insert(comment);
+            }
+            if let Some(default) = column.default {
+                column
+                    .metadata
+                    .entry(ColumnFeatureKey::CurrentDefault.as_str().into())
+                    .or_insert(default);
+            }
+            if let Some(expr) = column.generated_always_as {
+                column
+                    .metadata
+                    .entry(ColumnFeatureKey::GenerationExpression.as_str().into())
+                    .or_insert(expr);
+            }
+            if let Some(identity) = &column.identity {
+                for (k, v) in ColumnFeaturesBuilder::new().with_identity(identity).build() {
+                    column.metadata.entry(k).or_insert(v);
+                }
+            }
+            (
+                column.name,
+                column.data_type,
+                column.nullable,
+                column.metadata,
+            )
+        })
+        .collect()
 }
+
+fn unpack_replacement_columns(
+    columns: Vec<(
+        String,
+        arrow::datatypes::DataType,
+        bool,
+        std::collections::BTreeMap<String, String>,
+    )>,
+) -> Vec<CreateTableColumnOptions> {
+    use sail_common_datafusion::column_features::ColumnFeatures;
+    columns
+        .into_iter()
+        .map(|(name, data_type, nullable, metadata)| {
+            let features = ColumnFeatures::from_metadata_map(&metadata);
+            let comment = features.comment();
+            let default = features.current_default();
+            let generated_always_as = features.generation_expression();
+            let identity = features.identity();
+            CreateTableColumnOptions {
+                name,
+                data_type,
+                nullable,
+                comment,
+                default,
+                generated_always_as,
+                identity,
+                metadata,
+            }
+        })
+        .collect()
+}
+
+pub(crate) use sail_catalog::utils::normalize_location_for_comparison;
 
 fn validate_create_table_options(
     options: &CreateTableOptions,
-    allow_iceberg_replace: bool,
+    allow_lakehouse_replace: bool,
 ) -> CatalogResult<()> {
     let is_iceberg = options.format.eq_ignore_ascii_case("iceberg");
-    if options.mode.is_replace() && !(allow_iceberg_replace && is_iceberg) {
+    let is_delta = options.format.eq_ignore_ascii_case("delta");
+    if options.mode.is_replace() && !(allow_lakehouse_replace && (is_iceberg || is_delta)) {
         return Err(CatalogError::NotSupported(
             "Hive Metastore catalog does not support REPLACE".to_string(),
         ));
@@ -926,7 +991,7 @@ fn validate_create_table_options(
             "Hive Metastore catalog does not support constraints for generic tables".to_string(),
         ));
     }
-    if !options.sort_by.is_empty() && !(allow_iceberg_replace && is_iceberg) {
+    if !options.sort_by.is_empty() && !(allow_lakehouse_replace && is_iceberg) {
         return Err(CatalogError::NotSupported(
             "Hive Metastore catalog does not support SORT BY for generic tables".to_string(),
         ));
@@ -1135,10 +1200,14 @@ impl CatalogProvider for HmsCatalogProvider {
         validate_create_table_options(&options, false)?;
         let db_name = validate_namespace(database)?;
         let format = HiveCatalogFormat::from_format(&format)?;
+        // Hive Metastore does not allow changing partition keys on alter_table.
+        // Match Spark + Delta-Spark (`CreateDeltaTableLike.cleanupTableDefinition`) and
+        // Iceberg by storing partition columns as regular data columns while the lakehouse
+        // metadata log owns partitioning.
         let partition_columns: Vec<String> = options
             .partition_by
             .iter()
-            .filter(|_| format.logical_format != "iceberg")
+            .filter(|_| !matches!(format.logical_format, "iceberg" | "delta"))
             .map(|field| field.column.clone())
             .collect();
         let columns_for_metadata = options.columns.clone();
@@ -1194,17 +1263,20 @@ impl CatalogProvider for HmsCatalogProvider {
                 "file-table migration or shallow clone in the HMS catalog".into(),
             ));
         };
-        if !options.format.eq_ignore_ascii_case("iceberg")
-            || !(options.mode.is_replace() || options.mode == CreateTableMode::Create)
+        let is_iceberg = options.format.eq_ignore_ascii_case("iceberg");
+        let is_delta = options.format.eq_ignore_ascii_case("delta");
+        if !(is_iceberg || is_delta)
+            || !(options.mode.is_replace()
+                || (is_iceberg && options.mode == CreateTableMode::Create))
             || options.bucket_by.is_some()
             || !options.constraints.is_empty()
-            || options
-                .columns
-                .iter()
-                .any(|column| column.generated_always_as.is_some() || column.identity.is_some())
+            || (is_iceberg
+                && options.columns.iter().any(|column| {
+                    column.generated_always_as.is_some() || column.identity.is_some()
+                }))
         {
             return Err(CatalogError::NotSupported(
-                "HMS Iceberg replacement options".into(),
+                "HMS lakehouse replacement options".into(),
             ));
         }
         validate_create_table_options(&options, true)?;
@@ -1214,6 +1286,144 @@ impl CatalogProvider for HmsCatalogProvider {
         let mut catalog_table = vec![self.name.clone()];
         catalog_table.extend(Vec::<String>::from(database.clone()));
         catalog_table.push(table.to_string());
+
+        if is_delta {
+            let (existing, location, properties, expected_version, execution, is_external) =
+                match self.fetch_hms_table(database, table).await {
+                    Ok(hms_table) => {
+                        if is_view_table(&hms_table) {
+                            return Err(CatalogError::AlreadyExists(
+                                CatalogObject::View,
+                                table.to_string(),
+                            ));
+                        }
+                        if !options.mode.is_replace() {
+                            return Err(CatalogError::AlreadyExists(
+                                CatalogObject::Table,
+                                table.to_string(),
+                            ));
+                        }
+                        if !is_delta_table_parameters(hms_table.parameters.as_ref()) {
+                            return Err(CatalogError::NotSupported(
+                                "replacement requires the same lakehouse table format".into(),
+                            ));
+                        }
+                        let existing_location = table_location(&hms_table).ok_or_else(|| {
+                            CatalogError::InvalidArgument(
+                                "Existing Delta table has no location".into(),
+                            )
+                        })?;
+                        if options.location.as_ref().is_some_and(|location| {
+                            normalize_location_for_comparison(location)
+                                != normalize_location_for_comparison(&existing_location)
+                        }) {
+                            return Err(CatalogError::NotSupported(
+                                "relocating a Delta table during replacement".into(),
+                            ));
+                        }
+                        let status = table_to_status(&self.name, database, &hms_table)?;
+                        let properties = match &status.kind {
+                            TableKind::Table { properties, .. } => properties.clone(),
+                            _ => vec![],
+                        };
+                        let is_external =
+                            match hms_table.table_type.as_deref().filter(|s| !s.is_empty()) {
+                                Some(table_type) => {
+                                    table_type.eq_ignore_ascii_case(EXTERNAL_TABLE_TYPE)
+                                }
+                                None => options.is_external,
+                            };
+                        let execution = sail_catalog::lakehouse::resolve_lakehouse_table_status(
+                            self.name.clone(),
+                            catalog_table.clone(),
+                            &status,
+                            LakehouseOperation::Write,
+                            &self.lakehouse_capabilities(),
+                        )
+                        .execution;
+                        let expected_version = hms_table.id.map(|id| id.to_string());
+                        (
+                            true,
+                            existing_location,
+                            properties,
+                            expected_version,
+                            execution,
+                            is_external,
+                        )
+                    }
+                    Err(CatalogError::NotFound(CatalogObject::Table, _)) => {
+                        if options.mode.replace_requires_existing() {
+                            return Err(CatalogError::NotFound(
+                                CatalogObject::Table,
+                                table.to_string(),
+                            ));
+                        }
+                        let location = options.location.clone().ok_or_else(|| {
+                            CatalogError::InvalidArgument(
+                                "replacement requires a table location".into(),
+                            )
+                        })?;
+                        let execution =
+                            sail_catalog::lakehouse::plan_lakehouse_create_from_requirement(
+                                self.name.clone(),
+                                catalog_table.clone(),
+                                &options,
+                                CreateTableMetadataRequirement::LakeSource {
+                                    mode: LakeSourceCreateMetadataMode::PathManaged,
+                                },
+                                &self.lakehouse_capabilities(),
+                            )
+                            .table
+                            .execution
+                            .for_operation(LakehouseOperation::Write);
+                        (
+                            false,
+                            location,
+                            vec![],
+                            None,
+                            execution,
+                            options.is_external,
+                        )
+                    }
+                    Err(error) => return Err(error),
+                };
+
+            if properties
+                .iter()
+                .chain(&options.properties)
+                .any(|(key, _)| {
+                    sail_common_datafusion::catalog::delta::is_delta_coordinated_property(key)
+                })
+            {
+                return Err(CatalogError::UnsupportedCapability(
+                    "replacement of a catalog-coordinated Delta table".into(),
+                ));
+            }
+            reject_spark_properties(&options.properties)?;
+
+            return Ok(Some(StagedTableReplacement::without_credentials(
+                TableReplacement {
+                    migration_backup: None,
+                    catalog_table,
+                    authority: ReplacementAuthority::DeltaCatalogMetadataSync {
+                        expected_version,
+                        execution,
+                    },
+                    require_existing: options.mode.replace_requires_existing(),
+                    existing,
+                    columns: pack_replacement_columns(options.columns),
+                    comment: options.comment,
+                    location,
+                    format: options.format,
+                    partition_by: options.partition_by,
+                    sort_by: options.sort_by,
+                    cluster_by: options.cluster_by,
+                    properties,
+                    property_updates: options.properties,
+                    is_external,
+                },
+            )));
+        }
 
         let (existing, location, properties, metadata_location, execution) = match self
             .fetch_hms_table(database, table)
@@ -1318,35 +1528,13 @@ impl CatalogProvider for HmsCatalogProvider {
                 },
                 require_existing: options.mode.replace_requires_existing(),
                 existing,
-                columns: options
-                    .columns
-                    .into_iter()
-                    .map(|mut column| {
-                        if let Some(comment) = column.comment {
-                            column.metadata.entry("comment".into()).or_insert(comment);
-                        }
-                        if let Some(default) = column.default {
-                            column
-                                .metadata
-                                .entry(
-                                    sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
-                                        .as_str()
-                                        .into(),
-                                )
-                                .or_insert(default);
-                        }
-                        (
-                            column.name,
-                            column.data_type,
-                            column.nullable,
-                            column.metadata,
-                        )
-                    })
-                    .collect(),
+                columns: pack_replacement_columns(options.columns),
+                comment: None,
                 location,
                 format: options.format,
                 partition_by: options.partition_by,
                 sort_by: options.sort_by,
+                cluster_by: None,
                 properties,
                 property_updates,
                 is_external: options.is_external,
@@ -1359,16 +1547,6 @@ impl CatalogProvider for HmsCatalogProvider {
         replacement: TableReplacement,
         publication: TablePublication,
     ) -> CatalogResult<()> {
-        publication.await?;
-        let ReplacementAuthority::IcebergMetadataLocationCas {
-            metadata_location: expected_metadata_location,
-            ..
-        } = replacement.authority
-        else {
-            return Err(CatalogError::UnsupportedCapability(
-                "HMS replacement requires metadata-location CAS authority".into(),
-            ));
-        };
         let [_, namespace @ .., table] = replacement.catalog_table.as_slice() else {
             return Err(CatalogError::InvalidArgument(
                 "invalid replacement identity".into(),
@@ -1376,29 +1554,108 @@ impl CatalogProvider for HmsCatalogProvider {
         };
         let database = Namespace::try_from(namespace)?;
         let db_name = validate_namespace(&database)?;
-        let columns: Vec<CreateTableColumnOptions> = replacement
-            .columns
-            .into_iter()
-            .map(|(name, data_type, nullable, metadata)| {
-                let comment = metadata.get("comment").cloned();
-                let default = metadata
-                    .get(
-                        sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
-                            .as_str(),
-                    )
-                    .cloned();
-                CreateTableColumnOptions {
-                    name,
-                    data_type,
-                    nullable,
-                    comment,
-                    default,
-                    generated_always_as: None,
-                    identity: None,
-                    metadata,
+
+        if let ReplacementAuthority::DeltaCatalogMetadataSync {
+            expected_version, ..
+        } = replacement.authority
+        {
+            let columns = unpack_replacement_columns(replacement.columns);
+            let comment = replacement.comment.or_else(|| {
+                replacement
+                    .properties
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("comment"))
+                    .map(|(_, value)| value.clone())
+            });
+            let properties: Vec<(String, String)> = replacement
+                .properties
+                .into_iter()
+                .filter(|(key, _)| !key.eq_ignore_ascii_case("comment"))
+                .collect();
+
+            if replacement.existing {
+                return managed_table::replace_delta_table_with_lock(
+                    self,
+                    managed_table::HmsDeltaTableReplacement {
+                        db_name: &db_name,
+                        table_name: table,
+                        expected_table_id: expected_version.as_deref(),
+                        columns,
+                        comment,
+                        location: &replacement.location,
+                        properties,
+                    },
+                    publication,
+                )
+                .await;
+            }
+
+            publication.await?;
+            let format = HiveCatalogFormat::from_format("delta")?;
+            let columns_for_metadata = columns.clone();
+            let mut hms_table = build_generic_table(
+                &db_name,
+                table,
+                columns,
+                vec![],
+                Some(replacement.location.clone()),
+                GenericDataSourceFormat {
+                    logical_format: format.logical_format,
+                    storage: &format.storage_format,
+                },
+                comment,
+                properties,
+            )?;
+            inject_spark_metadata(&mut hms_table, &columns_for_metadata, &[], "delta")?;
+
+            let (_, client) = self.current_client().await?;
+            return match client.create_table(hms_table).await {
+                Ok(sail_thrift::MaybeException::Ok(())) => Ok(()),
+                Ok(sail_thrift::MaybeException::Exception(
+                    ThriftHiveMetastoreCreateTableException::O1(_),
+                )) => Err(CatalogError::Conflict(format!(
+                    "Table '{db_name}.{table}' was concurrently created"
+                ))),
+                Ok(sail_thrift::MaybeException::Exception(err)) => Err(CatalogError::External(
+                    format!("Failed to create HMS table '{db_name}.{table}': {err:?}"),
+                )),
+                Err(err) => {
+                    let create_error = Self::hms_client_error(
+                        &format!("Failed to create HMS table '{db_name}.{table}'"),
+                        err,
+                    );
+                    match self.fetch_hms_table(&database, table).await {
+                        Err(CatalogError::NotFound(_, _)) => Err(create_error),
+                        Ok(_) => Err(CatalogError::CommitStateUnknown(
+                            format!(
+                                "Could not confirm HMS Delta table creation for '{db_name}.{table}': create failed ({create_error}) and table exists on readback"
+                            )
+                            .into(),
+                        )),
+                        Err(readback_error) => Err(CatalogError::CommitStateUnknown(
+                            format!(
+                                "Could not confirm HMS Delta table creation for '{db_name}.{table}': create failed ({create_error}) and readback failed ({readback_error})"
+                            )
+                            .into(),
+                        )),
+                    }
                 }
-            })
-            .collect();
+            };
+        }
+
+        publication.await?;
+        let ReplacementAuthority::IcebergMetadataLocationCas {
+            metadata_location: expected_metadata_location,
+            ..
+        } = replacement.authority
+        else {
+            return Err(CatalogError::UnsupportedCapability(
+                "HMS replacement requires metadata-location CAS or Delta metadata sync authority"
+                    .into(),
+            ));
+        };
+        let columns = unpack_replacement_columns(replacement.columns);
         let new_metadata_location =
             sail_common_datafusion::catalog::managed::metadata_location_value(
                 replacement
@@ -2374,6 +2631,114 @@ mod tests {
                     .map(|(k, v)| (k.as_str(), v.as_str()))
             ),
             Some(metadata_location)
+        );
+    }
+
+    #[test]
+    fn test_hms_delta_replace_validation_and_column_packing() {
+        use sail_catalog::provider::{
+            CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
+        };
+        let mut options = CreateTableOptions {
+            columns: vec![
+                CreateTableColumnOptions {
+                    metadata: Default::default(),
+                    name: "id".into(),
+                    data_type: arrow::datatypes::DataType::Int64,
+                    nullable: false,
+                    comment: Some("primary id".into()),
+                    default: None,
+                    generated_always_as: None,
+                    identity: Some(
+                        sail_common_datafusion::catalog::CatalogTableColumnIdentity {
+                            start: 10,
+                            step: 5,
+                            allow_explicit_insert: true,
+                            high_water_mark: Some(15),
+                        },
+                    ),
+                },
+                CreateTableColumnOptions {
+                    metadata: Default::default(),
+                    name: "label".into(),
+                    data_type: arrow::datatypes::DataType::Utf8,
+                    nullable: true,
+                    comment: Some("label text".into()),
+                    default: Some("'x'".into()),
+                    generated_always_as: None,
+                    identity: None,
+                },
+            ],
+            comment: Some("delta tbl".into()),
+            constraints: vec![],
+            location: Some("s3://bucket/db/t".into()),
+            format: "delta".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: CreateTableMode::CreateOrReplace,
+            properties: vec![],
+            is_external: true,
+            is_write_precondition: false,
+        };
+
+        // Direct create_table must still reject REPLACE for Delta.
+        assert!(matches!(
+            super::validate_create_table_options(&options, false),
+            Err(CatalogError::NotSupported(_))
+        ));
+        // Staged atomic replacement allows REPLACE for Delta.
+        super::validate_create_table_options(&options, true).unwrap();
+        // Plain Parquet REPLACE remains rejected even when lakehouse replace is allowed.
+        options.format = "parquet".into();
+        assert!(matches!(
+            super::validate_create_table_options(&options, true),
+            Err(CatalogError::NotSupported(_))
+        ));
+
+        let packed = super::pack_replacement_columns(options.columns.clone());
+        let unpacked = super::unpack_replacement_columns(packed);
+        assert_eq!(unpacked.len(), 2);
+        assert_eq!(unpacked[0].comment.as_deref(), Some("primary id"));
+        assert_eq!(
+            unpacked[0].identity.as_ref().map(|i| (
+                i.start,
+                i.step,
+                i.allow_explicit_insert,
+                i.high_water_mark
+            )),
+            Some((10, 5, true, Some(15)))
+        );
+        assert_eq!(unpacked[1].comment.as_deref(), Some("label text"));
+        assert_eq!(unpacked[1].default.as_deref(), Some("'x'"));
+    }
+
+    #[test]
+    fn test_hms_normalize_location_for_comparison() {
+        assert_eq!(
+            super::normalize_location_for_comparison("file:/warehouse/db/t"),
+            "file:///warehouse/db/t"
+        );
+        assert_eq!(
+            super::normalize_location_for_comparison("file://localhost/warehouse/db/t/"),
+            "file:///warehouse/db/t"
+        );
+        assert_eq!(
+            super::normalize_location_for_comparison("/warehouse/db/t"),
+            "file:///warehouse/db/t"
+        );
+        assert_eq!(
+            super::normalize_location_for_comparison("FILE:///warehouse/db/t/"),
+            "file:///warehouse/db/t"
+        );
+        assert_eq!(
+            super::normalize_location_for_comparison("s3://Bucket/db/t"),
+            super::normalize_location_for_comparison("s3a://bucket/db/t/")
+        );
+        assert_eq!(
+            super::normalize_location_for_comparison("S3N://BUCKET/db/t"),
+            "s3://bucket/db/t"
         );
     }
 }

@@ -1,0 +1,548 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# ruff: noqa: S608
+"""Atomic Delta table replacement tests in the default memory catalog."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING
+
+import pytest
+from pyspark.errors import PySparkException
+from pyspark.sql import functions
+from pyspark.sql.types import IntegerType
+
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from pyspark.sql import SparkSession
+
+
+def _delta_log_commits(table_dir: Path) -> list[tuple[int, list[dict]]]:
+    log_dir = table_dir / "_delta_log"
+    commits: list[tuple[int, list[dict]]] = []
+    for path in sorted(log_dir.glob("*.json")):
+        if not path.stem.isdigit():
+            continue
+        version = int(path.stem)
+        actions = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        commits.append((version, actions))
+    return commits
+
+
+def _latest_metadata(table_dir: Path) -> dict:
+    latest = None
+    for _, actions in _delta_log_commits(table_dir):
+        for action in actions:
+            if "metaData" in action:
+                latest = action["metaData"]
+    assert latest is not None, f"No metaData found in {table_dir}"
+    return latest
+
+
+def _describe_table_comments(spark: SparkSession, table: str) -> dict[str, str | None]:
+    result: dict[str, str | None] = {}
+    for row in spark.sql(f"DESCRIBE TABLE {table}").collect():
+        col_name = (row.col_name or "").strip()
+        if not col_name or col_name.startswith("#"):
+            break
+        result[col_name] = row.comment
+    return result
+
+
+def _describe_extended_map(spark: SparkSession, table: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for row in spark.sql(f"DESCRIBE TABLE EXTENDED {table}").collect():
+        key = (row.col_name or "").strip()
+        if key:
+            result[key] = row.data_type
+    return result
+
+
+def test_memory_delta_empty_create_or_replace_and_replace(spark: SparkSession, tmp_path: Path) -> None:
+    table = "default.delta_empty_replace"
+    table_dir = tmp_path / "delta_empty_replace"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        # 1. CREATE OR REPLACE TABLE (cols) on missing table creates v0
+        spark.sql(
+            f"""
+            CREATE OR REPLACE TABLE {table} (id INT, name STRING)
+            USING delta
+            LOCATION '{location}'
+            TBLPROPERTIES ('custom.prop' = 'v1')
+            """
+        )
+        assert spark.table(table).collect() == []
+        v0_meta = _latest_metadata(table_dir)
+        assert [v for v, _ in _delta_log_commits(table_dir)] == [0]
+
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'one'), (2, 'two')")
+        assert [(r.id, r.name) for r in spark.table(table).orderBy("id").collect()] == [(1, "one"), (2, "two")]
+
+        # 2. CREATE OR REPLACE TABLE (cols) on existing table truncates, replaces schema/partitions/properties,
+        # assigns a new non-catalog-managed metaData.id, and advances _delta_log monotonically.
+        spark.sql(
+            f"""
+            CREATE OR REPLACE TABLE {table} (k BIGINT NOT NULL, p STRING)
+            USING delta
+            PARTITIONED BY (p)
+            LOCATION '{location}'
+            TBLPROPERTIES ('custom.prop' = 'v2')
+            """
+        )
+        assert spark.table(table).collect() == []
+        v2_meta = _latest_metadata(table_dir)
+        assert v2_meta["id"] != v0_meta["id"]
+        assert v2_meta["partitionColumns"] == ["p"]
+        assert [v for v, _ in _delta_log_commits(table_dir)] == [0, 1, 2]
+        assert {r.key: r.value for r in spark.sql(f"SHOW TBLPROPERTIES {table}").collect()}["custom.prop"] == "v2"
+        assert [(r.col_name, r.data_type) for r in spark.sql(f"DESCRIBE TABLE {table}").collect()[:2]] == [
+            ("k", "bigint"),
+            ("p", "string"),
+        ]
+
+        spark.sql(f"INSERT INTO {table} VALUES (10, 'p1')")
+        assert [(r.k, r.p) for r in spark.table(table).collect()] == [(10, "p1")]
+
+        # 3. REPLACE TABLE (cols) on existing table truncates again
+        spark.sql(f"REPLACE TABLE {table} (z INT) USING delta LOCATION '{location}'")
+        assert spark.table(table).collect() == []
+        v4_meta = _latest_metadata(table_dir)
+        assert v4_meta["id"] != v2_meta["id"]
+        assert v4_meta["partitionColumns"] == []
+        assert [v for v, _ in _delta_log_commits(table_dir)] == [0, 1, 2, 3, 4]
+        assert "custom.prop" not in {r.key for r in spark.sql(f"SHOW TBLPROPERTIES {table}").collect()}
+
+        # 4. REPLACE TABLE on missing table fails without creating catalog or log state
+        missing = "default.delta_missing_empty_replace"
+        missing_dir = tmp_path / "missing_empty_replace"
+        with pytest.raises(PySparkException):
+            spark.sql(
+                f"REPLACE TABLE {missing} (id INT) USING delta LOCATION '{escape_sql_string_literal(str(missing_dir))}'"
+            ).collect()
+        assert not spark.catalog.tableExists(missing)
+        assert not missing_dir.exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_memory_delta_rtas_empty_query_dataframe_v2_and_failure_atomicity(spark: SparkSession, tmp_path: Path) -> None:
+    table = "default.delta_rtas_replace"
+    table_dir = tmp_path / "delta_rtas_replace"
+    location = escape_sql_string_literal(str(table_dir))
+    empty_missing = "default.delta_rtas_empty_missing"
+    empty_missing_dir = tmp_path / "delta_rtas_empty_missing"
+    try:
+        # 1. CREATE OR REPLACE TABLE ... AS SELECT on missing table
+        spark.sql(
+            f"""
+            CREATE OR REPLACE TABLE {table}
+            USING delta
+            LOCATION '{location}'
+            TBLPROPERTIES ('custom.stage' = 'one')
+            AS SELECT 1 AS id, 'a' AS name
+            """
+        )
+        assert [(r.id, r.name) for r in spark.table(table).collect()] == [(1, "a")]
+        v0_meta = _latest_metadata(table_dir)
+
+        # 2. Failed RTAS leaves existing table data, schema, log version, and catalog completely intact
+        with pytest.raises(PySparkException, match="boom"):
+            spark.sql(
+                f"""
+                REPLACE TABLE {table}
+                USING delta
+                LOCATION '{location}'
+                TBLPROPERTIES ('custom.stage' = 'broken')
+                AS SELECT CASE WHEN id = 1 THEN raise_error('boom') ELSE id END AS k
+                FROM (SELECT 1 AS id)
+                """
+            ).collect()
+        assert [v for v, _ in _delta_log_commits(table_dir)] == [0]
+        assert [(r.id, r.name) for r in spark.table(table).collect()] == [(1, "a")]
+        assert {r.key: r.value for r in spark.sql(f"SHOW TBLPROPERTIES {table}").collect()}["custom.stage"] == "one"
+
+        # 3. REPLACE TABLE ... AS SELECT with schema and partition replacement
+        spark.sql(
+            f"""
+            REPLACE TABLE {table}
+            USING delta
+            PARTITIONED BY (p)
+            LOCATION '{location}'
+            TBLPROPERTIES ('custom.stage' = 'two')
+            AS SELECT 2 AS k, 'x' AS p, 'hello' AS label
+            """
+        )
+        assert [(r.k, r.p, r.label) for r in spark.table(table).collect()] == [(2, "x", "hello")]
+        v1_meta = _latest_metadata(table_dir)
+        assert v1_meta["id"] != v0_meta["id"]
+        assert v1_meta["partitionColumns"] == ["p"]
+        assert [v for v, _ in _delta_log_commits(table_dir)] == [0, 1]
+
+        # 4. Empty 0-row RTAS on existing table replaces schema and clears rows
+        spark.sql(
+            f"""
+            REPLACE TABLE {table}
+            USING delta
+            LOCATION '{location}'
+            AS SELECT CAST(1 AS BIGINT) AS empty_col WHERE 1 = 0
+            """
+        )
+        assert spark.table(table).collect() == []
+        assert spark.table(table).columns == ["empty_col"]
+        assert [v for v, _ in _delta_log_commits(table_dir)] == [0, 1, 2]
+
+        # 5. Empty 0-row CREATE OR REPLACE TABLE ... AS SELECT on missing table commits v0 and registers
+        spark.sql(
+            f"""
+            CREATE OR REPLACE TABLE {empty_missing}
+            USING delta
+            LOCATION '{escape_sql_string_literal(str(empty_missing_dir))}'
+            AS SELECT CAST(1 AS INT) AS a, 'x' AS b WHERE 1 = 0
+            """
+        )
+        assert spark.catalog.tableExists(empty_missing)
+        assert spark.table(empty_missing).collect() == []
+        assert spark.table(empty_missing).columns == ["a", "b"]
+        assert [v for v, _ in _delta_log_commits(empty_missing_dir)] == [0]
+
+        # 6. DataFrameWriterV2 replace() and createOrReplace()
+        spark.createDataFrame([(10, "df_v2")], "id INT, tag STRING").writeTo(table).using("delta").replace()
+        assert [(r.id, r.tag) for r in spark.table(table).collect()] == [(10, "df_v2")]
+
+        spark.createDataFrame([(20, "cor")], "n INT, info STRING").writeTo(table).using("delta").createOrReplace()
+        assert [(r.n, r.info) for r in spark.table(table).collect()] == [(20, "cor")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+        spark.sql(f"DROP TABLE IF EXISTS {empty_missing}")
+
+
+def test_memory_delta_replace_preserves_unspecified_comments_3351(spark: SparkSession, tmp_path: Path) -> None:
+    """Delta 4.5.0 (#3351): unspecified table and column comments are preserved across replace."""
+    table = "default.delta_comment_replace"
+    table_dir = tmp_path / "delta_comment_replace"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {table} (
+              id INT COMMENT 'primary key',
+              info STRUCT<a: INT COMMENT 'nested a', b: STRING COMMENT 'nested b'> COMMENT 'struct comment',
+              dropped STRING COMMENT 'gone'
+            )
+            USING delta
+            COMMENT 'table comment v1'
+            LOCATION '{location}'
+            """
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1, named_struct('a', 10, 'b', 'hi'), 'old')")
+
+        # 1. Empty REPLACE omitting table and column comments preserves matching comments (case-insensitive + nested)
+        spark.sql(
+            f"""
+            REPLACE TABLE {table} (
+              ID BIGINT,
+              info STRUCT<A: INT, b: STRING, c: INT COMMENT 'new nested'>,
+              extra STRING
+            )
+            USING delta
+            LOCATION '{location}'
+            """
+        )
+        meta = _latest_metadata(table_dir)
+        assert meta.get("description") == "table comment v1"
+        schema_json = json.loads(meta["schemaString"])
+        fields = {f["name"]: f for f in schema_json["fields"]}
+        assert fields["ID"]["metadata"].get("comment") == "primary key"
+        assert fields["info"]["metadata"].get("comment") == "struct comment"
+        nested_fields = {f["name"]: f for f in fields["info"]["type"]["fields"]}
+        assert nested_fields["A"]["metadata"].get("comment") == "nested a"
+        assert nested_fields["b"]["metadata"].get("comment") == "nested b"
+        assert nested_fields["c"]["metadata"].get("comment") == "new nested"
+        assert "comment" not in fields["extra"]["metadata"]
+        # Catalog metadata stays synchronized with _delta_log
+        cat_comments = _describe_table_comments(spark, table)
+        assert cat_comments["ID"] == "primary key"
+        assert cat_comments["info"] == "struct comment"
+        assert _describe_extended_map(spark, table).get("Comment") == "table comment v1"
+
+        # 2. RTAS omitting table comment preserves both table comment and column comments
+        spark.sql(
+            f"""
+            CREATE OR REPLACE TABLE {table}
+            USING delta
+            LOCATION '{location}'
+            AS SELECT 2 AS id, named_struct('a', 20, 'b', 'yo') AS info
+            """
+        )
+        meta2 = _latest_metadata(table_dir)
+        assert meta2.get("description") == "table comment v1"
+        fields2 = {f["name"]: f for f in json.loads(meta2["schemaString"])["fields"]}
+        assert fields2["id"]["metadata"].get("comment") == "primary key"
+        assert fields2["info"]["metadata"].get("comment") == "struct comment"
+        nested2 = {f["name"]: f for f in fields2["info"]["type"]["fields"]}
+        assert nested2["a"]["metadata"].get("comment") == "nested a"
+        assert nested2["b"]["metadata"].get("comment") == "nested b"
+        assert _describe_table_comments(spark, table)["id"] == "primary key"
+
+        # 3. Explicit COMMENT overrides table comment; OPTIONS ('overwriteSchema'='true') drops column comments
+        spark.sql(
+            f"""
+            REPLACE TABLE {table}
+            USING delta
+            OPTIONS ('overwriteSchema' = 'true')
+            LOCATION '{location}'
+            AS SELECT 3 AS id, 'fresh' AS label
+            """
+        )
+        meta3 = _latest_metadata(table_dir)
+        assert meta3.get("description") == "table comment v1"
+        fields3 = {f["name"]: f for f in json.loads(meta3["schemaString"])["fields"]}
+        assert "comment" not in fields3["id"]["metadata"]
+
+        spark.sql(
+            f"""
+            REPLACE TABLE {table} (id INT COMMENT 'new id comment')
+            USING delta
+            COMMENT 'table comment v2'
+            LOCATION '{location}'
+            """
+        )
+        meta4 = _latest_metadata(table_dir)
+        assert meta4.get("description") == "table comment v2"
+        assert _describe_extended_map(spark, table).get("Comment") == "table comment v2"
+        assert _describe_table_comments(spark, table)["id"] == "new id comment"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_memory_delta_replace_rejects_mismatched_format_view_and_relocation(
+    spark: SparkSession, tmp_path: Path
+) -> None:
+    parquet_table = "default.delta_replace_parquet_target"
+    view_name = "default.delta_replace_view_target"
+    delta_table = "default.delta_replace_relocate_target"
+    parquet_dir = tmp_path / "parquet_target"
+    delta_dir = tmp_path / "delta_target"
+    other_dir = tmp_path / "delta_other"
+    try:
+        spark.sql(
+            f"CREATE TABLE {parquet_table} USING parquet LOCATION '{escape_sql_string_literal(str(parquet_dir))}' "
+            "AS SELECT 1 AS id"
+        )
+        spark.sql(f"CREATE VIEW {view_name} AS SELECT 1 AS id")
+        spark.sql(
+            f"CREATE TABLE {delta_table} USING delta LOCATION '{escape_sql_string_literal(str(delta_dir))}' "
+            "AS SELECT 1 AS id"
+        )
+
+        # Replacing a Parquet table with Delta must fail without dropping or corrupting it
+        with pytest.raises(PySparkException):
+            spark.sql(
+                f"CREATE OR REPLACE TABLE {parquet_table} (id INT) USING delta "
+                f"LOCATION '{escape_sql_string_literal(str(parquet_dir))}'"
+            ).collect()
+        with pytest.raises(PySparkException):
+            spark.sql(
+                f"CREATE OR REPLACE TABLE {parquet_table} USING delta "
+                f"LOCATION '{escape_sql_string_literal(str(parquet_dir))}' AS SELECT 2 AS id"
+            ).collect()
+        assert [(r.id,) for r in spark.table(parquet_table).collect()] == [(1,)]
+
+        # Replacing a View with Delta must fail without dropping the View
+        with pytest.raises(PySparkException):
+            spark.sql(
+                f"CREATE OR REPLACE TABLE {view_name} (id INT) USING delta "
+                f"LOCATION '{escape_sql_string_literal(str(other_dir))}'"
+            ).collect()
+        assert [(r.id,) for r in spark.table(view_name).collect()] == [(1,)]
+
+        # Relocating an existing Delta table must fail without mutating the original table
+        with pytest.raises(PySparkException):
+            spark.sql(
+                f"REPLACE TABLE {delta_table} (id INT) USING delta "
+                f"LOCATION '{escape_sql_string_literal(str(other_dir))}'"
+            ).collect()
+        with pytest.raises(PySparkException):
+            spark.sql(
+                f"REPLACE TABLE {delta_table} USING delta "
+                f"LOCATION '{escape_sql_string_literal(str(other_dir))}' AS SELECT 2 AS id"
+            ).collect()
+        assert [(r.id,) for r in spark.table(delta_table).collect()] == [(1,)]
+        assert not other_dir.exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {parquet_table}")
+        spark.sql(f"DROP VIEW IF EXISTS {view_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {delta_table}")
+
+
+def test_memory_delta_replace_cluster_by_and_column_features(spark: SparkSession, tmp_path: Path) -> None:
+    table = "default.delta_replace_features"
+    table_dir = tmp_path / "delta_replace_features"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}'")
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+
+        spark.sql(
+            f"""
+            REPLACE TABLE {table} (
+              id BIGINT GENERATED ALWAYS AS IDENTITY,
+              k INT,
+              v STRING DEFAULT 'fallback'
+            )
+            USING delta
+            CLUSTER BY (k)
+            LOCATION '{location}'
+            TBLPROPERTIES ('delta.feature.allowColumnDefaults' = 'supported')
+            """
+        )
+        spark.sql(f"INSERT INTO {table} (k) VALUES (10), (20)")
+        rows = [(r.id, r.k, r.v) for r in spark.table(table).orderBy("k").collect()]
+        assert len(rows) == 2
+        assert [(r[1], r[2]) for r in rows] == [(10, "fallback"), (20, "fallback")]
+        assert rows[0][0] != rows[1][0]
+
+        spark.sql(f"REPLACE TABLE {table} (a INT) USING delta CLUSTER BY NONE LOCATION '{location}'")
+        assert spark.table(table).collect() == []
+        spark.sql(f"INSERT INTO {table} VALUES (7)")
+        assert [(r.a,) for r in spark.table(table).collect()] == [(7,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_memory_delta_replace_concurrent_write_conflict(spark: SparkSession, tmp_path: Path) -> None:
+    """A concurrent Delta commit during RTAS must raise an OCC conflict and leave the committed data intact."""
+    table = "default.delta_replace_conflict"
+    table_dir = tmp_path / "delta_replace_conflict"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT, label STRING) USING delta LOCATION '{location}'")
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'initial')")
+        assert [v for v, _ in _delta_log_commits(table_dir)] == [0, 1]
+
+        # Simulate a concurrent writer committing version 2 to _delta_log while RTAS is running its query.
+        log_dir = table_dir / "_delta_log"
+        v1_text = (log_dir / "00000000000000000001.json").read_text(encoding="utf-8")
+
+        @functions.udf(IntegerType())
+        def inject_concurrent_commit(val: int) -> int:
+            v2_path = log_dir / "00000000000000000002.json"
+            if not v2_path.exists():
+                v2_path.write_text(v1_text, encoding="utf-8")
+            return val
+
+        spark.range(1).select(
+            inject_concurrent_commit(functions.col("id").cast("int")).alias("id"),
+            functions.lit("from_replace").alias("label"),
+        ).createOrReplaceTempView("conflict_source")
+
+        with pytest.raises(PySparkException):
+            spark.sql(
+                f"""
+                REPLACE TABLE {table}
+                USING delta
+                LOCATION '{location}'
+                AS SELECT id, label FROM conflict_source
+                """
+            ).collect()
+
+        # The conflicting replace did NOT commit version 3 or alter the schema.
+        assert [v for v, _ in _delta_log_commits(table_dir)] == [0, 1, 2]
+        assert spark.table(table).columns == ["id", "label"]
+    finally:
+        spark.catalog.dropTempView("conflict_source")
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("mode", ["empty_replace", "rtas_replace", "df_v2_replace"])
+def test_memory_delta_replace_preserves_external_table_type_and_survives_purge(
+    spark: SparkSession, tmp_path: Path, mode: str
+) -> None:
+    """Replacing an EXTERNAL Delta table without LOCATION must keep Type=EXTERNAL and survive DROP TABLE PURGE."""
+    table = f"default.delta_ext_preserve_{mode}"
+    table_dir = tmp_path / f"delta_ext_preserve_{mode}"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}'")
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        assert _describe_extended_map(spark, table).get("Type") == "EXTERNAL"
+
+        if mode == "empty_replace":
+            spark.sql(f"REPLACE TABLE {table} (id BIGINT) USING delta")
+            assert spark.table(table).collect() == []
+        elif mode == "rtas_replace":
+            spark.sql(f"REPLACE TABLE {table} USING delta AS SELECT CAST(2 AS BIGINT) AS id")
+            assert [(r.id,) for r in spark.table(table).collect()] == [(2,)]
+        else:
+            spark.createDataFrame([(3,)], "id BIGINT").writeTo(table).using("delta").replace()
+            assert [(r.id,) for r in spark.table(table).collect()] == [(3,)]
+
+        assert _describe_extended_map(spark, table).get("Type") == "EXTERNAL"
+        spark.sql(f"DROP TABLE {table} PURGE")
+        assert not spark.catalog.tableExists(table)
+        assert table_dir.exists()
+        assert (table_dir / "_delta_log").exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_memory_delta_replace_preserves_managed_table_type_with_same_location(
+    spark: SparkSession, tmp_path: Path
+) -> None:
+    """Replacing a MANAGED Delta table while repeating its same LOCATION must keep Type=MANAGED."""
+    db = "delta_managed_preserve_db"
+    table = f"{db}.delta_managed_preserve_type"
+    db_location = escape_sql_string_literal(str(tmp_path / "managed_db"))
+    try:
+        spark.sql(f"CREATE DATABASE {db} LOCATION '{db_location}'")
+        spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        info = _describe_extended_map(spark, table)
+        assert info.get("Type") == "MANAGED"
+        managed_location = info["Location"]
+        escaped_location = escape_sql_string_literal(managed_location)
+
+        spark.sql(f"REPLACE TABLE {table} (id BIGINT) USING delta LOCATION '{escaped_location}'")
+        assert _describe_extended_map(spark, table).get("Type") == "MANAGED"
+        assert spark.table(table).collect() == []
+
+        spark.sql(f"REPLACE TABLE {table} USING delta LOCATION '{escaped_location}' AS SELECT CAST(42 AS BIGINT) AS id")
+        assert _describe_extended_map(spark, table).get("Type") == "MANAGED"
+        assert [(r.id,) for r in spark.table(table).collect()] == [(42,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table} PURGE")
+        spark.sql(f"DROP DATABASE IF EXISTS {db}")
+
+
+def test_memory_delta_empty_replace_accepts_equivalent_locations(spark: SparkSession, tmp_path: Path) -> None:
+    """Empty REPLACE TABLE must accept trailing-slash and file:// URI forms of the same table location."""
+    table = "default.delta_equiv_location_replace"
+    table_dir = tmp_path / "delta_equiv_location_replace"
+    raw_location = escape_sql_string_literal(str(table_dir))
+    trailing_slash_location = escape_sql_string_literal(f"{table_dir}/")
+    file_uri_location = escape_sql_string_literal(table_dir.as_uri())
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{raw_location}'")
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+
+        spark.sql(f"REPLACE TABLE {table} (id BIGINT) USING delta LOCATION '{trailing_slash_location}'")
+        assert spark.table(table).collect() == []
+        assert [(r.col_name, r.data_type) for r in spark.sql(f"DESCRIBE TABLE {table}").collect()[:1]] == [
+            ("id", "bigint")
+        ]
+        assert _describe_extended_map(spark, table).get("Type") == "EXTERNAL"
+
+        spark.sql(f"REPLACE TABLE {table} (label STRING) USING delta LOCATION '{file_uri_location}'")
+        assert spark.table(table).collect() == []
+        assert [(r.col_name, r.data_type) for r in spark.sql(f"DESCRIBE TABLE {table}").collect()[:1]] == [
+            ("label", "string")
+        ]
+        assert _describe_extended_map(spark, table).get("Type") == "EXTERNAL"
+        assert [v for v, _ in _delta_log_commits(table_dir)] == [0, 1, 2, 3]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
