@@ -247,14 +247,14 @@ impl ExecutionPlan for IcebergMetadataRelationExec {
                         table.metadata(),
                         &scan.projection,
                     )?;
-                    let mut input = ManifestReadBudget::new(u64::MAX, usize::MAX);
+                    let input = ManifestReadBudget::new(u64::MAX, usize::MAX);
                     let mut buffered = Vec::with_capacity(batch_size.min(remaining));
                     'snapshots: for snapshot in &table.metadata().snapshots {
                         let snapshot_id = snapshot.snapshot_id();
                         let list = load_snapshot_manifest_list_with_budget(
                             table.store_context(),
                             snapshot,
-                            &mut input,
+                            &input,
                         )
                         .await?;
                         for manifest in list.into_entries() {

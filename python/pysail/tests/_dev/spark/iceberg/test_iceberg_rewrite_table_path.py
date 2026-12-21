@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 
+from pysail.testing._dev.spark.steps.iceberg import _metadata_files as _ordered_metadata_files
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.iceberg.utils import _local_file_path
 
@@ -30,7 +31,7 @@ def _execute_copy_plan(file_list_location: str) -> list[tuple[str, str]]:
 
 
 def _metadata_files(table_path: Path) -> list[Path]:
-    return sorted((table_path / "metadata").glob("*.metadata.json"))
+    return _ordered_metadata_files(table_path / "metadata")
 
 
 @pytest.mark.parametrize("custom_metadata", [False, True])
@@ -252,8 +253,8 @@ def test_rewrite_table_path_incremental_start_and_end_version(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {src_name}")
 
 
-@pytest.mark.parametrize("format_version", [2, 3])
-def test_rewrite_table_path_with_position_deletes(spark, tmp_path, format_version):
+@pytest.mark.parametrize(("format_version", "delete_count"), [(2, 1), (3, 1), (2, 17)])
+def test_rewrite_table_path_with_position_deletes(spark, tmp_path, format_version, delete_count):
     src_name = f"rtp_src_del_v{format_version}"
     dst_name = f"rtp_dst_del_v{format_version}"
     src_path = tmp_path / f"src_del_v{format_version}" / src_name
@@ -276,8 +277,12 @@ def test_rewrite_table_path_with_position_deletes(spark, tmp_path, format_versio
         """
     )
     try:
-        spark.sql(f"INSERT INTO {src_name} VALUES (1, 'a'), (2, 'b'), (3, 'c')")
-        spark.sql(f"DELETE FROM {src_name} WHERE id = 2")
+        # Keep two live rows and generate a separate delete manifest per commit.
+        deleted_ids = [2, *range(4, delete_count + 3)]
+        deleted_rows = ", ".join(f"({i}, 'b')" for i in deleted_ids)
+        spark.sql(f"INSERT INTO {src_name} VALUES (1, 'a'), {deleted_rows}, (3, 'c')")
+        for i in deleted_ids:
+            spark.sql(f"DELETE FROM {src_name} WHERE id = {i}")
 
         row = spark.sql(
             f"""
@@ -290,8 +295,8 @@ def test_rewrite_table_path_with_position_deletes(spark, tmp_path, format_versio
             """
         ).first()
         assert row is not None
-        assert row.rewritten_delete_file_paths_count == 1
-        assert row.rewritten_manifest_file_paths_count >= 2
+        assert row.rewritten_delete_file_paths_count == delete_count
+        assert row.rewritten_manifest_file_paths_count >= delete_count + 1
 
         _execute_copy_plan(row.file_list_location)
         target_meta = dst_path / "metadata" / row.latest_version
@@ -572,7 +577,8 @@ def test_rewrite_table_path_incremental_existing_delete_files_not_overcounted(sp
         spark.sql(f"DROP TABLE IF EXISTS {src_name}")
 
 
-def test_rewrite_table_path_missing_historical_metadata_log_file(spark, tmp_path):
+@pytest.mark.parametrize("property_updates", [0, 17])
+def test_rewrite_table_path_missing_historical_metadata_log_file(spark, tmp_path, property_updates):
     name = "rtp_missing_hist_meta"
     src_path = tmp_path / "src_hist" / name
     dst_path = tmp_path / "dst_hist" / name
@@ -594,6 +600,11 @@ def test_rewrite_table_path_missing_historical_metadata_log_file(spark, tmp_path
         v1 = _metadata_files(src_path)[-1]
         spark.sql(f"INSERT INTO {name} VALUES (2)")
 
+        # Include a history longer than one batch of metadata reads.
+        for i in range(property_updates):
+            spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('revision' = '{i}')")
+        versions = _metadata_files(src_path)[2:]
+
         # Remove the oldest historical metadata JSON file while it is still listed in metadata_log.
         v0.unlink()
 
@@ -611,6 +622,10 @@ def test_rewrite_table_path_missing_historical_metadata_log_file(spark, tmp_path
                 """
             ).collect()
 
+        # Missing history must be detected before staging any historical version.
+        assert [p.name for p in _metadata_files(stage_path)] == [versions[-1].name]
+        assert not (stage_path / "file-list").exists()
+
         # Incremental rewrite starting at v1 stops before reaching the deleted v0 file and succeeds.
         row = spark.sql(
             f"""
@@ -624,6 +639,13 @@ def test_rewrite_table_path_missing_historical_metadata_log_file(spark, tmp_path
             """
         ).first()
         assert row is not None
-        assert row.latest_version == _metadata_files(src_path)[-1].name
+        assert row.latest_version == versions[-1].name
+        assert [p.name for p in _metadata_files(stage_path)] == [p.name for p in versions]
+        for original in versions:
+            staged = stage_path / "metadata" / original.name
+            before = json.loads(original.read_text(encoding="utf-8"))
+            after = json.loads(staged.read_text(encoding="utf-8"))
+            assert after["properties"] == before["properties"]
+            assert after["location"].rstrip("/") == dst_uri.rstrip("/")
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")

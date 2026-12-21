@@ -795,13 +795,18 @@ fn validate_expiration_response(
         {
             return plan_err!("Expiration response changed the table identity");
         }
+        use std::collections::HashSet;
+
         use crate::spec::TableUpdate;
         for update in updates {
             let applied = match update {
-                TableUpdate::RemoveSnapshots { snapshot_ids } => !current
-                    .snapshots
-                    .iter()
-                    .any(|snapshot| snapshot_ids.contains(&snapshot.snapshot_id)),
+                TableUpdate::RemoveSnapshots { snapshot_ids } => {
+                    let removed: HashSet<i64> = snapshot_ids.iter().copied().collect();
+                    !current
+                        .snapshots
+                        .iter()
+                        .any(|snapshot| removed.contains(&snapshot.snapshot_id))
+                }
                 TableUpdate::RemoveSnapshotRef { ref_name } => !current.refs.contains_key(ref_name),
                 TableUpdate::RemoveStatistics { snapshot_id } => !current
                     .statistics
@@ -811,14 +816,20 @@ fn validate_expiration_response(
                     .partition_statistics
                     .iter()
                     .any(|file| file.snapshot_id == *snapshot_id),
-                TableUpdate::RemoveSchemas { schema_ids } => !current
-                    .schemas
-                    .iter()
-                    .any(|schema| schema_ids.contains(&schema.schema_id())),
-                TableUpdate::RemovePartitionSpecs { spec_ids } => !current
-                    .partition_specs
-                    .iter()
-                    .any(|spec| spec_ids.contains(&spec.spec_id())),
+                TableUpdate::RemoveSchemas { schema_ids } => {
+                    let removed: HashSet<i32> = schema_ids.iter().copied().collect();
+                    !current
+                        .schemas
+                        .iter()
+                        .any(|schema| removed.contains(&schema.schema_id()))
+                }
+                TableUpdate::RemovePartitionSpecs { spec_ids } => {
+                    let removed: HashSet<i32> = spec_ids.iter().copied().collect();
+                    !current
+                        .partition_specs
+                        .iter()
+                        .any(|spec| removed.contains(&spec.spec_id()))
+                }
                 _ => false,
             };
             if !applied {
