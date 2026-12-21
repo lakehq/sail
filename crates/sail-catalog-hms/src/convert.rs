@@ -416,16 +416,174 @@ pub(crate) fn alter_spark_column_default(
     })
 }
 
+pub(crate) fn is_spark_delta_placeholder_columns(columns: &[FieldSchema]) -> bool {
+    matches!(
+        columns,
+        [column]
+            if column.name.as_deref() == Some("col")
+                && column.r#type.as_deref() == Some("array<string>")
+                && column
+                    .comment
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("from deserializer"))
+    )
+}
+
 pub(crate) fn alter_spark_column_type(
     table: &mut Table,
     column_path: &[String],
     data_type: &DataType,
+    case_sensitive: bool,
 ) -> CatalogResult<()> {
-    let schema = spark_struct_json_from_fields(&[Field::new("column", data_type.clone(), true)])?;
-    alter_spark_schema_field(table, column_path, |field| {
-        field["type"] = schema["fields"][0]["type"].clone();
-        Ok(())
-    })
+    let Some((column_name, nested_path)) = column_path.split_first() else {
+        return Err(CatalogError::InvalidArgument(
+            "ALTER COLUMN TYPE requires a column name".to_string(),
+        ));
+    };
+    let Some(schema) = read_large_table_prop(table.parameters.as_ref(), SPARK_SCHEMA_KEY)? else {
+        return Ok(());
+    };
+    let target_schema =
+        spark_struct_json_from_fields(&[Field::new("column", data_type.clone(), true)])?;
+    let target_type_json = target_schema["fields"][0]["type"].clone();
+    // Edit the stored schema JSON surgically instead of rebuilding it, so
+    // that the metadata of all other columns (including keys written by
+    // foreign engines, such as `EXISTS_DEFAULT`) is preserved verbatim.
+    let mut schema_value: serde_json::Value = serde_json::from_str(&schema)
+        .map_err(|e| CatalogError::External(format!("Failed to parse Spark schema JSON: {e}")))?;
+    let fields = schema_value
+        .get_mut("fields")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| CatalogError::External("Spark schema JSON is missing fields".to_string()))?;
+    let is_delta = table_provider_format(table.parameters.as_ref()).as_deref() == Some("delta");
+    let field_index = find_spark_json_field_index(fields, column_name, case_sensitive);
+    let Some(field) = field_index.map(|i| &mut fields[i]) else {
+        // Delta may omit its schema from HMS; its transaction log owns these columns.
+        if is_delta {
+            return Ok(());
+        }
+        return Err(CatalogError::InvalidArgument(format!(
+            "Column '{column_name}' does not exist"
+        )));
+    };
+    let field_type = field.get_mut("type").ok_or_else(|| {
+        CatalogError::External(format!(
+            "Spark schema field '{column_name}' is missing type"
+        ))
+    })?;
+    if let Err(err) =
+        alter_spark_schema_type_json(field_type, nested_path, target_type_json, case_sensitive)
+    {
+        if is_delta && matches!(err, CatalogError::InvalidArgument(_)) {
+            // Delta's transaction log is authoritative; external clients may evolve nested
+            // fields without updating HMS `spark.sql.sources.schema`.
+            return Ok(());
+        }
+        return Err(err);
+    }
+    let schema_json = serde_json::to_string(&schema_value).map_err(|e| {
+        CatalogError::External(format!("Failed to serialize Spark schema JSON: {e}"))
+    })?;
+    let parameters = table.parameters.get_or_insert_with(HashMap::new);
+    write_large_table_prop(parameters, SPARK_SCHEMA_KEY, &schema_json);
+    Ok(())
+}
+
+fn find_spark_json_field_index(
+    fields: &[serde_json::Value],
+    target: &str,
+    case_sensitive: bool,
+) -> Option<usize> {
+    fields
+        .iter()
+        .position(|field| {
+            field
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| name == target)
+        })
+        .or_else(|| {
+            (!case_sensitive)
+                .then(|| {
+                    fields.iter().position(|field| {
+                        field
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|name| name.eq_ignore_ascii_case(target))
+                    })
+                })
+                .flatten()
+        })
+}
+
+fn spark_segment_matches(left: &str, right: &str, case_sensitive: bool) -> bool {
+    left == right || (!case_sensitive && left.eq_ignore_ascii_case(right))
+}
+
+fn alter_spark_schema_type_json(
+    type_value: &mut serde_json::Value,
+    path: &[String],
+    target_type: serde_json::Value,
+    case_sensitive: bool,
+) -> CatalogResult<()> {
+    let Some((segment, rest)) = path.split_first() else {
+        *type_value = target_type;
+        return Ok(());
+    };
+    let type_name = type_value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            CatalogError::InvalidArgument(format!(
+                "Cannot resolve ALTER COLUMN TYPE path segment '{segment}' through primitive type"
+            ))
+        })?;
+    match type_name {
+        "struct" => {
+            let fields = type_value
+                .get_mut("fields")
+                .and_then(serde_json::Value::as_array_mut)
+                .ok_or_else(|| {
+                    CatalogError::External("Spark struct type is missing fields".to_string())
+                })?;
+            let Some(index) = find_spark_json_field_index(fields, segment, case_sensitive) else {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "Column path segment '{segment}' does not exist"
+                )));
+            };
+            let field_type = fields[index].get_mut("type").ok_or_else(|| {
+                CatalogError::External(format!("Spark schema field '{segment}' is missing type"))
+            })?;
+            alter_spark_schema_type_json(field_type, rest, target_type, case_sensitive)
+        }
+        "array" if spark_segment_matches(segment, "element", case_sensitive) => {
+            let element_type = type_value.get_mut("elementType").ok_or_else(|| {
+                CatalogError::External("Spark array type is missing elementType".to_string())
+            })?;
+            alter_spark_schema_type_json(element_type, rest, target_type, case_sensitive)
+        }
+        "map" if spark_segment_matches(segment, "key", case_sensitive) => {
+            let key_type = type_value.get_mut("keyType").ok_or_else(|| {
+                CatalogError::External("Spark map type is missing keyType".to_string())
+            })?;
+            alter_spark_schema_type_json(key_type, rest, target_type, case_sensitive)
+        }
+        "map" if spark_segment_matches(segment, "value", case_sensitive) => {
+            let value_type = type_value.get_mut("valueType").ok_or_else(|| {
+                CatalogError::External("Spark map type is missing valueType".to_string())
+            })?;
+            alter_spark_schema_type_json(value_type, rest, target_type, case_sensitive)
+        }
+        "array" => Err(CatalogError::InvalidArgument(format!(
+            "expected 'element' for array column path, found '{segment}'"
+        ))),
+        "map" => Err(CatalogError::InvalidArgument(format!(
+            "expected 'key' or 'value' for map column path, found '{segment}'"
+        ))),
+        other => Err(CatalogError::InvalidArgument(format!(
+            "Cannot resolve ALTER COLUMN TYPE path segment '{segment}' through {other}"
+        ))),
+    }
 }
 
 fn alter_spark_schema_field(
@@ -679,7 +837,7 @@ fn split_large_table_prop(key: &str, value: &str, threshold: usize) -> Vec<(Stri
     output
 }
 
-fn read_large_table_prop(
+pub(crate) fn read_large_table_prop(
     parameters: Option<&HashMap<String, String>>,
     key: &str,
 ) -> CatalogResult<Option<String>> {

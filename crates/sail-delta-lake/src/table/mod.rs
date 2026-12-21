@@ -1654,6 +1654,7 @@ fn refresh_catalog_delta_schema(
             let refreshed = Arc::new(refresh_catalog_delta_field(
                 catalog_schema.field(idx),
                 snapshot_field.as_ref(),
+                case_sensitive,
             ));
             refreshed_by_catalog[idx] = Some(refreshed.clone());
             refreshed
@@ -1673,40 +1674,78 @@ fn refresh_catalog_delta_schema(
     Schema::new_with_metadata(fields, catalog_schema.metadata().clone())
 }
 
-fn refresh_catalog_delta_field(catalog_field: &Field, snapshot_field: &Field) -> Field {
+fn refresh_catalog_delta_field(
+    catalog_field: &Field,
+    snapshot_field: &Field,
+    case_sensitive: bool,
+) -> Field {
+    use sail_common::utils::string::spark_case_insensitive_name_key;
+
     let data_type = match (catalog_field.data_type(), snapshot_field.data_type()) {
         (DataType::Struct(catalog_fields), DataType::Struct(snapshot_fields)) => {
-            let mut fields = catalog_fields.iter().cloned().collect::<Vec<_>>();
-            for snapshot_child in snapshot_fields {
-                if let Some(index) = fields.iter().position(|catalog_child| {
-                    catalog_child
-                        .name()
-                        .eq_ignore_ascii_case(snapshot_child.name())
-                }) {
-                    fields[index] = Arc::new(refresh_catalog_delta_field(
-                        fields[index].as_ref(),
-                        snapshot_child.as_ref(),
-                    ));
-                } else {
-                    fields.push(snapshot_child.clone());
-                }
-            }
+            let mut matched_catalog = vec![false; catalog_fields.len()];
+            let fields = snapshot_fields
+                .iter()
+                .map(|snapshot_child| {
+                    let matched_index = catalog_fields
+                        .iter()
+                        .enumerate()
+                        .find(|&(idx, catalog_child)| {
+                            !matched_catalog[idx] && catalog_child.name() == snapshot_child.name()
+                        })
+                        .or_else(|| {
+                            if case_sensitive {
+                                None
+                            } else {
+                                let target = spark_case_insensitive_name_key(snapshot_child.name());
+                                catalog_fields
+                                    .iter()
+                                    .enumerate()
+                                    .find(|&(idx, catalog_child)| {
+                                        !matched_catalog[idx]
+                                            && spark_case_insensitive_name_key(catalog_child.name())
+                                                == target
+                                    })
+                            }
+                        })
+                        .map(|(idx, _)| idx);
+                    if let Some(idx) = matched_index {
+                        matched_catalog[idx] = true;
+                        Arc::new(refresh_catalog_delta_field(
+                            catalog_fields[idx].as_ref(),
+                            snapshot_child.as_ref(),
+                            case_sensitive,
+                        ))
+                    } else {
+                        snapshot_child.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
             DataType::Struct(fields.into())
         }
-        (DataType::List(catalog_child), DataType::List(snapshot_child)) => DataType::List(
-            Arc::new(refresh_catalog_delta_field(catalog_child, snapshot_child)),
-        ),
+        (DataType::List(catalog_child), DataType::List(snapshot_child)) => {
+            DataType::List(Arc::new(refresh_catalog_delta_field(
+                catalog_child,
+                snapshot_child,
+                case_sensitive,
+            )))
+        }
         (DataType::LargeList(catalog_child), DataType::LargeList(snapshot_child)) => {
             DataType::LargeList(Arc::new(refresh_catalog_delta_field(
                 catalog_child,
                 snapshot_child,
+                case_sensitive,
             )))
         }
         (
             DataType::FixedSizeList(catalog_child, catalog_size),
             DataType::FixedSizeList(snapshot_child, _),
         ) => DataType::FixedSizeList(
-            Arc::new(refresh_catalog_delta_field(catalog_child, snapshot_child)),
+            Arc::new(refresh_catalog_delta_field(
+                catalog_child,
+                snapshot_child,
+                case_sensitive,
+            )),
             *catalog_size,
         ),
         (DataType::Map(catalog_entries, sorted), DataType::Map(snapshot_entries, _)) => {
@@ -1714,6 +1753,7 @@ fn refresh_catalog_delta_field(catalog_field: &Field, snapshot_field: &Field) ->
                 Arc::new(refresh_catalog_delta_map_entries(
                     catalog_entries,
                     snapshot_entries,
+                    case_sensitive,
                 )),
                 *sorted,
             )
@@ -1731,7 +1771,11 @@ fn refresh_catalog_delta_field(catalog_field: &Field, snapshot_field: &Field) ->
 /// Refreshes map entries by position, since the catalog and the Delta log may name
 /// the entries, key, and value fields differently. The Delta log names are kept
 /// because the Parquet files are read with them.
-fn refresh_catalog_delta_map_entries(catalog_entries: &Field, snapshot_entries: &Field) -> Field {
+fn refresh_catalog_delta_map_entries(
+    catalog_entries: &Field,
+    snapshot_entries: &Field,
+    case_sensitive: bool,
+) -> Field {
     match (catalog_entries.data_type(), snapshot_entries.data_type()) {
         (DataType::Struct(catalog_fields), DataType::Struct(snapshot_fields))
             if catalog_fields.len() == 2 && snapshot_fields.len() == 2 =>
@@ -1741,7 +1785,7 @@ fn refresh_catalog_delta_map_entries(catalog_entries: &Field, snapshot_entries: 
                 .zip(snapshot_fields.iter())
                 .map(|(catalog_child, snapshot_child)| {
                     Arc::new(
-                        refresh_catalog_delta_field(catalog_child, snapshot_child)
+                        refresh_catalog_delta_field(catalog_child, snapshot_child, case_sensitive)
                             .with_name(snapshot_child.name())
                             .with_nullable(snapshot_child.is_nullable()),
                     )
@@ -2171,6 +2215,116 @@ mod tests {
                 vec![
                     Field::new("event_time", catalog_timestamp, true),
                     Field::new("extra", DataType::Int32, true),
+                ]
+                .into()
+            )
+        );
+    }
+
+    #[test]
+    fn catalog_schema_refresh_prunes_renamed_or_dropped_nested_fields() {
+        let catalog_schema = Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("a", DataType::Int32, true),
+                    Field::new("dropped", DataType::Utf8, true),
+                ]
+                .into(),
+            ),
+            true,
+        )]);
+        let snapshot_schema = Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("a_renamed", DataType::Int64, true),
+                    Field::new("b", DataType::Int64, true),
+                ]
+                .into(),
+            ),
+            true,
+        )]);
+
+        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema, false);
+        assert_eq!(
+            refreshed.field(0).data_type(),
+            &DataType::Struct(
+                vec![
+                    Field::new("a_renamed", DataType::Int64, true),
+                    Field::new("b", DataType::Int64, true),
+                ]
+                .into()
+            )
+        );
+    }
+
+    #[test]
+    fn catalog_schema_refresh_nested_struct_tracks_matched_children_and_case_sensitivity() {
+        let catalog_schema = Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("a", DataType::Int32, true)
+                        .with_metadata(HashMap::from([("comment".into(), "doc".into())])),
+                ]
+                .into(),
+            ),
+            true,
+        )]);
+        let snapshot_schema = Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("a", DataType::Int64, true),
+                    Field::new("A", DataType::Int64, true),
+                ]
+                .into(),
+            ),
+            true,
+        )]);
+
+        // A single catalog child field must never be matched twice across distinct snapshot children.
+        for case_sensitive in [false, true] {
+            let refreshed = refresh_catalog_delta_schema(
+                catalog_schema.clone(),
+                &snapshot_schema,
+                case_sensitive,
+            );
+            assert_eq!(
+                refreshed.field(0).data_type(),
+                &DataType::Struct(
+                    vec![
+                        Field::new("a", DataType::Int64, true)
+                            .with_metadata(HashMap::from([("comment".into(), "doc".into())])),
+                        Field::new("A", DataType::Int64, true),
+                    ]
+                    .into()
+                )
+            );
+        }
+
+        // With case_sensitive = true, a sibling differing only in case does not inherit metadata
+        // even when it appears before the exact-matching child.
+        let reversed_snapshot = Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("A", DataType::Int64, true),
+                    Field::new("a", DataType::Int64, true),
+                ]
+                .into(),
+            ),
+            true,
+        )]);
+        let refreshed_cs = refresh_catalog_delta_schema(catalog_schema, &reversed_snapshot, true);
+        assert_eq!(
+            refreshed_cs.field(0).data_type(),
+            &DataType::Struct(
+                vec![
+                    Field::new("A", DataType::Int64, true),
+                    Field::new("a", DataType::Int64, true)
+                        .with_metadata(HashMap::from([("comment".into(), "doc".into())])),
                 ]
                 .into()
             )

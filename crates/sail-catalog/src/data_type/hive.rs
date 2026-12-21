@@ -210,9 +210,18 @@ impl HiveTypeDialect {
                         .or_not(),
                 )
                 .to(DataType::Utf8);
+            let timestamp_with_local_tz = keyword("timestamp")
+                .then(keyword("with"))
+                .then(keyword("local"))
+                .then(keyword("time"))
+                .then(keyword("zone"))
+                .to(DataType::Timestamp(
+                    TimeUnit::Microsecond,
+                    Some(Arc::from("UTC")),
+                ));
             let primitive = text::ascii::ident().try_map(move |s: &str, span| {
                 match s.to_ascii_lowercase().as_str() {
-                    "void" | "null" => Ok(DataType::Null),
+                    "void" | "null" | "unknown" => Ok(DataType::Null),
                     "boolean" | "bool" => Ok(DataType::Boolean),
                     "tinyint" | "byte" => Ok(DataType::Int8),
                     "smallint" | "short" => Ok(DataType::Int16),
@@ -228,6 +237,10 @@ impl HiveTypeDialect {
                         self.timestamp_timezone(),
                     )),
                     "timestamp_ntz" => Ok(DataType::Timestamp(TimeUnit::Microsecond, None)),
+                    "timestamp_nano" => Ok(DataType::Timestamp(
+                        TimeUnit::Nanosecond,
+                        self.timestamp_timezone(),
+                    )),
                     _ => Err(Rich::custom(span, format!("unknown Hive type: {s}"))),
                 }
             });
@@ -276,7 +289,16 @@ impl HiveTypeDialect {
                         .delimited_by(symbol('<'), symbol('>')),
                 )
                 .map(|fields| DataType::Struct(Fields::from(fields)));
-            choice((decimal, character, array, map, structure, primitive)).padded()
+            choice((
+                decimal,
+                character,
+                array,
+                map,
+                structure,
+                timestamp_with_local_tz,
+                primitive,
+            ))
+            .padded()
         })
     }
 }
@@ -341,6 +363,28 @@ mod tests {
             assert_eq!(dialect.parse_arrow_type(schema)?, expected);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn parses_iceberg_hive_and_glue_extended_primitives() -> CatalogResult<()> {
+        for dialect in [HiveTypeDialect::Hive, HiveTypeDialect::Glue] {
+            assert_eq!(
+                dialect.parse_arrow_type("struct<ts:timestamp with local time zone,u:unknown>")?,
+                DataType::Struct(Fields::from(vec![
+                    Field::new(
+                        "ts",
+                        DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+                        true
+                    ),
+                    Field::new("u", DataType::Null, true),
+                ]))
+            );
+            assert_eq!(
+                dialect.parse_arrow_type("timestamp_nano")?,
+                DataType::Timestamp(TimeUnit::Nanosecond, dialect.timestamp_timezone())
+            );
+        }
         Ok(())
     }
 }

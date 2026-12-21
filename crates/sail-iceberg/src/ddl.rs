@@ -336,6 +336,19 @@ pub(crate) fn apply_operation(
             metadata: target_metadata,
             case_sensitive,
         } => {
+            if matches!(
+                data_type,
+                datafusion::arrow::datatypes::DataType::Int8
+                    | datafusion::arrow::datatypes::DataType::Int16
+                    | datafusion::arrow::datatypes::DataType::UInt8
+                    | datafusion::arrow::datatypes::DataType::UInt16
+            ) {
+                return plan_err!(
+                    "Cannot change Iceberg column '{}' to {}: type is not supported by Iceberg type promotion",
+                    column_path.join("."),
+                    data_type
+                );
+            }
             // Type identity belongs to the target; IDs, docs and defaults stay on
             // the existing Iceberg field and must not supply a stale UUID marker.
             let target_field =
@@ -347,6 +360,13 @@ pub(crate) fn apply_operation(
                             .collect::<datafusion::arrow::datatypes::Metadata>(),
                     );
             let target = *arrow_field_to_iceberg(&target_field)?.field_type;
+            if !matches!(target, Type::Primitive(_)) {
+                return plan_err!(
+                    "Cannot update Iceberg column '{}', not a primitive type: {}",
+                    column_path.join("."),
+                    target
+                );
+            }
             update_column(metadata, column_path, *case_sensitive, |field| {
                 let allowed = *field.field_type == target
                     || matches!(
@@ -560,7 +580,7 @@ fn update_column(
         .current_schema()
         .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".to_string()))?;
     let mut fields = current.fields().to_vec();
-    update_nested_field(&mut fields, path, case_sensitive, update)?;
+    update_nested_field(&mut fields, path, path, case_sensitive, update)?;
     let schema_id = metadata
         .schemas
         .iter()
@@ -1051,9 +1071,14 @@ fn assign_new_ids(field: &mut NestedField, last_id: &mut i32, current: &Schema) 
     }
 }
 
+fn names_match(left: &str, right: &str, case_sensitive: bool) -> bool {
+    left == right || (!case_sensitive && left.eq_ignore_ascii_case(right))
+}
+
 fn update_nested_field(
     fields: &mut [Arc<NestedField>],
     path: &[String],
+    full_path: &[String],
     case_sensitive: bool,
     update: impl FnOnce(&mut NestedField) -> Result<()>,
 ) -> Result<()> {
@@ -1061,41 +1086,68 @@ fn update_nested_field(
         return plan_err!("Column name must not be empty");
     };
     let field = fields
-        .iter_mut()
-        .find(|field| {
-            field.name == *name || (!case_sensitive && field.name.eq_ignore_ascii_case(name))
+        .iter()
+        .position(|field| field.name == *name)
+        .or_else(|| {
+            (!case_sensitive)
+                .then(|| {
+                    fields
+                        .iter()
+                        .position(|field| field.name.eq_ignore_ascii_case(name))
+                })
+                .flatten()
         })
+        .map(|i| &mut fields[i])
         .ok_or_else(|| DataFusionError::Plan(format!("Column '{name}' does not exist")))?;
-    let field = Arc::make_mut(field);
-    if rest.is_empty() {
+    update_nested_field_target(
+        Arc::make_mut(field),
+        rest,
+        full_path,
+        case_sensitive,
+        update,
+    )
+}
+
+fn update_nested_field_target(
+    field: &mut NestedField,
+    rest: &[String],
+    full_path: &[String],
+    case_sensitive: bool,
+    update: impl FnOnce(&mut NestedField) -> Result<()>,
+) -> Result<()> {
+    let Some((segment, tail)) = rest.split_first() else {
         return update(field);
-    }
+    };
     match field.field_type.as_mut() {
         Type::Struct(value) => {
             let mut fields = value.fields().to_vec();
-            update_nested_field(&mut fields, rest, case_sensitive, update)?;
+            update_nested_field(&mut fields, rest, full_path, case_sensitive, update)?;
             *value = crate::spec::StructType::new(fields);
             Ok(())
         }
-        Type::List(value) if rest[0].eq_ignore_ascii_case("element") => update_nested_field(
-            std::slice::from_mut(&mut value.element_field),
-            rest,
-            case_sensitive,
-            update,
+        Type::List(value) if names_match(segment, "element", case_sensitive) => {
+            update_nested_field_target(
+                Arc::make_mut(&mut value.element_field),
+                tail,
+                full_path,
+                case_sensitive,
+                update,
+            )
+        }
+        Type::Map(_) if names_match(segment, "key", case_sensitive) => plan_err!(
+            "Cannot alter map keys in Iceberg column '{}'",
+            full_path.join(".")
         ),
-        Type::Map(value) if rest[0].eq_ignore_ascii_case("key") => update_nested_field(
-            std::slice::from_mut(&mut value.key_field),
-            rest,
-            case_sensitive,
-            update,
-        ),
-        Type::Map(value) if rest[0].eq_ignore_ascii_case("value") => update_nested_field(
-            std::slice::from_mut(&mut value.value_field),
-            rest,
-            case_sensitive,
-            update,
-        ),
-        _ => plan_err!("Column '{}' is not a nested field", path.join(".")),
+        Type::Map(value) if names_match(segment, "value", case_sensitive) => {
+            update_nested_field_target(
+                Arc::make_mut(&mut value.value_field),
+                tail,
+                full_path,
+                case_sensitive,
+                update,
+            )
+        }
+        _ => plan_err!("Column '{}' is not a nested field", full_path.join(".")),
     }
 }
 
@@ -1175,6 +1227,217 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_type_widening_preserves_field_ids_and_rejects_unsafe_changes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2,
+            "location": "file:///nested",
+            "last-updated-ms": 1,
+            "last-column-id": 12,
+            "current-schema-id": 0,
+            "schemas": [{
+                "schema-id": 0,
+                "type": "struct",
+                "fields": [
+                    {
+                        "id": 1, "name": "s", "required": false,
+                        "type": {
+                            "type": "struct",
+                            "fields": [
+                                {"id": 2, "name": "a", "required": false, "type": "int"},
+                                {"id": 3, "name": "f", "required": false, "type": "float"},
+                                {"id": 4, "name": "d", "required": false, "type": "decimal(5, 2)"}
+                            ]
+                        }
+                    },
+                    {
+                        "id": 5, "name": "arr", "required": false,
+                        "type": {
+                            "type": "list",
+                            "element-id": 6,
+                            "element-required": false,
+                            "element": "int"
+                        }
+                    },
+                    {
+                        "id": 7, "name": "m", "required": false,
+                        "type": {
+                            "type": "map",
+                            "key-id": 8,
+                            "key": {
+                                "type": "struct",
+                                "fields": [{"id": 9, "name": "k", "required": true, "type": "int"}]
+                            },
+                            "value-id": 10,
+                            "value-required": false,
+                            "value": {
+                                "type": "list",
+                                "element-id": 11,
+                                "element-required": false,
+                                "element": "decimal(6, 2)"
+                            }
+                        }
+                    },
+                    {
+                        "id": 12, "name": "mp", "required": false,
+                        "type": {
+                            "type": "map",
+                            "key-id": 13,
+                            "key": "int",
+                            "value-id": 14,
+                            "value-required": false,
+                            "value": "float"
+                        }
+                    },
+                    {
+                        "id": 15, "name": "outer_s", "required": false,
+                        "type": {
+                            "type": "struct",
+                            "fields": [{
+                                "id": 16, "name": "m", "required": false,
+                                "type": {
+                                    "type": "map",
+                                    "key-id": 17,
+                                    "key": "int",
+                                    "value-id": 18,
+                                    "value-required": false,
+                                    "value": "int"
+                                }
+                            }]
+                        }
+                    }
+                ]
+            }]
+        }))?;
+        metadata.last_column_id = 18;
+
+        // Valid nested widenings across struct, array, and map values.
+        for (path, dt) in [
+            (vec!["s", "a"], DataType::Int64),
+            (vec!["s", "f"], DataType::Float64),
+            (vec!["s", "d"], DataType::Decimal128(12, 2)),
+            (vec!["arr", "element"], DataType::Int64),
+            (vec!["m", "value", "element"], DataType::Decimal128(18, 2)),
+            (vec!["mp", "value"], DataType::Float64),
+        ] {
+            apply_operation(
+                &mut metadata,
+                &LakeSourceAlterTableOperation::AlterColumnType {
+                    column_path: path.into_iter().map(String::from).collect(),
+                    data_type: dt,
+                    metadata: vec![],
+                    case_sensitive: false,
+                },
+            )?;
+        }
+
+        // Verify all field IDs and last-column-id are preserved verbatim.
+        assert_eq!(metadata.last_column_id, 18);
+        let schema_json =
+            serde_json::to_value(metadata.current_schema().ok_or("missing current schema")?)?;
+        assert_eq!(schema_json["fields"][0]["id"], 1);
+        assert_eq!(schema_json["fields"][0]["type"]["fields"][0]["id"], 2);
+        assert_eq!(
+            schema_json["fields"][0]["type"]["fields"][0]["type"],
+            "long"
+        );
+        assert_eq!(schema_json["fields"][0]["type"]["fields"][1]["id"], 3);
+        assert_eq!(
+            schema_json["fields"][0]["type"]["fields"][1]["type"],
+            "double"
+        );
+        assert_eq!(schema_json["fields"][0]["type"]["fields"][2]["id"], 4);
+        assert_eq!(
+            schema_json["fields"][0]["type"]["fields"][2]["type"],
+            "decimal(12,2)"
+        );
+        assert_eq!(schema_json["fields"][1]["id"], 5);
+        assert_eq!(schema_json["fields"][1]["type"]["element-id"], 6);
+        assert_eq!(schema_json["fields"][1]["type"]["element"], "long");
+        assert_eq!(schema_json["fields"][2]["id"], 7);
+        assert_eq!(schema_json["fields"][2]["type"]["key-id"], 8);
+        assert_eq!(schema_json["fields"][2]["type"]["value-id"], 10);
+        assert_eq!(schema_json["fields"][2]["type"]["value"]["element-id"], 11);
+        assert_eq!(
+            schema_json["fields"][2]["type"]["value"]["element"],
+            "decimal(18,2)"
+        );
+        assert_eq!(schema_json["fields"][3]["id"], 12);
+        assert_eq!(schema_json["fields"][3]["type"]["key-id"], 13);
+        assert_eq!(schema_json["fields"][3]["type"]["value-id"], 14);
+        assert_eq!(schema_json["fields"][3]["type"]["value"], "double");
+
+        // Unsafe / forbidden nested alterations must be rejected without mutating metadata.
+        let snapshot = serde_json::to_value(&metadata)?;
+        for (path, dt) in [
+            // Map key widening (direct and nested inside struct map key) is forbidden in Iceberg.
+            (vec!["mp", "key"], DataType::Int64),
+            (vec!["m", "key", "k"], DataType::Int64),
+            // Narrowing & incompatible primitive conversions.
+            (vec!["s", "a"], DataType::Int32),
+            (vec!["s", "a"], DataType::Int16),
+            (vec!["s", "f"], DataType::Float32),
+            (vec!["s", "d"], DataType::Decimal128(10, 2)),
+            (vec!["s", "d"], DataType::Decimal128(14, 3)),
+            (vec!["arr", "element"], DataType::Float64),
+            (vec!["mp", "value"], DataType::Utf8),
+            // Replacing non-primitive struct/list/map directly.
+            (
+                vec!["s"],
+                DataType::Struct(
+                    vec![datafusion::arrow::datatypes::Field::new(
+                        "a",
+                        DataType::Int64,
+                        true,
+                    )]
+                    .into(),
+                ),
+            ),
+            (
+                vec!["arr"],
+                DataType::List(Arc::new(
+                    datafusion::arrow::datatypes::Field::new_list_field(DataType::Int64, true),
+                )),
+            ),
+        ] {
+            let err = apply_operation(
+                &mut metadata,
+                &LakeSourceAlterTableOperation::AlterColumnType {
+                    column_path: path.iter().map(|s| (*s).to_string()).collect(),
+                    data_type: dt.clone(),
+                    metadata: vec![],
+                    case_sensitive: false,
+                },
+            );
+            assert!(
+                err.is_err(),
+                "expected error for Iceberg ALTER COLUMN {} TYPE {dt:?}",
+                path.join(".")
+            );
+            assert_eq!(serde_json::to_value(&metadata)?, snapshot);
+        }
+
+        // Nested map key inside a struct must report the full root column path.
+        let Err(nested_map_key_err) = apply_operation(
+            &mut metadata,
+            &LakeSourceAlterTableOperation::AlterColumnType {
+                column_path: vec!["outer_s".into(), "m".into(), "key".into()],
+                data_type: DataType::Int64,
+                metadata: vec![],
+                case_sensitive: false,
+            },
+        ) else {
+            return Err("expected error for nested map key alteration".into());
+        };
+        assert!(
+            nested_map_key_err.to_string().contains("'outer_s.m.key'"),
+            "expected full path in error, got: {nested_map_key_err}"
+        );
+        assert_eq!(serde_json::to_value(&metadata)?, snapshot);
         Ok(())
     }
 }

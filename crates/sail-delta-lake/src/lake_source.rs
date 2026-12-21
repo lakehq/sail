@@ -675,6 +675,7 @@ impl LakeSource for DeltaLakeSource {
             LakeSourceAlterTableOperation::AlterColumnType {
                 column_path,
                 data_type,
+                case_sensitive,
                 ..
             } => {
                 self.alter_table_column_type(
@@ -683,6 +684,7 @@ impl LakeSource for DeltaLakeSource {
                     lakehouse_table.as_ref(),
                     column_path,
                     data_type,
+                    case_sensitive,
                 )
                 .await
             }
@@ -2466,6 +2468,7 @@ impl DeltaLakeSource {
         lakehouse_table: Option<&LakehouseExecutionContext>,
         column_path: Vec<String>,
         data_type: ArrowDataType,
+        case_sensitive: bool,
     ) -> Result<bool> {
         let table = crate::ddl::open_table(ctx, path, lakehouse_table).await?;
 
@@ -2477,18 +2480,24 @@ impl DeltaLakeSource {
             ensure_not_catalog_managed_delta(&snapshot, "ALTER TABLE ALTER COLUMN TYPE")?;
         }
         let current_metadata = snapshot.metadata();
-        let current_kernel = StructType::try_from(snapshot.schema())
+        let current_kernel = current_metadata
+            .parse_schema()
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let target_type = DeltaDataType::try_from(&data_type)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let candidate_kernel =
-            alter_delta_column_type(&current_kernel, &column_path, &column_path, target_type)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let candidate_kernel = alter_delta_column_type(
+            &current_kernel,
+            &column_path,
+            &column_path,
+            target_type,
+            case_sensitive,
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let type_changes = collect_type_changes(&current_kernel, &candidate_kernel)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
         if type_changes.is_empty() {
-            return Ok(false);
+            return Ok(true);
         }
         if !snapshot.table_properties().enable_type_widening() {
             return plan_err!(
@@ -2723,7 +2732,12 @@ fn resolve_operation_column_field(
     };
     let field = schema
         .fields()
-        .find(|field| field.name().eq_ignore_ascii_case(name))
+        .find(|field| field.name() == name)
+        .or_else(|| {
+            schema
+                .fields()
+                .find(|field| field.name().eq_ignore_ascii_case(name))
+        })
         .ok_or_else(|| DeltaTableError::missing_column(column_path.join(".")))?;
     if nested_path.is_empty() {
         Ok(field.clone())
@@ -2747,7 +2761,12 @@ fn resolve_operation_nested_field(
         DeltaDataType::Struct(struct_type) => {
             let field = struct_type
                 .fields()
-                .find(|field| field.name().eq_ignore_ascii_case(name))
+                .find(|field| field.name() == name)
+                .or_else(|| {
+                    struct_type
+                        .fields()
+                        .find(|field| field.name().eq_ignore_ascii_case(name))
+                })
                 .ok_or_else(|| DeltaTableError::missing_column(full_path.join(".")))?;
             if nested_path.is_empty() {
                 Ok(field.clone())
@@ -2755,18 +2774,20 @@ fn resolve_operation_nested_field(
                 resolve_operation_nested_field(field.data_type(), nested_path, full_path)
             }
         }
-        DeltaDataType::Array(array) if name == "element" => synthetic_operation_field(
-            name,
-            array.element_type(),
-            array.contains_null(),
-            nested_path,
-            full_path,
-        ),
-        DeltaDataType::Map(map) if name == "key" => {
-            synthetic_operation_field(name, map.key_type(), false, nested_path, full_path)
+        DeltaDataType::Array(array) if name.eq_ignore_ascii_case("element") => {
+            synthetic_operation_field(
+                "element",
+                array.element_type(),
+                array.contains_null(),
+                nested_path,
+                full_path,
+            )
         }
-        DeltaDataType::Map(map) if name == "value" => synthetic_operation_field(
-            name,
+        DeltaDataType::Map(map) if name.eq_ignore_ascii_case("key") => {
+            synthetic_operation_field("key", map.key_type(), false, nested_path, full_path)
+        }
+        DeltaDataType::Map(map) if name.eq_ignore_ascii_case("value") => synthetic_operation_field(
+            "value",
             map.value_type(),
             map.value_contains_null(),
             nested_path,

@@ -343,3 +343,80 @@ def test_nested_type_change_resolves_exact_case(spark, tmp_path):
     finally:
         spark.conf.set(key, previous)
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_iceberg_rejects_map_key_and_non_primitive_type_changes(spark, tmp_path):
+    table = "iceberg_reject_map_key"
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} ("
+            "s STRUCT<a: INT>, "
+            "m MAP<INT, FLOAT>, "
+            "ms MAP<STRUCT<k: INT>, INT>"
+            f") USING iceberg LOCATION '{location}'"
+        )
+        before = metadata_schema(tmp_path, "iceberg")
+        for invalid, error in [
+            ("ALTER COLUMN m.key TYPE BIGINT", r"(?i)map keys"),
+            ("ALTER COLUMN ms.key.k TYPE BIGINT", r"(?i)map keys"),
+            ("ALTER COLUMN s.a TYPE SMALLINT", r"(?i)not supported|cannot change"),
+            ("ALTER COLUMN s TYPE STRUCT<a: BIGINT>", r"(?i)primitive|cannot update"),
+            ("ALTER COLUMN m TYPE MAP<INT, DOUBLE>", r"(?i)primitive|cannot update"),
+        ]:
+            with pytest.raises(Exception, match=error):
+                spark.sql(f"ALTER TABLE {table} {invalid}")
+            assert metadata_schema(tmp_path, "iceberg") == before
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN m.value TYPE DOUBLE")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN ms.value TYPE BIGINT")
+        assert spark.table(table).schema["m"].dataType.simpleString() == "map<int,double>"
+        assert spark.table(table).schema["ms"].dataType.simpleString() == "map<struct<k:int>,bigint>"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_delta_noop_non_leaf_type_alter_with_column_mapping(spark, tmp_path):
+    table = "delta_noop_non_leaf_cm"
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} ("
+            "id INT, "
+            "s STRUCT<a: INT COMMENT 'nested doc', b: INT>, "
+            "arr ARRAY<STRUCT<x: INT>>, "
+            "m MAP<INT, STRUCT<v: INT>>"
+            f") USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.columnMapping.mode'='name', 'delta.enableTypeWidening'='true')"
+        )
+        spark.sql(
+            f"INSERT INTO {table} SELECT 1, named_struct('a', 10, 'b', 11), array(named_struct('x', 20)), "
+            "map(1, named_struct('v', 30))"
+        )
+        # Widen a nested leaf so delta.typeChanges metadata is also present on the nested StructField.
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.a TYPE BIGINT")
+        create_ddl_before = spark.sql(f"SHOW CREATE TABLE {table}").first()[0]
+        assert "COMMENT 'nested doc'" in create_ddl_before
+        before = metadata_schema(tmp_path, "delta")
+        versions_before = len(list((tmp_path / "_delta_log").glob("*.json")))
+
+        # Structurally identical non-leaf ALTER COLUMN TYPE statements must succeed as no-ops
+        # without mutating Delta log metadata or wiping nested field metadata in the catalog.
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s TYPE STRUCT<a: BIGINT, b: INT>")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN arr TYPE ARRAY<STRUCT<x: INT>>")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN m TYPE MAP<INT, STRUCT<v: INT>>")
+
+        assert metadata_schema(tmp_path, "delta") == before
+        assert len(list((tmp_path / "_delta_log").glob("*.json"))) == versions_before
+        assert spark.sql(f"SHOW CREATE TABLE {table}").first()[0] == create_ddl_before
+        assert (
+            next(r.data_type for r in spark.sql(f"DESCRIBE TABLE {table}").collect() if r.col_name == "s")
+            == "struct<a:bigint,b:int>"
+        )
+
+        # Non-identical non-leaf alteration must still be rejected.
+        with pytest.raises(Exception, match=r"(?i)non-primitive|cannot update"):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN s TYPE STRUCT<a: DECIMAL(20, 0), b: INT>")
+        assert metadata_schema(tmp_path, "delta") == before
+        assert spark.sql(f"SHOW CREATE TABLE {table}").first()[0] == create_ddl_before
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

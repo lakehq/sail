@@ -121,11 +121,16 @@ pub fn collect_type_changes(
     Ok(out)
 }
 
+fn names_match(left: &str, right: &str, case_sensitive: bool) -> bool {
+    left == right || (!case_sensitive && left.eq_ignore_ascii_case(right))
+}
+
 pub(crate) fn alter_column_type(
     schema: &StructType,
     path: &[String],
     full_path: &[String],
     data_type: DataType,
+    case_sensitive: bool,
 ) -> DeltaResult<StructType> {
     let Some((name, nested_path)) = path.split_first() else {
         return Err(DeltaTableError::schema(
@@ -133,18 +138,33 @@ pub(crate) fn alter_column_type(
         ));
     };
 
-    let mut found = false;
-    let schema = StructType::try_from_results(schema.fields().map(|field| {
-        if field.name() == name {
-            found = true;
-            alter_field_type(field, nested_path, full_path, data_type.clone())
-        } else {
-            Ok(field.clone())
-        }
-    }))?;
-    if !found {
-        return Err(DeltaTableError::missing_column(full_path.join(".")));
-    }
+    let target_index = schema
+        .fields()
+        .position(|field| field.name() == name)
+        .or_else(|| {
+            (!case_sensitive)
+                .then(|| {
+                    schema
+                        .fields()
+                        .position(|field| field.name().eq_ignore_ascii_case(name))
+                })
+                .flatten()
+        })
+        .ok_or_else(|| DeltaTableError::missing_column(full_path.join(".")))?;
+    let schema =
+        StructType::try_from_results(schema.fields().enumerate().map(|(index, field)| {
+            if index == target_index {
+                alter_field_type(
+                    field,
+                    nested_path,
+                    full_path,
+                    data_type.clone(),
+                    case_sensitive,
+                )
+            } else {
+                Ok(field.clone())
+            }
+        }))?;
     Ok(schema)
 }
 
@@ -256,11 +276,23 @@ fn alter_field_type(
     path: &[String],
     full_path: &[String],
     data_type: DataType,
+    case_sensitive: bool,
 ) -> DeltaResult<StructField> {
     let data_type = if path.is_empty() {
-        data_type
+        ensure_leaf_type_alteration(field.data_type(), &data_type, full_path)?;
+        if data_types_structurally_equal(field.data_type(), &data_type) {
+            field.data_type().clone()
+        } else {
+            data_type
+        }
     } else {
-        alter_nested_data_type(field.data_type(), path, full_path, data_type)?
+        alter_nested_data_type(
+            field.data_type(),
+            path,
+            full_path,
+            data_type,
+            case_sensitive,
+        )?
     };
     Ok(StructField {
         name: field.name().clone(),
@@ -270,14 +302,74 @@ fn alter_field_type(
     })
 }
 
+fn data_types_structurally_equal(current: &DataType, target: &DataType) -> bool {
+    match (current, target) {
+        (DataType::Primitive(a), DataType::Primitive(b)) => a == b,
+        (DataType::Array(a), DataType::Array(b)) => {
+            a.contains_null() == b.contains_null()
+                && data_types_structurally_equal(a.element_type(), b.element_type())
+        }
+        (DataType::Map(a), DataType::Map(b)) => {
+            a.value_contains_null() == b.value_contains_null()
+                && data_types_structurally_equal(a.key_type(), b.key_type())
+                && data_types_structurally_equal(a.value_type(), b.value_type())
+        }
+        (DataType::Struct(a), DataType::Struct(b)) => struct_types_structurally_equal(a, b),
+        (DataType::Variant(a), DataType::Variant(b)) => struct_types_structurally_equal(a, b),
+        _ => false,
+    }
+}
+
+fn struct_types_structurally_equal(current: &StructType, target: &StructType) -> bool {
+    current.fields().len() == target.fields().len()
+        && current.fields().zip(target.fields()).all(|(a, b)| {
+            a.name() == b.name()
+                && a.is_nullable() == b.is_nullable()
+                && data_types_structurally_equal(a.data_type(), b.data_type())
+        })
+}
+
+fn ensure_leaf_type_alteration(
+    current: &DataType,
+    target: &DataType,
+    full_path: &[String],
+) -> DeltaResult<()> {
+    if data_types_structurally_equal(current, target) {
+        return Ok(());
+    }
+    if !matches!(current, DataType::Primitive(_)) {
+        return Err(DeltaTableError::schema(format!(
+            "Cannot update non-primitive field '{}' from {} to {}; alter nested leaf fields instead",
+            full_path.join("."),
+            current,
+            target
+        )));
+    }
+    if !matches!(target, DataType::Primitive(_)) {
+        return Err(DeltaTableError::schema(format!(
+            "Cannot update field '{}' from {} to non-primitive type {}",
+            full_path.join("."),
+            current,
+            target
+        )));
+    }
+    Ok(())
+}
+
 fn alter_nested_data_type(
     current: &DataType,
     path: &[String],
     full_path: &[String],
     data_type: DataType,
+    case_sensitive: bool,
 ) -> DeltaResult<DataType> {
     let Some((name, nested_path)) = path.split_first() else {
-        return Ok(data_type);
+        ensure_leaf_type_alteration(current, &data_type, full_path)?;
+        return Ok(if data_types_structurally_equal(current, &data_type) {
+            current.clone()
+        } else {
+            data_type
+        });
     };
     match current {
         DataType::Struct(struct_type) => Ok(DataType::Struct(Box::new(alter_column_type(
@@ -285,23 +377,46 @@ fn alter_nested_data_type(
             path,
             full_path,
             data_type,
+            case_sensitive,
         )?))),
-        DataType::Array(array) if name == "element" => {
+        DataType::Array(array) if names_match(name, "element", case_sensitive) => {
             Ok(DataType::Array(Box::new(ArrayType::new(
-                alter_nested_data_type(array.element_type(), nested_path, full_path, data_type)?,
+                alter_nested_data_type(
+                    array.element_type(),
+                    nested_path,
+                    full_path,
+                    data_type,
+                    case_sensitive,
+                )?,
                 array.contains_null(),
             ))))
         }
-        DataType::Map(map) if name == "key" => Ok(DataType::Map(Box::new(MapType::new(
-            alter_nested_data_type(map.key_type(), nested_path, full_path, data_type)?,
-            map.value_type().clone(),
-            map.value_contains_null(),
-        )))),
-        DataType::Map(map) if name == "value" => Ok(DataType::Map(Box::new(MapType::new(
-            map.key_type().clone(),
-            alter_nested_data_type(map.value_type(), nested_path, full_path, data_type)?,
-            map.value_contains_null(),
-        )))),
+        DataType::Map(map) if names_match(name, "key", case_sensitive) => {
+            Ok(DataType::Map(Box::new(MapType::new(
+                alter_nested_data_type(
+                    map.key_type(),
+                    nested_path,
+                    full_path,
+                    data_type,
+                    case_sensitive,
+                )?,
+                map.value_type().clone(),
+                map.value_contains_null(),
+            ))))
+        }
+        DataType::Map(map) if names_match(name, "value", case_sensitive) => {
+            Ok(DataType::Map(Box::new(MapType::new(
+                map.key_type().clone(),
+                alter_nested_data_type(
+                    map.value_type(),
+                    nested_path,
+                    full_path,
+                    data_type,
+                    case_sensitive,
+                )?,
+                map.value_contains_null(),
+            ))))
+        }
         DataType::Array(_) => Err(DeltaTableError::schema(format!(
             "expected 'element' for array column path, found '{name}'"
         ))),
@@ -736,4 +851,261 @@ fn integral_rank(data_type: &PrimitiveType) -> Option<u8> {
 
 fn decimal_wider_than_integral(precision: u8, scale: u8, base_precision: u8) -> bool {
     precision >= base_precision && precision - base_precision >= scale
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::schema::{ColumnMappingBase, assign_column_mapping, evolve_schema};
+    use crate::spec::{ColumnMappingMode, Metadata};
+
+    #[test]
+    fn nested_widening_preserves_column_mapping_and_records_type_changes() -> DeltaResult<()> {
+        let base = StructType::try_new(vec![
+            StructField::new(
+                "Payload",
+                DataType::Struct(Box::new(StructType::try_new(vec![
+                    StructField::new("Val", DataType::INTEGER, true),
+                    StructField::new("Price", DataType::decimal(5, 2)?, true),
+                ])?)),
+                true,
+            ),
+            StructField::new(
+                "arr",
+                DataType::Array(Box::new(ArrayType::new(
+                    DataType::Struct(Box::new(StructType::try_new(vec![StructField::new(
+                        "x",
+                        DataType::SHORT,
+                        true,
+                    )])?)),
+                    true,
+                ))),
+                true,
+            ),
+            StructField::new(
+                "m",
+                DataType::Map(Box::new(MapType::new(
+                    DataType::BYTE,
+                    DataType::FLOAT,
+                    true,
+                ))),
+                true,
+            ),
+        ])?;
+
+        let mut config = HashMap::new();
+        let mapped = assign_column_mapping(
+            &base,
+            ColumnMappingMode::Name,
+            ColumnMappingBase::After(0),
+            &mut config,
+        )?;
+        let max_id_before = config.get("delta.columnMapping.maxColumnId").cloned();
+        let metadata = Metadata::try_new(None, None, mapped.clone(), vec![], 0, config)?;
+
+        let p1 = vec!["payload".into(), "val".into()];
+        let c1 = alter_column_type(&mapped, &p1, &p1, DataType::LONG, false)?;
+        let p2 = vec!["Payload".into(), "Price".into()];
+        let c2 = alter_column_type(&c1, &p2, &p2, DataType::decimal(10, 4)?, true)?;
+        let p3 = vec!["arr".into(), "element".into(), "x".into()];
+        let c3 = alter_column_type(&c2, &p3, &p3, DataType::LONG, false)?;
+        let p4 = vec!["m".into(), "key".into()];
+        let c4 = alter_column_type(&c3, &p4, &p4, DataType::INTEGER, false)?;
+        let p5 = vec!["m".into(), "value".into()];
+        let c5 = alter_column_type(&c4, &p5, &p5, DataType::DOUBLE, false)?;
+
+        let with_tc = add_type_widening_metadata(&mapped, &c5)?;
+        validate_type_widening_metadata(&with_tc)?;
+        let (final_schema, final_meta) =
+            evolve_schema(&mapped, &with_tc, &metadata, ColumnMappingMode::Name)?;
+
+        // maxColumnId and every column mapping id/physicalName must be preserved.
+        assert_eq!(
+            final_meta
+                .configuration()
+                .get("delta.columnMapping.maxColumnId"),
+            max_id_before.as_ref()
+        );
+        for (before_f, after_f) in mapped.fields().zip(final_schema.fields()) {
+            assert_eq!(before_f.name(), after_f.name());
+            assert_eq!(
+                before_f.get_config_value(&ColumnMetadataKey::ColumnMappingId),
+                after_f.get_config_value(&ColumnMetadataKey::ColumnMappingId)
+            );
+            assert_eq!(
+                before_f.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName),
+                after_f.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName)
+            );
+        }
+
+        // Check nested struct field mapping preservation and delta.typeChanges placement.
+        let DataType::Struct(before_payload) =
+            mapped.field("Payload").expect("Payload").data_type()
+        else {
+            unreachable!();
+        };
+        let DataType::Struct(after_payload) =
+            final_schema.field("Payload").expect("Payload").data_type()
+        else {
+            unreachable!();
+        };
+        for field_name in ["Val", "Price"] {
+            let b = before_payload.field(field_name).expect("before field");
+            let a = after_payload.field(field_name).expect("after field");
+            assert_eq!(
+                b.get_config_value(&ColumnMetadataKey::ColumnMappingId),
+                a.get_config_value(&ColumnMetadataKey::ColumnMappingId)
+            );
+            assert_eq!(
+                b.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName),
+                a.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName)
+            );
+            assert_eq!(type_changes_from_field(a)?.len(), 1);
+        }
+
+        // Map key/value type changes live on `m` with fieldPath "key" and "value".
+        let map_changes = type_changes_from_field(final_schema.field("m").expect("m"))?;
+        assert_eq!(map_changes.len(), 2);
+        assert_eq!(map_changes[0].field_path, vec!["key".to_string()]);
+        assert_eq!(map_changes[1].field_path, vec!["value".to_string()]);
+
+        // Case-sensitive mismatch is rejected.
+        assert!(alter_column_type(&mapped, &p1, &p1, DataType::LONG, true).is_err());
+
+        // Non-leaf struct/array/map direct replacement is rejected.
+        assert!(
+            alter_column_type(
+                &mapped,
+                &["Payload".into()],
+                &["Payload".into()],
+                DataType::Struct(Box::new(StructType::try_new(vec![StructField::new(
+                    "Val",
+                    DataType::LONG,
+                    true,
+                )])?)),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            alter_column_type(
+                &mapped,
+                &["m".into()],
+                &["m".into()],
+                DataType::Map(Box::new(MapType::new(
+                    DataType::INTEGER,
+                    DataType::DOUBLE,
+                    true,
+                ))),
+                false,
+            )
+            .is_err()
+        );
+
+        // Narrowing & invalid decimal changes are rejected by collect_type_changes.
+        let narrowed = alter_column_type(&final_schema, &p1, &p1, DataType::INTEGER, false)?;
+        assert!(collect_type_changes(&final_schema, &narrowed).is_err());
+        let bad_decimal =
+            alter_column_type(&final_schema, &p2, &p2, DataType::decimal(11, 6)?, false)?;
+        assert!(collect_type_changes(&final_schema, &bad_decimal).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn noop_non_leaf_alter_ignores_nested_field_metadata() -> DeltaResult<()> {
+        let base = StructType::try_new(vec![
+            StructField::new(
+                "s",
+                DataType::Struct(Box::new(StructType::try_new(vec![
+                    StructField::new("a", DataType::INTEGER, true)
+                        .with_metadata([("comment", MetadataValue::String("nested doc".into()))]),
+                ])?)),
+                true,
+            ),
+            StructField::new(
+                "arr",
+                DataType::Array(Box::new(ArrayType::new(
+                    DataType::Struct(Box::new(StructType::try_new(vec![StructField::new(
+                        "x",
+                        DataType::INTEGER,
+                        true,
+                    )])?)),
+                    true,
+                ))),
+                true,
+            ),
+        ])?;
+
+        let mut config = HashMap::new();
+        let mapped = assign_column_mapping(
+            &base,
+            ColumnMappingMode::Name,
+            ColumnMappingBase::After(0),
+            &mut config,
+        )?;
+        // Also widen s.a -> LONG so delta.typeChanges metadata exists on the nested StructField.
+        let widened = alter_column_type(
+            &mapped,
+            &["s".into(), "a".into()],
+            &["s".into(), "a".into()],
+            DataType::LONG,
+            false,
+        )?;
+        let with_tc = add_type_widening_metadata(&mapped, &widened)?;
+
+        // Structurally identical target with empty metadata must succeed as a no-op and preserve
+        // column mapping / comment / delta.typeChanges metadata.
+        let target_s = DataType::Struct(Box::new(StructType::try_new(vec![StructField::new(
+            "a",
+            DataType::LONG,
+            true,
+        )])?));
+        let noop_s = alter_column_type(&with_tc, &["s".into()], &["s".into()], target_s, false)?;
+        assert_eq!(noop_s, with_tc);
+        assert!(collect_type_changes(&with_tc, &noop_s)?.is_empty());
+
+        let target_arr = DataType::Array(Box::new(ArrayType::new(
+            DataType::Struct(Box::new(StructType::try_new(vec![StructField::new(
+                "x",
+                DataType::INTEGER,
+                true,
+            )])?)),
+            true,
+        )));
+        let noop_arr = alter_column_type(
+            &with_tc,
+            &["arr".into()],
+            &["arr".into()],
+            target_arr,
+            false,
+        )?;
+        assert_eq!(noop_arr, with_tc);
+        assert!(collect_type_changes(&with_tc, &noop_arr)?.is_empty());
+
+        // Any actual structural difference (nested type, nullability, or field name) must fail.
+        for bad_target in [
+            DataType::Struct(Box::new(StructType::try_new(vec![StructField::new(
+                "a",
+                DataType::decimal(20, 0)?,
+                true,
+            )])?)),
+            DataType::Struct(Box::new(StructType::try_new(vec![StructField::new(
+                "a",
+                DataType::LONG,
+                false,
+            )])?)),
+            DataType::Struct(Box::new(StructType::try_new(vec![StructField::new(
+                "renamed",
+                DataType::LONG,
+                true,
+            )])?)),
+        ] {
+            assert!(
+                alter_column_type(&with_tc, &["s".into()], &["s".into()], bad_target, false)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 }
