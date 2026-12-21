@@ -347,6 +347,18 @@ def test_table_stats_primitive_types(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
+def test_table_stats_unknown_column(spark, tmp_path):
+    spark.sql(f"""CREATE TABLE unknown_stats (id INT, x VOID) USING iceberg
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}' TBLPROPERTIES ('format-version'='3')""")
+    try:
+        spark.sql("INSERT INTO unknown_stats VALUES (1, NULL), (2, NULL)")
+        spark.sql("CALL system.compute_table_stats('unknown_stats')").collect()
+        blobs = _blobs(_find_latest_metadata(tmp_path)["statistics"][0])
+        assert {field: ndv for field, (ndv, _) in blobs.items()} == {1: 2, 2: 0}
+    finally:
+        spark.sql("DROP TABLE IF EXISTS unknown_stats")
+
+
 def test_table_stats_variant_and_no_primitive_columns(spark, tmp_path):
     for name, fields, data in [
         ("variant_stats", "id INT, v VARIANT", "2, parse_json('123')"),

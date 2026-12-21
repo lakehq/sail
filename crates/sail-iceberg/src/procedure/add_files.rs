@@ -25,6 +25,13 @@ use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::*;
 use crate::table::files::{ManifestScope, SnapshotScope, collect_live_files, scan_manifests};
 
+// Each concurrent source drives its own directory stream. Bound their product
+// while leaving the full listing budget available to a single path source.
+fn listing_concurrency(sources: usize, limit: usize) -> (usize, usize) {
+    let active_sources = sources.clamp(1, limit);
+    (active_sources, limit / active_sources)
+}
+
 pub(super) fn supports_import_format(format: &str) -> bool {
     format.eq_ignore_ascii_case("parquet") || format.eq_ignore_ascii_case("avro")
 }
@@ -306,6 +313,8 @@ impl AddFiles {
             ));
         }
 
+        let (source_concurrency, directory_concurrency) =
+            listing_concurrency(prepared_sources.len(), list_concurrency);
         let source_futures: Vec<_> = prepared_sources
             .into_iter()
             .map(
@@ -346,8 +355,8 @@ impl AddFiles {
                                         }
                                     })
                                     .collect();
-                                let mut listings =
-                                    futures::stream::iter(dir_futures).buffered(list_concurrency);
+                                let mut listings = futures::stream::iter(dir_futures)
+                                    .buffered(directory_concurrency);
 
                                 let mut next_frontier = Vec::new();
                                 while let Some((directory, selected, listing)) =
@@ -443,7 +452,7 @@ impl AddFiles {
                 },
             )
             .collect();
-        let mut listed_sources = futures::stream::iter(source_futures).buffered(list_concurrency);
+        let mut listed_sources = futures::stream::iter(source_futures).buffered(source_concurrency);
 
         let mut pruned_directory = false;
         let mut candidates = vec![];
@@ -1109,6 +1118,13 @@ mod tests {
 
     use super::{ImportOutput, SourceScan, import_record_count, validate_source_store};
     use crate::io::test_store::TestStore;
+
+    #[test]
+    fn recursive_listings_share_one_concurrency_limit() {
+        for (sources, expected) in [(0, (1, 16)), (1, (1, 16)), (3, (3, 5)), (32, (16, 1))] {
+            assert_eq!(super::listing_concurrency(sources, 16), expected);
+        }
+    }
 
     #[test]
     fn synthetic_unpartitioned_hms_entry_uses_the_table_reader() {

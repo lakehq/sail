@@ -223,7 +223,7 @@ fn update_sketch_from_array(
     if array.is_empty() {
         return Ok(());
     }
-    let combined_nulls = NullBuffer::union(enclosing_nulls, array.nulls());
+    let combined_nulls = NullBuffer::union(enclosing_nulls, array.logical_nulls().as_ref());
     let nulls = combined_nulls.as_ref();
     if nulls.is_some_and(|n| n.null_count() == array.len()) {
         return Ok(());
@@ -1098,7 +1098,8 @@ pub(crate) fn repartition_scan_for_stats(
             .is_some()
         || plan
             .downcast_ref::<datafusion::physical_plan::union::UnionExec>()
-            .is_some();
+            .is_some()
+        || plan.is::<crate::physical_plan::IcebergStatisticsExec>();
     if !can_descend {
         return Ok(plan);
     }
@@ -1311,6 +1312,50 @@ mod tests {
     use datafusion::arrow::datatypes::{Field, Fields};
 
     use super::*;
+
+    #[test]
+    fn repartition_preserves_distinct_counts_above_union() -> Result<()> {
+        use datafusion::common::stats::Precision;
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_plan::ExecutionPlanProperties;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::union::UnionExec;
+
+        use crate::physical_plan::IcebergStatisticsExec;
+
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let scan = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(Arc::clone(&schema))),
+        )
+        .with_file(PartitionedFile::new("clean.parquet", 8 * 1024 * 1024))
+        .build();
+        let union = UnionExec::try_new(vec![
+            DataSourceExec::from_data_source(scan),
+            Arc::new(EmptyExec::new(schema)),
+        ])?;
+        let counts = vec![Precision::Inexact(42)];
+        let plan = Arc::new(IcebergStatisticsExec::new(union, counts.clone()));
+        let updated = repartition_scan_for_stats(plan, 4, &Default::default())?;
+        let stats = updated
+            .downcast_ref::<IcebergStatisticsExec>()
+            .expect("statistics wrapper");
+        assert_eq!(stats.distinct_counts(), counts);
+        assert_eq!(
+            stats.input().children()[0]
+                .output_partitioning()
+                .partition_count(),
+            4
+        );
+        Ok(())
+    }
 
     fn reference_compact(array: &ArrayRef, primitive: &PrimitiveType) -> (Vec<u8>, i64) {
         let mut sketch = AlphaSketch::default();
