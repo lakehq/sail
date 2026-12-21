@@ -5,7 +5,9 @@ use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::data_type::{
+    ree_has_non_default_field_attrs, unwrap_dictionary_and_ree, widen_ree_values_nullable,
+};
 use sail_common_datafusion::metadata::type_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::SparkNullIf;
@@ -118,11 +120,25 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     if right_type == left_type || right_type.is_null() {
         return Ok(ScalarUDF::from(SparkNullIf::new()).call(vec![left, right]));
     }
+    let null_type = widen_ree_values_nullable(&left_type);
+    // When widening non-nullable `values` on a `RunEndEncoded` `TIME` column whose inner
+    // `values`/`run_ends` field carries custom attributes (e.g. `sail:time_precision` on
+    // `values`), delegate to `SparkNullIf` (which relabels zero-copy without `CastExpr`'s
+    // `RunArray::try_new` stripping `values`-field metadata).
+    if null_type != left_type
+        && ree_has_non_default_field_attrs(&left_type)
+        && matches!(
+            unwrap_dictionary_and_ree(&left_type),
+            DataType::Time32(_) | DataType::Time64(_)
+        )
+    {
+        return Ok(ScalarUDF::from(SparkNullIf::new()).call(vec![left, right]));
+    }
     let left_type_meta = type_metadata(&FieldMetadata::from(left_field.metadata().clone()));
     let null_metadata = (!left_type_meta.is_empty()).then_some(left_type_meta);
     Ok(when(
         left.clone().eq(right),
-        expr::Expr::Literal(ScalarValue::try_from(&left_type)?, null_metadata),
+        expr::Expr::Literal(ScalarValue::try_from(&null_type)?, null_metadata),
     )
     .otherwise(left)?)
 }

@@ -129,6 +129,47 @@ pub fn unpacked_values_nullable(data_type: &adt::DataType) -> bool {
     }
 }
 
+/// Widens any non-nullable `values` field on outer `RunEndEncoded` wrappers to `nullable = true`
+/// while preserving `run_ends` and `values` field names and metadata (such as
+/// `sail:time_precision`).
+pub fn widen_ree_values_nullable(data_type: &adt::DataType) -> adt::DataType {
+    match data_type {
+        adt::DataType::RunEndEncoded(run_ends, values) => {
+            let inner = widen_ree_values_nullable(values.data_type());
+            if values.is_nullable() && &inner == values.data_type() {
+                data_type.clone()
+            } else {
+                adt::DataType::RunEndEncoded(
+                    Arc::clone(run_ends),
+                    Arc::new(
+                        values
+                            .as_ref()
+                            .clone()
+                            .with_data_type(inner)
+                            .with_nullable(true),
+                    ),
+                )
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Returns `true` when any outer `RunEndEncoded` wrapper carries non-default field names or
+/// field metadata that `arrow_cast`'s `RunArray::try_new` would strip if coerced via `Expr::Cast`.
+pub fn ree_has_non_default_field_attrs(data_type: &adt::DataType) -> bool {
+    match data_type {
+        adt::DataType::RunEndEncoded(run_ends, values) => {
+            run_ends.name() != adt::Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME
+                || !run_ends.metadata().is_empty()
+                || values.name() != adt::Field::REE_VALUES_FIELD_DEFAULT_NAME
+                || !values.metadata().is_empty()
+                || ree_has_non_default_field_attrs(values.data_type())
+        }
+        _ => false,
+    }
+}
+
 /// Returns the data type with the type of the values in place of each
 /// dictionary, at any depth. The fields of a union are returned as they are.
 pub fn without_dictionaries(data_type: &adt::DataType) -> adt::DataType {

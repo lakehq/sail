@@ -6,14 +6,14 @@ use std::sync::Arc;
 use datafusion::functions::expr_fn::{coalesce, get_field, named_struct};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, Result};
+use datafusion_common::{Column, DFSchema, Result};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator};
 use sail_function::scalar::datetime::lower_cast::cast_udf_info;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
-use crate::scalar_subquery_keys::normalize_user_window_keys;
+use crate::scalar_subquery_keys::{is_encoded_unpack_try_cast, normalize_user_window_keys};
 
 /// Evaluate non-equality scalar aggregates over the distinct outer values.
 /// Native decorrelation can then pull up equality on those values without
@@ -90,10 +90,16 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                                 .iter()
                                 .any(|expr| expr.contains_outer() && expr.is_volatile());
                             if !needs_domain {
+                                let input_schema = filter.input.schema();
                                 needs_domain =
                                     split_conjunction(&filter.predicate).iter().any(|expr| {
                                         expr.contains_outer()
-                                            && correlated_equality_key(expr, true).is_none()
+                                            && correlated_equality_key_with_schema(
+                                                expr,
+                                                true,
+                                                Some(input_schema),
+                                            )
+                                            .is_none()
                                     });
                             }
                         }
@@ -577,21 +583,30 @@ fn scalar_aggregate_value(plan: &LogicalPlan, empty: bool) -> Result<Expr> {
 /// `cast` is true, and an outer expression without inner columns, which DataFusion decorrelates
 /// by pulling it up as a join key.
 pub(crate) fn correlated_equality_key(expr: &Expr, cast: bool) -> Option<&Column> {
+    correlated_equality_key_with_schema(expr, cast, None)
+}
+
+/// Like [`correlated_equality_key`], also recognizing lossless encoded-column `TryCast` unpacks
+/// (`TRY_CAST(col AS unwrapped)` and `CAST(TRY_CAST(col AS unwrapped) AS target)`) emitted by
+/// `widen_encoded_cast_nullability` when `schema` is provided.
+pub(crate) fn correlated_equality_key_with_schema<'a>(
+    expr: &'a Expr,
+    cast: bool,
+    schema: Option<&DFSchema>,
+) -> Option<&'a Column> {
     let Expr::BinaryExpr(binary) = expr else {
         return None;
     };
     if binary.op != Operator::Eq {
         return None;
     }
-    fn key(expr: &Expr, cast: bool) -> Option<&Column> {
-        match expr {
-            Expr::Column(column) => Some(column),
-            _ if cast => cast_column(expr),
-            _ => None,
-        }
-    }
+    let key = |expr: &'a Expr| match expr {
+        Expr::Column(column) => Some(column),
+        _ if cast => cast_column_with_schema(expr, schema),
+        _ => None,
+    };
     let outer = |expr: &Expr| expr.contains_outer() && !expr.any_column_refs();
-    match (key(&binary.left, cast), key(&binary.right, cast)) {
+    match (key(&binary.left), key(&binary.right)) {
         (Some(column), _) if outer(&binary.right) => Some(column),
         (_, Some(column)) if outer(&binary.left) => Some(column),
         _ => None,
@@ -600,21 +615,44 @@ pub(crate) fn correlated_equality_key(expr: &Expr, cast: bool) -> Option<&Column
 
 /// The column that a key casts. Sail plans strict `FLOAT`/`DOUBLE -> DECIMAL` and
 /// temporal/interval/string casts as 1-argument functions, so key them like the cast
-/// they replace; `TRY_CAST` equivalents are not keys here.
-pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
-    let input = match expression {
-        Expr::Cast(cast) => cast.expr.as_ref(),
+/// they replace; fallible `TRY_CAST` equivalents are not keys here, while lossless
+/// encoded-column `TRY_CAST` unpacks (`is_encoded_unpack_try_cast`) are recognized when
+/// `schema` is provided.
+fn cast_column_with_schema<'a>(
+    expression: &'a Expr,
+    schema: Option<&DFSchema>,
+) -> Option<&'a Column> {
+    match expression {
+        Expr::Cast(cast) => match cast.expr.as_ref() {
+            Expr::Column(column) => Some(column),
+            Expr::TryCast(inner)
+                if schema.is_some_and(|s| is_encoded_unpack_try_cast(inner, s)) =>
+            {
+                match inner.expr.as_ref() {
+                    Expr::Column(column) => Some(column),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        Expr::TryCast(try_cast)
+            if schema.is_some_and(|s| is_encoded_unpack_try_cast(try_cast, s)) =>
+        {
+            match try_cast.expr.as_ref() {
+                Expr::Column(column) => Some(column),
+                _ => None,
+            }
+        }
         Expr::ScalarFunction(function)
             if function.args.len() == 1
                 && cast_udf_info(function.func.inner().as_ref())
                     .is_some_and(|info| !info.is_try) =>
         {
-            function.args.first()?
+            match function.args.first()? {
+                Expr::Column(column) => Some(column),
+                _ => None,
+            }
         }
-        _ => return None,
-    };
-    match input {
-        Expr::Column(column) => Some(column),
         _ => None,
     }
 }

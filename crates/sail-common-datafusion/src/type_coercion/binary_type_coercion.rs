@@ -1994,9 +1994,15 @@ where
         (RunEndEncoded(_, lhs_values_field), RunEndEncoded(_, rhs_values_field)) => {
             coerce_fn(lhs_values_field.data_type(), rhs_values_field.data_type())
         }
-        (ree @ RunEndEncoded(_, values_field), other_type)
-        | (other_type, ree @ RunEndEncoded(_, values_field))
-            if preserve_ree && values_field.data_type() == other_type =>
+        (ree @ RunEndEncoded(run_ends_field, values_field), other_type)
+        | (other_type, ree @ RunEndEncoded(run_ends_field, values_field))
+            if preserve_ree
+                && run_ends_field.name() == Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME
+                && run_ends_field.metadata().is_empty()
+                && values_field.name() == Field::REE_VALUES_FIELD_DEFAULT_NAME
+                && values_field.is_nullable()
+                && values_field.metadata().is_empty()
+                && values_field.data_type() == other_type =>
         {
             Some(ree.clone())
         }

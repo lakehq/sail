@@ -21,6 +21,7 @@ use datafusion_expr::{
 };
 use projection::project_with_keys;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_function::scalar::datetime::lower_cast::cast_udf_info;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
@@ -46,6 +47,9 @@ impl OptimizerRule for NormalizeScalarSubqueryKeys {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        if matches!(plan, LogicalPlan::Join(_)) {
+            return normalize_lateral_subquery(plan, config);
+        }
         normalize_subqueries(plan, config, SubqueryKind::Scalar)
     }
 }
@@ -77,6 +81,7 @@ impl OptimizerRule for NormalizePredicateSubqueryKeys {
 enum SubqueryKind {
     Scalar,
     Predicate,
+    Lateral,
 }
 
 impl SubqueryKind {
@@ -133,7 +138,7 @@ fn normalize_subqueries(
                 )?
                 .transform_data(|plan| match kind {
                     SubqueryKind::Scalar => restore_cast_keys(&plan),
-                    SubqueryKind::Predicate => Ok(Transformed::no(plan)),
+                    SubqueryKind::Predicate | SubqueryKind::Lateral => Ok(Transformed::no(plan)),
                 })?;
                 if result.transformed {
                     query.subquery = Arc::new(result.data);
@@ -142,6 +147,117 @@ fn normalize_subqueries(
             })
             .map(|result| result.update_data(|expression| name.restore(expression)))
     })
+}
+
+fn normalize_lateral_subquery(
+    plan: LogicalPlan,
+    config: &dyn OptimizerConfig,
+) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::Join(mut join) = plan else {
+        return Ok(Transformed::no(plan));
+    };
+    if !matches!(join.join_type, JoinType::Inner | JoinType::Left) {
+        return Ok(Transformed::no(LogicalPlan::Join(join)));
+    }
+    let has_outer = |sq: &Subquery| -> Result<bool> {
+        Ok(!sq.outer_ref_columns.is_empty()
+            || sq
+                .subquery
+                .exists(|node| Ok(node.contains_outer_reference()))?)
+    };
+    let is_correlated_lateral = match join.right.as_ref() {
+        LogicalPlan::Subquery(sq) => has_outer(sq)?,
+        LogicalPlan::SubqueryAlias(sa) => match sa.input.as_ref() {
+            LogicalPlan::Subquery(sq) => has_outer(sq)?,
+            _ => false,
+        },
+        _ => false,
+    };
+    if !is_correlated_lateral {
+        return Ok(Transformed::no(LogicalPlan::Join(join)));
+    }
+    let mut reserved = BTreeSet::new();
+    reserve_key_names(&mut reserved, join.left.schema());
+    reserve_key_names(&mut reserved, join.right.schema());
+    let mut transformed = false;
+    let right = match Arc::unwrap_or_clone(join.right) {
+        LogicalPlan::Subquery(mut sq) => {
+            let result = normalize_keys(
+                &sq.subquery,
+                config.alias_generator(),
+                &mut reserved,
+                SubqueryKind::Lateral,
+            )?;
+            if result.transformed {
+                sq.subquery = Arc::new(result.data);
+                transformed = true;
+            }
+            LogicalPlan::Subquery(sq)
+        }
+        LogicalPlan::SubqueryAlias(mut sa) => {
+            sa.input = Arc::new(match Arc::unwrap_or_clone(sa.input) {
+                LogicalPlan::Subquery(mut sq) => {
+                    let result = normalize_keys(
+                        &sq.subquery,
+                        config.alias_generator(),
+                        &mut reserved,
+                        SubqueryKind::Lateral,
+                    )?;
+                    if result.transformed {
+                        sq.subquery = Arc::new(result.data);
+                        transformed = true;
+                    }
+                    LogicalPlan::Subquery(sq)
+                }
+                other => other,
+            });
+            LogicalPlan::SubqueryAlias(sa)
+        }
+        other => other,
+    };
+    join.right = Arc::new(right);
+    Ok(Transformed::new_transformed(
+        LogicalPlan::Join(join),
+        transformed,
+    ))
+}
+
+/// Returns whether `try_cast` is a lossless encoded-column unpack emitted by
+/// `widen_encoded_cast_nullability` (unpacking a `Dictionary` or `RunEndEncoded` column to its
+/// underlying value type, all-`Null` cast, or exact `Union` child extraction).
+pub(crate) fn is_encoded_unpack_try_cast(try_cast: &TryCast, schema: &DFSchema) -> bool {
+    let Expr::Column(column) = try_cast.expr.as_ref() else {
+        return false;
+    };
+    let Ok((_, src_field)) = schema.qualified_field_from_column(column) else {
+        return false;
+    };
+    let src_dt = src_field.data_type();
+    if !matches!(
+        src_dt,
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+    ) {
+        return false;
+    }
+    let unwrapped = unwrap_dictionary_and_ree(src_dt);
+    let target = try_cast.field.data_type();
+    unwrapped.is_null()
+        || unwrapped == target
+        || matches!(
+            unwrapped,
+            DataType::Union(fields, _) if fields.iter().any(|(_, f)| f.data_type() == target)
+        )
+}
+
+fn is_encoded_unpack_cast(expression: &Expr, schema: &DFSchema) -> bool {
+    match expression {
+        Expr::TryCast(try_cast) => is_encoded_unpack_try_cast(try_cast, schema),
+        Expr::Cast(cast) => matches!(
+            cast.expr.as_ref(),
+            Expr::TryCast(inner) if is_encoded_unpack_try_cast(inner, schema)
+        ),
+        _ => false,
+    }
 }
 
 fn is_sail_cast_udf(function: &ScalarFunction) -> bool {
@@ -157,7 +273,15 @@ fn native_equality<'a>(expression: &'a Expr, schema: &DFSchema) -> Option<(&'a E
     }
     let inner_key = |expression: &Expr| {
         matches!(expression, Expr::Column(_))
-            || matches!(expression, Expr::Cast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
+            || matches!(
+                expression,
+                Expr::Cast(cast)
+                    if matches!(cast.expr.as_ref(), Expr::Column(_))
+                        || matches!(
+                            cast.expr.as_ref(),
+                            Expr::TryCast(inner) if is_encoded_unpack_try_cast(inner, schema)
+                        )
+            )
             || matches!(expression, Expr::TryCast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
             || matches!(expression, Expr::ScalarFunction(function)
                 if is_sail_cast_udf(function)
@@ -358,6 +482,7 @@ fn lift_keys(
 ) -> Result<Transformed<LogicalPlan>> {
     let mut has_aggregate = false;
     let mut has_cast = false;
+    let mut has_encoded_unpack_cast = false;
     let mut has_window = false;
     let mut has_grouping_sets = false;
     let mut has_column = false;
@@ -368,25 +493,32 @@ fn lift_keys(
         has_window |= matches!(node, LogicalPlan::Window(_));
         has_grouping_sets |= matches!(node, LogicalPlan::Aggregate(aggregate) if has_grouping_set(&aggregate.group_expr));
         if let LogicalPlan::Filter(filter) = node {
+            let input_schema = filter.input.schema();
             for expression in split_conjunction(&filter.predicate) {
-                match native_equality(expression, filter.input.schema())
+                match native_equality(expression, input_schema)
                     .filter(|_| expression.contains_outer())
                 {
                     Some((Expr::Column(_), _)) => has_column = true,
-                    Some(_) => has_cast = true,
+                    Some((inner, _)) => {
+                        has_cast = true;
+                        has_encoded_unpack_cast |= is_encoded_unpack_cast(inner, input_schema);
+                    }
                     None => {}
                 }
             }
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    let window_only =
-        !has_aggregate && matches!(kind, SubqueryKind::Predicate) && has_window && has_cast;
+    let window_only = !has_aggregate
+        && matches!(kind, SubqueryKind::Predicate | SubqueryKind::Lateral)
+        && has_window
+        && has_cast;
     if !(has_aggregate && (has_cast || has_window || (has_grouping_sets && has_column)))
         && !window_only
     {
         return Ok(Transformed::no(plan.clone()));
     }
+    let allow_volatile = has_encoded_unpack_cast && !has_window;
     let mut eligible = true;
     let mut reads_grouping_id = false;
     // An inner column compared to an outer value already selects one group per
@@ -447,16 +579,16 @@ fn lift_keys(
             }
             Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => true,
             Expr::ScalarFunction(function) => {
-                function.func.signature().volatility == Volatility::Volatile
+                !allow_volatile && function.func.signature().volatility == Volatility::Volatile
             }
             Expr::HigherOrderFunction(function) => {
-                function.func.signature().volatility == Volatility::Volatile
+                !allow_volatile && function.func.signature().volatility == Volatility::Volatile
             }
             Expr::AggregateFunction(function) => {
-                function.func.signature().volatility == Volatility::Volatile
+                !allow_volatile && function.func.signature().volatility == Volatility::Volatile
             }
             Expr::WindowFunction(function) => {
-                function.fun.signature().volatility == Volatility::Volatile
+                !allow_volatile && function.fun.signature().volatility == Volatility::Volatile
             }
             _ => false,
         })?;
@@ -592,6 +724,12 @@ fn lift_keys(
 enum KeyCast {
     Cast(FieldRef),
     TryCast(FieldRef),
+    /// A strict `Cast` over a lossless encoded-column `TryCast` unpack
+    /// (`CAST(TRY_CAST(col AS unwrapped) AS target)`).
+    CastAfterTryCast {
+        unpack_field: FieldRef,
+        cast_field: FieldRef,
+    },
     /// A 1-argument Sail cast UDF (e.g. `FloatToDecimal` or temporal/interval/string cast UDFs).
     Udf {
         field: FieldRef,
@@ -602,7 +740,12 @@ enum KeyCast {
 impl KeyCast {
     fn field(&self) -> &FieldRef {
         match self {
-            Self::Cast(field) | Self::TryCast(field) | Self::Udf { field, .. } => field,
+            Self::Cast(field)
+            | Self::TryCast(field)
+            | Self::CastAfterTryCast {
+                cast_field: field, ..
+            }
+            | Self::Udf { field, .. } => field,
         }
     }
 
@@ -612,6 +755,16 @@ impl KeyCast {
             Self::TryCast(field) => {
                 Expr::TryCast(TryCast::new_from_field(Box::new(expression), field))
             }
+            Self::CastAfterTryCast {
+                unpack_field,
+                cast_field,
+            } => Expr::Cast(Cast::new_from_field(
+                Box::new(Expr::TryCast(TryCast::new_from_field(
+                    Box::new(expression),
+                    unpack_field,
+                ))),
+                cast_field,
+            )),
             Self::Udf { func, .. } => {
                 Expr::ScalarFunction(ScalarFunction::new_udf(func, vec![expression]))
             }
@@ -632,13 +785,26 @@ fn lifted_key<'a>(
     let (inner, outer) = native_equality(expression, schema)?;
     match inner {
         Expr::Column(column) if domains.contains(column) => Some((None, column, outer)),
-        Expr::Cast(cast) => {
-            let Expr::Column(column) = cast.expr.as_ref() else {
-                return None;
-            };
-            (!pinned.contains(&column.name))
-                .then(|| (Some(KeyCast::Cast(Arc::clone(&cast.field))), column, outer))
-        }
+        Expr::Cast(cast) => match cast.expr.as_ref() {
+            Expr::Column(column) => (!pinned.contains(&column.name))
+                .then(|| (Some(KeyCast::Cast(Arc::clone(&cast.field))), column, outer)),
+            Expr::TryCast(inner) if is_encoded_unpack_try_cast(inner, schema) => {
+                let Expr::Column(column) = inner.expr.as_ref() else {
+                    return None;
+                };
+                // Always lift even when `column` is pinned: native DataFusion pull-up cannot
+                // pull `Cast(TryCast(Column, _), _)` above an aggregate or window.
+                Some((
+                    Some(KeyCast::CastAfterTryCast {
+                        unpack_field: Arc::clone(&inner.field),
+                        cast_field: Arc::clone(&cast.field),
+                    }),
+                    column,
+                    outer,
+                ))
+            }
+            _ => None,
+        },
         Expr::TryCast(cast) => {
             let Expr::Column(column) = cast.expr.as_ref() else {
                 return None;
@@ -1230,7 +1396,14 @@ impl Lift<'_> {
                 ScalarUDF::from(NormalizeFloatKeys::new())
                     .call(vec![nanvl(Expr::Column(column), lit(nan))])
             } else if !canonical
-                && !matches!(cast, Some(KeyCast::TryCast(_) | KeyCast::Udf { .. }))
+                && !matches!(
+                    cast,
+                    Some(
+                        KeyCast::TryCast(_)
+                            | KeyCast::CastAfterTryCast { .. }
+                            | KeyCast::Udf { .. }
+                    )
+                )
                 && input
                     .schema()
                     .qualified_field_from_column(&column)

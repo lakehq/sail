@@ -7,6 +7,7 @@ use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::{DFSchema, Result, plan_err};
 use datafusion_expr::{Expr, ExprSchemable, ScalarUDF};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 
 use crate::resolver::data_type::is_orderable_field;
@@ -28,7 +29,7 @@ pub(super) fn align_comparison_inputs(
         return Ok(inputs.into_iter().map(|(expr, _)| (expr, false)).collect());
     };
     let require_names = !fields.iter().all(|field| {
-        field.data_type().is_null()
+        unwrap_dictionary_and_ree(field.data_type()).is_null()
             || same_comparison_type(field.data_type(), reference.data_type())
     });
     inputs
@@ -65,13 +66,17 @@ fn array_element(ty: &DataType) -> Option<&FieldRef> {
 }
 
 fn has_struct_fields(ty: &DataType) -> bool {
-    matches!(ty, DataType::Struct(_))
-        || array_element(ty).is_some_and(|element| has_struct_fields(element.data_type()))
+    match unwrap_dictionary_and_ree(ty) {
+        DataType::Struct(_) => true,
+        other => array_element(other).is_some_and(|element| has_struct_fields(element.data_type())),
+    }
 }
 
 /// Offset widths and fixed-size storage are invisible in Spark SQL. A change of
 /// storage alone must not trigger the field name checks used for type widening.
 fn same_comparison_type(left: &DataType, right: &DataType) -> bool {
+    let left = unwrap_dictionary_and_ree(left);
+    let right = unwrap_dictionary_and_ree(right);
     if let (Some(l), Some(r)) = (array_element(left), array_element(right)) {
         return same_comparison_type(l.data_type(), r.data_type());
     }
@@ -96,6 +101,7 @@ fn aligned_type(
     require_names: bool,
     case_sensitive: bool,
 ) -> Result<DataType> {
+    let reference = unwrap_dictionary_and_ree(reference);
     let child = |source: &FieldRef, reference: &FieldRef| -> Result<FieldRef> {
         Ok(Arc::new(source.as_ref().clone().with_data_type(
             aligned_type(
@@ -107,6 +113,24 @@ fn aligned_type(
         )))
     };
     Ok(match (source, reference) {
+        (DataType::Dictionary(key_type, value_type), reference) => DataType::Dictionary(
+            key_type.clone(),
+            Box::new(aligned_type(
+                value_type,
+                reference,
+                require_names,
+                case_sensitive,
+            )?),
+        ),
+        (DataType::RunEndEncoded(run_ends, values), reference) => DataType::RunEndEncoded(
+            Arc::clone(run_ends),
+            Arc::new(values.as_ref().clone().with_data_type(aligned_type(
+                values.data_type(),
+                reference,
+                require_names,
+                case_sensitive,
+            )?)),
+        ),
         (DataType::Struct(fields), DataType::Struct(other)) => {
             if fields.len() != other.len() {
                 return plan_err!("cannot compare structs with different field counts");

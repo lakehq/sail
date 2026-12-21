@@ -110,9 +110,7 @@ pub fn unpack_if_encoded(arg: ColumnarValue) -> Result<ColumnarValue> {
 /// `num_rows`, avoiding `Int16` run-end overflow when `num_rows > i16::MAX`.
 pub(crate) fn unpack_columnar_to_array(col: &ColumnarValue, num_rows: usize) -> Result<ArrayRef> {
     match col {
-        ColumnarValue::Scalar(s) => {
-            Ok(unpack_scalar_if_encoded(s.clone()).to_array_of_size(num_rows)?)
-        }
+        ColumnarValue::Scalar(s) => unpack_scalar_ref_if_encoded(s).to_array_of_size(num_rows),
         ColumnarValue::Array(arr) => unpack_array_if_encoded(arr),
     }
 }

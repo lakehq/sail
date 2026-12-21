@@ -1905,6 +1905,7 @@ fn coerce_union_with_config(
             union_schema.metadata().clone(),
         )?);
 
+        let mut pass2_rewritten = false;
         for branch in &mut branches {
             match branch {
                 Branch::Projected {
@@ -1913,13 +1914,19 @@ fn coerce_union_with_config(
                     input,
                 } => {
                     let src_schema = input.schema();
-                    for (col_idx, (e, bf)) in expr.iter_mut().zip(fields.iter()).enumerate() {
+                    let names = NamePreserver::new_for_projection();
+                    for (col_idx, (e, bf)) in expr.iter_mut().zip(fields.iter_mut()).enumerate() {
                         let dst_field = union_schema.fields().get(col_idx).ok_or_else(|| {
                             internal_datafusion_err!("Union schema missing column index {col_idx}")
                         })?;
                         if union_branch_needs_cast(bf.as_ref(), dst_field) {
                             let prev = std::mem::replace(e, lit(false));
-                            *e = coerce_union_branch_expr(prev, src_schema, dst_field)?;
+                            let coerced = coerce_union_branch_expr(prev, src_schema, dst_field)?;
+                            let saved = names.save(&coerced);
+                            let res = rewrite_expr_casts_transformed(coerced, src_schema, config)?;
+                            pass2_rewritten |= res.transformed;
+                            *e = saved.restore(res.data);
+                            *bf = e.to_field(src_schema)?.1;
                         }
                     }
                 }
@@ -1938,9 +1945,64 @@ fn coerce_union_with_config(
                                 schema: Arc::new(DFSchema::empty()),
                             }),
                         );
-                        *plan = coerce_union_branch_for_schema(taken, &union_schema)?;
+                        let widened = coerce_union_branch_for_schema(taken, &union_schema)?;
+                        *plan = match widened {
+                            LogicalPlan::Projection(Projection { expr, input, .. }) => {
+                                let input_schema = input.schema();
+                                let names = NamePreserver::new_for_projection();
+                                let expr = expr
+                                    .into_iter()
+                                    .map(|e| {
+                                        let saved = names.save(&e);
+                                        let res = rewrite_expr_casts_transformed(
+                                            e,
+                                            input_schema,
+                                            config,
+                                        )?;
+                                        pass2_rewritten |= res.transformed;
+                                        Ok(saved.restore(res.data))
+                                    })
+                                    .collect::<Result<Vec<_>>>()?;
+                                LogicalPlan::Projection(Projection::try_new(expr, input)?)
+                            }
+                            other => other,
+                        };
                     }
                 }
+            }
+        }
+        if pass2_rewritten {
+            let mut widened_any_nullability = false;
+            let mut updated_fields = Vec::with_capacity(union_schema.fields().len());
+            for (col_idx, (qualifier, field)) in union_schema.iter().enumerate() {
+                let mut col_nullable = field.is_nullable();
+                if !col_nullable {
+                    for branch in &branches {
+                        let bf = match branch {
+                            Branch::Projected { fields, .. } => fields.get(col_idx),
+                            Branch::Other(plan) => plan.schema().fields().get(col_idx),
+                        }
+                        .ok_or_else(|| {
+                            internal_datafusion_err!("Union branch missing column index {col_idx}")
+                        })?;
+                        col_nullable |= bf.is_nullable();
+                    }
+                }
+                if col_nullable != field.is_nullable() {
+                    widened_any_nullability = true;
+                    updated_fields.push((
+                        qualifier.cloned(),
+                        Arc::new(field.as_ref().clone().with_nullable(col_nullable)),
+                    ));
+                } else {
+                    updated_fields.push((qualifier.cloned(), Arc::clone(field)));
+                }
+            }
+            if widened_any_nullability {
+                union_schema = Arc::new(DFSchema::new_with_metadata(
+                    updated_fields,
+                    union_schema.metadata().clone(),
+                )?);
             }
         }
     }
@@ -2677,13 +2739,22 @@ fn rewrite_expr_casts_transformed(
     ))
 }
 
-/// Widens an `Expr::Cast` whose non-nullable input is a `Dictionary` or `RunEndEncoded` column
-/// carrying nullable (or `Null`-typed) inner values (`unpacked_values_nullable`), because
-/// DataFusion's `Expr::Cast::to_field` inherits only the outer field's `nullable = false` and
-/// would otherwise fail `RecordBatch::try_new` when unpacking exposes inner `NULL`s.
+/// Widens an `Expr::Cast` whose input is a `Dictionary` or `RunEndEncoded` expression carrying
+/// nullable (or `Null`-typed) inner values (`unpacked_values_nullable`), because DataFusion's
+/// `Expr::Cast::to_field` inherits only the outer expression's nullability. Widening
+/// unconditionally during `TypeCoercion` (even when `inner` is currently nullable) guarantees
+/// downstream optimizer rules (`EliminateOuterJoin`, `SimplifyExpressions`) cannot narrow `inner`
+/// to `nullable = false` and later fold `IS NULL` incorrectly or fail `RecordBatch::try_new` when
+/// unpacking exposes inner `NULL`s.
 ///
 /// - Lossless unpack or all-`Null` casts (`unwrapped_src.is_null() || unwrapped_src == target_dt`):
 ///   rewrite directly to `Expr::TryCast` (preserving explicit `Field` metadata).
+/// - When `unwrapped_src` cannot be used as a `TryCast` target (specifically `DataType::Union`,
+///   which `arrow-cast` rejects as a cast target even when `can_cast_types` reports `true` for
+///   `Dictionary(_, Union) -> Union`, or any `!can_cast_types(&src_dt, unwrapped_src)`):
+///   if `unwrapped_src` is `DataType::Union(fields, _)` with an exact child match for `target_dt`
+///   and `can_cast_types(&src_dt, target_dt)`, rewrite directly to `Expr::TryCast` to `target_dt`;
+///   otherwise leave the `Expr::Cast` unchanged so ANSI errors and existing planning are preserved.
 /// - Potentially fallible casts from an encoded source (`unwrapped_src != target_dt`):
 ///   unpack losslessly first via `Expr::TryCast` to `unwrapped_src` inside the strict `Expr::Cast`
 ///   (syncing explicit target field nullability to `true`), preserving ANSI overflow and parse
@@ -2697,7 +2768,6 @@ fn widen_encoded_cast_nullability(expr: Expr, schema: &DFSchema) -> Result<Trans
         target_dt,
         DataType::RunEndEncoded(_, _) | DataType::Dictionary(_, _)
     ) || matches!(inner.as_ref(), Expr::Literal(..))
-        || inner.nullable(schema)?
     {
         return Ok(Transformed::no(Expr::Cast(Cast::new_from_field(
             inner, field,
@@ -2709,18 +2779,31 @@ fn widen_encoded_cast_nullability(expr: Expr, schema: &DFSchema) -> Result<Trans
             inner, field,
         ))));
     }
-    let unwrapped_src = unwrap_dictionary_and_ree(&src_dt);
-    if unwrapped_src.is_null() || unwrapped_src == target_dt {
-        let try_cast_expr = if is_explicit_cast_target(&field) {
+    let make_try_cast = |inner: Box<Expr>, field: FieldRef| {
+        if is_explicit_cast_target(&field) {
             let mut try_field = field.as_ref().clone().with_nullable(true);
             if !is_explicit_cast_target(&try_field) {
                 try_field = try_field.with_name("cast");
             }
             Expr::TryCast(TryCast::new_from_field(inner, Arc::new(try_field)))
         } else {
-            Expr::TryCast(TryCast::new(inner, target_dt.clone()))
-        };
-        return Ok(Transformed::yes(try_cast_expr));
+            Expr::TryCast(TryCast::new(inner, field.data_type().clone()))
+        }
+    };
+    let unwrapped_src = unwrap_dictionary_and_ree(&src_dt);
+    if unwrapped_src.is_null() || unwrapped_src == target_dt {
+        return Ok(Transformed::yes(make_try_cast(inner, field)));
+    }
+    if matches!(unwrapped_src, DataType::Union(_, _)) || !can_cast_types(&src_dt, unwrapped_src) {
+        if let DataType::Union(fields, _) = unwrapped_src
+            && fields.iter().any(|(_, f)| f.data_type() == target_dt)
+            && can_cast_types(&src_dt, target_dt)
+        {
+            return Ok(Transformed::yes(make_try_cast(inner, field)));
+        }
+        return Ok(Transformed::no(Expr::Cast(Cast::new_from_field(
+            inner, field,
+        ))));
     }
     let unpacked = Box::new(Expr::TryCast(TryCast::new(inner, unwrapped_src.clone())));
     let (synced_field, _) = sync_explicit_cast_field(field, &unpacked, schema);
@@ -4656,7 +4739,7 @@ mod test {
         assert_analyzed_plan_eq!(
             plan,
             @r#"
-        Projection: CAST(a AS Utf8) SIMILAR TO Utf8("abc")
+        Projection: TRY_CAST(a AS Utf8) SIMILAR TO Utf8("abc")
           EmptyRelation: rows=0
         "#
         )?;
