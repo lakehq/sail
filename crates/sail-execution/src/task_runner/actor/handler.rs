@@ -209,6 +209,9 @@ impl TaskRunnerActor {
         self.tasks.close_job(job_id);
         self.job_contexts.remove(&job_id);
         self.extensions.local_streams.remove_streams(job_id, None);
+        if let Ok(streams) = self.extensions.storage_streams() {
+            streams.close_job(job_id);
+        }
         self.signals.retain(|key, _| key.job_id != job_id);
         self.deferred_running.retain(|key| key.job_id != job_id);
         ActorAction::Continue
@@ -590,6 +593,7 @@ impl TaskRunnerActor {
     pub(super) fn handle_fetch_storage_stream(
         &mut self,
         key: TaskStreamKey,
+        replicated: bool,
         schema: Arc<Schema>,
         context: Arc<TaskContext>,
         result: oneshot::Sender<ExecutionResult<TaskStreamSource>>,
@@ -603,7 +607,7 @@ impl TaskRunnerActor {
         let output = self
             .extensions
             .storage_streams()
-            .and_then(|streams| streams.fetch_stream(key, schema, &context));
+            .and_then(|streams| streams.fetch_stream(key, replicated, schema, &context));
         let _ = result.send(output);
         ActorAction::Continue
     }
