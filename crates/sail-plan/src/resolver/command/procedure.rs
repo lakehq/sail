@@ -271,7 +271,7 @@ impl PlanResolver<'_> {
         let location_reservation = if lake_source_name == "iceberg"
             && matches!(
                 invocation.procedure.name.as_str(),
-                "migrate" | "snapshot" | "register_table"
+                "migrate" | "snapshot" | "register_table" | "register_view" | "unregister_table"
             ) {
             self.bind_iceberg_catalog_procedure_tables(
                 &manager,
@@ -602,7 +602,10 @@ impl PlanResolver<'_> {
         procedure_catalog: &str,
         invocation: &mut LakeProcedureInvocation,
     ) -> PlanResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
-        let register = invocation.procedure.name == "register_table";
+        let catalog_scoped = matches!(
+            invocation.procedure.name.as_str(),
+            "register_table" | "register_view" | "unregister_table"
+        );
         let mut destination = None;
         for (parameter, value) in invocation
             .procedure
@@ -610,7 +613,7 @@ impl PlanResolver<'_> {
             .iter()
             .zip(&mut invocation.arguments)
         {
-            if matches!(parameter.name.as_str(), "source_table" | "table")
+            if matches!(parameter.name.as_str(), "source_table" | "table" | "view")
                 && let LakeProcedureValue::Utf8(name) = value
             {
                 if name.is_empty() {
@@ -623,12 +626,13 @@ impl PlanResolver<'_> {
                     sail_sql_analyzer::parser::parse_object_name(name)?,
                 )?;
                 let parts = Vec::<String>::from(parsed);
-                let parts = if register {
+                let parts = if catalog_scoped {
                     let reference = manager
                         .resolve_table_reference_with_default_catalog(procedure_catalog, &parts)?;
                     if reference.catalog() != procedure_catalog {
                         return Err(PlanError::invalid(format!(
-                            "Cannot run procedure from catalog '{procedure_catalog}' against table '{name}' in catalog '{}'",
+                            "Cannot run procedure from catalog '{procedure_catalog}' against '{}' in catalog '{}'",
+                            name,
                             reference.catalog()
                         )));
                     }

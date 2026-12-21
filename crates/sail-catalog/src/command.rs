@@ -36,9 +36,10 @@ use crate::lakehouse::{
 use crate::manager::CatalogManager;
 use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId};
 use crate::provider::{
-    AlterTableOptions, CreateDatabaseOptions, CreateTableColumnOptions, CreateTableMode,
-    CreateTableOptions, CreateTemporaryViewOptions, CreateViewOptions, DropDatabaseOptions,
-    DropTableOptions, DropTemporaryViewOptions, DropViewOptions, StagedTableCreate,
+    AlterDatabaseOptions, AlterTableOptions, CreateDatabaseOptions, CreateTableColumnOptions,
+    CreateTableMode, CreateTableOptions, CreateTemporaryViewOptions, CreateViewOptions,
+    DropDatabaseOptions, DropTableOptions, DropTemporaryViewOptions, DropViewOptions,
+    StagedTableCreate,
 };
 use crate::storage_credentials::{
     begin_table_access_and_install_credentials, install_create_plan_storage_credentials,
@@ -108,6 +109,10 @@ pub enum CatalogCommand {
     DropDatabase {
         database: Vec<String>,
         options: DropDatabaseOptions,
+    },
+    AlterDatabase {
+        database: Vec<String>,
+        options: AlterDatabaseOptions,
     },
     CreateTable {
         table: Vec<String>,
@@ -219,6 +224,11 @@ pub enum CatalogCommand {
         view: Vec<String>,
         options: DropViewOptions,
     },
+    RenameView {
+        view: Vec<String>,
+        destination: Vec<String>,
+        if_exists: bool,
+    },
     CreateTemporaryView {
         view: String,
         is_global: bool,
@@ -274,6 +284,7 @@ impl CatalogCommand {
             CatalogCommand::GetDatabase { .. } => "GetDatabase",
             CatalogCommand::ListDatabases { .. } => "ListDatabases",
             CatalogCommand::DropDatabase { .. } => "DropDatabase",
+            CatalogCommand::AlterDatabase { .. } => "AlterDatabase",
             CatalogCommand::CreateTable { .. } => "CreateTable",
             CatalogCommand::CloneTable { .. } => "CloneTable",
             CatalogCommand::ConvertToDelta { .. } => "ConvertToDelta",
@@ -297,6 +308,7 @@ impl CatalogCommand {
             CatalogCommand::DropFunction { .. } => "DropFunction",
             CatalogCommand::DropTemporaryView { .. } => "DropTemporaryView",
             CatalogCommand::DropView { .. } => "DropView",
+            CatalogCommand::RenameView { .. } => "RenameView",
             CatalogCommand::CreateTemporaryView { .. } => "CreateTemporaryView",
             CatalogCommand::CreateView { .. } => "CreateView",
             CatalogCommand::DescribeTable { .. } => "DescribeTable",
@@ -360,12 +372,14 @@ impl CatalogCommand {
             | CatalogCommand::CreateTemporaryView { .. }
             | CatalogCommand::CreateView { .. }
             | CatalogCommand::DropDatabase { .. }
+            | CatalogCommand::AlterDatabase { .. }
             | CatalogCommand::DropTable { .. }
             | CatalogCommand::AlterTable { .. }
             | CatalogCommand::RenameTable { .. }
             | CatalogCommand::DropFunction { .. }
             | CatalogCommand::DropTemporaryView { .. }
             | CatalogCommand::DropView { .. }
+            | CatalogCommand::RenameView { .. }
             | CatalogCommand::TruncateTable { .. } => display.bools().schema()?,
         };
         Ok(schema)
@@ -492,6 +506,10 @@ impl CatalogCommand {
                 } else {
                     provider.drop_database(&ns, options).await?;
                 }
+                display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::AlterDatabase { database, options } => {
+                manager.alter_database(&database, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateTable { table, options } => {
@@ -1574,6 +1592,18 @@ impl CatalogCommand {
             }
             CatalogCommand::DropView { view, options } => {
                 manager.drop_maybe_temporary_view(&view, options).await?;
+                display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::RenameView {
+                view,
+                destination,
+                if_exists,
+            } => {
+                match manager.rename_view(&view, &destination).await {
+                    Ok(()) => {}
+                    Err(CatalogError::NotFound(CatalogObject::View, _)) if if_exists => {}
+                    Err(e) => return Err(e),
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateTemporaryView {

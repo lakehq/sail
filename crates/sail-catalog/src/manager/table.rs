@@ -20,6 +20,7 @@ use crate::manager::CatalogManager;
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateTableMetadataRequirement, CreateTableOptions,
     DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
+    UnregisteredIcebergTable,
 };
 use crate::utils::match_pattern;
 
@@ -135,8 +136,33 @@ impl CatalogManager {
         ResolvedCatalogTableReference,
         ResolvedCatalogTableReference,
     )> {
+        self.resolve_rename_object_target(table, destination, "table")
+    }
+
+    pub(crate) fn resolve_rename_view_target(
+        &self,
+        view: &[String],
+        destination: &[String],
+    ) -> CatalogResult<(
+        Arc<dyn CatalogProvider>,
+        ResolvedCatalogTableReference,
+        ResolvedCatalogTableReference,
+    )> {
+        self.resolve_rename_object_target(view, destination, "view")
+    }
+
+    fn resolve_rename_object_target(
+        &self,
+        object: &[String],
+        destination: &[String],
+        kind: &str,
+    ) -> CatalogResult<(
+        Arc<dyn CatalogProvider>,
+        ResolvedCatalogTableReference,
+        ResolvedCatalogTableReference,
+    )> {
         let state = self.state()?;
-        let (catalog, database, name) = state.resolve_object_reference(table)?;
+        let (catalog, database, name) = state.resolve_object_reference(object)?;
         let provider = state.get_catalog(&catalog)?;
         let (target_catalog, target_provider, target_database, target_name) = match destination {
             [] => {
@@ -169,9 +195,9 @@ impl CatalogManager {
             ),
         };
         if provider.get_name() != target_provider.get_name() {
-            return Err(CatalogError::NotSupported(
-                "Cannot rename a table across catalogs".into(),
-            ));
+            return Err(CatalogError::NotSupported(format!(
+                "Cannot rename a {kind} across catalogs"
+            )));
         }
         let source = ResolvedCatalogTableReference {
             catalog,
@@ -242,6 +268,14 @@ impl CatalogManager {
         provider
             .register_iceberg_table(&database, &table, metadata_file)
             .await
+    }
+
+    pub async fn unregister_iceberg_table(
+        &self,
+        table: &[String],
+    ) -> CatalogResult<UnregisteredIcebergTable> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider.unregister_iceberg_table(&database, &table).await
     }
 
     pub async fn register_staged_delta_table<T: AsRef<str>>(

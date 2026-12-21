@@ -9,10 +9,11 @@ use dashmap::{DashMap, Entry};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::StagedTableReplacement;
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
-    CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions, CreateViewColumnOptions,
-    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
-    StageTableOptions, plain_lakehouse_create_table_metadata_requirement,
+    AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
+    CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
+    CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
+    DropViewOptions, Namespace, StageTableOptions,
+    plain_lakehouse_create_table_metadata_requirement,
 };
 use sail_catalog::utils::{
     normalize_remote_table_location, quote_namespace_if_needed, resolve_local_table_dir,
@@ -760,6 +761,126 @@ impl CatalogProvider for MemoryCatalogProvider {
         }
     }
 
+    async fn alter_database(
+        &self,
+        database: &Namespace,
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        let _access = self.namespace_gate(database).write_owned().await;
+        let mut db = self.databases.get_mut(database).ok_or_else(|| {
+            CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
+        })?;
+        let mut updated = db.status.clone();
+        match options {
+            AlterDatabaseOptions::SetProperties { properties } => {
+                for (key, value) in properties {
+                    let is_comment = key.eq_ignore_ascii_case("comment");
+                    let is_location = key.eq_ignore_ascii_case("location");
+                    if is_comment {
+                        updated.comment = Some(value.clone());
+                    } else if is_location {
+                        updated.location = Some(value.clone());
+                    }
+                    let mut replaced = false;
+                    updated.properties.retain_mut(|(k, existing)| {
+                        let matches = if is_comment {
+                            k.eq_ignore_ascii_case("comment")
+                        } else if is_location {
+                            k.eq_ignore_ascii_case("location")
+                        } else {
+                            *k == key
+                        };
+                        if matches {
+                            if !replaced {
+                                *k = key.clone();
+                                *existing = value.clone();
+                                replaced = true;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
+                        }
+                    });
+                    if !replaced {
+                        updated.properties.push((key, value));
+                    }
+                }
+            }
+            AlterDatabaseOptions::UnsetProperties { keys, if_exists } => {
+                let mut seen = HashSet::new();
+                let dedup_keys: Vec<String> = keys
+                    .into_iter()
+                    .filter(|key| {
+                        let canonical = if key.eq_ignore_ascii_case("comment") {
+                            "comment".to_string()
+                        } else if key.eq_ignore_ascii_case("location") {
+                            "location".to_string()
+                        } else {
+                            key.clone()
+                        };
+                        seen.insert(canonical)
+                    })
+                    .collect();
+                let mut missing = Vec::new();
+                for key in dedup_keys {
+                    let mut found = false;
+                    let is_comment = key.eq_ignore_ascii_case("comment");
+                    let is_location = key.eq_ignore_ascii_case("location");
+                    if is_comment && updated.comment.take().is_some() {
+                        found = true;
+                    }
+                    if is_location && updated.location.take().is_some() {
+                        found = true;
+                    }
+                    let before = updated.properties.len();
+                    updated.properties.retain(|(k, _)| {
+                        if is_comment {
+                            !k.eq_ignore_ascii_case("comment")
+                        } else if is_location {
+                            !k.eq_ignore_ascii_case("location")
+                        } else {
+                            *k != key
+                        }
+                    });
+                    if updated.properties.len() != before {
+                        found = true;
+                    }
+                    if !found {
+                        missing.push(key);
+                    }
+                }
+                if !if_exists && !missing.is_empty() {
+                    return Err(CatalogError::InvalidArgument(format!(
+                        "Database {} does not have properties: {}",
+                        quote_namespace_if_needed(database),
+                        missing.join(", ")
+                    )));
+                }
+            }
+            AlterDatabaseOptions::SetLocation { location } => {
+                updated.location = Some(location.clone());
+                let mut replaced = false;
+                updated.properties.retain_mut(|(k, existing)| {
+                    if k.eq_ignore_ascii_case("location") {
+                        if !replaced {
+                            *existing = location.clone();
+                            replaced = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+        db.status = updated;
+        Ok(())
+    }
+
     async fn create_table(
         &self,
         database: &Namespace,
@@ -1337,15 +1458,62 @@ impl CatalogProvider for MemoryCatalogProvider {
             }
         }
     }
+
+    async fn rename_view(
+        &self,
+        database: &Namespace,
+        view: &str,
+        destination_database: &Namespace,
+        destination_view: &str,
+    ) -> CatalogResult<()> {
+        let _namespace = self.namespace_gate(database).read_owned().await;
+        let _access = Self::ordered_table_access(vec![
+            (view.to_string(), self.table_gate(database, view)),
+            (
+                destination_view.to_string(),
+                self.table_gate(database, destination_view),
+            ),
+        ])
+        .await;
+        if database != destination_database {
+            return Err(CatalogError::NotSupported(
+                "Memory catalog cannot rename views across databases".into(),
+            ));
+        }
+        let mut db = self.databases.get_mut(database).ok_or_else(|| {
+            CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
+        })?;
+        db.check_known(view)?;
+        db.check_known(destination_view)?;
+        if !db.views.contains_key(view) {
+            return Err(CatalogError::NotFound(CatalogObject::View, view.into()));
+        }
+        if db.tables.contains_key(destination_view) || db.views.contains_key(destination_view) {
+            return Err(CatalogError::AlreadyExists(
+                CatalogObject::View,
+                destination_view.into(),
+            ));
+        }
+        let mut status = db
+            .views
+            .remove(view)
+            .ok_or_else(|| CatalogError::NotFound(CatalogObject::View, view.into()))?;
+        status.name = destination_view.into();
+        db.views.insert(destination_view.into(), status);
+        db.changed(view);
+        db.changed(destination_view);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use sail_catalog::error::CatalogError;
     use sail_catalog::provider::{
-        CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions, CreateTableMode,
-        CreateTableOptions, DropTableOptions, Namespace,
+        AlterDatabaseOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
+        CreateTableMode, CreateTableOptions, DropTableOptions, Namespace,
     };
 
     use super::MemoryCatalogProvider;
@@ -1589,6 +1757,174 @@ mod tests {
         drop(remote_res);
 
         let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alter_database_unset_properties_is_atomic_and_deduplicates_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let provider = MemoryCatalogProvider::new(
+            "mem".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        );
+        let db = Namespace::try_from(vec!["db_atomic".to_string()])?;
+        provider
+            .create_database(
+                &db,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                },
+            )
+            .await?;
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![
+                        ("keep".to_string(), "v1".to_string()),
+                        ("other".to_string(), "v2".to_string()),
+                    ],
+                },
+            )
+            .await?;
+
+        // Failed partial UnsetProperties must leave existing keys intact.
+        let result = provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::UnsetProperties {
+                    keys: vec!["keep".to_string(), "missing".to_string()],
+                    if_exists: false,
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(CatalogError::InvalidArgument(ref msg)) if msg.contains("missing")),
+            "{result:?}"
+        );
+        let status = provider.get_database(&db).await?;
+        assert_eq!(
+            status.properties,
+            vec![
+                ("keep".to_string(), "v1".to_string()),
+                ("other".to_string(), "v2".to_string()),
+            ]
+        );
+
+        // Duplicate keys in UnsetProperties must succeed without self-missing error.
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::UnsetProperties {
+                    keys: vec!["keep".to_string(), "keep".to_string()],
+                    if_exists: false,
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db).await?;
+        assert_eq!(
+            status.properties,
+            vec![("other".to_string(), "v2".to_string())]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alter_database_keeps_location_and_comment_consistent_with_properties()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let provider = MemoryCatalogProvider::new(
+            "mem".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        );
+        let db = Namespace::try_from(vec!["db_meta".to_string()])?;
+        provider
+            .create_database(
+                &db,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                },
+            )
+            .await?;
+
+        // SetProperties('location') -> SetLocation must keep location and properties consistent.
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![("location".to_string(), "s3://bucket/old".to_string())],
+                },
+            )
+            .await?;
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::SetLocation {
+                    location: "s3://bucket/new".to_string(),
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db).await?;
+        assert_eq!(status.location.as_deref(), Some("s3://bucket/new"));
+        assert_eq!(
+            status.properties,
+            vec![("location".to_string(), "s3://bucket/new".to_string())]
+        );
+
+        // SetProperties('COMMENT') -> COMMENT ON DATABASE ... IS NULL clears both field and property.
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![("COMMENT".to_string(), "upper".to_string())],
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db).await?;
+        assert_eq!(status.comment.as_deref(), Some("upper"));
+
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::UnsetProperties {
+                    keys: vec!["comment".to_string()],
+                    if_exists: true,
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db).await?;
+        assert_eq!(status.comment, None);
+        assert!(
+            !status
+                .properties
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("comment")),
+            "expected COMMENT property to be cleared, got {:?}",
+            status.properties
+        );
+
+        // Case-variant duplicate unset on location clears both without self-missing error.
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::UnsetProperties {
+                    keys: vec!["LOCATION".to_string(), "location".to_string()],
+                    if_exists: false,
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db).await?;
+        assert_eq!(status.location, None);
+        assert!(status.properties.is_empty());
+
         Ok(())
     }
 }

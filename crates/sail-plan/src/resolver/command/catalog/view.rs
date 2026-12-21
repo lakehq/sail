@@ -172,6 +172,25 @@ impl PlanResolver<'_> {
         self.resolve_catalog_command(command)
     }
 
+    pub(in super::super) fn resolve_catalog_alter_view(
+        &self,
+        view: spec::ObjectName,
+        if_exists: bool,
+        operation: spec::AlterViewOperation,
+    ) -> PlanResult<LogicalPlan> {
+        match operation {
+            spec::AlterViewOperation::RenameView { name } => {
+                let command = CatalogCommand::RenameView {
+                    view: view.into(),
+                    destination: name.into(),
+                    if_exists,
+                };
+                self.resolve_catalog_command(command)
+            }
+            spec::AlterViewOperation::Unknown => Err(PlanError::todo("CommandNode::AlterView")),
+        }
+    }
+
     pub(in super::super) async fn resolve_catalog_drop_view(
         &self,
         view: spec::ObjectName,

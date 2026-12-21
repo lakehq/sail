@@ -29,6 +29,14 @@ pub struct DropDatabaseOptions {
     pub cascade: bool,
 }
 
+/// Options for altering a database (namespace) in a catalog.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub enum AlterDatabaseOptions {
+    SetProperties { properties: Vec<(String, String)> },
+    UnsetProperties { keys: Vec<String>, if_exists: bool },
+    SetLocation { location: String },
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CreateTableOptions {
     pub columns: Vec<CreateTableColumnOptions>,

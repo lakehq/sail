@@ -281,4 +281,27 @@ impl CatalogManager {
         let (provider, database, view) = self.resolve_object(view)?;
         provider.get_view(&database, &view).await
     }
+
+    pub async fn rename_view(&self, view: &[String], destination: &[String]) -> CatalogResult<()> {
+        let (provider, source, target) = self.resolve_rename_view_target(view, destination)?;
+        provider
+            .rename_view(
+                source.database(),
+                source.table(),
+                target.database(),
+                target.table(),
+            )
+            .await
+    }
+
+    pub async fn register_iceberg_view(
+        &self,
+        view: &[String],
+        metadata_file: &str,
+    ) -> CatalogResult<TableStatus> {
+        let (provider, database, view) = self.resolve_object(view)?;
+        provider
+            .register_iceberg_view(&database, &view, metadata_file)
+            .await
+    }
 }

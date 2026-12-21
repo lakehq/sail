@@ -515,6 +515,50 @@ def test_drop_view(iceberg_rest_catalog: _native._catalog._iceberg.IcebergRestCa
     iceberg_rest_catalog.drop_view(namespace, "view1", if_exists=True)
 
 
+def test_update_namespace_properties(
+    iceberg_rest_catalog: _native._catalog._iceberg.IcebergRestCatalogProvider,
+) -> None:
+    namespace = _namespace("update_ns_props")
+    _create_database(iceberg_rest_catalog, namespace)
+
+    iceberg_rest_catalog.set_database_properties(namespace, [("owner", "alice"), ("env", "dev")])
+    props = _properties(iceberg_rest_catalog.get_database(namespace))
+    assert props["owner"] == "alice"
+    assert props["env"] == "dev"
+
+    iceberg_rest_catalog.set_database_location(namespace, "s3://bucket/custom_ns")
+    fetched = iceberg_rest_catalog.get_database(namespace)
+    assert fetched.location == "s3://bucket/custom_ns"
+
+    iceberg_rest_catalog.unset_database_properties(namespace, ["env"])
+    props = _properties(iceberg_rest_catalog.get_database(namespace))
+    assert "env" not in props
+    assert props["owner"] == "alice"
+
+    with pytest.raises(ValueError, match="missing_prop"):
+        iceberg_rest_catalog.unset_database_properties(namespace, ["missing_prop"])
+    iceberg_rest_catalog.unset_database_properties(namespace, ["missing_prop"], if_exists=True)
+
+
+def test_rename_view(iceberg_rest_catalog: _native._catalog._iceberg.IcebergRestCatalogProvider) -> None:
+    from pysail import _native
+
+    src_ns = _namespace("rename_view_src")
+    dst_ns = _namespace("rename_view_dst")
+    _create_database(iceberg_rest_catalog, src_ns)
+    _create_database(iceberg_rest_catalog, dst_ns)
+
+    iceberg_rest_catalog.create_view(src_ns, "v1", _ID_COLUMN, "SELECT 1 AS id")
+    iceberg_rest_catalog.rename_view(src_ns, "v1", dst_ns, "v2")
+
+    with pytest.raises(_native._catalog.ViewNotFoundError):  # noqa: SLF001
+        iceberg_rest_catalog.get_view(src_ns, "v1")
+    renamed = iceberg_rest_catalog.get_view(dst_ns, "v2")
+    assert renamed.name == "v2"
+    assert renamed.database == dst_ns
+    assert renamed.view_definition == "SELECT 1 AS id"
+
+
 def _assert_partition_transform(
     catalog: _native._catalog._iceberg.IcebergRestCatalogProvider,
     test_name: str,
