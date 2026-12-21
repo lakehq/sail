@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use datafusion::common::NullEquality;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::{DataFusionError, Result};
@@ -15,7 +16,8 @@ use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::joins::utils::JoinFilter;
+use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion_physical_expr::intervals::utils::check_support;
@@ -154,6 +156,52 @@ impl ContinuousInterval {
 }
 
 /// Builder for constructing query graph from ExecutionPlan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EquiJoinKind {
+    #[default]
+    Hash,
+    SortMerge,
+}
+
+struct EquiJoinView<'a> {
+    kind: EquiJoinKind,
+    left: &'a Arc<dyn ExecutionPlan>,
+    right: &'a Arc<dyn ExecutionPlan>,
+    on: &'a [(PhysicalExprRef, PhysicalExprRef)],
+    filter: Option<&'a JoinFilter>,
+    join_type: JoinType,
+    null_equality: NullEquality,
+    projection: Option<&'a [usize]>,
+}
+
+impl<'a> EquiJoinView<'a> {
+    fn from_plan(plan: &'a dyn ExecutionPlan) -> Option<Self> {
+        if let Some(j) = plan.downcast_ref::<HashJoinExec>() {
+            return Some(Self {
+                kind: EquiJoinKind::Hash,
+                left: j.left(),
+                right: j.right(),
+                on: j.on(),
+                filter: j.filter(),
+                join_type: *j.join_type(),
+                null_equality: j.null_equality(),
+                projection: j.projection.as_deref(),
+            });
+        }
+        let j = plan.downcast_ref::<SortMergeJoinExec>()?;
+        Some(Self {
+            kind: EquiJoinKind::SortMerge,
+            left: j.left(),
+            right: j.right(),
+            on: j.on(),
+            filter: j.filter().as_ref(),
+            join_type: j.join_type(),
+            null_equality: j.null_equality(),
+            projection: j.projection.as_deref(),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct GraphBuilder {
     /// The query graph being built.
@@ -168,6 +216,8 @@ pub struct GraphBuilder {
     /// Shared by the copies of the builder that walk the plans of shared CTEs, and by the
     /// builders of one run of the rule, so that each such plan is walked once.
     inlined_walks: InlinedWalks,
+    saw_hash_join: bool,
+    saw_sort_merge_join: bool,
 }
 
 impl GraphBuilder {
@@ -178,6 +228,19 @@ impl GraphBuilder {
             expr_to_stable_id: HashMap::new(),
             options,
             inlined_walks: Rc::default(),
+            saw_hash_join: false,
+            saw_sort_merge_join: false,
+        }
+    }
+
+    /// Chooses the equi-join operator to reconstruct for this region:
+    /// preserves `SortMergeJoinExec` for pure-SMJ regions or when the region contains SMJ
+    /// and config prefers SMJ, while never converting pure-HashJoin regions into SMJ.
+    pub fn region_join_kind(&self, config_prefers_smj: bool) -> EquiJoinKind {
+        if self.saw_sort_merge_join && (config_prefers_smj || !self.saw_hash_join) {
+            EquiJoinKind::SortMerge
+        } else {
+            EquiJoinKind::Hash
         }
     }
 
@@ -220,22 +283,22 @@ impl GraphBuilder {
     fn visit_plan(&mut self, plan: Arc<dyn ExecutionPlan>) -> Result<ColumnMap> {
         trace!("Visiting plan: {}", plan.name());
 
-        // TODO: Extend to support `SortMergeJoinExec`.
-        if let Some(join_plan) = plan.downcast_ref::<HashJoinExec>() {
-            if join_plan.join_type() == &JoinType::Inner {
-                trace!(
-                    "Visiting hash join ({:?}): {}",
-                    join_plan.join_type(),
-                    join_plan.name()
-                );
-                return self.visit_hash_join(join_plan);
+        if let Some(join) = EquiJoinView::from_plan(plan.as_ref()) {
+            if join.join_type == JoinType::Inner {
+                trace!("Visiting {:?} join: {}", join.kind, plan.name());
+                match join.kind {
+                    EquiJoinKind::Hash => self.saw_hash_join = true,
+                    EquiJoinKind::SortMerge => self.saw_sort_merge_join = true,
+                }
+                return self.visit_equi_join(&join);
             }
             // Non-inner joins preserve null/row semantics through input orientation, so keep
             // them as reorder boundaries until their reorder correctness is revalidated.
             trace!(
-                "Skipping non-inner join ({:?}): {}",
-                join_plan.join_type(),
-                join_plan.name()
+                "Skipping non-inner {:?} join ({:?}): {}",
+                join.kind,
+                join.join_type,
+                plan.name()
             );
         }
 
@@ -312,11 +375,25 @@ impl GraphBuilder {
         self.create_relation_node(plan)
     }
 
+    #[cfg(test)]
     fn visit_hash_join(&mut self, join_plan: &HashJoinExec) -> Result<ColumnMap> {
+        self.visit_equi_join(&EquiJoinView {
+            kind: EquiJoinKind::Hash,
+            left: join_plan.left(),
+            right: join_plan.right(),
+            on: join_plan.on(),
+            filter: join_plan.filter(),
+            join_type: *join_plan.join_type(),
+            null_equality: join_plan.null_equality(),
+            projection: join_plan.projection.as_deref(),
+        })
+    }
+
+    fn visit_equi_join(&mut self, join: &EquiJoinView<'_>) -> Result<ColumnMap> {
         // Recursively build the graph from both children.
         // This continues building the join chain or hits a boundary to create a RelationNode.
-        let left_map = self.visit_plan(join_plan.left().clone())?;
-        let right_map = self.visit_plan(join_plan.right().clone())?;
+        let left_map = self.visit_plan(Arc::clone(join.left))?;
+        let right_map = self.visit_plan(Arc::clone(join.right))?;
 
         // Build join predicates and add edges.
         //
@@ -325,11 +402,12 @@ impl GraphBuilder {
         // split AND-conjuncts by their base-relation dependencies and create one edge per group.
 
         // Collect conjunct predicates originating from join `on` conditions.
-        // These are equi-join predicates by construction (HashJoin keys), and we require that
-        // each side resolves to a single base StableColumn so we can reconstruct HashJoinExec.
+        // These are equi-join predicates by construction (HashJoin / SortMergeJoin keys), and
+        // we require that each side resolves to a single base StableColumn so we can reconstruct
+        // an equi-join.
         let mut conjuncts: Vec<PhysicalExprWithEquiPairs> = Vec::new();
 
-        for (left_on, right_on) in join_plan.on() {
+        for (left_on, right_on) in join.on {
             let left_stable_col = self
                 .resolve_to_single_stable_col(left_on, &left_map)?
                 .ok_or_else(|| {
@@ -355,14 +433,9 @@ impl GraphBuilder {
         }
 
         // Collect conjunct predicates from join filter (non-equi predicates / residuals).
-        if let Some(join_filter) = join_plan.filter() {
+        if let Some(join_filter) = join.filter {
             // Rewrite join filter to stable column names.
-            let extra = self.rewrite_join_filter_to_stable(
-                join_plan,
-                join_filter.expression(),
-                &left_map,
-                &right_map,
-            )?;
+            let extra = self.rewrite_join_filter_to_stable(join_filter, &left_map, &right_map)?;
 
             for c in Self::decompose_conjuncts(&extra) {
                 conjuncts.push((c, vec![]));
@@ -378,7 +451,7 @@ impl GraphBuilder {
         let left_relations = self.relations_in_map(&left_map)?;
         let right_relations = self.relations_in_map(&right_map)?;
 
-        if join_plan.join_type() == &JoinType::Inner {
+        if join.join_type == JoinType::Inner {
             for (pred, pairs) in conjuncts {
                 let deps = self.relations_for_expr(&pred, &left_map, &right_map)?;
 
@@ -414,7 +487,7 @@ impl GraphBuilder {
             if conjuncts.is_empty() {
                 return Err(DataFusionError::Internal(format!(
                     "JoinReorder: {:?} join without predicates is not supported",
-                    join_plan.join_type()
+                    join.join_type
                 )));
             }
             grouped.insert((left_relations, right_relations), conjuncts);
@@ -426,24 +499,23 @@ impl GraphBuilder {
                 left_endpoint,
                 right_endpoint,
                 filter,
-                *join_plan.join_type(),
+                join.join_type,
                 equi_pairs,
             );
-            edge.null_equality = join_plan.null_equality();
+            edge.null_equality = join.null_equality;
             self.graph.add_edge(edge)?;
         }
 
         // Build and return the output ColumnMap for current Join node.
-        let mut output_map =
-            Self::join_output_map_for_type(&left_map, &right_map, *join_plan.join_type())?;
-        // A projection may be embedded into HashJoinExec; apply it so ColumnMap matches
-        // the actual join output schema (reorder/drop columns).
-        if let Some(projection) = join_plan.projection.as_ref() {
+        let mut output_map = Self::join_output_map_for_type(&left_map, &right_map, join.join_type)?;
+        // A projection may be embedded into an equi-join (HashJoinExec / SortMergeJoinExec);
+        // apply it so ColumnMap matches the actual join output schema (reorder/drop columns).
+        if let Some(projection) = join.projection {
             let mut projected: ColumnMap = Vec::with_capacity(projection.len());
             for &idx in projection.iter() {
                 projected.push(output_map.get(idx).cloned().ok_or_else(|| {
                     DataFusionError::Internal(format!(
-                        "HashJoinExec projection index {} out of bounds (len {})",
+                        "equi-join projection index {} out of bounds (len {})",
                         idx,
                         output_map.len()
                     ))
@@ -649,28 +721,18 @@ impl GraphBuilder {
         Ok((filter, equi_pairs))
     }
 
-    /// Rewrite a HashJoin's JoinFilter expression so that any Column references are
+    /// Rewrite a join's JoinFilter expression so that any Column references are
     /// converted to stable names based on base relations: "R{relation_id}.C{column_index}".
     /// This avoids depending on transient projection aliases like "#37" and local indices.
     fn rewrite_join_filter_to_stable(
         &self,
-        join_plan: &HashJoinExec,
-        expr: &Arc<dyn PhysicalExpr>,
+        filter: &JoinFilter,
         left_map: &ColumnMap,
         right_map: &ColumnMap,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        if join_plan.filter().is_none() {
-            return Ok(Arc::clone(expr));
-        }
-
-        let filter = join_plan.filter().ok_or_else(|| {
-            DataFusionError::Internal(
-                "Filter should exist when join_plan.filter() is not None".to_string(),
-            )
-        })?;
         let indices = filter.column_indices();
 
-        let expr_arc = Arc::clone(expr);
+        let expr_arc = Arc::clone(filter.expression());
         let transformed = expr_arc.transform(|node| {
             if let Some(col) = node.downcast_ref::<Column>() {
                 let i = col.index();
@@ -2942,75 +3004,113 @@ mod tests {
     }
 
     #[test]
-    fn test_visit_sort_merge_join_is_treated_as_boundary_leaf() -> Result<()> {
-        use datafusion::common::NullEquality;
-        use datafusion::physical_expr::expressions::Column;
-        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    fn test_visit_equi_join_parity_between_hash_and_sort_merge() -> Result<()> {
+        use datafusion::common::{JoinSide, NullEquality};
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column};
+        use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
         use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode, SortMergeJoinExec};
 
-        // Two base relations joined by a SortMergeJoinExec. JoinReorder must treat
-        // SortMergeJoinExec as an opaque boundary leaf (no descent), regardless of how its
-        // join type is set. Wrap it under a HashJoinExec so we get one reorderable join
-        // node plus the SMJ sub-tree as a single relation node.
-        let smj_left_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let smj_right_schema =
-            Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let smj_left = Arc::new(EmptyExec::new(smj_left_schema.clone()));
-        let smj_right = Arc::new(EmptyExec::new(smj_right_schema.clone()));
-
-        let smj_on = vec![(
-            Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>,
-            Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>,
-        )];
-        let sort_options = vec![datafusion::arrow::compute::SortOptions::default()];
-        let smj = Arc::new(SortMergeJoinExec::try_new(
-            smj_left,
-            smj_right,
-            smj_on,
-            None,
-            JoinType::Inner,
-            sort_options,
-            NullEquality::NullEqualsNothing,
-        )?) as Arc<dyn ExecutionPlan>;
-
-        // Outer HashJoinExec joining the SMJ output to a third base relation.
-        let outer_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let outer_right = Arc::new(EmptyExec::new(outer_schema.clone()));
-
-        let outer_on = vec![(
-            Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>,
-            Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>,
-        )];
-        let outer = Arc::new(HashJoinExec::try_new(
-            smj,
-            outer_right,
-            outer_on,
-            None,
-            &JoinType::Inner,
-            None,
-            PartitionMode::Auto,
-            NullEquality::NullEqualsNothing,
-            false,
-        )?) as Arc<dyn ExecutionPlan>;
-
-        let mut builder = GraphBuilder::default();
-        let result = builder.build(outer)?;
-        let (graph, _) = result.ok_or_else(|| {
-            DataFusionError::Internal(
-                "expected reorderable region rooted at outer hash join".to_string(),
+        let make_leaf = |val_col: &str| {
+            Arc::new(EmptyExec::new(Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, true),
+                Field::new(val_col, DataType::Int32, false),
+            ])))) as Arc<dyn ExecutionPlan>
+        };
+        let make_filter = || {
+            JoinFilter::new(
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new("v1", 0)),
+                    Operator::Gt,
+                    Arc::new(Column::new("v2", 1)),
+                )),
+                vec![
+                    ColumnIndex {
+                        index: 1,
+                        side: JoinSide::Left,
+                    },
+                    ColumnIndex {
+                        index: 1,
+                        side: JoinSide::Right,
+                    },
+                ],
+                Arc::new(Schema::new(vec![
+                    Field::new("v1", DataType::Int32, false),
+                    Field::new("v2", DataType::Int32, false),
+                ])),
             )
-        })?;
+        };
+        let id_on = || {
+            vec![(
+                Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>,
+                Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>,
+            )]
+        };
 
-        // Two relations: the SMJ sub-tree as one leaf, and the third table as another.
-        assert_eq!(
-            graph.relation_count(),
-            2,
-            "SortMergeJoinExec sub-tree must collapse into a single boundary leaf"
-        );
-        assert_eq!(graph.edges.len(), 1);
+        for kind in [EquiJoinKind::Hash, EquiJoinKind::SortMerge] {
+            for (join_type, expected_rels, expected_edges) in
+                [(JoinType::Inner, 3usize, 2usize), (JoinType::Left, 2, 1)]
+            {
+                let inner: Arc<dyn ExecutionPlan> = match kind {
+                    EquiJoinKind::Hash => Arc::new(HashJoinExec::try_new(
+                        make_leaf("v1"),
+                        make_leaf("v2"),
+                        id_on(),
+                        Some(make_filter()),
+                        &join_type,
+                        None,
+                        PartitionMode::Auto,
+                        NullEquality::NullEqualsNull,
+                        false,
+                    )?),
+                    EquiJoinKind::SortMerge => Arc::new(SortMergeJoinExec::try_new(
+                        make_leaf("v1"),
+                        make_leaf("v2"),
+                        id_on(),
+                        Some(make_filter()),
+                        join_type,
+                        vec![datafusion::arrow::compute::SortOptions::default()],
+                        NullEquality::NullEqualsNull,
+                    )?),
+                };
+                let outer = Arc::new(HashJoinExec::try_new(
+                    inner,
+                    make_leaf("v3"),
+                    id_on(),
+                    None,
+                    &JoinType::Inner,
+                    None,
+                    PartitionMode::Auto,
+                    NullEquality::NullEqualsNothing,
+                    false,
+                )?) as Arc<dyn ExecutionPlan>;
 
-        // Silence unused-import warning from LexOrdering/PhysicalSortExpr in newer datafusion
-        let _ = std::marker::PhantomData::<(LexOrdering, PhysicalSortExpr)>;
+                let mut builder = GraphBuilder::default();
+                let (graph, _) = builder.build(outer)?.ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "expected reorderable region for {kind:?} {join_type:?}"
+                    ))
+                })?;
+                assert_eq!(
+                    graph.relation_count(),
+                    expected_rels,
+                    "{kind:?} {join_type:?}"
+                );
+                assert_eq!(graph.edges.len(), expected_edges, "{kind:?} {join_type:?}");
+                if join_type == JoinType::Inner {
+                    let child_edge = graph
+                        .edges
+                        .iter()
+                        .find(|e| e.null_equality == NullEquality::NullEqualsNull)
+                        .ok_or_else(|| {
+                            DataFusionError::Internal(
+                                "expected inner join edge with NullEqualsNull".to_string(),
+                            )
+                        })?;
+                    assert_eq!(child_edge.equi_pairs.len(), 1);
+                    assert!(child_edge.filter.to_string().contains('>'));
+                }
+            }
+        }
         Ok(())
     }
 
