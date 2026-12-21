@@ -1076,6 +1076,17 @@ impl CatalogProvider for UnityCatalogProvider {
         }
     }
 
+    async fn rename_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        destination_database: &Namespace,
+        destination_table: &str,
+    ) -> CatalogResult<()> {
+        self.rename_delta_table_impl(database, table, destination_database, destination_table)
+            .await
+    }
+
     async fn alter_table(
         &self,
         _database: &Namespace,

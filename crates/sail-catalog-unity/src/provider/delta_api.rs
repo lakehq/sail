@@ -10,17 +10,17 @@ use std::time::Duration;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::LakehouseResolvedTable;
 use sail_catalog::openapi::ApiError;
-use sail_catalog::provider::Namespace;
+use sail_catalog::provider::{CatalogProvider, Namespace};
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaCatalogState, DeltaMetadataInfo, DeltaProtocolInfo,
 };
-use sail_common_datafusion::catalog::same_storage_location;
+use sail_common_datafusion::catalog::{TableKind, same_storage_location};
 use sail_common_datafusion::utils::retry::parse_retry_after;
 use tokio::sync::OnceCell;
 
 use super::commit::delta_ratified_commits_from_load_table;
-use super::{UnityCatalogProvider, request_error};
+use super::{UnityCatalogProvider, ensure_table_access, legacy_error_code, request_error};
 use crate::legacy_commit::DeltaStructSchema;
 use crate::{delta_gen, r#gen};
 
@@ -162,6 +162,65 @@ fn is_recognized_config_delta_error(error: &ApiError<delta_gen::GetConfigError>)
         | delta_gen::GetConfigError::NotFound(r)
         | delta_gen::GetConfigError::InternalServerError(r)
         | delta_gen::GetConfigError::ServiceUnavailable(r) => r,
+    };
+    !matches!(
+        delta_response.error.r#type.as_ref(),
+        delta_gen::DeltaErrorType::Unknown(s) if s.trim().is_empty()
+    )
+}
+
+fn is_endpoint_not_found_type(error_type: Option<&str>) -> bool {
+    error_type.is_some_and(|t| t.trim().eq_ignore_ascii_case("ENDPOINT_NOT_FOUND"))
+}
+
+fn is_delta_rename_endpoint_unavailable(error: &ApiError<delta_gen::RenameTableError>) -> bool {
+    match error.status() {
+        Some(reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED) => {
+            true
+        }
+        Some(reqwest::StatusCode::NOT_FOUND) => {
+            let code = legacy_error_code(error);
+            is_endpoint_not_found_type(code.as_deref())
+                || (!rename_table_recognized_delta_error(error) && code.is_none())
+        }
+        _ => false,
+    }
+}
+
+fn is_patch_rename_endpoint_unavailable<E>(error: &ApiError<E>) -> bool {
+    match error.status() {
+        Some(reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED) => {
+            true
+        }
+        Some(reqwest::StatusCode::NOT_FOUND) => {
+            let code = legacy_error_code(error);
+            is_endpoint_not_found_type(code.as_deref()) || code.is_none()
+        }
+        _ => false,
+    }
+}
+
+fn is_patch_already_exists_error<E>(error: &ApiError<E>) -> bool {
+    let allow_generic_code = match error.status() {
+        Some(reqwest::StatusCode::CONFLICT) => true,
+        Some(reqwest::StatusCode::BAD_REQUEST) => false,
+        _ => return false,
+    };
+    legacy_error_code(error)
+        .as_deref()
+        .is_some_and(|t| is_delta_already_exists_type(t, allow_generic_code))
+}
+
+fn rename_table_recognized_delta_error(error: &ApiError<delta_gen::RenameTableError>) -> bool {
+    let ApiError::Response(response) = error else {
+        return false;
+    };
+    let delta_response = match &response.inner {
+        delta_gen::RenameTableError::BadRequest(r)
+        | delta_gen::RenameTableError::Unauthorized(r)
+        | delta_gen::RenameTableError::Forbidden(r)
+        | delta_gen::RenameTableError::NotFound(r)
+        | delta_gen::RenameTableError::Conflict(r) => r,
     };
     !matches!(
         delta_response.error.r#type.as_ref(),
@@ -717,6 +776,325 @@ impl UnityCatalogProvider {
             )),
         }
     }
+
+    /// Renames a Delta table within the same Unity Catalog catalog and schema.
+    ///
+    /// Uses the Delta REST API (`POST /delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/rename`)
+    /// when available, falling back to `PATCH /tables/{full_name}` (`new_name`) on Unity Catalog
+    /// servers that expose table rename on the core REST API instead of `/delta/v1`.
+    pub(super) async fn rename_delta_table_impl(
+        &self,
+        database: &Namespace,
+        table: &str,
+        destination_database: &Namespace,
+        destination_table: &str,
+    ) -> CatalogResult<()> {
+        let (source_catalog, source_schema) = self.get_catalog_and_schema_name(database)?;
+        let (dest_catalog, dest_schema) = self.get_catalog_and_schema_name(destination_database)?;
+        if table.trim().is_empty() || destination_table.trim().is_empty() {
+            return Err(CatalogError::InvalidArgument(
+                "Unity Catalog table name cannot be empty".to_string(),
+            ));
+        }
+        if !source_catalog.eq_ignore_ascii_case(&dest_catalog)
+            || !source_schema.eq_ignore_ascii_case(&dest_schema)
+        {
+            return Err(CatalogError::NotSupported(
+                "Unity Catalog only supports renaming a table within the same catalog and schema"
+                    .to_string(),
+            ));
+        }
+
+        if self.fixed_delta_commit_api == Some(DeltaCommitApi::Preview) {
+            return Err(CatalogError::NotSupported(format!(
+                "RENAME TABLE for Unity Catalog {} requires the Delta REST API",
+                self.get_name()
+            )));
+        }
+
+        let source_status = self.get_table(database, table).await?;
+        ensure_table_access(&source_status)?;
+        let is_delta = matches!(
+            &source_status.kind,
+            TableKind::Table { format, .. } if format.eq_ignore_ascii_case("delta")
+        );
+        if !is_delta {
+            return Err(CatalogError::NotSupported(format!(
+                "Unity Catalog RENAME TABLE is only supported for Delta tables: {}",
+                quote_names_if_needed(&[&source_catalog, &source_schema, table])
+            )));
+        }
+
+        let source_table_id = source_status
+            .catalog_metadata_value("table_id")
+            .map(str::to_string);
+        let source_catalog = source_status
+            .database
+            .first()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or(source_catalog);
+        let source_schema = source_status
+            .database
+            .get(1)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or(source_schema);
+        let canonical_source_name = if source_status.name.is_empty() {
+            table.to_string()
+        } else {
+            source_status.name.clone()
+        };
+        if canonical_source_name.eq_ignore_ascii_case(destination_table) {
+            return Ok(());
+        }
+
+        let resolved_api = self
+            .resolve_delta_commit_api(
+                &source_catalog,
+                Some((&source_schema, &canonical_source_name)),
+            )
+            .await?;
+
+        if matches!(resolved_api, ResolvedDeltaCommitApi::V1 { .. }) {
+            let request = delta_gen::DeltaRenameTableRequest {
+                new_name: destination_table.to_string(),
+            };
+            let result = self
+                .send_delta_with_auth_refresh(|client| {
+                    let catalog_name = source_catalog.clone();
+                    let schema_name = source_schema.clone();
+                    let table_name = canonical_source_name.clone();
+                    let request = request.clone();
+                    async move {
+                        client
+                            .rename_table(catalog_name, schema_name, table_name, request)
+                            .await
+                    }
+                })
+                .await?;
+
+            match result {
+                Ok(_) => return Ok(()),
+                Err(e) if e.status().is_some_and(|s| s.is_success()) => return Ok(()),
+                Err(e) if is_delta_rename_endpoint_unavailable(&e) => {
+                    // Fall through to `PATCH /tables/{full_name}` (`new_name`) for servers that
+                    // do not expose `/delta/v1/.../rename`.
+                }
+                Err(e) if is_delta_already_exists_error(&e) => {
+                    return Err(CatalogError::AlreadyExists(
+                        CatalogObject::Table,
+                        quote_names_if_needed(&[&dest_catalog, &dest_schema, destination_table]),
+                    ));
+                }
+                Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                    return Err(delta_not_found_error(
+                        &e,
+                        &source_catalog,
+                        &source_schema,
+                        Some(&canonical_source_name),
+                    ));
+                }
+                Err(e)
+                    if e.status() == Some(reqwest::StatusCode::BAD_REQUEST)
+                        && e.error_type() == Some("UnsupportedTableFormatException") =>
+                {
+                    return Err(CatalogError::NotSupported(format!(
+                        "Unity Catalog RENAME TABLE is only supported for Delta tables: {e}"
+                    )));
+                }
+                Err(e)
+                    if e.status().is_some_and(|s| {
+                        s.is_client_error()
+                            && s != reqwest::StatusCode::REQUEST_TIMEOUT
+                            && s != reqwest::StatusCode::TOO_MANY_REQUESTS
+                    }) =>
+                {
+                    return Err(request_error(
+                        e.status(),
+                        e.error_type(),
+                        format!(
+                            "Failed to rename Delta table {} to {} in Unity Catalog: {e}",
+                            quote_names_if_needed(&[&source_catalog, &source_schema, table]),
+                            quote_names_if_needed(&[
+                                &dest_catalog,
+                                &dest_schema,
+                                destination_table
+                            ])
+                        ),
+                    ));
+                }
+                Err(e) if matches!(&e, ApiError::Request(req) if req.is_builder()) => {
+                    return Err(CatalogError::External(format!(
+                        "Failed to build Unity Catalog rename request for {}: {e}",
+                        quote_names_if_needed(&[&source_catalog, &source_schema, table])
+                    )));
+                }
+                Err(e) => {
+                    return self
+                        .confirm_rename_by_table_id(
+                            database,
+                            &canonical_source_name,
+                            destination_database,
+                            destination_table,
+                            source_table_id.as_deref(),
+                            &source_catalog,
+                            &source_schema,
+                            table,
+                            &dest_catalog,
+                            &dest_schema,
+                            &e,
+                        )
+                        .await;
+                }
+            }
+        }
+
+        self.rename_table_via_patch(
+            database,
+            &source_catalog,
+            &source_schema,
+            table,
+            &canonical_source_name,
+            destination_database,
+            &dest_catalog,
+            &dest_schema,
+            destination_table,
+            source_table_id.as_deref(),
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn rename_table_via_patch(
+        &self,
+        database: &Namespace,
+        source_catalog: &str,
+        source_schema: &str,
+        table: &str,
+        canonical_source_name: &str,
+        destination_database: &Namespace,
+        dest_catalog: &str,
+        dest_schema: &str,
+        destination_table: &str,
+        source_table_id: Option<&str>,
+    ) -> CatalogResult<()> {
+        let full_name = Self::full_name(&[source_catalog, source_schema, canonical_source_name]);
+        let request = r#gen::UpdateTable {
+            columns: None,
+            comment: None,
+            new_name: Some(destination_table.to_string()),
+            owner: None,
+            properties: None,
+            view_definition: None,
+            view_dependencies: None,
+        };
+        let result = self
+            .send_legacy_with_auth_refresh(|client| {
+                let full_name = full_name.clone();
+                let request = request.clone();
+                async move { client.update_table(full_name, request).await }
+            })
+            .await?;
+
+        match result {
+            Ok(_) => Ok(()),
+            Err(e) if e.status().is_some_and(|s| s.is_success()) => Ok(()),
+            Err(e) if is_patch_already_exists_error(&e) => Err(CatalogError::AlreadyExists(
+                CatalogObject::Table,
+                quote_names_if_needed(&[dest_catalog, dest_schema, destination_table]),
+            )),
+            Err(e) if is_patch_rename_endpoint_unavailable(&e) => Err(CatalogError::NotSupported(
+                format!("Unity Catalog server does not support RENAME TABLE: {e}"),
+            )),
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                Err(delta_not_found_error(
+                    &e,
+                    source_catalog,
+                    source_schema,
+                    Some(canonical_source_name),
+                ))
+            }
+            Err(e)
+                if e.status().is_some_and(|s| {
+                    s.is_client_error()
+                        && s != reqwest::StatusCode::REQUEST_TIMEOUT
+                        && s != reqwest::StatusCode::TOO_MANY_REQUESTS
+                }) =>
+            {
+                Err(request_error(
+                    e.status(),
+                    legacy_error_code(&e).as_deref(),
+                    format!(
+                        "Failed to rename Delta table {} to {} in Unity Catalog: {e}",
+                        quote_names_if_needed(&[source_catalog, source_schema, table]),
+                        quote_names_if_needed(&[dest_catalog, dest_schema, destination_table])
+                    ),
+                ))
+            }
+            Err(e) if matches!(&e, ApiError::Request(req) if req.is_builder()) => {
+                Err(CatalogError::External(format!(
+                    "Failed to build Unity Catalog rename request for {}: {e}",
+                    quote_names_if_needed(&[source_catalog, source_schema, table])
+                )))
+            }
+            Err(e) => {
+                self.confirm_rename_by_table_id(
+                    database,
+                    canonical_source_name,
+                    destination_database,
+                    destination_table,
+                    source_table_id,
+                    source_catalog,
+                    source_schema,
+                    table,
+                    dest_catalog,
+                    dest_schema,
+                    &e,
+                )
+                .await
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn confirm_rename_by_table_id<E: std::fmt::Display>(
+        &self,
+        database: &Namespace,
+        canonical_source_name: &str,
+        destination_database: &Namespace,
+        destination_table: &str,
+        source_table_id: Option<&str>,
+        source_catalog: &str,
+        source_schema: &str,
+        table: &str,
+        dest_catalog: &str,
+        dest_schema: &str,
+        error: &E,
+    ) -> CatalogResult<()> {
+        // Indeterminate outcome (timeout, connection drop, 408/429/5xx): confirm via
+        // readback using the source table UUID before surfacing CommitStateUnknown.
+        if let Some(expected_table_id) = source_table_id.filter(|id| !id.is_empty()) {
+            let original = self.get_table(database, canonical_source_name).await;
+            let renamed = self
+                .get_table(destination_database, destination_table)
+                .await;
+            if matches!(original, Err(CatalogError::NotFound(_, _)))
+                && let Ok(renamed) = renamed
+                && renamed.catalog_metadata_value("table_id") == Some(expected_table_id)
+            {
+                return Ok(());
+            }
+        }
+        Err(CatalogError::CommitStateUnknown(
+            format!(
+                "Could not confirm Unity Catalog rename of {} to {}: {error}",
+                quote_names_if_needed(&[source_catalog, source_schema, table]),
+                quote_names_if_needed(&[dest_catalog, dest_schema, destination_table])
+            )
+            .into(),
+        ))
+    }
 }
 
 /// Maps a `/delta/v1` HTTP 404 error to the appropriate [`CatalogError::NotFound`] object.
@@ -726,15 +1104,27 @@ pub(super) fn delta_not_found_error<E>(
     schema_name: &str,
     table: Option<&str>,
 ) -> CatalogError {
-    match error.error_type() {
-        Some(t) if t.eq_ignore_ascii_case("NoSuchCatalogException") => CatalogError::NotFound(
-            CatalogObject::Catalog,
-            quote_names_if_needed(&[catalog_name]),
-        ),
-        Some(t) if t.eq_ignore_ascii_case("NoSuchSchemaException") => CatalogError::NotFound(
-            CatalogObject::Schema,
-            quote_names_if_needed(&[catalog_name, schema_name]),
-        ),
+    match legacy_error_code(error).as_deref() {
+        Some(t)
+            if t.eq_ignore_ascii_case("NoSuchCatalogException")
+                || t.eq_ignore_ascii_case("CATALOG_DOES_NOT_EXIST")
+                || t.eq_ignore_ascii_case("CATALOG_NOT_FOUND") =>
+        {
+            CatalogError::NotFound(
+                CatalogObject::Catalog,
+                quote_names_if_needed(&[catalog_name]),
+            )
+        }
+        Some(t)
+            if t.eq_ignore_ascii_case("NoSuchSchemaException")
+                || t.eq_ignore_ascii_case("SCHEMA_DOES_NOT_EXIST")
+                || t.eq_ignore_ascii_case("SCHEMA_NOT_FOUND") =>
+        {
+            CatalogError::NotFound(
+                CatalogObject::Schema,
+                quote_names_if_needed(&[catalog_name, schema_name]),
+            )
+        }
         _ => match table {
             Some(table) => CatalogError::NotFound(
                 CatalogObject::Table,
@@ -771,6 +1161,7 @@ fn is_delta_already_exists_type(error_type: &str, allow_generic_code: bool) -> b
     error_type.eq_ignore_ascii_case("AlreadyExistsException")
         || error_type.eq_ignore_ascii_case("TableAlreadyExistsException")
         || error_type.eq_ignore_ascii_case("TABLE_ALREADY_EXISTS")
+        || error_type.eq_ignore_ascii_case("RESOURCE_ALREADY_EXISTS")
         || (allow_generic_code && error_type.eq_ignore_ascii_case("ALREADY_EXISTS"))
 }
 

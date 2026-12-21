@@ -341,6 +341,21 @@ fn replace_where_constraints(condition: &ExprWithSource) -> Vec<DeltaCheckConstr
 
 #[async_trait]
 impl LakeSource for DeltaLakeSource {
+    fn prepare_table_cache_invalidation(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+    ) -> Option<sail_common_datafusion::lakesource::TableCacheInvalidator> {
+        let cache = ctx
+            .session_config()
+            .get_extension::<crate::DeltaSnapshotCache>()?;
+        Some(Box::new(move |provider_id, catalog_tables, locations| {
+            cache.invalidate_tables(provider_id, catalog_tables);
+            for location in locations {
+                cache.invalidate_location(location);
+            }
+        }))
+    }
+
     fn with_metadata_columns(
         &self,
         source: &dyn TableSource,

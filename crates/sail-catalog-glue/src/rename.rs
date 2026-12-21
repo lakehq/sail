@@ -1,0 +1,1359 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! AWS Glue `RENAME TABLE` support for Delta and Iceberg tables.
+//!
+//! AWS Glue has no native atomic `RenameTable` API, so renaming is performed as a
+//! metadata-only `CreateTable` at the destination followed by `DeleteTable` at the
+//! source, matching Apache Iceberg's `GlueCatalog.renameTable`. To protect against
+//! data/catalog loss on partial failures or lost replies:
+//! - Both `CreateTable` and `DeleteTable` run with SDK retries disabled so indeterminate
+//!   failures enter explicit readback verification.
+//! - On an indeterminate `CreateTable` failure, readback verifies whether the destination
+//!   was created with matching table identity and rolls it back when safe so the source
+//!   remains intact and retryable.
+//! - On a `DeleteTable` failure, readback confirms whether the source was already deleted
+//!   before attempting rollback of the destination; the destination is never deleted
+//!   unless the source is confirmed still present or the delete was definitively rejected.
+
+use aws_sdk_glue::Client;
+use aws_sdk_glue::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
+use aws_sdk_glue::types::Table;
+use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
+use sail_catalog::provider::Namespace;
+
+use crate::provider::{normalize_location_for_comparison, raw_table_location, table_format};
+use crate::{GlueCatalogProvider, iceberg, no_retry_config};
+
+pub(crate) async fn rename_glue_table(
+    provider: &GlueCatalogProvider,
+    database: &Namespace,
+    table: &str,
+    destination_database: &Namespace,
+    destination_table: &str,
+) -> CatalogResult<()> {
+    let source_db = GlueCatalogProvider::database_name(database)?;
+    let dest_db = GlueCatalogProvider::database_name(destination_database)?;
+    if table.trim().is_empty() || destination_table.trim().is_empty() {
+        return Err(CatalogError::InvalidArgument(
+            "Glue table name cannot be empty".to_string(),
+        ));
+    }
+
+    let source_table = provider.fetch_table(database, table).await?;
+    let format = table_format(&source_table);
+    let is_iceberg = format.eq_ignore_ascii_case("iceberg");
+    let is_delta = format.eq_ignore_ascii_case("delta");
+    if !is_iceberg && !is_delta {
+        return Err(CatalogError::NotSupported(format!(
+            "AWS Glue RENAME TABLE is only supported for Delta and Iceberg tables, got '{format}'"
+        )));
+    }
+    if is_iceberg && iceberg::observed_metadata_location(&source_table).is_none() {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Cannot rename Glue Iceberg table '{source_db}.{table}' without a metadata_location"
+        )));
+    }
+    if is_delta && raw_table_location(&source_table).is_none() {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Cannot rename Glue Delta table '{source_db}.{table}' without a storage location"
+        )));
+    }
+
+    let canonical_source_name = source_table.name().to_string();
+    if source_db.eq_ignore_ascii_case(&dest_db)
+        && canonical_source_name.eq_ignore_ascii_case(destination_table)
+    {
+        return Ok(());
+    }
+
+    if !source_db.eq_ignore_ascii_case(&dest_db) {
+        provider.fetch_database(destination_database).await?;
+    }
+
+    let client = provider.get_client().await?;
+    let catalog_id = provider.catalog_id();
+
+    // Fail fast if the destination already exists (including as a view), and establish
+    // that any destination observed on post-failure readback was created during this rename.
+    match client
+        .get_table()
+        .set_catalog_id(catalog_id.clone())
+        .database_name(&dest_db)
+        .name(destination_table)
+        .send()
+        .await
+    {
+        Ok(output) => {
+            let object = if output.table().and_then(|t| t.table_type()) == Some("VIRTUAL_VIEW") {
+                CatalogObject::View
+            } else {
+                CatalogObject::Table
+            };
+            return Err(CatalogError::AlreadyExists(
+                object,
+                destination_table.to_string(),
+            ));
+        }
+        Err(sdk_err)
+            if sdk_err
+                .as_service_error()
+                .is_some_and(|e| e.is_entity_not_found_exception()) => {}
+        Err(sdk_err) => {
+            return Err(map_lookup_error(
+                &sdk_err,
+                &format!("Failed to check destination Glue table '{dest_db}.{destination_table}'"),
+            ));
+        }
+    }
+
+    let mut table_input = GlueCatalogProvider::table_input(&source_table)?;
+    table_input.name = destination_table.to_string();
+
+    // Run the 2-step `CreateTable(dest)` -> `DeleteTable(source)` (+ readback/rollback) critical
+    // section inside a completion-preserving task so caller cancellation (e.g. in default
+    // no-cache sessions) cannot abandon the rename mid-flight with duplicate catalog entries.
+    let client = client.clone();
+    let destination_table = destination_table.to_string();
+    tokio::spawn(async move {
+        if let Err(create_err) = client
+            .create_table()
+            .set_catalog_id(catalog_id.clone())
+            .database_name(&dest_db)
+            .table_input(table_input)
+            .customize()
+            .config_override(no_retry_config())
+            .send()
+            .await
+        {
+            if let Some(definitive) = classify_definitive_mutation_error(
+                &create_err,
+                CatalogObject::Database,
+                &dest_db,
+                &destination_table,
+                &format!("Failed to create destination Glue table '{dest_db}.{destination_table}'"),
+            ) {
+                return Err(definitive);
+            }
+
+            // Indeterminate create failure: verify whether Glue created the destination table.
+            let create_detail = DisplayErrorContext(&create_err).to_string();
+            match client
+                .get_table()
+                .set_catalog_id(catalog_id.clone())
+                .database_name(&dest_db)
+                .name(&destination_table)
+                .send()
+                .await
+            {
+                Err(rb_err)
+                    if rb_err
+                        .as_service_error()
+                        .is_some_and(|e| e.is_entity_not_found_exception()) =>
+                {
+                    return Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Could not confirm Glue rename creation of '{dest_db}.{destination_table}': {create_detail}"
+                        )
+                        .into(),
+                    ));
+                }
+                Ok(output)
+                    if output.table().is_some_and(|dest_tbl| {
+                        dest_tbl.table_type() != Some("VIRTUAL_VIEW")
+                            && same_glue_table_identity(&source_table, dest_tbl)
+                    }) =>
+                {
+                    match rollback_destination_table(
+                        &client,
+                        catalog_id.clone(),
+                        &dest_db,
+                        &destination_table,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            return Err(CatalogError::External(format!(
+                                "Glue rename creation of '{dest_db}.{destination_table}' failed after \
+                                 creating the destination and was rolled back cleanly: {create_detail}"
+                            )));
+                        }
+                        Err(rollback_err) => {
+                            return Err(CatalogError::CommitStateUnknown(
+                                format!(
+                                    "Glue rename creation of '{dest_db}.{destination_table}' failed \
+                                     ({create_detail}) and rollback failed ({rollback_err})"
+                                )
+                                .into(),
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Could not confirm Glue rename creation of '{dest_db}.{destination_table}': {create_detail}"
+                        )
+                        .into(),
+                    ));
+                }
+            }
+        }
+
+        if let Err(delete_err) = client
+            .delete_table()
+            .set_catalog_id(catalog_id.clone())
+            .database_name(&source_db)
+            .name(&canonical_source_name)
+            .customize()
+            .config_override(no_retry_config())
+            .send()
+            .await
+        {
+            let delete_detail = DisplayErrorContext(&delete_err).to_string();
+            if let Some(definitive) = classify_definitive_mutation_error(
+                &delete_err,
+                CatalogObject::Table,
+                &source_db,
+                &canonical_source_name,
+                &format!("Failed to delete source Glue table '{source_db}.{canonical_source_name}'"),
+            ) {
+                return match rollback_destination_table(
+                    &client,
+                    catalog_id.clone(),
+                    &dest_db,
+                    &destination_table,
+                )
+                .await
+                {
+                    Ok(()) => Err(definitive),
+                    Err(rollback_err) => Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Failed to delete source Glue table '{source_db}.{canonical_source_name}' \
+                             ({definitive}) and failed to roll back destination \
+                             '{dest_db}.{destination_table}' ({rollback_err})"
+                        )
+                        .into(),
+                    )),
+                };
+            }
+
+            // Indeterminate delete failure: confirm whether the original source table is still
+            // alive before deciding whether to complete or roll back. Never delete the destination
+            // if the original source may already be gone or replaced by another object, and never
+            // report success if the original source is still live (even after an in-place update).
+            match client
+                .get_table()
+                .set_catalog_id(catalog_id.clone())
+                .database_name(&source_db)
+                .name(&canonical_source_name)
+                .send()
+                .await
+            {
+                Err(rb_err)
+                    if rb_err
+                        .as_service_error()
+                        .is_some_and(|e| e.is_entity_not_found_exception()) =>
+                {
+                    // Delete took effect on Glue before the error; destination already holds the table.
+                    return Ok(());
+                }
+                Ok(output)
+                    if output.table().is_some_and(|src_tbl| {
+                        is_same_live_glue_source_table(&source_table, src_tbl)
+                    }) =>
+                {
+                    // Original source is still alive (possibly updated in-place by a concurrent
+                    // writer); roll back the newly created destination so we never leave duplicate
+                    // or stale catalog entries.
+                    return match rollback_destination_table(
+                        &client,
+                        catalog_id.clone(),
+                        &dest_db,
+                        &destination_table,
+                    )
+                    .await
+                    {
+                        Ok(()) => Err(CatalogError::External(format!(
+                            "Failed to delete source Glue table '{source_db}.{canonical_source_name}' \
+                             during rename (rolled back destination '{dest_db}.{destination_table}'): \
+                             {delete_detail}"
+                        ))),
+                        Err(rollback_err) => Err(CatalogError::CommitStateUnknown(
+                            format!(
+                                "Failed to delete source Glue table '{source_db}.{canonical_source_name}' \
+                                 ({delete_detail}) and failed to roll back destination \
+                                 '{dest_db}.{destination_table}' ({rollback_err})"
+                            )
+                            .into(),
+                        )),
+                    };
+                }
+                Ok(output) if output.table().is_some() => {
+                    // Original source was deleted and replaced by a different table or view;
+                    // preserve the destination and confirm rename success.
+                    return Ok(());
+                }
+                Ok(_) => {
+                    return Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Could not confirm deletion of source Glue table \
+                             '{source_db}.{canonical_source_name}' during rename ({delete_detail}); \
+                             readback returned no table metadata; destination \
+                             '{dest_db}.{destination_table}' was preserved to prevent data loss"
+                        )
+                        .into(),
+                    ));
+                }
+                Err(rb_err) => {
+                    return Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Could not confirm deletion of source Glue table \
+                             '{source_db}.{canonical_source_name}' during rename ({delete_detail}); \
+                             readback failed ({}); destination '{dest_db}.{destination_table}' was \
+                             preserved to prevent data loss",
+                            DisplayErrorContext(&rb_err)
+                        )
+                        .into(),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    })
+    .await
+    .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
+}
+
+async fn rollback_destination_table(
+    client: &Client,
+    catalog_id: Option<String>,
+    dest_db: &str,
+    destination_table: &str,
+) -> Result<(), String> {
+    match client
+        .delete_table()
+        .set_catalog_id(catalog_id)
+        .database_name(dest_db)
+        .name(destination_table)
+        .send()
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(sdk_err)
+            if sdk_err
+                .as_service_error()
+                .is_some_and(|e| e.is_entity_not_found_exception()) =>
+        {
+            Ok(())
+        }
+        Err(sdk_err) => Err(DisplayErrorContext(&sdk_err).to_string()),
+    }
+}
+
+fn same_glue_table_identity(source: &Table, dest: &Table) -> bool {
+    if iceberg::is_iceberg_parameters(source.parameters()) {
+        return iceberg::is_iceberg_parameters(dest.parameters())
+            && iceberg::observed_metadata_location(source).is_some()
+            && iceberg::observed_metadata_location(source)
+                == iceberg::observed_metadata_location(dest);
+    }
+    let source_loc = raw_table_location(source).map(normalize_location_for_comparison);
+    let dest_loc = raw_table_location(dest).map(normalize_location_for_comparison);
+    table_format(source).eq_ignore_ascii_case(&table_format(dest))
+        && source_loc.is_some()
+        && source_loc == dest_loc
+        && source.parameters() == dest.parameters()
+}
+
+/// Checks whether `observed_source` read back after an indeterminate `DeleteTable(source)` is
+/// still the original live source table (including after a concurrent in-place `UpdateTable`
+/// such as an Iceberg commit or Delta property update) rather than a replacement object.
+fn is_same_live_glue_source_table(original_source: &Table, observed_source: &Table) -> bool {
+    if observed_source.table_type() == Some("VIRTUAL_VIEW") {
+        return false;
+    }
+    if same_glue_table_identity(original_source, observed_source) {
+        return true;
+    }
+    if table_format(original_source).eq_ignore_ascii_case(&table_format(observed_source))
+        && let (Some(orig_loc), Some(obs_loc)) = (
+            raw_table_location(original_source),
+            raw_table_location(observed_source),
+        )
+        && (sail_common_datafusion::catalog::same_storage_location(orig_loc, obs_loc)
+            || normalize_location_for_comparison(orig_loc)
+                == normalize_location_for_comparison(obs_loc))
+    {
+        return true;
+    }
+    if iceberg::is_iceberg_parameters(original_source.parameters())
+        && iceberg::is_iceberg_parameters(observed_source.parameters())
+        && iceberg::observed_metadata_location(original_source)
+            .as_deref()
+            .is_some_and(|orig_meta| {
+                observed_source
+                    .parameters()
+                    .and_then(|params| params.get("previous_metadata_location"))
+                    .is_some_and(|prev| prev == orig_meta)
+            })
+    {
+        return true;
+    }
+    false
+}
+
+fn map_lookup_error<E>(error: &SdkError<E>, context: &str) -> CatalogError
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    let message = format!("{context}: {}", DisplayErrorContext(error));
+    if let Some(service) = error.as_service_error() {
+        match service.code() {
+            Some("AccessDeniedException" | "AccessDenied") => {
+                return CatalogError::Forbidden(message);
+            }
+            Some("InvalidInputException" | "ValidationException") => {
+                return CatalogError::InvalidArgument(message);
+            }
+            _ => {}
+        }
+    }
+    CatalogError::External(message)
+}
+
+fn classify_definitive_mutation_error<E>(
+    error: &SdkError<E>,
+    missing_object: CatalogObject,
+    database: &str,
+    table: &str,
+    context: &str,
+) -> Option<CatalogError>
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    let message = format!("{context}: {}", DisplayErrorContext(error));
+    if matches!(error, SdkError::ConstructionFailure(_)) {
+        return Some(CatalogError::External(message));
+    }
+    let service = error.as_service_error()?;
+    match service.code() {
+        Some("AlreadyExistsException") => Some(CatalogError::AlreadyExists(
+            CatalogObject::Table,
+            table.into(),
+        )),
+        Some("EntityNotFoundException") => {
+            let name = if missing_object == CatalogObject::Database {
+                database
+            } else {
+                table
+            };
+            Some(CatalogError::NotFound(missing_object, name.into()))
+        }
+        Some("AccessDeniedException" | "AccessDenied") => Some(CatalogError::Forbidden(message)),
+        Some("InvalidInputException" | "ValidationException") => {
+            Some(CatalogError::InvalidArgument(message))
+        }
+        Some("ConcurrentModificationException") => Some(CatalogError::Conflict(message)),
+        Some("ResourceNumberLimitExceededException") => {
+            Some(CatalogError::ResourceExhausted(message))
+        }
+        Some(
+            "OperationTimeoutException"
+            | "RequestTimeout"
+            | "RequestTimeoutException"
+            | "ThrottlingException"
+            | "TooManyRequestsException",
+        ) => None,
+        _ if error.raw_response().is_some_and(|r| {
+            let status = r.status().as_u16();
+            (400..500).contains(&status) && status != 408 && status != 429
+        }) =>
+        {
+            Some(CatalogError::External(message))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::unwrap_used)]
+
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Arc, Mutex};
+
+    use sail_catalog::error::{CatalogError, CatalogObject};
+    use sail_catalog::provider::{CatalogProvider, Namespace};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::{GlueCatalogConfig, GlueCatalogProvider};
+
+    #[derive(Clone)]
+    struct Fault {
+        action: &'static str,
+        status: u16,
+        body: String,
+        apply_mutation_before_fault: bool,
+        post_mutation_insert: Option<((String, String), Value)>,
+    }
+
+    struct ActionGate {
+        action: &'static str,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        completed: Arc<tokio::sync::Notify>,
+    }
+
+    struct MockGlueState {
+        databases: HashMap<String, Value>,
+        tables: HashMap<(String, String), Value>,
+        faults: VecDeque<Fault>,
+        calls: Vec<(String, Value)>,
+        gate: Option<Arc<ActionGate>>,
+    }
+
+    impl MockGlueState {
+        fn new() -> Self {
+            let mut databases = HashMap::new();
+            databases.insert("db1".to_string(), json!({"Name": "db1"}));
+            databases.insert("db2".to_string(), json!({"Name": "db2"}));
+            Self {
+                databases,
+                tables: HashMap::new(),
+                faults: VecDeque::new(),
+                calls: Vec::new(),
+                gate: None,
+            }
+        }
+
+        fn insert_delta_table(&mut self, db: &str, name: &str, location: &str) {
+            self.tables.insert(
+                (db.to_string(), name.to_string()),
+                json!({
+                    "Name": name,
+                    "DatabaseName": db,
+                    "TableType": "EXTERNAL_TABLE",
+                    "Description": "delta orders",
+                    "Owner": "analyst",
+                    "StorageDescriptor": {
+                        "Location": location,
+                        "Columns": [{"Name": "id", "Type": "bigint", "Comment": "pk"}],
+                        "SerdeInfo": {
+                            "SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+                            "Parameters": {"path": location}
+                        }
+                    },
+                    "PartitionKeys": [{"Name": "p", "Type": "string"}],
+                    "Parameters": {
+                        "spark.sql.sources.provider": "delta",
+                        "EXTERNAL": "TRUE",
+                        "custom.prop": "keep-me"
+                    }
+                }),
+            );
+        }
+
+        fn insert_iceberg_table(
+            &mut self,
+            db: &str,
+            name: &str,
+            location: &str,
+            metadata_location: &str,
+        ) {
+            self.tables.insert(
+                (db.to_string(), name.to_string()),
+                json!({
+                    "Name": name,
+                    "DatabaseName": db,
+                    "TableType": "EXTERNAL_TABLE",
+                    "Description": "iceberg orders",
+                    "StorageDescriptor": {
+                        "Location": location,
+                        "AdditionalLocations": [format!("{location}/data")],
+                        "Columns": [{
+                            "Name": "id",
+                            "Type": "bigint",
+                            "Parameters": {
+                                "iceberg.field.id": "1",
+                                "iceberg.field.optional": "false",
+                                "iceberg.field.current": "true"
+                            }
+                        }]
+                    },
+                    "Parameters": {
+                        "table_type": "ICEBERG",
+                        "metadata_location": metadata_location,
+                        "previous_metadata_location": format!("{location}/metadata/00000-prev.metadata.json")
+                    }
+                }),
+            );
+        }
+    }
+
+    async fn spawn_mock_glue(state: Arc<Mutex<MockGlueState>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_length: usize = headers_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_length {
+                        let n = match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let target = headers_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("x-amz-target")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let action = target
+                        .strip_prefix("AWSGlue.")
+                        .unwrap_or(target.as_str())
+                        .to_string();
+                    let body: Value =
+                        serde_json::from_slice(&buf[header_end..]).unwrap_or_else(|_| json!({}));
+
+                    let gate = {
+                        let guard = state.lock().unwrap();
+                        guard.gate.as_ref().filter(|g| g.action == action).cloned()
+                    };
+                    if let Some(gate) = &gate {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
+
+                    let (status, resp_body) = handle_glue_action(&state, &action, body);
+                    if let Some(gate) = &gate {
+                        gate.completed.notify_one();
+                    }
+                    let status_text = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        429 => "Too Many Requests",
+                        500 => "Internal Server Error",
+                        _ => "Error",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {status_text}\r\n\
+                         Content-Type: application/x-amz-json-1.1\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn handle_glue_action(
+        state: &Arc<Mutex<MockGlueState>>,
+        action: &str,
+        body: Value,
+    ) -> (u16, String) {
+        let mut guard = state.lock().unwrap();
+        guard.calls.push((action.to_string(), body.clone()));
+        let fault = if guard.faults.front().is_some_and(|f| f.action == action) {
+            guard.faults.pop_front()
+        } else {
+            None
+        };
+        if let Some(fault) = &fault
+            && !fault.apply_mutation_before_fault
+        {
+            if let Some((key, value)) = fault.post_mutation_insert.clone() {
+                guard.tables.insert(key, value);
+            }
+            return (fault.status, fault.body.clone());
+        }
+
+        let result = match action {
+            "GetDatabase" => {
+                let name = body["Name"].as_str().unwrap_or_default();
+                if let Some(db) = guard.databases.get(name) {
+                    (200, json!({"Database": db}).to_string())
+                } else {
+                    (
+                        400,
+                        json!({"__type": "EntityNotFoundException", "Message": "Database not found"})
+                            .to_string(),
+                    )
+                }
+            }
+            "GetTable" => {
+                let db = body["DatabaseName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let name = body["Name"].as_str().unwrap_or_default().to_string();
+                if let Some(tbl) = guard.tables.get(&(db, name)) {
+                    (200, json!({"Table": tbl}).to_string())
+                } else {
+                    (
+                        400,
+                        json!({"__type": "EntityNotFoundException", "Message": "Table not found"})
+                            .to_string(),
+                    )
+                }
+            }
+            "CreateTable" => {
+                let db = body["DatabaseName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let mut input = body["TableInput"].clone();
+                let name = input["Name"].as_str().unwrap_or_default().to_string();
+                if !guard.databases.contains_key(&db) {
+                    (
+                        400,
+                        json!({"__type": "EntityNotFoundException", "Message": "Database not found"})
+                            .to_string(),
+                    )
+                } else if guard.tables.contains_key(&(db.clone(), name.clone())) {
+                    (
+                        400,
+                        json!({"__type": "AlreadyExistsException", "Message": "Table already exists"})
+                            .to_string(),
+                    )
+                } else {
+                    input["DatabaseName"] = json!(db);
+                    guard.tables.insert((db, name), input);
+                    (200, "{}".to_string())
+                }
+            }
+            "DeleteTable" => {
+                let db = body["DatabaseName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let name = body["Name"].as_str().unwrap_or_default().to_string();
+                if guard.tables.remove(&(db, name)).is_some() {
+                    (200, "{}".to_string())
+                } else {
+                    (
+                        400,
+                        json!({"__type": "EntityNotFoundException", "Message": "Table not found"})
+                            .to_string(),
+                    )
+                }
+            }
+            other => (
+                400,
+                json!({"__type": "InvalidInputException", "Message": format!("unknown {other}")})
+                    .to_string(),
+            ),
+        };
+
+        if let Some(fault) = fault {
+            if let Some((key, value)) = fault.post_mutation_insert {
+                guard.tables.insert(key, value);
+            }
+            return (fault.status, fault.body);
+        }
+        result
+    }
+
+    fn provider_for(endpoint: String) -> GlueCatalogProvider {
+        GlueCatalogProvider::new_with_static_credentials(
+            "glue".to_string(),
+            GlueCatalogConfig {
+                catalog_id: Some("123456789012".to_string()),
+                region: Some("us-east-1".to_string()),
+                endpoint_url: Some(endpoint),
+                vended_credentials: false,
+            },
+            "test-ak".to_string(),
+            "test-sk".to_string(),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn rename_delta_and_iceberg_preserves_metadata_and_supports_cross_db() {
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_delta_table("db1", "delta_src", "s3://warehouse/db1/delta_src");
+            guard.insert_iceberg_table(
+                "db1",
+                "ice_src",
+                "s3://warehouse/db1/ice_src",
+                "s3://warehouse/db1/ice_src/metadata/00001-uuid.metadata.json",
+            );
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+        let db2 = Namespace::try_from(vec!["db2"]).unwrap();
+
+        // Delta same-db rename
+        provider
+            .rename_table(&db1, "delta_src", &db1, "delta_dst")
+            .await
+            .unwrap();
+        {
+            let guard = state.lock().unwrap();
+            assert!(
+                !guard
+                    .tables
+                    .contains_key(&("db1".into(), "delta_src".into()))
+            );
+            let dst = &guard.tables[&("db1".into(), "delta_dst".into())];
+            assert_eq!(
+                dst["StorageDescriptor"]["Location"],
+                "s3://warehouse/db1/delta_src"
+            );
+            assert_eq!(
+                dst["StorageDescriptor"]["SerdeInfo"]["Parameters"]["path"],
+                "s3://warehouse/db1/delta_src"
+            );
+            assert_eq!(dst["Parameters"]["spark.sql.sources.provider"], "delta");
+            assert_eq!(dst["Parameters"]["custom.prop"], "keep-me");
+            assert_eq!(dst["Description"], "delta orders");
+            assert_eq!(dst["Owner"], "analyst");
+        }
+
+        // Iceberg cross-db rename
+        provider
+            .rename_table(&db1, "ice_src", &db2, "ice_dst")
+            .await
+            .unwrap();
+        {
+            let guard = state.lock().unwrap();
+            assert!(!guard.tables.contains_key(&("db1".into(), "ice_src".into())));
+            let dst = &guard.tables[&("db2".into(), "ice_dst".into())];
+            assert_eq!(dst["Parameters"]["table_type"], "ICEBERG");
+            assert_eq!(
+                dst["Parameters"]["metadata_location"],
+                "s3://warehouse/db1/ice_src/metadata/00001-uuid.metadata.json"
+            );
+            assert_eq!(
+                dst["StorageDescriptor"]["AdditionalLocations"][0],
+                "s3://warehouse/db1/ice_src/data"
+            );
+            assert_eq!(
+                dst["StorageDescriptor"]["Columns"][0]["Parameters"]["iceberg.field.id"],
+                "1"
+            );
+        }
+
+        // Same-name rename is an idempotent no-op
+        provider
+            .rename_table(&db2, "ice_dst", &db2, "ICE_DST")
+            .await
+            .unwrap();
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .tables
+                .contains_key(&("db2".into(), "ice_dst".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_delete_failure_rolls_back_destination_leaving_source_intact() {
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_delta_table("db1", "src", "s3://warehouse/db1/src");
+            guard.faults.push_back(Fault {
+                action: "DeleteTable",
+                status: 400,
+                body: json!({"__type": "AccessDeniedException", "Message": "denied"}).to_string(),
+                apply_mutation_before_fault: false,
+                post_mutation_insert: None,
+            });
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        let err = provider
+            .rename_table(&db1, "src", &db1, "dst")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::Forbidden(_)), "{err:?}");
+
+        let guard = state.lock().unwrap();
+        assert!(
+            guard.tables.contains_key(&("db1".into(), "src".into())),
+            "source table must remain intact after rollback"
+        );
+        assert!(
+            !guard.tables.contains_key(&("db1".into(), "dst".into())),
+            "destination table must be cleaned up on rollback"
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_indeterminate_delete_after_server_deleted_source_succeeds_without_data_loss() {
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_iceberg_table(
+                "db1",
+                "src",
+                "s3://warehouse/db1/src",
+                "s3://warehouse/db1/src/metadata/00001-abc.metadata.json",
+            );
+            guard.faults.push_back(Fault {
+                action: "DeleteTable",
+                status: 500,
+                body: json!({"__type": "InternalServiceException", "Message": "lost reply"})
+                    .to_string(),
+                apply_mutation_before_fault: true,
+                post_mutation_insert: None,
+            });
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        // Source was actually deleted on server before 500; readback confirms and succeeds.
+        provider
+            .rename_table(&db1, "src", &db1, "dst")
+            .await
+            .unwrap();
+        let guard = state.lock().unwrap();
+        assert!(!guard.tables.contains_key(&("db1".into(), "src".into())));
+        assert!(guard.tables.contains_key(&("db1".into(), "dst".into())));
+    }
+
+    #[tokio::test]
+    async fn rename_indeterminate_create_after_server_created_dest_rolls_back_and_allows_retry() {
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_delta_table("db1", "src", "s3://warehouse/db1/src");
+            guard.faults.push_back(Fault {
+                action: "CreateTable",
+                status: 500,
+                body: json!({"__type": "InternalServiceException", "Message": "timeout"})
+                    .to_string(),
+                apply_mutation_before_fault: true,
+                post_mutation_insert: None,
+            });
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        let err = provider
+            .rename_table(&db1, "src", &db1, "dst")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::External(_)), "{err:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.tables.contains_key(&("db1".into(), "src".into())));
+            assert!(!guard.tables.contains_key(&("db1".into(), "dst".into())));
+        }
+
+        // Clean retry succeeds idempotently.
+        provider
+            .rename_table(&db1, "src", &db1, "dst")
+            .await
+            .unwrap();
+        let guard = state.lock().unwrap();
+        assert!(!guard.tables.contains_key(&("db1".into(), "src".into())));
+        assert!(guard.tables.contains_key(&("db1".into(), "dst".into())));
+    }
+
+    #[tokio::test]
+    async fn rename_rejects_already_exists_missing_db_and_unsupported_format() {
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_delta_table("db1", "src", "s3://warehouse/db1/src");
+            guard.insert_delta_table("db1", "existing", "s3://warehouse/db1/existing");
+            guard.tables.insert(
+                ("db1".to_string(), "parquet_tbl".to_string()),
+                json!({
+                    "Name": "parquet_tbl",
+                    "DatabaseName": "db1",
+                    "TableType": "EXTERNAL_TABLE",
+                    "StorageDescriptor": {
+                        "Location": "s3://warehouse/db1/parquet_tbl",
+                        "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat"
+                    },
+                    "Parameters": {"classification": "parquet"}
+                }),
+            );
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+        let missing_db = Namespace::try_from(vec!["missing_db"]).unwrap();
+
+        let err = provider
+            .rename_table(&db1, "src", &db1, "existing")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CatalogError::AlreadyExists(CatalogObject::Table, _)
+        ));
+
+        let err = provider
+            .rename_table(&db1, "src", &missing_db, "dst")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CatalogError::NotFound(CatalogObject::Database, _)
+        ));
+
+        let err = provider
+            .rename_table(&db1, "parquet_tbl", &db1, "dst")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::NotSupported(_)));
+
+        // Source table remains intact after all rejections.
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .tables
+                .contains_key(&("db1".into(), "src".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_indeterminate_delete_replaced_source_preserves_destination_and_succeeds() {
+        // Case 1: Original Delta source is deleted before HTTP 500 and replaced by a new unrelated
+        // table at the same name within the same whole-second `CreateTime`; readback sees a
+        // different identity and must NOT delete `dst`.
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_delta_table("db1", "src", "s3://warehouse/db1/original_src");
+            guard.tables.get_mut(&("db1".into(), "src".into())).unwrap()["CreateTime"] =
+                json!(1_700_000_000);
+            guard.faults.push_back(Fault {
+                action: "DeleteTable",
+                status: 500,
+                body: json!({"__type": "InternalServiceException", "Message": "lost reply"})
+                    .to_string(),
+                apply_mutation_before_fault: true,
+                post_mutation_insert: Some((
+                    ("db1".to_string(), "src".to_string()),
+                    json!({
+                        "Name": "src",
+                        "DatabaseName": "db1",
+                        "TableType": "EXTERNAL_TABLE",
+                        "CreateTime": 1_700_000_000,
+                        "StorageDescriptor": {"Location": "s3://warehouse/db1/unrelated_new_src"},
+                        "Parameters": {"spark.sql.sources.provider": "delta"}
+                    }),
+                )),
+            });
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        provider
+            .rename_table(&db1, "src", &db1, "dst")
+            .await
+            .unwrap();
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(
+                guard.tables[&("db1".into(), "dst".into())]["StorageDescriptor"]["Location"],
+                "s3://warehouse/db1/original_src"
+            );
+            assert_eq!(
+                guard.tables[&("db1".into(), "src".into())]["StorageDescriptor"]["Location"],
+                "s3://warehouse/db1/unrelated_new_src"
+            );
+        }
+
+        // Case 2: Original Iceberg source is deleted before HTTP 429 throttling and replaced by a
+        // VIRTUAL_VIEW; HTTP 429 must be treated as indeterminate (not definitive) and readback
+        // must preserve `dst` rather than rolling it back.
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_iceberg_table(
+                "db1",
+                "ice_src",
+                "s3://warehouse/db1/ice_src",
+                "s3://warehouse/db1/ice_src/metadata/00001-abc.metadata.json",
+            );
+            guard.faults.push_back(Fault {
+                action: "DeleteTable",
+                status: 429,
+                body: json!({"__type": "TooManyRequestsException", "Message": "throttled"})
+                    .to_string(),
+                apply_mutation_before_fault: true,
+                post_mutation_insert: Some((
+                    ("db1".to_string(), "ice_src".to_string()),
+                    json!({
+                        "Name": "ice_src",
+                        "DatabaseName": "db1",
+                        "TableType": "VIRTUAL_VIEW",
+                        "Parameters": {
+                            "table_type": "ICEBERG",
+                            "metadata_location": "s3://warehouse/db1/ice_src/metadata/00001-abc.metadata.json"
+                        }
+                    }),
+                )),
+            });
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+
+        provider
+            .rename_table(&db1, "ice_src", &db1, "ice_dst")
+            .await
+            .unwrap();
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.tables.contains_key(&("db1".into(), "ice_dst".into())));
+            assert_eq!(
+                guard.tables[&("db1".into(), "ice_src".into())]["TableType"],
+                "VIRTUAL_VIEW"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_table_is_cancellation_safe_after_create_table() {
+        let gate = Arc::new(ActionGate {
+            action: "DeleteTable",
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            completed: Arc::new(tokio::sync::Notify::new()),
+        });
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_delta_table("db1", "src", "s3://warehouse/db1/src");
+            guard.gate = Some(Arc::clone(&gate));
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        {
+            let fut = provider.rename_table(&db1, "src", &db1, "dst");
+            tokio::pin!(fut);
+            tokio::select! {
+                res = &mut fut => panic!("rename_table should pause on DeleteTable gate, got {res:?}"),
+                _ = gate.entered.notified() => {}
+            }
+            // At this point CreateTable(dst) has completed and DeleteTable(src) is in flight.
+            let guard = state.lock().unwrap();
+            assert!(guard.tables.contains_key(&("db1".into(), "src".into())));
+            assert!(guard.tables.contains_key(&("db1".into(), "dst".into())));
+            // Dropping `fut` here simulates caller cancellation mid-flight.
+        }
+
+        gate.release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.completed.notified())
+                .await
+                .is_ok(),
+            "spawned rename task should finish DeleteTable after caller cancellation"
+        );
+
+        let guard = state.lock().unwrap();
+        assert!(
+            !guard.tables.contains_key(&("db1".into(), "src".into())),
+            "source table must be deleted even after caller cancellation"
+        );
+        assert!(
+            guard.tables.contains_key(&("db1".into(), "dst".into())),
+            "destination table must exist after completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_indeterminate_delete_after_concurrent_iceberg_commit_rolls_back_stale_dest() {
+        for (status, err_type) in [
+            (429, "TooManyRequestsException"),
+            (500, "InternalServiceException"),
+        ] {
+            let state = Arc::new(Mutex::new(MockGlueState::new()));
+            let v1 = "s3://warehouse/db1/ice_src/metadata/00001-v1.metadata.json";
+            let v2 = "s3://warehouse/db1/ice_src/metadata/00002-v2.metadata.json";
+            {
+                let mut guard = state.lock().unwrap();
+                guard.insert_iceberg_table("db1", "ice_src", "s3://warehouse/db1/ice_src", v1);
+                guard
+                    .tables
+                    .get_mut(&("db1".into(), "ice_src".into()))
+                    .unwrap()["CreateTime"] = json!(1_700_000_000);
+
+                // Concurrent writer advances `ice_src` in-place (`v1 -> v2`, preserving
+                // `CreateTime` and location) while `DeleteTable(ice_src)` fails without deleting.
+                let mut updated_src = guard.tables[&("db1".into(), "ice_src".into())].clone();
+                updated_src["Parameters"]["metadata_location"] = json!(v2);
+                updated_src["Parameters"]["previous_metadata_location"] = json!(v1);
+
+                guard.faults.push_back(Fault {
+                    action: "DeleteTable",
+                    status,
+                    body: json!({"__type": err_type, "Message": "transient delete failure"})
+                        .to_string(),
+                    apply_mutation_before_fault: false,
+                    post_mutation_insert: Some((
+                        ("db1".to_string(), "ice_src".to_string()),
+                        updated_src,
+                    )),
+                });
+            }
+            let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+            let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+            let err = provider
+                .rename_table(&db1, "ice_src", &db1, "ice_dst")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CatalogError::External(_)),
+                "expected rollback error for status {status}, got {err:?}"
+            );
+
+            let guard = state.lock().unwrap();
+            assert!(
+                !guard.tables.contains_key(&("db1".into(), "ice_dst".into())),
+                "stale v1 destination must be rolled back on status {status}"
+            );
+            assert!(
+                guard.tables.contains_key(&("db1".into(), "ice_src".into())),
+                "live source at v2 must be preserved"
+            );
+            let live_src = &guard.tables[&("db1".into(), "ice_src".into())];
+            assert_eq!(live_src["Parameters"]["metadata_location"], v2);
+            assert_eq!(live_src["Parameters"]["previous_metadata_location"], v1);
+        }
+
+        // Also verify `previous_metadata_location` alone identifies the live Iceberg source even
+        // when `CreateTime` is absent and the storage location string differs.
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        let v1 = "s3://warehouse/db1/ice_chain/metadata/00001-v1.metadata.json";
+        let v2 = "s3://warehouse/db1/ice_chain/metadata/00002-v2.metadata.json";
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_iceberg_table("db1", "ice_chain", "s3://warehouse/db1/ice_chain", v1);
+            let mut updated_src = guard.tables[&("db1".into(), "ice_chain".into())].clone();
+            updated_src["StorageDescriptor"]["Location"] =
+                json!("s3://warehouse/db1/ice_chain_relocated");
+            updated_src["Parameters"]["metadata_location"] = json!(v2);
+            updated_src["Parameters"]["previous_metadata_location"] = json!(v1);
+            guard.faults.push_back(Fault {
+                action: "DeleteTable",
+                status: 500,
+                body: json!({"__type": "InternalServiceException", "Message": "lost reply"})
+                    .to_string(),
+                apply_mutation_before_fault: false,
+                post_mutation_insert: Some((
+                    ("db1".to_string(), "ice_chain".to_string()),
+                    updated_src,
+                )),
+            });
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        let err = provider
+            .rename_table(&db1, "ice_chain", &db1, "ice_chain_dst")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::External(_)), "{err:?}");
+        let guard = state.lock().unwrap();
+        assert!(
+            !guard
+                .tables
+                .contains_key(&("db1".into(), "ice_chain_dst".into()))
+        );
+        assert_eq!(
+            guard.tables[&("db1".into(), "ice_chain".into())]["Parameters"]["metadata_location"],
+            v2
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_indeterminate_delete_after_concurrent_delta_update_rolls_back_dest() {
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_delta_table("db1", "delta_src", "s3://warehouse/db1/delta_src");
+            guard
+                .tables
+                .get_mut(&("db1".into(), "delta_src".into()))
+                .unwrap()["CreateTime"] = json!(1_700_000_123);
+
+            // Concurrent `ALTER TABLE delta_src SET TBLPROPERTIES` mutates Glue `Parameters`
+            // in-place (preserving `CreateTime` and location) while `DeleteTable` fails with 500.
+            let mut updated_src = guard.tables[&("db1".into(), "delta_src".into())].clone();
+            updated_src["Parameters"]["custom.prop"] = json!("updated-in-place");
+
+            guard.faults.push_back(Fault {
+                action: "DeleteTable",
+                status: 500,
+                body: json!({"__type": "InternalServiceException", "Message": "transient error"})
+                    .to_string(),
+                apply_mutation_before_fault: false,
+                post_mutation_insert: Some((
+                    ("db1".to_string(), "delta_src".to_string()),
+                    updated_src,
+                )),
+            });
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        let err = provider
+            .rename_table(&db1, "delta_src", &db1, "delta_dst")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::External(_)), "{err:?}");
+
+        let guard = state.lock().unwrap();
+        assert!(
+            !guard
+                .tables
+                .contains_key(&("db1".into(), "delta_dst".into())),
+            "destination table must be rolled back when source was updated in-place"
+        );
+        assert!(
+            guard
+                .tables
+                .contains_key(&("db1".into(), "delta_src".into())),
+            "live source table must be preserved"
+        );
+        let live_src = &guard.tables[&("db1".into(), "delta_src".into())];
+        assert_eq!(live_src["Parameters"]["custom.prop"], "updated-in-place");
+    }
+}

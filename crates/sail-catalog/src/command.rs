@@ -989,7 +989,33 @@ impl CatalogCommand {
                     target.table(),
                     provider.as_ref(),
                 );
-                if cache_scope.is_some() || source_evict.is_some() || target_evict.is_some() {
+                let lake_cache_invalidators: Vec<_> = ctx
+                    .extension::<DataSourceRegistry>()
+                    .ok()
+                    .and_then(|registry| registry.lake_sources().ok())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, source)| source.prepare_table_cache_invalidation(ctx))
+                    .collect();
+                let mut invalidation_tables = Vec::new();
+                for resolved_ref in [&source, &target] {
+                    let canonical_db =
+                        Vec::<String>::from(provider.canonical_namespace(resolved_ref.database()));
+                    let mut canonical_parts = Vec::with_capacity(canonical_db.len() + 2);
+                    canonical_parts.push(resolved_ref.catalog().to_string());
+                    canonical_parts.extend(canonical_db);
+                    canonical_parts.push(resolved_ref.table().to_string());
+                    invalidation_tables.push(canonical_parts);
+                    let raw_parts = resolved_ref.clone().into_parts();
+                    if !invalidation_tables.contains(&raw_parts) {
+                        invalidation_tables.push(raw_parts);
+                    }
+                }
+                if cache_scope.is_some()
+                    || source_evict.is_some()
+                    || target_evict.is_some()
+                    || !lake_cache_invalidators.is_empty()
+                {
                     tokio::spawn(async move {
                         let old_location = if cache_scope.is_some() {
                             match provider.get_table(source.database(), source.table()).await {
@@ -1022,22 +1048,21 @@ impl CatalogCommand {
                                 &result,
                                 Err(CatalogError::NotFound(CatalogObject::Table, _))
                             );
-                        if (matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
-                            || is_missing_if_exists)
+                        let mutated_or_unknown =
+                            matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)));
+                        if (mutated_or_unknown || is_missing_if_exists)
                             && let Some(evict) = source_evict
                         {
                             evict.evict();
                         }
-                        if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
-                            && let Some(evict) = target_evict
-                        {
+                        if mutated_or_unknown && let Some(evict) = target_evict {
                             evict.evict();
                         }
                         // Attempt destination readback and invalidation whenever the source was
                         // not definitively missing, covering both `Ok(())` and indeterminate
                         // errors (e.g. `CommitStateUnknown` after the server already moved the
                         // directory).
-                        if let Some(cache_scope) = &cache_scope
+                        let new_location = if let Some(cache_scope) = &cache_scope
                             && !is_missing_if_exists
                             && let Ok(status) =
                                 provider.get_table(target.database(), target.table()).await
@@ -1045,9 +1070,28 @@ impl CatalogCommand {
                                 location: Some(new_loc),
                                 ..
                             } = status.kind
-                            && old_location.as_deref() != Some(new_loc.as_str())
                         {
-                            cache_scope.invalidate_location(&new_loc);
+                            if old_location.as_deref() != Some(new_loc.as_str()) {
+                                cache_scope.invalidate_location(&new_loc);
+                            }
+                            Some(new_loc)
+                        } else {
+                            None
+                        };
+                        if mutated_or_unknown && !lake_cache_invalidators.is_empty() {
+                            let mut locations: Vec<&str> = Vec::new();
+                            if let Some(loc) = old_location.as_deref() {
+                                locations.push(loc);
+                            }
+                            if let Some(loc) = new_location.as_deref()
+                                && !locations.contains(&loc)
+                            {
+                                locations.push(loc);
+                            }
+                            let provider_id = provider.get_name();
+                            for invalidator in &lake_cache_invalidators {
+                                invalidator(provider_id, &invalidation_tables, &locations);
+                            }
                         }
                         if is_missing_if_exists { Ok(()) } else { result }
                     })
@@ -4245,6 +4289,298 @@ mod tests {
         .execute(ctx.task_ctx().as_ref(), &manager)
         .await?;
         assert!(cache.contains_key(&sibling_key));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rename_table_invokes_lake_source_cache_invalidation_only_on_ok_or_unknown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Mutex;
+
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use sail_common_datafusion::lakesource::TableCacheInvalidator;
+
+        type RecordedInvalidation = (String, Vec<Vec<String>>, Vec<String>);
+
+        struct RecordingLakeSource {
+            recorded: Arc<Mutex<Vec<RecordedInvalidation>>>,
+        }
+
+        #[async_trait]
+        impl DataSource for RecordingLakeSource {
+            fn name(&self) -> &str {
+                "delta"
+            }
+
+            fn as_lake_source(self: Arc<Self>) -> Option<Arc<dyn LakeSource>> {
+                Some(self)
+            }
+
+            async fn create_source(
+                &self,
+                _ctx: &dyn Session,
+                _info: SourceInfo,
+            ) -> datafusion::common::Result<Arc<dyn TableSource>> {
+                unreachable!()
+            }
+
+            async fn create_writer(
+                &self,
+                _ctx: &dyn Session,
+                _info: SinkInfo,
+            ) -> datafusion::common::Result<LogicalPlan> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl LakeSource for RecordingLakeSource {
+            fn prepare_table_cache_invalidation(
+                &self,
+                _ctx: &TaskContext,
+            ) -> Option<TableCacheInvalidator> {
+                let recorded = Arc::clone(&self.recorded);
+                Some(Box::new(move |provider_id, tables, locations| {
+                    if let Ok(mut guard) = recorded.lock() {
+                        guard.push((
+                            provider_id.to_string(),
+                            tables.to_vec(),
+                            locations.iter().map(|s| (*s).to_string()).collect(),
+                        ));
+                    }
+                }))
+            }
+        }
+
+        struct OutcomeProvider {
+            next_outcome: Mutex<CatalogResult<()>>,
+        }
+
+        #[async_trait]
+        impl CatalogProvider for OutcomeProvider {
+            fn get_name(&self) -> &str {
+                "unity"
+            }
+
+            fn canonical_namespace(
+                &self,
+                database: &crate::provider::Namespace,
+            ) -> crate::provider::Namespace {
+                if database.tail.is_empty() {
+                    crate::provider::Namespace {
+                        head: Arc::from("main"),
+                        tail: vec![Arc::clone(&database.head)],
+                    }
+                } else {
+                    database.clone()
+                }
+            }
+
+            async fn create_database(
+                &self,
+                _database: &crate::provider::Namespace,
+                _options: CreateDatabaseOptions,
+            ) -> CatalogResult<DatabaseStatus> {
+                unreachable!()
+            }
+
+            async fn get_database(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<DatabaseStatus> {
+                unreachable!()
+            }
+
+            async fn list_databases(
+                &self,
+                _prefix: Option<&crate::provider::Namespace>,
+            ) -> CatalogResult<Vec<DatabaseStatus>> {
+                unreachable!()
+            }
+
+            async fn drop_database(
+                &self,
+                _database: &crate::provider::Namespace,
+                _options: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn create_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn get_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!("must not call get_table when listing cache is disabled")
+            }
+
+            async fn list_tables(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<Vec<TableStatus>> {
+                unreachable!()
+            }
+
+            async fn drop_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: DropTableOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn rename_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _destination_database: &crate::provider::Namespace,
+                _destination_table: &str,
+            ) -> CatalogResult<()> {
+                let mut guard = self
+                    .next_outcome
+                    .lock()
+                    .map_err(|e| CatalogError::External(e.to_string()))?;
+                std::mem::replace(&mut *guard, Ok(()))
+            }
+
+            async fn alter_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn create_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+                _options: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn get_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn list_views(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<Vec<TableStatus>> {
+                unreachable!()
+            }
+
+            async fn drop_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+                _options: DropViewOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+        }
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let registry = Arc::new(DataSourceRegistry::new());
+        registry.register_data_source(Arc::new(RecordingLakeSource {
+            recorded: Arc::clone(&recorded),
+        }))?;
+        let runtime = Arc::new(
+            datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_cache_manager(CacheManagerConfig::default().with_list_files_cache_limit(0))
+                .build()?,
+        );
+        let config = SessionConfig::new()
+            .with_extension(Arc::new(PlanService::new(
+                Box::new(DefaultCatalogDisplay::<TestCatalogObjectDisplay>::default()),
+                Box::new(TestPlanFormatter),
+            )))
+            .with_extension(registry);
+        let ctx = SessionContext::new_with_config_rt(config, runtime);
+        let provider = Arc::new(OutcomeProvider {
+            next_outcome: Mutex::new(Ok(())),
+        });
+        let manager = CatalogManager::try_new(crate::manager::CatalogManagerOptions {
+            catalogs: std::iter::once((
+                "unity".to_string(),
+                Arc::clone(&provider) as Arc<dyn CatalogProvider>,
+            ))
+            .collect(),
+            default_catalog: "unity".to_string(),
+            default_database: vec!["db1".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+
+        // 1. Definitive rejection must NOT invoke snapshot invalidation.
+        *provider.next_outcome.lock().map_err(|e| e.to_string())? = Err(
+            CatalogError::AlreadyExists(CatalogObject::Table, "dst".into()),
+        );
+        let err = CatalogCommand::RenameTable {
+            table: vec!["db1".into(), "src".into()],
+            destination: vec!["dst".into()],
+            if_exists: false,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(err, Err(CatalogError::AlreadyExists(_, _))));
+        assert!(recorded.lock().map_err(|e| e.to_string())?.is_empty());
+
+        // 2. Success invokes invalidation with both canonical and raw source/target names and zero get_table RPCs.
+        *provider.next_outcome.lock().map_err(|e| e.to_string())? = Ok(());
+        CatalogCommand::RenameTable {
+            table: vec!["db1".into(), "src".into()],
+            destination: vec!["dst".into()],
+            if_exists: false,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await?;
+        {
+            let guard = recorded.lock().map_err(|e| e.to_string())?;
+            assert_eq!(guard.len(), 1);
+            assert_eq!(guard[0].0, "unity");
+            assert!(guard[0].1.contains(&vec![
+                "unity".into(),
+                "main".into(),
+                "db1".into(),
+                "src".into()
+            ]));
+            assert!(guard[0].1.contains(&vec![
+                "unity".into(),
+                "main".into(),
+                "db1".into(),
+                "dst".into()
+            ]));
+        }
+
+        // 3. CommitStateUnknown also invokes invalidation.
+        *provider.next_outcome.lock().map_err(|e| e.to_string())? = Err(
+            CatalogError::CommitStateUnknown("lost reply".to_string().into()),
+        );
+        let err = CatalogCommand::RenameTable {
+            table: vec!["db1".into(), "src".into()],
+            destination: vec!["dst".into()],
+            if_exists: false,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(err, Err(CatalogError::CommitStateUnknown(_))));
+        assert_eq!(recorded.lock().map_err(|e| e.to_string())?.len(), 2);
         Ok(())
     }
 

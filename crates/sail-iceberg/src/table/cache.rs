@@ -10,7 +10,8 @@
 //! Ephemeral `memory://` stores and local `file://` stores always bypass this cache.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use datafusion::catalog::Session;
@@ -20,7 +21,7 @@ use log::debug;
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 use object_store::ObjectMeta;
-use object_store::path::Path as ObjectPath;
+use object_store::path::{Path as ObjectPath, PathPart};
 use sail_cache::scope::{
     CacheScopeContext, RouteCachePolicy, can_cache_after_policy_check,
     listing_route_cache_policy_with_version, read_route_cache_policy_with_version,
@@ -99,10 +100,28 @@ enum IcebergMetadataCacheEntry {
     Manifest(Arc<Manifest>),
 }
 
+#[derive(Debug, Default)]
+struct TableIndexEntry {
+    keys: HashSet<IcebergMetadataCacheKey>,
+    /// Maps each observed table location to the most recent cache key recorded with it so
+    /// stale locations whose keys have all been evicted are pruned automatically.
+    locations: HashMap<String, IcebergMetadataCacheKey>,
+}
+
+#[derive(Debug, Default)]
+struct TableKeyIndex {
+    entries: HashMap<(String, Vec<String>), TableIndexEntry>,
+    total_keys: usize,
+}
+
 /// Bounded LRU cache for parsed Iceberg table metadata, manifest lists, and manifests.
 #[derive(Debug)]
 pub struct IcebergMetadataCache {
     cache: Cache<IcebergMetadataCacheKey, IcebergMetadataCacheEntry>,
+    /// Secondary index mapping `(provider_id, normalized_catalog_table)` to cached keys and
+    /// table locations so catalog-level DDL such as `RENAME TABLE` can invalidate cached
+    /// metadata even when `file_listing_cache = none` without extra catalog RPCs.
+    table_keys: RwLock<TableKeyIndex>,
 }
 
 impl std::fmt::Debug for IcebergMetadataCacheEntry {
@@ -149,6 +168,7 @@ impl IcebergMetadataCache {
 
         Self {
             cache: builder.build(),
+            table_keys: RwLock::new(TableKeyIndex::default()),
         }
     }
 
@@ -159,6 +179,239 @@ impl IcebergMetadataCache {
     fn insert(&self, key: IcebergMetadataCacheKey, value: IcebergMetadataCacheEntry) {
         self.cache.insert(key, value);
     }
+
+    fn record_table_entry(
+        &self,
+        catalog_table: Option<&(String, Vec<String>)>,
+        key: &IcebergMetadataCacheKey,
+        table_locations: &[&str],
+    ) {
+        let Some((provider_id, table_parts)) = catalog_table else {
+            return;
+        };
+        if table_parts.is_empty() {
+            return;
+        }
+        let index_key = (
+            provider_id.to_ascii_lowercase(),
+            table_parts
+                .iter()
+                .map(|part| part.to_ascii_lowercase())
+                .collect::<Vec<_>>(),
+        );
+        if let Ok(mut table_keys) = self.table_keys.write() {
+            let inserted = {
+                let entry = table_keys.entries.entry(index_key).or_default();
+                let inserted = entry.keys.insert(key.clone());
+                for loc in table_locations {
+                    let trimmed = loc.trim();
+                    if !trimmed.is_empty() {
+                        entry.locations.insert(trimmed.to_string(), key.clone());
+                    }
+                }
+                inserted
+            };
+            if inserted {
+                table_keys.total_keys += 1;
+            }
+            // Keep secondary index memory bounded alongside the underlying LRU/TTL cache,
+            // even when many keys accumulate under a small number of tables.
+            if table_keys.total_keys > self.cache.entry_count() as usize + 64 {
+                self.cache.run_pending_tasks();
+                let mut live_keys = 0usize;
+                table_keys.entries.retain(|_, entry| {
+                    entry
+                        .keys
+                        .retain(|existing| self.cache.contains_key(existing));
+                    if entry.keys.is_empty() {
+                        entry.locations.clear();
+                        false
+                    } else {
+                        entry
+                            .locations
+                            .retain(|_, latest_key| entry.keys.contains(latest_key));
+                        live_keys += entry.keys.len();
+                        true
+                    }
+                });
+                table_keys.total_keys = live_keys;
+            }
+        }
+    }
+
+    /// Invalidates all cached metadata entries associated with any of `catalog_tables` in
+    /// `provider_id`, including manifest lists and manifests cached under the recorded table
+    /// locations.
+    ///
+    /// Matches both exact normalized paths and shorter suffixes (e.g. `["sail", "db", "t"]` vs
+    /// `["sail", "main", "db", "t"]` or `["db", "t"]`) recorded under the same `provider_id` by
+    /// stripping a leading `provider_id` segment before suffix comparison.
+    pub fn invalidate_tables(&self, provider_id: &str, catalog_tables: &[Vec<String>]) {
+        if catalog_tables.is_empty() {
+            return;
+        }
+        let normalized_provider = provider_id.to_ascii_lowercase();
+        let normalized_targets: Vec<Vec<String>> = catalog_tables
+            .iter()
+            .filter(|parts| !parts.is_empty())
+            .map(|parts| {
+                parts
+                    .iter()
+                    .map(|part| part.to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if normalized_targets.is_empty() {
+            return;
+        }
+
+        let mut keys_to_invalidate = Vec::new();
+        let mut locations_to_invalidate = HashSet::new();
+        if let Ok(mut table_keys) = self.table_keys.write() {
+            let mut removed_keys = 0usize;
+            table_keys
+                .entries
+                .retain(|(indexed_provider, indexed_parts), entry| {
+                    if indexed_provider != &normalized_provider {
+                        return true;
+                    }
+                    let indexed_rel = strip_provider_prefix(indexed_parts, &normalized_provider);
+                    let matches = normalized_targets.iter().any(|target| {
+                        let target_rel = strip_provider_prefix(target, &normalized_provider);
+                        !indexed_rel.is_empty()
+                            && !target_rel.is_empty()
+                            && (indexed_rel == target_rel
+                                || target_rel.ends_with(indexed_rel)
+                                || indexed_rel.ends_with(target_rel))
+                    });
+                    if matches {
+                        removed_keys += entry.keys.len();
+                        keys_to_invalidate.extend(entry.keys.iter().cloned());
+                        locations_to_invalidate.extend(entry.locations.keys().cloned());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            table_keys.total_keys = table_keys.total_keys.saturating_sub(removed_keys);
+        }
+        for key in keys_to_invalidate {
+            self.cache.invalidate(&key);
+        }
+        for location in locations_to_invalidate {
+            self.invalidate_location(&location);
+        }
+    }
+
+    /// Invalidates all cached metadata entries whose store scope matches `location` and whose
+    /// decoded object path falls under `location` (including bucket-root tables and
+    /// percent-encoded paths).
+    pub fn invalidate_location(&self, location: &str) {
+        let Ok(url) = Url::parse(location.trim()) else {
+            return;
+        };
+        let Ok(target_path) = ObjectPath::from_url_path(url.path()) else {
+            return;
+        };
+        let target_scope = canonical_store_scope(url.scheme(), url.authority());
+        let target_parts: Vec<PathPart<'_>> = target_path.parts().collect();
+
+        let matching_keys: Vec<IcebergMetadataCacheKey> = self
+            .cache
+            .iter()
+            .filter_map(|(key, _)| {
+                let scoped_path = match key.as_ref() {
+                    IcebergMetadataCacheKey::TableMetadataImmutable { scoped_path }
+                    | IcebergMetadataCacheKey::TableMetadataFingerprinted { scoped_path, .. }
+                    | IcebergMetadataCacheKey::ManifestList { scoped_path, .. }
+                    | IcebergMetadataCacheKey::Manifest { scoped_path } => scoped_path,
+                };
+                let mut parts = scoped_path.parts();
+                let scope_part = parts.next()?;
+                let cached_scope = extract_canonical_store_scope(scope_part.as_ref())?;
+                if cached_scope != target_scope {
+                    return None;
+                }
+                let matches = if target_parts.is_empty() {
+                    // Bucket-root table (e.g. `s3://my-table-bucket/`): evict all entries in this store.
+                    true
+                } else {
+                    parts
+                        .take(target_parts.len())
+                        .eq(target_parts.iter().cloned())
+                };
+                matches.then(|| (*key).clone())
+            })
+            .collect();
+        if matching_keys.is_empty() {
+            return;
+        }
+        for key in &matching_keys {
+            self.cache.invalidate(key);
+        }
+        if let Ok(mut table_keys) = self.table_keys.write() {
+            let mut removed_keys = 0usize;
+            table_keys.entries.retain(|_, entry| {
+                for key in &matching_keys {
+                    if entry.keys.remove(key) {
+                        removed_keys += 1;
+                    }
+                }
+                if entry.keys.is_empty() {
+                    false
+                } else {
+                    entry
+                        .locations
+                        .retain(|_, latest_key| entry.keys.contains(latest_key));
+                    true
+                }
+            });
+            table_keys.total_keys = table_keys.total_keys.saturating_sub(removed_keys);
+        }
+    }
+}
+
+fn strip_provider_prefix<'a>(parts: &'a [String], provider_id: &str) -> &'a [String] {
+    if parts.len() > 1 && parts[0] == provider_id {
+        &parts[1..]
+    } else {
+        parts
+    }
+}
+
+fn canonical_store_scope(scheme: &str, authority: &str) -> String {
+    let canonical_scheme = sail_common_datafusion::catalog::canonical_storage_scheme(scheme);
+    format!("{canonical_scheme}://{}/", authority.to_ascii_lowercase())
+}
+
+fn decode_percent_encoded(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            #[expect(clippy::cast_possible_truncation)]
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn extract_canonical_store_scope(scope_part: &str) -> Option<String> {
+    let raw_base = scope_part.split(' ').next()?;
+    let decoded = decode_percent_encoded(raw_base)?;
+    let url = Url::parse(&decoded).ok()?;
+    Some(canonical_store_scope(url.scheme(), url.authority()))
 }
 
 /// Session- or task-scoped handle to [`IcebergMetadataCache`] bound to a specific object store.
@@ -168,6 +421,8 @@ pub(crate) struct IcebergCacheContext {
     object_store_url: ObjectStoreUrl,
     cache_session_id: String,
     vended_object_stores: Option<Arc<VendedObjectStores>>,
+    catalog_table: Option<(String, Vec<String>)>,
+    table_location: Option<String>,
 }
 
 impl CacheScopeContext for IcebergCacheContext {
@@ -218,7 +473,29 @@ impl IcebergCacheContext {
             object_store_url,
             cache_session_id,
             vended_object_stores,
+            catalog_table: None,
+            table_location: Some(store_url.to_string()),
         }))
+    }
+
+    pub(crate) fn with_catalog_table(
+        self: Arc<Self>,
+        catalog_table: Option<(&str, &[String])>,
+    ) -> Arc<Self> {
+        let Some((provider_id, parts)) = catalog_table else {
+            return self;
+        };
+        if parts.is_empty() {
+            return self;
+        }
+        Arc::new(Self {
+            cache: Arc::clone(&self.cache),
+            object_store_url: self.object_store_url.clone(),
+            cache_session_id: self.cache_session_id.clone(),
+            vended_object_stores: self.vended_object_stores.clone(),
+            catalog_table: Some((provider_id.to_string(), parts.to_vec())),
+            table_location: self.table_location.clone(),
+        })
     }
 
     /// Rebind this cache handle to a different store URL (e.g. when metadata lives on another
@@ -233,6 +510,8 @@ impl IcebergCacheContext {
             object_store_url,
             cache_session_id: self.cache_session_id.clone(),
             vended_object_stores: self.vended_object_stores.clone(),
+            catalog_table: self.catalog_table.clone(),
+            table_location: self.table_location.clone(),
         }))
     }
 }
@@ -295,6 +574,7 @@ impl IcebergCacheContext {
         };
 
         if let Some(IcebergMetadataCacheEntry::TableMetadata(metadata)) = self.cache.get(&key) {
+            self.record_table_key(&key, Some(metadata.location.as_str()));
             log::trace!("Iceberg table metadata cache hit: {}", metadata_location);
             return CacheLookup::Hit(metadata);
         }
@@ -312,7 +592,12 @@ impl IcebergCacheContext {
         guard: Option<CacheInsertGuard>,
         metadata: Arc<TableMetadata>,
     ) {
-        self.store_entry(guard, IcebergMetadataCacheEntry::TableMetadata(metadata));
+        let extra_location = metadata.location.clone();
+        self.store_entry(
+            guard,
+            IcebergMetadataCacheEntry::TableMetadata(metadata),
+            Some(extra_location.as_str()),
+        );
     }
 
     pub(crate) fn lookup_manifest_list(
@@ -334,6 +619,7 @@ impl IcebergCacheContext {
         };
 
         if let Some(IcebergMetadataCacheEntry::ManifestList(list)) = self.cache.get(&key) {
+            self.record_table_key(&key, None);
             log::trace!(
                 "Iceberg manifest list cache hit: path={}, snapshot_id={}",
                 object_path,
@@ -355,7 +641,7 @@ impl IcebergCacheContext {
         guard: Option<CacheInsertGuard>,
         list: Arc<ManifestList>,
     ) {
-        self.store_entry(guard, IcebergMetadataCacheEntry::ManifestList(list));
+        self.store_entry(guard, IcebergMetadataCacheEntry::ManifestList(list), None);
     }
 
     pub(crate) fn lookup_manifest(&self, object_path: &ObjectPath) -> CacheLookup<Arc<Manifest>> {
@@ -370,6 +656,7 @@ impl IcebergCacheContext {
         let key = IcebergMetadataCacheKey::Manifest { scoped_path };
 
         if let Some(IcebergMetadataCacheEntry::Manifest(manifest)) = self.cache.get(&key) {
+            self.record_table_key(&key, None);
             log::trace!("Iceberg manifest cache hit: path={}", object_path);
             return CacheLookup::Hit(manifest);
         }
@@ -383,10 +670,29 @@ impl IcebergCacheContext {
     }
 
     pub(crate) fn store_manifest(&self, guard: Option<CacheInsertGuard>, manifest: Arc<Manifest>) {
-        self.store_entry(guard, IcebergMetadataCacheEntry::Manifest(manifest));
+        self.store_entry(guard, IcebergMetadataCacheEntry::Manifest(manifest), None);
     }
 
-    fn store_entry(&self, guard: Option<CacheInsertGuard>, entry: IcebergMetadataCacheEntry) {
+    fn record_table_key(&self, key: &IcebergMetadataCacheKey, extra_location: Option<&str>) {
+        let mut locations = Vec::new();
+        if let Some(loc) = self.table_location.as_deref() {
+            locations.push(loc);
+        }
+        if let Some(extra) = extra_location
+            && !locations.contains(&extra)
+        {
+            locations.push(extra);
+        }
+        self.cache
+            .record_table_entry(self.catalog_table.as_ref(), key, &locations);
+    }
+
+    fn store_entry(
+        &self,
+        guard: Option<CacheInsertGuard>,
+        entry: IcebergMetadataCacheEntry,
+        extra_location: Option<&str>,
+    ) {
         let Some(guard) = guard else {
             return;
         };
@@ -398,7 +704,8 @@ impl IcebergCacheContext {
             post_version,
             &post_policy,
         ) {
-            self.cache.insert(guard.key, entry);
+            self.cache.insert(guard.key.clone(), entry);
+            self.record_table_key(&guard.key, extra_location);
         }
     }
 }
@@ -1069,5 +1376,284 @@ mod tests {
             version: None,
         };
         assert!(listed_no_etag.matches_get_meta(&get_no_etag_exact));
+    }
+
+    #[test]
+    fn invalidate_location_handles_encoded_paths_bucket_root_and_cross_bucket_isolation() {
+        let cache = Arc::new(IcebergMetadataCache::new(Some(60), Some(64)));
+        let ctx = session_with_cache(Arc::clone(&cache));
+        let state = ctx.state();
+
+        // 1. Table with percent-encoded space in path on bucket-a.
+        let encoded_url = Url::parse("s3://bucket-a/db/my%20table/").expect("url");
+        let encoded_ctx = IcebergCacheContext::from_session(&state, &encoded_url).expect("ctx");
+        let encoded_meta_loc = "s3://bucket-a/db/my%20table/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
+        let encoded_meta_path = ObjectPath::from_url_path(
+            "/db/my%20table/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json",
+        )
+        .expect("decoded path");
+        let encoded_ml_path = ObjectPath::from_url_path(
+            "/db/my%20table/metadata/snap-1-1-9441e604-b3c2-498a-a45a-6320e8ab9006.avro",
+        )
+        .expect("decoded ml path");
+
+        // 2. Sibling path with same prefix in bucket-a (`/db/my table 2/`) and nested path
+        //    (`/archive/db/my table/`) must NOT be evicted.
+        let sibling_path = ObjectPath::from_url_path(
+            "/db/my%20table%202/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json",
+        )
+        .expect("sibling path");
+        let nested_path = ObjectPath::from_url_path(
+            "/archive/db/my%20table/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json",
+        )
+        .expect("nested path");
+
+        // 3. Identical path in unrelated `bucket-b` (Global cache cross-bucket isolation).
+        let bucket_b_url = Url::parse("s3://bucket-b/db/my%20table/").expect("url");
+        let bucket_b_ctx = IcebergCacheContext::from_session(&state, &bucket_b_url).expect("ctx");
+
+        // 4. Bucket-root table (`s3://bucket-root/`).
+        let root_url = Url::parse("s3://bucket-root/").expect("url");
+        let root_ctx = IcebergCacheContext::from_session(&state, &root_url).expect("ctx");
+        let root_meta_loc =
+            "s3://bucket-root/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
+        let root_meta_path =
+            ObjectPath::from("metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json");
+
+        // Populate all entries.
+        for (c, loc, path) in [
+            (&encoded_ctx, encoded_meta_loc, &encoded_meta_path),
+            (&encoded_ctx, encoded_meta_loc, &sibling_path),
+            (&encoded_ctx, encoded_meta_loc, &nested_path),
+            (&bucket_b_ctx, encoded_meta_loc, &encoded_meta_path),
+            (&root_ctx, root_meta_loc, &root_meta_path),
+        ] {
+            let guard = match c.lookup_table_metadata(loc, path, None) {
+                CacheLookup::Miss(g) => g,
+                CacheLookup::Hit(_) => None,
+            }
+            .expect("miss with guard");
+            c.store_table_metadata(
+                Some(guard),
+                Arc::new(dummy_table_metadata("s3://bucket-a/db/t")),
+            );
+        }
+        let ml_guard = match encoded_ctx.lookup_manifest_list(&encoded_ml_path, 1) {
+            CacheLookup::Miss(g) => g,
+            CacheLookup::Hit(_) => None,
+        }
+        .expect("ml miss");
+        encoded_ctx.store_manifest_list(Some(ml_guard), Arc::new(ManifestList::new(vec![])));
+
+        // Invalidate `s3a://bucket-a/db/my%20table` (scheme alias + percent-encoding).
+        cache.invalidate_location("s3a://bucket-a/db/my%20table");
+
+        assert!(matches!(
+            encoded_ctx.lookup_table_metadata(encoded_meta_loc, &encoded_meta_path, None),
+            CacheLookup::Miss(_)
+        ));
+        assert!(matches!(
+            encoded_ctx.lookup_manifest_list(&encoded_ml_path, 1),
+            CacheLookup::Miss(_)
+        ));
+        // Sibling, nested, bucket-b, and bucket-root entries must all remain cached!
+        assert!(matches!(
+            encoded_ctx.lookup_table_metadata(encoded_meta_loc, &sibling_path, None),
+            CacheLookup::Hit(_)
+        ));
+        assert!(matches!(
+            encoded_ctx.lookup_table_metadata(encoded_meta_loc, &nested_path, None),
+            CacheLookup::Hit(_)
+        ));
+        assert!(matches!(
+            bucket_b_ctx.lookup_table_metadata(encoded_meta_loc, &encoded_meta_path, None),
+            CacheLookup::Hit(_)
+        ));
+        assert!(matches!(
+            root_ctx.lookup_table_metadata(root_meta_loc, &root_meta_path, None),
+            CacheLookup::Hit(_)
+        ));
+
+        // Invalidate bucket-root table (`s3://bucket-root/` and `s3://bucket-root`).
+        cache.invalidate_location("s3://bucket-root/");
+        assert!(matches!(
+            root_ctx.lookup_table_metadata(root_meta_loc, &root_meta_path, None),
+            CacheLookup::Miss(_)
+        ));
+        // Repopulate and verify bucket-root without trailing slash also invalidates.
+        let root_guard = match root_ctx.lookup_table_metadata(root_meta_loc, &root_meta_path, None)
+        {
+            CacheLookup::Miss(g) => g,
+            CacheLookup::Hit(_) => None,
+        }
+        .expect("root miss");
+        root_ctx.store_table_metadata(
+            Some(root_guard),
+            Arc::new(dummy_table_metadata("s3://bucket-root")),
+        );
+        assert!(matches!(
+            root_ctx.lookup_table_metadata(root_meta_loc, &root_meta_path, None),
+            CacheLookup::Hit(_)
+        ));
+        cache.invalidate_location("s3://bucket-root");
+        assert!(matches!(
+            root_ctx.lookup_table_metadata(root_meta_loc, &root_meta_path, None),
+            CacheLookup::Miss(_)
+        ));
+        // bucket-b must still remain cached.
+        assert!(matches!(
+            bucket_b_ctx.lookup_table_metadata(encoded_meta_loc, &encoded_meta_path, None),
+            CacheLookup::Hit(_)
+        ));
+    }
+
+    #[test]
+    fn invalidate_tables_evicts_table_metadata_and_manifests_without_listing_cache() {
+        let cache = Arc::new(IcebergMetadataCache::new(Some(60), Some(64)));
+        let ctx = session_with_cache(Arc::clone(&cache));
+        let state = ctx.state();
+
+        let src_url = Url::parse("s3://warehouse/db/src/").expect("url");
+        let short_name = vec!["unity".to_string(), "db".to_string(), "src".to_string()];
+        let src_table_ctx = IcebergCacheContext::from_session(&state, &src_url)
+            .expect("ctx")
+            .with_catalog_table(Some(("unity", &short_name)));
+        // Manifest scan uses a context without catalog_table (matching `IcebergScan::plan_files`).
+        let src_scan_ctx = IcebergCacheContext::from_session(&state, &src_url).expect("scan ctx");
+
+        let other_url = Url::parse("s3://warehouse/db2/src/").expect("url");
+        let other_name = vec!["unity".to_string(), "db2".to_string(), "src".to_string()];
+        let other_ctx = IcebergCacheContext::from_session(&state, &other_url)
+            .expect("ctx")
+            .with_catalog_table(Some(("unity", &other_name)));
+
+        let src_meta_loc = "s3://warehouse/db/src/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
+        let src_meta_path = ObjectPath::from(
+            "db/src/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json",
+        );
+        let src_ml_path =
+            ObjectPath::from("db/src/metadata/snap-1-1-9441e604-b3c2-498a-a45a-6320e8ab9006.avro");
+        let other_meta_loc = "s3://warehouse/db2/src/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
+        let other_meta_path = ObjectPath::from(
+            "db2/src/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json",
+        );
+
+        let guard = match src_table_ctx.lookup_table_metadata(src_meta_loc, &src_meta_path, None) {
+            CacheLookup::Miss(g) => g,
+            CacheLookup::Hit(_) => None,
+        }
+        .expect("miss");
+        src_table_ctx.store_table_metadata(
+            Some(guard),
+            Arc::new(dummy_table_metadata("s3://warehouse/db/src")),
+        );
+
+        let ml_guard = match src_scan_ctx.lookup_manifest_list(&src_ml_path, 1) {
+            CacheLookup::Miss(g) => g,
+            CacheLookup::Hit(_) => None,
+        }
+        .expect("ml miss");
+        src_scan_ctx.store_manifest_list(Some(ml_guard), Arc::new(ManifestList::new(vec![])));
+
+        let other_guard =
+            match other_ctx.lookup_table_metadata(other_meta_loc, &other_meta_path, None) {
+                CacheLookup::Miss(g) => g,
+                CacheLookup::Hit(_) => None,
+            }
+            .expect("other miss");
+        other_ctx.store_table_metadata(
+            Some(other_guard),
+            Arc::new(dummy_table_metadata("s3://warehouse/db2/src")),
+        );
+
+        // Exercise IcebergLakeSource::prepare_table_cache_invalidation with empty `locations`
+        // (simulating `file_listing_cache = none`) and canonical table name `["unity", "main", "DB", "SRC"]`.
+        let invalidator =
+            sail_common_datafusion::lakesource::LakeSource::prepare_table_cache_invalidation(
+                &crate::IcebergLakeSource,
+                ctx.task_ctx().as_ref(),
+            )
+            .expect("invalidator");
+        invalidator(
+            "unity",
+            &[vec![
+                "unity".to_string(),
+                "main".to_string(),
+                "DB".to_string(),
+                "SRC".to_string(),
+            ]],
+            &[],
+        );
+
+        // Both table metadata AND scan-cached manifest list for `db.src` must be evicted.
+        assert!(matches!(
+            src_table_ctx.lookup_table_metadata(src_meta_loc, &src_meta_path, None),
+            CacheLookup::Miss(_)
+        ));
+        assert!(matches!(
+            src_scan_ctx.lookup_manifest_list(&src_ml_path, 1),
+            CacheLookup::Miss(_)
+        ));
+        // Unrelated table in `db2` must remain cached.
+        assert!(matches!(
+            other_ctx.lookup_table_metadata(other_meta_loc, &other_meta_path, None),
+            CacheLookup::Hit(_)
+        ));
+    }
+
+    #[test]
+    fn secondary_table_key_index_stays_bounded_for_single_table_with_many_commits() {
+        let max_entries = 16u64;
+        let cache = Arc::new(IcebergMetadataCache::new(Some(60), Some(max_entries)));
+        let ctx = session_with_cache(Arc::clone(&cache));
+        let state = ctx.state();
+
+        let table_url = Url::parse("s3://warehouse/db/hot_table/").expect("url");
+        let table_name = vec![
+            "unity".to_string(),
+            "db".to_string(),
+            "hot_table".to_string(),
+        ];
+        let table_ctx = IcebergCacheContext::from_session(&state, &table_url)
+            .expect("ctx")
+            .with_catalog_table(Some(("unity", &table_name)));
+
+        let total_inserts = max_entries as usize + 150;
+        for i in 0..total_inserts {
+            let uuid = Uuid::new_v4();
+            let meta_loc =
+                format!("s3://warehouse/db/hot_table/metadata/{i:05}-{uuid}.metadata.json");
+            let meta_path =
+                ObjectPath::from(format!("db/hot_table/metadata/{i:05}-{uuid}.metadata.json"));
+            let guard = match table_ctx.lookup_table_metadata(&meta_loc, &meta_path, None) {
+                CacheLookup::Miss(g) => g,
+                CacheLookup::Hit(_) => None,
+            }
+            .expect("miss");
+            table_ctx.store_table_metadata(
+                Some(guard),
+                Arc::new(dummy_table_metadata(&format!(
+                    "s3://warehouse/db/hot_table/rev_{i}"
+                ))),
+            );
+        }
+
+        let index = cache.table_keys.read().expect("read table_keys");
+        let actual_keys: usize = index.entries.values().map(|entry| entry.keys.len()).sum();
+        let actual_locations: usize = index
+            .entries
+            .values()
+            .map(|entry| entry.locations.len())
+            .sum();
+        assert_eq!(index.total_keys, actual_keys);
+        assert!(
+            index.total_keys <= max_entries as usize + 64,
+            "expected indexed keys to stay bounded near max_entries ({max_entries}), got {}",
+            index.total_keys
+        );
+        assert!(
+            actual_locations <= max_entries as usize + 65,
+            "expected indexed locations to stay bounded, got {actual_locations}"
+        );
     }
 }

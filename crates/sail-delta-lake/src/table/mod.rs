@@ -926,7 +926,8 @@ where
         Some(lakehouse_table) => {
             try_open_resolved_table(ctx, lakehouse_table, log_store, config, version, false).await
         }
-        None => match load_table_snapshot(ctx, log_store, config, version, false, None).await {
+        None => match load_table_snapshot(ctx, log_store, config, version, false, None, None).await
+        {
             Ok(table) => Ok(Some(table)),
             Err(DeltaTableError::MissingDeltaLog | DeltaTableError::FileNotFound(_)) => Ok(None),
             Err(error) => Err(open_table_error(error)),
@@ -955,7 +956,8 @@ where
             try_open_resolved_table_inner(ctx, lakehouse_table, log_store, config, version, false)
                 .await
         }
-        None => match load_table_snapshot(ctx, log_store, config, version, false, None).await {
+        None => match load_table_snapshot(ctx, log_store, config, version, false, None, None).await
+        {
             Ok(table) => Ok(Some(table)),
             Err(
                 DeltaTableError::MissingVersion
@@ -993,6 +995,7 @@ async fn load_table_snapshot<C>(
     version: Option<i64>,
     authoritative: bool,
     table_id: Option<&str>,
+    catalog_table: Option<(&str, &[String])>,
 ) -> DeltaResult<DeltaTable>
 where
     C: SessionExtensionAccessor + ?Sized,
@@ -1004,6 +1007,7 @@ where
         version,
         authoritative,
         table_id,
+        catalog_table,
     )
     .await?;
     let mut table = DeltaTable::new(log_store, config);
@@ -1041,7 +1045,9 @@ where
             Ok(None) => Err(DeltaTableError::MissingDeltaLog),
             Err(error) => Err(DeltaTableError::from(error)),
         },
-        None => load_table_snapshot(ctx, log_store, config, version, authoritative, None).await,
+        None => {
+            load_table_snapshot(ctx, log_store, config, version, authoritative, None, None).await
+        }
     }
 }
 
@@ -1134,6 +1140,10 @@ where
             ..Default::default()
         }
     };
+    let catalog_table_ref = Some((
+        lakehouse_table.catalog_provider_id.0.as_str(),
+        lakehouse_table.catalog_table(),
+    ));
     match load_table_snapshot(
         ctx,
         log_store.clone(),
@@ -1141,6 +1151,7 @@ where
         detect_version,
         authoritative,
         lakehouse_table.table_identity.table_id.as_deref(),
+        catalog_table_ref,
     )
     .await
     {
@@ -1175,6 +1186,7 @@ where
                     version,
                     authoritative,
                     lakehouse_table.table_identity.table_id.as_deref(),
+                    catalog_table_ref,
                 )
                 .await
                 .map_err(open_table_error)?;
@@ -1274,6 +1286,10 @@ where
         ..config
     };
     let table_id = lakehouse_table.table_identity.table_id.as_deref();
+    let catalog_table_ref = Some((
+        lakehouse_table.catalog_provider_id.0.as_str(),
+        lakehouse_table.catalog_table(),
+    ));
     match load_table_snapshot(
         ctx,
         log_store.clone(),
@@ -1281,6 +1297,7 @@ where
         version,
         authoritative,
         table_id,
+        catalog_table_ref,
     )
     .await
     {
@@ -1297,6 +1314,7 @@ where
                     version,
                     authoritative,
                     table_id,
+                    catalog_table_ref,
                 )
                 .await
                 .map_err(open_table_error)?;

@@ -41,7 +41,7 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
         .map(|_| &s[prefix.len()..])
 }
 
-fn normalize_location_for_comparison(location: &str) -> String {
+pub(crate) fn normalize_location_for_comparison(location: &str) -> String {
     let trimmed = location.trim().trim_end_matches('/');
     if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "file://") {
         if let Some(after_host) = strip_ascii_prefix_ignore_case(rest, "localhost/") {
@@ -231,7 +231,7 @@ impl GlueCatalogProvider {
         }
     }
 
-    async fn fetch_database(
+    pub(super) async fn fetch_database(
         &self,
         database: &Namespace,
     ) -> CatalogResult<aws_sdk_glue::types::Database> {
@@ -265,7 +265,11 @@ impl GlueCatalogProvider {
         }
     }
 
-    async fn fetch_table(&self, database: &Namespace, table: &str) -> CatalogResult<Table> {
+    pub(super) async fn fetch_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Table> {
         let database_name = Self::database_name(database)?;
 
         let result = self
@@ -2320,6 +2324,23 @@ impl CatalogProvider for GlueCatalogProvider {
                 }
             }
         }
+    }
+
+    async fn rename_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        destination_database: &Namespace,
+        destination_table: &str,
+    ) -> CatalogResult<()> {
+        crate::rename::rename_glue_table(
+            self,
+            database,
+            table,
+            destination_database,
+            destination_table,
+        )
+        .await
     }
 
     async fn alter_table(

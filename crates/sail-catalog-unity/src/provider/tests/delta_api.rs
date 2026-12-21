@@ -387,3 +387,574 @@ async fn test_get_lakehouse_table_parallel_v1_overlap_and_fallback_cases() {
         t0.elapsed()
     );
 }
+
+#[tokio::test]
+async fn test_rename_delta_table_v1_managed_external_and_idempotent() {
+    use serde_json::json;
+    use wiremock::matchers::{body_json, path_regex};
+
+    let legacy_table_path = |name: &str| {
+        let pat = name.replace('_', "(?:_|%5[Ff])");
+        path_regex(format!(
+            r"^/tables/main(?:\.|%2[Ee])default(?:\.|%2[Ee]){pat}$"
+        ))
+    };
+    let delta_rename_path = |name: &str| {
+        let pat = name.replace('_', "(?:_|%5[Ff])");
+        path_regex(format!(
+            r"^/delta/v1/catalogs/main/schemas/default/tables/{pat}/rename$"
+        ))
+    };
+
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("src_managed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "src_managed",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": DELTA_TABLE_ID,
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "columns": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("src_external"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "src_external",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": "22222222-2222-2222-2222-222222222222",
+            "table_type": "EXTERNAL",
+            "data_source_format": "DELTA",
+            "storage_location": "s3://bucket/ext",
+            "columns": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(delta_rename_path("src_managed"))
+        .and(body_json(json!({"new-name": "dst_managed"})))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(delta_rename_path("src_external"))
+        .and(body_json(json!({"new-name": "dst_external"})))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = mock_provider(&server, "main");
+    let ns_short = Namespace::try_from(vec!["default"]).unwrap();
+    let ns_full = Namespace::try_from(vec!["MAIN", "DEFAULT"]).unwrap();
+
+    // Managed Delta rename (accepting short -> canonical same schema)
+    provider
+        .rename_table(&ns_short, "src_managed", &ns_full, "dst_managed")
+        .await
+        .unwrap();
+
+    // External Delta rename
+    provider
+        .rename_table(&ns_short, "src_external", &ns_short, "dst_external")
+        .await
+        .unwrap();
+
+    // Same-name rename (case-insensitive) is an idempotent no-op without POST .../rename
+    provider
+        .rename_table(&ns_short, "src_managed", &ns_short, "SRC_MANAGED")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_rename_delta_table_rejects_cross_schema_legacy_non_delta_and_maps_errors() {
+    use sail_catalog::error::CatalogObject;
+    use serde_json::json;
+    use wiremock::matchers::path_regex;
+
+    let legacy_table_path = |name: &str| {
+        let pat = name.replace('_', "(?:_|%5[Ff])");
+        path_regex(format!(
+            r"^/tables/main(?:\.|%2[Ee])default(?:\.|%2[Ee]){pat}$"
+        ))
+    };
+    let delta_rename_path = |name: &str| {
+        let pat = name.replace('_', "(?:_|%5[Ff])");
+        path_regex(format!(
+            r"^/delta/v1/catalogs/main/schemas/default/tables/{pat}/rename$"
+        ))
+    };
+
+    let server = MockServer::start().await;
+    let ns1 = Namespace::try_from(vec!["default"]).unwrap();
+    let ns2 = Namespace::try_from(vec!["other"]).unwrap();
+    let other_cat = Namespace::try_from(vec!["other_cat", "default"]).unwrap();
+
+    // Cross-schema and cross-catalog rejected without any HTTP calls
+    let provider = mock_provider(&server, "main");
+    let err = provider
+        .rename_table(&ns1, "src", &ns2, "dst")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
+    let err = provider
+        .rename_table(&ns1, "src", &other_cat, "dst")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
+    assert!(received_targets(&server).await.is_empty());
+
+    // Legacy Preview API returns NotSupported without probing /delta/v1
+    let legacy_provider = mock_provider(&server, "main").with_legacy_delta_api();
+    let err = legacy_provider
+        .rename_table(&ns1, "src", &ns1, "dst")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
+    assert!(received_targets(&server).await.is_empty());
+
+    // V1 server: reject non-Delta table, map 409 AlreadyExists, 404 NoSuchTable, 501 NotImplemented
+    mount_delta_config_ok(&server).await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("parquet_tbl"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "parquet_tbl",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": "33333333-3333-3333-3333-333333333333",
+            "table_type": "EXTERNAL",
+            "data_source_format": "PARQUET",
+            "storage_location": "s3://bucket/parquet_tbl",
+            "columns": []
+        })))
+        .mount(&server)
+        .await;
+    let err = provider
+        .rename_table(&ns1, "parquet_tbl", &ns1, "dst")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
+
+    for (src_name, status, body, check_kind) in [
+        (
+            "t_conflict",
+            409,
+            json!({"error": {"type": "AlreadyExistsException", "code": 409, "message": "exists"}}),
+            "already_exists",
+        ),
+        (
+            "t_missing_race",
+            404,
+            json!({"error": {"type": "NoSuchTableException", "code": 404, "message": "gone"}}),
+            "not_found",
+        ),
+        (
+            "t_unimplemented",
+            501,
+            json!({"message": "not implemented"}),
+            "not_supported",
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(legacy_table_path(src_name))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": src_name,
+                "catalog_name": "main",
+                "schema_name": "default",
+                "table_id": DELTA_TABLE_ID,
+                "table_type": "MANAGED",
+                "data_source_format": "DELTA",
+                "storage_location": DELTA_TABLE_URI,
+                "columns": []
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(delta_rename_path(src_name))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        if check_kind == "not_supported" {
+            Mock::given(method("PATCH"))
+                .and(legacy_table_path(src_name))
+                .respond_with(ResponseTemplate::new(405).set_body_string("method not allowed"))
+                .mount(&server)
+                .await;
+        }
+        let err = provider
+            .rename_table(&ns1, src_name, &ns1, "dst")
+            .await
+            .unwrap_err();
+        match check_kind {
+            "already_exists" => assert!(
+                matches!(err, CatalogError::AlreadyExists(CatalogObject::Table, _)),
+                "{err:?}"
+            ),
+            "not_found" => assert!(
+                matches!(err, CatalogError::NotFound(CatalogObject::Table, _)),
+                "{err:?}"
+            ),
+            "not_supported" => assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}"),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_rename_delta_table_indeterminate_503_readback_confirms_by_table_id() {
+    use serde_json::json;
+    use wiremock::matchers::{path, path_regex};
+
+    let legacy_table_path = |name: &str| {
+        path_regex(format!(
+            r"^/tables/main(?:\.|%2[Ee])default(?:\.|%2[Ee]){name}$"
+        ))
+    };
+
+    // Case 1: 503 after server actually renamed -> readback sees old=404, new=same table_id -> Ok(())
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("src"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "src",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": DELTA_TABLE_ID,
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "columns": []
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("src"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error_code": "TABLE_DOES_NOT_EXIST",
+            "message": "not found"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("dst"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "dst",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": DELTA_TABLE_ID,
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "columns": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/delta/v1/catalogs/main/schemas/default/tables/src/rename",
+        ))
+        .respond_with(ResponseTemplate::new(503).set_body_string("lost reply"))
+        .mount(&server)
+        .await;
+
+    let provider = mock_provider(&server, "main");
+    let ns = Namespace::try_from(vec!["default"]).unwrap();
+    provider.rename_table(&ns, "src", &ns, "dst").await.unwrap();
+
+    // Case 2: 503 when destination has a DIFFERENT table_id -> CommitStateUnknown (must not false-confirm)
+    let server2 = MockServer::start().await;
+    mount_delta_config_ok(&server2).await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("src"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "src",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": DELTA_TABLE_ID,
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "columns": []
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server2)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("src"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error_code": "TABLE_DOES_NOT_EXIST",
+            "message": "not found"
+        })))
+        .mount(&server2)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("dst"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "dst",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": "99999999-9999-9999-9999-999999999999",
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": "s3://bucket/other",
+            "columns": []
+        })))
+        .mount(&server2)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/delta/v1/catalogs/main/schemas/default/tables/src/rename",
+        ))
+        .respond_with(ResponseTemplate::new(503).set_body_string("lost reply"))
+        .mount(&server2)
+        .await;
+
+    let provider2 = mock_provider(&server2, "main");
+    let err = provider2
+        .rename_table(&ns, "src", &ns, "dst")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CatalogError::CommitStateUnknown(_)),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_rename_delta_table_falls_back_to_patch_when_delta_v1_rename_unavailable() {
+    use sail_catalog::error::CatalogObject;
+    use serde_json::json;
+    use wiremock::matchers::{body_json, path_regex};
+
+    let legacy_table_path = |name: &str| {
+        let pat = name.replace('_', "(?:_|%5[Ff])");
+        path_regex(format!(
+            r"^/tables/main(?:\.|%2[Ee])default(?:\.|%2[Ee]){pat}$"
+        ))
+    };
+    let delta_rename_path = |name: &str| {
+        let pat = name.replace('_', "(?:_|%5[Ff])");
+        path_regex(format!(
+            r"^/delta/v1/catalogs/main/schemas/default/tables/{pat}/rename$"
+        ))
+    };
+    let delta_table_json = |name: &str, table_id: &str| {
+        json!({
+            "name": name,
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": table_id,
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "columns": []
+        })
+    };
+
+    // 1. V1 server returning 404 ENDPOINT_NOT_FOUND on /delta/v1/.../rename falls back to PATCH /tables/{full_name}
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("src_patch"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(delta_table_json("src_patch", DELTA_TABLE_ID)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(delta_rename_path("src_patch"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error_code": "ENDPOINT_NOT_FOUND",
+            "message": "Endpoint not found"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(legacy_table_path("src_patch"))
+        .and(body_json(json!({"new_name": "dst_patch"})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(delta_table_json("dst_patch", DELTA_TABLE_ID)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = mock_provider(&server, "main");
+    let ns = Namespace::try_from(vec!["default"]).unwrap();
+    provider
+        .rename_table(&ns, "src_patch", &ns, "dst_patch")
+        .await
+        .unwrap();
+
+    // 2. PATCH fallback maps 409/400 conflict, 404 TABLE_DOES_NOT_EXIST, and 405 NotSupported
+    for (src_name, patch_status, patch_body, expected) in [
+        (
+            "patch_conflict",
+            409,
+            json!({"error_code": "RESOURCE_ALREADY_EXISTS", "message": "already exists"}),
+            "already_exists",
+        ),
+        (
+            "patch_missing",
+            404,
+            json!({"error_code": "TABLE_DOES_NOT_EXIST", "message": "not found"}),
+            "not_found",
+        ),
+        (
+            "patch_unsupported",
+            405,
+            json!({"message": "method not allowed"}),
+            "not_supported",
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(legacy_table_path(src_name))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(delta_table_json(src_name, DELTA_TABLE_ID)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(delta_rename_path(src_name))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "error_code": "ENDPOINT_NOT_FOUND",
+                "message": "Endpoint not found"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(legacy_table_path(src_name))
+            .respond_with(ResponseTemplate::new(patch_status).set_body_json(patch_body))
+            .mount(&server)
+            .await;
+        let err = provider
+            .rename_table(&ns, src_name, &ns, "dst")
+            .await
+            .unwrap_err();
+        match expected {
+            "already_exists" => assert!(
+                matches!(err, CatalogError::AlreadyExists(CatalogObject::Table, _)),
+                "{err:?}"
+            ),
+            "not_found" => assert!(
+                matches!(err, CatalogError::NotFound(CatalogObject::Table, _)),
+                "{err:?}"
+            ),
+            "not_supported" => assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}"),
+            _ => unreachable!(),
+        }
+    }
+
+    // 3. PATCH fallback 503 indeterminate reply confirms completion by table_id readback
+    Mock::given(method("GET"))
+        .and(legacy_table_path("patch_503"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(delta_table_json("patch_503", DELTA_TABLE_ID)),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("patch_503"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error_code": "TABLE_DOES_NOT_EXIST",
+            "message": "not found"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("patch_503_dst"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(delta_table_json("patch_503_dst", DELTA_TABLE_ID)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(delta_rename_path("patch_503"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error_code": "ENDPOINT_NOT_FOUND",
+            "message": "Endpoint not found"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(legacy_table_path("patch_503"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("lost reply"))
+        .mount(&server)
+        .await;
+    provider
+        .rename_table(&ns, "patch_503", &ns, "patch_503_dst")
+        .await
+        .unwrap();
+
+    // 4. Preview-only server without /delta/v1 still succeeds if PATCH /tables/{full_name} is supported,
+    //    and returns NotSupported if PATCH returns 405.
+    let preview_server = MockServer::start().await;
+    mount_delta_config(&preview_server, ResponseTemplate::new(404)).await;
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/delta/v1/catalogs/main/schemas/default/tables/.*$",
+        ))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&preview_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("preview_ok"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(delta_table_json("preview_ok", DELTA_TABLE_ID)),
+        )
+        .mount(&preview_server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(legacy_table_path("preview_ok"))
+        .and(body_json(json!({"new_name": "preview_renamed"})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(delta_table_json("preview_renamed", DELTA_TABLE_ID)),
+        )
+        .expect(1)
+        .mount(&preview_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("preview_405"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(delta_table_json("preview_405", DELTA_TABLE_ID)),
+        )
+        .mount(&preview_server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(legacy_table_path("preview_405"))
+        .respond_with(ResponseTemplate::new(405))
+        .expect(1)
+        .mount(&preview_server)
+        .await;
+
+    let preview_provider = mock_provider(&preview_server, "main");
+    preview_provider
+        .rename_table(&ns, "preview_ok", &ns, "preview_renamed")
+        .await
+        .unwrap();
+    let err = preview_provider
+        .rename_table(&ns, "preview_405", &ns, "preview_dst")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
+}

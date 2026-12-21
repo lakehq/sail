@@ -18,7 +18,8 @@
 //!   or compaction file fingerprint is unchanged, and rechecks the vended route policy after
 //!   listing.
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -102,9 +103,18 @@ struct CachedDeltaSnapshot {
     validator: SnapshotValidator,
 }
 
+#[derive(Debug, Default)]
+struct TableKeyIndex {
+    entries: HashMap<(String, Vec<String>), HashSet<DeltaSnapshotCacheKey>>,
+    total_keys: usize,
+}
+
 #[derive(Debug)]
 pub struct DeltaSnapshotCache {
     cache: Cache<DeltaSnapshotCacheKey, CachedDeltaSnapshot>,
+    /// Secondary index mapping `(provider_id, normalized_catalog_table)` to cached snapshot keys
+    /// so catalog-level DDL such as `RENAME TABLE` can invalidate snapshots without extra RPCs.
+    table_keys: RwLock<TableKeyIndex>,
 }
 
 impl std::fmt::Debug for CachedDeltaSnapshot {
@@ -145,8 +155,190 @@ impl DeltaSnapshotCache {
 
         Self {
             cache: builder.build(),
+            table_keys: RwLock::new(TableKeyIndex::default()),
         }
     }
+
+    fn record_table_key(
+        &self,
+        catalog_table: Option<(&str, &[String])>,
+        key: &DeltaSnapshotCacheKey,
+    ) {
+        let Some((provider_id, table_parts)) = catalog_table else {
+            return;
+        };
+        if table_parts.is_empty() {
+            return;
+        }
+        let index_key = (
+            provider_id.to_ascii_lowercase(),
+            table_parts
+                .iter()
+                .map(|part| part.to_ascii_lowercase())
+                .collect::<Vec<_>>(),
+        );
+        if let Ok(mut table_keys) = self.table_keys.write() {
+            let inserted = table_keys
+                .entries
+                .entry(index_key)
+                .or_default()
+                .insert(key.clone());
+            if inserted {
+                table_keys.total_keys += 1;
+            }
+            // Keep secondary index memory bounded alongside the underlying LRU/TTL cache,
+            // even when many keys accumulate under a small number of tables.
+            if table_keys.total_keys > self.cache.entry_count() as usize + 64 {
+                self.cache.run_pending_tasks();
+                let mut live_keys = 0usize;
+                table_keys.entries.retain(|_, cached_keys| {
+                    cached_keys.retain(|existing| self.cache.contains_key(existing));
+                    live_keys += cached_keys.len();
+                    !cached_keys.is_empty()
+                });
+                table_keys.total_keys = live_keys;
+            }
+        }
+    }
+
+    /// Invalidates all cached snapshots associated with any of `catalog_tables` in `provider_id`.
+    ///
+    /// Matches both exact normalized paths and shorter suffixes (e.g. `["sail", "db", "t"]` vs
+    /// `["sail", "main", "db", "t"]` or `["db", "t"]`) recorded under the same `provider_id` by
+    /// stripping a leading `provider_id` segment before suffix comparison.
+    pub fn invalidate_tables(&self, provider_id: &str, catalog_tables: &[Vec<String>]) {
+        if catalog_tables.is_empty() {
+            return;
+        }
+        let normalized_provider = provider_id.to_ascii_lowercase();
+        let normalized_targets: Vec<Vec<String>> = catalog_tables
+            .iter()
+            .filter(|parts| !parts.is_empty())
+            .map(|parts| {
+                parts
+                    .iter()
+                    .map(|part| part.to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if normalized_targets.is_empty() {
+            return;
+        }
+
+        let mut keys_to_invalidate = Vec::new();
+        if let Ok(mut table_keys) = self.table_keys.write() {
+            let mut removed_keys = 0usize;
+            table_keys
+                .entries
+                .retain(|(indexed_provider, indexed_parts), cached_keys| {
+                    if indexed_provider != &normalized_provider {
+                        return true;
+                    }
+                    let indexed_rel = strip_provider_prefix(indexed_parts, &normalized_provider);
+                    let matches = normalized_targets.iter().any(|target| {
+                        let target_rel = strip_provider_prefix(target, &normalized_provider);
+                        !indexed_rel.is_empty()
+                            && !target_rel.is_empty()
+                            && (indexed_rel == target_rel
+                                || target_rel.ends_with(indexed_rel)
+                                || indexed_rel.ends_with(target_rel))
+                    });
+                    if matches {
+                        removed_keys += cached_keys.len();
+                        keys_to_invalidate.extend(cached_keys.iter().cloned());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            table_keys.total_keys = table_keys.total_keys.saturating_sub(removed_keys);
+        }
+        for key in keys_to_invalidate {
+            self.cache.invalidate(&key);
+        }
+    }
+
+    /// Invalidates all cached snapshots whose table URL matches `location`.
+    pub fn invalidate_location(&self, location: &str) {
+        let Some(target) = normalize_table_location(location) else {
+            return;
+        };
+        let matching_keys: Vec<DeltaSnapshotCacheKey> = self
+            .cache
+            .iter()
+            .filter_map(|(key, cached)| {
+                let cached_loc = normalize_table_location(cached.snapshot.table_url().as_str())?;
+                (cached_loc == target).then(|| (*key).clone())
+            })
+            .collect();
+        if matching_keys.is_empty() {
+            return;
+        }
+        for key in &matching_keys {
+            self.cache.invalidate(key);
+        }
+        if let Ok(mut table_keys) = self.table_keys.write() {
+            let mut removed_keys = 0usize;
+            table_keys.entries.retain(|_, cached_keys| {
+                for key in &matching_keys {
+                    if cached_keys.remove(key) {
+                        removed_keys += 1;
+                    }
+                }
+                !cached_keys.is_empty()
+            });
+            table_keys.total_keys = table_keys.total_keys.saturating_sub(removed_keys);
+        }
+    }
+}
+
+fn strip_provider_prefix<'a>(parts: &'a [String], provider_id: &str) -> &'a [String] {
+    if parts.len() > 1 && parts[0] == provider_id {
+        &parts[1..]
+    } else {
+        parts
+    }
+}
+
+fn normalize_table_location(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(url) = Url::parse(trimmed) {
+        let scheme = sail_common_datafusion::catalog::canonical_storage_scheme(url.scheme());
+        let raw_authority = url.authority().to_ascii_lowercase();
+        let authority = if scheme == "file" && raw_authority == "localhost" {
+            ""
+        } else {
+            raw_authority.as_str()
+        };
+        let decoded_path = object_store::path::Path::from_url_path(url.path())
+            .ok()
+            .map(|path| path.as_ref().to_string());
+        let path = match decoded_path.as_deref() {
+            Some(decoded) => decoded,
+            None => url.path().trim_matches('/'),
+        };
+        let mut normalized = if path.is_empty() {
+            format!("{scheme}://{authority}")
+        } else {
+            format!("{scheme}://{authority}/{path}")
+        };
+        if normalized.ends_with("://") {
+            normalized.push('/');
+        }
+        return Some(normalized);
+    }
+    if trimmed.starts_with('/') {
+        let stripped = trimmed.trim_end_matches('/');
+        return Some(if stripped.is_empty() {
+            "file:///".to_string()
+        } else {
+            format!("file://{stripped}")
+        });
+    }
+    Some(trimmed.trim_end_matches('/').to_string())
 }
 
 struct CacheScopeGuard {
@@ -398,6 +590,7 @@ pub(crate) async fn load_cached_delta_snapshot<C>(
     version: Option<i64>,
     authoritative: bool,
     table_id: Option<&str>,
+    catalog_table: Option<(&str, &[String])>,
 ) -> DeltaResult<Arc<DeltaSnapshot>>
 where
     C: SessionExtensionAccessor + ?Sized,
@@ -447,6 +640,7 @@ where
                         SnapshotValidator::CatalogManaged(cached_commits) if cached_commits == commits
                     );
                 if validator_matches && satisfies_requirements(cached, config, authoritative) {
+                    cache.record_table_key(catalog_table, &guard.key);
                     debug!(
                         "Delta snapshot cache HIT (catalog-managed) for {} at version {}",
                         table_url,
@@ -489,6 +683,7 @@ where
                             && summary.matches_cached(version, cached_version, cached_fp)
                             && satisfies_requirements(cached, config, authoritative)
                         {
+                            cache.record_table_key(catalog_table, &guard.key);
                             debug!(
                                 "Delta snapshot cache HIT (storage-validated) for {} at version {}",
                                 table_url, cached_version
@@ -583,13 +778,14 @@ where
                     authoritative,
                 ) {
                     cache.cache.insert(
-                        guard.key,
+                        guard.key.clone(),
                         CachedDeltaSnapshot {
                             snapshot: Arc::clone(&snapshot),
                             authoritative,
                             validator,
                         },
                     );
+                    cache.record_table_key(catalog_table, &guard.key);
                 }
             }
         } else if invalidated_stale {
@@ -907,7 +1103,8 @@ mod tests {
             ..Default::default()
         };
         let s_header =
-            load_cached_delta_snapshot(&ctx, &log_store, &header_cfg, None, false, None).await?;
+            load_cached_delta_snapshot(&ctx, &log_store, &header_cfg, None, false, None, None)
+                .await?;
         assert_eq!(s_header.version(), 0);
         assert!(!s_header.load_config().require_files);
         let gets_after_header = json_gets.load(Ordering::SeqCst);
@@ -915,7 +1112,8 @@ mod tests {
 
         let full_cfg = DeltaSnapshotConfig::default();
         let s_full =
-            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None).await?;
+            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None, None)
+                .await?;
         assert_eq!(s_full.version(), 0);
         assert!(s_full.load_config().require_files);
         let gets_after_full = json_gets.load(Ordering::SeqCst);
@@ -924,13 +1122,15 @@ mod tests {
         // Header-only load still hits its own cached entry (0 JSON reads) and preserves
         // `require_files == false`.
         let s_header_hit =
-            load_cached_delta_snapshot(&ctx, &log_store, &header_cfg, None, false, None).await?;
+            load_cached_delta_snapshot(&ctx, &log_store, &header_cfg, None, false, None, None)
+                .await?;
         assert!(!s_header_hit.load_config().require_files);
         assert_eq!(json_gets.load(Ordering::SeqCst), gets_after_full);
 
         // 2. Second full load AND full+txnAppId load reuse cached full snapshot with 0 JSON reads.
         let s_hit =
-            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None).await?;
+            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None, None)
+                .await?;
         assert_eq!(s_hit.version(), 0);
         assert_eq!(json_gets.load(Ordering::SeqCst), gets_after_full);
 
@@ -940,7 +1140,8 @@ mod tests {
             ..Default::default()
         };
         let s_full_txn =
-            load_cached_delta_snapshot(&ctx, &log_store, &full_txn_cfg, None, false, None).await?;
+            load_cached_delta_snapshot(&ctx, &log_store, &full_txn_cfg, None, false, None, None)
+                .await?;
         assert_eq!(s_full_txn.version(), 0);
         assert_eq!(json_gets.load(Ordering::SeqCst), gets_after_full);
 
@@ -952,13 +1153,13 @@ mod tests {
             ..Default::default()
         };
         let s_header_txn =
-            load_cached_delta_snapshot(&ctx, &log_store, &header_txn_cfg, None, false, None)
+            load_cached_delta_snapshot(&ctx, &log_store, &header_txn_cfg, None, false, None, None)
                 .await?;
         assert!(!s_header_txn.load_config().require_files);
         let gets_after_header_txn = json_gets.load(Ordering::SeqCst);
         assert!(gets_after_header_txn > gets_after_full);
         let s_header_txn_hit =
-            load_cached_delta_snapshot(&ctx, &log_store, &header_txn_cfg, None, false, None)
+            load_cached_delta_snapshot(&ctx, &log_store, &header_txn_cfg, None, false, None, None)
                 .await?;
         assert_eq!(s_header_txn_hit.version(), 0);
         assert_eq!(json_gets.load(Ordering::SeqCst), gets_after_header_txn);
@@ -970,20 +1171,22 @@ mod tests {
                 commit_add_json("part-1.parquet").into(),
             )
             .await?;
-        let s_v1 =
-            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None).await?;
+        let s_v1 = load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None, None)
+            .await?;
         assert_eq!(s_v1.version(), 1);
         let gets_after_v1 = json_gets.load(Ordering::SeqCst);
         assert!(gets_after_v1 > gets_after_header_txn);
 
         let s_tt =
-            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, Some(0), false, None).await?;
+            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, Some(0), false, None, None)
+                .await?;
         assert_eq!(s_tt.version(), 0);
         let gets_after_tt = json_gets.load(Ordering::SeqCst);
 
         // Latest v1 must still be cached (0 additional JSON reads).
         let s_v1_again =
-            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None).await?;
+            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None, None)
+                .await?;
         assert_eq!(s_v1_again.version(), 1);
         assert_eq!(json_gets.load(Ordering::SeqCst), gets_after_tt);
 
@@ -995,7 +1198,8 @@ mod tests {
             )
             .await?;
         let s_same_ver =
-            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None).await?;
+            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None, None)
+                .await?;
         assert_eq!(s_same_ver.version(), 1);
         assert_eq!(s_same_ver.metadata().id(), "tbl-same-version-recreated");
         assert!(json_gets.load(Ordering::SeqCst) > gets_after_tt);
@@ -1011,12 +1215,14 @@ mod tests {
             )
             .await?;
         let s_recreated =
-            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None).await?;
+            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None, None)
+                .await?;
         assert_eq!(s_recreated.version(), 0);
         assert_eq!(s_recreated.metadata().id(), "tbl-recreated-id");
         let gets_after_recreate = json_gets.load(Ordering::SeqCst);
         let s_recreated_hit =
-            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None).await?;
+            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None, None)
+                .await?;
         assert_eq!(s_recreated_hit.metadata().id(), "tbl-recreated-id");
         assert_eq!(json_gets.load(Ordering::SeqCst), gets_after_recreate);
 
@@ -1109,15 +1315,17 @@ mod tests {
             ..Default::default()
         };
 
-        let s1 = load_cached_delta_snapshot(&ctx, &log_store, &cm_cfg, None, false, Some("tid-1"))
-            .await?;
+        let s1 =
+            load_cached_delta_snapshot(&ctx, &log_store, &cm_cfg, None, false, Some("tid-1"), None)
+                .await?;
         assert_eq!(s1.version(), 0);
         let gets_v1 = json_gets.load(Ordering::SeqCst);
         assert!(gets_v1 >= 1);
 
         // Second call under same credential hits with 0 JSON reads.
-        let s2 = load_cached_delta_snapshot(&ctx, &log_store, &cm_cfg, None, false, Some("tid-1"))
-            .await?;
+        let s2 =
+            load_cached_delta_snapshot(&ctx, &log_store, &cm_cfg, None, false, Some("tid-1"), None)
+                .await?;
         assert_eq!(s2.version(), 0);
         assert_eq!(json_gets.load(Ordering::SeqCst), gets_v1);
 
@@ -1125,8 +1333,9 @@ mod tests {
         vended
             .install_all(&owner, vec![make_route("v2", "http://ep2.test")?])
             .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?;
-        let s3 = load_cached_delta_snapshot(&ctx, &log_store, &cm_cfg, None, false, Some("tid-1"))
-            .await?;
+        let s3 =
+            load_cached_delta_snapshot(&ctx, &log_store, &cm_cfg, None, false, Some("tid-1"), None)
+                .await?;
         assert_eq!(s3.version(), 0);
         assert!(json_gets.load(Ordering::SeqCst) > gets_v1);
 
@@ -1139,14 +1348,28 @@ mod tests {
             }),
             ..Default::default()
         };
-        let s4 =
-            load_cached_delta_snapshot(&ctx, &log_store, &no_ver_cfg, None, false, Some("tid-1"))
-                .await?;
+        let s4 = load_cached_delta_snapshot(
+            &ctx,
+            &log_store,
+            &no_ver_cfg,
+            None,
+            false,
+            Some("tid-1"),
+            None,
+        )
+        .await?;
         assert_eq!(s4.version(), 0);
         let gets_no_ver = json_gets.load(Ordering::SeqCst);
-        let s5 =
-            load_cached_delta_snapshot(&ctx, &log_store, &no_ver_cfg, None, false, Some("tid-1"))
-                .await?;
+        let s5 = load_cached_delta_snapshot(
+            &ctx,
+            &log_store,
+            &no_ver_cfg,
+            None,
+            false,
+            Some("tid-1"),
+            None,
+        )
+        .await?;
         assert_eq!(s5.version(), 0);
         assert_eq!(json_gets.load(Ordering::SeqCst), gets_no_ver);
 
@@ -1197,6 +1420,7 @@ mod tests {
             Some(0),
             false,
             Some("tid"),
+            None,
         )
         .await?;
         let gets_after_first = mem_gets.load(Ordering::SeqCst);
@@ -1207,6 +1431,7 @@ mod tests {
             Some(0),
             false,
             Some("tid"),
+            None,
         )
         .await?;
         assert!(mem_gets.load(Ordering::SeqCst) > gets_after_first);
@@ -1233,16 +1458,30 @@ mod tests {
                 commit_v0_json("first-table").into(),
             )
             .await?;
-        let first =
-            load_cached_delta_snapshot(&ctx, &s3_log_store, &cm_empty_cfg, Some(0), false, None)
-                .await?;
+        let first = load_cached_delta_snapshot(
+            &ctx,
+            &s3_log_store,
+            &cm_empty_cfg,
+            Some(0),
+            false,
+            None,
+            None,
+        )
+        .await?;
         assert_eq!(first.metadata().id(), "first-table");
         let gets_first = s3_gets.load(Ordering::SeqCst);
 
         // Unchanged storage hits cache with 0 JSON reads.
-        let hit =
-            load_cached_delta_snapshot(&ctx, &s3_log_store, &cm_empty_cfg, Some(0), false, None)
-                .await?;
+        let hit = load_cached_delta_snapshot(
+            &ctx,
+            &s3_log_store,
+            &cm_empty_cfg,
+            Some(0),
+            false,
+            None,
+            None,
+        )
+        .await?;
         assert_eq!(hit.metadata().id(), "first-table");
         assert_eq!(s3_gets.load(Ordering::SeqCst), gets_first);
 
@@ -1253,12 +1492,346 @@ mod tests {
                 commit_v0_json("recreated-table-new-id").into(),
             )
             .await?;
-        let recreated =
-            load_cached_delta_snapshot(&ctx, &s3_log_store, &cm_empty_cfg, Some(0), false, None)
-                .await?;
+        let recreated = load_cached_delta_snapshot(
+            &ctx,
+            &s3_log_store,
+            &cm_empty_cfg,
+            Some(0),
+            false,
+            None,
+            None,
+        )
+        .await?;
         assert_eq!(recreated.metadata().id(), "recreated-table-new-id");
         assert!(s3_gets.load(Ordering::SeqCst) > gets_first);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalidate_tables_and_location_evict_matching_snapshots() -> DeltaResult<()> {
+        let inner = Arc::new(InMemory::new());
+        let json_gets = Arc::new(AtomicUsize::new(0));
+        let store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
+            inner: Arc::clone(&inner),
+            json_gets: Arc::clone(&json_gets),
+        });
+        let table_url = Url::parse("s3://rename-snap-bucket/db/src/")
+            .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?;
+        let log_store = default_logstore(
+            Arc::clone(&store),
+            Arc::clone(&store),
+            &table_url,
+            &StorageConfig,
+        );
+        inner
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                commit_v0_json("tbl-rename").into(),
+            )
+            .await?;
+
+        let cache = Arc::new(DeltaSnapshotCache::new(Some(1800), Some(64)));
+        let ctx = TestCtx {
+            config: SessionConfig::new().with_extension(Arc::clone(&cache)),
+            runtime: Arc::new(RuntimeEnv::default()),
+        };
+        let cfg = DeltaSnapshotConfig::default();
+        // Mirrors `CatalogManager::resolve_fully_qualified_object_name(&["db", "src"])` for a
+        // Unity catalog registered as `"unity"`, which prepends `"unity"` without `"main"`.
+        let short_name = vec!["unity".to_string(), "db".to_string(), "src".to_string()];
+
+        // Also cache an unrelated table in another schema to verify non-over-eviction.
+        let other_inner = Arc::new(InMemory::new());
+        let other_gets = Arc::new(AtomicUsize::new(0));
+        let other_store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
+            inner: Arc::clone(&other_inner),
+            json_gets: Arc::clone(&other_gets),
+        });
+        let other_url = Url::parse("s3://rename-snap-bucket/db2/src/")
+            .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?;
+        let other_log_store = default_logstore(
+            Arc::clone(&other_store),
+            Arc::clone(&other_store),
+            &other_url,
+            &StorageConfig,
+        );
+        other_inner
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                commit_v0_json("tbl-other").into(),
+            )
+            .await?;
+        let other_name = vec!["unity".to_string(), "db2".to_string(), "src".to_string()];
+
+        load_cached_delta_snapshot(
+            &ctx,
+            &log_store,
+            &cfg,
+            None,
+            false,
+            Some("tid-rename"),
+            Some(("unity", &short_name)),
+        )
+        .await?;
+        load_cached_delta_snapshot(
+            &ctx,
+            &other_log_store,
+            &cfg,
+            None,
+            false,
+            Some("tid-other"),
+            Some(("unity", &other_name)),
+        )
+        .await?;
+        let after_first = json_gets.load(Ordering::SeqCst);
+        let other_after_first = other_gets.load(Ordering::SeqCst);
+
+        // Cache hit before invalidation.
+        load_cached_delta_snapshot(
+            &ctx,
+            &log_store,
+            &cfg,
+            None,
+            false,
+            Some("tid-rename"),
+            Some(("unity", &short_name)),
+        )
+        .await?;
+        assert_eq!(json_gets.load(Ordering::SeqCst), after_first);
+
+        // Invalidating by canonical table name (`["unity", "main", "DB", "SRC"]`) evicts the
+        // short-name entry (`["unity", "db", "src"]`) without evicting `["unity", "db2", "src"]`.
+        cache.invalidate_tables(
+            "unity",
+            &[vec![
+                "unity".to_string(),
+                "main".to_string(),
+                "DB".to_string(),
+                "SRC".to_string(),
+            ]],
+        );
+        load_cached_delta_snapshot(
+            &ctx,
+            &log_store,
+            &cfg,
+            None,
+            false,
+            Some("tid-rename"),
+            Some(("unity", &short_name)),
+        )
+        .await?;
+        let after_table_invalidation = json_gets.load(Ordering::SeqCst);
+        assert!(after_table_invalidation > after_first);
+
+        // Unrelated table in `db2` remains a cache hit.
+        load_cached_delta_snapshot(
+            &ctx,
+            &other_log_store,
+            &cfg,
+            None,
+            false,
+            Some("tid-other"),
+            Some(("unity", &other_name)),
+        )
+        .await?;
+        assert_eq!(other_gets.load(Ordering::SeqCst), other_after_first);
+
+        // Invalidating by location evicts the cached snapshot even without table name.
+        cache.invalidate_location("s3://rename-snap-bucket/db/src");
+        load_cached_delta_snapshot(
+            &ctx,
+            &log_store,
+            &cfg,
+            None,
+            false,
+            Some("tid-rename"),
+            Some(("unity", &short_name)),
+        )
+        .await?;
+        assert!(json_gets.load(Ordering::SeqCst) > after_table_invalidation);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalidate_location_normalizes_scheme_aliases_and_percent_encoding() -> DeltaResult<()>
+    {
+        let cache = Arc::new(DeltaSnapshotCache::new(Some(1800), Some(64)));
+        let ctx = TestCtx {
+            config: SessionConfig::new().with_extension(Arc::clone(&cache)),
+            runtime: Arc::new(RuntimeEnv::default()),
+        };
+        let cfg = DeltaSnapshotConfig::default();
+
+        // Path-only snapshot (`catalog_table = None`) under `s3://bucket/db/my table/`.
+        let inner_a = Arc::new(InMemory::new());
+        let gets_a = Arc::new(AtomicUsize::new(0));
+        let store_a: Arc<dyn ObjectStore> = Arc::new(CountingStore {
+            inner: Arc::clone(&inner_a),
+            json_gets: Arc::clone(&gets_a),
+        });
+        let url_a = Url::parse("s3://bucket/db/my table/")
+            .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?;
+        let log_store_a = default_logstore(
+            Arc::clone(&store_a),
+            Arc::clone(&store_a),
+            &url_a,
+            &StorageConfig,
+        );
+        inner_a
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                commit_v0_json("tbl-space-a").into(),
+            )
+            .await?;
+
+        // Path-only snapshot under `s3a://bucket/db/my%20table/` (reverse direction).
+        let inner_s3a = Arc::new(InMemory::new());
+        let gets_s3a = Arc::new(AtomicUsize::new(0));
+        let store_s3a: Arc<dyn ObjectStore> = Arc::new(CountingStore {
+            inner: Arc::clone(&inner_s3a),
+            json_gets: Arc::clone(&gets_s3a),
+        });
+        let url_s3a = Url::parse("s3a://bucket/db/my%20table/")
+            .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?;
+        let log_store_s3a = default_logstore(
+            Arc::clone(&store_s3a),
+            Arc::clone(&store_s3a),
+            &url_s3a,
+            &StorageConfig,
+        );
+        inner_s3a
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                commit_v0_json("tbl-space-s3a").into(),
+            )
+            .await?;
+
+        // Unrelated bucket with the exact same path must NOT be evicted.
+        let inner_other = Arc::new(InMemory::new());
+        let gets_other = Arc::new(AtomicUsize::new(0));
+        let store_other: Arc<dyn ObjectStore> = Arc::new(CountingStore {
+            inner: Arc::clone(&inner_other),
+            json_gets: Arc::clone(&gets_other),
+        });
+        let url_other = Url::parse("s3://other-bucket/db/my table/")
+            .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?;
+        let log_store_other = default_logstore(
+            Arc::clone(&store_other),
+            Arc::clone(&store_other),
+            &url_other,
+            &StorageConfig,
+        );
+        inner_other
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                commit_v0_json("tbl-space-other").into(),
+            )
+            .await?;
+
+        load_cached_delta_snapshot(&ctx, &log_store_a, &cfg, None, false, None, None).await?;
+        load_cached_delta_snapshot(&ctx, &log_store_other, &cfg, None, false, None, None).await?;
+        let after_a = gets_a.load(Ordering::SeqCst);
+        let after_other = gets_other.load(Ordering::SeqCst);
+
+        // `s3a://bucket/db/my%20table` must evict `s3://bucket/db/my table/`,
+        // while preserving `s3://other-bucket/db/my table/`.
+        cache.invalidate_location("s3a://bucket/db/my%20table");
+        load_cached_delta_snapshot(&ctx, &log_store_a, &cfg, None, false, None, None).await?;
+        assert!(gets_a.load(Ordering::SeqCst) > after_a);
+        load_cached_delta_snapshot(&ctx, &log_store_other, &cfg, None, false, None, None).await?;
+        assert_eq!(gets_other.load(Ordering::SeqCst), after_other);
+
+        // Reverse direction: `s3://bucket/db/my table` must evict `s3a://bucket/db/my%20table/`,
+        // while still preserving `s3://other-bucket/db/my table/`.
+        load_cached_delta_snapshot(&ctx, &log_store_s3a, &cfg, None, false, None, None).await?;
+        let after_s3a = gets_s3a.load(Ordering::SeqCst);
+        cache.invalidate_location("s3://bucket/db/my table");
+        load_cached_delta_snapshot(&ctx, &log_store_s3a, &cfg, None, false, None, None).await?;
+        assert!(gets_s3a.load(Ordering::SeqCst) > after_s3a);
+        load_cached_delta_snapshot(&ctx, &log_store_other, &cfg, None, false, None, None).await?;
+        assert_eq!(gets_other.load(Ordering::SeqCst), after_other);
+
+        // Also verify scheme alias normalization for abfss/abfs and gcs/gs.
+        assert_eq!(
+            normalize_table_location("abfss://c@acct.dfs.core.windows.net/db/my%20table/"),
+            normalize_table_location("abfs://c@acct.dfs.core.windows.net/db/my table")
+        );
+        assert_eq!(
+            normalize_table_location("gcs://bucket/db/my%20table/"),
+            normalize_table_location("gs://bucket/db/my table")
+        );
+        assert_eq!(
+            normalize_table_location("file:///tmp/my%20table/"),
+            normalize_table_location("/tmp/my table")
+        );
+        assert_eq!(
+            normalize_table_location("file://localhost/tmp/my%20table/"),
+            normalize_table_location("file:///tmp/my table")
+        );
+        assert_eq!(
+            normalize_table_location("file://LOCALHOST/tmp/my table/"),
+            normalize_table_location("/tmp/my table")
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn secondary_table_key_index_stays_bounded_for_single_table_with_many_keys()
+    -> DeltaResult<()> {
+        let max_entries = 16u64;
+        let cache = Arc::new(DeltaSnapshotCache::new(Some(1800), Some(max_entries)));
+        let ctx = TestCtx {
+            config: SessionConfig::new().with_extension(Arc::clone(&cache)),
+            runtime: Arc::new(RuntimeEnv::default()),
+        };
+        let cfg = DeltaSnapshotConfig::default();
+
+        let inner = Arc::new(InMemory::new());
+        let store: Arc<dyn ObjectStore> = Arc::clone(&inner) as Arc<dyn ObjectStore>;
+        let url = Url::parse("s3://bounded-index-bucket/db/hot_table/")
+            .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?;
+        let log_store =
+            default_logstore(Arc::clone(&store), Arc::clone(&store), &url, &StorageConfig);
+        inner
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                commit_v0_json("hot-delta").into(),
+            )
+            .await?;
+
+        let table_name = vec![
+            "unity".to_string(),
+            "db".to_string(),
+            "hot_table".to_string(),
+        ];
+        let total_inserts = max_entries as usize + 150;
+        for i in 0..total_inserts {
+            let tid = format!("tid-{i}");
+            load_cached_delta_snapshot(
+                &ctx,
+                &log_store,
+                &cfg,
+                None,
+                false,
+                Some(&tid),
+                Some(("unity", &table_name)),
+            )
+            .await?;
+        }
+
+        let index = cache
+            .table_keys
+            .read()
+            .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?;
+        let actual_keys: usize = index.entries.values().map(HashSet::len).sum();
+        assert_eq!(index.total_keys, actual_keys);
+        assert!(
+            index.total_keys <= max_entries as usize + 64,
+            "expected indexed keys to stay bounded near max_entries ({max_entries}), got {}",
+            index.total_keys
+        );
         Ok(())
     }
 }
