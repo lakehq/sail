@@ -1491,6 +1491,36 @@ def test_memory_delta_overwrite_lambda_dependency(
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.parametrize("merge_schema", [True, False])
+def test_delta_path_overwrite_retry_after_partition_change(
+    spark: SparkSession, tmp_path: Path, *, merge_schema: bool
+) -> None:
+    table_dir = tmp_path / "target"
+
+    def overwrite(app: str | None, version: int) -> None:
+        writer = spark.sql("SELECT 1 AS k").write.format("delta").mode("overwrite").option("mergeSchema", merge_schema)
+        if app is not None:
+            writer = writer.option("txnAppId", app).option("txnVersion", version)
+        writer.save(str(table_dir))
+
+    overwrite("original", 1)
+    spark.sql("SELECT 2 AS k, 5 AS p").write.format("delta").mode("overwrite").option(
+        "overwriteSchema", True
+    ).partitionBy("p").save(str(table_dir))
+    commits = _delta_log_commits(table_dir)
+    errors = []
+    for app, version in [(None, 1), ("other", 1), ("original", 2)]:
+        with pytest.raises(PySparkException, match="DELTA_PARTITION_COLUMN_NOT_FOUND") as exc:
+            overwrite(app, version)
+        errors.append((type(exc.value), str(exc.value)))
+        assert _delta_log_commits(table_dir) == commits
+    assert errors[0] == errors[1] == errors[2]
+    for version in [1, 0]:
+        overwrite("original", version)
+        assert _delta_log_commits(table_dir) == commits
+        assert spark.read.format("delta").load(str(table_dir)).collect() == [(2, 5)]
+
+
 def test_memory_delta_overwrite_retry_after_adding_check_constraint(spark: SparkSession, tmp_path: Path) -> None:
     table = "default.delta_overwrite_retry_after_check"
     table_dir = tmp_path / "target"

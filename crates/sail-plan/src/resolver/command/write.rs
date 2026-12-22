@@ -40,7 +40,6 @@ use sail_common_datafusion::datasource::{
     SinkMode, SourceInfo, TableDefinitionReplace, find_path_in_options, find_write_option,
     is_lakehouse_format,
 };
-use sail_common_datafusion::error::WriteValidationError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceCreateTableColumn, apply_lake_source_metadata_to_table_status,
@@ -538,6 +537,7 @@ impl PlanResolver<'_> {
             input: input.clone(),
             identity_columns_to_track,
             delta_append_predicate: None,
+            delta_retry_validation_error: None,
             sql_insert,
             metadata_only,
             // The mode will be set later so the value here is just a placeholder.
@@ -557,7 +557,6 @@ impl PlanResolver<'_> {
         let mut preconditions = vec![];
         let mut skip_preconditions_on_empty_exec = false;
         let mut table_replacement = None;
-        let mut retry_validation_error = None;
         let mut staged_create = None;
         let mut table_definition_replace = None;
         let mut access_cleanups = TableAccessCleanupGuard::default();
@@ -1429,15 +1428,7 @@ impl PlanResolver<'_> {
                                     )],
                                 });
                             }
-                            // A committed retry re-registers the current snapshot. The
-                            // original input may no longer satisfy its new definition.
-                            let retry = matches!(mode, WriteMode::Replace { .. })
-                                && ["txnAppId", "txnVersion"].iter().all(|key| {
-                                    Self::find_last_write_option(&sink_info.options, &[*key])
-                                        .is_some()
-                                });
-                            let original = retry.then(|| input.clone());
-                            let rewritten = self
+                            input = self
                                 .rewrite_data_source_delta_table_features(
                                     input,
                                     &write_format,
@@ -1445,22 +1436,7 @@ impl PlanResolver<'_> {
                                     &mut sink_info,
                                     state,
                                 )
-                                .await;
-                            // Only defer schema and expression validation. Propagate
-                            // storage, execution and internal failures immediately.
-                            input = match (rewritten, original) {
-                                (Err(PlanError::AnalysisError(message)), Some(input)) => {
-                                    retry_validation_error =
-                                        Some(WriteValidationError::Analysis(message));
-                                    input
-                                }
-                                (Err(PlanError::InvalidArgument(message)), Some(input)) => {
-                                    retry_validation_error =
-                                        Some(WriteValidationError::InvalidArgument(message));
-                                    input
-                                }
-                                (result, _) => result?,
-                            };
+                                .await?;
                         }
                         table_replacement = Some(replacement);
                     } else if !in_place_delta_replace {
@@ -1826,7 +1802,6 @@ impl PlanResolver<'_> {
                         replacement: Box::new(replacement),
                         replace_metadata: is_table_replace,
                         case_sensitive: self.config.case_sensitive,
-                        retry_validation_error,
                         mode: match mode {
                             WriteMode::Append { .. } => spec::SaveMode::Append,
                             WriteMode::ErrorIfExists => spec::SaveMode::ErrorIfExists,

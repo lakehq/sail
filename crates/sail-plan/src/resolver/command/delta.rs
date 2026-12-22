@@ -24,8 +24,9 @@ use sail_common::utils::string::{spark_case_insensitive_name_eq, spark_case_inse
 use sail_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{
-    DataSourceRegistry, OptionLayer, SinkInfo, SourceInfo, find_path_in_options,
+    DataSourceRegistry, OptionLayer, SinkInfo, SourceInfo, find_path_in_options, find_write_option,
 };
+use sail_common_datafusion::error::WriteValidationError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSource;
 use sail_common_datafusion::rename::schema::rename_schema;
@@ -430,6 +431,40 @@ impl PlanResolver<'_> {
         if !is_delta_format(format) {
             return Ok(input);
         }
+        // A path or staged V1 overwrite can retry after the table definition
+        // has changed. Only the physical planner has the transaction snapshot.
+        let retry = matches!(mode, WriteMode::Replace { .. })
+            && ["txnAppId", "txnVersion"]
+                .iter()
+                .all(|key| find_write_option(&info.options, key).is_some());
+        let original = retry.then(|| input.clone());
+        let rewritten = self
+            .rewrite_delta_table_features(input, format, mode, info, state)
+            .await;
+        // Only defer schema and expression validation. Propagate storage,
+        // execution and internal failures immediately.
+        match (rewritten, original) {
+            (Err(PlanError::AnalysisError(message)), Some(input)) => {
+                info.delta_retry_validation_error = Some(WriteValidationError::Analysis(message));
+                Ok(input)
+            }
+            (Err(PlanError::InvalidArgument(message)), Some(input)) => {
+                info.delta_retry_validation_error =
+                    Some(WriteValidationError::InvalidArgument(message));
+                Ok(input)
+            }
+            (result, _) => result,
+        }
+    }
+
+    async fn rewrite_delta_table_features(
+        &self,
+        input: LogicalPlan,
+        format: &str,
+        mode: &mut WriteMode,
+        info: &mut SinkInfo,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
         let (merge_schema, effective_overwrite_schema) =
             Self::delta_schema_options(&info.options, mode)?;
         if effective_overwrite_schema

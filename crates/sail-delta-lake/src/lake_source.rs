@@ -38,7 +38,7 @@ use sail_common_datafusion::datasource::{
     DeltaConstraintViolation, LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode,
     SourceInfo, TableDefinitionReplace, create_sort_order, find_path_in_options, find_write_option,
 };
-use sail_common_datafusion::error::NonRetryableError;
+use sail_common_datafusion::error::{NonRetryableError, WriteValidationError};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     DeltaCreateOptions, LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
@@ -187,6 +187,7 @@ impl DataSource for DeltaLakeSource {
             input,
             identity_columns_to_track,
             delta_append_predicate,
+            delta_retry_validation_error,
             sql_insert,
             metadata_only,
             mode,
@@ -292,6 +293,7 @@ impl DataSource for DeltaLakeSource {
                 DeltaWriteNodeOptions {
                     replace_where_check,
                     append_predicate: delta_append_predicate,
+                    retry_validation_error: delta_retry_validation_error,
                     identity_columns_to_track,
                     output: if sql_insert {
                         CommandOutput::Empty
@@ -800,6 +802,8 @@ pub struct DeltaWriteNodeOptions {
     pub replace_where_check: Option<Expr>,
     #[educe(Debug(ignore))]
     pub append_predicate: Option<DeltaAppendPredicate>,
+    #[educe(Debug(ignore))]
+    pub retry_validation_error: Option<WriteValidationError>,
     pub identity_columns_to_track: Vec<String>,
     pub output: CommandOutput,
     #[educe(Debug(ignore))]
@@ -887,6 +891,7 @@ pub(crate) async fn plan_delta_write(
     let DeltaWriteNodeOptions {
         replace_where_check,
         append_predicate,
+        retry_validation_error,
         identity_columns_to_track,
         output,
         metadata_only,
@@ -921,7 +926,6 @@ pub(crate) async fn plan_delta_write(
     let mut table_definition_replace: Option<TableDefinitionReplace> = None;
     let mut table_replacement: Option<sail_common_datafusion::catalog::TableReplacement> = None;
     let mut replacement_case_sensitive = false;
-    let mut retry_validation_error = None;
     let mut replace = None;
     let mut predicate_columns = 0;
     let mut mode = match mode {
@@ -985,11 +989,9 @@ pub(crate) async fn plan_delta_write(
             replacement,
             replace_metadata,
             case_sensitive,
-            retry_validation_error: deferred,
             ..
         } => {
             replacement_case_sensitive = case_sensitive;
-            retry_validation_error = deferred;
             if replacement
                 .partition_by
                 .iter()

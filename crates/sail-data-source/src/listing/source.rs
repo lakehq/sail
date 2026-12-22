@@ -576,6 +576,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             metadata_only: _,
             identity_columns_to_track: _,
             delta_append_predicate: _,
+            delta_retry_validation_error: _,
             snapshot_pins: _,
             overwrite_static_partition,
             catalog_commit,
