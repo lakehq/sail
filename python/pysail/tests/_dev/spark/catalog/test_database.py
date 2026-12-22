@@ -34,6 +34,13 @@ def databases(spark):
         spark.sql(f"DROP DATABASE IF EXISTS `{name}` CASCADE")
 
 
+def test_session_catalog_view_rename_keeps_unqualified_target_in_source_database(spark, databases):
+    databases("rename_src")
+    spark.sql("CREATE VIEW rename_src.original AS SELECT 11 AS x")
+    spark.sql("ALTER VIEW rename_src.original RENAME TO renamed")
+    assert spark.sql("SELECT x FROM rename_src.renamed").collect() == [Row(x=11)]
+
+
 def test_use_without_keyword_sets_the_current_database(spark, databases, tmp_path):
     databases("use_db_a")
     spark.sql(f"CREATE TABLE use_db_a.use_t USING parquet LOCATION '{tmp_path}' AS SELECT 1 AS x")

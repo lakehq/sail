@@ -346,25 +346,24 @@ impl CatalogManager {
                 name.clone(),
             ));
         }
-        // Spark resolves a persistent view's destination independently against the
-        // current catalog and namespace, even when the source is fully qualified.
         let (provider, database, name, target_database, target_name) = {
             let state = self.state()?;
             let (catalog, database, name) = state.resolve_object_reference(view)?;
-            let (target_catalog, target_database, target_name) =
-                state.resolve_object_reference(destination)?;
+            let provider = state.get_catalog(&catalog)?;
+            // Spark's session catalog keeps an unqualified target in the source
+            // database. Iceberg V2 instead resolves the destination independently.
+            let (target_catalog, target_database, target_name) = match destination {
+                [target] if provider.is_session_local() => {
+                    (catalog.clone(), database.clone(), target.as_str().into())
+                }
+                _ => state.resolve_object_reference(destination)?,
+            };
             if catalog != target_catalog {
                 return Err(CatalogError::NotSupported(
                     "Cannot rename a view across catalogs".into(),
                 ));
             }
-            (
-                state.get_catalog(&catalog)?,
-                database,
-                name,
-                target_database,
-                target_name,
-            )
+            (provider, database, name, target_database, target_name)
         };
         provider
             .rename_view(&database, &name, &target_database, &target_name)
