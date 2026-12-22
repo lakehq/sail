@@ -1725,6 +1725,12 @@ pub(crate) async fn plan_delta_write(
 
     let table_definition_replace =
         table_definition_replace.filter(|replace| replace.replace_metadata);
+    // A staged query declares nullable table columns, even for non-null literal expressions.
+    let metadata_schema = if table_replacement.is_some() && make_query_nullable {
+        Some(effective_write_schema)
+    } else {
+        metadata_schema
+    };
     let table_config = DeltaPlannerConfig::new(
         table_url,
         delta_options,
@@ -2291,6 +2297,14 @@ impl DeltaLakeSource {
         }
         if replacement.existing {
             validate_replace_overwrite_schema_properties(&properties)?;
+            if properties.iter().any(|(key, _)| {
+                key.eq_ignore_ascii_case("option.replaceUsing")
+                    || key.eq_ignore_ascii_case("option.replaceOn")
+            }) {
+                return plan_err!(
+                    "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] Delta table replacement cannot be used with the `replaceOn` or `replaceUsing` option."
+                );
+            }
         }
         if partition_by.iter().any(|field| field.transform.is_some()) {
             return not_impl_err!("partition transforms for Delta CREATE TABLE");

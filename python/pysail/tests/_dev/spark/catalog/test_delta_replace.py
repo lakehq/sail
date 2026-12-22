@@ -636,6 +636,8 @@ def test_memory_delta_save_as_table_overwrite_unregistered_location(spark: Spark
         ("v2", "replaceWhere", "id = 1"),
         ("sql", "replaceUsing", "id"),
         ("sql", "replaceOn", "target.id = source.id"),
+        ("ddl", "replaceUsing", "id"),
+        ("ddl", "replaceOn", "true"),
     ],
 )
 def test_memory_delta_staged_replace_rejects_ignored_predicate(
@@ -651,8 +653,10 @@ def test_memory_delta_staged_replace_rejects_ignored_predicate(
         error = (
             "replaceWhere" if option == "replaceWhere" else "DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING"
         )
-        if api == "sql":
-            sql = f"REPLACE TABLE {table} USING delta OPTIONS ({option}='{value}') AS SELECT 1 AS id"
+        if api != "v2":
+            definition = "(id INT)" if api == "ddl" else ""
+            query = "" if api == "ddl" else "AS SELECT 1 AS id"
+            sql = f"REPLACE TABLE {table} {definition} USING delta OPTIONS ({option}='{value}') {query}"
             with pytest.raises(PySparkException, match=error):
                 spark.sql(sql).collect()
         else:
@@ -661,5 +665,31 @@ def test_memory_delta_staged_replace_rejects_ignored_predicate(
                 writer.replace()
         assert _delta_log_commits(table_dir) == before
         assert [row.id for row in spark.table(table).orderBy("id").collect()] == [1, 2]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("statement", ["REPLACE", "CREATE OR REPLACE"])
+def test_memory_delta_replace_query_columns_are_nullable(spark: SparkSession, tmp_path: Path, statement: str) -> None:
+    table = "default.delta_replace_nullable"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        if statement == "REPLACE":
+            spark.sql(f"CREATE TABLE {table} (id INT NOT NULL) USING delta LOCATION '{location}'")
+        spark.sql(
+            f"{statement} TABLE {table} USING delta LOCATION '{location}' "
+            "AS SELECT 1 AS k, named_struct('x', 2) AS nested"
+        )
+        fields = json.loads(_latest_metadata(table_dir)["schemaString"])["fields"]
+        assert [field["nullable"] for field in fields] == [True, True]
+        assert fields[1]["type"]["fields"][0]["nullable"] is True
+        spark.sql(f"INSERT INTO {table} SELECT CAST(NULL AS INT), named_struct('x', CAST(NULL AS INT))")
+        spark.sql(f"INSERT INTO {table} VALUES (3, NULL)")
+        rows = spark.table(table).orderBy("k").collect()
+        assert [row.k for row in rows] == [None, 1, 3]
+        assert rows[0].nested.x is None
+        assert rows[1].nested.x == 2
+        assert rows[2].nested is None
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
