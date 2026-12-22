@@ -291,11 +291,12 @@ impl GlueRename<'_> {
                 .as_ref()
                 .is_some_and(|current| is_same_live_glue_source_table(self.source, current))
             {
-                let failure = definitive.unwrap_or_else(|| CatalogError::External(format!(
-                    "Failed to delete source Glue table '{}.{source_name}' during rename (rolled back destination): {}",
-                    self.source_db, DisplayErrorContext(&err)
-                )));
-                return self.rollback(failure).await;
+                // A timeout can precede the server's delete. Seeing the source now does
+                // not prove that it will survive, so retain the destination in that case.
+                return match definitive {
+                    Some(failure) => self.rollback(failure).await,
+                    None => Err(self.unknown(DisplayErrorContext(&err))),
+                };
             }
             if definitive.is_some() {
                 return Err(self.unknown(DisplayErrorContext(&err)));
@@ -1267,7 +1268,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rename_indeterminate_delete_after_concurrent_iceberg_commit_rolls_back_stale_dest() {
+    async fn rename_preserves_destination_when_timed_out_source_delete_finishes_later() {
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        let location = "s3://warehouse/db1/src";
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_delta_table("db1", "src", location);
+            guard.faults.push_back(Fault {
+                action: "DeleteTable",
+                status: 504,
+                body: json!({"__type": "RequestTimeout", "Message": "gateway timeout"}).to_string(),
+                apply_mutation_before_fault: false,
+                post_mutation_insert: None,
+            });
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db = Namespace::try_from(vec!["db1"]).unwrap();
+        let result = provider.rename_table(&db, "src", &db, "dst").await;
+        assert!(
+            matches!(result, Err(CatalogError::CommitStateUnknown(_))),
+            "{result:?}"
+        );
+
+        // The server applies the pending request after the client has read back the source.
+        let mut guard = state.lock().unwrap();
+        assert!(guard.tables.remove(&("db1".into(), "src".into())).is_some());
+        assert_eq!(
+            guard.tables[&("db1".into(), "dst".into())]["StorageDescriptor"]["Location"],
+            location
+        );
+        assert_eq!(
+            guard
+                .calls
+                .iter()
+                .filter(|(action, _)| action == "DeleteTable")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_indeterminate_delete_after_concurrent_iceberg_commit_preserves_dest() {
         for (status, err_type) in [
             (429, "TooManyRequestsException"),
             (500, "InternalServiceException"),
@@ -1309,14 +1350,14 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(err, CatalogError::External(_)),
-                "expected rollback error for status {status}, got {err:?}"
+                matches!(err, CatalogError::CommitStateUnknown(_)),
+                "expected unknown outcome for status {status}, got {err:?}"
             );
 
             let guard = state.lock().unwrap();
-            assert!(
-                !guard.tables.contains_key(&("db1".into(), "ice_dst".into())),
-                "stale v1 destination must be rolled back on status {status}"
+            assert_eq!(
+                guard.tables[&("db1".into(), "ice_dst".into())]["Parameters"]["metadata_location"],
+                v1
             );
             assert!(
                 guard.tables.contains_key(&("db1".into(), "ice_src".into())),
@@ -1359,12 +1400,14 @@ mod tests {
             .rename_table(&db1, "ice_chain", &db1, "ice_chain_dst")
             .await
             .unwrap_err();
-        assert!(matches!(err, CatalogError::External(_)), "{err:?}");
-        let guard = state.lock().unwrap();
         assert!(
-            !guard
-                .tables
-                .contains_key(&("db1".into(), "ice_chain_dst".into()))
+            matches!(err, CatalogError::CommitStateUnknown(_)),
+            "{err:?}"
+        );
+        let guard = state.lock().unwrap();
+        assert_eq!(
+            guard.tables[&("db1".into(), "ice_chain_dst".into())]["Parameters"]["metadata_location"],
+            v1
         );
         assert_eq!(
             guard.tables[&("db1".into(), "ice_chain".into())]["Parameters"]["metadata_location"],
@@ -1373,7 +1416,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rename_indeterminate_delete_after_concurrent_delta_update_rolls_back_dest() {
+    async fn rename_indeterminate_delete_after_concurrent_delta_update_preserves_dest() {
         let state = Arc::new(Mutex::new(MockGlueState::new()));
         {
             let mut guard = state.lock().unwrap();
@@ -1407,14 +1450,15 @@ mod tests {
             .rename_table(&db1, "delta_src", &db1, "delta_dst")
             .await
             .unwrap_err();
-        assert!(matches!(err, CatalogError::External(_)), "{err:?}");
+        assert!(
+            matches!(err, CatalogError::CommitStateUnknown(_)),
+            "{err:?}"
+        );
 
         let guard = state.lock().unwrap();
-        assert!(
-            !guard
-                .tables
-                .contains_key(&("db1".into(), "delta_dst".into())),
-            "destination table must be rolled back when source was updated in-place"
+        assert_eq!(
+            guard.tables[&("db1".into(), "delta_dst".into())]["Parameters"]["custom.prop"],
+            "keep-me"
         );
         assert!(
             guard
