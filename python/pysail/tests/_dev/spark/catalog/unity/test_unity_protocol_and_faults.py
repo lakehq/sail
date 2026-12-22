@@ -4957,3 +4957,42 @@ def test_unity_delta_rename_invalidates_snapshot_cache_without_listing_cache(
             (2, "second"),
             (3, "after_rename"),
         ]
+
+
+def test_unity_delta_rename_case_sensitive_names(
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
+    _require_v1(unity_uses_delta_api)
+    catalog_entry = (
+        f'{{name="sail", type="unity", uri="{unity_rest_url}", default_catalog="{DEFAULT_CATALOG}", '
+        'table_cache_type="session", table_cache_ttl_secs=300, table_cache_size=64}'
+    )
+    with (
+        isolated_spark_connect_server(
+            mode="local",
+            envs={"SAIL_CATALOG__LIST": f"[{catalog_entry}]", "UNITY_ALLOW_HTTP_URL": "true"},
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        session = sessions.create()
+        upper = database.upper()
+        src = f"{database}.orders"
+        session.sql(f"CREATE SCHEMA {upper}")
+        try:
+            session.sql(f"CREATE TABLE {src} (id INT) USING delta")
+            session.sql(f"CREATE TABLE {upper}.other (id INT) USING delta")
+            original_id = _unity_table_info(unity_rest_url, src)["table_id"]
+            assert [r.tableName for r in session.sql(f"SHOW TABLES IN {database}").collect()] == ["orders"]
+            assert [r.tableName for r in session.sql(f"SHOW TABLES IN {upper}").collect()] == ["other"]
+            with pytest.raises(Exception, match="same catalog and schema"):
+                session.sql(f"ALTER TABLE {src} RENAME TO {upper}.moved").collect()
+            assert _unity_table_info(unity_rest_url, src)["table_id"] == original_id
+
+            session.sql(f"ALTER TABLE {src} RENAME TO ORDERS")
+            assert _unity_table_info(unity_rest_url, f"{database}.ORDERS")["table_id"] == original_id
+            assert [r.tableName for r in session.sql(f"SHOW TABLES IN {database}").collect()] == ["ORDERS"]
+            assert [r.tableName for r in session.sql(f"SHOW TABLES IN {upper}").collect()] == ["other"]
+        finally:
+            session.sql(f"DROP SCHEMA {upper} CASCADE")

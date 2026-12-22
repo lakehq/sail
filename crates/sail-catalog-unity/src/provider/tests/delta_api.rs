@@ -451,6 +451,22 @@ async fn test_rename_delta_table_v1_managed_external_and_idempotent() {
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/schemas/MAIN(?:\.|%2[Ee])DEFAULT$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "catalog_name":"main","name":"default"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(delta_rename_path("src_managed"))
+        .and(body_json(json!({"new-name": "SRC_MANAGED"})))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
     let provider = mock_provider(&server, "main");
     let ns_short = Namespace::try_from(vec!["default"]).unwrap();
     let ns_full = Namespace::try_from(vec!["MAIN", "DEFAULT"]).unwrap();
@@ -467,7 +483,11 @@ async fn test_rename_delta_table_v1_managed_external_and_idempotent() {
         .await
         .unwrap();
 
-    // Same-name rename (case-insensitive) is an idempotent no-op without POST .../rename
+    // A case-only rename must reach the server. Only an exact match is a no-op.
+    provider
+        .rename_table(&ns_short, "src_managed", &ns_short, "src_managed")
+        .await
+        .unwrap();
     provider
         .rename_table(&ns_short, "src_managed", &ns_short, "SRC_MANAGED")
         .await

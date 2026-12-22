@@ -825,6 +825,17 @@ impl UnityCatalogProvider {
             )));
         }
 
+        // A server may fold names or store both spellings as distinct schemas.
+        // Only accept a case variant if the server resolves it to the source schema.
+        if (source_catalog != dest_catalog || source_schema != dest_schema)
+            && self.get_database(destination_database).await?.database != source_status.database
+        {
+            return Err(CatalogError::NotSupported(
+                "Unity Catalog only supports renaming a table within the same catalog and schema"
+                    .to_string(),
+            ));
+        }
+
         let source_table_id = source_status
             .catalog_metadata_value("table_id")
             .map(str::to_string);
@@ -845,7 +856,7 @@ impl UnityCatalogProvider {
         } else {
             source_status.name.clone()
         };
-        if canonical_source_name.eq_ignore_ascii_case(destination_table) {
+        if canonical_source_name == destination_table {
             return Ok(());
         }
 

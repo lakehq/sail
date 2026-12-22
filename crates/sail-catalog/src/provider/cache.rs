@@ -28,11 +28,15 @@ use crate::provider::{
     Namespace, RegisteredIcebergSnapshot, StageTableOptions,
 };
 
+// Group possible case aliases for invalidation, but always check the exact canonical
+// namespace on reads. Some servers distinguish schemas differing only by case.
+type ListingCache = Cache<Namespace, (Namespace, Vec<TableStatus>)>;
+
 #[derive(Clone)]
 pub struct CatalogCacheBundle {
     pub database_cache: Option<Cache<Option<Namespace>, Vec<DatabaseStatus>>>,
-    pub table_cache: Option<Cache<Namespace, Vec<TableStatus>>>,
-    pub view_cache: Option<Cache<Namespace, Vec<TableStatus>>>,
+    pub table_cache: Option<ListingCache>,
+    pub view_cache: Option<ListingCache>,
 }
 
 pub struct CatalogCacheManager {
@@ -73,8 +77,8 @@ impl CatalogCacheManager {
 pub struct CachingCatalogProvider<P: CatalogProvider + ?Sized> {
     inner: Arc<P>,
     database_cache: Option<Cache<Option<Namespace>, Vec<DatabaseStatus>>>,
-    table_cache: Option<Cache<Namespace, Vec<TableStatus>>>,
-    view_cache: Option<Cache<Namespace, Vec<TableStatus>>>,
+    table_cache: Option<ListingCache>,
+    view_cache: Option<ListingCache>,
 }
 
 impl<P: CatalogProvider + ?Sized> CachingCatalogProvider<P> {
@@ -287,11 +291,9 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         }
         let key = self.namespace_cache_key(database);
         if let Some(c) = self.table_cache.as_ref() {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(&key).await;
         }
         if let Some(c) = self.view_cache.as_ref() {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(&key).await;
         }
         Ok(())
@@ -307,7 +309,6 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
             && let Some(c) = self.table_cache.as_ref()
         {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(&self.namespace_cache_key(database)).await;
         }
         result
@@ -326,7 +327,6 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
             && let Some(c) = self.table_cache.as_ref()
         {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(&self.namespace_cache_key(database)).await;
         }
         result
@@ -638,24 +638,29 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
         if let Some(c) = self.table_cache.as_ref() {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
             let key = self.namespace_cache_key(database);
-            if let Some(v) = c.get(&key).await {
+            let exact = self.inner.canonical_namespace(database);
+            if let Some((namespace, v)) = c.get(&key).await
+                && namespace == exact
+            {
                 return Ok(v);
             }
             // Serialize cache fills with rename invalidation for this namespace. An
             // in-flight listing must not repopulate the cache after the rename returns.
             c.entry(key)
                 .and_try_compute_with(|entry| async move {
-                    if entry.is_some() {
+                    if entry.is_some_and(|e| e.value().0 == exact) {
                         Ok(Op::Nop)
                     } else {
-                        self.inner.list_tables(database).await.map(Op::Put)
+                        self.inner
+                            .list_tables(database)
+                            .await
+                            .map(|v| Op::Put((exact, v)))
                     }
                 })
                 .await?
                 .into_entry()
-                .map(|entry| entry.into_value())
+                .map(|entry| entry.into_value().1)
                 .ok_or_else(|| {
                     CatalogError::Internal("missing table listing after cache fill".into())
                 })
@@ -674,7 +679,6 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         if matches!(result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
             && let Some(c) = self.table_cache.as_ref()
         {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(&self.namespace_cache_key(database)).await;
         }
         result
@@ -732,7 +736,6 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
     ) -> CatalogResult<()> {
         let result = self.inner.alter_table(database, table, options).await;
         if let Some(c) = self.table_cache.as_ref() {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(&self.namespace_cache_key(database)).await;
         }
         result
@@ -750,7 +753,6 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             .alter_table_with_schema(database, table, options, schema)
             .await;
         if let Some(c) = self.table_cache.as_ref() {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(&self.namespace_cache_key(database)).await;
         }
         result
@@ -767,7 +769,6 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             .alter_table_atomically(database, table, options)
             .await;
         if let Some(c) = self.table_cache.as_ref() {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(&self.namespace_cache_key(database)).await;
         }
         result
@@ -781,7 +782,6 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
     ) -> CatalogResult<TableStatus> {
         let status = self.inner.create_view(database, view, options).await?;
         if let Some(c) = self.view_cache.as_ref() {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(&self.namespace_cache_key(database)).await;
         }
         Ok(status)
@@ -793,13 +793,15 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
 
     async fn list_views(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
         if let Some(c) = self.view_cache.as_ref() {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
             let key = self.namespace_cache_key(database);
-            if let Some(v) = c.get(&key).await {
+            let exact = self.inner.canonical_namespace(database);
+            if let Some((namespace, v)) = c.get(&key).await
+                && namespace == exact
+            {
                 return Ok(v);
             }
             let v = self.inner.list_views(database).await?;
-            c.insert(key, v.clone()).await;
+            c.insert(key, (exact, v.clone())).await;
             Ok(v)
         } else {
             self.inner.list_views(database).await
@@ -814,7 +816,6 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
     ) -> CatalogResult<()> {
         self.inner.drop_view(database, view, options).await?;
         if let Some(c) = self.view_cache.as_ref() {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(&self.namespace_cache_key(database)).await;
         }
         Ok(())
@@ -1630,11 +1631,12 @@ mod tests {
         let short_ns = Namespace::try_from(vec!["db1"]).unwrap();
         let canonical_upper_ns = Namespace::try_from(vec!["MAIN", "DB1"]).unwrap();
 
-        // Prime cache under short namespace; canonical uppercase hits the same cache entry.
-        let _ = provider.list_tables(&short_ns).await.unwrap();
-        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
-        let _ = provider.list_tables(&canonical_upper_ns).await.unwrap();
-        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+        // Distinct case variants must not share results, even if mutations evict both.
+        let upper = provider.list_tables(&canonical_upper_ns).await.unwrap();
+        let lower = provider.list_tables(&short_ns).await.unwrap();
+        assert_eq!(upper[0].database, ["MAIN", "DB1"]);
+        assert_eq!(lower[0].database, ["db1"]);
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
 
         // Definitive failure (AlreadyExists) preserves cached table listing.
         *mock.rename_error.lock().unwrap() = Some(CatalogError::AlreadyExists(
@@ -1647,7 +1649,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, CatalogError::AlreadyExists(_, _)));
         let _ = provider.list_tables(&short_ns).await.unwrap();
-        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
 
         // CommitStateUnknown invalidates cache across short/canonical namespace aliases.
         *mock.rename_error.lock().unwrap() = Some(CatalogError::CommitStateUnknown(
@@ -1659,7 +1661,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, CatalogError::CommitStateUnknown(_)));
         let _ = provider.list_tables(&short_ns).await.unwrap();
-        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 3);
 
         // A listing populated during a failed multi-step rename can contain
         // the destination that the provider subsequently rolls back.
@@ -1671,7 +1673,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, CatalogError::Forbidden(_)));
         let _ = provider.list_tables(&short_ns).await.unwrap();
-        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 4);
 
         // Success invalidates cache across aliases.
         provider
@@ -1679,6 +1681,6 @@ mod tests {
             .await
             .unwrap();
         let _ = provider.list_tables(&short_ns).await.unwrap();
-        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 5);
     }
 }
