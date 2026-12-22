@@ -155,25 +155,31 @@ pub(crate) fn parse_delete_granularity(key: &str, value: &str) -> DataSourceResu
     }
 }
 
+// Spark's Iceberg writer reads delete file sizes with Long.parseLong.
+pub(crate) fn validate_target_delete_file_size(size: u64) -> Result<u64, &'static str> {
+    if size == 0 {
+        Err("Iceberg target delete file size must be positive")
+    } else if i64::try_from(size).is_err() {
+        Err("Iceberg target delete file size must fit in a signed 64-bit integer")
+    } else {
+        Ok(size)
+    }
+}
+
 pub(crate) fn parse_target_delete_file_size_bytes(
     key: &str,
     value: &str,
 ) -> DataSourceResult<Option<u64>> {
-    let size = value
+    value
         .parse::<u64>()
-        .map_err(|_| DataSourceError::InvalidOption {
+        .map_err(|_| "Invalid positive integer")
+        .and_then(validate_target_delete_file_size)
+        .map(Some)
+        .map_err(|cause| DataSourceError::InvalidOption {
             key: key.to_string(),
             value: value.to_string(),
-            cause: Some("Invalid positive integer".to_string()),
-        })?;
-    if size == 0 {
-        return Err(DataSourceError::InvalidOption {
-            key: key.to_string(),
-            value: value.to_string(),
-            cause: Some("Iceberg target delete file size must be positive".to_string()),
-        });
-    }
-    Ok(Some(size))
+            cause: Some(cause.to_string()),
+        })
 }
 
 pub mod r#gen {

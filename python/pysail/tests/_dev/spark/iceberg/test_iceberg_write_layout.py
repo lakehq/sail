@@ -1241,23 +1241,27 @@ def test_iceberg_v3_dv_preserves_single_file_scoping_and_rolls_puffin(spark, tmp
 def test_iceberg_delete_options_validation_and_invalid_property_override(spark, tmp_path):
     # 1. Invalid DataFrame write options are rejected.
     df_path = tmp_path / "invalid_df_opts"
-    spark.range(1).write.format("iceberg").save(df_path.as_uri())
+    max_size = 2**63 - 1
+    spark.range(1).write.format("iceberg").option("target-delete-file-size-bytes", max_size).save(df_path.as_uri())
     for bad_gran in ("", "invalid", " file "):
         with pytest.raises(Exception, match="Unknown delete granularity"):
             spark.range(1).write.format("iceberg").mode("append").option("delete-granularity", bad_gran).save(
                 df_path.as_uri()
             )
-    for bad_size in ("", "0", "-1", "abc"):
+    for bad_size in ("", "0", "-1", "abc", str(max_size + 1)):
         with pytest.raises(Exception, match=r"target-delete-file-size-bytes|positive|Invalid"):
             spark.range(1).write.format("iceberg").mode("append").option(
                 "target-delete-file-size-bytes", bad_size
             ).save(df_path.as_uri())
+
+    assert [row.id for row in spark.read.format("iceberg").load(df_path.as_uri()).collect()] == [0]
 
     # 2. Invalid table properties are rejected on CTAS.
     for key, val, pattern in [
         ("write.delete.granularity", "invalid", "Unknown delete granularity"),
         ("write.delete.target-file-size-bytes", "0", "target delete file size must be positive"),
         ("write.delete.target-file-size-bytes", "abc", "Invalid Iceberg write.delete.target-file-size-bytes"),
+        ("write.delete.target-file-size-bytes", str(max_size + 1), "signed 64-bit integer"),
     ]:
         ctas_name = f"invalid_del_ctas_{key.replace('.', '_').replace('-', '_')}_{val}"
         ctas_path = tmp_path / ctas_name
@@ -1267,6 +1271,7 @@ def test_iceberg_delete_options_validation_and_invalid_property_override(spark, 
                     f"CREATE TABLE {ctas_name} USING iceberg LOCATION '{escape_sql_string_literal(str(ctas_path))}' "
                     f"TBLPROPERTIES ('{key}' = '{val}') AS SELECT 1 AS id"
                 ).collect()
+            assert not list(ctas_path.glob("metadata/*.metadata.json"))
         finally:
             spark.sql(f"DROP TABLE IF EXISTS {ctas_name}")
 
@@ -1289,21 +1294,26 @@ def test_iceberg_delete_options_validation_and_invalid_property_override(spark, 
             with pytest.raises(Exception, match="Unknown delete granularity: bogus"):
                 spark.sql(f"DELETE FROM {name} WHERE id = 1").collect()
 
-            spark.sql(
-                f"ALTER TABLE {name} SET TBLPROPERTIES ("
-                "'write.delete.granularity' = 'file', 'write.delete.target-file-size-bytes' = '0')"
-            )
-            with pytest.raises(Exception, match="target delete file size must be positive"):
-                spark.sql(f"DELETE FROM {name} WHERE id = 1").collect()
+            for size, pattern in [
+                (0, "target delete file size must be positive"),
+                (max_size + 1, "signed 64-bit integer"),
+            ]:
+                spark.sql(
+                    f"ALTER TABLE {name} SET TBLPROPERTIES ("
+                    f"'write.delete.granularity' = 'file', 'write.delete.target-file-size-bytes' = '{size}')"
+                )
+                with pytest.raises(Exception, match=pattern):
+                    spark.sql(f"DELETE FROM {name} WHERE id = 1").collect()
+            assert [r.id for r in spark.table(name).orderBy("id").collect()] == [1, 2]
 
             # Valid write options override invalid table properties (strict write option > table property precedence).
             spark.sql(
                 f"ALTER TABLE {name} SET TBLPROPERTIES ("
-                "'write.delete.granularity' = 'bogus', 'write.delete.target-file-size-bytes' = '0')"
+                f"'write.delete.granularity' = 'bogus', 'write.delete.target-file-size-bytes' = '{max_size + 1}')"
             )
             spark.sql(
                 f"CREATE TABLE {override_name} USING iceberg "
-                f"OPTIONS ('delete-granularity' = 'file', 'target-delete-file-size-bytes' = '1024') "
+                f"OPTIONS ('delete-granularity' = 'file', 'target-delete-file-size-bytes' = '{max_size}') "
                 f"LOCATION '{loc}'"
             )
             spark.sql(f"DELETE FROM {override_name} WHERE id = 1").collect()

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::operations::write::config::VariantShreddingConfig;
 use crate::options::r#gen::IcebergWriteOptions;
+use crate::options::validate_target_delete_file_size;
 
 const PARQUET_SHRED_VARIANTS: &str = "write.parquet.shred-variants";
 const PARQUET_VARIANT_INFERENCE_BUFFER_SIZE: &str = "write.parquet.variant-inference-buffer-size";
@@ -156,10 +157,9 @@ impl IcebergWriterExecOptions {
         if let Some(value) = self.delete_granularity.as_deref() {
             PositionDeleteGranularity::parse(value)?;
         }
-        if self.target_delete_file_size_bytes == Some(0) {
-            return datafusion_common::plan_err!(
-                "Iceberg target delete file size must be positive"
-            );
+        if let Some(size) = self.target_delete_file_size_bytes {
+            validate_target_delete_file_size(size)
+                .map_err(|message| DataFusionError::Plan(message.to_string()))?;
         }
         Ok(())
     }
@@ -199,12 +199,11 @@ impl IcebergWriterExecOptions {
                     })
                     .unwrap_or(Ok(DEFAULT_TARGET_DELETE_FILE_SIZE_BYTES))
             })?;
-        if size == 0 {
-            return datafusion_common::plan_err!(
-                "Iceberg target delete file size must be positive"
-            );
-        }
-        Ok(size)
+        validate_target_delete_file_size(size).map_err(|message| {
+            DataFusionError::Plan(format!(
+                "Invalid Iceberg {DELETE_TARGET_FILE_SIZE_PROPERTY}: {size} ({message})"
+            ))
+        })
     }
 
     pub fn parquet_properties(
@@ -577,11 +576,13 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_opts.validate_explicit_delete_options().is_err());
-        let zero_opts = IcebergWriterExecOptions {
-            target_delete_file_size_bytes: Some(0),
-            ..Default::default()
-        };
-        assert!(zero_opts.validate_explicit_delete_options().is_err());
+        for size in [0, i64::MAX as u64 + 1, u64::MAX] {
+            let invalid = IcebergWriterExecOptions {
+                target_delete_file_size_bytes: Some(size),
+                ..Default::default()
+            };
+            assert!(invalid.validate_explicit_delete_options().is_err());
+        }
 
         // JSON roundtrip and backwards-compatible defaults.
         let mut value = serde_json::to_value(&override_opts).expect("writer options JSON");
