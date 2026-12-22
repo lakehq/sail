@@ -13,6 +13,7 @@ use datafusion_expr::{
 use sail_common::datetime::calendar::{MILLIS_PER_DAY, ticks_per_day};
 use sail_common::datetime::parse::parse_date_string;
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 
 use crate::scalar::datetime::utils::common::{
     StringArgAccessor, is_empty_or_any_all_null, resolve_optional_spark_tz, to_primitive_array,
@@ -115,7 +116,6 @@ impl Date {
     fn eval_typed_2arg(
         &self,
         arg: &ColumnarValue,
-        fmt_acc: &StringArgAccessor,
         spark_tz: &SparkTimeZone,
         rows: usize,
         all_scalar: bool,
@@ -127,7 +127,7 @@ impl Date {
                 let d32 = to_primitive_array::<Date32Type>(&arr, "date", self.name())?;
                 (0..d32.len())
                     .map(|i| {
-                        if d32.is_null(i) || fmt_acc.value_at(i).is_none() {
+                        if d32.is_null(i) {
                             None
                         } else {
                             Some(d32.value(i))
@@ -139,7 +139,7 @@ impl Date {
                 let d64 = to_primitive_array::<Date64Type>(&arr, "date", self.name())?;
                 (0..d64.len())
                     .map(|i| {
-                        if d64.is_null(i) || fmt_acc.value_at(i).is_none() {
+                        if d64.is_null(i) {
                             return Ok(None);
                         }
                         match i32::try_from(d64.value(i).div_euclid(MILLIS_PER_DAY)) {
@@ -157,7 +157,7 @@ impl Date {
                     let tpd = ticks_per_day(<T as ArrowTimestampType>::UNIT);
                     (0..prim.len())
                         .map(|i| {
-                            if prim.is_null(i) || fmt_acc.value_at(i).is_none() {
+                            if prim.is_null(i) {
                                 return Ok(None);
                             }
                             let res = if is_ltz {
@@ -205,10 +205,11 @@ impl ScalarUDFImpl for Date {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let nullable = self.null_on_error()
-            || args
-                .arg_fields
-                .iter()
-                .any(|f| f.is_nullable() || f.data_type().is_null());
+            || args.arg_fields.iter().any(|f| {
+                f.is_nullable()
+                    || unwrap_dictionary_and_ree(f.data_type()).is_null()
+                    || unpacked_values_nullable(f.data_type())
+            });
         Ok(Arc::new(Field::new(
             self.name(),
             DataType::Date32,
@@ -217,7 +218,8 @@ impl ScalarUDFImpl for Date {
     }
 
     fn is_strict(&self) -> bool {
-        !self.null_on_error()
+        // Typed DATE/TIMESTAMP inputs ignore a NULL format argument, returning non-null.
+        false
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -235,6 +237,33 @@ impl ScalarUDFImpl for Date {
             (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
         );
         let rows = if all_scalar { 1 } else { args.number_rows };
+        let arg_dt = arg.data_type();
+        let arg_leaf = unwrap_dictionary_and_ree(&arg_dt);
+        if matches!(arg_leaf, DataType::Null) {
+            return Ok(if all_scalar {
+                ColumnarValue::Scalar(ScalarValue::Date32(None))
+            } else {
+                ColumnarValue::Array(new_null_array(&DataType::Date32, rows))
+            });
+        }
+        if matches!(
+            arg_leaf,
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+        ) {
+            if is_empty_or_any_all_null(rows, &[arg]) {
+                return Ok(if all_scalar {
+                    ColumnarValue::Scalar(ScalarValue::Date32(None))
+                } else {
+                    ColumnarValue::Array(new_null_array(&DataType::Date32, rows))
+                });
+            }
+            let spark_tz = resolve_optional_spark_tz(
+                self.parsed_timezone,
+                self.timezone.as_deref(),
+                &args.config_options,
+            )?;
+            return self.eval_typed_2arg(arg, &spark_tz, rows, all_scalar);
+        }
         if is_empty_or_any_all_null(rows, &[arg, fmt_col]) {
             return Ok(if all_scalar {
                 ColumnarValue::Scalar(ScalarValue::Date32(None))
@@ -249,12 +278,6 @@ impl ScalarUDFImpl for Date {
             &args.config_options,
         )?;
         let fmt_acc = StringArgAccessor::try_from_columnar(fmt_col, rows)?;
-        if matches!(
-            arg.data_type(),
-            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
-        ) {
-            return self.eval_typed_2arg(arg, &fmt_acc, &spark_tz, rows, all_scalar);
-        }
 
         let val_acc = StringArgAccessor::try_from_columnar(arg, rows)?;
         if val_acc.len() != fmt_acc.len() {

@@ -538,3 +538,39 @@ Feature: datetime format strings
         | `to_timestamp_ltz` rejects extra argument | to_timestamp_ltz |
         | `to_timestamp_ntz` rejects extra argument | to_timestamp_ntz |
         | `try_to_timestamp` rejects extra argument | try_to_timestamp |
+
+  Rule: Proleptic year 'y' vs Era 'y ... G', localized offsets, and CLDR zone names
+
+    Scenario: 'y' without 'G' formats proleptic years (0000 and BCE) while 'y ... G' formats YearOfEra
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT
+          date_format(DATE '0000-01-01', 'yyyy-MM-dd') AS y0_proleptic,
+          date_format(DATE '-0001-06-15', 'yyyy-MM-dd') AS bce_proleptic,
+          date_format(DATE '0000-01-01', 'yyyy-MM-dd G') AS y0_era,
+          date_format(DATE '-0001-06-15', 'yyyy-MM-dd G') AS bce_era,
+          date_format(DATE '+10000-03-15', 'yyyy-MM-dd') AS y10000_pad,
+          to_date('+10000-03-15', 'yyyy-MM-dd') = DATE '+10000-03-15' AS y10000_parsed
+        """
+      Then query result
+        | y0_proleptic | bce_proleptic | y0_era        | bce_era       | y10000_pad  | y10000_parsed |
+        | 0000-01-01   | -0001-06-15   | 0001-01-01 BC | 0002-06-15 BC | +10000-03-15 | true          |
+
+    Scenario: Localized offset 'O', 'OOOO', and 'XXXXX' format sub-minute offsets and 'z' formats 1969 Europe/London GMT
+      Given config spark.sql.session.timeZone = +05:30:45
+      When query
+        """
+        SELECT date_format(timestamp_micros(0), 'O | OOOO | XXXXX') AS submin_offsets
+        """
+      Then query result
+        | submin_offsets                         |
+        | GMT+5:30:45 \| GMT+05:30:45 \| +05:30:45 |
+      Given config spark.sql.session.timeZone = Europe/London
+      When query
+        """
+        SELECT date_format(TIMESTAMP '1969-12-31 23:59:59.999999', 'yyyy-MM-dd HH:mm:ss z') AS uk_1969
+        """
+      Then query result
+        | uk_1969                 |
+        | 1969-12-31 23:59:59 GMT |

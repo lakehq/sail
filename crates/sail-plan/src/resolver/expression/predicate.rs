@@ -3,7 +3,7 @@
 use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit};
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::expr::{BinaryExpr, HigherOrderFunction, InList, Lambda, LambdaVariable};
 use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit};
@@ -23,7 +23,8 @@ use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_logical_optimizer::type_coercion::{
     case_result_type, cast_case_result_value, cast_nested_value, cast_with_coerced_time_precision,
-    pin_nested_comparison_value,
+    coerce_array_signature_time_arguments, pin_nested_comparison_value,
+    propagate_case_field_metadata,
 };
 
 use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal};
@@ -599,6 +600,15 @@ pub(super) fn coerce_conditional_values(
     expression: expr::Expr,
     schema: &DFSchemaRef,
 ) -> DataFusionResult<expr::Expr> {
+    let expression = expression
+        .transform_up(|expr| {
+            if matches!(expr, expr::Expr::ScalarFunction(_)) {
+                coerce_array_signature_time_arguments(expr, schema.as_ref())
+            } else {
+                Ok(Transformed::no(expr))
+            }
+        })?
+        .data;
     match expression {
         expr::Expr::Case(case) => coerce_case_result_values(case, schema.as_ref()),
         // DataFusion simplifies its `coalesce` function to a CASE expression.
@@ -685,7 +695,30 @@ fn coerce_case_result_values(
         .map(|(value, field)| coerce(value, field.as_ref()))
         .transpose()?;
 
-    Ok(expr::Expr::Case(case))
+    // Defer top-level metadata wrapping to `TypeCoercion` when any branch still holds an
+    // unbound parameter placeholder whose final type (and precision) is bound after planning.
+    let mut has_placeholder = false;
+    for (_, then) in &case.when_then_expr {
+        if then.exists(|e| Ok(matches!(e, expr::Expr::Placeholder(_))))? {
+            has_placeholder = true;
+            break;
+        }
+    }
+    if !has_placeholder
+        && let Some(else_expr) = &case.else_expr
+        && else_expr.exists(|e| Ok(matches!(e, expr::Expr::Placeholder(_))))?
+    {
+        has_placeholder = true;
+    }
+    if has_placeholder {
+        return Ok(expr::Expr::Case(case));
+    }
+
+    let mut branch_fields = then_fields;
+    if let Some(else_field) = else_field {
+        branch_fields.push(else_field);
+    }
+    propagate_case_field_metadata(expr::Expr::Case(case), &branch_fields, schema)
 }
 
 /// Casts the nested arguments of `coalesce` that already have the type that the analyzer

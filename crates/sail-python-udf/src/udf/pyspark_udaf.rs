@@ -181,6 +181,13 @@ impl AggregateUDFImpl for PySparkGroupAggregateUDF {
     }
 
     fn return_field(&self, _arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        if self.kind == PySparkGroupAggKind::Pandas {
+            self.config.validate_pandas_timestamp_timezone(
+                self.input_types
+                    .iter()
+                    .chain(std::iter::once(&self.output_type)),
+            )?;
+        }
         Ok(Arc::new(Field::new(
             self.name(),
             self.output_type.clone(),

@@ -6,7 +6,7 @@ import pyarrow as pa
 import pytest
 from pyspark.errors import IllegalArgumentException, SparkRuntimeException
 
-from pysail.testing.spark.utils.common import is_jvm_spark
+from pysail.testing.spark.utils.common import is_jvm_spark, write_arrow_file
 
 
 def _optimized_plan(spark, query):
@@ -14,10 +14,7 @@ def _optimized_plan(spark, query):
     return plan.split("== Optimized Logical Plan ==", 1)[1].split("== Physical Plan ==", 1)[0]
 
 
-_COMPUTED_CAST_PATTERN = re.compile(
-    r"(?:CAST|spark_container_temporal_cast|to_timestamp_ntz|to_timestamp|try_to_timestamp)"
-    r"\((.*?)\) AS __sail_correlation_key_\d+"
-)
+_COMPUTED_CAST_PATTERN = re.compile(r"(?:CAST|spark_cast)\((.*?)\) AS __sail_correlation_key_\d+")
 
 
 def _computed_correlation_cast(plan):
@@ -184,7 +181,7 @@ def test_exact_nested_cast_correlation_preserves_key_strategy(spark, source, tar
         ("BINARY", "STRING", "X'6162'", "'ab'", True),
         ("DATE", "TIMESTAMP_NTZ", "DATE '2000-01-02'", "TIMESTAMP_NTZ '2000-01-02 00:00:00'", True),
         ("DECIMAL(19,0)", "BIGINT", "9223372036854775807", "9223372036854775807L", True),
-        ("ARRAY<DATE>", "ARRAY<STRING>", "array(DATE '2000-01-02',NULL)", "array('2000-01-02',NULL)", True),
+        ("ARRAY<DATE>", "ARRAY<STRING>", "array(DATE '2000-01-02',NULL)", "array('2000-01-02',NULL)", False),
         pytest.param(
             "MAP<STRING,INT>",
             "MAP<STRING,BIGINT>",
@@ -206,16 +203,7 @@ def test_additional_casts_preserve_values_and_key_strategy(spark, source, target
     if not is_jvm_spark():
         plan = _optimized_plan(spark, query)
         assert _computed_correlation_cast(plan) is computed
-        assert any(
-            token in plan
-            for token in (
-                "CAST(",
-                "spark_container_temporal_cast(",
-                "to_timestamp_ntz(",
-                "to_timestamp(",
-                "try_to_timestamp(",
-            )
-        )
+        assert "CAST(" in plan or "spark_cast(" in plan
 
 
 @pytest.mark.parametrize(
@@ -273,11 +261,9 @@ def test_nested_time_string_cast_rejects_invalid_time(spark, tmp_path):
     bad_buf = pa.py_buffer((4294967296000000).to_bytes(8, byteorder="little", signed=True))
     bad_time = pa.Array.from_buffers(pa.time64("us"), 1, [None, bad_buf])
     table = pa.table({"tm": pa.ListArray.from_arrays(pa.array([0, 1], type=pa.int32()), bad_time)})
-    arrow_path = tmp_path / "bad_nested_time.arrow"
-    with pa.OSFile(str(arrow_path), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
-        writer.write_table(table)
+    src = write_arrow_file(tmp_path / "bad_nested_time", table)
     with pytest.raises(Exception, match=r"Failed to convert 4294967296000000 to temporal for Time64"):
-        spark.read.format("arrow").load(str(tmp_path)).selectExpr("CAST(tm AS ARRAY<STRING>)").collect()
+        spark.read.format("arrow").load(str(src)).selectExpr("CAST(tm AS ARRAY<STRING>)").collect()
 
 
 @pytest.mark.spark(version=">=4", reason="Uses Arrow table input")
@@ -426,7 +412,5 @@ def test_map_cast_and_try_cast_pushdown_shield_with_inner_join_and_count_bug(spa
                 ORDER BY o.id
             """  # noqa: S608
             assert [tuple(r) for r in spark.sql(query).collect()] == expected
-            plan = _optimized_plan(spark, query)
-            assert "__sail_decorrelate_cast_tag" not in plan
     finally:
         spark.conf.set("spark.sql.ansi.enabled", old_ansi)

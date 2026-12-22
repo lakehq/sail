@@ -97,7 +97,7 @@ Feature: convert_timezone
         | null_src | null_tgt |
         | NULL     | NULL     |
 
-    @sail-only
+    @sail-bug
     Scenario: a direct NULL suppresses a Python UDF before extraction
       Given scalar Python UDF fail_string raises direct-null-target-evaluated
       When query
@@ -109,7 +109,9 @@ Feature: convert_timezone
         ) AS result
         FROM range(1)
         """
-      Then query error direct-null-target-evaluated
+      Then query result
+        | result |
+        | NULL   |
 
     Scenario: a direct NULL suppresses a valid Variant time zone expression
       When query
@@ -161,8 +163,8 @@ Feature: convert_timezone
         | null_source | null_target | null_timestamp |
         | NULL        | NULL        | NULL           |
 
-    @sail-only
-    Scenario: an arbitrary foldable NULL does not suppress an earlier row-dependent error
+    @sail-bug
+    Scenario: an arbitrary foldable NULL suppresses an earlier row-dependent error
       Given config spark.sql.ansi.enabled = true
       When query
         """
@@ -173,7 +175,9 @@ Feature: convert_timezone
         ) AS result
         FROM range(1)
         """
-      Then query error (?i)(DIVIDE_BY_ZERO|divid(e|ed) by zero|division by zero)
+      Then query result
+        | result |
+        | NULL   |
 
     Scenario: a foldable NULL does not suppress an earlier foldable error
       Given config spark.sql.ansi.enabled = true
@@ -232,8 +236,8 @@ Feature: convert_timezone
         | NULL                |
         | 2024-01-01 00:00:00 |
 
-    @sail-only
-    Scenario: argument expression errors surface before per-row time zone parsing
+    @sail-bug
+    Scenario: errors follow Spark's row-major evaluation order
       When query
         """
         SELECT convert_timezone(
@@ -243,7 +247,20 @@ Feature: convert_timezone
         ) AS result
         FROM VALUES (0), (1) AS t(id)
         """
-      Then query error later-row
+      Then query error (INVALID_TIMEZONE|Unknown time-zone ID).*Not/AZone
+
+    Scenario: constant invalid time zone is skipped on runtime NULL timestamp
+      When query
+        """
+        SELECT convert_timezone('Not/AZone', 'UTC', CAST(ts AS TIMESTAMP_NTZ)) AS r_conv
+        FROM (
+          SELECT CASE WHEN id = 0 THEN CAST(NULL AS TIMESTAMP) ELSE timestamp_micros(0) END AS ts
+          FROM range(1)
+        )
+        """
+      Then query result
+        | r_conv |
+        | NULL   |
 
     Scenario: the lazy wrapper does not shadow a surrounding lambda parameter
       When query

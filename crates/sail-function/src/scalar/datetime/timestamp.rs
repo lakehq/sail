@@ -4,22 +4,21 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, PrimitiveArray, new_empty_array, new_null_array};
 use arrow::datatypes::{
-    ArrowTimestampType, DataType, Date32Type, Date64Type, Field, FieldRef, TimeUnit,
-    TimestampMicrosecondType,
+    DataType, Date32Type, Date64Type, Field, FieldRef, TimeUnit, TimestampMicrosecondType,
 };
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common::datetime::calendar::{
-    MICROS_PER_DAY, MILLIS_PER_DAY, unit_rank, unit_scale_factor,
-};
+use sail_common::datetime::calendar::{MICROS_PER_DAY, MILLIS_PER_DAY};
 use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone};
+use sail_common_datafusion::array::record_batch::cast_timestamp_array_tz_and_unit_masked;
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::utils::common::{
     StringArgAccessor, is_empty_or_any_all_null, resolve_optional_spark_tz, to_primitive_array,
-    unpack_columnar_to_array, with_timestamp_array, wrap_columnar_output,
+    unpack_columnar_to_array, wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 use crate::scalar::string::utils::memo::StrMemo;
@@ -85,17 +84,29 @@ impl Timestamp {
         self.is_try || !self.ansi_mode
     }
 
-    /// Handles Spark `GetTimestamp(typed_ts_or_date, fmt)` (Bug T1): ignores format text when
-    /// arg 1 is already a typed `DATE` or `TIMESTAMP`, while honoring `NullIntolerant` `fmt` nulls.
+    /// Handles 2-argument `to_timestamp*(typed_ts_or_date, fmt)`: ignores format completely when
+    /// arg 1 is already a typed `DATE` or `TIMESTAMP` (including `NULL` format), and converts
+    /// `TIMESTAMP_LTZ <-> TIMESTAMP_NTZ` using the session time zone so wall-clock semantics are
+    /// preserved across daylight-saving overlaps.
     fn eval_typed_2arg(
         &self,
         arg: &ColumnarValue,
-        fmt_acc: &StringArgAccessor,
         spark_tz: &SparkTimeZone,
         rows: usize,
         all_scalars: bool,
     ) -> Result<ColumnarValue> {
         let arr = unpack_columnar_to_array(arg, rows)?;
+        if matches!(arr.data_type(), DataType::Timestamp(_, _)) {
+            let out = cast_timestamp_array_tz_and_unit_masked(
+                &arr,
+                &self.timestamp_type(),
+                *spark_tz,
+                self.is_try,
+                None,
+            )?;
+            return wrap_columnar_output(out, all_scalars);
+        }
+
         let safe = self.is_try;
         let out_tz = self.is_ltz.then(|| Arc::from("UTC"));
         let mut span: Option<LocalSafeSpan> = None;
@@ -105,7 +116,7 @@ impl Timestamp {
                 let d32 = to_primitive_array::<Date32Type>(&arr, "date", self.name())?;
                 (0..d32.len())
                     .map(|i| {
-                        if d32.is_null(i) || fmt_acc.value_at(i).is_none() {
+                        if d32.is_null(i) {
                             return Ok(None);
                         }
                         let days = d32.value(i);
@@ -132,7 +143,7 @@ impl Timestamp {
                 let d64 = to_primitive_array::<Date64Type>(&arr, "date", self.name())?;
                 (0..d64.len())
                     .map(|i| {
-                        if d64.is_null(i) || fmt_acc.value_at(i).is_none() {
+                        if d64.is_null(i) {
                             return Ok(None);
                         }
                         let days_i64 = d64.value(i).div_euclid(MILLIS_PER_DAY);
@@ -157,34 +168,6 @@ impl Timestamp {
                     })
                     .collect::<Result<_>>()?
             }
-            DataType::Timestamp(_, _) => with_timestamp_array!(&arr, |T, prim| {
-                // Spark `GetTimestamp`: raw microsecond passthrough for Timestamp input (no TZ shift).
-                let unit = <T as ArrowTimestampType>::UNIT;
-                let factor = unit_scale_factor(unit, TimeUnit::Microsecond);
-                let down = unit_rank(unit) > unit_rank(TimeUnit::Microsecond);
-                (0..prim.len())
-                    .map(|i| {
-                        if prim.is_null(i) || fmt_acc.value_at(i).is_none() {
-                            return Ok(None);
-                        }
-                        let ticks = prim.value(i);
-                        let res = if unit == TimeUnit::Microsecond {
-                            Some(ticks)
-                        } else if down {
-                            Some(ticks.div_euclid(factor))
-                        } else {
-                            ticks.checked_mul(factor)
-                        };
-                        match res {
-                            Some(v) => Ok(Some(v)),
-                            None if safe => Ok(None),
-                            None => exec_err!(
-                                "[DATETIME_OVERFLOW] Timestamp overflows Timestamp(Microsecond)"
-                            ),
-                        }
-                    })
-                    .collect::<Result<_>>()
-            })?,
             other => {
                 return Err(unsupported_data_type_exec_err(
                     self.name(),
@@ -221,10 +204,11 @@ impl ScalarUDFImpl for Timestamp {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let nullable = self.null_on_error()
-            || args
-                .arg_fields
-                .iter()
-                .any(|f| f.is_nullable() || f.data_type().is_null());
+            || args.arg_fields.iter().any(|f| {
+                f.is_nullable()
+                    || unwrap_dictionary_and_ree(f.data_type()).is_null()
+                    || unpacked_values_nullable(f.data_type())
+            });
         Ok(Arc::new(Field::new(
             self.name(),
             self.timestamp_type(),
@@ -233,7 +217,8 @@ impl ScalarUDFImpl for Timestamp {
     }
 
     fn is_strict(&self) -> bool {
-        !self.null_on_error()
+        // Typed DATE/TIMESTAMP inputs ignore a NULL format argument, returning non-null.
+        false
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
@@ -244,7 +229,7 @@ impl ScalarUDFImpl for Timestamp {
                 arg_types.len(),
             ));
         };
-        let first_coerced = match first {
+        let first_coerced = match unwrap_dictionary_and_ree(first) {
             dt if dt.is_string()
                 || matches!(
                     dt,
@@ -256,19 +241,19 @@ impl ScalarUDFImpl for Timestamp {
             {
                 first.clone()
             }
-            other => {
+            _ => {
                 return Err(unsupported_data_type_exec_err(
                     self.name(),
                     "STRING, DATE, or TIMESTAMP",
-                    other,
+                    first,
                 ));
             }
         };
-        let fmt_coerced = match fmt {
+        let fmt_coerced = match unwrap_dictionary_and_ree(fmt) {
             dt if dt.is_string() => fmt.clone(),
             DataType::Null => DataType::Utf8,
-            other => {
-                return Err(unsupported_data_type_exec_err(self.name(), "STRING", other));
+            _ => {
+                return Err(unsupported_data_type_exec_err(self.name(), "STRING", fmt));
             }
         };
         Ok(vec![first_coerced, fmt_coerced])
@@ -294,6 +279,34 @@ impl ScalarUDFImpl for Timestamp {
             (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
         );
         let rows = if all_scalars { 1 } else { number_rows };
+        let arg_dt = arg.data_type();
+        let arg_leaf = unwrap_dictionary_and_ree(&arg_dt);
+        if matches!(arg_leaf, DataType::Null) {
+            return Ok(if all_scalars {
+                ColumnarValue::Scalar(ScalarValue::try_new_null(&out_dt)?)
+            } else {
+                ColumnarValue::Array(new_null_array(&out_dt, rows))
+            });
+        }
+        if matches!(
+            arg_leaf,
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+        ) {
+            if is_empty_or_any_all_null(rows, &[arg]) {
+                return Ok(if all_scalars {
+                    ColumnarValue::Scalar(ScalarValue::try_new_null(&out_dt)?)
+                } else {
+                    ColumnarValue::Array(new_null_array(&out_dt, rows))
+                });
+            }
+            let spark_tz = resolve_optional_spark_tz(
+                self.parsed_timezone,
+                self.timezone.as_deref(),
+                &config_options,
+            )?;
+            return self.eval_typed_2arg(arg, &spark_tz, rows, all_scalars);
+        }
+
         if is_empty_or_any_all_null(rows, &[arg, fmt]) {
             return Ok(if all_scalars {
                 ColumnarValue::Scalar(ScalarValue::try_new_null(&out_dt)?)
@@ -308,13 +321,6 @@ impl ScalarUDFImpl for Timestamp {
             &config_options,
         )?;
         let fmt_acc = StringArgAccessor::try_from_columnar(fmt, rows)?;
-
-        if matches!(
-            arg.data_type(),
-            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
-        ) {
-            return self.eval_typed_2arg(arg, &fmt_acc, &spark_tz, rows, all_scalars);
-        }
 
         let val_acc = StringArgAccessor::try_from_columnar(arg, rows)?;
         if val_acc.len() != fmt_acc.len() {

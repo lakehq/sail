@@ -43,7 +43,8 @@ use url::Url;
 
 use crate::datasource::scan::IcebergScan;
 use crate::datasource::type_converter::{
-    ICEBERG_ARROW_FIELD_DOC_KEY, arrow_schema_to_iceberg, iceberg_schema_to_arrow,
+    ICEBERG_ARROW_FIELD_DOC_KEY, ICEBERG_FIELD_INITIAL_DEFAULT, ICEBERG_FIELD_WRITE_DEFAULT,
+    arrow_schema_to_iceberg, iceberg_schema_to_arrow,
 };
 use crate::io::StoreContext;
 use crate::logical::IcebergTableSource;
@@ -64,7 +65,8 @@ use crate::physical_plan::write_context::{
 };
 use crate::schema_evolution::SchemaEvolver;
 use crate::spec::{
-    NullOrder, PartitionSpec, Schema, Snapshot, SortDirection, SortOrder, TableMetadata, Transform,
+    FormatVersion, NullOrder, PartitionSpec, Schema, Snapshot, SortDirection, SortOrder,
+    TableMetadata, Transform,
 };
 use crate::table::metadata_loader::{
     ensure_new_table_location, is_missing_table_metadata, load_metadata_file_bytes,
@@ -621,6 +623,28 @@ impl LakeSource for IcebergLakeSource {
             Err(err) => return Err(err),
         };
 
+        let table_properties = iceberg_table_properties_from_catalog_create(properties)?;
+        if columns.iter().any(|column| column.default.is_some()) {
+            let (requested_version, _) =
+                crate::properties::metadata_properties_from_table_properties(&table_properties)?;
+            let explicit_version = table_properties
+                .iter()
+                .any(|(key, _)| crate::properties::is_format_version_property_key(key));
+            let base_version = existing_metadata
+                .as_ref()
+                .map(|(_, metadata)| metadata.format_version)
+                .unwrap_or(FormatVersion::V1)
+                .max(requested_version);
+            let effective_version = if replace && !explicit_version {
+                base_version.max(FormatVersion::V3)
+            } else {
+                base_version
+            };
+            if effective_version < FormatVersion::V3 {
+                return plan_err!("Iceberg column defaults require format-version=3");
+            }
+        }
+
         let arrow_schema = create_table_arrow_schema(columns)?;
         let mut iceberg_schema = arrow_schema_to_iceberg(&arrow_schema)?;
         iceberg_schema = if let Some((_, metadata)) = existing_metadata.as_ref() {
@@ -638,7 +662,6 @@ impl LakeSource for IcebergLakeSource {
                 .assign_ids(metadata)
                 .map_err(DataFusionError::Plan)?;
         }
-        let table_properties = iceberg_table_properties_from_catalog_create(properties)?;
         let store_ctx =
             StoreContext::new(object_store, &table_url)?.with_runtime(ctx.try_runtime_handle());
         let metadata_style = if catalog_table.is_some() {
@@ -1932,9 +1955,6 @@ fn create_table_arrow_schema(columns: Vec<LakeSourceCreateTableColumn>) -> Resul
                  generated_always_as,
                  identity,
              }| {
-                if default.is_some() {
-                    return not_impl_err!("column DEFAULT in Iceberg CREATE TABLE");
-                }
                 if generated_always_as.is_some() {
                     return not_impl_err!("generated columns in Iceberg CREATE TABLE");
                 }
@@ -1946,6 +1966,17 @@ fn create_table_arrow_schema(columns: Vec<LakeSourceCreateTableColumn>) -> Resul
                 }
                 let mut field = ArrowField::new(name, data_type, nullable).with_metadata(metadata);
                 field = with_variant_extension_if_marked_storage(field);
+                if let Some(default_expr) = default {
+                    let serialized =
+                        crate::ddl::serialize_column_default_json(&default_expr, &field)?;
+                    let mut meta = field.metadata().clone();
+                    meta.insert(
+                        ICEBERG_FIELD_INITIAL_DEFAULT.to_string(),
+                        serialized.clone(),
+                    );
+                    meta.insert(ICEBERG_FIELD_WRITE_DEFAULT.to_string(), serialized);
+                    field = field.with_metadata(meta);
+                }
                 Ok(field)
             },
         )

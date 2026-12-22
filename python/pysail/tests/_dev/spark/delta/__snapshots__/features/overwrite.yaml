@@ -100,12 +100,12 @@ data:
           DeltaWriterExec(table_path=file://<tmp>/delta_overwrite/)
             UnionExec
               ProjectionExec: expr=[CAST(id@0 AS Int64;N) as id, CAST(category@1 AS Utf8;N) as category, CAST(value@2 AS Int64;N) as value]
-                FilterExec: CASE WHEN (id@0 >= CAST(0 AS Int64)) IS NOT DISTINCT FROM true THEN 1 ELSE CAST(raise_error([DELTA_REPLACE_WHERE_MISMATCH] Written data does not conform to partial table overwrite condition or constraint 'id >= CAST ( 0 AS BIGINT ) '.) AS Int8) END = 1
+                FilterExec: CASE WHEN (id@0 >= 0) IS NOT DISTINCT FROM true THEN 1 ELSE CAST(raise_error([DELTA_REPLACE_WHERE_MISMATCH] Written data does not conform to partial table overwrite condition or constraint 'id >= CAST ( 0 AS BIGINT ) '.) AS Int8) END = 1
                   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                     BarrierExec
                       ProjectionExec: expr=[CAST(column1@0 AS Int64) as id, column2@1 as category, CAST(column3@2 AS Int64) as value]
                         DataSourceExec: partitions=1, partition_sizes=[1]
-              FilterExec: (id@0 >= CAST(0 AS Int64)) IS DISTINCT FROM true
+              FilterExec: (id@0 >= 0) IS DISTINCT FROM true
                 DeltaScanByAddsExec(table_path=file://<tmp>/delta_overwrite/, version=1, projection=None, limit=None, pushdown=false)
                   DeltaDiscoveryExec(table_path=file://<tmp>/delta_overwrite/)
                     FilterExec: get_field(stats_parsed@7, maxValues, id) IS NULL OR get_field(stats_parsed@7, maxValues, id) >= 0

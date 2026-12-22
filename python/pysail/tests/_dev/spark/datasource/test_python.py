@@ -1835,3 +1835,126 @@ def test_python_sql_insert_into_python_datasource(spark, tmp_path):
         assert len(commit_messages) > 0
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+@pytest.mark.parametrize(
+    ("session_timezone", "expected_offset_secs", "expected_arrow_tz", "expected_epoch_us"),
+    [
+        ("America/New_York", -5 * 3600, "America/New_York", 1_705_330_800_000_000),
+        ("+05:30", 5 * 3600 + 30 * 60, "+05:30", 1_705_293_000_000_000),
+        pytest.param(
+            "+05:30:45",
+            5 * 3600 + 30 * 60 + 45,
+            "UTC",
+            1_705_292_955_000_000,
+            marks=pytest.mark.spark(skip_if_jvm=True, reason="Sail sub-minute offset Python DataSource TZ handling"),
+        ),
+        pytest.param(
+            "SystemV/PST8PDT",
+            -8 * 3600,
+            "UTC",
+            1_705_341_600_000_000,
+            marks=pytest.mark.spark(skip_if_jvm=True, reason="Sail SystemV Python DataSource TZ handling"),
+        ),
+    ],
+    indirect=["session_timezone"],
+)
+@pytest.mark.usefixtures("session_timezone")
+def test_python_write_timestamp_uses_session_timezone(
+    spark,
+    tmp_path,
+    request,
+    expected_offset_secs: int,
+    expected_arrow_tz: str,
+    expected_epoch_us: int,
+):
+    """Both row-based DataSourceWriter (LTZ aware + NTZ naive) and DataSourceArrowWriter honor
+    the active session timezone without float rounding or zoneinfo crashes (Bug B5 & Group 7)."""
+    from pyspark.sql.datasource import DataSource, DataSourceArrowWriter, DataSourceWriter
+
+    tz_name = request.node.callspec.params["session_timezone"]
+    state_path = tmp_path / f"ts_write_{uuid4().hex[:8]}.json"
+    ds_name = f"ts_tz_write_{uuid4().hex[:8]}"
+
+    class TsRowWriter(DataSourceWriter):
+        def __init__(self, path):
+            self.path = path
+
+        def write(self, iterator):
+            captured = []
+            for row in iterator:
+                ltz = row["ts_ltz"]
+                ntz = row["ts_ntz"]
+                captured.append(
+                    {
+                        "ltz_iso": ltz.isoformat(),
+                        "ltz_offset_secs": int(ltz.utcoffset().total_seconds())
+                        if ltz.utcoffset() is not None
+                        else None,
+                        "ltz_tz_key": getattr(ltz.tzinfo, "key", None),
+                        "ntz_iso": ntz.isoformat(),
+                        "ntz_tzinfo": None if ntz.tzinfo is None else str(ntz.tzinfo),
+                    }
+                )
+            return captured
+
+        def commit(self, messages):
+            _update_test_state(self.path, row_records=[rec for msg in messages for rec in msg])
+
+    class TsArrowWriter(DataSourceArrowWriter):
+        def __init__(self, path):
+            self.path = path
+
+        def write(self, iterator):
+            captured = []
+            for batch in iterator:
+                ltz_field = batch.schema.field("ts_ltz")
+                ntz_field = batch.schema.field("ts_ntz")
+                captured.append(
+                    {
+                        "ltz_tz": ltz_field.type.tz,
+                        "ltz_ticks": batch.column("ts_ltz").cast(pa.int64()).to_pylist(),
+                        "ntz_tz": ntz_field.type.tz,
+                        "ntz_ticks": batch.column("ts_ntz").cast(pa.int64()).to_pylist(),
+                    }
+                )
+            return captured
+
+        def commit(self, messages):
+            _update_test_state(self.path, arrow_records=[rec for msg in messages for rec in msg])
+
+    class TsWriteDataSource(DataSource):
+        @classmethod
+        def name(cls):
+            return ds_name
+
+        def schema(self):
+            return "ts_ltz TIMESTAMP, ts_ntz TIMESTAMP_NTZ"
+
+        def writer(self, schema, overwrite):  # noqa: ARG002
+            if self.options.get("writer_type") == "arrow":
+                return TsArrowWriter(self.options["state_path"])
+            return TsRowWriter(self.options["state_path"])
+
+    spark.dataSource.register(TsWriteDataSource)
+    df = spark.sql(
+        "SELECT TIMESTAMP '2024-01-15 10:00:00' AS ts_ltz, TIMESTAMP_NTZ '2024-01-15 10:00:00.123456' AS ts_ntz"
+    )
+
+    df.write.format(ds_name).option("writer_type", "row").option("state_path", str(state_path)).mode("append").save()
+    row_records = _read_test_state(state_path)["row_records"]
+    assert len(row_records) == 1
+    assert row_records[0]["ltz_iso"].startswith("2024-01-15T10:00:00")
+    assert row_records[0]["ltz_offset_secs"] == expected_offset_secs
+    if tz_name == "America/New_York":
+        assert row_records[0]["ltz_tz_key"] == "America/New_York"
+    assert row_records[0]["ntz_iso"] == "2024-01-15T10:00:00.123456"
+    assert row_records[0]["ntz_tzinfo"] is None
+
+    df.write.format(ds_name).option("writer_type", "arrow").option("state_path", str(state_path)).mode("append").save()
+    arrow_records = _read_test_state(state_path)["arrow_records"]
+    assert len(arrow_records) == 1
+    assert arrow_records[0]["ltz_tz"] == expected_arrow_tz
+    assert arrow_records[0]["ltz_ticks"] == [expected_epoch_us]
+    assert arrow_records[0]["ntz_tz"] is None
+    assert arrow_records[0]["ntz_ticks"] == [1_705_312_800_123_456]

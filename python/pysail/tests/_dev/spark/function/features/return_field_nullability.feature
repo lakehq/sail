@@ -56,6 +56,29 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
          |-- rs: string (nullable = false)
         """
 
+    @spark-4.1
+    Scenario: Current temporal functions emit non-null literal types
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          localtimestamp() AS lts,
+          current_time() AS ct6,
+          current_time(0) AS ct0,
+          current_time(9) AS ct9,
+          localtime AS lt
+        FROM range(0)
+        """
+      Then query schema
+        """
+        root
+         |-- lts: timestamp_ntz (nullable = false)
+         |-- ct6: time(6) (nullable = false)
+         |-- ct0: time(0) (nullable = false)
+         |-- ct9: time(9) (nullable = false)
+         |-- lt: time(6) (nullable = false)
+        """
+
     @sail-only
     Scenario: random_poisson is non-nullable even with nullable lambda
       When query

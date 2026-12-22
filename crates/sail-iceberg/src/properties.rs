@@ -13,6 +13,18 @@ pub(crate) fn validate_write_properties(_properties: &HashMap<String, String>) -
     Ok(())
 }
 
+pub(crate) fn is_format_version_property_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "format-version"
+            | "format_version"
+            | "formatversion"
+            | "metadata.format-version"
+            | "metadata.format_version"
+            | "metadata.formatversion"
+    )
+}
+
 pub(crate) fn metadata_properties_from_table_properties(
     table_properties: &[(String, String)],
 ) -> Result<(FormatVersion, HashMap<String, String>)> {
@@ -20,7 +32,7 @@ pub(crate) fn metadata_properties_from_table_properties(
     let mut format_version = FormatVersion::default();
 
     for (key, value) in table_properties {
-        if key == "format-version" {
+        if is_format_version_property_key(key) {
             format_version = parse_format_version(value)?;
         } else if !is_reserved_iceberg_table_property(key) {
             properties.insert(key.clone(), value.clone());
@@ -41,7 +53,7 @@ pub(crate) fn apply_table_property_changes(
     for (key, value) in changes {
         match value {
             Some(value) => {
-                if key == "format-version" {
+                if is_format_version_property_key(key) {
                     format_version = upgrade_format_version(format_version, value)?;
                 } else if !is_reserved_iceberg_table_property(key) {
                     properties.insert(key.clone(), value.clone());
@@ -70,14 +82,14 @@ pub(crate) fn is_reserved_iceberg_table_property(key: &str) -> bool {
         || key.starts_with("metadata.")
         || is_metadata_location_key(key)
         || key.eq_ignore_ascii_case(PREVIOUS_METADATA_LOCATION_KEY)
+        || is_format_version_property_key(key)
     {
         return true;
     }
 
     matches!(
         key,
-        "format-version"
-            | "uuid"
+        "uuid"
             | "snapshot-count"
             | "current-snapshot-summary"
             | "current-snapshot-id"
@@ -101,7 +113,12 @@ fn upgrade_format_version(current: FormatVersion, requested: &str) -> Result<For
 }
 
 fn parse_format_version(requested: &str) -> Result<FormatVersion> {
-    let version = requested.parse::<i32>().map_err(|_| {
+    let trimmed = requested.trim();
+    let digits = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let version = digits.parse::<i32>().map_err(|_| {
         DataFusionError::Plan(format!("invalid Iceberg format-version value: {requested}"))
     })?;
     match version {

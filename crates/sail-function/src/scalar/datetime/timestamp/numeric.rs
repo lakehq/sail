@@ -31,10 +31,10 @@ use crate::scalar::datetime::utils::common::{
 
 const TS_DEC_OVF: &str =
     "[DATETIME_OVERFLOW] Datetime operation overflow: create a TIMESTAMP from decimal seconds.";
-const TS_DEC_RND: &str = "[NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION] Cannot represent decimal seconds as exact microseconds without rounding.";
+const TS_DEC_RND: &str = "ArithmeticException: Rounding necessary";
 const TIME_OOB: &str = "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Time value out of valid range [00:00:00, 24:00:00).";
 const TIME_OVF: &str =
-    "[DATETIME_OVERFLOW] Datetime operation overflow converting decimal seconds to TIME.";
+    "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Overflow in TIME conversion.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum NumericTimestampMode {

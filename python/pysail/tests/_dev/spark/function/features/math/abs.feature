@@ -241,15 +241,6 @@ Feature: abs comprehensive tests
         | Infinity |
 
   Rule: Interval values
-    # abs preserves the Arrow interval unit, but Sail widens Spark subranges
-    # (DAY, HOUR TO MINUTE, ...) to DAY TO SECOND at the type layer — this
-    # happens even without abs (e.g. SELECT INTERVAL '-5' DAY returns DAY TO
-    # SECOND). The scenarios below are tagged @sail-bug but blocked on the
-    # Sail-wide interval subrange handling, not on abs itself.
-    # Fix path: preserve Spark subrange (DAY, HOUR, DAY TO SECOND, …) as
-    # `Field` metadata when converting Spark→Arrow, restore on the return
-    # trip in `sail-spark-connect`. Also requires analyzer changes in
-    # `sail-sql-analyzer`. Affects every expression returning intervals.
 
     Scenario Outline: Interval subrange: <case>
       When query

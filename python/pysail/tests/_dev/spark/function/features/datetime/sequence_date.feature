@@ -236,10 +236,19 @@ Feature: sequence() over DATE returns expected arrays
         | [9000000000000000000, 9000000086400000000, 9000000172800000000] |
 
       Examples:
-        | timezone |
-        | UTC      |
-        | +00      |
-        | Etc/UTC  |
+        | timezone  |
+        | UTC       |
+        | +00       |
+        | +00:00    |
+        | UTC+00:00 |
+        | Z         |
+        | UT        |
+        | GMT       |
+        | Etc/UTC   |
+        | Etc/GMT   |
+        | Greenwich |
+        | Universal |
+        | UCT       |
 
     Scenario Outline: date sequence supports Spark dates outside Chrono's range in a fixed zero-offset zone
       Given config spark.sql.session.timeZone = <timezone>
@@ -263,6 +272,25 @@ Feature: sequence() over DATE returns expected arrays
         | UTC      |
         | -00:00   |
         | Zulu     |
+
+    Scenario Outline: date sequence distinguishes non-zero and DST zones (<timezone>)
+      Given config spark.sql.session.timeZone = <timezone>
+      When query
+        """
+        SELECT CAST(sequence(
+          TIMESTAMP '2024-03-31 00:30:00',
+          TIMESTAMP '2024-03-31 02:30:00',
+          INTERVAL 1 HOUR
+        ) AS STRING) AS result
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | timezone      | result                                                        |
+        | +01:00        | [2024-03-31 00:30:00, 2024-03-31 01:30:00, 2024-03-31 02:30:00] |
+        | Europe/London | [2024-03-31 00:30:00, 2024-03-31 02:30:00]                    |
 
     Scenario: ANSI temporal sequence coercion trims Spark control whitespace
       Given config spark.sql.session.timeZone = UTC

@@ -3,6 +3,8 @@
 Feature: TIMESTAMP_NTZ compares with TIMESTAMP constants in the session time zone
   Spark compares a TIMESTAMP_NTZ value with a TIMESTAMP constant by converting the constant to its wall-clock time in
   the session time zone when the conversion round-trips (UnwrapCastInBinaryComparison), so filters keep pruning.
+  In a DST gap, Spark's UnwrapCastInBinaryComparison (UnwrapCastInBinaryComparison.scala:148-159) drops rows that fold
+  onto the gap target instant; the @sail-only DST-gap scenarios document Sail's intentional fix preserving exact semantics.
 
   Background:
     Given variable location for temporary directory timestamp_ntz_constant_comparison
@@ -343,3 +345,21 @@ Feature: TIMESTAMP_NTZ compares with TIMESTAMP constants in the session time zon
       | 4  | false  | false     |
       | 5  | true   | true      |
       | 6  | false  | false     |
+
+  Scenario: TIMESTAMP_NTZ comparison with an out-of-wall-clock-range TIMESTAMP constant avoids overflow
+    Given config spark.sql.session.timeZone = +05:30
+    When query
+      """
+      SELECT id FROM timestamp_ntz_constant_comparison
+      WHERE ntz <= timestamp_micros(9223372036854775807)
+      ORDER BY id
+      """
+    Then query result ordered
+      | id |
+      | 0  |
+      | 1  |
+      | 2  |
+      | 3  |
+      | 4  |
+      | 5  |
+      | 6  |

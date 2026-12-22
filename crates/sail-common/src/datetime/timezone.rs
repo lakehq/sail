@@ -4,12 +4,10 @@
 // [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/SparkDateTimeUtils.scala#L45-L56
 
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
-use arrow::array::{Array, PrimitiveArray};
-use arrow::datatypes::{ArrowTimestampType, TimeUnit};
+use arrow::datatypes::TimeUnit;
 use chrono::{DateTime, LocalResult, Offset, TimeZone};
 use chrono_tz::{GapInfo, OffsetComponents, OffsetName};
 
@@ -273,13 +271,6 @@ pub fn iana_name(tz: &SparkTimeZone) -> Option<&'static str> {
 fn invalid_timezone_err(id: &str) -> CommonError {
     CommonError::invalid(format!(
         "[INVALID_TIMEZONE] The timezone '{id}' is invalid, or must be a valid TZ database name or zone offset in the range '-18:00' to '+18:00'."
-    ))
-}
-
-#[inline]
-fn datetime_overflow_err(detail: &str) -> CommonError {
-    CommonError::invalid(format!(
-        "[DATETIME_OVERFLOW] Datetime operation overflow: {detail}; long overflow."
     ))
 }
 
@@ -1883,93 +1874,5 @@ impl SparkTimeZone {
                 end_local_micros_inclusive: safe_end,
                 offset_secs: off,
             })
-    }
-
-    // -----------------------------------------------------------------------
-    // Thin Wave 1 compatibility array shims (removed once W2/W4 delete callers
-    // in `array/transform.rs` and `sail-function/.../timestamp.rs`).
-    // -----------------------------------------------------------------------
-
-    fn map_timestamp_array<T: ArrowTimestampType>(
-        array: &PrimitiveArray<T>,
-        null_on_overflow: bool,
-        err_detail: &str,
-        f: impl Fn(i64) -> Option<i64>,
-    ) -> CommonResult<PrimitiveArray<T>> {
-        if array.is_empty() || array.null_count() == array.len() {
-            return Ok(PrimitiveArray::<T>::new(
-                array.values().clone(),
-                array.nulls().cloned(),
-            ));
-        }
-        if null_on_overflow {
-            Ok(array.unary_opt::<_, T>(f))
-        } else {
-            array.try_unary::<_, T, _>(|v| f(v).ok_or_else(|| datetime_overflow_err(err_detail)))
-        }
-    }
-
-    pub fn utc_to_local_ticks_array<T: ArrowTimestampType>(
-        &self,
-        array: &PrimitiveArray<T>,
-        null_on_overflow: bool,
-    ) -> CommonResult<PrimitiveArray<T>> {
-        if let Some(fixed_secs) = self.fixed_offset_secs() {
-            if fixed_secs == 0 {
-                return Ok(PrimitiveArray::<T>::new(
-                    array.values().clone(),
-                    array.nulls().cloned(),
-                ));
-            }
-            let off = offset_ticks_i64(fixed_secs, T::UNIT);
-            return Self::map_timestamp_array(
-                array,
-                null_on_overflow,
-                "timestamp local conversion",
-                |v| v.checked_add(off),
-            );
-        }
-        let cache = Cell::new(None::<UtcSpan>);
-        Self::map_timestamp_array(array, null_on_overflow, "timestamp local conversion", |v| {
-            let prev = cache.get();
-            let mut span = prev;
-            let off = self.offset_secs_at_utc_ticks_with_span(v, T::UNIT, &mut span);
-            if span != prev {
-                cache.set(span);
-            }
-            v.checked_add(offset_ticks_i64(off, T::UNIT))
-        })
-    }
-
-    pub fn local_to_utc_ticks_array<T: ArrowTimestampType>(
-        &self,
-        array: &PrimitiveArray<T>,
-        null_on_overflow: bool,
-    ) -> CommonResult<PrimitiveArray<T>> {
-        if let Some(fixed_secs) = self.fixed_offset_secs() {
-            if fixed_secs == 0 {
-                return Ok(PrimitiveArray::<T>::new(
-                    array.values().clone(),
-                    array.nulls().cloned(),
-                ));
-            }
-            let off = offset_ticks_i64(fixed_secs, T::UNIT);
-            return Self::map_timestamp_array(
-                array,
-                null_on_overflow,
-                "timestamp UTC conversion",
-                |v| v.checked_sub(off),
-            );
-        }
-        let cache = Cell::new(None::<LocalSafeSpan>);
-        Self::map_timestamp_array(array, null_on_overflow, "timestamp UTC conversion", |v| {
-            let prev = cache.get();
-            let mut span = prev;
-            let utc = self.local_to_utc_ticks_with_span(v, T::UNIT, &mut span);
-            if span != prev {
-                cache.set(span);
-            }
-            utc
-        })
     }
 }

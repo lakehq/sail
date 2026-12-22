@@ -755,7 +755,7 @@ def _output_column(output: Iterator[pa.RecordBatch]) -> pa.Array:
     arrays = []
     for batch in output:
         if isinstance(batch, pa.Table):
-            arrays.extend(part.column(0) for part in batch.to_batches())
+            arrays.append(batch.column(0).combine_chunks())
         else:
             arrays.append(batch.column(0))
     if not arrays:
@@ -885,7 +885,7 @@ class PySparkArrowBatchUdf:
             self._serializer = None
             if PYSPARK_VERSION < (4, 3):
                 self._serializer = ArrowStreamPandasUDFSerializer(
-                    timezone=config.session_timezone,
+                    timezone=self._pyarrow_tz or "UTC",
                     safecheck=config.arrow_convert_safely,
                     assign_cols_by_name=config.assign_columns_by_name,
                     df_for_struct=False,
@@ -998,7 +998,7 @@ class PySparkScalarPandasUdf:
         self._serializer = None
         if PYSPARK_VERSION < (4, 3):
             self._serializer = ArrowStreamPandasUDFSerializer(
-                timezone=config.session_timezone,
+                timezone=self._pyarrow_tz or "UTC",
                 safecheck=config.arrow_convert_safely,
                 assign_cols_by_name=config.assign_columns_by_name,
                 df_for_struct=True,
@@ -1039,7 +1039,7 @@ class PySparkScalarPandasIterUdf:
         self._serializer = None
         if PYSPARK_VERSION < (4, 3):
             self._serializer = ArrowStreamPandasUDFSerializer(
-                timezone=config.session_timezone,
+                timezone=self._pyarrow_tz or "UTC",
                 safecheck=config.arrow_convert_safely,
                 assign_cols_by_name=config.assign_columns_by_name,
                 df_for_struct=True,
@@ -1181,7 +1181,7 @@ class PySparkGroupAggUdf:
         self._serializer = None
         if PYSPARK_VERSION < (4, 3):
             self._serializer = ArrowStreamPandasUDFSerializer(
-                timezone=config.session_timezone,
+                timezone=self._pyarrow_tz or "UTC",
                 safecheck=config.arrow_convert_safely,
                 assign_cols_by_name=config.assign_columns_by_name,
                 df_for_struct=True,
@@ -1264,7 +1264,7 @@ class PySparkGroupMapUdf:
         self._serializer = None
         if PYSPARK_VERSION < (4, 3):
             self._serializer = ArrowStreamPandasUDFSerializer(
-                timezone=config.session_timezone,
+                timezone=self._pyarrow_tz or "UTC",
                 safecheck=config.arrow_convert_safely,
                 assign_cols_by_name=config.assign_columns_by_name,
                 df_for_struct=False,
@@ -1362,7 +1362,7 @@ class PySparkCoGroupMapUdf:
         self._serializer = None
         if PYSPARK_VERSION < (4, 3):
             self._serializer = ArrowStreamPandasUDFSerializer(
-                timezone=config.session_timezone,
+                timezone=self._pyarrow_tz or "UTC",
                 safecheck=config.arrow_convert_safely,
                 assign_cols_by_name=config.assign_columns_by_name,
                 df_for_struct=True,
@@ -1422,7 +1422,7 @@ class PySparkMapPandasIterUdf:
         self._serializer = None
         if PYSPARK_VERSION < (4, 3):
             self._serializer = ArrowStreamPandasUDFSerializer(
-                timezone=config.session_timezone,
+                timezone=self._pyarrow_tz or "UTC",
                 safecheck=config.arrow_convert_safely,
                 assign_cols_by_name=config.assign_columns_by_name,
                 df_for_struct=True,
@@ -1555,14 +1555,15 @@ class PySparkArrowTableUdf:
         if self._use_legacy and PYSPARK_VERSION < (4, 3):
             arg_names = input_names[passthrough_columns:]
             arg_types = input_types[passthrough_columns:]
+            serializer_tz = self._pyarrow_tz or "UTC"
             if (3,) <= PYSPARK_VERSION < (4, 1):
                 self._serializer = ArrowStreamPandasUDTFSerializer(
-                    timezone=config.session_timezone, safecheck=config.arrow_convert_safely
+                    timezone=serializer_tz, safecheck=config.arrow_convert_safely
                 )
             elif (4, 1) <= PYSPARK_VERSION < (4, 2):
                 spark_input_types = [from_arrow_type(t) for t in arg_types]
                 self._serializer = ArrowStreamPandasUDTFSerializer(
-                    timezone=config.session_timezone,
+                    timezone=serializer_tz,
                     safecheck=config.arrow_convert_safely,
                     input_types=spark_input_types,
                     int_to_decimal_coercion_enabled=config.python_udf_pandas_int_to_decimal_coercion_enabled,
@@ -1575,7 +1576,7 @@ class PySparkArrowTableUdf:
                     ]
                 )
                 self._serializer = ArrowStreamPandasUDTFSerializer(
-                    timezone=config.session_timezone,
+                    timezone=serializer_tz,
                     safecheck=config.arrow_convert_safely,
                     input_type=input_type,
                     prefer_int_ext_dtype=config.python_udf_pandas_prefer_int_extension_dtype,

@@ -43,7 +43,7 @@ pub use eliminate_sorts::{is_order_irrelevant_aggregate, push_down_left_semi_ant
 use float_decimal_keys::RestorePredicateSubqueryCastKeys;
 use input_file_metadata::PushDownLimit;
 use lateral_join::DecorrelateLateralProjection;
-pub use lower_spark_casts::LowerSparkCasts;
+pub use lower_spark_casts::{LowerShortCircuitPredicates, LowerSparkCasts};
 pub use nested_cast::rewrite_nested_nullability_casts;
 pub use partition_sensitive_subquery::pull_up_correlated_filters_in_predicate_subquery;
 use prune_seeded_random::PruneSeededRandomColumns;
@@ -132,10 +132,10 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             continue;
         }
         if rule.name() == ScalarSubqueryToJoin::new().name() {
-            custom.push(Arc::new(NormalizeScalarSubqueryKeys));
             custom.push(Arc::new(
                 scalar_subquery_domain::NormalizeScalarSubqueryDomain,
             ));
+            custom.push(Arc::new(NormalizeScalarSubqueryKeys));
             custom.push(rule);
             continue;
         }
@@ -171,6 +171,10 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     }
     custom.push(Arc::new(RewriteBinaryGrouping));
     custom.push(Arc::new(RewriteTemporalRangeWindows::new()));
+    // Lower fallible `AND`/`OR` predicates to strictly short-circuiting `CASE`
+    // expressions after `PushDownFilter` / `EliminateCrossJoin` / `OptimizeProjections`
+    // have pushed down all safe guards and before `SyncExplicitCastFields`.
+    custom.push(Arc::new(LowerShortCircuitPredicates));
     // `ResolveLambdaVariables` must run after the built-in rules: constant
     // folding can change the type or nullability of higher-order function
     // arguments, and the lambda variable fields must be refreshed to match.

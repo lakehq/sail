@@ -1505,6 +1505,11 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     )));
                 }
                 let args = unpack_scalar_function_args(func.name(), args, self.schema)?;
+                let args = if matches!(func.name(), "greatest" | "least") {
+                    coerce_greatest_least_time_arguments(args, self.schema)?
+                } else {
+                    args
+                };
                 let new_expr = coerce_scalar_function_arguments_for_signature(
                     args,
                     self.schema,
@@ -1677,6 +1682,12 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             }
             Expr::Cast(Cast { expr: inner, field }) => {
                 let (field, field_widened) = self.widen_nested_cast_field(&inner, field);
+                if field.name() == "cast"
+                    && let Expr::Cast(inner_cast) = inner.as_ref()
+                    && inner_cast.field == field
+                {
+                    return Ok(Transformed::yes(*inner));
+                }
                 let cast_expr = Expr::Cast(Cast::new_from_field(inner, field));
                 Ok(Transformed::new_transformed(cast_expr, field_widened))
             }
@@ -1860,11 +1871,16 @@ fn cast_expr_to_type_preserving_metadata(
     if let Some(field) = time_cast_target_field(source_field, target_type)? {
         return Ok(Expr::Cast(Cast::new_from_field(Box::new(expr), field)));
     }
-    if field_has_type_metadata(source_field) {
+    if !source_field.metadata().is_empty()
+        || matches!(source_field.data_type(), DataType::RunEndEncoded(_, _))
+    {
         let target_field = Field::new("cast", target_type.clone(), source_field.is_nullable());
         let coerced = coerced_type_field(&target_field, &[source_field])?;
-        if field_has_type_metadata(&coerced) {
-            return Ok(cast_with_type_metadata(expr, &coerced));
+        if !coerced.metadata().is_empty() {
+            // Preserve only validated top-level type metadata without mutating `target_type`'s
+            // nested fields, so the cast expression's `DataType` always equals `*target_type`.
+            let preserved = target_field.with_metadata(coerced.metadata().clone());
+            return Ok(cast_with_type_metadata(expr, &preserved));
         }
     }
     expr.cast_to(target_type, schema)
@@ -1949,7 +1965,7 @@ fn map_kv_fields(dt: &DataType) -> Option<(&FieldRef, &FieldRef, &FieldRef, bool
     None
 }
 
-fn propagate_case_field_metadata(
+pub fn propagate_case_field_metadata(
     case_expr: Expr,
     branch_fields: &[FieldRef],
     schema: &DFSchema,
@@ -3075,6 +3091,83 @@ fn coerce_array_signature_time_args(
         changed,
         TreeNodeRecursion::Continue,
     ))
+}
+
+/// Pre-coerces `greatest`/`least` arguments involving `TIME` types via Sail's
+/// `try_type_union_resolution` so upstream DataFusion's `GreatestFunc`/`LeastFunc` receives
+/// unified `Time32`/`Time64` argument types while preserving `sail:time_precision` metadata.
+pub fn coerce_greatest_least_time_arguments(
+    args: Vec<Expr>,
+    schema: &DFSchema,
+) -> Result<Vec<Expr>> {
+    if args.len() < 2 {
+        return Ok(args);
+    }
+    let Ok(arg_fields) = args
+        .iter()
+        .map(|arg| arg.to_field(schema).map(|(_, field)| field))
+        .collect::<Result<Vec<_>>>()
+    else {
+        return Ok(args);
+    };
+    if !arg_fields
+        .iter()
+        .any(|field| contains_time_type(field.data_type()))
+    {
+        return Ok(args);
+    }
+    let normalized_types: Vec<DataType> = arg_fields
+        .iter()
+        .map(|field| normalize_coercion_encoding(field.data_type(), false))
+        .collect();
+    let Ok(coerced_types) = try_type_union_resolution(&normalized_types) else {
+        return Ok(args);
+    };
+    let Some(common_type) = coerced_types.into_iter().next() else {
+        return Ok(args);
+    };
+    let norm_refs: Vec<&DataType> = normalized_types.iter().collect();
+    let common_type = coerce_nested_type(common_type, &norm_refs)?;
+    if !contains_time_type(&common_type) {
+        return Ok(args);
+    }
+    if is_time_data_type(&common_type) {
+        args.into_iter()
+            .zip(&arg_fields)
+            .map(|(arg, arg_field)| {
+                if arg_field.data_type() == &common_type
+                    || (arg_field.data_type().is_null() && matches!(arg, Expr::Placeholder(_)))
+                {
+                    Ok(arg)
+                } else {
+                    cast_with_coerced_time_precision_from_field(
+                        arg,
+                        arg_field.as_ref(),
+                        &common_type,
+                        &arg_fields,
+                        schema,
+                    )
+                }
+            })
+            .collect()
+    } else {
+        let arg_field_refs: Vec<&Field> = arg_fields.iter().map(AsRef::as_ref).collect();
+        let unified_field =
+            coerced_type_field(&Field::new("cast", common_type, true), &arg_field_refs)?;
+        Ok(args
+            .into_iter()
+            .zip(&arg_fields)
+            .map(|(arg, arg_field)| {
+                if arg_field.data_type() == unified_field.data_type()
+                    || (arg_field.data_type().is_null() && matches!(arg, Expr::Placeholder(_)))
+                {
+                    arg
+                } else {
+                    cast_expr_to_field(arg, arg_field.as_ref(), &unified_field)
+                }
+            })
+            .collect())
+    }
 }
 
 /// Pre-coerces mixed-unit or mixed-precision `TIME` arguments of any scalar UDF declaring

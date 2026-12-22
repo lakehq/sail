@@ -984,3 +984,18 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | statement                                   |
         | RESET spark . sql . session . timeZone      |
         | RESET spark.`sql`.session.timeZone          |
+
+    @spark-4
+    Scenario: SET TIME ZONE rejects ROC matching OpenJDK ZoneId
+      Given config spark.sql.session.timeZone = UTC
+      Given statement with error INVALID_CONF_VALUE.TIME_ZONE
+        """
+        SET TIME ZONE 'ROC'
+        """
+      When query
+        """
+        SELECT current_timezone() AS zone
+        """
+      Then query result
+        | zone |
+        | UTC  |

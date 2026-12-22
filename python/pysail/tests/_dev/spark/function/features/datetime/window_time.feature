@@ -6,8 +6,8 @@ Feature: window_time() event-time extraction function
 
     # Spark treats `window_time(window)` in the SELECT list as a non-aggregating expression over
     # columns absent from GROUP BY and rejects it with MISSING_AGGREGATION. Sail resolves it
-    # against the grouping output and computes the value as an intentional superset.
-    @sail-only
+    # against the grouping output and computes the value.
+    @sail-bug
     Scenario: window_time over a tumbling window
       When query
         """
@@ -18,12 +18,9 @@ Feature: window_time() event-time extraction function
         GROUP BY window(b, '5 minutes')
         ORDER BY start
         """
-      Then query result ordered
-        | start               | end                 | wt                         | cnt |
-        | 2021-01-01 00:00:00 | 2021-01-01 00:05:00 | 2021-01-01 00:04:59.999999 | 2   |
-        | 2021-01-01 00:05:00 | 2021-01-01 00:10:00 | 2021-01-01 00:09:59.999999 | 1   |
+      Then query error \[MISSING_AGGREGATION\].*window_time
 
-    @sail-only
+    @sail-bug
     Scenario: window_time over a sliding window
       When query
         """
@@ -33,13 +30,9 @@ Feature: window_time() event-time extraction function
         GROUP BY window(b, '10 minutes', '5 minutes')
         ORDER BY wt
         """
-      Then query result ordered
-        | wt                         | cnt |
-        | 2021-01-01 00:04:59.999999 | 1   |
-        | 2021-01-01 00:09:59.999999 | 2   |
-        | 2021-01-01 00:14:59.999999 | 1   |
+      Then query error \[MISSING_AGGREGATION\].*window_time
 
-    @sail-only
+    @sail-bug
     Scenario: window_time output column is named after the call
       When query
         """
@@ -47,9 +40,7 @@ Feature: window_time() event-time extraction function
         FROM VALUES (TIMESTAMP '2021-01-01 00:00:00') AS t(b)
         GROUP BY window(b, '5 minutes')
         """
-      Then query result
-        | window_time(window)        |
-        | 2021-01-01 00:04:59.999999 |
+      Then query error \[MISSING_AGGREGATION\].*window_time
 
   Rule: window_time argument validation
 

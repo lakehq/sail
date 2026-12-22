@@ -95,6 +95,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -161,7 +164,16 @@ data:
             Projection: column1 AS #1
               Values: (Binary("1")), (Binary("1"))
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -216,6 +228,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -275,7 +290,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:

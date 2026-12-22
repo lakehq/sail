@@ -210,8 +210,8 @@ Feature: window() time-based windowing function
   Rule: Interval literal durations
 
     # Spark only accepts an integer, long or string literal as the window duration; an INTERVAL
-    # literal is rejected during analysis. Sail accepts it as an intentional superset.
-    @sail-only
+    # literal is rejected during analysis. Sail accepts it.
+    @sail-bug
     Scenario: a day-time interval literal is used as the window duration
       When query
         """
@@ -220,11 +220,9 @@ Feature: window() time-based windowing function
         GROUP BY window(b, INTERVAL '5' MINUTE)
         ORDER BY start
         """
-      Then query result ordered
-        | start               | end                 | cnt |
-        | 2021-01-01 00:00:00 | 2021-01-01 00:05:00 | 1   |
+      Then query error The duration and time inputs to window must be an integer, long or string literal
 
-    @sail-only
+    @sail-bug
     Scenario: a calendar interval literal is used as the window duration
       When query
         """
@@ -233,9 +231,7 @@ Feature: window() time-based windowing function
         GROUP BY window(b, INTERVAL '5 minutes')
         ORDER BY start
         """
-      Then query result ordered
-        | start               | end                 | cnt |
-        | 2021-01-01 00:00:00 | 2021-01-01 00:05:00 | 1   |
+      Then query error The duration and time inputs to window must be an integer, long or string literal
 
   Rule: Argument validation
 

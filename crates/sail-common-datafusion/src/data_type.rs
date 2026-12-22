@@ -3,10 +3,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow::datatypes::i256;
 use arrow_schema as adt;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType, Uuid,
 };
+use datafusion_common::ScalarValue;
 use parquet_variant_compute::VariantType;
 use sail_common::error::{CommonError, CommonResult};
 use sail_common::geoarrow::extension::GeoArrowWkbType;
@@ -941,6 +943,197 @@ pub fn equals_structurally_ignore_nullability(left: &adt::DataType, right: &adt:
         }
         _ => left == right,
     }
+}
+
+/// Returns `true` if `dt` is or recursively contains a `Map` type.
+pub fn data_type_contains_map(dt: &adt::DataType) -> bool {
+    match dt {
+        adt::DataType::Map(_, _) => true,
+        adt::DataType::List(f)
+        | adt::DataType::LargeList(f)
+        | adt::DataType::FixedSizeList(f, _)
+        | adt::DataType::ListView(f)
+        | adt::DataType::LargeListView(f)
+        | adt::DataType::RunEndEncoded(_, f) => data_type_contains_map(f.data_type()),
+        adt::DataType::Dictionary(_, v) => data_type_contains_map(v),
+        adt::DataType::Struct(fields) => {
+            fields.iter().any(|f| data_type_contains_map(f.data_type()))
+        }
+        adt::DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| data_type_contains_map(f.data_type())),
+        _ => false,
+    }
+}
+
+/// Returns `true` if casting `src` to `dst` via Arrow's native cast kernel is provably total
+/// (cannot fail on any input value).
+pub fn is_infallible_arrow_cast(src: &adt::DataType, dst: &adt::DataType) -> bool {
+    use adt::DataType;
+
+    if src == dst {
+        return true;
+    }
+    let digits = |dt: &DataType| match dt {
+        DataType::Int8 => Some(3_i16),
+        DataType::Int16 => Some(5),
+        DataType::Int32 => Some(10),
+        DataType::Int64 => Some(19),
+        _ => None,
+    };
+    let width = |p: u8, s: i8| i16::from(p) - i16::from(s);
+    match (src, dst) {
+        (DataType::Null, _) => true,
+        (
+            DataType::Int8,
+            DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64,
+        )
+        | (
+            DataType::Int16,
+            DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64,
+        )
+        | (DataType::Int32, DataType::Int64 | DataType::Float32 | DataType::Float64)
+        | (DataType::Int32, DataType::Date32)
+        | (DataType::Date32, DataType::Int32 | DataType::Int64)
+        | (DataType::Int64, DataType::Float32 | DataType::Float64)
+        | (
+            DataType::UInt8,
+            DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64,
+        )
+        | (
+            DataType::UInt16,
+            DataType::UInt32
+            | DataType::UInt64
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64,
+        )
+        | (
+            DataType::UInt32,
+            DataType::UInt64 | DataType::Int64 | DataType::Float32 | DataType::Float64,
+        )
+        | (DataType::UInt64, DataType::Float32 | DataType::Float64)
+        | (DataType::Float16, DataType::Float32 | DataType::Float64)
+        | (DataType::Float32, DataType::Float64)
+        | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
+        | (DataType::LargeUtf8 | DataType::Utf8View, DataType::Utf8View | DataType::LargeUtf8)
+        | (DataType::Binary, DataType::LargeBinary | DataType::BinaryView)
+        | (
+            DataType::LargeBinary | DataType::BinaryView,
+            DataType::BinaryView | DataType::LargeBinary,
+        )
+        | (
+            DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _)
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        ) => true,
+        (
+            DataType::Decimal32(p1, s1)
+            | DataType::Decimal64(p1, s1)
+            | DataType::Decimal128(p1, s1)
+            | DataType::Decimal256(p1, s1),
+            DataType::Decimal32(p2, s2)
+            | DataType::Decimal64(p2, s2)
+            | DataType::Decimal128(p2, s2)
+            | DataType::Decimal256(p2, s2),
+        ) => s2 >= s1 && width(*p2, *s2) >= width(*p1, *s1),
+        (
+            _,
+            DataType::Decimal32(p, s)
+            | DataType::Decimal64(p, s)
+            | DataType::Decimal128(p, s)
+            | DataType::Decimal256(p, s),
+        ) => digits(src).is_some_and(|needed| *s >= 0 && width(*p, *s) >= needed),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `scalar` is a non-null literal numeric divisor that cannot divide by zero
+/// or trigger signed `MIN / -1` / `MIN % -1` overflow.
+pub fn is_safe_divisor_scalar(scalar: &ScalarValue) -> bool {
+    match scalar {
+        ScalarValue::Int8(Some(v)) => *v != 0 && *v != -1,
+        ScalarValue::Int16(Some(v)) => *v != 0 && *v != -1,
+        ScalarValue::Int32(Some(v)) => *v != 0 && *v != -1,
+        ScalarValue::Int64(Some(v)) => *v != 0 && *v != -1,
+        ScalarValue::UInt8(Some(v)) => *v != 0,
+        ScalarValue::UInt16(Some(v)) => *v != 0,
+        ScalarValue::UInt32(Some(v)) => *v != 0,
+        ScalarValue::UInt64(Some(v)) => *v != 0,
+        ScalarValue::Float16(Some(v)) => {
+            let f = v.to_f32();
+            f.is_finite() && f != 0.0
+        }
+        ScalarValue::Float32(Some(v)) => v.is_finite() && *v != 0.0,
+        ScalarValue::Float64(Some(v)) => v.is_finite() && *v != 0.0,
+        ScalarValue::Decimal32(Some(v), _, _) => *v != 0,
+        ScalarValue::Decimal64(Some(v), _, _) => *v != 0,
+        ScalarValue::Decimal128(Some(v), _, _) => *v != 0,
+        ScalarValue::Decimal256(Some(v), _, _) => *v != i256::ZERO,
+        _ => false,
+    }
+}
+
+/// Returns `true` if the named scalar UDF can raise a runtime error on valid-typed inputs.
+pub fn is_fallible_udf_name(name: &str) -> bool {
+    matches!(
+        name,
+        "raise_error"
+            | "assert_true"
+            | "convert_tz"
+            | "spark_date"
+            | "to_date"
+            | "to_timestamp"
+            | "to_timestamp_ltz"
+            | "to_timestamp_ntz"
+            | "to_time"
+            | "spark_timestamp_add_interval"
+            | "spark_time_add_interval"
+            | "spark_date_add_interval"
+            | "make_timestamp"
+            | "make_timestamp_ltz"
+            | "make_timestamp_ntz"
+            | "make_date"
+            | "make_time"
+            | "date_trunc"
+            | "from_json"
+            | "from_csv"
+            | "from_xml"
+            | "variant_get"
+            | "spark_float_to_decimal"
+            | "spark_cast_string_to_int32"
+            | "spark_uuid_cast"
+            | "element_at"
+            | "spark_element_at"
+            | "spark_divide"
+            | "spark_div"
+    )
 }
 
 #[cfg(test)]

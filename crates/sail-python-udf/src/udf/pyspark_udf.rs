@@ -148,6 +148,18 @@ impl ScalarUDFImpl for PySparkUDF {
     }
 
     fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+        if matches!(
+            self.kind,
+            PySparkUdfKind::ScalarPandas | PySparkUdfKind::ScalarPandasIter
+        ) || (self.kind == PySparkUdfKind::ArrowBatch
+            && self.config.python_udf_pandas_conversion_enabled)
+        {
+            self.config.validate_pandas_timestamp_timezone(
+                self.input_types
+                    .iter()
+                    .chain(std::iter::once(&self.output_type)),
+            )?;
+        }
         Ok(Arc::new(Field::new(
             self.name(),
             self.output_type.clone(),

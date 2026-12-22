@@ -30,7 +30,7 @@ Feature: to_time (strict variant)
         """
         SELECT to_time(123, 'HH:mm:ss')
         """
-      Then query error (?i)STRING, TIME, TIMESTAMP or NULL|data type|Unsupported
+      Then query error (?i)STRING or NULL|data type|Unsupported
 
   Rule: Wrong argument count is rejected
 
@@ -168,3 +168,12 @@ Feature: to_time (strict variant)
         | empty string     | ''              |
         | whitespace only  | '   '           |
         | trailing garbage | '2024-01-15xyz' |
+
+    Scenario: to_time throws on unparseable input even when ANSI mode is false
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT to_time('foo') AS result
+        """
+      Then query error (?i)CANNOT_PARSE_TIME|cannot be parsed to a TIME value

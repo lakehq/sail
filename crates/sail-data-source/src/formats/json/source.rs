@@ -131,6 +131,10 @@ impl JsonOpener {
     ) -> ReaderBuilder {
         ReaderBuilder::new(schema)
             .with_batch_size(batch_size)
+            // Spark defaults to PERMISSIVE mode for JSON reads (`JacksonParser.scala` +
+            // `FailureSafeParser.scala`), producing NULL for fields whose JSON token does not
+            // match the declared column type while preserving the rest of the row.
+            .with_ignore_type_conflicts(true)
             .with_decoder_factory(Arc::new(SparkTimestampDecoderFactory::new(
                 session_tz,
                 query_start_utc_micros,

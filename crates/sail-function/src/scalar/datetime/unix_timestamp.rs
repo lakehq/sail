@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::fmt::Display;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray, Int64Array, Int64Builder, new_null_array};
+use arrow::array::{ArrayRef, AsArray, Int64Array, Int64Builder, new_empty_array, new_null_array};
 use arrow::datatypes::{DataType, Date32Type, Date64Type, Field, FieldRef, TimeUnit};
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_err,
@@ -14,6 +14,7 @@ use datafusion_expr::{
 };
 use sail_common::datetime::calendar::{MICROS_PER_SECOND, MILLIS_PER_DAY, NANOS_PER_MICRO};
 use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone};
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::utils::common::{
@@ -93,7 +94,7 @@ impl ScalarUDFImpl for UnixTimestamp {
         let Some(first) = arg_types.first() else {
             return Err(invalid_arg_count_exec_err(self.name(), (1, 2), 0));
         };
-        let first_coerced = match first {
+        let first_coerced = match unwrap_dictionary_and_ree(first) {
             DataType::Utf8
             | DataType::LargeUtf8
             | DataType::Utf8View
@@ -101,24 +102,28 @@ impl ScalarUDFImpl for UnixTimestamp {
             | DataType::Date64
             | DataType::Timestamp(_, _)
             | DataType::Null => first.clone(),
-            other => {
+            _ => {
                 return Err(unsupported_data_type_exec_err(
                     self.name(),
                     "STRING, DATE, TIMESTAMP or NULL",
-                    other,
+                    first,
                 ));
             }
         };
 
         let mut coerced = vec![first_coerced];
         if let Some(format) = arg_types.get(1) {
-            match format {
+            match unwrap_dictionary_and_ree(format) {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                     coerced.push(format.clone());
                 }
                 DataType::Null => coerced.push(DataType::Utf8),
-                other => {
-                    return Err(unsupported_data_type_exec_err(self.name(), "STRING", other));
+                _ => {
+                    return Err(unsupported_data_type_exec_err(
+                        self.name(),
+                        "STRING",
+                        format,
+                    ));
                 }
             }
         }
@@ -127,10 +132,11 @@ impl ScalarUDFImpl for UnixTimestamp {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let nullable = !self.ansi_mode
-            || args
-                .arg_fields
-                .iter()
-                .any(|field| field.is_nullable() || field.data_type().is_null());
+            || args.arg_fields.iter().any(|field| {
+                field.is_nullable()
+                    || unwrap_dictionary_and_ree(field.data_type()).is_null()
+                    || unpacked_values_nullable(field.data_type())
+            });
         Ok(Arc::new(Field::new(self.name(), DataType::Int64, nullable)))
     }
 
@@ -145,13 +151,20 @@ impl ScalarUDFImpl for UnixTimestamp {
             return Err(invalid_arg_count_exec_err(self.name(), (1, 2), args.len()));
         }
         let first_dt = first.data_type();
+        let first_leaf = unwrap_dictionary_and_ree(&first_dt);
 
         // Typed `DATE` and `TIMESTAMP*` ignore any second `format` argument.
-        match &first_dt {
+        match first_leaf {
             DataType::Date32 | DataType::Date64 => {
-                return self.invoke_with_date(first, &first_dt, number_rows);
+                if number_rows == 0 {
+                    return Ok(ColumnarValue::Array(new_empty_array(&DataType::Int64)));
+                }
+                return self.invoke_with_date(first, first_leaf, number_rows);
             }
             DataType::Timestamp(_, _) => {
+                if number_rows == 0 {
+                    return Ok(ColumnarValue::Array(new_empty_array(&DataType::Int64)));
+                }
                 return invoke_with_timestamp(first, number_rows);
             }
             DataType::Null => {

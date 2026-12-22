@@ -2423,15 +2423,6 @@ pub(super) fn strict_store_assignment_compatible(
     if is_lossy_temporal_narrowing(&write, &target) {
         return false;
     }
-    if matches!(
-        (write_type, target_type),
-        (
-            DataType::Time32(_) | DataType::Time64(_),
-            DataType::Time32(_) | DataType::Time64(_)
-        )
-    ) {
-        return true;
-    }
     fields_have_same_logical_type(&write, &target)
         || decimal_wider_than(target_type, write_type)
         || decimal_tighter_than(write_type, target_type)

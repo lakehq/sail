@@ -14,7 +14,9 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSourceAlterTableOperation;
 
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
-use crate::datasource::type_converter::arrow_field_to_iceberg;
+use crate::datasource::type_converter::{
+    ICEBERG_FIELD_INITIAL_DEFAULT, ICEBERG_FIELD_WRITE_DEFAULT, arrow_field_to_iceberg,
+};
 use crate::io::StoreContext;
 use crate::lake_source::{IcebergLakeSource, metadata_location_from_properties};
 use crate::operations::metadata_commit::{
@@ -209,10 +211,49 @@ fn catalog_alter_options(
             changes,
             case_sensitive,
         } => {
-            vec![AlterTableOptions::AlterColumns {
-                changes: changes.clone(),
-                case_sensitive: *case_sensitive,
-            }]
+            let mut options = Vec::new();
+            let mut pending = Vec::new();
+            for change in changes {
+                if let sail_common::spec::ColumnChange::Add {
+                    path,
+                    data_type,
+                    metadata,
+                    nullable,
+                    comment,
+                    default: Some(default_expr),
+                    position,
+                } = change
+                {
+                    pending.push(sail_common::spec::ColumnChange::Add {
+                        path: path.clone(),
+                        data_type: data_type.clone(),
+                        metadata: metadata.clone(),
+                        nullable: *nullable,
+                        comment: comment.clone(),
+                        default: None,
+                        position: position.clone(),
+                    });
+                    if path.len() == 1 {
+                        options.push(AlterTableOptions::AlterColumns {
+                            changes: std::mem::take(&mut pending),
+                            case_sensitive: *case_sensitive,
+                        });
+                        options.push(AlterTableOptions::AlterColumnDefault {
+                            name: path.clone(),
+                            default: Some(default_expr.clone()),
+                        });
+                    }
+                } else {
+                    pending.push(change.clone());
+                }
+            }
+            if !pending.is_empty() || options.is_empty() {
+                options.push(AlterTableOptions::AlterColumns {
+                    changes: pending,
+                    case_sensitive: *case_sensitive,
+                });
+            }
+            options
         }
         LakeSourceAlterTableOperation::SetTableProperties { changes, .. } => {
             let mut properties = Vec::new();
@@ -317,7 +358,7 @@ pub(crate) fn apply_operation(
         } => alter_columns(metadata, changes, *case_sensitive),
         LakeSourceAlterTableOperation::SetTableProperties { changes, if_exists } => {
             for (key, _) in changes {
-                if (key != "format-version"
+                if (!crate::properties::is_format_version_property_key(key)
                     && crate::properties::is_reserved_iceberg_table_property(key))
                     || key.eq_ignore_ascii_case("table_type")
                     || key.eq_ignore_ascii_case("EXTERNAL")
@@ -577,6 +618,26 @@ fn update_column(
     metadata.schemas.push(schema);
     metadata.current_schema_id = schema_id;
     Ok(())
+}
+
+pub(crate) fn serialize_column_default_json(
+    expression: &str,
+    field: &datafusion::arrow::datatypes::Field,
+) -> Result<String> {
+    let nested = arrow_field_to_iceberg(field)?;
+    let literal = parse_default(expression, &nested)?;
+    let json = literal.try_into_json(&nested.field_type).map_err(|error| {
+        DataFusionError::Plan(format!(
+            "Failed to serialize default literal for column '{}': {error}",
+            field.name()
+        ))
+    })?;
+    serde_json::to_string(&json).map_err(|error| {
+        DataFusionError::Plan(format!(
+            "Failed to encode default literal JSON for column '{}': {error}",
+            field.name()
+        ))
+    })
 }
 
 fn parse_default(expression: &str, field: &NestedField) -> Result<Literal> {
@@ -847,13 +908,84 @@ fn alter_columns(
     changes: &[sail_common::spec::ColumnChange<datafusion::arrow::datatypes::DataType>],
     case_sensitive: bool,
 ) -> Result<()> {
+    use std::collections::HashMap;
+
+    use datafusion::arrow::datatypes::Field as ArrowField;
+    use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
+
     use crate::datasource::type_converter::iceberg_schema_to_arrow;
+
+    let has_defaults = changes.iter().any(|change| {
+        matches!(
+            change,
+            sail_common::spec::ColumnChange::Add {
+                default: Some(_),
+                ..
+            }
+        )
+    });
+    if has_defaults && metadata.format_version < FormatVersion::V3 {
+        return plan_err!("Iceberg column defaults require format-version=3");
+    }
+    let stripped_changes: Vec<_> = if has_defaults {
+        changes
+            .iter()
+            .map(|change| match change {
+                sail_common::spec::ColumnChange::Add {
+                    path,
+                    data_type,
+                    metadata: col_metadata,
+                    nullable,
+                    comment,
+                    default: Some(default_expr),
+                    position,
+                } => {
+                    let name = path.last().cloned().unwrap_or_default();
+                    let field_meta: HashMap<String, String> = col_metadata
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let field = with_variant_extension_if_marked_storage(
+                        ArrowField::new(name, data_type.clone(), *nullable)
+                            .with_metadata(field_meta),
+                    );
+                    let serialized = serialize_column_default_json(default_expr, &field)?;
+                    let mut updated_metadata = col_metadata.clone();
+                    updated_metadata.insert(
+                        ICEBERG_FIELD_INITIAL_DEFAULT.to_string(),
+                        serialized.clone(),
+                    );
+                    updated_metadata.insert(ICEBERG_FIELD_WRITE_DEFAULT.to_string(), serialized);
+                    Ok(sail_common::spec::ColumnChange::Add {
+                        path: path.clone(),
+                        data_type: data_type.clone(),
+                        metadata: updated_metadata,
+                        nullable: *nullable,
+                        comment: comment.clone(),
+                        default: None,
+                        position: position.clone(),
+                    })
+                }
+                other => Ok(other.clone()),
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let effective_changes = if has_defaults {
+        stripped_changes.as_slice()
+    } else {
+        changes
+    };
     let current = metadata
         .current_schema()
         .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
     let arrow = iceberg_schema_to_arrow(current)?;
-    let updated =
-        sail_common_datafusion::column_change::alter_schema(&arrow, changes, case_sensitive)?;
+    let updated = sail_common_datafusion::column_change::alter_schema(
+        &arrow,
+        effective_changes,
+        case_sensitive,
+    )?;
     commit_schema(metadata, &updated)
 }
 

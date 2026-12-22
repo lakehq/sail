@@ -1052,6 +1052,7 @@ impl OptimizerRule for PushDownFilter {
                         TableProviderFilterPushDown::Exact => {
                             push_to_scan.push(pred);
                             removed_exact = true;
+                            barrier = true;
                         }
                         TableProviderFilterPushDown::Inexact => {
                             push_to_scan.push(pred);

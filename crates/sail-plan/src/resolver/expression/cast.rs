@@ -6,7 +6,7 @@ use arrow::datatypes::{DataType, Field, Fields, IntervalUnit, UnionFields};
 use datafusion_common::DFSchemaRef;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
 use sail_common::spec;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::data_type::{unwrap_dictionary_and_ree, unwrap_encoded_field};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::metadata::{
     cast_with_type_metadata, field_has_type_metadata, field_spark_interval_metadata_raw,
@@ -14,7 +14,7 @@ use sail_common_datafusion::metadata::{
 };
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_common_datafusion::variant::is_variant_storage_field;
+use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_field};
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
@@ -58,13 +58,18 @@ fn cast_mismatch_err(from: &DataType, to: &DataType) -> PlanError {
 }
 
 fn validate_explicit_cast_types(
-    from: &DataType,
-    to: &DataType,
+    from_field: &Field,
+    to_field: &Field,
     ansi_mode: bool,
     is_try: bool,
 ) -> PlanResult<()> {
-    let from = unwrap_dictionary_and_ree(from);
-    let to = unwrap_dictionary_and_ree(to);
+    let from_leaf = unwrap_encoded_field(from_field);
+    let to_leaf = unwrap_encoded_field(to_field);
+    if is_variant_storage_field(&from_leaf) || is_variant_storage_field(&to_leaf) {
+        return Ok(());
+    }
+    let from = from_leaf.data_type();
+    let to = to_leaf.data_type();
     if from == to || matches!(from, DataType::Null) || to.is_string() {
         return Ok(());
     }
@@ -72,7 +77,7 @@ fn validate_explicit_cast_types(
     match (from, to) {
         (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => {
             for (s, t) in sf.iter().zip(tf.iter()) {
-                validate_explicit_cast_types(s.data_type(), t.data_type(), ansi_mode, is_try)?;
+                validate_explicit_cast_types(s.as_ref(), t.as_ref(), ansi_mode, is_try)?;
             }
             return Ok(());
         }
@@ -88,14 +93,14 @@ fn validate_explicit_cast_types(
             | DataType::ListView(t)
             | DataType::LargeListView(t),
         ) => {
-            return validate_explicit_cast_types(s.data_type(), t.data_type(), ansi_mode, is_try);
+            return validate_explicit_cast_types(s.as_ref(), t.as_ref(), ansi_mode, is_try);
         }
         (DataType::Map(se, _), DataType::Map(te, _)) => {
-            return validate_explicit_cast_types(se.data_type(), te.data_type(), ansi_mode, is_try);
+            return validate_explicit_cast_types(se.as_ref(), te.as_ref(), ansi_mode, is_try);
         }
         (DataType::Union(sf, sm), DataType::Union(tf, tm)) if sm == tm && sf.len() == tf.len() => {
             for ((_, s), (_, t)) in sf.iter().zip(tf.iter()) {
-                validate_explicit_cast_types(s.data_type(), t.data_type(), ansi_mode, is_try)?;
+                validate_explicit_cast_types(s.as_ref(), t.as_ref(), ansi_mode, is_try)?;
             }
             return Ok(());
         }
@@ -394,7 +399,12 @@ impl PlanResolver<'_> {
         let expr_is_variant = is_variant_storage_field(expr_field.as_ref());
 
         if !expr_is_variant {
-            validate_explicit_cast_types(&expr_type, &cast_to_type, self.config.ansi_mode, is_try)?;
+            validate_explicit_cast_types(
+                expr_field.as_ref(),
+                &target_field,
+                self.config.ansi_mode,
+                is_try,
+            )?;
         }
 
         let raw_from = unwrap_dictionary_and_ree(&expr_type).clone();
@@ -630,6 +640,9 @@ fn list_item_field(dt: &DataType) -> Option<&Arc<Field>> {
 /// (possibly nested in a List/LargeList/FixedSizeList/ListView/LargeListView/Map/Dictionary/
 /// RunEndEncoded/Union) whose field names differ positionally.
 fn needs_struct_field_rename(from: &DataType, to: &DataType) -> bool {
+    if is_marked_variant_storage_type(from) || is_marked_variant_storage_type(to) {
+        return false;
+    }
     match (from, to) {
         (DataType::Struct(a), DataType::Struct(b)) => {
             a.len() == b.len()
@@ -672,6 +685,9 @@ fn needs_struct_field_rename(from: &DataType, to: &DataType) -> bool {
 /// `from`. The result is what `StructRename` produces; the subsequent
 /// regular CAST then handles any leaf-type conversion.
 pub(super) fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
+    if is_marked_variant_storage_type(from) || is_marked_variant_storage_type(to) {
+        return from.clone();
+    }
     let renamed_child = |src: &Field, tgt: &Field| {
         Arc::new(
             Field::new(

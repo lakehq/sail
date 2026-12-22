@@ -37,3 +37,21 @@ Feature: try_subtract output schema
         root
          |-- result: integer (nullable = true)
         """
+
+  Rule: Date subtraction
+
+    Scenario Outline: try_subtract(DATE, INT) handles <case>
+      When query
+        """
+        SELECT try_subtract(<date_expr>, <days_expr>) AS result
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | case              | date_expr                 | days_expr        | result     |
+        | basic subtraction | DATE '2024-03-10'         | 10               | 2024-02-29 |
+        | null date         | CAST(NULL AS DATE)        | 5                | NULL       |
+        | null days         | DATE '2024-03-10'         | CAST(NULL AS INT)| NULL       |
+        | min-date overflow | DATE '-5877641-06-23'     | 1                | NULL       |

@@ -401,3 +401,17 @@ Feature: unix_timestamp with an argument coming from a column
         | unix_seconds | unix_seconds | 1577836800       |
         | unix_millis  | unix_millis  | 1577836800000    |
         | unix_micros  | unix_micros  | 1577836800000000 |
+
+    Scenario: unix_timestamp and to_unix_timestamp do not evaluate ignored format expression on typed DATE or NULL
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT
+          unix_timestamp(DATE '1970-01-01', CAST(raise_error(concat('u1-', CAST(id AS STRING))) AS STRING)) AS u1,
+          to_unix_timestamp(DATE '1970-01-02', CAST(raise_error(concat('u2-', CAST(id AS STRING))) AS STRING)) AS u2,
+          unix_timestamp(CAST(NULL AS DATE), CAST(raise_error(concat('u3-', CAST(id AS STRING))) AS STRING)) AS u3
+        FROM range(1)
+        """
+      Then query result
+        | u1 | u2    | u3   |
+        | 0  | 86400 | NULL |

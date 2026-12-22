@@ -263,46 +263,49 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
         | day_i64 | hour_i64 | day_dec | sec_dec   | struct_day_i64 | struct_dec_day_exact |
         | 2       | 3        | 2.00    | 93784.500 | 2              | 2024-01-02 03:36:00  |
 
-    Scenario: Temporal cast and expression schema nullability matches Spark
+    Scenario: Temporal cast schema nullability matches Spark
       Given config spark.sql.session.timeZone = UTC
       When query
         """
         SELECT
           TRY_CAST(TIMESTAMP '2024-01-15 00:00:00' AS TIMESTAMP_NTZ) AS try_ts_to_ntz,
           CAST(DATE '2024-01-15' AS TIMESTAMP_NTZ) AS date_to_ntz,
-          make_date('2024', 2.0, 29BD) AS md_coerced,
-          add_months(DATE '2024-01-31', '1') AS add_m,
-          sequence(TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-03 00:00:00', INTERVAL 1 DAY) AS seq_ts,
-          TIMESTAMP_NTZ 'today' AS ntz_today
+          CAST('today' AS TIMESTAMP) AS cast_ts_today,
+          CAST('today' AS TIMESTAMP_NTZ) AS cast_ntz_today,
+          TIMESTAMP_NTZ 'today' AS lit_ntz_today,
+          TIMESTAMP_NTZ 'tomorrow' AS lit_ntz_tomorrow,
+          TIMESTAMP_NTZ 'yesterday' AS lit_ntz_yesterday,
+          TIMESTAMP '10:00:00' AS lit_just_time,
+          CAST(array(DATE '2024-01-01') AS ARRAY<TIMESTAMP_NTZ>) AS arr_date_to_ntz
         """
       Then query schema
         """
         root
          |-- try_ts_to_ntz: timestamp_ntz (nullable = false)
          |-- date_to_ntz: timestamp_ntz (nullable = true)
-         |-- md_coerced: date (nullable = true)
-         |-- add_m: date (nullable = true)
-         |-- seq_ts: array (nullable = false)
-         |    |-- element: timestamp (containsNull = false)
-         |-- ntz_today: timestamp_ntz (nullable = false)
+         |-- cast_ts_today: timestamp (nullable = true)
+         |-- cast_ntz_today: timestamp_ntz (nullable = true)
+         |-- lit_ntz_today: timestamp_ntz (nullable = false)
+         |-- lit_ntz_tomorrow: timestamp_ntz (nullable = false)
+         |-- lit_ntz_yesterday: timestamp_ntz (nullable = false)
+         |-- lit_just_time: timestamp (nullable = false)
+         |-- arr_date_to_ntz: array (nullable = false)
+         |    |-- element: timestamp_ntz (containsNull = true)
         """
 
-    @spark-4.1
-    Scenario: TIME subtraction and second extraction schema nullability matches Spark
-      Given config spark.sql.timeType.enabled = true
+    Scenario: Chained SQL temporal casts preserve SQL expression column names
       When query
         """
         SELECT
-          TIME '00:00:01.000000400' - TIME '00:00:00.000000900' AS t_diff,
-          EXTRACT(SECOND FROM TIME '14:30:45') AS ext_sec,
-          second(TIME '14:30:45') AS fn_sec
+          CAST(CAST(id AS TIMESTAMP) AS STRING),
+          CAST(CAST(CAST(id AS TIMESTAMP) AS DATE) AS STRING)
+        FROM range(1)
         """
       Then query schema
         """
         root
-         |-- t_diff: interval hour to second (nullable = true)
-         |-- ext_sec: decimal(8,6) (nullable = true)
-         |-- fn_sec: integer (nullable = true)
+         |-- CAST(CAST(id AS TIMESTAMP) AS STRING): string (nullable = false)
+         |-- CAST(CAST(CAST(id AS TIMESTAMP) AS DATE) AS STRING): string (nullable = false)
         """
 
     @spark-4.1
@@ -380,30 +383,6 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
         | day_i8 | year_i8 | dec_day |
         | NULL   | NULL    | NULL    |
 
-    Scenario: Special datetime CAST stays nullable while typed literal and container temporal CAST keep outer non-nullability
-      Given config spark.sql.session.timeZone = UTC
-      When query
-        """
-        SELECT
-          CAST('today' AS TIMESTAMP) AS cast_ts_today,
-          CAST('today' AS TIMESTAMP_NTZ) AS cast_ntz_today,
-          TIMESTAMP_NTZ 'today' AS lit_ntz_today,
-          TIMESTAMP_NTZ 'tomorrow' AS lit_ntz_tomorrow,
-          TIMESTAMP_NTZ 'yesterday' AS lit_ntz_yesterday,
-          CAST(array(DATE '2024-01-01') AS ARRAY<TIMESTAMP_NTZ>) AS arr_date_to_ntz
-        """
-      Then query schema
-        """
-        root
-         |-- cast_ts_today: timestamp (nullable = true)
-         |-- cast_ntz_today: timestamp_ntz (nullable = true)
-         |-- lit_ntz_today: timestamp_ntz (nullable = false)
-         |-- lit_ntz_tomorrow: timestamp_ntz (nullable = false)
-         |-- lit_ntz_yesterday: timestamp_ntz (nullable = false)
-         |-- arr_date_to_ntz: array (nullable = false)
-         |    |-- element: timestamp_ntz (containsNull = true)
-        """
-
     @spark-4.1
     Scenario: Explicit SQL CAST on swapped struct field names matches positionally
       Given config spark.sql.session.timeZone = UTC
@@ -434,3 +413,158 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
       Then query result
         | arr_ts_swap                | try_time_swap    | time_prec_swap              |
         | [{2023-11-14 17:13:20, 1}] | {null, 00:00:02} | {00:00:03.123456, 00:00:04} |
+
+  Rule: SparkCast nullability guards, string formatting, interval truncation, and CASE/outer-join strictness
+
+    Scenario: Pre-coercion COUNT, string_agg, and filter-subquery IS NULL respect legacy cast nullability
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        WITH src AS (SELECT id, 'not-a-date' AS s, 'x' AS x FROM range(2)),
+             ids AS (SELECT 1L AS y)
+        SELECT
+          COUNT(CAST('not-a-date' AS DATE)) AS cnt_lit,
+          COUNT(CAST(s AS DATE)) AS cnt_col,
+          string_agg(x, CAST('not-a-date' AS DATE)) AS agg_str,
+          (SELECT max(sa) FROM (SELECT string_agg(x, CAST('not-a-date' AS DATE)) OVER () AS sa FROM src)) AS win_str,
+          (SELECT count(*) FROM src WHERE (CAST('not-a-date' AS DATE) IS NULL) = (id IN (SELECT y FROM ids))) AS lit_subq_cnt,
+          (SELECT count(*) FROM src WHERE (CAST(s AS DATE) IS NULL) = (id IN (SELECT y FROM ids))) AS col_subq_cnt
+        FROM src
+        """
+      Then query result
+        | cnt_lit | cnt_col | agg_str | win_str | lit_subq_cnt | col_subq_cnt |
+        | 0       | 0       | xx      | xx      | 1            | 1            |
+
+    Scenario Outline: Pre-coercion COUNT, string_agg, and filter-subquery IS NULL still raise CAST_INVALID_INPUT under ANSI: <case>
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        <query>
+        """
+      Then query error (?i)(CAST_INVALID_INPUT|CANNOT_PARSE_TIMESTAMP|cannot cast)
+
+      Examples:
+        | case                     | query                                                                                                                       |
+        | COUNT literal cast       | SELECT COUNT(CAST('not-a-date' AS DATE)) FROM range(2)                                                                      |
+        | COUNT column cast        | SELECT COUNT(CAST(s AS DATE)) FROM VALUES ('not-a-date') AS t(s)                                                            |
+        | string_agg aggregate     | SELECT string_agg(x, CAST('not-a-date' AS DATE)) FROM VALUES ('a'), ('b') AS t(x)                                           |
+        | string_agg window        | SELECT string_agg(x, CAST('not-a-date' AS DATE)) OVER () FROM VALUES ('a'), ('b') AS t(x)                                   |
+        | literal cast IS NULL eq  | SELECT id FROM range(2) WHERE (CAST('not-a-date' AS DATE) IS NULL) = (id IN (SELECT 1L))                                    |
+        | column cast IS NULL eq   | SELECT id FROM VALUES (0, 'not-a-date'), (1, 'not-a-date') AS t(id, s) WHERE (CAST(s AS DATE) IS NULL) = (id IN (SELECT 1)) |
+
+    Scenario: Legacy nullable casts, ConvertTz, interval truncation, and container string formatting behave accurately
+      Given config spark.sql.session.timeZone = UTC
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        WITH t AS (
+          SELECT
+            DATE '2024-01-15' AS d,
+            CAST('NaN' AS FLOAT) AS f_nan,
+            CAST('NaN' AS DOUBLE) AS d_nan,
+            'bad' AS bad_s,
+            TIMESTAMP_NTZ '2024-01-15 10:00:00' AS ntz
+        )
+        SELECT
+          CASE WHEN CAST(d AS BOOLEAN) IS NULL THEN 'null' ELSE 'non-null' END AS date_bool_null,
+          CASE WHEN CAST(f_nan AS TIMESTAMP) IS NULL THEN 'null' ELSE 'non-null' END AS fnan_ts_null,
+          CASE WHEN CAST(d_nan AS TIMESTAMP) IS NULL THEN 'null' ELSE 'non-null' END AS dnan_ts_null,
+          CASE WHEN TRY_CAST(bad_s AS DATE) IS NULL THEN CAST(NULL AS INT) ELSE 1 END AS try_case,
+          CASE WHEN convert_timezone('UTC', 'America/Los_Angeles', ntz) IS NULL THEN 0 ELSE 1 END AS ctz_case,
+          CAST(INTERVAL '1' DAY + INTERVAL '2' HOUR AS STRING) AS iv_add_str,
+          CAST(INTERVAL '1 02:30:45' DAY TO SECOND AS INTERVAL DAY TO HOUR) AS iv_trunc_hour,
+          CAST(array(1, 2) AS STRING) AS arr_str
+        FROM t
+        """
+      Then query result
+        | date_bool_null | fnan_ts_null | dnan_ts_null | try_case | ctz_case | iv_add_str                  | iv_trunc_hour               | arr_str |
+        | null           | null         | null         | NULL     | 1        | INTERVAL '1 02' DAY TO HOUR | INTERVAL '1 02' DAY TO HOUR | [1, 2]  |
+
+    Scenario: EliminateOuterJoin with strict ANSI SparkCast filters outer-joined NULLs cleanly
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT l.id, CAST(r.s AS INT) AS v
+        FROM VALUES (1), (2) AS l(id)
+        LEFT JOIN VALUES (1, '10') AS r(id, s) ON l.id = r.id
+        WHERE CAST(r.s AS INT) > 0
+        """
+      Then query result
+        | id | v  |
+        | 1  | 10 |
+
+  Rule: Left-to-right fallibility barrier prevents unsafe filter and join-key pushdown
+
+    Scenario: INNER JOIN and LEFT JOIN keep fallible WHERE equalities above earlier ON filters
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        WITH
+          l(id, a, s, d) AS (VALUES (1, 10, '100', DATE '2024-01-01'), (2, -10, 'not-an-int', DATE '2024-01-02')),
+          r(id, b, x, s, d, ok, ok2) AS (
+            VALUES
+              (1, 5, 100, '2024-01-01', DATE '2024-01-01', true, false),
+              (2, 5, 200, 'not-a-date', DATE '2024-01-02', false, true)
+          ),
+          m(id, ok) AS (VALUES (1, true), (2, false))
+        SELECT
+          (SELECT count(*) FROM l JOIN r ON l.id = r.id AND l.a + r.b > 0 WHERE CAST(l.s AS INT) = r.x) AS inner_int_cnt,
+          (SELECT count(*) FROM l JOIN r ON l.id = r.id AND l.a + r.b > 0 WHERE CAST(r.s AS DATE) = l.d) AS inner_date_cnt,
+          (SELECT count(*) FROM l LEFT JOIN r ON l.id = r.id AND l.a + r.b > 0 WHERE CAST(r.s AS DATE) = l.d) AS left_date_cnt,
+          (SELECT count(*) FROM l JOIN m ON l.id = m.id AND m.ok JOIN r ON l.id = r.id WHERE CAST(l.s AS INT) = r.x) AS multi_join_cnt,
+          (SELECT count(*) FROM l JOIN r ON l.id = r.id WHERE (r.ok AND CAST(l.s AS INT) = 100) OR (r.ok2 AND l.id = 2)) AS or_join_cnt
+        """
+      Then query result
+        | inner_int_cnt | inner_date_cnt | left_date_cnt | multi_join_cnt | or_join_cnt |
+        | 1             | 1              | 1             | 1              | 2           |
+
+    Scenario: Projection, Aggregate HAVING, Window, Unnest, Extension, Subquery, and simplify_predicates respect fallibility barrier
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        WITH
+          t(id, x, s, arr) AS (
+            VALUES
+              (1, 1, '2', array(1)),
+              (2, 0, 'bad', array(1))
+          ),
+          ok_ids(y) AS (VALUES (1))
+        SELECT
+          (SELECT count(*) FROM t WHERE x > 0 AND x = 1 AND CAST(s AS INT) = 2) AS simp_cnt,
+          (SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM ok_ids WHERE y = t.id) AND x = 1 AND CAST(s AS INT) = 2) AS subq_cnt,
+          (SELECT count(*) FROM (SELECT id, x, s FROM t WHERE x = 1) p WHERE CAST(s AS INT) = 2) AS proj_cnt,
+          (SELECT count(*) FROM (SELECT id, min(x) AS mx, min(s) AS ms FROM t GROUP BY id HAVING min(x) = 1) a WHERE CAST(ms AS INT) = 2) AS agg_cnt,
+          (SELECT count(*) FROM (SELECT id, x, s, row_number() OVER (ORDER BY id) AS rn FROM t) w WHERE rn = 1 AND CAST(s AS INT) = 2) AS win_cnt,
+          (SELECT count(*) FROM t LATERAL VIEW explode(arr) e AS elem WHERE x = 1 AND CAST(s AS INT) = 2) AS unnest_cnt,
+          (SELECT count(*) FROM (SELECT id, x, s, spark_partition_id() AS pid FROM t) ext WHERE pid >= 0 AND x = 1 AND CAST(s AS INT) = 2) AS ext_cnt
+        """
+      Then query result
+        | simp_cnt | subq_cnt | proj_cnt | agg_cnt | win_cnt | unnest_cnt | ext_cnt |
+        | 1        | 1        | 1        | 1       | 1       | 1          | 1       |
+
+    Scenario: TableScan filter barrier prevents fallible cast from overtaking earlier filter on Parquet scan
+      Given variable location for temporary directory fallibility_parquet_scan
+      Given final statement
+        """
+        DROP TABLE IF EXISTS fallibility_parquet_scan
+        """
+      Given config spark.sql.ansi.enabled = true
+      Given statement template
+        """
+        CREATE TABLE fallibility_parquet_scan (x INT, s STRING)
+        USING parquet
+        LOCATION {{ location.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO fallibility_parquet_scan VALUES (1, '2'), (2, 'not-an-int')
+        """
+      When query
+        """
+        SELECT x, CAST(s AS INT) AS v
+        FROM fallibility_parquet_scan
+        WHERE x = 1 AND CAST(s AS INT) = 2
+        """
+      Then query result
+        | x | v |
+        | 1 | 2 |

@@ -59,8 +59,8 @@ Feature: datetime edge cases
 
   Rule: Foldable NULL time zones
 
-    @sail-only
-    Scenario: `from_utc_timestamp` evaluates arguments under ordinary vectorized execution even for a NULL zone
+    @sail-bug
+    Scenario: `from_utc_timestamp` skips the timestamp for a foldable NULL zone
       When query
         """
         SELECT from_utc_timestamp(
@@ -68,7 +68,9 @@ Feature: datetime edge cases
           CAST(NULL AS STRING)
         ) AS result
         """
-      Then query error timestamp-evaluated
+      Then query result
+        | result |
+        | NULL   |
 
   Rule: Half-hour and quarter-hour timezone offsets
 

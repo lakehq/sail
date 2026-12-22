@@ -549,3 +549,107 @@ Feature: to_timestamp (strict variant)
         root
          |-- result: timestamp (nullable = true)
         """
+
+    Scenario: 1-arg vs 2-arg and try_to_timestamp schema nullability matches Spark
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          to_timestamp(id) AS to_ts_i64,
+          try_to_timestamp(id) AS try_to_ts_i64,
+          to_timestamp(CAST(id AS INT)) AS to_ts_i32,
+          try_to_timestamp(CAST(id AS INT)) AS try_to_ts_i32,
+          to_timestamp(CAST(id AS DOUBLE)) AS to_ts_f64,
+          to_timestamp('2024-01-15') AS to_ts_1arg_str,
+          to_timestamp('2024-01-15', 'yyyy-MM-dd') AS to_ts_2arg_str,
+          try_to_timestamp('2024-01-15', 'yyyy-MM-dd') AS try_to_ts_2arg_str
+        FROM range(2)
+        """
+      Then query schema
+        """
+        root
+         |-- to_ts_i64: timestamp (nullable = false)
+         |-- try_to_ts_i64: timestamp (nullable = false)
+         |-- to_ts_i32: timestamp (nullable = false)
+         |-- try_to_ts_i32: timestamp (nullable = false)
+         |-- to_ts_f64: timestamp (nullable = true)
+         |-- to_ts_1arg_str: timestamp (nullable = true)
+         |-- to_ts_2arg_str: timestamp (nullable = false)
+         |-- try_to_ts_2arg_str: timestamp (nullable = true)
+        """
+
+  Rule: Lazy format evaluation and typed-input handling
+
+    Scenario: from_unixtime returns NULL without validating format when string seconds fail legacy cast
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT from_unixtime('abc', 'INVALID') AS r
+        """
+      Then query result
+        | r    |
+        | NULL |
+
+    # Sail prunes unused format expressions on typed DATE/TIMESTAMP inputs and compiles format patterns lazily per non-null row.
+    @sail-only
+    Scenario: Unused format expression is pruned in to_date and to_timestamp when first argument is typed DATE or TIMESTAMP
+      When query
+        """
+        SELECT
+          to_date(DATE '2024-01-15', CAST(raise_error(CAST(id AS STRING)) AS STRING)) AS d,
+          CAST(to_timestamp(timestamp_micros(0), CAST(raise_error(CAST(id AS STRING)) AS STRING)) AS STRING) AS ts
+        FROM range(1)
+        """
+      Then query result
+        | d          | ts                  |
+        | 2024-01-15 | 1970-01-01 00:00:00 |
+
+    # Sail compiles format patterns lazily only when non-null values are formatted or parsed.
+    @sail-only
+    Scenario: Format pattern compilation is skipped on runtime NULL data and 0-row batches
+      When query
+        """
+        SELECT
+          to_timestamp(s, 'invalid_pattern_#') AS r1,
+          to_date(s, 'invalid_pattern_#') AS r2,
+          date_format(ts, 'invalid_pattern_#') AS r3,
+          unix_timestamp(s, 'invalid_pattern_#') AS r4,
+          from_unixtime(bi, 'invalid_pattern_#') AS r5
+        FROM (
+          SELECT
+            CASE WHEN id = 0 THEN CAST(NULL AS STRING) ELSE '2024-01-15' END AS s,
+            CASE WHEN id = 0 THEN CAST(NULL AS TIMESTAMP) ELSE timestamp_micros(0) END AS ts,
+            CASE WHEN id = 0 THEN CAST(NULL AS BIGINT) ELSE 0L END AS bi
+          FROM range(1)
+        )
+        """
+      Then query result
+        | r1   | r2   | r3   | r4   | r5   |
+        | NULL | NULL | NULL | NULL | NULL |
+      When query
+        """
+        SELECT
+          to_timestamp(CAST(id AS STRING), 'invalid_pattern_#') AS r1,
+          to_date(CAST(id AS STRING), 'invalid_pattern_#') AS r2,
+          date_format(timestamp_micros(id), 'invalid_pattern_#') AS r3,
+          unix_timestamp(CAST(id AS STRING), 'invalid_pattern_#') AS r4,
+          from_unixtime(id, 'invalid_pattern_#') AS r5
+        FROM range(0)
+        """
+      Then query result
+        | r1 | r2 | r3 | r4 | r5 |
+
+    # Sail coerces numeric first arguments to string in 2-argument to_timestamp* / to_date.
+    @sail-only
+    Scenario: Two-argument numeric inputs convert via string representation in to_timestamp and to_date
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT
+          CAST(to_timestamp(20240115, 'yyyyMMdd') AS STRING) AS r_ltz,
+          CAST(to_timestamp_ntz(20240115, 'yyyyMMdd') AS STRING) AS r_ntz,
+          CAST(to_date(20240115, 'yyyyMMdd') AS STRING) AS r_date
+        """
+      Then query result
+        | r_ltz               | r_ntz               | r_date     |
+        | 2024-01-15 00:00:00 | 2024-01-15 00:00:00 | 2024-01-15 |

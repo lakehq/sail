@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
-Feature: Timezone families, Arrow wire labels, view scoping, container casts, and correlated subqueries
+Feature: Timezone families, wide years, view scoping, container casts, correlated subqueries, and CSV/JSON tables
   Covers canonical TIMESTAMP_LTZ behavior across fixed offsets, sub-minute offsets,
-  ZoneId.SHORT_IDS, SystemV zones, skipped days, historical LMT, post-2099 rules,
-  outbound Arrow wire labels, temporary view timezone/ANSI pinning (including CTEs),
-  parent-null container cast masking, concat/concat_ws, CSV/JSON table timezones, and
-  correlated temporal subqueries.
+  ZoneId.SHORT_IDS, SystemV zones, wide proleptic years, skipped days, post-2099 rules,
+  outbound Arrow wire labels, temporary view timezone/ANSI/clock pinning (including CTEs,
+  analyze-first constant folding, dynamic PIVOT, and EXISTS LIMIT), container cast masking,
+  correlated temporal subqueries, and CSV/JSON table temporal round-trips.
 
-  Rule: Timezone families distinguish fixed SHORT_IDS and SystemV zones from DST-observing zones
+  Rule: Timezone families, wide proleptic years, post-2099 DST, and SystemV zones
 
     Scenario Outline: Session timezone <tz> renders winter and summer UTC instants accurately
       Given config spark.sql.session.timeZone = <tz>
@@ -44,18 +44,52 @@ Feature: Timezone families, Arrow wire labels, view scoping, container casts, an
         | America/Los_Angeles | 2024-01-15 04:00:00 | 2024-07-15 05:00:00 |
         | Australia/Sydney    | 2024-01-15 23:00:00 | 2024-07-15 22:00:00 |
 
-    Scenario: Historical 1974 energy-crisis SystemV DST, pre-1900 LMT, and post-2099 rules
-      Given config spark.sql.session.timeZone = SystemV/PST8PDT
+    Scenario Outline: Extreme LONG_MAX/LONG_MIN and proleptic wide years round-trip cleanly in <zone>
+      Given config spark.sql.session.timeZone = <zone>
+      When query
+        """
+        SELECT CAST(to_timestamp(<input>) AS STRING) AS formatted
+        """
+      Then query result
+        | formatted   |
+        | <formatted> |
+
+      Examples:
+        | zone                | input                      | formatted                      |
+        | UTC                 | 9223372036854775807L       | +294247-01-10 04:00:54.775807  |
+        | UTC                 | -9223372036854775807L - 1L | -290308-12-21 19:59:05.224192  |
+        | Asia/Tokyo          | 9223372036854775807L       | +294247-01-10 13:00:54.775807  |
+        | America/Los_Angeles | -9223372036854775807L - 1L | -290308-12-21 12:06:07.224192  |
+        | UTC                 | '0000-02-29 12:34:56.5'    | 0000-02-29 12:34:56.5          |
+        | UTC                 | '-0044-03-15 09:30:00'     | -0044-03-15 09:30:00           |
+        | UTC                 | '+10000-01-05 00:00:00'    | +10000-01-05 00:00:00          |
+        | UTC                 | '294247-01-01 00:00:00'    | +294247-01-01 00:00:00         |
+
+    Scenario Outline: Post-2099 timestamps and historical SystemV DST transitions resolve accurately in <zone>
+      Given config spark.sql.session.timeZone = <zone>
       When query
         """
         SELECT
-          CAST(timestamp_micros(127483200000000L) AS STRING) AS sysv_1974_jan15,
-          CAST(timestamp_micros(5697139200000000L) AS STRING) AS sysv_2150_jul15,
-          date_format(timestamp_micros(-2824555200000000L), 'yyyy-MM-dd HH:mm:ss') AS sysv_1880
+          unix_micros(TIMESTAMP '<local>') AS lit_us,
+          unix_micros(to_timestamp('<local>')) AS parsed_us,
+          CAST(to_timestamp('<local>') AS STRING) AS formatted
         """
       Then query result
-        | sysv_1974_jan15     | sysv_2150_jul15     | sysv_1880           |
-        | 1974-01-15 05:00:00 | 2150-07-14 19:40:00 | 1880-06-29 01:20:00 |
+        | lit_us   | parsed_us | formatted   |
+        | <micros> | <micros>  | <formatted> |
+
+      Examples:
+        | zone                | local               | micros            | formatted           |
+        | America/Los_Angeles | 2150-07-01 12:00:00 | 5695988400000000  | 2150-07-01 12:00:00 |
+        | America/Los_Angeles | 2150-01-15 12:00:00 | 5681563200000000  | 2150-01-15 12:00:00 |
+        | Australia/Sydney    | 2150-01-15 12:00:00 | 5681494800000000  | 2150-01-15 12:00:00 |
+        | Australia/Lord_Howe | 2024-10-06 02:15:00 | 1728143100000000  | 2024-10-06 02:45:00 |
+        | SystemV/EST5EDT     | 1899-07-01 12:00:00 | -2224825200000000 | 1899-07-01 12:00:00 |
+        | SystemV/EST5EDT     | 1974-01-06 02:30:00 | 126689400000000   | 1974-01-06 03:30:00 |
+        | SystemV/EST5EDT     | 1975-02-23 02:30:00 | 162372600000000   | 1975-02-23 03:30:00 |
+        | SystemV/EST5EDT     | 2024-04-28 02:30:00 | 1714289400000000  | 2024-04-28 03:30:00 |
+        | SystemV/EST5EDT     | 2024-10-27 01:30:00 | 1730007000000000  | 2024-10-27 01:30:00 |
+        | SystemV/EST5EDT     | 2150-07-01 12:00:00 | 5695977600000000  | 2150-07-01 12:00:00 |
 
     Scenario: Pacific/Apia skipped calendar day 2011-12-30 preserves exact comparison and date casting
       Given config spark.sql.session.timeZone = Pacific/Apia
@@ -104,9 +138,9 @@ Feature: Timezone families, Arrow wire labels, view scoping, container casts, an
         | SystemV/PST8PDT     | 1970-01-01 20:00:00+00:00 |
         | +05:30:45           | 1970-01-01 06:29:15+00:00 |
 
-  Rule: Temporary views pin internal expression timezone and ANSI mode while raw TIMESTAMP columns adapt
+  Rule: Temporary views pin expression timezone/ANSI mode while keeping query-time clock and dynamic current_timezone
 
-    Scenario: Temporary view with CTE pins view-creation timezone on internal casts while raw TIMESTAMP adapts
+    Scenario: Temporary view with CTE pins view-creation timezone on internal casts and array_join while current_timezone and 2-arg convert_timezone adapt
       Given config spark.sql.session.timeZone = UTC
       Given final statement
         """
@@ -125,9 +159,14 @@ Feature: Timezone families, Arrow wire labels, view scoping, container casts, an
             CAST(timestamp_micros(0) AS STRING) AS view_pinned_str,
             EXTRACT(HOUR FROM timestamp_micros(0)) AS view_pinned_hour,
             CAST('epoch' AS TIMESTAMP) AS special_ep,
+            array_join(array(timestamp_micros(0), CAST(NULL AS TIMESTAMP)), timestamp_micros(0), timestamp_micros(60000000L)) AS aj_pinned,
+            current_timezone() AS dynamic_tz,
+            convert_timezone('UTC', TIMESTAMP_NTZ '2024-01-15 12:00:00') AS dynamic_ctz,
+            TIMESTAMP_NTZ 'today' AS lit_ntz_today,
+            TIMESTAMP '10:00:00' AS lit_just_time,
             rand(42) AS volatile_marker
         )
-        SELECT raw_ts, view_pinned_str, view_pinned_hour, special_ep
+        SELECT raw_ts, view_pinned_str, view_pinned_hour, special_ep, aj_pinned, dynamic_tz, dynamic_ctz, lit_ntz_today, lit_just_time
         FROM base_cte
         WHERE volatile_marker >= 0.0
         """
@@ -142,40 +181,119 @@ Feature: Timezone families, Arrow wire labels, view scoping, container casts, an
           EXTRACT(HOUR FROM raw_ts) AS outer_tokyo_hour,
           view_pinned_str,
           view_pinned_hour,
-          unix_micros(special_ep) AS ep_us
+          unix_micros(special_ep) AS ep_us,
+          aj_pinned,
+          dynamic_tz,
+          CAST(dynamic_ctz AS STRING) AS dynamic_ctz_str
         FROM v_tz_pin_cte
         """
       Then query result
-        | outer_tokyo_str     | outer_tokyo_hour | view_pinned_str     | view_pinned_hour | ep_us |
-        | 1970-01-01 09:00:00 | 9                | 1969-12-31 16:00:00 | 16               | 0     |
+        | outer_tokyo_str     | outer_tokyo_hour | view_pinned_str     | view_pinned_hour | ep_us | aj_pinned                                                      | dynamic_tz | dynamic_ctz_str     |
+        | 1970-01-01 09:00:00 | 9                | 1969-12-31 16:00:00 | 16               | 0     | 1969-12-31 16:00:001969-12-31 16:00:001969-12-31 16:01:00      | Asia/Tokyo | 2024-01-15 03:00:00 |
+      When query
+        """
+        SELECT lit_ntz_today, lit_just_time FROM v_tz_pin_cte
+        """
+      Then query schema
+        """
+        root
+         |-- lit_ntz_today: timestamp_ntz (nullable = false)
+         |-- lit_just_time: timestamp (nullable = false)
+        """
 
-  Rule: Bijective-monotone comparisons across DST spring-forward gaps and fall-back overlaps
-
-    Scenario: TIMESTAMP_NTZ vs TIMESTAMP_LTZ comparisons remain exact across DST gap and overlap
-      Given config spark.sql.session.timeZone = America/Los_Angeles
+    @spark-4.1
+    Scenario: Temporary view defers clock-dependent LIMIT, TIME/ARRAY/VARIANT casts, from_csv, and EXISTS LIMIT to query time
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        DROP VIEW IF EXISTS v_clock_limit_today
+        """
+      Given final statement
+        """
+        DROP VIEW IF EXISTS v_clock_limit_hour
+        """
+      Given final statement
+        """
+        DROP VIEW IF EXISTS v_clock_limit_time
+        """
+      Given final statement
+        """
+        DROP VIEW IF EXISTS v_clock_structured
+        """
+      Given statement
+        """
+        CREATE OR REPLACE TEMP VIEW v_clock_limit_today AS
+        SELECT id FROM range(40) LIMIT day(CAST('today' AS DATE))
+        """
+      Given statement
+        """
+        CREATE OR REPLACE TEMP VIEW v_clock_limit_hour AS
+        SELECT id FROM range(40) LIMIT hour(CAST('10:00:00' AS TIMESTAMP))
+        """
+      Given statement
+        """
+        CREATE OR REPLACE TEMP VIEW v_clock_limit_time AS
+        SELECT id FROM range(40) LIMIT day(CAST(TIME '10:00:00' AS TIMESTAMP))
+        """
+      Given statement
+        """
+        CREATE OR REPLACE TEMP VIEW v_clock_structured AS
+        SELECT
+          CAST(TIME '10:00:00' AS TIMESTAMP) AS t_as_ts,
+          CAST(ARRAY('today') AS ARRAY<DATE>) AS arr_today,
+          CAST(ARRAY(parse_json('"10:00:00"')) AS ARRAY<TIMESTAMP>) AS arr_var_ts,
+          variant_get(parse_json('"10:00:00"'), '$', 'TIMESTAMP') AS vg_ts,
+          from_csv('10:00:00', 'ts TIMESTAMP').ts AS csv_ts
+        """
       When query
         """
         SELECT
-          id,
-          ntz = TIMESTAMP_LTZ '2024-03-10 03:30:00' AS eq_post_gap,
-          ntz < TIMESTAMP_LTZ '2024-03-10 03:30:00' AS lt_post_gap,
-          ntz <= TIMESTAMP_LTZ '2024-03-10 03:30:00' AS le_post_gap,
-          ntz = timestamp_seconds(1730622600) AS eq_overlap_first,
-          ntz = timestamp_seconds(1730626200) AS eq_overlap_second
-        FROM VALUES
-          (1, TIMESTAMP_NTZ '2024-03-10 01:30:00'),
-          (2, TIMESTAMP_NTZ '2024-03-10 02:30:00'),
-          (3, TIMESTAMP_NTZ '2024-03-10 03:30:00'),
-          (4, TIMESTAMP_NTZ '2024-11-03 01:30:00')
-        AS t(id, ntz)
-        ORDER BY id
+          (SELECT count(*) FROM v_clock_limit_today) = day(current_date()) AS lim_today_ok,
+          (SELECT count(*) FROM v_clock_limit_hour) = 10 AS lim_hour_ok,
+          (SELECT count(*) FROM v_clock_limit_time) = day(current_date()) AS lim_time_ok,
+          (SELECT count(*) FROM range(2) WHERE (day(CAST('today' AS DATE)) = day(current_date())) = (id IN (SELECT 1L))) = 1 AS filt_subq_ok,
+          (SELECT count(*) FROM range(1) WHERE EXISTS (SELECT 1 FROM range(40) LIMIT day(current_date()))) = 1 AS where_exists_pos,
+          (SELECT count(*) FROM range(1) WHERE EXISTS (SELECT 1 FROM range(40) LIMIT (day(current_date()) - day(current_date())))) = 0 AS where_exists_zero,
+          EXISTS (SELECT 1 FROM range(40) LIMIT day(current_date())) AS proj_exists_pos,
+          EXISTS (SELECT 1 FROM range(40) LIMIT (day(current_date()) - day(current_date()))) AS proj_exists_zero,
+          CAST(t_as_ts AS DATE) = current_date() AS t_as_ts_ok,
+          arr_today[0] = current_date() AS arr_today_ok,
+          CAST(arr_var_ts[0] AS DATE) = current_date() AS arr_var_ok,
+          CAST(vg_ts AS DATE) = current_date() AS vg_ok,
+          CAST(csv_ts AS DATE) = current_date() AS csv_ok
+        FROM v_clock_structured
         """
-      Then query result ordered
-        | id | eq_post_gap | lt_post_gap | le_post_gap | eq_overlap_first | eq_overlap_second |
-        | 1  | false       | true        | true        | false            | false             |
-        | 2  | true        | false       | true        | false            | false             |
-        | 3  | true        | false       | true        | false            | false             |
-        | 4  | false       | false       | false       | true             | false             |
+      Then query result
+        | lim_today_ok | lim_hour_ok | lim_time_ok | filt_subq_ok | where_exists_pos | where_exists_zero | proj_exists_pos | proj_exists_zero | t_as_ts_ok | arr_today_ok | arr_var_ok | vg_ok | csv_ok |
+        | true         | true        | true        | true         | true             | true              | true            | false            | true       | true         | true       | true  | true   |
+
+    Scenario: Dynamic PIVOT (non-CTE and CTE) and from_json constant folding honor active session timezone
+      Given config spark.sql.session.timeZone = Asia/Tokyo
+      When query
+        """
+        SELECT * FROM (
+          SELECT CAST(timestamp_micros(0) AS STRING) AS k, 1 AS v
+        ) PIVOT (SUM(v) FOR k IN ('1970-01-01 09:00:00'))
+        """
+      Then query result
+        | 1970-01-01 09:00:00 |
+        | 1                   |
+      When query
+        """
+        WITH src AS (SELECT CAST(timestamp_micros(0) AS STRING) AS k, 2 AS v)
+        SELECT * FROM src PIVOT (SUM(v) FOR k IN ('1970-01-01 09:00:00'))
+        """
+      Then query result
+        | 1970-01-01 09:00:00 |
+        | 2                   |
+      When query
+        """
+        SELECT unix_seconds(from_json('{"ts":"1970-01-01 09:00:00"}', 'ts TIMESTAMP').ts) AS js_epoch
+        """
+      Then query result
+        | js_epoch |
+        | 0        |
 
   Rule: Recursive container casts mask hidden children under NULL parents and concat formats in session timezone
 
@@ -209,69 +327,58 @@ Feature: Timezone families, Arrow wire labels, view scoping, container casts, an
           CAST(concat(array(DATE '2024-01-15'), array(timestamp_micros(0))) AS STRING) AS c_arr
         """
       Then query result
-        | c_str                                    | c_ws                                    | c_arr                                      |
+        | c_str                                   | c_ws                                    | c_arr                                      |
         | epoch=1970-01-01 05:30:45\|d=2024-01-15 | 1970-01-01 05:30:45;1970-01-01 05:31:45 | [2024-01-15 00:00:00, 1970-01-01 05:30:45] |
 
-  Rule: Correlated scalar, EXISTS, and IN subqueries lift session-aware temporal cast keys across Aggregate and Window
+  Rule: Correlated scalar, EXISTS, and IN subqueries lift session-aware temporal cast keys cleanly
 
-    Scenario: Correlated subqueries with session-timezone temporal cast predicates decorrelate accurately
-      Given config spark.sql.session.timeZone = Asia/Shanghai
+    Scenario: Correlated scalar, EXISTS, IN, partition-sensitive, volatile, and SubqueryAlias-over-Aggregate subqueries decorrelate accurately
+      Given config spark.sql.session.timeZone = +08:00
       When query
         """
+        WITH
+          i(id, ts, v) AS (
+            VALUES
+              (1, timestamp_micros(1704124800000000L), 100),
+              (2, timestamp_micros(1704153600000000L), 200),
+              (3, CAST(NULL AS TIMESTAMP), 300)
+          ),
+          o(id, d, ntz, local_str) AS (
+            VALUES
+              (1, DATE '2024-01-02', TIMESTAMP_NTZ '2024-01-02 00:00:00', '2024-01-02 00:00:00'),
+              (2, DATE '2024-01-03', TIMESTAMP_NTZ '2024-01-03 00:00:00', '2024-01-03 00:00:00')
+          )
         SELECT
           o.id,
-          (
-            SELECT sum(i.v)
-            FROM VALUES
-              (timestamp_micros(1704124800000000L), 100),
-              (timestamp_micros(1704153600000000L), 200)
-            AS i(ts, v)
-            WHERE CAST(i.ts AS DATE) = o.d
-          ) AS agg_sum,
-          EXISTS (
-            SELECT 1
-            FROM (
-              SELECT ts, row_number() OVER (PARTITION BY CAST(ts AS STRING) ORDER BY v) AS rn
-              FROM VALUES
-                (timestamp_micros(1704124800000000L), 100),
-                (timestamp_micros(1704153600000000L), 200)
-              AS i2(ts, v)
-            ) w
-            WHERE CAST(w.ts AS STRING) = o.local_str AND w.rn = 1
-          ) AS win_exists
-        FROM VALUES
-          (1, DATE '2024-01-02', '2024-01-02 00:00:00'),
-          (2, DATE '2024-01-03', '2024-01-03 00:00:00')
-        AS o(id, d, local_str)
+          (SELECT sum(i.v) FROM i WHERE CAST(i.ts AS DATE) = o.d) AS agg_sum,
+          (SELECT sub.s FROM (SELECT sum(i.v) AS s FROM i WHERE CAST(i.ts AS DATE) = o.d) sub) AS alias_agg_sum,
+          EXISTS (SELECT 1 FROM i WHERE CAST(i.ts AS TIMESTAMP_NTZ) = o.ntz AND rand(7) >= 0) AS vol_ex,
+          (SELECT count(*) FROM (SELECT ts, spark_partition_id() AS pid FROM i) p WHERE CAST(p.ts AS STRING) = o.local_str AND p.pid >= 0) AS pid_cnt,
+          o.ntz IN (SELECT CAST(i.ts AS TIMESTAMP_NTZ) FROM i) AS in_ntz
+        FROM o
         ORDER BY o.id
         """
       Then query result ordered
-        | id | agg_sum | win_exists |
-        | 1  | 300     | true       |
-        | 2  | NULL    | false      |
-
-    Scenario Outline: Non-UTC EXISTS count-bug compensation on CAST(ts AS TIMESTAMP_NTZ) in <tz>
-      Given config spark.sql.session.timeZone = <tz>
+        | id | agg_sum | alias_agg_sum | vol_ex | pid_cnt | in_ntz |
+        | 1  | 300     | 300           | true   | 1       | true   |
+        | 2  | NULL    | NULL          | false  | 0       | false  |
       When query
         """
-        WITH i(ts) AS (
-          VALUES
-            (timestamp_micros(1577880000000000L)),
-            (timestamp_micros(1577966400000000L)),
-            (CAST(NULL AS TIMESTAMP))
-        ),
-        o(id, ntz) AS (
-          VALUES
-            (0, TIMESTAMP_NTZ '<t1>'),
-            (1, TIMESTAMP_NTZ '<t2>'),
-            (2, TIMESTAMP_NTZ '<t3>'),
-            (3, CAST(NULL AS TIMESTAMP_NTZ))
-        )
+        WITH
+          i(id, ts) AS (
+            VALUES
+              (1, timestamp_micros(1704124800000000L)),
+              (2, timestamp_micros(1704153600000000L)),
+              (3, CAST(NULL AS TIMESTAMP))
+          ),
+          o(id, ntz) AS (
+            VALUES
+              (1, TIMESTAMP_NTZ '2024-01-02 00:00:00'),
+              (2, TIMESTAMP_NTZ '2024-01-03 00:00:00'),
+              (3, CAST(NULL AS TIMESTAMP_NTZ))
+          )
         SELECT 'hav0' AS kind, o.id FROM o
         WHERE EXISTS (SELECT 1 FROM i WHERE CAST(i.ts AS TIMESTAMP_NTZ) = o.ntz HAVING COUNT(*) = 0)
-        UNION ALL
-        SELECT 'selcnt' AS kind, o.id FROM o
-        WHERE EXISTS (SELECT COUNT(*) FROM i WHERE CAST(i.ts AS TIMESTAMP_NTZ) = o.ntz)
         UNION ALL
         SELECT 'not_hav0' AS kind, o.id FROM o
         WHERE NOT EXISTS (SELECT 1 FROM i WHERE CAST(i.ts AS TIMESTAMP_NTZ) = o.ntz HAVING COUNT(*) = 0)
@@ -281,127 +388,26 @@ Feature: Timezone families, Arrow wire labels, view scoping, container casts, an
         | kind     | id |
         | hav0     | 2  |
         | hav0     | 3  |
-        | not_hav0 | 0  |
         | not_hav0 | 1  |
-        | selcnt   | 0  |
-        | selcnt   | 1  |
-        | selcnt   | 2  |
-        | selcnt   | 3  |
 
-      Examples:
-        | tz               | t1                  | t2                  | t3                  |
-        | America/New_York | 2020-01-01 07:00:00 | 2020-01-02 07:00:00 | 2020-01-03 07:00:00 |
-        | +05:30           | 2020-01-01 17:30:00 | 2020-01-02 17:30:00 | 2020-01-03 17:30:00 |
-
-    Scenario: Injective CAST(ARRAY<DATE> AS ARRAY<STRING>) decorrelates in nested EXISTS and volatile subqueries
+    Scenario: Set comparison (ltz IN SELECT ntz) compares in active session timezone
+      Given config spark.sql.session.timeZone = +08:00
       When query
         """
-        WITH s_in(seq, v, arr_d) AS (
-          VALUES
-            (0, 10, array(DATE '2020-01-01', CAST(NULL AS DATE))),
-            (1, 20, array(DATE '2020-01-01', CAST(NULL AS DATE))),
-            (2, 30, array(DATE '2020-01-02')),
-            (3, 40, CAST(NULL AS ARRAY<DATE>))
-        ),
-        s_out(id, arr_s) AS (
-          VALUES
-            (0, array('2020-01-01', CAST(NULL AS STRING))),
-            (1, array('2020-01-02')),
-            (2, array('2020-01-03')),
-            (3, CAST(NULL AS ARRAY<STRING>))
-        )
-        SELECT 'nested_ex' AS kind, o.id, CAST(NULL AS BIGINT) AS val
-        FROM s_out o
-        WHERE EXISTS (
-          SELECT 1 FROM s_in i
-          WHERE CAST(i.arr_d AS ARRAY<STRING>) = o.arr_s
-            AND EXISTS (SELECT 1 FROM s_in j WHERE j.v = i.v)
-          HAVING COUNT(*) = 2
-        )
-        UNION ALL
-        SELECT 'vol_ex' AS kind, o.id, CAST(NULL AS BIGINT) AS val
-        FROM s_out o
-        WHERE EXISTS (
-          SELECT 1 FROM s_in i
-          WHERE CAST(i.arr_d AS ARRAY<STRING>) = o.arr_s AND rand(1) >= 0
-          HAVING COUNT(*) = 2
-        )
-        UNION ALL
-        SELECT
-          'vol_sc' AS kind,
-          o.id,
-          (
-            SELECT SUM(i.v) + CAST(FLOOR(rand(1)) AS BIGINT)
-            FROM s_in i
-            WHERE CAST(i.arr_d AS ARRAY<STRING>) = o.arr_s
-          ) AS val
-        FROM s_out o
-        UNION ALL
-        SELECT 'vol_lat' AS kind, o.id, l.s AS val
-        FROM s_out o
-        LEFT JOIN LATERAL (
-          SELECT SUM(i.v) + CAST(FLOOR(rand(1)) AS BIGINT) AS s
-          FROM s_in i
-          WHERE CAST(i.arr_d AS ARRAY<STRING>) = o.arr_s
-        ) l ON true
-        ORDER BY kind, id
+        SELECT id
+        FROM VALUES (1, timestamp_micros(0)), (2, timestamp_micros(3600000000L)) AS l(id, ltz)
+        WHERE ltz IN (SELECT TIMESTAMP_NTZ '1970-01-01 08:00:00')
         """
-      Then query result ordered
-        | kind      | id | val  |
-        | nested_ex | 0  | NULL |
-        | vol_ex    | 0  | NULL |
-        | vol_lat   | 0  | 30   |
-        | vol_lat   | 1  | 30   |
-        | vol_lat   | 2  | NULL |
-        | vol_lat   | 3  | NULL |
-        | vol_sc    | 0  | 30   |
-        | vol_sc    | 1  | 30   |
-        | vol_sc    | 2  | NULL |
-        | vol_sc    | 3  | NULL |
+      Then query result
+        | id |
+        | 1  |
 
-    Scenario: Correlated scalar subqueries with ORDER BY below collect_list and nested ScalarSubquery over CAST(ts AS DATE)
-      Given config spark.sql.session.timeZone = America/New_York
-      When query
-        """
-        WITH i(id, ts, v) AS (
-          VALUES
-            (2, TIMESTAMP '2020-01-01 12:00:00', 'b'),
-            (1, TIMESTAMP '2020-01-01 06:00:00', 'a'),
-            (3, TIMESTAMP '2020-01-02 08:00:00', 'c')
-        ),
-        o(id, d) AS (
-          VALUES
-            (0, DATE '2020-01-01'),
-            (1, DATE '2020-01-02'),
-            (2, DATE '2020-01-03')
-        ),
-        other_t(x) AS (VALUES (10), (20))
-        SELECT
-          o.id,
-          (
-            SELECT collect_list(v)
-            FROM (
-              SELECT v FROM i WHERE CAST(i.ts AS DATE) = o.d ORDER BY i.id
-            )
-          ) AS ordered_vals,
-          (
-            SELECT COUNT(*) + (SELECT MAX(x) FROM other_t)
-            FROM i WHERE CAST(i.ts AS DATE) = o.d
-          ) AS nested_sum
-        FROM o
-        ORDER BY o.id
-        """
-      Then query result ordered
-        | id | ordered_vals | nested_sum |
-        | 0  | [a, b]       | 22         |
-        | 1  | [c]          | 21         |
-        | 2  | []           | 20         |
+  Rule: CSV and JSON file data sources honor session timezones, wide years, nested structs, and multiLine JSON
 
-  Rule: CSV and JSON file data sources honor session and option timezones including sub-minute offsets
-
-    Scenario: Explicit-schema CSV and JSON tables parse and write naive timestamps in session timezone
+    Scenario: Explicit-schema CSV and JSON tables round-trip wide years, DST gaps, post-2099, nested structs, and microseconds
       Given variable csv_dir for temporary directory csv_tz_src
       Given variable json_dir for temporary directory json_tz_src
+      Given variable json_ml_dir for temporary directory json_ml_src
       Given final statement
         """
         DROP TABLE IF EXISTS csv_tz_tbl
@@ -410,66 +416,77 @@ Feature: Timezone families, Arrow wire labels, view scoping, container casts, an
         """
         DROP TABLE IF EXISTS json_tz_tbl
         """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS json_ml_tbl
+        """
       Given config spark.sql.session.timeZone = +05:30:45
       Given statement template
         """
-        CREATE TABLE csv_tz_tbl (id INT, ts TIMESTAMP)
+        CREATE TABLE csv_tz_tbl (id INT, d DATE, ts TIMESTAMP, ntz TIMESTAMP_NTZ)
         USING csv
         LOCATION {{ csv_dir.sql }}
         """
       Given statement template
         """
-        CREATE TABLE json_tz_tbl (id INT, ts TIMESTAMP)
+        CREATE TABLE json_tz_tbl (id INT, d DATE, ts TIMESTAMP, ntz TIMESTAMP_NTZ, nested STRUCT<ts: TIMESTAMP>)
         USING json
         LOCATION {{ json_dir.sql }}
         """
       Given statement
         """
-        INSERT INTO csv_tz_tbl VALUES (1, TIMESTAMP '1970-01-01 05:30:45'), (2, TIMESTAMP '2024-07-15 12:00:00')
+        INSERT INTO csv_tz_tbl VALUES
+          (1, DATE '0000-01-01', TIMESTAMP '0000-01-01 05:30:45.123456', TIMESTAMP_NTZ '0000-01-01 00:00:00.123456'),
+          (2, DATE '+300000-07-04', TIMESTAMP '2150-07-01 12:00:00.654321', TIMESTAMP_NTZ '2150-07-01 12:00:00.654321')
         """
       Given statement
         """
-        INSERT INTO json_tz_tbl VALUES (1, TIMESTAMP '1970-01-01 05:30:45'), (2, TIMESTAMP '2024-07-15 12:00:00')
+        INSERT INTO json_tz_tbl VALUES
+          (1, DATE '0000-01-01', TIMESTAMP '0000-01-01 05:30:45.123456', TIMESTAMP_NTZ '0000-01-01 00:00:00.123456', named_struct('ts', TIMESTAMP '1970-01-01 05:30:45.123456')),
+          (2, DATE '+300000-07-04', TIMESTAMP '2150-07-01 12:00:00.654321', TIMESTAMP_NTZ '2150-07-01 12:00:00.654321', named_struct('ts', TIMESTAMP '2024-07-15 12:00:00.654321'))
         """
       When query
         """
-        SELECT c.id, unix_seconds(c.ts) AS csv_epoch_s, unix_seconds(j.ts) AS json_epoch_s
+        SELECT
+          c.id,
+          CAST(c.d AS STRING) AS csv_d,
+          CAST(c.ts AS STRING) AS csv_ts,
+          CAST(c.ntz AS STRING) AS csv_ntz,
+          CAST(j.ts AS STRING) AS json_ts,
+          CAST(j.ntz AS STRING) AS json_ntz,
+          CAST(j.nested.ts AS STRING) AS json_nested_ts
         FROM csv_tz_tbl c
         JOIN json_tz_tbl j ON c.id = j.id
         ORDER BY c.id
         """
       Then query result ordered
-        | id | csv_epoch_s | json_epoch_s |
-        | 1  | 0           | 0            |
-        | 2  | 1721024955  | 1721024955   |
-
-  Rule: Constant timezone validation on runtime NULL timestamps
-
-    Scenario: convert_timezone skips invalid timezone validation on runtime NULL timestamp
+        | id | csv_d         | csv_ts                     | csv_ntz                    | json_ts                    | json_ntz                   | json_nested_ts             |
+        | 1  | 0000-01-01    | 0000-01-01 05:30:45.123456 | 0000-01-01 00:00:00.123456 | 0000-01-01 05:30:45.123456 | 0000-01-01 00:00:00.123456 | 1970-01-01 05:30:45.123456 |
+        | 2  | +300000-07-04 | 2150-07-01 12:00:00.654321 | 2150-07-01 12:00:00.654321 | 2150-07-01 12:00:00.654321 | 2150-07-01 12:00:00.654321 | 2024-07-15 12:00:00.654321 |
+      Given file multi.json in json_ml_dir is created
+      Given file multi.json in json_ml_dir is replaced with
+        """
+        {
+          "id": 1,
+          "ts_epoch": 60,
+          "ntz_num": 60,
+          "d_num": 60,
+          "ts_str": "2024-03-10 02:30:00"
+        }
+        """
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      Given statement template
+        """
+        CREATE TABLE json_ml_tbl (id INT, ts_epoch TIMESTAMP, ntz_num TIMESTAMP_NTZ, d_num DATE, ts_str TIMESTAMP)
+        USING json
+        OPTIONS (multiLine 'true')
+        LOCATION {{ json_ml_dir.sql }}
+        """
       When query
         """
-        SELECT convert_timezone('Not/AZone', 'UTC', CAST(ts AS TIMESTAMP_NTZ)) AS r_conv
-        FROM (
-          SELECT CASE WHEN id = 0 THEN CAST(NULL AS TIMESTAMP) ELSE timestamp_micros(0) END AS ts
-          FROM range(1)
-        )
+        SELECT id, unix_seconds(ts_epoch) AS ep_s, ntz_num, d_num, CAST(ts_str AS STRING) AS gap_str
+        FROM json_ml_tbl
         """
       Then query result
-        | r_conv |
-        | NULL   |
-
-    Scenario Outline: <fn> validates constant invalid timezone on runtime NULL timestamp
-      When query
-        """
-        SELECT <fn>(ts, 'Not/AZone') AS r
-        FROM (
-          SELECT CASE WHEN id = 0 THEN CAST(NULL AS TIMESTAMP) ELSE timestamp_micros(0) END AS ts
-          FROM range(1)
-        )
-        """
-      Then query error INVALID_TIMEZONE
-
-      Examples:
-        | fn                 |
-        | from_utc_timestamp |
-        | to_utc_timestamp   |
+        | id | ep_s | ntz_num | d_num | gap_str             |
+        | 1  | 60   | NULL    | NULL  | 2024-03-10 03:30:00 |

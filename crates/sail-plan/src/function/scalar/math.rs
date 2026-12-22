@@ -49,6 +49,7 @@ use sail_function::scalar::math::try_subtract::TrySubtract;
 use sail_function::scalar::math::unhex::UnHex;
 use sail_function::scalar::math::uniform::Uniform;
 use sail_function::scalar::misc::raise_error::RaiseError;
+use sail_logical_optimizer::type_coercion::coerce_greatest_least_time_arguments;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
@@ -563,8 +564,9 @@ fn resolve_temporal_add_sub(
             return Ok(Some(result));
         }
 
-        // 7. SubtractTimes: (Time, Time | Null) and (Null, Time) — rejects TIME - STRING per Spark.
-        let is_time_peer = |dt: &DataType| is_time_data_type(dt) || dt.is_null();
+        // 7. SubtractTimes: (Time, Time | String | Null) and (String | Null, Time) per Spark
+        // `AnsiStringPromotionTypeCoercion.findWiderTypeForString(StringType, TimeType)`.
+        let is_time_peer = |dt: &DataType| is_time_data_type(dt) || dt.is_string() || dt.is_null();
         if (is_time_data_type(left_raw) && is_time_peer(right_raw))
             || (is_time_data_type(right_raw) && is_time_peer(left_raw))
         {
@@ -1267,6 +1269,19 @@ fn spark_unary_negate(arg: Expr, ansi_mode: bool, schema: &DFSchemaRef) -> Expr 
     }
 }
 
+fn spark_greatest_or_least(
+    input: ScalarFunctionInput,
+    build: fn(Vec<Expr>) -> Expr,
+) -> PlanResult<Expr> {
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
+    let arguments =
+        coerce_greatest_least_time_arguments(arguments, function_context.schema.as_ref())?;
+    Ok(build(arguments))
+}
+
 fn spark_negative(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let ScalarFunctionInput {
         arguments,
@@ -1314,10 +1329,16 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("expm1", F::unary(math_fn::expm1)),
         ("factorial", F::unary(expr_fn::factorial)),
         ("floor", F::custom(|arg| ceil_floor(arg, "floor"))),
-        ("greatest", F::var_arg(expr_fn::greatest)),
+        (
+            "greatest",
+            F::custom(|input| spark_greatest_or_least(input, expr_fn::greatest)),
+        ),
         ("hex", F::unary(math_fn::hex)),
         ("hypot", F::binary(hypot)),
-        ("least", F::var_arg(expr_fn::least)),
+        (
+            "least",
+            F::custom(|input| spark_greatest_or_least(input, expr_fn::least)),
+        ),
         ("ln", F::unary(double(ln))),
         ("log", F::binary(double2(log))),
         ("log10", F::unary(double(log10))),

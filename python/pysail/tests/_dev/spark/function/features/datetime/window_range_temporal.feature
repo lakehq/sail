@@ -174,3 +174,172 @@ Feature: Temporal RANGE window frames across timezones, DST transitions, month-e
         FROM VALUES (DATE '2024-01-15') AS t(d)
         """
       Then query error (?i)(RANGE_FRAME_INVALID_TYPE|DATATYPE_MISMATCH)
+
+  Rule: Advanced RANGE frames: nth_value, conditional sum, percentile, view TZ pinning, physical 24 HOURS, flipped bounds, and projection pruning
+
+    Scenario: nth_value with and without IGNORE NULLS and sliding conditional sum over DST RANGE frame
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      When query
+        """
+        SELECT
+          id,
+          nth_value(v, 2) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS nv2,
+          nth_value(v, 2) IGNORE NULLS OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS nv2_ign,
+          sum(CASE WHEN flag THEN v END) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS sum_filt
+        FROM VALUES
+          (1, TIMESTAMP '2024-03-09 12:00:00', 10, true),
+          (2, TIMESTAMP '2024-03-10 12:00:00', CAST(NULL AS INT), false),
+          (3, TIMESTAMP '2024-03-10 18:00:00', 30, false),
+          (4, TIMESTAMP '2024-03-11 12:00:00', 40, true)
+        AS t(id, ts, v, flag)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | nv2  | nv2_ign | sum_filt |
+        | 1  | NULL | NULL    | 10       |
+        | 2  | NULL | NULL    | 10       |
+        | 3  | 30   | NULL    | NULL     |
+        | 4  | 30   | 40      | 40       |
+
+    Scenario: percentile and percentile_approx with array constant parameters and projection pruning over temporal RANGE
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      Given final statement
+        """
+        DROP VIEW IF EXISTS v_range_pruned
+        """
+      Given statement
+        """
+        CREATE OR REPLACE TEMP VIEW v_range_pruned AS
+        SELECT
+          id,
+          unused_str,
+          sum(v) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS s,
+          percentile(v, array(0.25, 0.75)) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS pct,
+          percentile_approx(v, array(0.25, 0.75)) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS apct
+        FROM VALUES
+          (1, 'drop-a', TIMESTAMP '2024-03-09 12:00:00', 10),
+          (2, 'drop-b', TIMESTAMP '2024-03-10 12:00:00', 30)
+        AS t(id, unused_str, ts, v)
+        """
+      When query
+        """
+        SELECT id, s, pct, apct FROM v_range_pruned ORDER BY id
+        """
+      Then query result ordered
+        | id | s  | pct          | apct     |
+        | 1  | 10 | [10.0, 10.0] | [10, 10] |
+        | 2  | 40 | [15.0, 25.0] | [10, 30] |
+
+    Scenario: Calendar INTERVAL 24 HOURS, physical sub-day hours, mixed bounds, post-flip empty frames, end_bound PRECEDING, and wide DATE
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      When query
+        """
+        SELECT
+          id,
+          count(*) OVER (ORDER BY ts ASC RANGE BETWEEN CURRENT ROW AND INTERVAL 24 HOURS FOLLOWING) AS cnt_24h,
+          count(*) OVER (ORDER BY ts ASC RANGE BETWEEN CURRENT ROW AND INTERVAL '23:30' HOUR TO MINUTE FOLLOWING) AS cnt_23h30m,
+          count(*) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND INTERVAL 24 HOURS FOLLOWING) AS cnt_mixed,
+          count(*) OVER (ORDER BY ntz ASC RANGE BETWEEN INTERVAL '1 DAY -36 HOURS' PRECEDING AND CURRENT ROW) AS cnt_flipped_empty,
+          count(*) OVER (ORDER BY ntz ASC RANGE BETWEEN INTERVAL 2 DAY PRECEDING AND INTERVAL 1 DAY PRECEDING) AS cnt_end_pre,
+          count(*) OVER (ORDER BY wide_d ASC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND INTERVAL 1 DAY FOLLOWING) AS cnt_wide_d
+        FROM VALUES
+          (1, TIMESTAMP '2024-03-09 12:00:00', TIMESTAMP_NTZ '2024-03-09 12:00:00', DATE '+200000-01-01'),
+          (2, TIMESTAMP '2024-03-10 12:30:00', TIMESTAMP_NTZ '2024-03-10 12:00:00', DATE '+200000-01-02'),
+          (3, TIMESTAMP '2024-03-11 12:00:00', TIMESTAMP_NTZ '2024-03-11 12:00:00', DATE '+200000-01-05')
+        AS t(id, ts, ntz, wide_d)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | cnt_24h | cnt_23h30m | cnt_mixed | cnt_flipped_empty | cnt_end_pre | cnt_wide_d |
+        | 1  | 1       | 2          | 1         | 0                 | 0           | 2          |
+        | 2  | 2       | 2          | 2         | 0                 | 1           | 2          |
+        | 3  | 1       | 1          | 2         | 0                 | 2           | 1          |
+
+    Scenario: Temp views pin RANGE window timezone (DST view under UTC and UTC view under DST) and preserve dynamic window args
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        DROP VIEW IF EXISTS v_range_la
+        """
+      Given final statement
+        """
+        DROP VIEW IF EXISTS v_range_utc
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/Los_Angeles'
+        """
+      Given statement
+        """
+        CREATE OR REPLACE TEMP VIEW v_range_la AS
+        SELECT
+          id,
+          count(*) OVER (ORDER BY ts ASC RANGE BETWEEN CURRENT ROW AND INTERVAL '1' DAY FOLLOWING) AS la_day,
+          nth_value(id, 1 + 1) OVER (ORDER BY ts ASC RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS nv_expr,
+          ntile(1 + 1) OVER (ORDER BY ts ASC) AS nt_expr,
+          lag(id, 1 + 1) OVER (ORDER BY ts ASC) AS lag_expr
+        FROM VALUES
+          (1, TIMESTAMP '2024-03-09 12:00:00'),
+          (2, TIMESTAMP '2024-03-10 12:30:00')
+        AS t(id, ts)
+        """
+      Given statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        CREATE OR REPLACE TEMP VIEW v_range_utc AS
+        SELECT
+          id,
+          count(*) OVER (ORDER BY ts ASC RANGE BETWEEN CURRENT ROW AND INTERVAL '1' DAY FOLLOWING) AS utc_day,
+          count(*) OVER (ORDER BY ts ASC RANGE BETWEEN CURRENT ROW AND INTERVAL 24 HOURS FOLLOWING) AS utc_24h
+        FROM VALUES
+          (1, timestamp_seconds(1709996400)),
+          (2, timestamp_seconds(1710081000))
+        AS t(id, ts)
+        """
+      When query
+        """
+        SELECT id, la_day, nv_expr, nt_expr, lag_expr FROM v_range_la ORDER BY id
+        """
+      Then query result ordered
+        | id | la_day | nv_expr | nt_expr | lag_expr |
+        | 1  | 1      | 2       | 1       | NULL     |
+        | 2  | 1      | 2       | 2       | NULL     |
+      Given statement
+        """
+        SET TIME ZONE 'America/Los_Angeles'
+        """
+      When query
+        """
+        SELECT id, utc_day, utc_24h FROM v_range_utc ORDER BY id
+        """
+      Then query result ordered
+        | id | utc_day | utc_24h |
+        | 1  | 2       | 2       |
+        | 2  | 1       | 1       |
+
+    # Intentional fix over JVM Spark's one-way iterator bug (WindowFunctionFrame.scala:493-510):
+    # across a DST fall-back overlap, adding a calendar day to the second overlap instant moves the
+    # window lower bound backward in UTC ticks relative to the prior row; Sail re-checks start monotonicity.
+    @sail-only
+    Scenario: DST fall-back calendar-day RANGE window accurately handles non-monotone lower bound
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      When query
+        """
+        SELECT
+          id,
+          count(*) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURRENT ROW) AS cnt_fallback
+        FROM VALUES
+          (1, TIMESTAMP '2024-11-02 01:15:00'),
+          (2, timestamp_seconds(1730623500)),
+          (3, timestamp_seconds(1730624400))
+        AS t(id, ts)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | cnt_fallback |
+        | 1  | 1            |
+        | 2  | 1            |
+        | 3  | 3            |

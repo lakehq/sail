@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import re
+
 import pytest
 from pyspark.sql.types import Row
+
+from pysail.testing.spark.utils.common import is_jvm_spark
 
 
 def test_delta_pruning_with_equality(spark, tmp_path):
@@ -570,3 +574,34 @@ def test_delta_pruning_basic_scenarios(spark, tmp_path, filter_condition, expect
     actual_count = filtered_df.count()
 
     assert actual_count == expected_count, f"{description}: expected {expected_count} records, got {actual_count}"
+
+
+@pytest.mark.parametrize("session_timezone", ["America/Los_Angeles"], indirect=True)
+@pytest.mark.usefixtures("session_timezone")
+def test_delta_wide_year_partition_pruning(spark, tmp_path):
+    """Wide-year DATE and TIMESTAMP partitions prune down to the single matching Parquet file (Bug B2)."""
+    delta_path = tmp_path / "delta_wide_year_part"
+    table_name = "delta_wide_year_part_pruning"
+    spark.sql(
+        f"CREATE TABLE {table_name} (id INT, p_d DATE, p_ts TIMESTAMP) USING delta "
+        f"PARTITIONED BY (p_d, p_ts) LOCATION '{delta_path}'"
+    )
+    try:
+        spark.sql(
+            f"""
+            INSERT INTO {table_name} VALUES
+                (1, DATE '0000-01-01', TIMESTAMP '0000-01-01 00:00:00'),
+                (2, DATE '-0001-06-15', TIMESTAMP '-0001-06-15 12:00:00'),
+                (3, DATE '+200000-07-04', TIMESTAMP '+200000-07-04 15:30:00'),
+                (4, DATE '+400000-12-31', TIMESTAMP '+200000-12-31 23:59:59')
+            """  # noqa: S608
+        )
+        q = spark.sql(
+            f"SELECT id FROM {table_name} WHERE p_ts = TIMESTAMP '+200000-07-04 15:30:00' ORDER BY id"  # noqa: S608
+        )
+        assert [r.id for r in q.collect()] == [3]
+        if not is_jvm_spark():
+            plan = q._explain_string()  # noqa: SLF001
+            assert len(re.findall(r"[^\s\[\],]+\.parquet", plan)) == 1
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")

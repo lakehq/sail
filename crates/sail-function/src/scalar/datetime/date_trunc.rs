@@ -25,6 +25,7 @@ use sail_common::datetime::calendar::{
     MILLIS_PER_DAY, NANOS_PER_MICRO, TruncLevel, trunc_date_days,
 };
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use crate::scalar::datetime::utils::common::{
     StringArgAccessor, finish_timestamp_array, resolve_optional_spark_tz, scalar_str_ref,
@@ -224,7 +225,7 @@ impl DateTrunc {
 /// `TruncTimestamp` microsecond output and preserving Spark Connect compatibility while
 /// retaining wide-year `Second` / `Millisecond` Arrow timestamps).
 fn canonical_trunc_data_type(dt: &DataType) -> Option<DataType> {
-    match dt {
+    match unwrap_dictionary_and_ree(dt) {
         DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => Some(DataType::Timestamp(
             TimeUnit::Microsecond,
             Some(Arc::from("UTC")),
@@ -357,7 +358,7 @@ impl ScalarUDFImpl for DateTrunc {
                 arg_types.len()
             );
         };
-        let part_coerced = match part_dt {
+        let part_coerced = match unwrap_dictionary_and_ree(part_dt) {
             DataType::Null => DataType::Utf8,
             dt if dt.is_string() => part_dt.clone(),
             _ => {
@@ -366,7 +367,7 @@ impl ScalarUDFImpl for DateTrunc {
                 );
             }
         };
-        let val_coerced = match val_dt {
+        let val_coerced = match unwrap_dictionary_and_ree(val_dt) {
             DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
                 DataType::Timestamp(TimeUnit::Microsecond, tz.clone())
             }
@@ -616,7 +617,7 @@ impl ScalarUDFImpl for DateTrunc {
             return Ok(SortProperties::Unordered);
         }
         let val_dt = value.range.data_type();
-        let is_monotone = match val_dt {
+        let is_monotone = match unwrap_dictionary_and_ree(&val_dt) {
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None) => true,
             DataType::Timestamp(_, Some(_)) => self
                 .parsed_timezone

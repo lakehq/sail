@@ -126,6 +126,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     Sort: outer_t.#9 ASC NULLS FIRST
       Projection: outer_t.#2 AS #9, outer_t.#3 AS #10
@@ -248,7 +251,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -313,6 +325,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -382,7 +397,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -437,6 +461,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -496,7 +523,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -912,6 +948,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     Sort: outer_t.#9 ASC NULLS FIRST, outer_t.#10 ASC NULLS FIRST
       Projection: outer_t.#2 AS #9, outer_t.#3 AS #10, __scalar_sq_1.#8 AS mx AS #11
@@ -1004,7 +1043,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -1059,6 +1107,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -1118,7 +1169,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -1547,6 +1607,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     Sort: outer_t.#9 ASC NULLS FIRST
       Projection: outer_t.#2 AS #9, outer_t.#3 AS #10, __scalar_sq_1.#8 AS mx AS #11
@@ -1639,7 +1702,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -1694,6 +1766,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -1753,7 +1828,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -2207,6 +2291,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     Sort: outer_t.#12 ASC NULLS FIRST
       Projection: outer_t.#2 AS #12, outer_t.#3 AS #13
@@ -2363,7 +2450,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -2434,6 +2530,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -2509,7 +2608,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -2564,6 +2672,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -2623,7 +2734,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -3140,6 +3260,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     Sort: outer_t.#12 ASC NULLS FIRST, outer_t.#13 ASC NULLS FIRST
       Projection: outer_t.#2 AS #12, outer_t.#3 AS #13, __scalar_sq_1.#11 AS shifted AS #14
@@ -3252,7 +3375,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -3307,6 +3439,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -3366,7 +3501,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -3852,6 +3996,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -3918,7 +4065,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -3973,6 +4129,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -4032,7 +4191,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -4364,6 +4532,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -4443,7 +4614,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -4498,6 +4678,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -4557,7 +4740,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -4920,6 +5112,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -4993,7 +5188,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -5048,6 +5252,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -5107,7 +5314,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -5533,6 +5749,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -5606,7 +5825,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -5661,6 +5889,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -5720,7 +5951,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -6147,6 +6387,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -6214,7 +6457,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -6269,6 +6521,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -6328,7 +6583,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -6675,6 +6939,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -6742,7 +7009,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -6797,6 +7073,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -6856,7 +7135,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -7258,6 +7546,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -7339,7 +7630,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -7394,6 +7694,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -7453,7 +7756,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -7842,6 +8154,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -7923,7 +8238,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -7978,6 +8302,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -8037,7 +8364,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -8437,6 +8773,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -8504,7 +8843,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -8559,6 +8907,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -8618,7 +8969,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -8994,6 +9354,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -9061,7 +9424,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -9116,6 +9488,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -9175,7 +9550,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -9567,6 +9951,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -9635,7 +10022,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -9690,6 +10086,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -9749,7 +10148,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -10141,6 +10549,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     Sort: l.#7 ASC NULLS FIRST
       Projection: l.#1 AS #7, r.#3 AS #8
@@ -10229,7 +10640,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -10284,6 +10704,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -10343,7 +10766,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -10783,6 +11215,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -10873,7 +11308,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -10928,6 +11372,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -10987,7 +11434,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -11387,6 +11843,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -11456,7 +11915,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -11511,6 +11979,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -11570,7 +12041,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -11966,6 +12446,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -12033,7 +12516,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -12088,6 +12580,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -12147,7 +12642,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -12494,6 +12998,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -12561,7 +13068,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -12616,6 +13132,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -12675,7 +13194,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -13022,6 +13550,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -13090,7 +13621,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -13145,6 +13685,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -13204,7 +13747,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -13569,6 +14121,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -13637,7 +14192,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -13692,6 +14256,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -13751,7 +14318,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -14142,6 +14718,9 @@ data:
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after lower_spark_casts:
+    SAME TEXT AS ABOVE
+
     logical_plan after extract_equijoin_predicate:
     SAME TEXT AS ABOVE
 
@@ -14210,7 +14789,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_projection:
@@ -14265,6 +14853,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_spark_casts:
     SAME TEXT AS ABOVE
 
     logical_plan after extract_equijoin_predicate:
@@ -14324,7 +14915,16 @@ data:
     logical_plan after rewrite_binary_grouping:
     SAME TEXT AS ABOVE
 
+    logical_plan after rewrite_temporal_range_windows:
+    SAME TEXT AS ABOVE
+
+    logical_plan after lower_short_circuit_predicates:
+    SAME TEXT AS ABOVE
+
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after sync_explicit_cast_fields:
     SAME TEXT AS ABOVE
 
     logical_plan:

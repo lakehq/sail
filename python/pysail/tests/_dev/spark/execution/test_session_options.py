@@ -2,12 +2,15 @@
 
 import datetime
 import decimal
+import time
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pyspark.sql import functions as F  # noqa: N812
 
 from pysail.testing.spark.session import spark_session_factory
+from pysail.testing.spark.utils.common import write_arrow_file
 
 pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Sail sends DataFusion session options to cluster workers")
 
@@ -238,3 +241,98 @@ def test_worker_session_options_preserve_non_spark_arrow_types(remote, tmp_path)
             "max(dur_us) > min(dur_us) AS dur_ord",
         ).collect()[0]
         assert tuple(summary) == (6, *(4,) * 15, True, True)
+
+
+@pytest.mark.parametrize(
+    ("tz", "expected_epoch_wall"),
+    [
+        ("America/Los_Angeles", "1969-12-31 16:00:00"),
+        ("PST", "1969-12-31 16:00:00"),
+        ("Z", "1970-01-01 00:00:00"),
+        ("GMT+8", "1970-01-01 08:00:00"),
+        ("+05:30", "1970-01-01 05:30:00"),
+        ("+05:30:15", "1970-01-01 05:30:15"),
+    ],
+)
+def test_cluster_worker_propagates_all_timezone_families(remote, tz, expected_epoch_wall):
+    # Replaces deleted Rust worker/session.rs test #14 across IANA, short-ID, Z, GMT+N, and sub-minute offsets.
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.sql(f"SET TIME ZONE '{tz}'").collect()
+        rows = spark.sql(
+            "SELECT /*+ REPARTITION(2, id) */ current_timezone() AS tz, "
+            "CAST(timestamp_micros(0) AS STRING) AS s FROM range(0, 4, 1, 2)"
+        ).collect()
+    assert len(rows) == 4
+    assert all(r.tz == tz and r.s == expected_epoch_wall for r in rows)
+
+
+def test_cluster_arrow_nanosecond_cast_and_query_start_clock_unity(remote, tmp_path):
+    # 1. Arrow IPC Timestamp(Nanosecond) cast-after-repartition (migrated from deleted Rust codec.rs test #5).
+    ns_src = write_arrow_file(
+        tmp_path / "cluster_ts_ns",
+        pa.table(
+            {
+                "id": pa.array([0, 1, 2, 3], type=pa.int32()),
+                "ts_ns": pa.array(
+                    [0, 1_500, 1_705_276_800_123_456_789, -1],
+                    type=pa.timestamp("ns", tz="UTC"),
+                ),
+            }
+        ),
+    )
+
+    @F.udf("string")
+    def slow_tag(_x):
+        time.sleep(0.1)
+        return "now"
+
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.sql("SET TIME ZONE 'Asia/Tokyo'").collect()
+        ns_rows = (
+            spark.read.format("arrow")
+            .load(str(ns_src))
+            .repartition(2, "id")
+            .selectExpr(
+                "id",
+                "unix_micros(CAST(ts_ns AS TIMESTAMP)) AS ltz_us",
+                "CAST(CAST(ts_ns AS TIMESTAMP_NTZ) AS STRING) AS ntz_s",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert [(r.id, r.ltz_us, r.ntz_s) for r in ns_rows] == [
+            (0, 0, "1970-01-01 09:00:00"),
+            (1, 1, "1970-01-01 09:00:00.000001"),
+            (2, 1_705_276_800_123_456, "2024-01-15 09:00:00.123456"),
+            (3, -1, "1970-01-01 08:59:59.999999"),
+        ]
+
+        # 2. Query-start clock unity across a 100ms Python UDF sleep on cluster workers (Bug B7):
+        # constant-folded current_timestamp()/current_time(9) and worker-evaluated CAST(tag AS TIMESTAMP)
+        # must share the exact same query-start timestamp (0 drift within query, distinct across queries).
+        q_df = (
+            spark.range(0, 2, 1, 2)
+            .repartition(2, "id")
+            .select(
+                F.expr("current_timestamp()").alias("folded_ts"),
+                slow_tag("id").alias("tag_now"),
+                F.expr("CAST(current_time(9) AS STRING)").alias("t9_a"),
+                F.expr("CAST(localtime(9) AS STRING)").alias("t9_b"),
+            )
+            .selectExpr(
+                "folded_ts = CAST(tag_now AS TIMESTAMP) AS same_instant",
+                "t9_a = t9_b AS same_ns_time",
+                "unix_micros(folded_ts) AS q_us",
+            )
+        )
+        first_run = q_df.collect()
+        assert len(first_run) == 2
+        assert all(r.same_instant and r.same_ns_time for r in first_run)
+        assert first_run[0].q_us == first_run[1].q_us
+
+        time.sleep(0.05)
+        second_run = q_df.collect()
+        assert all(r.same_instant and r.same_ns_time for r in second_run)
+        assert second_run[0].q_us > first_run[0].q_us

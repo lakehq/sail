@@ -40,6 +40,7 @@ use sail_function::scalar::datetime::timestamp::numeric::{EpochConvert, EpochCon
 use sail_function::scalar::datetime::timestamp_add_interval::{
     DateAddInterval, MonthsBetween, TimestampAddInterval, TimestampDiff,
 };
+use sail_function::scalar::datetime::timestamp_cast::SparkCast;
 use sail_function::scalar::datetime::timestamp_now::SparkClock;
 use sail_function::scalar::datetime::unix_timestamp::UnixTimestamp;
 use sail_function::scalar::datetime::window_buckets::WindowBuckets;
@@ -598,6 +599,30 @@ pub(super) fn date_format(
     .call(vec![value, format]))
 }
 
+/// Returns `Some(fmt_nullable)` when the first argument to a 2-argument formatted temporal parser
+/// (`to_date`, `to_timestamp*`, `unix_timestamp`, `to_unix_timestamp`) is already a typed `DATE`
+/// or `TIMESTAMP` or `NULL`, so the unused `format` expression can be pruned without evaluating it
+/// (preserving Spark's `NullIntolerant` schema nullability).
+fn ignored_format_nullability(
+    arg1: &Expr,
+    format: &Expr,
+    schema: &datafusion_common::DFSchemaRef,
+) -> PlanResult<Option<bool>> {
+    let (_, field1) = arg1.to_field(schema)?;
+    let is_ignored = matches!(
+        unwrap_dictionary_and_ree(field1.data_type()),
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
+    ) || matches!(arg1, Expr::Literal(sv, _) if sv.is_null());
+    if !is_ignored {
+        return Ok(None);
+    }
+    let (_, fmt_field) = format.to_field(schema)?;
+    let fmt_nullable = fmt_field.is_nullable()
+        || unwrap_dictionary_and_ree(fmt_field.data_type()).is_null()
+        || unpacked_values_nullable(fmt_field.data_type());
+    Ok(Some(fmt_nullable))
+}
+
 fn date_with_try(input: ScalarFunctionInput, is_try: bool) -> PlanResult<Expr> {
     let fn_name = if is_try { "try_to_date" } else { "to_date" };
     let ctx = &input.function_context;
@@ -627,23 +652,39 @@ fn date_with_try(input: ScalarFunctionInput, is_try: bool) -> PlanResult<Expr> {
     match input.arguments.len() {
         1 => {
             let arg1 = coerce_arg1(input.arguments.one()?)?;
-            Ok(if is_try {
-                try_cast(arg1, DataType::Date32)
+            if is_try {
+                // Spark `TryToDate` -> `ParseToDate(left, None, ansiEnabled = false)` ->
+                // `Cast(left, DateType, tz, EvalMode.LEGACY)`.
+                let (_, field1) = arg1.to_field(ctx.schema)?;
+                let target_field = Arc::new(Field::new(fn_name, DataType::Date32, true));
+                Ok(ScalarUDF::from(SparkCast::for_cast(
+                    field1.as_ref(),
+                    target_field,
+                    Some(&arg1),
+                    Some(tz),
+                    false,
+                    false,
+                ))
+                .call(vec![arg1]))
             } else {
-                cast(arg1, DataType::Date32)
-            })
+                Ok(cast(arg1, DataType::Date32))
+            }
         }
         2 => {
             let (arg1, format) = input.arguments.two()?;
+            let arg1 = coerce_arg1(arg1)?;
+            let format = coerce_datetime_format(fn_name, format, ctx, true)?;
+            let format = match ignored_format_nullability(&arg1, &format, ctx.schema)? {
+                Some(true) => lit(ScalarValue::Utf8(None)),
+                Some(false) => lit(""),
+                None => format,
+            };
             let udf = ScalarUDF::from(Date::from_parts(
                 is_try,
                 Some(Arc::clone(&tz)),
                 ctx.plan_config.ansi_mode,
             ));
-            Ok(udf.call(vec![
-                coerce_arg1(arg1)?,
-                coerce_datetime_format(fn_name, format, ctx, true)?,
-            ]))
+            Ok(udf.call(vec![arg1, format]))
         }
         _ => Err(PlanError::invalid(format!(
             "{fn_name} requires 1 or 2 arguments"
@@ -693,22 +734,38 @@ fn timestamp_with_try(
             let arg1 = coerce_arg1(input.arguments.one()?)?;
             let target_dt =
                 DataType::Timestamp(TimeUnit::Microsecond, is_ltz.then(|| Arc::from("UTC")));
-            Ok(if is_try {
-                try_cast(arg1, target_dt)
+            if is_try {
+                // Spark `TryToTimestamp` -> `ParseToTimestamp(left, None, target, failOnError = false)`
+                // -> `Cast(left, target, tz, EvalMode.LEGACY)`.
+                let (_, field1) = arg1.to_field(ctx.schema)?;
+                let target_field = Arc::new(Field::new(fn_name, target_dt, true));
+                Ok(ScalarUDF::from(SparkCast::for_cast(
+                    field1.as_ref(),
+                    target_field,
+                    Some(&arg1),
+                    Some(tz),
+                    false,
+                    false,
+                ))
+                .call(vec![arg1]))
             } else {
-                cast(arg1, target_dt)
-            })
+                Ok(cast(arg1, target_dt))
+            }
         }
         2 => {
             let (arg1, format) = input.arguments.two()?;
+            let arg1 = coerce_arg1(arg1)?;
+            let format = coerce_datetime_format(fn_name, format, ctx, true)?;
+            let format = match ignored_format_nullability(&arg1, &format, ctx.schema)? {
+                Some(true) => lit(ScalarValue::Utf8(None)),
+                Some(false) => lit(""),
+                None => format,
+            };
             let udf = ScalarUDF::from(
                 Timestamp::try_new(Some(Arc::clone(&tz)), ctx.plan_config.ansi_mode, is_try)?
                     .with_is_ltz(is_ltz),
             );
-            Ok(udf.call(vec![
-                coerce_arg1(arg1)?,
-                coerce_datetime_format(fn_name, format, ctx, true)?,
-            ]))
+            Ok(udf.call(vec![arg1, format]))
         }
         _ => Err(PlanError::invalid(format!(
             "{fn_name} requires 1 or 2 arguments"
@@ -789,7 +846,12 @@ fn unix_timestamp_with_name(input: ScalarFunctionInput, fn_name: &str) -> PlanRe
             let (expr, format) = input.arguments.two()?;
             let arg1 = coerce_arg1(expr)?;
             let format = coerce_datetime_format(fn_name, format, ctx, false)?;
-            Ok(ScalarUDF::from(UnixTimestamp::new(tz, ansi_mode)).call(vec![arg1, format]))
+            let args = match ignored_format_nullability(&arg1, &format, ctx.schema)? {
+                Some(true) => vec![arg1, lit(ScalarValue::Utf8(None))],
+                Some(false) => vec![arg1],
+                None => vec![arg1, format],
+            };
+            Ok(ScalarUDF::from(UnixTimestamp::new(tz, ansi_mode)).call(args))
         }
         _ => Err(PlanError::invalid(format!(
             "{fn_name} requires 0, 1, or 2 arguments"
@@ -1079,15 +1141,35 @@ fn date_part_argument(
 }
 
 fn session_date_part(input: ScalarFunctionInput, fn_name: &str, part: &str) -> PlanResult<Expr> {
+    if input.arguments.len() != 1 {
+        return Err(PlanError::invalid(format!(
+            "{fn_name} requires 1 argument, got {}",
+            input.arguments.len()
+        )));
+    }
     let value = input.arguments.one()?;
     let ctx = &input.function_context;
     let dt = value.get_type(ctx.schema)?;
-    if matches!(
-        unwrap_dictionary_and_ree(&dt),
-        DataType::Interval(_) | DataType::Duration(_)
-    ) {
+    let raw_dt = unwrap_dictionary_and_ree(&dt);
+    if matches!(raw_dt, DataType::Interval(_) | DataType::Duration(_)) {
         return Err(PlanError::AnalysisError(format!(
             "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `{fn_name}` does not accept interval type {dt}"
+        )));
+    }
+    if !matches!(
+        raw_dt,
+        DataType::Null
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+    ) {
+        return Err(PlanError::AnalysisError(format!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `{fn_name}` requires DATE, TIMESTAMP, TIME, or STRING input, got {dt}"
         )));
     }
     let value = date_part_argument(value, Some(part), ctx)?;
@@ -1159,11 +1241,16 @@ fn date_trunc(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let tz = Arc::clone(&ctx.plan_config.session_timezone);
     let part = coerce_datetime_format("date_trunc", part, ctx, false)?;
     let ts_dt = timestamp.get_type(ctx.schema)?;
-    let preserve_unit = !matches!(
-        unwrap_dictionary_and_ree(&ts_dt),
-        DataType::Timestamp(TimeUnit::Nanosecond, _)
-    );
-    let timestamp = coerce_timestamp_ltz(timestamp, ctx, "date_trunc", preserve_unit, true, false)?;
+    let timestamp = match unwrap_dictionary_and_ree(&ts_dt) {
+        // Spark `TruncTimestamp`: `AnyTimestampNanoType` keeps NTZ wall-clock semantics
+        // (downscaled to microsecond NTZ by `DateTrunc`), whereas microsecond `TIMESTAMP_NTZ`
+        // coerces to session-zone `TIMESTAMP` (LTZ).
+        DataType::Timestamp(TimeUnit::Nanosecond, None) => timestamp,
+        DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => {
+            coerce_timestamp_ltz(timestamp, ctx, "date_trunc", false, true, false)?
+        }
+        _ => coerce_timestamp_ltz(timestamp, ctx, "date_trunc", true, true, false)?,
+    };
     Ok(ScalarUDF::from(DateTrunc::new().with_timezone(Some(tz))).call(vec![part, timestamp]))
 }
 

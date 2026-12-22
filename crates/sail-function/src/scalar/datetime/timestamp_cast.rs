@@ -79,7 +79,7 @@ use crate::scalar::datetime::utils::common::{
     scalar_str_ref, time_tick_i64, with_time_array, with_timestamp_array, with_timestamp_unit,
     wrap_columnar_output,
 };
-use crate::scalar::variant::cast_to_variant::CastToVariant;
+use crate::scalar::variant::cast_to_variant::{CastToVariant, align_variant_storage_array};
 use crate::scalar::variant::variant_get::VariantGet;
 
 // ---------------------------------------------------------------------------
@@ -356,16 +356,39 @@ fn is_provably_total_legacy_cast(src: &Field, dst: &Field) -> bool {
         (
             DataType::Date32,
             DataType::Date64
+            | DataType::Int32
+            | DataType::Int64
             | DataType::Timestamp(
                 TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond,
                 _,
             ),
+        )
+        | (
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16,
+            DataType::Date32,
         ) => true,
-        (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2))
-            if tz1.is_some() == tz2.is_some() && unit_rank(*u1) >= unit_rank(*u2) =>
+        (DataType::Timestamp(u1, _), DataType::Timestamp(u2, _))
+            if unit_rank(*u1) >= unit_rank(*u2) =>
         {
             true
         }
+        (
+            DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Decimal32(..)
+            | DataType::Decimal64(..)
+            | DataType::Decimal128(..)
+            | DataType::Decimal256(..),
+            DataType::Timestamp(_, Some(_)),
+        )
+        | (DataType::Timestamp(_, Some(_)), DataType::Boolean) => true,
         (
             DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _),
             DataType::Date32,
@@ -398,6 +421,131 @@ fn is_provably_total_legacy_cast(src: &Field, dst: &Field) -> bool {
             })
         }
         _ => is_lossless_primitive_widening(s, d),
+    }
+}
+
+/// Matches Apache Spark `Cast.forceNullable(from, to)` (`Cast.scala:548-575`): returns `true`
+/// when casting non-nullable `src_field` to `dst_field` declares `nullable = true` in Spark's
+/// output schema even under `ansi_mode = true` (when `!is_try`).
+///
+/// Used only in [`SparkCast::return_field_from_args`] — never in [`SparkCast::is_strict`], which
+/// is governed strictly by [`cast_can_produce_null`].
+pub fn cast_forces_nullable_spark(src_field: &Field, dst_field: &Field) -> bool {
+    let src_leaf = unwrap_encoded_field(src_field);
+    let dst_leaf = unwrap_encoded_field(dst_field);
+    let (s, d) = (src_leaf.data_type(), dst_leaf.data_type());
+    if s.is_null() {
+        return false;
+    }
+    let src_variant = is_variant_storage_field(&src_leaf) || is_marked_variant_storage_type(s);
+    let dst_variant = is_variant_storage_field(&dst_leaf) || is_marked_variant_storage_type(d);
+    if src_variant && dst_variant {
+        return false;
+    }
+    if src_variant {
+        return true;
+    }
+    if s == d && !dst_variant {
+        return false;
+    }
+    if s.is_string() {
+        return !d.is_string()
+            && !matches!(
+                d,
+                DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::BinaryView
+                    | DataType::FixedSizeBinary(_)
+            );
+    }
+    if d.is_string() {
+        return false;
+    }
+    match (s, d) {
+        (DataType::Timestamp(_, _), DataType::Int8 | DataType::Int16 | DataType::Int32) => true,
+        (DataType::Time32(_) | DataType::Time64(_), DataType::Int8 | DataType::Int16) => true,
+        (DataType::Float16 | DataType::Float32 | DataType::Float64, DataType::Timestamp(_, _)) => {
+            true
+        }
+        (DataType::Timestamp(_, Some(_)), DataType::Date32 | DataType::Date64)
+        | (DataType::Timestamp(TimeUnit::Nanosecond, None), DataType::Date32 | DataType::Date64)
+        | (
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16,
+            DataType::Date32,
+        ) => false,
+        (_, DataType::Date32 | DataType::Date64) => true,
+        (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(_)))
+        | (DataType::Date32 | DataType::Date64, DataType::Timestamp(TimeUnit::Nanosecond, None))
+        | (DataType::Date32, DataType::Int32 | DataType::Int64) => false,
+        (DataType::Date32 | DataType::Date64, _) => true,
+        (_, DataType::Interval(IntervalUnit::MonthDayNano)) => true,
+        (_, d)
+            if decimal_params(d)
+                .is_some_and(|(p, sc)| !can_null_safe_cast_to_decimal(s, p, sc)) =>
+        {
+            true
+        }
+        (
+            DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal32(..)
+            | DataType::Decimal64(..)
+            | DataType::Decimal128(..)
+            | DataType::Decimal256(..),
+            d,
+        ) if d.is_integer() => true,
+        _ => false,
+    }
+}
+
+/// Matches Apache Spark `Cast.nullable` for `EvalMode.TRY` (`Cast.scala:774-784`) combined with
+/// Sail's overflow-safety invariant: returns `true` only when `TRY_CAST(src -> dst)` is an
+/// infallible Spark upcast that can never produce `NULL` for a non-null input value.
+fn try_cast_is_infallible_upcast(
+    src_field: &Field,
+    dst_field: &Field,
+    parsed_tz: Option<SparkTimeZone>,
+) -> bool {
+    let src_leaf = unwrap_encoded_field(src_field);
+    let dst_leaf = unwrap_encoded_field(dst_field);
+    let (s, d) = (src_leaf.data_type(), dst_leaf.data_type());
+    if s.is_null() || d.is_null() {
+        return false;
+    }
+    if is_variant_storage_field(&src_leaf)
+        || is_marked_variant_storage_type(s)
+        || is_variant_storage_field(&dst_leaf)
+        || is_marked_variant_storage_type(d)
+        || is_uuid_field(&dst_leaf)
+    {
+        return false;
+    }
+    match (s, d) {
+        (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
+            s == d && field_time_precision(&src_leaf) == field_time_precision(&dst_leaf)
+        }
+        (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
+            u1 == u2
+                && (tz1.is_some() == tz2.is_some()
+                    || parsed_tz.is_some_and(|tz| tz.is_fixed_zero_offset()))
+        }
+        _ if s == d => {
+            !needs_time_precision_truncation(&src_leaf, &dst_leaf)
+                && !needs_interval_field_truncation(&src_leaf, &dst_leaf)
+                && !matches!(
+                    s,
+                    DataType::Struct(_)
+                        | DataType::List(_)
+                        | DataType::LargeList(_)
+                        | DataType::FixedSizeList(_, _)
+                        | DataType::ListView(_)
+                        | DataType::LargeListView(_)
+                        | DataType::Map(_, _)
+                        | DataType::Union(_, _)
+                )
+        }
+        _ => false,
     }
 }
 
@@ -763,7 +911,18 @@ impl SparkCast {
         is_try: bool,
     ) -> Self {
         let uses_query_start = cast_uses_query_start(source_field, target_field.as_ref(), arg_expr);
-        let strict = !cast_can_produce_null(source_field, target_field.as_ref(), ansi_mode, is_try)
+        let parsed_tz = timezone
+            .as_deref()
+            .and_then(|s| SparkTimeZone::parse(s).ok());
+        let produces_null =
+            cast_can_produce_null(source_field, target_field.as_ref(), ansi_mode, is_try)
+                && !(is_try
+                    && try_cast_is_infallible_upcast(
+                        source_field,
+                        target_field.as_ref(),
+                        parsed_tz,
+                    ));
+        let strict = !produces_null
             && !source_field.data_type().is_null()
             && !logical_values_nullable(source_field.data_type());
         Self::new(
@@ -842,9 +1001,18 @@ impl ScalarUDFImpl for SparkCast {
                 args.arg_fields.len(),
             ));
         };
+        let try_infallible = self.is_try
+            && try_cast_is_infallible_upcast(source, &self.target_field, self.parsed_tz);
         let nullable = source.is_nullable()
             || logical_values_nullable(source.data_type())
-            || cast_can_produce_null(source, &self.target_field, self.ansi_mode, self.is_try);
+            || (!try_infallible
+                && (cast_forces_nullable_spark(source, &self.target_field)
+                    || cast_can_produce_null(
+                        source,
+                        &self.target_field,
+                        self.ansi_mode,
+                        self.is_try,
+                    )));
         Ok(Arc::new(
             self.target_field
                 .as_ref()
@@ -1501,8 +1669,25 @@ impl SparkCastContext {
     }
 
     fn invoke(&self, udf: impl ScalarUDFImpl + 'static, array: &ArrayRef) -> Result<ArrayRef> {
+        let arg_field = Field::new("arg", array.data_type().clone(), true);
+        self.invoke_with_field(udf, array, &arg_field)
+    }
+
+    fn invoke_with_field(
+        &self,
+        udf: impl ScalarUDFImpl + 'static,
+        array: &ArrayRef,
+        source_field: &Field,
+    ) -> Result<ArrayRef> {
         let udf = ScalarUDF::from(udf);
-        let arg_field = Arc::new(Field::new("arg", array.data_type().clone(), true));
+        let arg_field = if source_field.data_type() == array.data_type() {
+            Arc::new(source_field.clone())
+        } else {
+            Arc::new(
+                Field::new("arg", array.data_type().clone(), true)
+                    .with_metadata(source_field.metadata().clone()),
+            )
+        };
         let ret_field = udf.return_field_from_args(ReturnFieldArgs {
             arg_fields: std::slice::from_ref(&arg_field),
             scalar_arguments: &[None],
@@ -1801,11 +1986,25 @@ fn spark_cast_leaf_dispatch(
     ) {
         return Ok(None);
     }
-    if is_variant_storage_field(target_field) {
-        return Ok(Some(ctx.invoke(
-            CastToVariant::new(),
-            &mask_inactive_with_nullif(array, active)?,
-        )?));
+    if is_variant_storage_field(target_field) || is_marked_variant_storage_type(tgt_dt) {
+        let masked = mask_inactive_with_nullif(array, active)?;
+        if is_variant_storage_field(source_field) || is_marked_variant_storage_type(src_dt) {
+            if masked.data_type() == tgt_dt {
+                return Ok(Some(masked));
+            }
+            return Ok(Some(Arc::new(align_variant_storage_array(
+                masked.as_ref(),
+                tgt_dt,
+            )?)));
+        }
+        let converted = ctx.invoke_with_field(CastToVariant::new(), &masked, source_field)?;
+        if converted.data_type() == tgt_dt {
+            return Ok(Some(converted));
+        }
+        return Ok(Some(Arc::new(align_variant_storage_array(
+            converted.as_ref(),
+            tgt_dt,
+        )?)));
     }
     if is_variant_storage_field(source_field) || is_marked_variant_storage_type(src_dt) {
         return Ok(Some(convert_variant_leaf(
@@ -2102,9 +2301,10 @@ fn format_via_array_formatter<S: StringOutputSink>(
         .with_timezone(Some(timezone))
         .with_field(Some(source_field));
     let formatter = ArrayFormatter::try_new(array.as_ref(), &options)?;
+    let nulls = array.logical_nulls();
     let mut buf = String::with_capacity(32);
     for i in 0..array.len() {
-        if array.is_null(i) {
+        if nulls.as_ref().is_some_and(|n| n.is_null(i)) {
             sink.append_null();
         } else {
             buf.clear();
@@ -2684,11 +2884,11 @@ fn convert_leaf(
 
     match tgt_dt {
         DataType::Date32 => match src_dt {
-            DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::UInt8
-            | DataType::UInt16 => Ok(cast_with_options(array.as_ref(), &DataType::Date32, &opts)?),
+            DataType::Int32 => Ok(cast_with_options(array.as_ref(), &DataType::Date32, &opts)?),
+            DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16 => {
+                let days = cast_with_options(array.as_ref(), &DataType::Int32, &opts)?;
+                Ok(cast_with_options(days.as_ref(), &DataType::Date32, &opts)?)
+            }
             DataType::Date32 => Ok(Arc::clone(array)),
             DataType::Date64 => {
                 let d64 = array

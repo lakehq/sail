@@ -36,8 +36,9 @@ pub(crate) async fn handle_sql_config(
     };
     match &command.node {
         spec::CommandNode::SetVariable { variable, .. }
-            if native_config_key(variable)
-                .is_some_and(|key| !key.starts_with(DATAFUSION_TIME_ZONE_KEY)) =>
+            if native_config_key(variable).is_some_and(|key| {
+                key != DATAFUSION_TIME_ZONE_KEY && key != DATAFUSION_ENABLE_ANSI_MODE_KEY
+            }) =>
         {
             let spark = ctx.extension::<SparkSession>()?;
             execute_native_config(ctx, command.node.clone()).await?;
@@ -47,12 +48,16 @@ pub(crate) async fn handle_sql_config(
             Ok(Some(RecordBatch::new_empty(Arc::new(Schema::empty()))))
         }
         spec::CommandNode::SetVariable { variable, value } => {
-            // `datafusion.execution.time_zone` sets the session time zone, so that the DataFusion
-            // time zone cannot differ from it. Spark stores it as an unrelated key.
+            // `datafusion.execution.time_zone` and `datafusion.execution.enable_ansi_mode`
+            // alias the corresponding Spark session settings so that the DataFusion options
+            // and `PlanConfig` cannot disagree. Spark stores them as unrelated keys.
             let (key, value) = if variable == DATAFUSION_TIME_ZONE_KEY {
                 // A DataFusion setting decodes a quoted SQL literal.
                 let value = parse_native_config_value(value).unwrap_or_else(|_| value.clone());
                 (SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE, value)
+            } else if variable == DATAFUSION_ENABLE_ANSI_MODE_KEY {
+                let value = parse_native_config_value(value).unwrap_or_else(|_| value.clone());
+                (SparkConfigKey::SPARK_SQL_ANSI_ENABLED, value)
             } else {
                 (variable.as_str(), value.clone())
             };
@@ -77,11 +82,14 @@ pub(crate) async fn handle_sql_config(
         }
         spec::CommandNode::ResetVariable { variable } => {
             let spark = ctx.extension::<SparkSession>()?;
-            // `datafusion.execution.time_zone` resets the session time zone. Spark unsets only the
-            // key.
+            // `datafusion.execution.time_zone` and `datafusion.execution.enable_ansi_mode`
+            // reset the corresponding Spark session settings. Spark unsets only the key.
             let variable = match variable.as_deref() {
                 Some(DATAFUSION_TIME_ZONE_KEY) => {
                     Some(SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE.to_string())
+                }
+                Some(DATAFUSION_ENABLE_ANSI_MODE_KEY) => {
+                    Some(SparkConfigKey::SPARK_SQL_ANSI_ENABLED.to_string())
                 }
                 _ => variable.clone(),
             };
@@ -174,8 +182,6 @@ async fn reset_native_config(
 ) -> SparkResult<()> {
     if key == DATAFUSION_PARQUET_BINARY_AS_STRING_KEY {
         sync_parquet_binary_as_string(ctx, spark)?;
-    } else if key == DATAFUSION_ENABLE_ANSI_MODE_KEY {
-        sync_session_timezone_and_ansi(ctx, spark)?;
     } else if !restore_initial_native_option(ctx, key)? {
         execute_native_config(
             ctx,

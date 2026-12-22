@@ -68,3 +68,18 @@ Feature: trunc with an argument coming from a column
         root
          |-- result: date (nullable = true)
         """
+
+  Rule: Sub-minimum units and wide proleptic dates
+
+    Scenario: trunc returns NULL on sub-minimum unit and handles wide dates with last_day and next_day
+      When query
+        """
+        SELECT
+          trunc(DATE '2024-05-19', 'HOUR') AS tr_sub_min,
+          trunc(DATE '+400000-02-20', 'MM') AS tr_wide_mm,
+          last_day(DATE '+400000-02-10') AS ld_wide_leap,
+          next_day(DATE '+400000-02-10', 'Fri') AS nd_wide
+        """
+      Then query result
+        | tr_sub_min | tr_wide_mm    | ld_wide_leap  | nd_wide       |
+        | NULL       | +400000-02-01 | +400000-02-29 | +400000-02-11 |

@@ -21,14 +21,18 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{DFSchema, Result, ScalarValue};
-use datafusion_expr::expr::{BinaryExpr, Cast, ScalarFunction, TryCast};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion_common::{DFSchema, Result, ScalarValue, internal_err};
+use datafusion_expr::expr::{BinaryExpr, Case, Cast, ScalarFunction, TryCast};
 use datafusion_expr::expr_rewriter::NamePreserver;
-use datafusion_expr::logical_plan::Extension;
+use datafusion_expr::logical_plan::{Distinct, Extension};
 use datafusion_expr::preimage::PreimageResult;
+use datafusion_expr::utils::split_conjunction_owned;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF, and, lit};
 use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common_datafusion::data_type::{
+    data_type_contains_map, is_fallible_udf_name, is_infallible_arrow_cast, is_safe_divisor_scalar,
+};
 use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::session::time_zone::{SparkSessionTimeZone, session_ansi_mode};
 use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_field};
@@ -191,6 +195,19 @@ pub fn needs_spark_cast(src_field: &Field, dst_field: &Field, is_try: bool) -> b
                 DataType::Timestamp(u1, Some(_)),
                 DataType::Timestamp(u2, Some(_)),
             ) if u1 == u2
+        )
+    {
+        return false;
+    }
+
+    // Lossless native-Arrow integer <-> Date32 reinterpretations have identical semantics to
+    // Spark (pure days-since-epoch, zero timezone, zero overflow), and keeping them as native
+    // `Expr::Cast` preserves DataFusion's `AggregateStatistics` and `cast_preimage` pruning.
+    if !is_try
+        && matches!(
+            (src_dt, dst_dt),
+            (DataType::Int32, DataType::Date32)
+                | (DataType::Date32, DataType::Int32 | DataType::Int64)
         )
     {
         return false;
@@ -489,6 +506,7 @@ fn lower_casts_in_plan(
 ) -> Result<Transformed<LogicalPlan>> {
     let mut tz_cache: Option<(Arc<str>, SparkTimeZone)> = None;
     let ansi_mode = session_ansi_mode(config);
+    let mut schema_changed = false;
 
     plan.transform_up_with_subqueries(|node| {
         if let LogicalPlan::Extension(ref ext) = node
@@ -533,6 +551,7 @@ fn lower_casts_in_plan(
                 }
             }
             if widened {
+                schema_changed = true;
                 union.schema = Arc::new(DFSchema::new_with_metadata(
                     updated_fields,
                     union.schema.metadata().clone(),
@@ -564,6 +583,7 @@ fn lower_casts_in_plan(
                 return Ok(Transformed::no(LogicalPlan::Values(values)));
             }
             let mut updated_fields = Vec::with_capacity(values.schema.fields().len());
+            let mut widened = false;
             for (col_idx, (qualifier, field)) in values.schema.iter().enumerate() {
                 let mut col_nullable = field.is_nullable();
                 if !col_nullable {
@@ -577,11 +597,15 @@ fn lower_casts_in_plan(
                     }
                 }
                 let updated = if col_nullable != field.is_nullable() {
+                    widened = true;
                     Arc::new(field.as_ref().clone().with_nullable(col_nullable))
                 } else {
                     Arc::clone(field)
                 };
                 updated_fields.push((qualifier.cloned(), updated));
+            }
+            if widened {
+                schema_changed = true;
             }
             values.schema = Arc::new(DFSchema::new_with_metadata(
                 updated_fields,
@@ -590,6 +614,7 @@ fn lower_casts_in_plan(
             return Ok(Transformed::yes(LogicalPlan::Values(values)));
         }
 
+        let old_schema = Arc::clone(node.schema());
         let schema = plan_expr_schema(&node)?;
         let names = NamePreserver::new(&node);
         let mut lower_expr = |expr: Expr| -> Result<Transformed<Expr>> {
@@ -605,9 +630,35 @@ fn lower_casts_in_plan(
             }
         })?;
         if transformed.transformed {
-            transformed.map_data(LogicalPlan::recompute_schema)
+            let recomputed = transformed.map_data(LogicalPlan::recompute_schema)?;
+            if recomputed.data.schema() != &old_schema {
+                schema_changed = true;
+            }
+            Ok(recomputed)
         } else {
-            Ok(transformed)
+            let needs_schema_sync = match &transformed.data {
+                LogicalPlan::SubqueryAlias(subquery_alias) => {
+                    subquery_alias.schema.inner() != subquery_alias.input.schema().inner()
+                }
+                LogicalPlan::Projection(_)
+                | LogicalPlan::Aggregate(_)
+                | LogicalPlan::Window(_)
+                | LogicalPlan::Join(_)
+                | LogicalPlan::AsOfJoin(_)
+                | LogicalPlan::Distinct(Distinct::On(_))
+                | LogicalPlan::RecursiveQuery(_) => schema_changed,
+                _ => false,
+            };
+            if needs_schema_sync {
+                let recomputed = transformed.data.recompute_schema()?;
+                let changed = recomputed.schema() != &old_schema;
+                if changed {
+                    schema_changed = true;
+                }
+                Ok(Transformed::new_transformed(recomputed, changed))
+            } else {
+                Ok(transformed)
+            }
         }
     })
 }
@@ -615,160 +666,6 @@ fn lower_casts_in_plan(
 // ---------------------------------------------------------------------------
 // Shared fallibility predicate for `EliminateCrossJoin` and `PushDownFilter`
 // ---------------------------------------------------------------------------
-
-fn data_type_contains_map(dt: &DataType) -> bool {
-    match dt {
-        DataType::Map(_, _) => true,
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::ListView(f)
-        | DataType::LargeListView(f)
-        | DataType::RunEndEncoded(_, f) => data_type_contains_map(f.data_type()),
-        DataType::Dictionary(_, v) => data_type_contains_map(v),
-        DataType::Struct(fields) => fields.iter().any(|f| data_type_contains_map(f.data_type())),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, f)| data_type_contains_map(f.data_type())),
-        _ => false,
-    }
-}
-
-fn is_infallible_arrow_cast(src: &DataType, dst: &DataType) -> bool {
-    if src == dst {
-        return true;
-    }
-    let digits = |dt: &DataType| match dt {
-        DataType::Int8 => Some(3_i16),
-        DataType::Int16 => Some(5),
-        DataType::Int32 => Some(10),
-        DataType::Int64 => Some(19),
-        _ => None,
-    };
-    let width = |p: u8, s: i8| i16::from(p) - i16::from(s);
-    match (src, dst) {
-        (DataType::Null, _) => true,
-        (
-            DataType::Int8,
-            DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::Float32
-            | DataType::Float64,
-        )
-        | (
-            DataType::Int16,
-            DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64,
-        )
-        | (DataType::Int32, DataType::Int64 | DataType::Float32 | DataType::Float64)
-        | (DataType::Int64, DataType::Float32 | DataType::Float64)
-        | (
-            DataType::UInt8,
-            DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::Float32
-            | DataType::Float64,
-        )
-        | (
-            DataType::UInt16,
-            DataType::UInt32
-            | DataType::UInt64
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::Float32
-            | DataType::Float64,
-        )
-        | (
-            DataType::UInt32,
-            DataType::UInt64 | DataType::Int64 | DataType::Float32 | DataType::Float64,
-        )
-        | (DataType::UInt64, DataType::Float32 | DataType::Float64)
-        | (DataType::Float16, DataType::Float32 | DataType::Float64)
-        | (DataType::Float32, DataType::Float64)
-        | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
-        | (DataType::LargeUtf8 | DataType::Utf8View, DataType::Utf8View | DataType::LargeUtf8)
-        | (DataType::Binary, DataType::LargeBinary | DataType::BinaryView)
-        | (
-            DataType::LargeBinary | DataType::BinaryView,
-            DataType::BinaryView | DataType::LargeBinary,
-        ) => true,
-        (
-            DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float16
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Decimal32(_, _)
-            | DataType::Decimal64(_, _)
-            | DataType::Decimal128(_, _)
-            | DataType::Decimal256(_, _),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-        ) => true,
-        (
-            DataType::Decimal32(p1, s1)
-            | DataType::Decimal64(p1, s1)
-            | DataType::Decimal128(p1, s1)
-            | DataType::Decimal256(p1, s1),
-            DataType::Decimal32(p2, s2)
-            | DataType::Decimal64(p2, s2)
-            | DataType::Decimal128(p2, s2)
-            | DataType::Decimal256(p2, s2),
-        ) => s2 >= s1 && width(*p2, *s2) >= width(*p1, *s1),
-        (
-            _,
-            DataType::Decimal32(p, s)
-            | DataType::Decimal64(p, s)
-            | DataType::Decimal128(p, s)
-            | DataType::Decimal256(p, s),
-        ) => digits(src).is_some_and(|needed| *s >= 0 && width(*p, *s) >= needed),
-        _ => false,
-    }
-}
-
-fn is_fallible_udf_name(name: &str) -> bool {
-    matches!(
-        name,
-        "raise_error"
-            | "assert_true"
-            | "convert_tz"
-            | "spark_date"
-            | "to_date"
-            | "to_timestamp"
-            | "to_timestamp_ltz"
-            | "to_timestamp_ntz"
-            | "to_time"
-            | "spark_timestamp_add_interval"
-            | "spark_time_add_interval"
-            | "spark_date_add_interval"
-            | "make_timestamp"
-            | "make_timestamp_ltz"
-            | "make_timestamp_ntz"
-            | "make_date"
-            | "make_time"
-            | "date_trunc"
-            | "from_json"
-            | "from_csv"
-            | "from_xml"
-            | "variant_get"
-            | "spark_float_to_decimal"
-            | "spark_cast_string_to_int32"
-            | "spark_uuid_cast"
-            | "element_at"
-            | "spark_element_at"
-            | "spark_divide"
-    )
-}
 
 /// Returns `true` when evaluating `expr` can raise a runtime error (for example a fallible
 /// `SparkCast`, a native fallible `Expr::Cast` such as `Utf8 -> Int` or narrowing/decimal/binary
@@ -809,11 +706,339 @@ pub(crate) fn expr_can_fail(expr: &Expr, schema: Option<&DFSchema>) -> bool {
             Expr::TryCast(try_cast) => data_type_contains_map(try_cast.field.data_type()),
             Expr::BinaryExpr(BinaryExpr {
                 op: Operator::Divide | Operator::Modulo,
+                right,
                 ..
-            }) => true,
+            }) => !matches!(right.as_ref(), Expr::Literal(sv, _) if is_safe_divisor_scalar(sv)),
             _ => false,
         };
         Ok(can_fail)
     })
     .unwrap_or(true)
+}
+
+// ---------------------------------------------------------------------------
+// Strict left-to-right short-circuit lowering for fallible `AND` / `OR`
+// ---------------------------------------------------------------------------
+
+/// Lowers `AND` / `OR` expressions whose right-hand side can fail into strictly
+/// short-circuiting `CASE` expressions.
+///
+/// Upstream DataFusion's `BinaryExpr::evaluate_conjunction` / `evaluate_disjunction`
+/// only pre-filters rows before evaluating the RHS when the undecided fraction is at
+/// most `PRE_SELECTION_THRESHOLD` (20%), so batches with >20% surviving rows evaluate
+/// the RHS eagerly on all rows and can trigger spurious ANSI errors (e.g. `x = 1 AND
+/// CAST(s AS INT) = 2` on rows where `x != 1`). DataFusion's `CaseExpr` always filters
+/// rows strictly per branch, matching Spark's `And.eval` / `Or.eval` and
+/// `FilterExec::splitConjunctivePredicates` semantics.
+#[derive(Debug, Default)]
+pub struct LowerShortCircuitPredicates;
+
+impl OptimizerRule for LowerShortCircuitPredicates {
+    fn name(&self) -> &str {
+        "lower_short_circuit_predicates"
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        lower_short_circuit_predicates_in_plan(plan)
+    }
+}
+
+fn expr_has_fallible_bool_rhs(expr: &Expr, schema: Option<&DFSchema>) -> bool {
+    expr.exists(|node| {
+        Ok(matches!(
+            node,
+            Expr::BinaryExpr(BinaryExpr {
+                op: Operator::And | Operator::Or,
+                right,
+                ..
+            }) if expr_can_fail(right, schema)
+        ))
+    })
+    .unwrap_or(false)
+}
+
+fn collect_bool_chain(expr: Expr, target_op: Operator, out: &mut Vec<Expr>) {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) if op == target_op => {
+            collect_bool_chain(*left, target_op, out);
+            collect_bool_chain(*right, target_op, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn wrap_short_circuit_and(left: Expr, right: Expr, schema: &DFSchema) -> Expr {
+    if !left.nullable(schema).unwrap_or(true) {
+        Expr::Case(Case::new(
+            None,
+            vec![(Box::new(left), Box::new(right))],
+            Some(Box::new(lit(false))),
+        ))
+    } else {
+        // Exact 3-valued Kleene AND matching Spark `And.eval`:
+        //   false AND _ => false (without evaluating rhs)
+        //   true  AND r => r
+        //   null  AND r => if r == false { false } else { null }
+        // `CASE left` evaluates `left` once (safe even if volatile) and `right` at most once.
+        let null_branch = Expr::Case(Case::new(
+            Some(Box::new(right.clone())),
+            vec![(Box::new(lit(false)), Box::new(lit(false)))],
+            None,
+        ));
+        Expr::Case(Case::new(
+            Some(Box::new(left)),
+            vec![
+                (Box::new(lit(false)), Box::new(lit(false))),
+                (Box::new(lit(true)), Box::new(right)),
+            ],
+            Some(Box::new(null_branch)),
+        ))
+    }
+}
+
+fn wrap_short_circuit_or(left: Expr, right: Expr, schema: &DFSchema) -> Expr {
+    if !left.nullable(schema).unwrap_or(true) {
+        Expr::Case(Case::new(
+            None,
+            vec![(Box::new(left), Box::new(lit(true)))],
+            Some(Box::new(right)),
+        ))
+    } else {
+        // Exact 3-valued Kleene OR matching Spark `Or.eval`:
+        //   true  OR _ => true (without evaluating rhs)
+        //   false OR r => r
+        //   null  OR r => if r == true { true } else { null }
+        // `CASE left` evaluates `left` once (safe even if volatile) and `right` at most once.
+        let null_branch = Expr::Case(Case::new(
+            Some(Box::new(right.clone())),
+            vec![(Box::new(lit(true)), Box::new(lit(true)))],
+            None,
+        ));
+        Expr::Case(Case::new(
+            Some(Box::new(left)),
+            vec![
+                (Box::new(lit(true)), Box::new(lit(true))),
+                (Box::new(lit(false)), Box::new(right)),
+            ],
+            Some(Box::new(null_branch)),
+        ))
+    }
+}
+
+fn rewrite_short_circuit_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if !expr_has_fallible_bool_rhs(&expr, Some(schema)) {
+        return Ok(Transformed::no(expr));
+    }
+    match expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: op @ (Operator::And | Operator::Or),
+            right,
+        }) => {
+            let mut items = Vec::new();
+            collect_bool_chain(*left, op, &mut items);
+            collect_bool_chain(*right, op, &mut items);
+
+            let mut any_changed = false;
+            let mut rewritten = Vec::with_capacity(items.len());
+            for item in items {
+                let res = rewrite_short_circuit_expr(item, schema)?;
+                any_changed |= res.transformed;
+                rewritten.push(res.data);
+            }
+
+            let needs_short_circuit = rewritten.len() > 1
+                && rewritten
+                    .iter()
+                    .skip(1)
+                    .any(|e| expr_can_fail(e, Some(schema)))
+                && rewritten
+                    .iter()
+                    .all(|e| e.get_type(schema).ok() == Some(DataType::Boolean));
+
+            if !needs_short_circuit {
+                let Some(rebuilt) = rewritten.into_iter().reduce(|acc, next| {
+                    Expr::BinaryExpr(BinaryExpr::new(Box::new(acc), op, Box::new(next)))
+                }) else {
+                    return internal_err!("empty boolean chain");
+                };
+                return Ok(Transformed::new_transformed(rebuilt, any_changed));
+            }
+
+            let mut iter = rewritten.into_iter();
+            let Some(mut acc) = iter.next() else {
+                return internal_err!("empty boolean chain");
+            };
+            for next in iter {
+                if expr_can_fail(&next, Some(schema)) {
+                    acc = match op {
+                        Operator::And => wrap_short_circuit_and(acc, next, schema),
+                        Operator::Or => wrap_short_circuit_or(acc, next, schema),
+                        _ => Expr::BinaryExpr(BinaryExpr::new(Box::new(acc), op, Box::new(next))),
+                    };
+                } else {
+                    acc = Expr::BinaryExpr(BinaryExpr::new(Box::new(acc), op, Box::new(next)));
+                }
+            }
+            Ok(Transformed::yes(acc))
+        }
+        other => other.map_children(|child| rewrite_short_circuit_expr(child, schema)),
+    }
+}
+
+/// Rewrites a top-level filter predicate (`LogicalPlan::Filter`, `Join.filter`, or row-level
+/// commit predicate) where both `false` and `NULL` drop the row, matching Spark
+/// `FilterExec::splitConjunctivePredicates`.
+fn lower_short_circuit_filter_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if !expr_has_fallible_bool_rhs(&expr, Some(schema)) {
+        return Ok(Transformed::no(expr));
+    }
+    let conjuncts = split_conjunction_owned(expr);
+    let mut any_changed = false;
+    let mut rewritten = Vec::with_capacity(conjuncts.len());
+    for conjunct in conjuncts {
+        let res = rewrite_short_circuit_expr(conjunct, schema)?;
+        any_changed |= res.transformed;
+        rewritten.push(res.data);
+    }
+
+    let needs_barrier = rewritten.len() > 1
+        && rewritten
+            .iter()
+            .skip(1)
+            .any(|e| expr_can_fail(e, Some(schema)))
+        && rewritten
+            .iter()
+            .all(|e| e.get_type(schema).ok() == Some(DataType::Boolean));
+
+    if !needs_barrier {
+        let Some(rebuilt) = rewritten.into_iter().reduce(and) else {
+            return internal_err!("empty filter conjunction");
+        };
+        return Ok(Transformed::new_transformed(rebuilt, any_changed));
+    }
+
+    // Group into segments starting at index 0 and right before every fallible conjunct at i >= 1.
+    // Within each segment, every conjunct after the first is provably infallible so `AND` cannot
+    // fail eagerly; between segments, `CASE WHEN prefix THEN tail ELSE false END` skips `tail`
+    // whenever `prefix` is false or NULL.
+    let mut segments: Vec<Expr> = Vec::new();
+    for (idx, conjunct) in rewritten.into_iter().enumerate() {
+        if idx == 0 || expr_can_fail(&conjunct, Some(schema)) {
+            segments.push(conjunct);
+        } else if let Some(last) = segments.last_mut() {
+            let prev = std::mem::replace(last, lit(true));
+            *last = and(prev, conjunct);
+        } else {
+            segments.push(conjunct);
+        }
+    }
+
+    let Some(mut acc) = segments.pop() else {
+        return internal_err!("empty filter segments");
+    };
+    while let Some(prefix) = segments.pop() {
+        acc = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(prefix), Box::new(acc))],
+            Some(Box::new(lit(false))),
+        ));
+    }
+    Ok(Transformed::yes(acc))
+}
+
+fn lower_short_circuit_predicates_in_plan(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    plan.transform_up_with_subqueries(|node| {
+        if matches!(node, LogicalPlan::TableScan(_)) {
+            return Ok(Transformed::no(node));
+        }
+        if let LogicalPlan::Extension(ref ext) = node
+            && let Some(rlw) = ext.node.as_any().downcast_ref::<RowLevelWriteNode>()
+        {
+            let res = rlw.map_commit_predicates(|pred, pred_schema| {
+                lower_short_circuit_filter_expr(pred, pred_schema).data()
+            })?;
+            return if res.transformed {
+                Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+                    node: Arc::new(res.data),
+                })))
+            } else {
+                Ok(Transformed::no(node))
+            };
+        }
+        if let LogicalPlan::Filter(mut filter) = node {
+            let schema = Arc::clone(filter.input.schema());
+            let res = lower_short_circuit_filter_expr(filter.predicate, schema.as_ref())?;
+            filter.predicate = res.data;
+            return Ok(Transformed::new_transformed(
+                LogicalPlan::Filter(filter),
+                res.transformed,
+            ));
+        }
+        if let LogicalPlan::Join(mut join) = node {
+            let mut changed = false;
+            if let Some(pred) = join.filter.take() {
+                let res = lower_short_circuit_filter_expr(pred, join.schema.as_ref())?;
+                changed |= res.transformed;
+                join.filter = Some(res.data);
+            }
+            let left_schema = Arc::clone(join.left.schema());
+            let right_schema = Arc::clone(join.right.schema());
+            for (left_key, right_key) in &mut join.on {
+                if expr_has_fallible_bool_rhs(left_key, Some(left_schema.as_ref())) {
+                    let prev = std::mem::replace(left_key, lit(false));
+                    let res = rewrite_short_circuit_expr(prev, left_schema.as_ref())?;
+                    changed |= res.transformed;
+                    *left_key = res.data;
+                }
+                if expr_has_fallible_bool_rhs(right_key, Some(right_schema.as_ref())) {
+                    let prev = std::mem::replace(right_key, lit(false));
+                    let res = rewrite_short_circuit_expr(prev, right_schema.as_ref())?;
+                    changed |= res.transformed;
+                    *right_key = res.data;
+                }
+            }
+            return Ok(Transformed::new_transformed(
+                LogicalPlan::Join(join),
+                changed,
+            ));
+        }
+
+        let mut candidate = false;
+        node.apply_expressions(|expr| {
+            if expr_has_fallible_bool_rhs(expr, None) {
+                candidate = true;
+                Ok(TreeNodeRecursion::Stop)
+            } else {
+                Ok(TreeNodeRecursion::Continue)
+            }
+        })?;
+        if !candidate {
+            return Ok(Transformed::no(node));
+        }
+
+        let schema = plan_expr_schema(&node)?;
+        let names = NamePreserver::new(&node);
+        let mut rewrite = |expr: Expr| -> Result<Transformed<Expr>> {
+            let saved = names.save(&expr);
+            rewrite_short_circuit_expr(expr, &schema)
+                .map(|res| res.update_data(|e| saved.restore(e)))
+        };
+        let transformed = node.map_expressions(|expr| {
+            if matches!(expr, Expr::GroupingSet(_)) {
+                expr.map_children(&mut rewrite)
+            } else {
+                rewrite(expr)
+            }
+        })?;
+        if transformed.transformed {
+            transformed.map_data(LogicalPlan::recompute_schema)
+        } else {
+            Ok(transformed)
+        }
+    })
 }

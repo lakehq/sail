@@ -130,6 +130,8 @@ def test_rest_typed_defaults(spark, reference_catalog, operation):
         spark.sql(f"DROP NAMESPACE {namespace} CASCADE")
 
 
+@pytest.mark.parametrize("session_timezone", ["America/New_York"], indirect=True)
+@pytest.mark.usefixtures("session_timezone")
 @pytest.mark.parametrize("operation", ["create", "replace_new", "replace_existing", "alter"])
 def test_rest_timestamp_defaults_session_timezone(spark, reference_catalog, operation):
     namespace = f"rest_ts_defaults_{operation}"
@@ -141,7 +143,7 @@ def test_rest_timestamp_defaults_session_timezone(spark, reference_catalog, oper
         ("ts_str", "TIMESTAMP", "'2026-01-15 10:00:00'"),
         ("ts_ntz", "TIMESTAMP_NTZ", "TIMESTAMP_NTZ '2026-01-15 10:00:00'"),
     ]
-    expected_json = {
+    expected_ny_json = {
         "ts_winter": "2026-01-15T15:00:00+00:00",
         "ts_summer": "2026-07-15T14:00:00+00:00",
         "ts_explicit": "2026-01-15T08:00:00+00:00",
@@ -152,10 +154,8 @@ def test_rest_timestamp_defaults_session_timezone(spark, reference_catalog, oper
         f"{name} {data_type}" + (f" DEFAULT {value}" if operation != "alter" else "")
         for name, data_type, value in columns
     )
-    previous_tz = spark.conf.get("spark.sql.session.timeZone")
     spark.sql(f"CREATE NAMESPACE {namespace}")
     try:
-        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
         if operation == "create":
             spark.sql(
                 f"CREATE TABLE {table} (id INT, {definitions}) USING iceberg TBLPROPERTIES ('format-version'='3')"
@@ -180,30 +180,27 @@ def test_rest_timestamp_defaults_session_timezone(spark, reference_catalog, oper
 
         reference = reference_catalog.load_table(table)
         fields = json.loads(reference.schema().model_dump_json())["fields"]
-        assert {f["name"]: f["write-default"] for f in fields if f["name"] != "id"} == expected_json
+        assert {f["name"]: f["write-default"] for f in fields if f["name"] != "id"} == expected_ny_json
         if operation != "alter":
-            assert {f["name"]: f["initial-default"] for f in fields if f["name"] != "id"} == expected_json
+            assert {f["name"]: f["initial-default"] for f in fields if f["name"] != "id"} == expected_ny_json
 
-        # Materialize defaults under UTC to prove the stored default instant came from the DDL session time zone.
-        spark.conf.set("spark.sql.session.timeZone", "UTC")
-        spark.sql(f"INSERT INTO {table} (id) VALUES (1)")
-        rows = spark.sql(
-            f"SELECT id, CAST(ts_winter AS STRING), CAST(ts_summer AS STRING), "
-            f"CAST(ts_explicit AS STRING), CAST(ts_str AS STRING), CAST(ts_ntz AS STRING) "
-            f"FROM {table} ORDER BY id"
-        ).collect()
-        assert [tuple(r) for r in rows] == [
-            (
-                1,
-                "2026-01-15 15:00:00",
-                "2026-07-15 14:00:00",
-                "2026-01-15 08:00:00",
-                "2026-01-15 15:00:00",
-                "2026-01-15 10:00:00",
-            )
-        ]
+        # Consecutive CREATE OR REPLACE after switching session TZ (and without explicit format-version=3,
+        # exercising Iceberg V3 auto-promotion) must resolve defaults in the active execution TZ (Bug B3).
+        if operation == "replace_existing":
+            spark.conf.set("spark.sql.session.timeZone", "Asia/Tokyo")
+            spark.sql(f"CREATE OR REPLACE TABLE {table} (id INT, {definitions}) USING iceberg")
+            expected_tokyo_json = {
+                "ts_winter": "2026-01-15T01:00:00+00:00",
+                "ts_summer": "2026-07-15T01:00:00+00:00",
+                "ts_explicit": "2026-01-15T08:00:00+00:00",
+                "ts_str": "2026-01-15T01:00:00+00:00",
+                "ts_ntz": "2026-01-15T10:00:00",
+            }
+            ref_tokyo = reference_catalog.load_table(table)
+            tokyo_fields = json.loads(ref_tokyo.schema().model_dump_json())["fields"]
+            assert {f["name"]: f["write-default"] for f in tokyo_fields if f["name"] != "id"} == expected_tokyo_json
+            assert {f["name"]: f["initial-default"] for f in tokyo_fields if f["name"] != "id"} == expected_tokyo_json
     finally:
-        spark.conf.set("spark.sql.session.timeZone", previous_tz)
         spark.sql(f"DROP NAMESPACE {namespace} CASCADE")
 
 

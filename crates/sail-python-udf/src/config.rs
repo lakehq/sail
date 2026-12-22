@@ -2,9 +2,12 @@
 
 use std::borrow::Cow;
 
+use datafusion::arrow::datatypes::DataType;
 use pyo3::{pyclass, pymethods};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::error::CommonResult;
+
+use crate::error::{PyUdfError, PyUdfResult};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
 #[pyclass(frozen, from_py_object)]
@@ -73,11 +76,17 @@ impl PySparkUdfConfig {
     /// Converts the configuration to a list of key-value pairs,
     /// so that it can be read by `worker.py` in PySpark.
     /// Missing values are not included.
+    ///
+    /// For Spark-only time zones unrecognized by PyArrow/zoneinfo/pytz (such as
+    /// sub-minute fixed offsets or `SystemV/*DT`), sends `"UTC"` to PySpark's
+    /// `RunnerConf` so internal serializer setup does not raise raw `pytz`
+    /// errors before Sail's explicit Option 1A rejection runs for Pandas UDFs
+    /// that touch `TIMESTAMP` inputs or outputs.
     pub fn to_key_value_pairs(&self) -> Vec<(String, String)> {
         let mut out = vec![];
         out.push((
             "spark.sql.session.timeZone".to_string(),
-            self.session_timezone.clone(),
+            self.pyarrow_tz_label().unwrap_or_else(|| "UTC".to_string()),
         ));
         if let Some(value) = &self.pandas_window_bound_types {
             out.push(("pandas_window_bound_types".to_string(), value.clone()));
@@ -121,6 +130,49 @@ impl PySparkUdfConfig {
             self.binary_as_bytes.to_string(),
         ));
         out
+    }
+
+    /// Validates that `session_timezone` is supported by PyArrow/zoneinfo/pytz
+    /// whenever any UDF input or output type in `types` contains a `TIMESTAMP`
+    /// (`Timestamp(_, Some(_))`) value.
+    ///
+    /// Unrelated passthrough `TIMESTAMP` columns must not be included in `types`.
+    pub fn validate_pandas_timestamp_timezone<'a>(
+        &self,
+        types: impl IntoIterator<Item = &'a DataType>,
+    ) -> PyUdfResult<()> {
+        if self.pyarrow_tz_label().is_some() {
+            return Ok(());
+        }
+        if types.into_iter().any(data_type_has_timestamp_tz) {
+            return Err(PyUdfError::invalid(format!(
+                "session time zone '{}' is not supported for Pandas UDF TIMESTAMP values \
+                 because PyArrow/zoneinfo does not recognize it",
+                self.session_timezone
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn data_type_has_timestamp_tz(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Timestamp(_, Some(_)) => true,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_has_timestamp_tz(f.data_type())),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => data_type_has_timestamp_tz(field.data_type()),
+        DataType::Dictionary(_, value) => data_type_has_timestamp_tz(value),
+        DataType::RunEndEncoded(_, values) => data_type_has_timestamp_tz(values.data_type()),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| data_type_has_timestamp_tz(f.data_type())),
+        _ => false,
     }
 }
 

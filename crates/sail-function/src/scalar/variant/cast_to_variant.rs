@@ -6,17 +6,21 @@ use arrow::array::{
     Array, ArrayRef, AsArray, FixedSizeListArray, LargeListArray, LargeListViewArray, ListArray,
     ListViewArray, StructArray,
 };
+use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, Fields};
 use datafusion::error::Result;
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::scalar::ScalarValue;
-use datafusion_common::{exec_err, internal_err};
+use datafusion_common::{exec_datafusion_err, exec_err, internal_err};
 use parquet_variant::VariantBuilderExt;
-use parquet_variant_compute::{VariantArray, VariantArrayBuilder, VariantType, cast_to_variant};
+use parquet_variant_compute::{
+    VariantArray, VariantArrayBuilder, VariantType, cast_to_variant, unshred_variant,
+};
 use sail_common_datafusion::variant::{
-    VARIANT_VALUE_FIELD_NAME, is_variant_storage_field, variant_metadata_field,
+    VARIANT_VALUE_FIELD_NAME, is_marked_variant_storage_type, is_shredded_variant_storage_type,
+    is_variant_storage_field, variant_metadata_field,
 };
 
 use super::parse_json::convert_variant_binaryview_to_binary;
@@ -185,6 +189,62 @@ fn cast_variant_list_to_variant(field: &Field, arr: &dyn Array) -> Result<Struct
     convert_variant_binaryview_to_binary(struct_array)
 }
 
+/// Aligns an existing Variant storage `StructArray` (unshredding first if needed) to match
+/// `target_type`'s field ordering, binary storage types, child nullability, and field metadata.
+pub(crate) fn align_variant_storage_array(
+    array: &dyn Array,
+    target_type: &DataType,
+) -> Result<StructArray> {
+    let DataType::Struct(target_fields) = target_type else {
+        return exec_err!("expected STRUCT target for VARIANT storage, got {target_type}");
+    };
+    let unshredded_holder = if is_shredded_variant_storage_type(array.data_type())
+        && !is_shredded_variant_storage_type(target_type)
+    {
+        let variant = VariantArray::try_new(array)?;
+        Some(unshred_variant(&variant)?.into_inner())
+    } else {
+        None
+    };
+    let src_struct = match &unshredded_holder {
+        Some(s) => s,
+        None => array.as_struct_opt().ok_or_else(|| {
+            exec_datafusion_err!(
+                "expected StructArray for VARIANT storage, got {}",
+                array.data_type()
+            )
+        })?,
+    };
+    let mut children = Vec::with_capacity(target_fields.len());
+    let mut outer_nulls = src_struct.nulls().cloned();
+    for target_field in target_fields.iter() {
+        let src_col = src_struct
+            .column_by_name(target_field.name())
+            .ok_or_else(|| {
+                exec_datafusion_err!(
+                    "missing variant storage field '{}' in source type {}",
+                    target_field.name(),
+                    src_struct.data_type()
+                )
+            })?;
+        let col = if src_col.data_type() == target_field.data_type() {
+            Arc::clone(src_col)
+        } else {
+            arrow::compute::cast(src_col.as_ref(), target_field.data_type())?
+        };
+        if !target_field.is_nullable() && col.null_count() > 0 {
+            outer_nulls = NullBuffer::union(outer_nulls.as_ref(), col.nulls());
+        }
+        children.push(col);
+    }
+    Ok(StructArray::try_new_with_length(
+        target_fields.clone(),
+        children,
+        outer_nulls,
+        src_struct.len(),
+    )?)
+}
+
 /// Implements `CAST(expr AS VARIANT)` for Spark-compatible variant conversion.
 ///
 /// Converts any supported Arrow type to a Variant using `parquet-variant-compute`.
@@ -258,14 +318,29 @@ impl ScalarUDFImpl for CastToVariant {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [arg] = args.args.as_slice() else {
+            return exec_err!(
+                "{} requires 1 argument, got {}",
+                self.name(),
+                args.args.len()
+            );
+        };
         let input_field = args.arg_fields.first().map(Arc::as_ref);
         let input_type = input_field
             .map(|f| f.data_type().clone())
-            .unwrap_or(DataType::Null);
+            .unwrap_or_else(|| arg.data_type());
+        let is_variant_input = input_field.is_some_and(is_variant_storage_field)
+            || is_marked_variant_storage_type(&input_type);
 
-        Self::validate_input_type(&input_type)?;
+        if !is_variant_input {
+            Self::validate_input_type(&input_type)?;
+        }
 
+        let target_type = args.return_field.data_type();
         let cast_array = |arr: &dyn Array| -> Result<StructArray> {
+            if is_variant_input {
+                return align_variant_storage_array(arr, target_type);
+            }
             if let Some(field) = input_field
                 && list_contains_variant(field)
             {
@@ -276,7 +351,6 @@ impl ScalarUDFImpl for CastToVariant {
             convert_variant_binaryview_to_binary(struct_array)
         };
 
-        let arg = &args.args[0];
         match arg {
             ColumnarValue::Scalar(scalar) => {
                 if scalar.is_null() {
@@ -297,6 +371,9 @@ impl ScalarUDFImpl for CastToVariant {
                 ))))
             }
             ColumnarValue::Array(arr) => {
+                if is_variant_input && arr.data_type() == target_type {
+                    return Ok(ColumnarValue::Array(Arc::clone(arr)));
+                }
                 let struct_array = cast_array(arr.as_ref())?;
                 Ok(ColumnarValue::Array(Arc::new(struct_array) as ArrayRef))
             }
