@@ -246,6 +246,45 @@ Feature: concat function
         | NULL typed array returns NULL                       | CAST(NULL AS ARRAY<INT>)                           | NULL               |
         | typed NULL array with typed NULL array returns NULL | CAST(NULL AS ARRAY<INT>), CAST(NULL AS ARRAY<INT>) | NULL               |
 
+  Rule: Array element type widening
+
+    Scenario Outline: Array with numeric elements: <case>
+      When query
+        """
+        SELECT concat(<args>) AS result, typeof(concat(<args>)) AS type
+        """
+      Then query result
+        | result   | type   |
+        | <result> | <type> |
+
+      Examples:
+        | case                     | args                                                  | result          | type                 |
+        | INT and DECIMAL          | array(1), array(2.5)                                  | [1.0, 2.5]      | array<decimal(11,1)> |
+        | DECIMAL and INT          | array(2.5), array(1)                                  | [2.5, 1.0]      | array<decimal(11,1)> |
+        | INT and BIGINT           | array(1), array(CAST(2 AS BIGINT))                    | [1, 2]          | array<bigint>        |
+        | INT and DOUBLE           | array(1), array(CAST(2.5 AS DOUBLE))                  | [1.0, 2.5]      | array<double>        |
+        | DECIMAL and DOUBLE       | array(1.5), array(CAST(2.25 AS DOUBLE))               | [1.5, 2.25]     | array<double>        |
+        | DECIMALs of other scales | array(1.5), array(2.25)                               | [1.50, 2.25]    | array<decimal(3,2)>  |
+        | three types              | array(1), array(CAST(2 AS BIGINT)), array(3.5)        | [1.0, 2.0, 3.5] | array<decimal(21,1)> |
+        | nested arrays            | array(array(1)), array(array(CAST(2 AS BIGINT)))      | [[1], [2]]      | array<array<bigint>> |
+        | nested concat            | concat(array(1), array(CAST(2 AS BIGINT))), array(3)  | [1, 2, 3]       | array<bigint>        |
+
+    Scenario: Array columns with numeric elements of different types
+      When query
+        """
+        SELECT concat(a, b) AS result
+        FROM VALUES
+          (array(1, NULL), array(CAST(2.5 AS DOUBLE))),
+          (NULL, array(CAST(3.5 AS DOUBLE))),
+          (array(4), NULL)
+          AS t(a, b)
+        """
+      Then query result ordered
+        | result           |
+        | [1.0, NULL, 2.5] |
+        | NULL             |
+        | NULL             |
+
   Rule: Multi-row behavior
 
     Scenario Outline: Multi-row: <case>

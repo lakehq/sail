@@ -20,6 +20,7 @@ use datafusion_expr::{
 use datafusion_functions_nested::concat::ArrayConcat;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::metadata::coerced_type_field;
+use sail_common_datafusion::type_coercion::binary_type_coercion::binary_numeric_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -355,8 +356,8 @@ fn spark_format_timestamp_array(
 }
 
 /// Cast list arrays to the target list type.
-/// This is needed for concatenating empty arrays and arrays that only differ by
-/// element nullability.
+/// This is needed for concatenating empty arrays, arrays that only differ by
+/// element nullability, and arrays whose numeric elements are widened.
 fn cast_list_columnar_values(
     values: Vec<ColumnarValue>,
     target_type: &DataType,
@@ -531,6 +532,15 @@ fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType
             Ok(Some(DataType::List(Arc::new(merged))))
         }
         _ if left.equals_datatype(right) => Ok(Some(left.clone())),
-        _ => Ok(None),
+        _ => Ok(widen_numeric_types(left, right)),
     }
+}
+
+/// The type Spark widens two numeric array element types to. Spark returns a double
+/// for a decimal and a floating-point type, where DataFusion prefers the decimal.
+fn widen_numeric_types(left: &DataType, right: &DataType) -> Option<DataType> {
+    if (left.is_decimal() && right.is_floating()) || (left.is_floating() && right.is_decimal()) {
+        return Some(DataType::Float64);
+    }
+    binary_numeric_coercion(left, right)
 }
