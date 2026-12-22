@@ -387,7 +387,7 @@ fn is_same_live_glue_source_table(original_source: &Table, observed_source: &Tab
     {
         return true;
     }
-    if iceberg::is_iceberg_parameters(original_source.parameters())
+    iceberg::is_iceberg_parameters(original_source.parameters())
         && iceberg::is_iceberg_parameters(observed_source.parameters())
         && iceberg::observed_metadata_location(original_source)
             .as_deref()
@@ -397,10 +397,6 @@ fn is_same_live_glue_source_table(original_source: &Table, observed_source: &Tab
                     .and_then(|params| params.get("previous_metadata_location"))
                     .is_some_and(|prev| prev == orig_meta)
             })
-    {
-        return true;
-    }
-    false
 }
 
 fn map_lookup_error<E>(error: &SdkError<E>, context: &str) -> CatalogError
