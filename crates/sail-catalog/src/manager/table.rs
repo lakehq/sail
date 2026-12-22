@@ -136,33 +136,8 @@ impl CatalogManager {
         ResolvedCatalogTableReference,
         ResolvedCatalogTableReference,
     )> {
-        self.resolve_rename_object_target(table, destination, "table")
-    }
-
-    pub(crate) fn resolve_rename_view_target(
-        &self,
-        view: &[String],
-        destination: &[String],
-    ) -> CatalogResult<(
-        Arc<dyn CatalogProvider>,
-        ResolvedCatalogTableReference,
-        ResolvedCatalogTableReference,
-    )> {
-        self.resolve_rename_object_target(view, destination, "view")
-    }
-
-    fn resolve_rename_object_target(
-        &self,
-        object: &[String],
-        destination: &[String],
-        kind: &str,
-    ) -> CatalogResult<(
-        Arc<dyn CatalogProvider>,
-        ResolvedCatalogTableReference,
-        ResolvedCatalogTableReference,
-    )> {
         let state = self.state()?;
-        let (catalog, database, name) = state.resolve_object_reference(object)?;
+        let (catalog, database, name) = state.resolve_object_reference(table)?;
         let provider = state.get_catalog(&catalog)?;
         let (target_catalog, target_provider, target_database, target_name) = match destination {
             [] => {
@@ -195,9 +170,9 @@ impl CatalogManager {
             ),
         };
         if provider.get_name() != target_provider.get_name() {
-            return Err(CatalogError::NotSupported(format!(
-                "Cannot rename a {kind} across catalogs"
-            )));
+            return Err(CatalogError::NotSupported(
+                "Cannot rename a table across catalogs".into(),
+            ));
         }
         let source = ResolvedCatalogTableReference {
             catalog,

@@ -274,7 +274,7 @@ def test_lakekeeper_rest_catalog_ddl_and_unsupported_unregister(
         v_src = f"sail.{ddl_ns}.v_src"
         v_dst = f"sail.{ddl_ns}.v_dst"
         spark.sql(f"CREATE VIEW {v_src} AS SELECT 42 AS answer")
-        spark.sql(f"ALTER VIEW {v_src} RENAME TO v_dst")
+        spark.sql(f"ALTER VIEW {v_src} RENAME TO {v_dst}")
         assert [(r["answer"],) for r in spark.sql(f"SELECT * FROM {v_dst}").collect()] == [(42,)]  # noqa: S608
         with pytest.raises(Exception):  # noqa: B017, PT011
             spark.sql(f"SELECT * FROM {v_src}").collect()  # noqa: S608

@@ -346,14 +346,28 @@ impl CatalogManager {
                 name.clone(),
             ));
         }
-        let (provider, source, target) = self.resolve_rename_view_target(view, destination)?;
-        provider
-            .rename_view(
-                source.database(),
-                source.table(),
-                target.database(),
-                target.table(),
+        // Spark resolves a persistent view's destination independently against the
+        // current catalog and namespace, even when the source is fully qualified.
+        let (provider, database, name, target_database, target_name) = {
+            let state = self.state()?;
+            let (catalog, database, name) = state.resolve_object_reference(view)?;
+            let (target_catalog, target_database, target_name) =
+                state.resolve_object_reference(destination)?;
+            if catalog != target_catalog {
+                return Err(CatalogError::NotSupported(
+                    "Cannot rename a view across catalogs".into(),
+                ));
+            }
+            (
+                state.get_catalog(&catalog)?,
+                database,
+                name,
+                target_database,
+                target_name,
             )
+        };
+        provider
+            .rename_view(&database, &name, &target_database, &target_name)
             .await
     }
 

@@ -357,6 +357,34 @@ def test_create_view_rejects_temporary_dependencies_before_publication(remote: s
             spark.sql("DROP VIEW IF EXISTS global_temp.ddl_global")
 
 
+def test_rename_view_uses_current_catalog_and_namespace_for_destination(
+    iceberg_rest_endpoint: str,
+    seaweedfs_host_endpoint: str,
+) -> None:
+    env = iceberg_rest_server_env(iceberg_rest_endpoint, seaweedfs_host_endpoint)
+    env["SAIL_CATALOG__DEFAULT_CATALOG"] = "other"
+    env["SAIL_CATALOG__LIST"] = (
+        f'[{{name="sail",type="iceberg-rest",uri="{iceberg_rest_endpoint}"}},'
+        '{name="other",type="memory",initial_database=["default"]}]'
+    )
+    with spark_connect_server(envs=env) as server, spark_session_factory(server.remote) as sessions:
+        spark = sessions.create()
+        src = f"sail.{NAMESPACE}.qualified_src"
+        spark.sql(f"CREATE VIEW {src} AS SELECT 11 AS x")
+        original = _load_view_result(iceberg_rest_endpoint, NAMESPACE, "qualified_src")
+
+        for destination in ("unqualified", f"{NAMESPACE_TARGET}.partially_qualified"):
+            with pytest.raises(Exception, match="Cannot rename a view across catalogs"):
+                spark.sql(f"ALTER VIEW {src} RENAME TO {destination}").collect()
+            assert _load_view_result(iceberg_rest_endpoint, NAMESPACE, "qualified_src") == original
+
+        spark.sql(f"ALTER VIEW {src} RENAME TO sail.{NAMESPACE}.renamed_src")
+        spark.sql(f"USE sail.{NAMESPACE_TARGET}")
+        spark.sql(f"ALTER VIEW sail.{NAMESPACE}.renamed_src RENAME TO unqualified")
+        assert _load_view_result(iceberg_rest_endpoint, NAMESPACE_TARGET, "unqualified") == original
+        assert spark.sql("SELECT x FROM unqualified").first().x == 11
+
+
 def test_rename_view_same_and_cross_namespace_end_to_end(
     spark: SparkSession,
     iceberg_rest_endpoint: str,
@@ -370,8 +398,8 @@ def test_rename_view_same_and_cross_namespace_end_to_end(
     spark.sql(f"CREATE VIEW {src} AS SELECT 1 AS id, 'hello' AS label")
     original_uuid = _load_view_result(iceberg_rest_endpoint, NAMESPACE, "v_rename_src")["metadata"]["view-uuid"]
 
-    # Same-namespace rename using unqualified destination name.
-    spark.sql(f"ALTER VIEW {src} RENAME TO v_rename_mid")
+    # Same-namespace rename.
+    spark.sql(f"ALTER VIEW {src} RENAME TO {renamed}")
     assert [(r["id"], r["label"]) for r in spark.sql(f"SELECT * FROM {renamed}").collect()] == [(1, "hello")]  # noqa: S608
     mid_uuid = _load_view_result(iceberg_rest_endpoint, NAMESPACE, "v_rename_mid")["metadata"]["view-uuid"]
     assert mid_uuid == original_uuid
