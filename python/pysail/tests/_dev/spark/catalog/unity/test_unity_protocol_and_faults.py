@@ -555,8 +555,10 @@ def test_external_iceberg_alter_rejected_before_storage(
         spark.sql(f"DROP TABLE {source}")
 
 
+@pytest.mark.parametrize("previously_removed", [False, True])
 def test_external_delta_sync_preserves_catalog_only_properties(
     spark: SparkSession,
+    previously_removed: bool,  # noqa: FBT001
     unity_rest_url: str,
     unity_uses_delta_api: bool,  # noqa: FBT001
     unity_storage_root: Path,
@@ -566,7 +568,15 @@ def test_external_delta_sync_preserves_catalog_only_properties(
     _require_v1(unity_uses_delta_api)
     table = f"{database}.ext_properties"
     location = unity_storage_root / database / "ext_properties"
-    spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{escape_sql_string_literal(str(location))}'")
+    external_path = escape_sql_string_literal(str(location))
+    if previously_removed:
+        path_table = f"delta.`{location}`"
+        spark.sql(f"CREATE TABLE {path_table} (id INT) USING delta")
+        spark.sql(f"ALTER TABLE {path_table} SET TBLPROPERTIES ('governance.retention' = 'business')")
+        spark.sql(f"ALTER TABLE {path_table} UNSET TBLPROPERTIES ('governance.retention')")
+        spark.sql(f"CREATE TABLE {table} USING delta LOCATION '{external_path}'")
+    else:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{external_path}'")
     spark.sql(f"INSERT INTO {table} VALUES (99)")
     table_id = _delta_api_table(unity_rest_url, table)["metadata"]["table-uuid"]
     properties = {"governance.retention": "business", "option.storage": "keep"}
@@ -666,6 +676,27 @@ def test_external_delta_sync_after_late_registration(
         with pytest.raises(Exception, match="Delta log commit succeeded"):
             spark.sql(f"ALTER TABLE {table} UNSET TBLPROPERTIES ('{key}')").collect()
         before = _tree(location)
+        # When the registration boundary is unknowable, a matching historical
+        # removal alone is insufficient evidence to delete a catalog property.
+        unknown = _delta_api_table(unity_rest_url, table)
+        unknown["metadata"].pop("created-time", None)
+        unknown["metadata"].pop("last-commit-version", None)
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "GET",
+                lambda p: p == f"/delta/v1/catalogs/{DEFAULT_CATALOG}/schemas/{database}/tables/ext_late",
+                "respond",
+                status=200,
+                body=json.dumps(unknown).encode(),
+                remaining=None,
+            )
+        )
+        with pytest.raises(Exception, match="neither a metadata version nor a creation time"):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN id TYPE INT").collect()
+        assert _tree(location) == before
+        assert _unity_table_info(unity_rest_url, table)["properties"][key] == "value"
+        unity_fault_proxy.reset()
         spark.sql(f"ALTER TABLE {table} {followup}")
         if followup.startswith("ALTER COLUMN"):
             assert _tree(location) == before

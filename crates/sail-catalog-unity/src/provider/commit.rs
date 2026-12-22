@@ -219,13 +219,19 @@ impl UnityCatalogProvider {
         // even when only the immediately preceding publication was missed.
         let gap = unchanged || metadata.last_commit_version.is_none_or(|v| v < version - 1);
         let base = sync.delta_log.base_metadata.as_ref();
-        let needs_history = gap
-            && metadata.properties.as_ref().is_some_and(|properties| {
-                properties.keys().any(|key| {
-                    !is_delta_derived_property(key)
-                        && base.is_none_or(|base| !base.configuration.contains_key(key))
-                })
-            });
+        let changed = sync.delta_log.metadata.as_ref();
+        let candidates = metadata
+            .properties
+            .iter()
+            .flatten()
+            .filter(|(key, _)| {
+                gap && !is_delta_derived_property(key)
+                    && base.is_none_or(|m| !m.configuration.contains_key(*key))
+                    && changed.is_none_or(|m| !m.configuration.contains_key(*key))
+            })
+            .filter_map(|(key, value)| Some((key.as_str(), value.as_str()?)))
+            .collect::<Vec<_>>();
+        let needs_history = !candidates.is_empty();
         let published = match (&sync.history, metadata.last_commit_version) {
             (Some(history), Some(v)) if v >= 0 && (unchanged || needs_history) => {
                 history.definition(v).await?
@@ -244,6 +250,14 @@ impl UnityCatalogProvider {
             let Some(commit) = history.latest_metadata_commit(start, version).await? else {
                 return Ok(true);
             };
+            if metadata.last_commit_version.is_none()
+                && metadata
+                    .created_time
+                    .is_some_and(|created| commit.1 < created)
+            {
+                // A metadata change before registration cannot be a missed publication.
+                return Ok(true);
+            }
             commit
         } else {
             (version, sync.timestamp)
@@ -251,7 +265,15 @@ impl UnityCatalogProvider {
         let prior_properties = match (&sync.history, metadata.last_commit_version) {
             (Some(history), None) if needs_history => {
                 let end = if unchanged { version } else { version - 1 };
-                Some(registration_properties(history.as_ref(), &metadata, base, end).await?)
+                Some(
+                    registration_properties(
+                        history.as_ref(),
+                        metadata.created_time,
+                        candidates,
+                        end,
+                    )
+                    .await?,
+                )
             }
             _ => published
                 .and_then(|p| p.base_metadata)
@@ -837,26 +859,19 @@ const REGISTRATION_HISTORY_LIMIT: i64 = 64;
 /// each recent definition change, stopping as soon as every candidate is accounted for.
 async fn registration_properties(
     history: &dyn DeltaMetadataHistory,
-    catalog: &delta_gen::DeltaLoadTableMetadata,
-    base: Option<&DeltaMetadataInfo>,
+    created_time: Option<i64>,
+    mut candidates: Vec<(&str, &str)>,
     mut end: i64,
 ) -> CatalogResult<BTreeMap<String, String>> {
-    let mut candidates = catalog
-        .properties
-        .iter()
-        .flatten()
-        .filter(|(key, _)| {
-            !is_delta_derived_property(key)
-                && base.is_none_or(|base| !base.configuration.contains_key(*key))
-        })
-        .filter_map(|(key, value)| Some((key.as_str(), value.as_str()?)))
-        .collect::<Vec<_>>();
     let mut found = BTreeMap::new();
     let start = (end - REGISTRATION_HISTORY_LIMIT + 1).max(1);
     while end >= start && !candidates.is_empty() {
-        let Some((changed, _)) = history.latest_metadata_commit(start, end).await? else {
+        let Some((changed, timestamp)) = history.latest_metadata_commit(start, end).await? else {
             break;
         };
+        if created_time.is_some_and(|created| timestamp < created) {
+            break;
+        }
         end = changed - 1;
         let Some(previous) = history.definition(end).await?.and_then(|p| p.base_metadata) else {
             break;
@@ -873,6 +888,14 @@ async fn registration_properties(
                 true
             }
         });
+    }
+    if created_time.is_none() && !found.is_empty() {
+        return Err(CatalogError::Conflict(
+            "Delta log commit succeeded, but Unity Catalog supplied neither a metadata version \
+             nor a creation time to verify property removals. Refresh the catalog from the \
+             Delta log before retrying."
+                .to_string(),
+        ));
     }
     Ok(found)
 }
