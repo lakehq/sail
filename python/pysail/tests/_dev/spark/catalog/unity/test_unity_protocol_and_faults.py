@@ -31,6 +31,7 @@ from pyspark.errors import IllegalArgumentException
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
 from pysail.testing._dev.isolated_server import isolated_spark_connect_server
 from pysail.testing.spark.session import spark_session_factory
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.catalog.unity._fault_proxy import (
     FaultRule,
     RecordedRequest,
@@ -505,6 +506,47 @@ def test_managed_delta_ddl_rejection_and_conflict(
         (staged,) = _staged_delta_commit_files(location, 2)
         assert staged.read_bytes() == _delta_commit_file(location, 2).read_bytes()
         check_table(2, competing_keys or ["id"], expected_rows)
+    finally:
+        unity_fault_proxy.reset()
+
+
+def test_external_delta_sync_preserves_newer_metadata(
+    spark: SparkSession,
+    remote: str,
+    unity_rest_url: str,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    unity_storage_root: Path,
+    database: str,
+) -> None:
+    """A delayed metadata update cannot overwrite a later Delta commit."""
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.ext_concurrent"
+    location = escape_sql_string_literal(str(unity_storage_root / database / "ext_concurrent"))
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}'")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    post_path = f"/delta/v1/catalogs/{DEFAULT_CATALOG}/schemas/{database}/tables/ext_concurrent"
+    unity_fault_proxy.reset()
+    try:
+        with spark_session_factory(remote) as sessions:
+            other = sessions.create()
+            # Publish a newer Delta version before forwarding the first POST.
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="main",
+                    method="POST",
+                    path_predicate=lambda p: p == post_path,
+                    action="before_forward",
+                    callback=lambda: other.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('owner' = 'new')").collect(),
+                )
+            )
+            with pytest.raises(Exception, match=r"Delta log commit succeeded.*conflict"):
+                spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('owner' = 'old')").collect()
+        metadata = _delta_api_table(unity_rest_url, table)["metadata"]
+        assert metadata["properties"]["owner"] == "new"
+        assert metadata["last-commit-version"] == max(
+            r.version for r in spark.sql(f"DESCRIBE HISTORY {table}").collect()
+        )
     finally:
         unity_fault_proxy.reset()
 

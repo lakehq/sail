@@ -121,7 +121,8 @@ When Sail executes `ALTER TABLE` or `COMMENT ON` on an external Delta table (inc
 
 ### Metadata Reads and Refresh Behavior
 
-- In Sail, reads, `DESCRIBE TABLE`, and `SHOW TBLPROPERTIES` on external Delta tables hydrate authoritative metadata from `_delta_log/`, so Sail always observes the latest schema, comments, and properties regardless of whether the catalog server accepts external metadata writes.
+- Sail reads the schema and table properties of external Delta tables from `_delta_log/` for `DESCRIBE TABLE` and `SHOW TBLPROPERTIES`. Comments supplied by the catalog may be stale if the catalog has not refreshed its copy.
+- Before publishing a change, Sail checks the catalog's last metadata version and uses its ETag when available to detect concurrent updates. A synchronization conflict leaves the Delta log commit intact. Check the log and refresh the catalog before retrying the operation.
 - External catalog explorers or compute engines that read cached external table metadata from Unity Catalog instead of `_delta_log/` may observe stale metadata after external-engine DDL on servers that do not accept external `/delta/v1` updates. On platforms that support it, run `REPAIR TABLE <table> SYNC METADATA` (or `MSCK REPAIR TABLE <table> SYNC METADATA`) to refresh the catalog's cached metadata from `_delta_log/`.
 
 ### Unsupported Alter Operations

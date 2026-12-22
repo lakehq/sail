@@ -132,9 +132,9 @@ promotion. Memory and Unity support nested type changes. HMS and Glue
 support top-level type changes. Column defaults target top-level columns. Identity
 columns must be non-partition `BIGINT` columns with a nonzero step.
 
-For external Delta tables in Unity, `ALTER TABLE` updates the Delta log, but
-`DESCRIBE` and `SHOW TBLPROPERTIES` can still show the schema and properties recorded
-when the table was registered. Managed Delta tables support schema and property
+For external Delta tables in Unity, `ALTER TABLE` updates the Delta log and
+[synchronizes metadata with Unity Catalog](./unity#external-table-metadata-and-updates)
+when the server supports it. Managed Delta tables support schema and property
 changes, but do not support `ADD CONSTRAINT`.
 
 ### Iceberg

@@ -97,6 +97,10 @@ pub struct DeltaLoadTableMetadata {
     #[serde(rename = "table-uuid")]
     pub table_uuid: String,
     #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(rename = "last-commit-version", default)]
+    pub last_commit_version: Option<i64>,
+    #[serde(default)]
     pub location: Option<String>,
     #[serde(rename = "table-type", default)]
     pub table_type: Option<String>,

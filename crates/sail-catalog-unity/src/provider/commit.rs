@@ -175,7 +175,7 @@ impl UnityCatalogProvider {
         if self.is_external_delta_sync_unsupported(&catalog_name) {
             return Ok(true);
         }
-        let ResolvedDeltaCommitApi::V1 { .. } = self
+        let ResolvedDeltaCommitApi::V1 { probed_table } = self
             .resolve_delta_commit_api(&catalog_name, Some((&schema_name, table)))
             .await?
         else {
@@ -184,9 +184,31 @@ impl UnityCatalogProvider {
             // transaction log remains the sole authority.
             return Ok(true);
         };
-        let Some(request) = delta_external_metadata_sync_request(table, sync)? else {
+        let version = sync.version;
+        let Some(mut request) = delta_external_metadata_sync_request(table, sync)? else {
             return Ok(true);
         };
+        // External updates are not serialized by the Delta commit coordinator. Guard both
+        // against an already published newer version and a concurrent update after this read.
+        let metadata = match self
+            .load_table_or_probed(probed_table, &catalog_name, &schema_name, table)
+            .await?
+        {
+            Ok(response) => response.metadata,
+            Err(e) => return self.external_sync_error(&catalog_name, &schema_name, table, e),
+        };
+        if let Some(newer) = metadata.last_commit_version.filter(|v| *v > version) {
+            return Err(CatalogError::Conflict(format!(
+                "Delta log commit succeeded, but Unity Catalog already has a newer metadata \
+                 version {newer} for {} than the committed version {version}",
+                quote_names_if_needed(&[&catalog_name, &schema_name, table]),
+            )));
+        }
+        if let Some(etag) = metadata.etag {
+            request
+                .requirements
+                .push(delta_gen::DeltaTableRequirement::AssertEtag { etag });
+        }
         let result = self
             .send_delta_with_auth_refresh(|client| {
                 let catalog_name = catalog_name.clone();
@@ -203,40 +225,47 @@ impl UnityCatalogProvider {
         match result {
             Ok(_) => Ok(true),
             Err(e) if e.status().is_some_and(|s| s.is_success()) => Ok(true),
-            Err(e)
-                if is_external_delta_sync_unsupported(
-                    e.status(),
-                    e.error_type(),
-                    &e.to_string(),
-                ) =>
-            {
-                self.mark_external_delta_sync_unsupported(&catalog_name);
-                log::warn!(
-                    "Unity Catalog server does not support external Delta table \
-                     metadata updates via /delta/v1 for catalog `{catalog_name}` ({e}); changes \
-                     were committed to the Delta transaction log only. Run \
-                     `REPAIR TABLE <table> SYNC METADATA` on platforms that cache table metadata \
-                     separately."
-                );
-                Ok(true)
-            }
-            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => Err(
-                delta_not_found_error(&e, &catalog_name, &schema_name, Some(table)),
-            ),
-            Err(e) if e.status() == Some(reqwest::StatusCode::CONFLICT) => {
-                Err(CatalogError::Conflict(format!(
-                    "Delta log commit succeeded, but syncing Delta table {} metadata to Unity \
-                     Catalog conflicted: {e}",
-                    quote_names_if_needed(&[&catalog_name, &schema_name, table]),
-                )))
-            }
-            Err(e) => Err(request_error(
-                e.status(),
-                e.error_type(),
+            Err(e) => self.external_sync_error(&catalog_name, &schema_name, table, e),
+        }
+    }
+
+    fn external_sync_error<E>(
+        &self,
+        catalog_name: &str,
+        schema_name: &str,
+        table: &str,
+        error: ApiError<E>,
+    ) -> CatalogResult<bool> {
+        let status = error.status();
+        if is_external_delta_sync_unsupported(status, error.error_type(), &error.to_string()) {
+            self.mark_external_delta_sync_unsupported(catalog_name);
+            log::warn!(
+                "Unity Catalog server does not support external Delta table \
+                 metadata updates via /delta/v1 for catalog `{catalog_name}` ({error}); changes \
+                 were committed to the Delta transaction log only. Run \
+                 `REPAIR TABLE <table> SYNC METADATA` on platforms that cache table metadata \
+                 separately."
+            );
+            return Ok(true);
+        }
+        let name = quote_names_if_needed(&[catalog_name, schema_name, table]);
+        match status {
+            Some(reqwest::StatusCode::NOT_FOUND) => Err(delta_not_found_error(
+                &error,
+                catalog_name,
+                schema_name,
+                Some(table),
+            )),
+            Some(reqwest::StatusCode::CONFLICT) => Err(CatalogError::Conflict(format!(
+                "Delta log commit succeeded, but syncing Delta table {name} metadata to Unity \
+                 Catalog conflicted: {error}",
+            ))),
+            _ => Err(request_error(
+                status,
+                error.error_type(),
                 format!(
-                    "Delta log commit succeeded, but syncing Delta table {} metadata to Unity \
-                     Catalog failed: {e}",
-                    quote_names_if_needed(&[&catalog_name, &schema_name, table]),
+                    "Delta log commit succeeded, but syncing Delta table {name} metadata to Unity \
+                     Catalog failed: {error}",
                 ),
             )),
         }
@@ -805,21 +834,24 @@ fn is_external_delta_sync_unsupported(
             true
         }
         Some(reqwest::StatusCode::BAD_REQUEST) => {
-            if error_type.is_some_and(|t| {
+            // A table replaced with a non-Delta table also produces
+            // UnsupportedTableFormatException. Only cache explicit capability errors.
+            let lower = message.to_ascii_lowercase();
+            let managed_only = error_type.is_some_and(|t| {
                 t.eq_ignore_ascii_case("UnsupportedTableFormatException")
                     || t.eq_ignore_ascii_case("NotImplementedException")
-            }) {
-                return true;
-            }
-            let lower = message.to_ascii_lowercase();
+            }) && (lower.contains("only managed delta tables")
+                || lower.contains("external table updates are not implemented"));
             let requires_managed_commit_action = error_type
                 .is_some_and(|t| t.eq_ignore_ascii_case("InvalidParameterValueException"))
-                && (lower.contains("add-commit")
-                    || lower.contains("set-latest-backfilled-version"));
+                && lower.contains("add-commit")
+                && lower.contains("set-latest-backfilled-version")
+                && lower.contains("required");
             let unknown_snapshot_version_action = error_type
                 .is_some_and(|t| t.eq_ignore_ascii_case("BadRequestException"))
+                && lower.contains("could not resolve type id")
                 && lower.contains("update-metadata-snapshot-version");
-            requires_managed_commit_action || unknown_snapshot_version_action
+            managed_only || requires_managed_commit_action || unknown_snapshot_version_action
         }
         Some(reqwest::StatusCode::FORBIDDEN) => {
             let lower = message.to_ascii_lowercase();

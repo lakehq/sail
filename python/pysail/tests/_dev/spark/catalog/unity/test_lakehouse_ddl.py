@@ -225,6 +225,20 @@ def test_unity_external_delta_managed_only_v1_fallback_and_genuine_error(
                 with pytest.raises(Exception, match=r"Delta log commit succeeded.*Unity Catalog"):
                     spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('denied.k' = 'v{idx}')").collect()
 
+            # A format error after table replacement must leave external sync enabled.
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag=route_tag,
+                    method="POST",
+                    path_predicate=lambda p: p == post_rel_path,
+                    action="respond",
+                    status=400,
+                    body=delta_error_bytes("UnsupportedTableFormatException", 400, "Table is not a Delta table: t"),
+                )
+            )
+            with pytest.raises(Exception, match="Table is not a Delta table"):
+                spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('replaced' = 'true')").collect()
+
             # 2. Simulate managed-only /delta/v1 (requiring add-commit): must succeed as
             # Delta-log-only and latch per-catalog so the second ALTER does not resend POST.
             post_hits = []

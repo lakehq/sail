@@ -181,6 +181,38 @@ async fn test_legacy_commit_rejects_non_integer_row_tracking_high_water_mark() {
     );
 }
 
+async fn mount_external_table(server: &MockServer, version: i64) {
+    mount_delta_config_ok(server).await;
+    mount_load_table(
+        server,
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "metadata": {
+                "table-uuid": DELTA_TABLE_ID,
+                "table-type": "EXTERNAL",
+                "last-commit-version": version,
+                "etag": "etag-123"
+            }
+        })),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_external_delta_sync_rejects_newer_catalog_snapshot() {
+    let server = MockServer::start().await;
+    mount_external_table(&server, 5).await;
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let err = provider
+        .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CatalogError::Conflict(_)), "{err}");
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r.method == "GET"));
+}
+
 fn sample_external_metadata_sync(is_external: bool) -> DeltaCatalogMetadataSync {
     let base_schema = serde_json::json!({
         "type": "struct",
@@ -198,7 +230,7 @@ fn sample_external_metadata_sync(is_external: bool) -> DeltaCatalogMetadataSync 
     })
     .to_string();
     DeltaCatalogMetadataSync {
-        table_id: Some("00000000-0000-0000-0000-000000000123".to_string()),
+        table_id: Some(DELTA_TABLE_ID.to_string()),
         is_external,
         version: 4,
         timestamp: 1_700_000_004_000,
@@ -244,7 +276,7 @@ fn sample_external_metadata_sync(is_external: bool) -> DeltaCatalogMetadataSync 
 #[tokio::test]
 async fn test_external_delta_sync_v1_sends_metadata_protocol_domain_and_snapshot_version() {
     let server = MockServer::start().await;
-    mount_delta_config_ok(&server).await;
+    mount_external_table(&server, 3).await;
     Mock::given(method("POST"))
         .and(path(DELTA_TABLE_PATH))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
@@ -259,14 +291,14 @@ async fn test_external_delta_sync_v1_sends_metadata_protocol_domain_and_snapshot
     assert!(handled);
 
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 2);
-    let body: serde_json::Value = requests[1].body_json().unwrap();
+    assert_eq!(requests.len(), 3);
+    let body: serde_json::Value = requests[2].body_json().unwrap();
     assert_eq!(
         body["requirements"],
         serde_json::json!([{
             "type": "assert-table-uuid",
-            "uuid": "00000000-0000-0000-0000-000000000123"
-        }])
+            "uuid": DELTA_TABLE_ID
+        }, {"type": "assert-etag", "etag": "etag-123"}])
     );
     let actions: Vec<&str> = body["updates"]
         .as_array()
@@ -314,7 +346,7 @@ async fn test_external_delta_sync_non_external_skips_v1_updates() {
 #[tokio::test]
 async fn test_external_delta_sync_noop_metadata_skips_update_request() {
     let server = MockServer::start().await;
-    mount_delta_config_ok(&server).await;
+    mount_external_table(&server, 3).await;
     let provider = mock_provider(&server, "main");
     let database = Namespace::try_from(vec!["default"]).unwrap();
     let unchanged = DeltaMetadataInfo {
@@ -328,7 +360,7 @@ async fn test_external_delta_sync_noop_metadata_skips_update_request() {
         description: None,
     };
     let sync = DeltaCatalogMetadataSync {
-        table_id: Some("00000000-0000-0000-0000-000000000123".to_string()),
+        table_id: Some(DELTA_TABLE_ID.to_string()),
         is_external: true,
         version: 2,
         timestamp: 1_700_000_002_000,
@@ -388,7 +420,7 @@ async fn test_external_delta_sync_missing_table_id_handling() {
     // Latched managed-only catalog returns Ok(true) without requiring table_id or sending HTTP.
     {
         let server = MockServer::start().await;
-        mount_delta_config_ok(&server).await;
+        mount_external_table(&server, 3).await;
         Mock::given(method("POST"))
             .and(path(DELTA_TABLE_PATH))
             .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
@@ -422,7 +454,7 @@ async fn test_external_delta_sync_missing_table_id_handling() {
     // Active /delta/v1 server requires non-empty table_id when building AssertTableUuid updates.
     {
         let server = MockServer::start().await;
-        mount_delta_config_ok(&server).await;
+        mount_external_table(&server, 3).await;
         let provider = mock_provider(&server, "main");
         for missing_id in [None, Some(String::new())] {
             let mut sync = sample_external_metadata_sync(true);
@@ -460,7 +492,7 @@ async fn test_external_delta_sync_missing_table_id_handling() {
 #[tokio::test]
 async fn test_non_catalog_managed_table_sync_skips_v1_without_latching_external_sync() {
     let server = MockServer::start().await;
-    mount_delta_config_ok(&server).await;
+    mount_external_table(&server, 3).await;
     Mock::given(method("POST"))
         .and(path(DELTA_TABLE_PATH))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
@@ -554,7 +586,7 @@ async fn test_external_delta_sync_managed_only_v1_falls_back_and_caches_per_cata
 
     for (status, body) in cases {
         let server = MockServer::start().await;
-        mount_delta_config_ok(&server).await;
+        mount_external_table(&server, 3).await;
         Mock::given(method("POST"))
             .and(path(DELTA_TABLE_PATH))
             .respond_with(ResponseTemplate::new(status).set_body_json(body))
@@ -589,7 +621,7 @@ async fn test_external_delta_sync_surfaces_genuine_catalog_errors() {
     // 403 normal permission denied must surface Forbidden (not silently treated as unsupported).
     {
         let server = MockServer::start().await;
-        mount_delta_config_ok(&server).await;
+        mount_external_table(&server, 3).await;
         Mock::given(method("POST"))
             .and(path(DELTA_TABLE_PATH))
             .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
@@ -616,7 +648,7 @@ async fn test_external_delta_sync_surfaces_genuine_catalog_errors() {
     // and must NOT latch external Delta sync off for the catalog.
     {
         let server = MockServer::start().await;
-        mount_delta_config_ok(&server).await;
+        mount_external_table(&server, 3).await;
         Mock::given(method("POST"))
             .and(path(DELTA_TABLE_PATH))
             .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
@@ -658,7 +690,7 @@ async fn test_external_delta_sync_surfaces_genuine_catalog_errors() {
     // 404 NoSuchTableException must surface NotFound(Table).
     {
         let server = MockServer::start().await;
-        mount_delta_config_ok(&server).await;
+        mount_external_table(&server, 3).await;
         Mock::given(method("POST"))
             .and(path(DELTA_TABLE_PATH))
             .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
@@ -684,7 +716,7 @@ async fn test_external_delta_sync_surfaces_genuine_catalog_errors() {
     // 409 UpdateRequirementConflictException must surface Conflict.
     {
         let server = MockServer::start().await;
-        mount_delta_config_ok(&server).await;
+        mount_external_table(&server, 3).await;
         Mock::given(method("POST"))
             .and(path(DELTA_TABLE_PATH))
             .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
@@ -707,7 +739,7 @@ async fn test_external_delta_sync_surfaces_genuine_catalog_errors() {
     // 400 schema validation error (not managed-only) must surface InvalidArgument and not latch.
     {
         let server = MockServer::start().await;
-        mount_delta_config_ok(&server).await;
+        mount_external_table(&server, 3).await;
         Mock::given(method("POST"))
             .and(path(DELTA_TABLE_PATH))
             .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
