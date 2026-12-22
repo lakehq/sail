@@ -1814,3 +1814,45 @@ def test_memory_delta_overwrite_rejects_missing_subscript_in_supplied_generation
         assert spark.read.format("delta").load(str(table_dir)).collect() == original
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("projection", "expression", "check", "expected"),
+    [
+        ("named_struct('x', NULL, 'y', 3) A, 1 c", "coalesce(A.X, 2)", False, ((None, 3), 1, 2)),
+        ("NULL a, 1 c", "coalesce(A.X, 2)", False, (None, 1, 2)),
+        ("named_struct('x', NULL, 'y', 3) A, 1 c, 2 b", "coalesce(A['X'], 2)", False, None),
+        ("named_struct('x', NULL, 'y', 3) A, 1 c", "A['X'] IS NULL", True, None),
+        ("NULL a, 1 c", "A['X'] IS NULL", True, (None, 1)),
+    ],
+)
+def test_memory_delta_overwrite_drops_untyped_fields_after_generation_before_checks(
+    spark: SparkSession, tmp_path: Path, *, projection: str, expression: str, check: bool, expected: tuple | None
+) -> None:
+    table = "default.delta_overwrite_generation_null"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    generation = "" if check else f", b INT GENERATED ALWAYS AS ({expression})"
+    try:
+        spark.sql(f"CREATE TABLE {table} (A STRUCT<X:INT,Y:INT>, c INT{generation}) USING delta LOCATION '{location}'")
+        if check:
+            spark.sql(f"ALTER TABLE {table} ADD CONSTRAINT pos CHECK ({expression})")
+        seed = "" if check else ", 2"
+        spark.sql(f"INSERT INTO {table} VALUES (named_struct('X',CAST(NULL AS INT),'Y',2), 4{seed})")
+        original = spark.table(table).collect()
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        writer = (
+            spark.sql(f"SELECT {projection}").write.format("delta").mode("overwrite").option("path", str(table_dir))
+        )
+        if expected is None:
+            with pytest.raises(PySparkException, match="missing or ambiguous field: X"):
+                writer.saveAsTable(table)
+            assert not spark.catalog.tableExists(table)
+            assert _delta_log_commits(table_dir) == commits
+            assert spark.read.format("delta").load(str(table_dir)).collect() == original
+        else:
+            writer.saveAsTable(table)
+            assert spark.table(table).collect() == [expected]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

@@ -3550,14 +3550,22 @@ impl PlanResolver<'_> {
 
         // Resolve each generation expression against the intermediate schema.
         let mut gen_exprs: HashMap<String, Expr> = HashMap::new();
-        for col in &info.columns {
+        let check_schema = if gen_check_field_ids.iter().any(Option::is_some) {
+            super::delta::delta_constraint_schema(&intermediate_schema, state)?
+        } else {
+            Arc::clone(&intermediate_schema)
+        };
+        for (idx, col) in info.columns.iter().enumerate() {
             let Some(gen_expr_str) = col.generated_always_as.as_deref() else {
                 continue;
             };
             let spec_expr = parse_delta_generation_expr(gen_expr_str)?;
-            let resolved = self
-                .resolve_expression(spec_expr, &intermediate_schema, state)
-                .await?;
+            let schema = if gen_check_field_ids[idx].is_some() {
+                &check_schema
+            } else {
+                &intermediate_schema
+            };
+            let resolved = self.resolve_expression(spec_expr, schema, state).await?;
             gen_exprs.insert(col.name.clone(), resolved);
         }
 

@@ -763,9 +763,12 @@ impl PlanResolver<'_> {
         let mut supplied = HashMap::new();
         // Alignment renames fields in place without changing their order.
         for (source, field) in original.fields().iter().zip(input.fields()) {
+            // Reject empty Parquet groups without removing untyped fields
+            // from the schema used to resolve omitted generation expressions.
+            delta_overwrite_field(field)?;
             supplied.insert(
                 spark_case_insensitive_name_key(field.name()),
-                (source.as_ref(), delta_overwrite_field(field)?),
+                (source.as_ref(), field.as_ref()),
             );
         }
         // Delta's SchemaMergingUtils.transformColumns compares original names
@@ -812,9 +815,11 @@ impl PlanResolver<'_> {
             if let Some((_, input)) =
                 supplied.remove(&spark_case_insensitive_name_key(&column.name))
             {
-                if let Some(field) = input {
-                    fields.push(field.with_name(&column.name));
-                }
+                fields.push(if input.data_type().is_null() {
+                    column.field()
+                } else {
+                    input.clone().with_name(&column.name)
+                });
             } else if let Some(expression) = &column.generated_always_as {
                 expressions.push(expression);
             } else if column.default.is_some() || column.identity.is_some() {
@@ -1360,6 +1365,9 @@ impl PlanResolver<'_> {
         if let Some(table_columns) = table_columns {
             for table_col in table_columns {
                 let present = original_schema.fields().iter().any(|field| {
+                    if omitted_struct_fields.is_some() && field.data_type().is_null() {
+                        return false;
+                    }
                     if self.config.case_sensitive {
                         field.name() == &table_col.name
                     } else {
@@ -1378,10 +1386,11 @@ impl PlanResolver<'_> {
             .build()?;
         let mut scope = state.enter_config_scope();
         scope.state().config_mut().omitted_struct_fields = omitted_struct_fields.cloned();
+        let check_schema = delta_constraint_schema(intermediate.schema(), scope.state())?;
         let constraints = self
             .resolve_delta_check_constraints(
                 constraints,
-                intermediate.schema(),
+                &check_schema,
                 &partition_columns,
                 scope.state(),
             )
@@ -2341,6 +2350,28 @@ fn delta_expression_uses_path(expr: &spec::Expr, root_type: &DataType, path: &[S
         }
     }
     true
+}
+
+// Delta evaluates default and generation expressions first. It then drops
+// NullType fields before evaluating CHECKs and supplied generated values.
+// Bind those expressions to the cleaned schema without changing writer data.
+pub(super) fn delta_constraint_schema(
+    schema: &DFSchemaRef,
+    state: &PlanResolverState,
+) -> PlanResult<DFSchemaRef> {
+    if state.config().omitted_struct_fields.is_none() {
+        return Ok(Arc::clone(schema));
+    }
+    let mut fields = Vec::with_capacity(schema.fields().len());
+    for (qualifier, field) in schema.iter() {
+        if let Some(field) = delta_overwrite_field(field)? {
+            fields.push((qualifier.cloned(), Arc::new(field)));
+        }
+    }
+    Ok(Arc::new(DFSchema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    )?))
 }
 
 // Delta drops NullType fields recursively. A struct must still contain
