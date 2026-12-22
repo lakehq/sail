@@ -184,6 +184,8 @@ pub struct IcebergScan {
     statistics_files: Vec<crate::spec::StatisticsFile>,
     /// Partition statistics files from table metadata.
     partition_statistics_files: Vec<crate::spec::PartitionStatisticsFile>,
+    /// Snapshot history indexed by snapshot ID for ancestor Puffin fallback and drift checks.
+    snapshots: Arc<HashMap<i64, Snapshot>>,
 }
 
 impl IcebergScan {
@@ -269,6 +271,8 @@ impl IcebergScan {
             arrow_schema.fields().len()
         );
 
+        let snapshots = Arc::new(HashMap::from([(snapshot.snapshot_id(), snapshot.clone())]));
+
         Ok(Self {
             row_level_options: Default::default(),
             table_uri: table_uri_str,
@@ -290,6 +294,7 @@ impl IcebergScan {
             constraints: Constraints::default(),
             statistics_files: Vec::new(),
             partition_statistics_files: Vec::new(),
+            snapshots,
         })
     }
 
@@ -331,6 +336,7 @@ impl IcebergScan {
             constraints: Constraints::default(),
             statistics_files: Vec::new(),
             partition_statistics_files: Vec::new(),
+            snapshots: Arc::new(HashMap::new()),
         })
     }
 
@@ -360,6 +366,13 @@ impl IcebergScan {
         self.row_level_options = metadata.into();
         self.statistics_files = metadata.statistics.clone();
         self.partition_statistics_files = metadata.partition_statistics.clone();
+        self.snapshots = Arc::new(
+            metadata
+                .snapshots
+                .iter()
+                .map(|s| (s.snapshot_id(), s.clone()))
+                .collect(),
+        );
         self.name_mapping = metadata
             .properties
             .get(crate::spec::name_mapping::DEFAULT_SCHEMA_NAME_MAPPING)

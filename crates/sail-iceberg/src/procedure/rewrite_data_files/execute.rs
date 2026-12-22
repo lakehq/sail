@@ -14,13 +14,16 @@ use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::extension::{EagerShuffleRead, task_context_with_extension};
 use url::Url;
 
-use super::{PartialProgress, RewriteDataFilesPlan};
+use super::{PartialProgress, RewriteDataFilesPlan, RewriteStatisticsMode};
 use crate::operations::SnapshotUpdateKind;
 use crate::physical_plan::IcebergCommitExec;
 use crate::physical_plan::action_schema::{CommitMeta, encode_commit_meta, iceberg_action_schema};
-use crate::physical_plan::commit::commit_exec::{CommitOutput, CommitResult, commit_output_batch};
+use crate::physical_plan::commit::commit_exec::{
+    CommitOutput, CommitResult, RewriteStatisticsCommitConfig, commit_output_batch,
+};
 use crate::procedure::is_fatal_partial_progress_error;
-use crate::procedure::snapshot::load_commit_metadata;
+use crate::procedure::snapshot::{commit_snapshot_operation, load_commit_metadata};
+use crate::procedure::stats::ComputeStats;
 use crate::procedure::table::ProcedureTable;
 use crate::spec::{DeleteFileIdentity, ManifestContentType, Snapshot};
 use crate::table::files::{EntrySelection, manifest_entries};
@@ -90,8 +93,13 @@ impl RewriteDataFilesPlan {
         } else {
             let removed = std::mem::take(&mut committer.plan.removed_data_file_paths);
             let bytes = committer.plan.rewritten_bytes_count;
+            let stats_config = RewriteStatisticsCommitConfig {
+                mode: committer.plan.statistics_mode,
+                digested_deletes: committer.plan.digested_deletes,
+                allow_inline_recompute: true,
+            };
             committer
-                .commit(stream, removed, bytes, HashSet::new())
+                .commit(stream, removed, bytes, HashSet::new(), stats_config)
                 .await?;
         }
         if committer.plan.remove_dangling_deletes {
@@ -122,6 +130,7 @@ impl RewriteCommitter {
         paths: Vec<String>,
         bytes: i64,
         deletes: HashSet<DeleteFileIdentity>,
+        stats_config: RewriteStatisticsCommitConfig,
     ) -> Result<CommitResult> {
         let count = i32::try_from(paths.len())
             .map_err(|_| internal_datafusion_err!("Iceberg rewrite count overflow"))?;
@@ -134,6 +143,7 @@ impl RewriteCommitter {
         .with_commit_target(self.plan.commit_target.clone())
         .with_expected_snapshot_id(Some(self.head))
         .with_removed_data_file_paths(paths)
+        .with_rewrite_statistics(Some(stats_config))
         .with_rewrite_data_files_output(
             self.schema.clone(),
             count,
@@ -168,14 +178,20 @@ impl RewriteCommitter {
         let mut inputs = std::mem::take(&mut self.plan.removed_data_file_paths).into_iter();
         let mut groups = Vec::with_capacity(group_count);
         let mut remaining_bytes = self.plan.rewritten_bytes_count;
-        for (count, bytes) in progress.groups {
+        for (idx, (count, bytes)) in progress.groups.into_iter().enumerate() {
             if count == 0 || count > inputs.len() || bytes < 0 || bytes > remaining_bytes {
                 return internal_err!("Invalid Iceberg rewrite group size");
             }
             remaining_bytes -= bytes;
+            let group_digested_deletes = progress
+                .group_digested_deletes
+                .get(idx)
+                .copied()
+                .unwrap_or(self.plan.digested_deletes);
             groups.push(Some((
                 inputs.by_ref().take(count).collect::<Vec<_>>(),
                 bytes,
+                group_digested_deletes,
             )));
         }
         if inputs.next().is_some() || remaining_bytes != 0 {
@@ -184,6 +200,8 @@ impl RewriteCommitter {
         let mut actions = Vec::new();
         let mut paths = Vec::new();
         let mut bytes = 0;
+        let mut batch_digested_deletes = false;
+        let mut any_committed_digested_deletes = false;
         let mut received = 0;
         let mut committed = 0;
         while let Some(batch) = stream.try_next().await? {
@@ -199,9 +217,10 @@ impl RewriteCommitter {
                 .ok_or_else(|| internal_datafusion_err!("Missing Iceberg rewrite group results"))?;
             for row in 0..batch.num_rows() {
                 let id = ids.value(row) as usize;
-                let (files, size) = groups.get_mut(id).and_then(Option::take).ok_or_else(|| {
-                    internal_datafusion_err!("Unexpected Iceberg rewrite group {id}")
-                })?;
+                let (files, size, group_digested) =
+                    groups.get_mut(id).and_then(Option::take).ok_or_else(|| {
+                        internal_datafusion_err!("Unexpected Iceberg rewrite group {id}")
+                    })?;
                 received += 1;
                 let result = results.value(row);
                 if result.is_empty() {
@@ -213,17 +232,29 @@ impl RewriteCommitter {
                     )?);
                     paths.extend(files);
                     bytes += size;
+                    batch_digested_deletes |= group_digested;
                 }
                 if actions.is_empty() || (actions.len() < per_commit && received < group_count) {
                     continue;
                 }
                 let input = action_stream(std::mem::take(&mut actions))?;
+                let current_batch_digested = std::mem::take(&mut batch_digested_deletes);
+                let stats_config = RewriteStatisticsCommitConfig {
+                    mode: self.plan.statistics_mode,
+                    // Once a group consumed deletes, later batches must not inherit a
+                    // partial file that would suppress the final full refresh.
+                    digested_deletes: current_batch_digested || any_committed_digested_deletes,
+                    // Defer self-healing recompute until after all partial-progress batches
+                    // commit so the table is scanned at most once.
+                    allow_inline_recompute: false,
+                };
                 match self
                     .commit(
                         input,
                         std::mem::take(&mut paths),
                         std::mem::take(&mut bytes),
                         HashSet::new(),
+                        stats_config,
                     )
                     .await
                 {
@@ -234,7 +265,10 @@ impl RewriteCommitter {
                             "Iceberg table upgraded during rewrite. Rerun rewrite_data_files to preserve newly assigned row IDs"
                         );
                     }
-                    Ok(_) => committed += 1,
+                    Ok(_) => {
+                        committed += 1;
+                        any_committed_digested_deletes |= current_batch_digested;
+                    }
                     Err(error) if is_fatal_partial_progress_error(&error) => return Err(error),
                     Err(error) => log::warn!("Iceberg rewrite commit failed: {error}"),
                 }
@@ -252,6 +286,38 @@ impl RewriteCommitter {
                 progress.max_failed_commits
             );
         }
+        if any_committed_digested_deletes
+            && matches!(
+                self.plan.statistics_mode,
+                RewriteStatisticsMode::Auto | RewriteStatisticsMode::Refresh
+            )
+            && let Some(snapshot_id) = self.head
+            && let Err(error) = self.refresh_partial_progress_statistics(snapshot_id).await
+        {
+            log::warn!(
+                "Failed to refresh Iceberg Puffin statistics after partial-progress rewrite_data_files (committed snapshot {snapshot_id} is preserved): {error}"
+            );
+        }
+        Ok(())
+    }
+
+    async fn refresh_partial_progress_statistics(&self, snapshot_id: i64) -> Result<()> {
+        let stats_schema = crate::procedure::IcebergProcedureType::ComputeTableStats
+            .descriptor()
+            .ok_or_else(|| internal_datafusion_err!("Missing compute_table_stats descriptor"))?
+            .schema();
+        commit_snapshot_operation(
+            &self.context,
+            &self.table_url,
+            &self.table.table_properties,
+            self.table.lakehouse_table(),
+            ComputeStats::RewriteRefresh {
+                snapshot_id,
+                mode: self.plan.statistics_mode,
+            },
+            stats_schema,
+        )
+        .await?;
         Ok(())
     }
 
@@ -326,8 +392,18 @@ impl RewriteCommitter {
             )?,
             ..Default::default()
         })?;
-        self.commit(action_stream(vec![meta])?, vec![], 0, dangling)
-            .await?;
+        self.commit(
+            action_stream(vec![meta])?,
+            vec![],
+            0,
+            dangling,
+            RewriteStatisticsCommitConfig {
+                mode: self.plan.statistics_mode,
+                digested_deletes: false,
+                allow_inline_recompute: false,
+            },
+        )
+        .await?;
         Ok(())
     }
 }
@@ -440,8 +516,11 @@ mod tests {
                 max_commits: 3,
                 max_failed_commits: 1,
                 groups: vec![(1, 1); 3],
+                group_digested_deletes: vec![false; 3],
             }),
             remove_dangling_deletes: false,
+            digested_deletes: false,
+            statistics_mode: RewriteStatisticsMode::Auto,
         };
         let table = ProcedureTable {
             table_location: url.to_string(),

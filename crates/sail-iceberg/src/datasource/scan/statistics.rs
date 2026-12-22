@@ -16,7 +16,9 @@ use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::logical_expr::Expr;
 use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use sail_common::config::{IcebergFallbackOperation, IcebergStatisticsConfig};
 use sail_common_datafusion::session::config::SessionConfigService;
+use sail_common_datafusion::session::iceberg::IcebergStatisticsSessionConfig;
 use serde::Deserialize;
 
 use super::IcebergScan;
@@ -25,13 +27,14 @@ use crate::datasource::type_converter::{
     iceberg_field_id, iceberg_struct_to_arrow, iceberg_type_to_arrow,
 };
 use crate::io::StoreContext;
-use crate::io::puffin::PUFFIN_MAGIC;
+use crate::io::puffin::{MAX_PUFFIN_STATS_BYTES, PUFFIN_MAGIC, is_replace_ancestor};
 use crate::metadata_relation::files::unified_partition_type_from_parts;
 use crate::procedure::stats::avro as partition_stats_avro;
 use crate::procedure::stats::partition::stats_schema;
+use crate::spec::snapshots::summary as summary_props;
 use crate::spec::{
-    FormatVersion, PartitionSpec, PartitionStatisticsFile, PrimitiveType, StatisticsFile,
-    Transform, Type,
+    FormatVersion, Operation, PartitionSpec, PartitionStatisticsFile, PrimitiveType, Snapshot,
+    StatisticsFile, Transform, Type,
 };
 use crate::utils::conversions::{array_value_to_literal, to_scalar};
 
@@ -40,9 +43,9 @@ pub(crate) const SPARK_REPORT_COLUMN_STATS: &str = "spark.sql.iceberg.report-col
 
 const THETA_SKETCH_BLOB_TYPE: &str = "apache-datasketches-theta-v1";
 const NDV_PROPERTY_KEY: &str = "ndv";
-const MAX_PUFFIN_STATS_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DECOMPRESSED_SKETCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOTAL_DECODED_SKETCH_BYTES: usize = MAX_PUFFIN_STATS_BYTES as usize;
+const MAX_LIVE_BOUND_PEEK_STEPS: usize = 64;
 const MAX_PARTITION_STATS_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PARTITION_STATS_GROUPS: usize = 100_000;
 const MAX_PARTITION_STATS_MATERIALIZED_BYTES: usize = 64 * 1024 * 1024;
@@ -342,6 +345,425 @@ pub(crate) fn report_column_stats_enabled(session: &dyn Session) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PuffinFallbackOperations {
+    append: bool,
+    replace: bool,
+    delete: bool,
+    overwrite: bool,
+}
+
+impl Default for PuffinFallbackOperations {
+    fn default() -> Self {
+        Self {
+            append: true,
+            replace: true,
+            delete: true,
+            overwrite: false,
+        }
+    }
+}
+
+impl PuffinFallbackOperations {
+    fn allows(self, operation: &Operation) -> bool {
+        match operation {
+            Operation::Append => self.append,
+            Operation::Replace => self.replace,
+            Operation::Delete => self.delete,
+            Operation::Overwrite => self.overwrite,
+        }
+    }
+
+    fn from_app_operations(operations: &[IcebergFallbackOperation]) -> Self {
+        let mut ops = Self {
+            append: false,
+            replace: false,
+            delete: false,
+            overwrite: false,
+        };
+        for operation in operations {
+            match operation {
+                IcebergFallbackOperation::Append => ops.append = true,
+                IcebergFallbackOperation::Replace => ops.replace = true,
+                IcebergFallbackOperation::Delete => ops.delete = true,
+                IcebergFallbackOperation::Overwrite => ops.overwrite = true,
+            }
+        }
+        ops
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PuffinFallbackConfig {
+    max_row_drift: f64,
+    allowed_operations: PuffinFallbackOperations,
+}
+
+impl From<&IcebergStatisticsConfig> for PuffinFallbackConfig {
+    fn from(config: &IcebergStatisticsConfig) -> Self {
+        let max_row_drift = if config.puffin_ndv_max_row_drift.is_finite()
+            && config.puffin_ndv_max_row_drift >= 0.0
+        {
+            config.puffin_ndv_max_row_drift
+        } else {
+            IcebergStatisticsConfig::default().puffin_ndv_max_row_drift
+        };
+        Self {
+            max_row_drift,
+            allowed_operations: PuffinFallbackOperations::from_app_operations(
+                &config.puffin_ndv_fallback_operations,
+            ),
+        }
+    }
+}
+
+impl PuffinFallbackConfig {
+    fn within_drift(&self, churn: u64, live: i128) -> bool {
+        // Compare ratios directly so an inclusive limit such as 29/100 is
+        // not rounded down by multiplying 0.29 by 100.
+        live > 0 && churn as f64 / live as f64 <= self.max_row_drift
+    }
+
+    fn resolve(session: &dyn Session) -> Self {
+        session
+            .config()
+            .get_extension::<IcebergStatisticsSessionConfig>()
+            .map(|ext| Self::from(ext.config()))
+            .unwrap_or_else(|| Self::from(&IcebergStatisticsConfig::default()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotRowCounts {
+    total_records: u64,
+    position_deletes: u64,
+    equality_deletes: u64,
+}
+
+impl SnapshotRowCounts {
+    /// Signed difference `total_records - position_deletes`, which equals
+    /// `logical_live_rows - dangling_position_deletes` when `equality_deletes == 0`.
+    fn raw_live_signed(self) -> i128 {
+        i128::from(self.total_records) - i128::from(self.position_deletes)
+    }
+
+    /// Lower and upper bounds on logical live rows derivable from this snapshot's summary.
+    /// Equality deletes have unknown row cardinality, so their lower bound is `0`.
+    fn live_row_bounds(self) -> (i128, i128) {
+        let lower = if self.equality_deletes > 0 {
+            0
+        } else {
+            self.raw_live_signed().max(0)
+        };
+        (lower, i128::from(self.total_records))
+    }
+
+    fn parse_optional_prop(snapshot: &Snapshot, key: &str) -> Result<Option<u64>, ()> {
+        match snapshot.summary().additional_properties.get(key) {
+            None => Ok(None),
+            Some(raw) => raw.parse::<u64>().map(Some).map_err(|_| ()),
+        }
+    }
+
+    fn extract(snapshot: &Snapshot) -> Option<Self> {
+        let total_records =
+            Self::parse_optional_prop(snapshot, summary_props::TOTAL_RECORDS).ok()??;
+        let total_pos =
+            Self::parse_optional_prop(snapshot, summary_props::TOTAL_POSITION_DELETES).ok()?;
+        let total_eq =
+            Self::parse_optional_prop(snapshot, summary_props::TOTAL_EQUALITY_DELETES).ok()?;
+        let total_del_files =
+            Self::parse_optional_prop(snapshot, summary_props::TOTAL_DELETE_FILES).ok()?;
+        if total_del_files.is_some_and(|n| n > 0) && total_pos.is_none() && total_eq.is_none() {
+            return None;
+        }
+        Some(Self {
+            total_records,
+            position_deletes: total_pos.unwrap_or(0),
+            equality_deletes: total_eq.unwrap_or(0),
+        })
+    }
+
+    /// Infer the immediate parent snapshot's row counts from a child snapshot's delta properties
+    /// when the parent has already been expired from `TableMetadata.snapshots`.
+    fn infer_parent(child: &Snapshot, child_counts: Self) -> Option<Self> {
+        let added_eq =
+            Self::parse_optional_prop(child, summary_props::ADDED_EQUALITY_DELETES).ok()?;
+        let removed_eq =
+            Self::parse_optional_prop(child, summary_props::REMOVED_EQUALITY_DELETES).ok()?;
+        if child_counts.equality_deletes > 0
+            || added_eq.unwrap_or(0) > 0
+            || removed_eq.unwrap_or(0) > 0
+        {
+            return None;
+        }
+        let added_records = Self::parse_optional_prop(child, summary_props::ADDED_RECORDS).ok()?;
+        let deleted_records =
+            Self::parse_optional_prop(child, summary_props::DELETED_RECORDS).ok()?;
+        let added_pos =
+            Self::parse_optional_prop(child, summary_props::ADDED_POSITION_DELETES).ok()?;
+        let removed_pos =
+            Self::parse_optional_prop(child, summary_props::REMOVED_POSITION_DELETES).ok()?;
+        let has_expected_delta = match child.summary().operation {
+            Operation::Append => added_records.is_some(),
+            Operation::Delete => deleted_records.is_some() || added_pos.is_some(),
+            Operation::Overwrite => {
+                added_records.is_some() && (deleted_records.is_some() || added_pos.is_some())
+            }
+            Operation::Replace => {
+                added_records.is_some()
+                    || deleted_records.is_some()
+                    || added_pos.is_some()
+                    || removed_pos.is_some()
+            }
+        };
+        if !has_expected_delta {
+            return None;
+        }
+        let parent_total = child_counts
+            .total_records
+            .checked_add(deleted_records.unwrap_or(0))?
+            .checked_sub(added_records.unwrap_or(0))?;
+        let parent_pos = child_counts
+            .position_deletes
+            .checked_add(removed_pos.unwrap_or(0))?
+            .checked_sub(added_pos.unwrap_or(0))?;
+        Some(Self {
+            total_records: parent_total,
+            position_deletes: parent_pos,
+            equality_deletes: 0,
+        })
+    }
+}
+
+fn resolve_non_replace_added_records(
+    snapshot: &Snapshot,
+    cur_counts: SnapshotRowCounts,
+    parent_counts: SnapshotRowCounts,
+) -> Option<u64> {
+    match SnapshotRowCounts::parse_optional_prop(snapshot, summary_props::ADDED_RECORDS) {
+        Ok(Some(added)) => Some(added),
+        Ok(None) => match snapshot.summary().operation {
+            Operation::Append => cur_counts
+                .total_records
+                .checked_sub(parent_counts.total_records),
+            Operation::Delete => {
+                (cur_counts.total_records <= parent_counts.total_records).then_some(0)
+            }
+            Operation::Overwrite | Operation::Replace => None,
+        },
+        Err(()) => None,
+    }
+}
+
+/// Returns true when a non-`Replace` step drops or rewrites data records while position deletes
+/// remain present on both sides, which can leave shared V2 position deletes newly dangling.
+fn non_replace_may_create_dangling_pos_deletes(
+    snapshot: &Snapshot,
+    cur_counts: SnapshotRowCounts,
+    parent_counts: SnapshotRowCounts,
+    added_records: u64,
+) -> bool {
+    if parent_counts.position_deletes == 0 || cur_counts.position_deletes == 0 {
+        return false;
+    }
+    let removed_data_records = i128::from(parent_counts.total_records) + i128::from(added_records)
+        > i128::from(cur_counts.total_records);
+    let explicit_deleted_records =
+        match SnapshotRowCounts::parse_optional_prop(snapshot, summary_props::DELETED_RECORDS) {
+            Ok(Some(deleted)) => deleted > 0,
+            Ok(None) => false,
+            Err(()) => true,
+        };
+    removed_data_records || explicit_deleted_records
+}
+
+/// Returns true when a V3 `Delete` snapshot purely merges/replaces Deletion Vectors on live data
+/// files without removing any data files or V2 position delete files.
+fn is_pure_v3_dv_merge(
+    snapshot: &Snapshot,
+    cur_counts: SnapshotRowCounts,
+    parent_counts: SnapshotRowCounts,
+) -> bool {
+    if snapshot.summary().operation != Operation::Delete
+        || cur_counts.total_records != parent_counts.total_records
+        || cur_counts.position_deletes < parent_counts.position_deletes
+    {
+        return false;
+    }
+    let is_zero_or_absent = |key: &str| {
+        matches!(
+            SnapshotRowCounts::parse_optional_prop(snapshot, key),
+            Ok(None | Some(0))
+        )
+    };
+    if !is_zero_or_absent(summary_props::ADDED_RECORDS)
+        || !is_zero_or_absent(summary_props::DELETED_RECORDS)
+        || !is_zero_or_absent(summary_props::ADDED_DATA_FILES)
+        || !is_zero_or_absent(summary_props::DELETED_DATA_FILES)
+        || !is_zero_or_absent(summary_props::REMOVED_POSITION_DELETE_FILES)
+    {
+        return false;
+    }
+    let Ok(Some(removed_dvs)) =
+        SnapshotRowCounts::parse_optional_prop(snapshot, summary_props::REMOVED_DVS)
+    else {
+        return false;
+    };
+    if removed_dvs == 0 {
+        return false;
+    }
+    let Ok(Some(removed_delete_files)) =
+        SnapshotRowCounts::parse_optional_prop(snapshot, summary_props::REMOVED_DELETE_FILES)
+    else {
+        return false;
+    };
+    let Ok(Some(added_dvs)) =
+        SnapshotRowCounts::parse_optional_prop(snapshot, summary_props::ADDED_DVS)
+    else {
+        return false;
+    };
+    removed_delete_files == removed_dvs && added_dvs >= removed_dvs
+}
+
+/// Returns true when a non-`Replace` step removes position delete records, which may drop
+/// dangling V2 position deletes whose count cannot be distinguished from active deletes using
+/// snapshot summaries alone.
+fn non_replace_may_remove_dangling_pos_deletes(
+    snapshot: &Snapshot,
+    cur_counts: SnapshotRowCounts,
+    parent_counts: SnapshotRowCounts,
+) -> bool {
+    if parent_counts.position_deletes == 0 {
+        return false;
+    }
+    let net_decrease = cur_counts.position_deletes < parent_counts.position_deletes;
+    let explicit_removed = match SnapshotRowCounts::parse_optional_prop(
+        snapshot,
+        summary_props::REMOVED_POSITION_DELETES,
+    ) {
+        Ok(Some(removed)) => removed > 0,
+        Ok(None) => false,
+        Err(()) => return true,
+    };
+    if !net_decrease && !explicit_removed {
+        return false;
+    }
+    !is_pure_v3_dv_merge(snapshot, cur_counts, parent_counts)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FreshAncestorEntry {
+    live_rows: Option<u64>,
+    removed_rows_since: u64,
+    has_additions: bool,
+}
+
+#[derive(Debug, Clone)]
+struct FreshPuffinAncestors {
+    ordered_ids: Vec<i64>,
+    by_id: HashMap<i64, FreshAncestorEntry>,
+    queried_snapshot_id: i64,
+    queried_live_rows: Option<u64>,
+}
+
+/// Lanczos approximation of `ln(Gamma(x))` for `x > 0` (accurate to ~15 digits).
+fn ln_gamma(x: f64) -> f64 {
+    const COEFFS: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let z = x - 1.0;
+    let mut sum = COEFFS[0];
+    for (idx, &coeff) in COEFFS[1..].iter().enumerate() {
+        sum += coeff / (z + (idx as f64) + 1.0);
+    }
+    let t = z + 7.5;
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + sum.ln()
+}
+
+/// Evaluates `x + (1 - x) * ln(1 - x)` without catastrophic cancellation for small `x`.
+fn entropy_residual(x: f64) -> f64 {
+    if x.abs() < 1e-4 {
+        x * x * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 12.0 + x * (1.0 / 20.0 + x / 30.0))))
+    } else {
+        x + (1.0 - x) * (-x).ln_1p()
+    }
+}
+
+/// Computes `ln(P0)` for Yao's hypergeometric survival probability where `n = base_rows`,
+/// `k = live_rows < n`, `d = ndv` (`2 <= d < n`), and `c = n - n / d - k > 0`.
+fn yao_ln_p0(n: f64, k: f64, d: f64) -> f64 {
+    let m = n / d; // > 1.0 since d < n; <= n / 2 since d >= 2
+    let a = n - m;
+    let b = n - k;
+    let c = n - m - k;
+    if n <= 1_000_000.0 {
+        ln_gamma(a + 1.0) + ln_gamma(b + 1.0) - ln_gamma(n + 1.0) - ln_gamma(c + 1.0)
+    } else if c >= 10.0 {
+        let u = 1.0 / d;
+        let p = k / n;
+        let r = u / (1.0 - p);
+        let main_term =
+            n * (u * (-p).ln_1p() + entropy_residual(u) - (1.0 - p) * entropy_residual(r));
+        let half_term = 0.5 * ((-u).ln_1p() - (-r).ln_1p());
+        let corr_term = (1.0 / 12.0) * (1.0 / a + 1.0 / b - 1.0 / n - 1.0 / c);
+        main_term + half_term + corr_term
+    } else if b < 20.0 {
+        let u = 1.0 / d;
+        let stirling_ratio = -m * n.ln()
+            + n * entropy_residual(u)
+            + 0.5 * (-u).ln_1p()
+            + (1.0 / 12.0) * (1.0 / a - 1.0 / n);
+        stirling_ratio + ln_gamma(b + 1.0) - ln_gamma(c + 1.0)
+    } else {
+        // Since d >= 2 and n > 1e6, a = n - n/d >= n/2 > 500_000; combined with b >= 20
+        // and c < 10, P0 is astronomically small.
+        f64::NEG_INFINITY
+    }
+}
+
+/// Scales an ancestor Puffin NDV estimate `ndv` from `base_rows` down to `live_rows`
+/// surviving rows (e.g. after MoR or CoW deletes) using Yao's hypergeometric formula
+/// (which generalizes Cardenas's formula for sampling without replacement).
+pub(crate) fn scale_ndv_for_survival(ndv: u64, base_rows: u64, live_rows: u64) -> u64 {
+    if ndv == 0 || live_rows == 0 || base_rows == 0 {
+        return 0;
+    }
+    if live_rows >= base_rows {
+        return ndv;
+    }
+    let d0 = ndv.min(base_rows);
+    if d0 <= 1 {
+        return 1;
+    }
+    if d0 == base_rows {
+        return live_rows;
+    }
+    let n = base_rows as f64;
+    let k = live_rows as f64;
+    let d = d0 as f64;
+    let m = n / d; // > 1.0 since d0 < base_rows
+    if n - m - k <= 0.0 {
+        return d0;
+    }
+    let ln_p0 = yao_ln_p0(n, k, d);
+    let p0 = if ln_p0 >= 0.0 { 1.0 } else { ln_p0.exp() };
+    let scaled = (d * (1.0 - p0)).round();
+    if !scaled.is_finite() || scaled <= 1.0 {
+        1
+    } else {
+        (scaled as u64).clamp(1, d0.min(live_rows))
+    }
+}
+
 /// Parses a Puffin `ndv` property strictly per the Puffin specification (non-negative decimal
 /// integer with no leading or trailing whitespace).
 pub(crate) fn parse_ndv_property(value: &str) -> Option<u64> {
@@ -421,6 +843,7 @@ pub(crate) fn decode_compact_theta_sketch_ndv(bytes: &[u8]) -> Option<u64> {
 
 /// Extracts per-field NDV values from raw Puffin file bytes for the scanned snapshot
 /// and allowed field IDs.
+#[cfg(test)]
 pub(crate) fn read_puffin_ndv(
     bytes: &[u8],
     expected_snapshot_id: i64,
@@ -434,12 +857,35 @@ pub(crate) fn read_puffin_ndv(
     )
 }
 
+#[cfg(test)]
 fn read_puffin_ndv_with_budget(
     bytes: &[u8],
     expected_snapshot_id: i64,
     allowed_field_ids: &HashSet<i32>,
     max_total_decoded_bytes: usize,
 ) -> Option<HashMap<i32, u64>> {
+    read_puffin_ndv_matching(
+        bytes,
+        allowed_field_ids,
+        max_total_decoded_bytes,
+        |blob_snapshot_id| (blob_snapshot_id == expected_snapshot_id).then_some(blob_snapshot_id),
+    )
+    .map(|entries| {
+        entries
+            .into_iter()
+            .map(|(field_id, (ndv, _))| (field_id, ndv))
+            .collect()
+    })
+}
+
+/// Extracts per-field `(ndv, effective_source_snapshot_id)` from raw Puffin file bytes for blobs
+/// whose source snapshot ID is accepted by `resolve_source_snapshot`.
+fn read_puffin_ndv_matching(
+    bytes: &[u8],
+    allowed_field_ids: &HashSet<i32>,
+    max_total_decoded_bytes: usize,
+    mut resolve_source_snapshot: impl FnMut(i64) -> Option<i64>,
+) -> Option<HashMap<i32, (u64, i64)>> {
     // Minimum valid Puffin file: 4 (leading magic) + 4 (footer magic) + 4 (size) + 4 (flags) + 4 (trailing magic).
     if bytes.len() < 20 || &bytes[..4] != PUFFIN_MAGIC || &bytes[bytes.len() - 4..] != PUFFIN_MAGIC
     {
@@ -469,19 +915,23 @@ fn read_puffin_ndv_with_budget(
     let mut seen_ranges: BTreeMap<usize, usize> = BTreeMap::new();
     let mut total_decoded_bytes = 0usize;
     for blob in footer.blobs {
-        if blob.r#type != THETA_SKETCH_BLOB_TYPE
-            || blob.snapshot_id != Some(expected_snapshot_id)
-            || blob.fields.len() != 1
-        {
+        if blob.r#type != THETA_SKETCH_BLOB_TYPE || blob.fields.len() != 1 {
             continue;
         }
+        let Some(effective_source_snapshot_id) =
+            blob.snapshot_id.and_then(&mut resolve_source_snapshot)
+        else {
+            continue;
+        };
         let field_id = blob.fields[0];
         if !allowed_field_ids.contains(&field_id) {
             continue;
         }
         if let Some(raw_ndv) = blob.properties.get(NDV_PROPERTY_KEY) {
             if let Some(ndv) = parse_ndv_property(raw_ndv) {
-                result.entry(field_id).or_insert(ndv);
+                result
+                    .entry(field_id)
+                    .or_insert((ndv, effective_source_snapshot_id));
             }
             continue;
         }
@@ -562,7 +1012,7 @@ fn read_puffin_ndv_with_budget(
             }
         };
         if let Some(ndv) = decode_compact_theta_sketch_ndv(&decoded_blob) {
-            result.insert(field_id, ndv);
+            result.insert(field_id, (ndv, effective_source_snapshot_id));
         }
     }
     Some(result)
@@ -815,6 +1265,463 @@ impl IcebergScan {
             .collect()
     }
 
+    fn resolve_fresh_puffin_ancestors(
+        &self,
+        queried: &Snapshot,
+        config: &PuffinFallbackConfig,
+    ) -> FreshPuffinAncestors {
+        struct CandidateAncestor {
+            snapshot_id: i64,
+            net_live_delta: i128,
+            cumulative_churn: u64,
+            cumulative_removed: u64,
+            is_replace_only: bool,
+        }
+
+        let queried_snapshot_id = queried.snapshot_id();
+        let mut live_min: i128 = 0;
+        let mut live_max: i128 = i128::MAX;
+        let mut has_bounds = false;
+        let mut bounds_contradicted = false;
+
+        let try_narrow = |cur_min: i128,
+                          cur_max: i128,
+                          counts: SnapshotRowCounts,
+                          net_delta: i128|
+         -> Option<(i128, i128)> {
+            let (lo, hi) = counts.live_row_bounds();
+            let next_min = cur_min.max(lo.saturating_add(net_delta));
+            let next_max = cur_max.min(hi.saturating_add(net_delta));
+            (next_min <= next_max).then_some((next_min, next_max))
+        };
+
+        if let Some(queried_counts) = SnapshotRowCounts::extract(queried)
+            && let Some((next_min, next_max)) = try_narrow(live_min, live_max, queried_counts, 0)
+        {
+            live_min = next_min;
+            live_max = next_max;
+            has_bounds = true;
+        }
+
+        let mut candidates = vec![CandidateAncestor {
+            snapshot_id: queried_snapshot_id,
+            net_live_delta: 0,
+            cumulative_churn: 0,
+            cumulative_removed: 0,
+            is_replace_only: true,
+        }];
+        let mut visited = HashSet::from([queried_snapshot_id]);
+        let mut cumulative_churn: u64 = 0;
+        let mut cumulative_removed: u64 = 0;
+        let mut net_live_delta: i128 = 0;
+        let mut is_replace_only = true;
+
+        let mut current = queried;
+        while let Some(parent_id) = current.parent_snapshot_id() {
+            if !visited.insert(parent_id) {
+                break;
+            }
+            let op = &current.summary().operation;
+            if !config.allowed_operations.allows(op) {
+                break;
+            }
+            match self.snapshots.get(&parent_id) {
+                Some(parent) => {
+                    if *op == Operation::Replace {
+                        // Replace operations (compaction, file/manifest rewrites) keep logical
+                        // rows invariant even when V2 position delete files remain dangling.
+                        if let Some(parent_counts) = SnapshotRowCounts::extract(parent) {
+                            let Some((next_min, next_max)) =
+                                try_narrow(live_min, live_max, parent_counts, net_live_delta)
+                            else {
+                                bounds_contradicted = true;
+                                break;
+                            };
+                            live_min = next_min;
+                            live_max = next_max;
+                            has_bounds = true;
+                        }
+                        candidates.push(CandidateAncestor {
+                            snapshot_id: parent_id,
+                            net_live_delta,
+                            cumulative_churn,
+                            cumulative_removed,
+                            is_replace_only,
+                        });
+                        current = parent;
+                        continue;
+                    }
+                    let (Some(cur_counts), Some(parent_counts)) = (
+                        SnapshotRowCounts::extract(current),
+                        SnapshotRowCounts::extract(parent),
+                    ) else {
+                        break;
+                    };
+                    if cur_counts.equality_deletes > 0 || parent_counts.equality_deletes > 0 {
+                        break;
+                    }
+                    let Some(added_records) =
+                        resolve_non_replace_added_records(current, cur_counts, parent_counts)
+                    else {
+                        break;
+                    };
+                    if non_replace_may_create_dangling_pos_deletes(
+                        current,
+                        cur_counts,
+                        parent_counts,
+                        added_records,
+                    ) || non_replace_may_remove_dangling_pos_deletes(
+                        current,
+                        cur_counts,
+                        parent_counts,
+                    ) {
+                        break;
+                    }
+                    let step_delta = cur_counts.raw_live_signed() - parent_counts.raw_live_signed();
+                    if step_delta > i128::from(added_records) {
+                        // Removing dangling position deletes on a non-Replace step inflates raw_live_signed.
+                        break;
+                    }
+                    let step_removed = (i128::from(added_records) - step_delta).max(0) as u64;
+                    let step_churn = added_records.saturating_add(step_removed);
+                    let next_churn = cumulative_churn.saturating_add(step_churn);
+                    let next_net_delta = net_live_delta.saturating_add(step_delta);
+                    let Some((next_min, next_max)) =
+                        try_narrow(live_min, live_max, parent_counts, next_net_delta)
+                    else {
+                        bounds_contradicted = true;
+                        break;
+                    };
+                    let parent_live_upper = next_max.saturating_sub(next_net_delta);
+                    if next_churn > 0 && !config.within_drift(next_churn, parent_live_upper) {
+                        break;
+                    }
+                    live_min = next_min;
+                    live_max = next_max;
+                    has_bounds = true;
+                    cumulative_churn = next_churn;
+                    cumulative_removed = cumulative_removed.saturating_add(step_removed);
+                    net_live_delta = next_net_delta;
+                    is_replace_only = false;
+                    candidates.push(CandidateAncestor {
+                        snapshot_id: parent_id,
+                        net_live_delta,
+                        cumulative_churn,
+                        cumulative_removed,
+                        is_replace_only,
+                    });
+                    current = parent;
+                }
+                None => {
+                    // Parent snapshot has been expired from metadata.snapshots.
+                    if *op == Operation::Replace {
+                        if let Some(cur_counts) = SnapshotRowCounts::extract(current)
+                            && let Some(parent_counts) =
+                                SnapshotRowCounts::infer_parent(current, cur_counts)
+                        {
+                            let Some((next_min, next_max)) =
+                                try_narrow(live_min, live_max, parent_counts, net_live_delta)
+                            else {
+                                bounds_contradicted = true;
+                                break;
+                            };
+                            live_min = next_min;
+                            live_max = next_max;
+                            has_bounds = true;
+                        }
+                        candidates.push(CandidateAncestor {
+                            snapshot_id: parent_id,
+                            net_live_delta,
+                            cumulative_churn,
+                            cumulative_removed,
+                            is_replace_only,
+                        });
+                    } else if let Some(cur_counts) = SnapshotRowCounts::extract(current)
+                        && let Some(parent_counts) =
+                            SnapshotRowCounts::infer_parent(current, cur_counts)
+                        && let Some(added_records) =
+                            resolve_non_replace_added_records(current, cur_counts, parent_counts)
+                        && !non_replace_may_create_dangling_pos_deletes(
+                            current,
+                            cur_counts,
+                            parent_counts,
+                            added_records,
+                        )
+                        && !non_replace_may_remove_dangling_pos_deletes(
+                            current,
+                            cur_counts,
+                            parent_counts,
+                        )
+                    {
+                        let step_delta =
+                            cur_counts.raw_live_signed() - parent_counts.raw_live_signed();
+                        if step_delta <= i128::from(added_records) {
+                            let step_removed =
+                                (i128::from(added_records) - step_delta).max(0) as u64;
+                            let step_churn = added_records.saturating_add(step_removed);
+                            let next_churn = cumulative_churn.saturating_add(step_churn);
+                            let next_net_delta = net_live_delta.saturating_add(step_delta);
+                            match try_narrow(live_min, live_max, parent_counts, next_net_delta) {
+                                Some((next_min, next_max)) => {
+                                    let parent_live_upper = next_max.saturating_sub(next_net_delta);
+                                    if next_churn == 0
+                                        || config.within_drift(next_churn, parent_live_upper)
+                                    {
+                                        live_min = next_min;
+                                        live_max = next_max;
+                                        has_bounds = true;
+                                        cumulative_removed =
+                                            cumulative_removed.saturating_add(step_removed);
+                                        candidates.push(CandidateAncestor {
+                                            snapshot_id: parent_id,
+                                            net_live_delta: next_net_delta,
+                                            cumulative_churn: next_churn,
+                                            cumulative_removed,
+                                            is_replace_only: false,
+                                        });
+                                    }
+                                }
+                                None => {
+                                    bounds_contradicted = true;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // If logical live-row bounds are still loose when the fallback walk stopped (for example
+        // because drift exceeded the threshold or an operation is excluded from allowed operations),
+        // peek further back purely to resolve dangling position deletes without expanding the
+        // candidate ancestor set.
+        if has_bounds && !bounds_contradicted && live_min < live_max {
+            let mut peek_visited = HashSet::from([current.snapshot_id()]);
+            let mut peek = current;
+            let mut peek_net = net_live_delta;
+            for _ in 0..MAX_LIVE_BOUND_PEEK_STEPS {
+                if live_min >= live_max {
+                    break;
+                }
+                let Some(parent_id) = peek.parent_snapshot_id() else {
+                    break;
+                };
+                if !peek_visited.insert(parent_id) {
+                    break;
+                }
+                let op = &peek.summary().operation;
+                match self.snapshots.get(&parent_id) {
+                    Some(parent) => {
+                        if *op == Operation::Replace {
+                            if let Some(parent_counts) = SnapshotRowCounts::extract(parent) {
+                                let Some((next_min, next_max)) =
+                                    try_narrow(live_min, live_max, parent_counts, peek_net)
+                                else {
+                                    bounds_contradicted = true;
+                                    break;
+                                };
+                                live_min = next_min;
+                                live_max = next_max;
+                            }
+                            peek = parent;
+                            continue;
+                        }
+                        let (Some(cur_counts), Some(parent_counts)) = (
+                            SnapshotRowCounts::extract(peek),
+                            SnapshotRowCounts::extract(parent),
+                        ) else {
+                            break;
+                        };
+                        if cur_counts.equality_deletes > 0 || parent_counts.equality_deletes > 0 {
+                            break;
+                        }
+                        let Some(added_records) =
+                            resolve_non_replace_added_records(peek, cur_counts, parent_counts)
+                        else {
+                            break;
+                        };
+                        if non_replace_may_create_dangling_pos_deletes(
+                            peek,
+                            cur_counts,
+                            parent_counts,
+                            added_records,
+                        ) || non_replace_may_remove_dangling_pos_deletes(
+                            peek,
+                            cur_counts,
+                            parent_counts,
+                        ) {
+                            break;
+                        }
+                        let step_delta =
+                            cur_counts.raw_live_signed() - parent_counts.raw_live_signed();
+                        if step_delta > i128::from(added_records) {
+                            break;
+                        }
+                        peek_net = peek_net.saturating_add(step_delta);
+                        let Some((next_min, next_max)) =
+                            try_narrow(live_min, live_max, parent_counts, peek_net)
+                        else {
+                            bounds_contradicted = true;
+                            break;
+                        };
+                        live_min = next_min;
+                        live_max = next_max;
+                        peek = parent;
+                    }
+                    None => {
+                        if let Some(cur_counts) = SnapshotRowCounts::extract(peek)
+                            && let Some(parent_counts) =
+                                SnapshotRowCounts::infer_parent(peek, cur_counts)
+                        {
+                            if *op == Operation::Replace {
+                                match try_narrow(live_min, live_max, parent_counts, peek_net) {
+                                    Some((next_min, next_max)) => {
+                                        live_min = next_min;
+                                        live_max = next_max;
+                                    }
+                                    None => {
+                                        bounds_contradicted = true;
+                                    }
+                                }
+                            } else if let Some(added_records) =
+                                resolve_non_replace_added_records(peek, cur_counts, parent_counts)
+                                && !non_replace_may_create_dangling_pos_deletes(
+                                    peek,
+                                    cur_counts,
+                                    parent_counts,
+                                    added_records,
+                                )
+                                && !non_replace_may_remove_dangling_pos_deletes(
+                                    peek,
+                                    cur_counts,
+                                    parent_counts,
+                                )
+                            {
+                                let step_delta =
+                                    cur_counts.raw_live_signed() - parent_counts.raw_live_signed();
+                                if step_delta <= i128::from(added_records) {
+                                    let next_peek_net = peek_net.saturating_add(step_delta);
+                                    match try_narrow(
+                                        live_min,
+                                        live_max,
+                                        parent_counts,
+                                        next_peek_net,
+                                    ) {
+                                        Some((next_min, next_max)) => {
+                                            live_min = next_min;
+                                            live_max = next_max;
+                                        }
+                                        None => {
+                                            bounds_contradicted = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        let queried_live_rows = if has_bounds && !bounds_contradicted && live_min == live_max {
+            u64::try_from(live_min).ok()
+        } else {
+            None
+        };
+
+        let mut ordered_ids = Vec::with_capacity(candidates.len());
+        let mut by_id = HashMap::with_capacity(candidates.len());
+        for candidate in candidates {
+            if candidate.snapshot_id == queried_snapshot_id || candidate.is_replace_only {
+                ordered_ids.push(candidate.snapshot_id);
+                by_id.insert(
+                    candidate.snapshot_id,
+                    FreshAncestorEntry {
+                        live_rows: queried_live_rows,
+                        removed_rows_since: 0,
+                        has_additions: false,
+                    },
+                );
+                continue;
+            }
+            let Some(q_live) = queried_live_rows else {
+                break;
+            };
+            let Ok(entry_live) = u64::try_from(i128::from(q_live) - candidate.net_live_delta)
+            else {
+                break;
+            };
+            if !config.within_drift(candidate.cumulative_churn, i128::from(entry_live)) {
+                break;
+            }
+            ordered_ids.push(candidate.snapshot_id);
+            by_id.insert(
+                candidate.snapshot_id,
+                FreshAncestorEntry {
+                    live_rows: Some(entry_live),
+                    removed_rows_since: candidate.cumulative_removed,
+                    has_additions: candidate.cumulative_churn > candidate.cumulative_removed,
+                },
+            );
+        }
+
+        FreshPuffinAncestors {
+            ordered_ids,
+            by_id,
+            queried_snapshot_id,
+            queried_live_rows,
+        }
+    }
+
+    fn resolve_blob_source_snapshot(
+        &self,
+        fresh: &FreshPuffinAncestors,
+        file_snapshot_id: i64,
+        blob_snapshot_id: i64,
+    ) -> Option<i64> {
+        // Exact inheritance is independent of the configured fallback operations.
+        if is_replace_ancestor(file_snapshot_id, blob_snapshot_id, |id| {
+            self.snapshots.get(&id)
+        }) {
+            return Some(file_snapshot_id);
+        }
+        fresh
+            .by_id
+            .contains_key(&blob_snapshot_id)
+            .then_some(blob_snapshot_id)
+    }
+
+    fn scale_blob_ndv(
+        fresh: &FreshPuffinAncestors,
+        effective_source_snapshot_id: i64,
+        ndv: u64,
+    ) -> Option<u64> {
+        if effective_source_snapshot_id == fresh.queried_snapshot_id {
+            return Some(ndv);
+        }
+        let Some(entry) = fresh.by_id.get(&effective_source_snapshot_id) else {
+            return Some(ndv);
+        };
+        // An all-null ancestor gives no estimate for values introduced by new rows.
+        if ndv == 0 && entry.has_additions {
+            return None;
+        }
+        if entry.removed_rows_since == 0 {
+            return Some(ndv);
+        }
+        let (Some(base_live), Some(queried_live)) = (entry.live_rows, fresh.queried_live_rows)
+        else {
+            return Some(ndv);
+        };
+        if queried_live < base_live {
+            Some(scale_ndv_for_survival(ndv, base_live, queried_live))
+        } else {
+            Some(ndv)
+        }
+    }
+
     async fn load_table_ndv(
         &self,
         session: &dyn Session,
@@ -823,88 +1730,131 @@ impl IcebergScan {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return HashMap::new();
         };
-        if !report_column_stats_enabled(session) {
+        if !report_column_stats_enabled(session) || self.statistics_files.is_empty() {
             return HashMap::new();
         }
-        let snapshot_id = snapshot.snapshot_id();
-        let matching_files: Vec<&StatisticsFile> = self
-            .statistics_files
-            .iter()
-            .filter(|file| file.snapshot_id == snapshot_id)
-            .collect();
-        if matching_files.is_empty() {
-            return HashMap::new();
-        }
-
         let allowed_field_ids = self.eligible_ndv_field_ids();
         if allowed_field_ids.is_empty() {
             return HashMap::new();
         }
 
-        let mut ndv_by_field_id: HashMap<i32, u64> = HashMap::new();
-        let mut files_needing_puffin_read: Vec<&StatisticsFile> = Vec::new();
+        let config = PuffinFallbackConfig::resolve(session);
+        let fresh = self.resolve_fresh_puffin_ancestors(snapshot, &config);
 
-        for file in matching_files {
-            let mut needs_file_read = file.blob_metadata.is_empty();
-            for blob in &file.blob_metadata {
-                if blob.r#type != THETA_SKETCH_BLOB_TYPE
-                    || blob.snapshot_id != snapshot_id
-                    || blob.fields.len() != 1
-                {
-                    continue;
-                }
-                let field_id = blob.fields[0];
-                if !allowed_field_ids.contains(&field_id) {
-                    continue;
-                }
-                match blob.properties.get(NDV_PROPERTY_KEY) {
-                    Some(raw_ndv) => match parse_ndv_property(raw_ndv) {
-                        Some(ndv) => {
-                            ndv_by_field_id.insert(field_id, ndv);
-                        }
-                        None => {
-                            log::debug!(
-                                "Ignoring invalid Iceberg NDV property '{raw_ndv}' for field ID {field_id} in {}",
-                                file.statistics_path
-                            );
-                        }
-                    },
-                    None => {
-                        needs_file_read = true;
-                    }
-                }
-            }
-            if needs_file_read && file.key_metadata.is_none() {
-                files_needing_puffin_read.push(file);
+        let mut files_by_snapshot: HashMap<i64, Vec<&StatisticsFile>> = HashMap::new();
+        for file in &self.statistics_files {
+            if fresh.by_id.contains_key(&file.snapshot_id) {
+                files_by_snapshot
+                    .entry(file.snapshot_id)
+                    .or_default()
+                    .push(file);
             }
         }
+        if files_by_snapshot.is_empty() {
+            return HashMap::new();
+        }
 
-        for file in files_needing_puffin_read {
-            let bytes = match self
-                .read_statistics_file_bytes(
-                    session,
-                    store_ctx,
-                    &file.statistics_path,
-                    MAX_PUFFIN_STATS_BYTES,
-                )
-                .await
-            {
-                Some(bytes) => bytes,
-                None => continue,
+        // Keep an unknown estimate in the map to avoid reviving an older sketch.
+        let mut ndv_by_field_id: HashMap<i32, Option<u64>> = HashMap::new();
+
+        for &candidate_snapshot_id in &fresh.ordered_ids {
+            if ndv_by_field_id.len() == allowed_field_ids.len() {
+                break;
+            }
+            let Some(matching_files) = files_by_snapshot.get(&candidate_snapshot_id) else {
+                continue;
             };
-            if let Some(parsed) = read_puffin_ndv(&bytes, snapshot_id, &allowed_field_ids) {
-                for (field_id, ndv) in parsed {
-                    ndv_by_field_id.entry(field_id).or_insert(ndv);
+            let mut files_needing_puffin_read: Vec<&StatisticsFile> = Vec::new();
+
+            for &file in matching_files {
+                let mut needs_file_read = file.blob_metadata.is_empty();
+                for blob in &file.blob_metadata {
+                    if blob.r#type != THETA_SKETCH_BLOB_TYPE || blob.fields.len() != 1 {
+                        continue;
+                    }
+                    let Some(effective_source_snapshot_id) = self.resolve_blob_source_snapshot(
+                        &fresh,
+                        file.snapshot_id,
+                        blob.snapshot_id,
+                    ) else {
+                        continue;
+                    };
+                    let field_id = blob.fields[0];
+                    if !allowed_field_ids.contains(&field_id)
+                        || ndv_by_field_id.contains_key(&field_id)
+                    {
+                        continue;
+                    }
+                    match blob.properties.get(NDV_PROPERTY_KEY) {
+                        Some(raw_ndv) => match parse_ndv_property(raw_ndv) {
+                            Some(ndv) => {
+                                let scaled =
+                                    Self::scale_blob_ndv(&fresh, effective_source_snapshot_id, ndv);
+                                ndv_by_field_id.insert(field_id, scaled);
+                            }
+                            None => {
+                                log::debug!(
+                                    "Ignoring invalid Iceberg NDV property '{raw_ndv}' for field ID {field_id} in {}",
+                                    file.statistics_path
+                                );
+                            }
+                        },
+                        None => {
+                            needs_file_read = true;
+                        }
+                    }
                 }
-            } else {
-                log::debug!(
-                    "Ignoring unreadable or incompatible Puffin statistics file {}",
-                    file.statistics_path
-                );
+                if needs_file_read && file.key_metadata.is_none() {
+                    files_needing_puffin_read.push(file);
+                }
+            }
+
+            for file in files_needing_puffin_read {
+                if ndv_by_field_id.len() == allowed_field_ids.len() {
+                    break;
+                }
+                let bytes = match self
+                    .read_statistics_file_bytes(
+                        session,
+                        store_ctx,
+                        &file.statistics_path,
+                        MAX_PUFFIN_STATS_BYTES,
+                    )
+                    .await
+                {
+                    Some(bytes) => bytes,
+                    None => continue,
+                };
+                if let Some(parsed) = read_puffin_ndv_matching(
+                    &bytes,
+                    &allowed_field_ids,
+                    MAX_TOTAL_DECODED_SKETCH_BYTES,
+                    |blob_snapshot_id| {
+                        self.resolve_blob_source_snapshot(
+                            &fresh,
+                            file.snapshot_id,
+                            blob_snapshot_id,
+                        )
+                    },
+                ) {
+                    for (field_id, (ndv, effective_source_snapshot_id)) in parsed {
+                        ndv_by_field_id.entry(field_id).or_insert_with(|| {
+                            Self::scale_blob_ndv(&fresh, effective_source_snapshot_id, ndv)
+                        });
+                    }
+                } else {
+                    log::debug!(
+                        "Ignoring unreadable or incompatible Puffin statistics file {}",
+                        file.statistics_path
+                    );
+                }
             }
         }
 
         ndv_by_field_id
+            .into_iter()
+            .filter_map(|(id, ndv)| ndv.map(|n| (id, n)))
+            .collect()
     }
 
     async fn read_statistics_file_bytes(
@@ -4695,6 +5645,1413 @@ mod tests {
         let fx_stats = summary.identity_column_stats.get(&2).expect("fx stats");
         assert_eq!(fx_stats.distinct_count, 1);
         assert_eq!(fx_stats.null_count, ((n - 1) as u64) * 10);
+        Ok(())
+    }
+
+    #[test]
+    fn scale_ndv_for_survival_matches_yao_and_cardenas_boundaries() {
+        // Boundary conditions
+        assert_eq!(scale_ndv_for_survival(0, 1000, 500), 0);
+        assert_eq!(scale_ndv_for_survival(500, 1000, 0), 0);
+        assert_eq!(scale_ndv_for_survival(500, 0, 500), 0);
+        assert_eq!(scale_ndv_for_survival(500, 1000, 1000), 500);
+        assert_eq!(scale_ndv_for_survival(500, 1000, 1200), 500);
+        assert_eq!(scale_ndv_for_survival(1, 1000, 1), 1);
+
+        // Unique key (D == N): exact linear survival
+        assert_eq!(scale_ndv_for_survival(1000, 1000, 900), 900);
+        assert_eq!(scale_ndv_for_survival(1000, 1000, 500), 500);
+
+        // Multiplicity m = 2: 500 * (1 - 100*99 / (1000*999)) = 495.045 -> 495
+        assert_eq!(scale_ndv_for_survival(500, 1000, 900), 495);
+        // Multiplicity m = 2 at 50% survival: 500 * (1 - 500*499 / (1000*999)) = 375.125 -> 375
+        assert_eq!(scale_ndv_for_survival(500, 1000, 500), 375);
+
+        // Low cardinality (m = 250): deleting 100 or 500 rows leaves all 4 distinct values intact
+        assert_eq!(scale_ndv_for_survival(4, 1000, 900), 4);
+        assert_eq!(scale_ndv_for_survival(4, 1000, 500), 4);
+
+        // Large-scale Stirling regime (N > 1e6)
+        assert_eq!(
+            scale_ndv_for_survival(10_000_000, 10_000_000, 8_000_000),
+            8_000_000
+        );
+        let large_m2 = scale_ndv_for_survival(5_000_000, 10_000_000, 5_000_000);
+        assert!((3_749_990..=3_750_010).contains(&large_m2), "{large_m2}");
+        assert_eq!(scale_ndv_for_survival(100, 10_000_000, 8_000_000), 100);
+
+        // Large-scale Cardenas regime (tiny survival rate k << N, k/D = 0.5 -> ~3935)
+        let cardenas = scale_ndv_for_survival(10_000, 10_000_000, 5_000);
+        assert!((3_930..=3_940).contains(&cardenas), "{cardenas}");
+
+        // Large-scale boundary regime (b < 20, small deleted count)
+        let small_del = scale_ndv_for_survival(6_666_667, 10_000_000, 9_999_998);
+        assert!((6_666_665..=6_666_667).contains(&small_del), "{small_del}");
+
+        // Monotonicity in live_rows
+        let mut prev = 0;
+        for live in (0..=1000).step_by(50) {
+            let scaled = scale_ndv_for_survival(500, 1000, live);
+            assert!(
+                scaled >= prev,
+                "non-monotonic at live={live}: {scaled} < {prev}"
+            );
+            assert!(scaled <= live.min(500));
+            prev = scaled;
+        }
+    }
+
+    #[tokio::test]
+    async fn load_table_ndv_ancestor_fallback_drift_operations_mor_scaling_and_expiration()
+    -> datafusion::common::Result<()> {
+        let schema = Schema::builder()
+            .with_schema_id(1)
+            .with_fields([
+                Arc::new(NestedField::optional(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "pair",
+                    Type::Primitive(PrimitiveType::Int),
+                )),
+                Arc::new(NestedField::optional(
+                    3,
+                    "cat",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("schema");
+
+        let make_snap =
+            |id: i64, parent: Option<i64>, op: Operation, props: &[(&str, &str)]| -> Snapshot {
+                let mut summary = Summary::new(op);
+                for &(k, v) in props {
+                    summary = summary.with_property(k, v);
+                }
+                let mut builder = Snapshot::builder()
+                    .with_snapshot_id(id)
+                    .with_sequence_number(id)
+                    .with_timestamp_ms(id * 1000)
+                    .with_manifest_list(format!("memory:///t/metadata/snap-{id}.avro"))
+                    .with_summary(summary)
+                    .with_schema_id(1);
+                if let Some(p) = parent {
+                    builder = builder.with_parent_snapshot_id(p);
+                }
+                builder.build().expect("snapshot")
+            };
+
+        let make_stats_file = |file_snap: i64, blob_snap: i64, path: &str| StatisticsFile {
+            snapshot_id: file_snap,
+            statistics_path: path.into(),
+            file_size_in_bytes: 100,
+            file_footer_size_in_bytes: 40,
+            key_metadata: None,
+            blob_metadata: vec![
+                BlobMetadata {
+                    r#type: THETA_SKETCH_BLOB_TYPE.into(),
+                    snapshot_id: blob_snap,
+                    sequence_number: blob_snap,
+                    fields: vec![1],
+                    properties: HashMap::from([("ndv".into(), "1000".into())]),
+                },
+                BlobMetadata {
+                    r#type: THETA_SKETCH_BLOB_TYPE.into(),
+                    snapshot_id: blob_snap,
+                    sequence_number: blob_snap,
+                    fields: vec![2],
+                    properties: HashMap::from([("ndv".into(), "500".into())]),
+                },
+                BlobMetadata {
+                    r#type: THETA_SKETCH_BLOB_TYPE.into(),
+                    snapshot_id: blob_snap,
+                    sequence_number: blob_snap,
+                    fields: vec![3],
+                    properties: HashMap::from([("ndv".into(), "4".into())]),
+                },
+            ],
+        };
+
+        let state_with =
+            |stats_config: IcebergStatisticsConfig| {
+                SessionStateBuilder::new()
+                    .with_config(SessionConfig::new().with_extension(Arc::new(
+                        IcebergStatisticsSessionConfig::new(stats_config),
+                    )))
+                    .build()
+            };
+
+        let table_url = Url::parse("memory:///t/").expect("url");
+        let store = Arc::new(InMemory::new());
+        let store_ctx = StoreContext::new(store.clone(), &table_url)?;
+
+        // S1: 1000 rows (stats computed here)
+        let s1 = make_snap(1, None, Operation::Append, &[("total-records", "1000")]);
+        // S2: Append +80 rows (8% drift <= 10% default)
+        let s2 = make_snap(
+            2,
+            Some(1),
+            Operation::Append,
+            &[("total-records", "1080"), ("added-records", "80")],
+        );
+        // S3: Replace (compaction of S2 -> 0 logical churn)
+        let s3 = make_snap(3, Some(2), Operation::Replace, &[("total-records", "1080")]);
+        // S4: Append +70 rows (cumulative 150 / 1000 = 15% > 10% default, <= 20% custom)
+        let s4 = make_snap(
+            4,
+            Some(3),
+            Operation::Append,
+            &[("total-records", "1150"), ("added-records", "70")],
+        );
+        // S5: Overwrite of S1 (same row count, blocked by default operations)
+        let s5 = make_snap(
+            5,
+            Some(1),
+            Operation::Overwrite,
+            &[
+                ("total-records", "1000"),
+                ("added-records", "50"),
+                ("deleted-records", "50"),
+            ],
+        );
+        // S6: MoR Delete on S1 (100 position deletes -> 900 live rows, 10% drift)
+        let s6 = make_snap(
+            6,
+            Some(1),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-position-deletes", "100"),
+                ("added-position-deletes", "100"),
+            ],
+        );
+        // S7: MoR Delete on S1 with equality deletes -> blocked conservatively
+        let s7 = make_snap(
+            7,
+            Some(1),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-equality-deletes", "5"),
+                ("added-equality-deletes", "5"),
+            ],
+        );
+
+        let all_snaps: HashMap<i64, Snapshot> = [&s1, &s2, &s3, &s4, &s5, &s6, &s7]
+            .into_iter()
+            .map(|s| (s.snapshot_id(), s.clone()))
+            .collect();
+
+        let build_scan =
+            |snap: &Snapshot, snaps: &HashMap<i64, Snapshot>, stats_files: Vec<StatisticsFile>| {
+                let mut scan = IcebergScan::new(
+                    "memory:///t/",
+                    schema.clone(),
+                    snap.clone(),
+                    vec![PartitionSpec::unpartitioned_spec()],
+                    0,
+                )
+                .expect("scan");
+                scan.snapshots = Arc::new(snaps.clone());
+                scan.statistics_files = stats_files;
+                scan
+            };
+
+        let s1_stats = vec![make_stats_file(1, 1, "metadata/s1.stats")];
+        let default_state = state_with(IcebergStatisticsConfig::default());
+
+        // 1. S3 (Replace -> Append 8% -> S1): within default 10% drift -> inherits S1 NDV!
+        let scan_s3 = build_scan(&s3, &all_snaps, s1_stats.clone());
+        assert_eq!(
+            scan_s3.load_table_ndv(&default_state, &store_ctx).await,
+            HashMap::from([(1, 1000), (2, 500), (3, 4)])
+        );
+
+        // 2. S4 (15% cumulative drift): rejected under default 10%, accepted when raised to 20%
+        let scan_s4 = build_scan(&s4, &all_snaps, s1_stats.clone());
+        assert!(
+            scan_s4
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+        let drift20_state = state_with(IcebergStatisticsConfig {
+            puffin_ndv_max_row_drift: 0.20,
+            ..IcebergStatisticsConfig::default()
+        });
+        assert_eq!(
+            scan_s4.load_table_ndv(&drift20_state, &store_ctx).await,
+            HashMap::from([(1, 1000), (2, 500), (3, 4)])
+        );
+        // Empty fallback operations disables ancestor fallback completely.
+        let strict_state = state_with(IcebergStatisticsConfig {
+            puffin_ndv_max_row_drift: 0.20,
+            puffin_ndv_fallback_operations: vec![],
+            ..IcebergStatisticsConfig::default()
+        });
+        assert!(
+            scan_s4
+                .load_table_ndv(&strict_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        // 3. S5 (Overwrite): blocked by default, allowed when overwrite is enabled + drift allows churn=100 (10%)
+        let scan_s5 = build_scan(&s5, &all_snaps, s1_stats.clone());
+        assert!(
+            scan_s5
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+        let allow_overwrite = state_with(IcebergStatisticsConfig {
+            puffin_ndv_fallback_operations: vec![
+                IcebergFallbackOperation::Append,
+                IcebergFallbackOperation::Replace,
+                IcebergFallbackOperation::Delete,
+                IcebergFallbackOperation::Overwrite,
+            ],
+            ..IcebergStatisticsConfig::default()
+        });
+        assert_eq!(
+            scan_s5.load_table_ndv(&allow_overwrite, &store_ctx).await,
+            HashMap::from([(1, 1000), (2, 500), (3, 4)])
+        );
+
+        // 4. S6 (MoR position delete 100/1000 -> 90% survival): Yao/Cardenas NDV scaling!
+        let scan_s6 = build_scan(&s6, &all_snaps, s1_stats.clone());
+        assert_eq!(
+            scan_s6.load_table_ndv(&default_state, &store_ctx).await,
+            HashMap::from([(1, 900), (2, 495), (3, 4)])
+        );
+
+        // 5. S7 (added equality deletes): conservatively rejected
+        let scan_s7 = build_scan(&s7, &all_snaps, s1_stats.clone());
+        assert!(
+            scan_s7
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        // 6. Expired source snapshot stand-in: S1 expired, S8 (Replace, parent=1) has carried-forward
+        //    StatisticsFile(8) with blob.snapshot_id = 1. Must NOT drop to empty!
+        let s8 = make_snap(8, Some(1), Operation::Replace, &[("total-records", "1000")]);
+        let expired_snaps = HashMap::from([(8, s8.clone())]);
+        let scan_s8 = build_scan(
+            &s8,
+            &expired_snaps,
+            vec![make_stats_file(8, 1, "metadata/s8.stats")],
+        );
+        assert_eq!(
+            scan_s8.load_table_ndv(&default_state, &store_ctx).await,
+            HashMap::from([(1, 1000), (2, 500), (3, 4)])
+        );
+
+        // 7. Expired parent S1 when StatisticsFile(1) is still present and S6 (MoR Delete, parent=1)
+        //    carries delta summary properties: infers parent live rows and scales NDV!
+        let expired_parent_snaps = HashMap::from([(6, s6.clone())]);
+        let scan_s6_expired_parent = build_scan(&s6, &expired_parent_snaps, s1_stats);
+        assert_eq!(
+            scan_s6_expired_parent
+                .load_table_ndv(&default_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 900), (2, 495), (3, 4)])
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn yao_ln_p0_stirling_small_delete_regime_matches_exact() {
+        // Exact integer-multiplicity check using falling-factorial log-ratio (zero cancellation):
+        // P0 = prod_{j=0..m-1} (b - j) / (n - j).
+        let mut checked = 0usize;
+        for n in [1_441_440.0_f64, 3_603_600.0, 10_810_800.0] {
+            for b in [5usize, 10, 15, 19] {
+                let k = n - (b as f64);
+                for m_int in 2..b {
+                    if !(n as usize).is_multiple_of(m_int) {
+                        continue;
+                    }
+                    let d = n / (m_int as f64);
+                    let c = (b - m_int) as f64;
+                    if c <= 0.0 || c >= 10.0 {
+                        continue;
+                    }
+                    let exact: f64 = (0..m_int)
+                        .map(|j| (((b - j) as f64) / (n - (j as f64))).ln())
+                        .sum();
+                    let approx = yao_ln_p0(n, k, d);
+                    let err = (approx - exact).abs();
+                    assert!(
+                        err < 1e-11,
+                        "Stirling error too large for n={n}, b={b}, m={m_int}: approx={approx}, exact={exact}, err={err}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(
+            checked > 50,
+            "expected >50 small-delete cases, got {checked}"
+        );
+
+        // Non-integer multiplicity check near the N = 1e6 threshold against Lanczos ln_gamma.
+        let n = 1_000_001.0_f64;
+        for b in [5.0_f64, 10.0, 15.0, 19.0] {
+            let k = n - b;
+            for m_int in 2..(b as usize) {
+                let d = (n / (m_int as f64)).round();
+                let m = n / d;
+                let c = n - m - k;
+                if c <= 0.0 || c >= 10.0 {
+                    continue;
+                }
+                let a = n - m;
+                let exact =
+                    ln_gamma(a + 1.0) + ln_gamma(b + 1.0) - ln_gamma(n + 1.0) - ln_gamma(c + 1.0);
+                let approx = yao_ln_p0(n, k, d);
+                let err = (approx - exact).abs();
+                assert!(
+                    err < 1e-7,
+                    "Stirling error too large for n={n}, b={b}, d={d}: approx={approx}, exact={exact}, err={err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn load_table_ndv_dangling_pos_deletes_equality_deletes_strict_carried_forward_and_empty_parent()
+    -> datafusion::common::Result<()> {
+        let schema = Schema::builder()
+            .with_schema_id(1)
+            .with_fields([
+                Arc::new(NestedField::optional(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "cat",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .map_err(|e| DataFusionError::Internal(e.to_string()))?;
+
+        let make_snap = |id: i64,
+                         parent: Option<i64>,
+                         op: Operation,
+                         props: &[(&str, &str)]|
+         -> datafusion::common::Result<Snapshot> {
+            let mut summary = Summary::new(op);
+            for &(k, v) in props {
+                summary = summary.with_property(k, v);
+            }
+            let mut builder = Snapshot::builder()
+                .with_snapshot_id(id)
+                .with_sequence_number(id)
+                .with_timestamp_ms(id * 1000)
+                .with_manifest_list(format!("memory:///t2/metadata/snap-{id}.avro"))
+                .with_summary(summary)
+                .with_schema_id(1);
+            if let Some(p) = parent {
+                builder = builder.with_parent_snapshot_id(p);
+            }
+            builder
+                .build()
+                .map_err(|e| DataFusionError::Internal(e.to_string()))
+        };
+
+        let make_stats =
+            |file_snap: i64, blob_snap: i64, id_ndv: u64, cat_ndv: u64| StatisticsFile {
+                snapshot_id: file_snap,
+                statistics_path: format!("metadata/s{file_snap}.stats"),
+                file_size_in_bytes: 100,
+                file_footer_size_in_bytes: 40,
+                key_metadata: None,
+                blob_metadata: vec![
+                    BlobMetadata {
+                        r#type: THETA_SKETCH_BLOB_TYPE.into(),
+                        snapshot_id: blob_snap,
+                        sequence_number: blob_snap,
+                        fields: vec![1],
+                        properties: HashMap::from([("ndv".into(), id_ndv.to_string())]),
+                    },
+                    BlobMetadata {
+                        r#type: THETA_SKETCH_BLOB_TYPE.into(),
+                        snapshot_id: blob_snap,
+                        sequence_number: blob_snap,
+                        fields: vec![2],
+                        properties: HashMap::from([("ndv".into(), cat_ndv.to_string())]),
+                    },
+                ],
+            };
+
+        let state_with =
+            |stats_config: IcebergStatisticsConfig| {
+                SessionStateBuilder::new()
+                    .with_config(SessionConfig::new().with_extension(Arc::new(
+                        IcebergStatisticsSessionConfig::new(stats_config),
+                    )))
+                    .build()
+            };
+
+        let table_url =
+            Url::parse("memory:///t2/").map_err(|e| DataFusionError::Internal(e.to_string()))?;
+        let store_ctx = StoreContext::new(Arc::new(InMemory::new()), &table_url)?;
+
+        let build_scan = |snap: &Snapshot,
+                          snaps: &[&Snapshot],
+                          stats_files: Vec<StatisticsFile>|
+         -> datafusion::common::Result<IcebergScan> {
+            let mut scan = IcebergScan::new(
+                "memory:///t2/",
+                schema.clone(),
+                snap.clone(),
+                vec![PartitionSpec::unpartitioned_spec()],
+                0,
+            )?;
+            scan.snapshots = Arc::new(
+                snaps
+                    .iter()
+                    .map(|s| (s.snapshot_id(), (*s).clone()))
+                    .collect(),
+            );
+            scan.statistics_files = stats_files;
+            Ok(scan)
+        };
+
+        let default_state = state_with(IcebergStatisticsConfig::default());
+        let drift65_state = state_with(IcebergStatisticsConfig {
+            puffin_ndv_max_row_drift: 0.65,
+            ..IcebergStatisticsConfig::default()
+        });
+        let strict_state = state_with(IcebergStatisticsConfig {
+            puffin_ndv_fallback_operations: vec![],
+            ..IcebergStatisticsConfig::default()
+        });
+        let append_only_state = state_with(IcebergStatisticsConfig {
+            puffin_ndv_fallback_operations: vec![IcebergFallbackOperation::Append],
+            ..IcebergStatisticsConfig::default()
+        });
+
+        // 1. Dangling V2 position deletes (<50% delete): 5% delete + Replace keeping dangling pos-del.
+        let s1 = make_snap(1, None, Operation::Append, &[("total-records", "1000")])?;
+        let s2 = make_snap(
+            2,
+            Some(1),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-position-deletes", "50"),
+                ("added-position-deletes", "50"),
+            ],
+        )?;
+        let s3 = make_snap(
+            3,
+            Some(2),
+            Operation::Replace,
+            &[
+                ("total-records", "950"),
+                ("total-position-deletes", "50"),
+                ("deleted-records", "1000"),
+                ("added-records", "950"),
+            ],
+        )?;
+        let s3_clean = make_snap(
+            4,
+            Some(3),
+            Operation::Replace,
+            &[
+                ("total-records", "950"),
+                ("total-position-deletes", "0"),
+                ("removed-position-deletes", "50"),
+            ],
+        )?;
+        let scan_dangling_5pct =
+            build_scan(&s3, &[&s1, &s2, &s3], vec![make_stats(1, 1, 1000, 4)])?;
+        assert_eq!(
+            scan_dangling_5pct
+                .load_table_ndv(&default_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 950), (2, 4)])
+        );
+        let scan_cleaned_5pct = build_scan(
+            &s3_clean,
+            &[&s1, &s2, &s3, &s3_clean],
+            vec![make_stats(1, 1, 1000, 4)],
+        )?;
+        assert_eq!(
+            scan_cleaned_5pct
+                .load_table_ndv(&default_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 950), (2, 4)])
+        );
+
+        // 2. Dangling V2 position deletes (>50% delete -> total_records < position_deletes) +
+        //    post-compaction Append (both with parent intact and with Replace parent expired).
+        let d60 = make_snap(
+            12,
+            Some(1),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-position-deletes", "600"),
+                ("added-position-deletes", "600"),
+            ],
+        )?;
+        let r60 = make_snap(
+            13,
+            Some(12),
+            Operation::Replace,
+            &[
+                ("total-records", "400"),
+                ("total-position-deletes", "600"),
+                ("deleted-records", "1000"),
+                ("added-records", "400"),
+            ],
+        )?;
+        let a40 = make_snap(
+            14,
+            Some(13),
+            Operation::Append,
+            &[
+                ("total-records", "440"),
+                ("total-position-deletes", "600"),
+                ("added-records", "40"),
+            ],
+        )?;
+        let scan_dangling_60pct =
+            build_scan(&r60, &[&s1, &d60, &r60], vec![make_stats(1, 1, 1000, 4)])?;
+        assert_eq!(
+            scan_dangling_60pct
+                .load_table_ndv(&drift65_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 400), (2, 4)])
+        );
+        // Post-compaction Append +40 on 400 live rows (10% drift) with Stats(13) works even when
+        // "replace" is excluded from fallback operations or when Replace's parent is expired.
+        let scan_post_append = build_scan(
+            &a40,
+            &[&s1, &d60, &r60, &a40],
+            vec![make_stats(13, 13, 400, 4)],
+        )?;
+        assert_eq!(
+            scan_post_append
+                .load_table_ndv(&append_only_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 400), (2, 4)])
+        );
+        let scan_post_append_expired_parent =
+            build_scan(&a40, &[&r60, &a40], vec![make_stats(13, 13, 400, 4)])?;
+        assert_eq!(
+            scan_post_append_expired_parent
+                .load_table_ndv(&default_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 400), (2, 4)])
+        );
+        // If Replace's parent is expired and Replace lacks delta properties, refuse ambiguous drift.
+        let r60_no_delta = make_snap(
+            15,
+            Some(12),
+            Operation::Replace,
+            &[("total-records", "400"), ("total-position-deletes", "600")],
+        )?;
+        let a40_after_no_delta = make_snap(
+            16,
+            Some(15),
+            Operation::Append,
+            &[
+                ("total-records", "440"),
+                ("total-position-deletes", "600"),
+                ("added-records", "40"),
+            ],
+        )?;
+        let scan_ambiguous = build_scan(
+            &a40_after_no_delta,
+            &[&r60_no_delta, &a40_after_no_delta],
+            vec![make_stats(15, 15, 400, 4)],
+        )?;
+        assert!(
+            scan_ambiguous
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        // 3. Active equality deletes block non-Replace fallback (both present and expired parent),
+        //    while pure Replace remains valid.
+        let eq1 = make_snap(
+            21,
+            None,
+            Operation::Delete,
+            &[("total-records", "1000"), ("total-equality-deletes", "1")],
+        )?;
+        let eq2_append = make_snap(
+            22,
+            Some(21),
+            Operation::Append,
+            &[
+                ("total-records", "1100"),
+                ("added-records", "100"),
+                ("total-equality-deletes", "1"),
+            ],
+        )?;
+        let eq2_replace = make_snap(
+            23,
+            Some(21),
+            Operation::Replace,
+            &[("total-records", "500"), ("total-equality-deletes", "0")],
+        )?;
+        let scan_eq_append = build_scan(
+            &eq2_append,
+            &[&eq1, &eq2_append],
+            vec![make_stats(21, 21, 500, 1)],
+        )?;
+        assert!(
+            scan_eq_append
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+        let scan_eq_append_expired = build_scan(
+            &eq2_append,
+            &[&eq2_append],
+            vec![make_stats(21, 21, 500, 1)],
+        )?;
+        assert!(
+            scan_eq_append_expired
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+        let scan_eq_replace = build_scan(
+            &eq2_replace,
+            &[&eq1, &eq2_replace],
+            vec![make_stats(21, 21, 500, 1)],
+        )?;
+        assert_eq!(
+            scan_eq_replace
+                .load_table_ndv(&default_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 500), (2, 1)])
+        );
+
+        // 4. Exact-snapshot StatisticsFile(S2) carrying forward blob(S1) works under
+        //    fallback_operations=[] (before and after expiring S1) and ["append"],
+        //    while rejecting a stale blob across Overwrite.
+        let c1 = make_snap(31, None, Operation::Append, &[("total-records", "1000")])?;
+        let c2 = make_snap(
+            32,
+            Some(31),
+            Operation::Replace,
+            &[("total-records", "1000")],
+        )?;
+        let c3 = make_snap(
+            33,
+            Some(32),
+            Operation::Replace,
+            &[("total-records", "1000")],
+        )?;
+        let c4_append = make_snap(
+            34,
+            Some(33),
+            Operation::Append,
+            &[("total-records", "1050"), ("added-records", "50")],
+        )?;
+        let scan_strict_before_expire =
+            build_scan(&c2, &[&c1, &c2], vec![make_stats(32, 31, 1000, 4)])?;
+        assert_eq!(
+            scan_strict_before_expire
+                .load_table_ndv(&strict_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 1000), (2, 4)])
+        );
+        let carried = make_stats(33, 31, 1000, 4);
+        let unverified = build_scan(&c3, &[&c3], vec![carried.clone()])?;
+        assert!(
+            unverified
+                .load_table_ndv(&strict_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+        let scan_strict_after_expire = build_scan(&c3, &[&c2, &c3], vec![carried])?;
+        assert_eq!(
+            scan_strict_after_expire
+                .load_table_ndv(&strict_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 1000), (2, 4)])
+        );
+        let scan_append_only = build_scan(
+            &c4_append,
+            &[&c1, &c2, &c3, &c4_append],
+            vec![make_stats(33, 31, 1000, 4)],
+        )?;
+        assert_eq!(
+            scan_append_only
+                .load_table_ndv(&append_only_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 1000), (2, 4)])
+        );
+        let ov1 = make_snap(
+            41,
+            Some(31),
+            Operation::Overwrite,
+            &[
+                ("total-records", "1000"),
+                ("added-records", "500"),
+                ("deleted-records", "500"),
+            ],
+        )?;
+        let ov2 = make_snap(
+            42,
+            Some(41),
+            Operation::Replace,
+            &[("total-records", "1000")],
+        )?;
+        let scan_stale_blob =
+            build_scan(&ov2, &[&c1, &ov1, &ov2], vec![make_stats(42, 31, 1000, 4)])?;
+        assert!(
+            scan_stale_blob
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        // 5. Empty parent snapshot (0 rows, ndv=0) is never inherited into a non-empty snapshot.
+        let e0 = make_snap(50, None, Operation::Append, &[("total-records", "0")])?;
+        let e1 = make_snap(
+            51,
+            Some(50),
+            Operation::Append,
+            &[("total-records", "1"), ("added-records", "1")],
+        )?;
+        let high_drift_state = state_with(IcebergStatisticsConfig {
+            puffin_ndv_max_row_drift: 5.0,
+            ..IcebergStatisticsConfig::default()
+        });
+        let scan_empty_parent = build_scan(&e1, &[&e0, &e1], vec![make_stats(50, 50, 0, 0)])?;
+        assert!(
+            scan_empty_parent
+                .load_table_ndv(&high_drift_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn load_table_ndv_rejects_ambiguous_dangling_pos_deletes_and_unbounded_overwrite()
+    -> datafusion::common::Result<()> {
+        let schema = Schema::builder()
+            .with_schema_id(1)
+            .with_fields([
+                Arc::new(NestedField::optional(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "cat",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .map_err(|e| DataFusionError::Internal(e.to_string()))?;
+
+        let make_snap = |id: i64,
+                         parent: Option<i64>,
+                         op: Operation,
+                         props: &[(&str, &str)]|
+         -> datafusion::common::Result<Snapshot> {
+            let mut summary = Summary::new(op);
+            for &(k, v) in props {
+                summary = summary.with_property(k, v);
+            }
+            let mut builder = Snapshot::builder()
+                .with_snapshot_id(id)
+                .with_sequence_number(id)
+                .with_timestamp_ms(id * 1000)
+                .with_manifest_list(format!("memory:///t3/metadata/snap-{id}.avro"))
+                .with_summary(summary)
+                .with_schema_id(1);
+            if let Some(p) = parent {
+                builder = builder.with_parent_snapshot_id(p);
+            }
+            builder
+                .build()
+                .map_err(|e| DataFusionError::Internal(e.to_string()))
+        };
+
+        let make_stats =
+            |file_snap: i64, blob_snap: i64, id_ndv: u64, cat_ndv: u64| StatisticsFile {
+                snapshot_id: file_snap,
+                statistics_path: format!("metadata/s{file_snap}.stats"),
+                file_size_in_bytes: 100,
+                file_footer_size_in_bytes: 40,
+                key_metadata: None,
+                blob_metadata: vec![
+                    BlobMetadata {
+                        r#type: THETA_SKETCH_BLOB_TYPE.into(),
+                        snapshot_id: blob_snap,
+                        sequence_number: blob_snap,
+                        fields: vec![1],
+                        properties: HashMap::from([("ndv".into(), id_ndv.to_string())]),
+                    },
+                    BlobMetadata {
+                        r#type: THETA_SKETCH_BLOB_TYPE.into(),
+                        snapshot_id: blob_snap,
+                        sequence_number: blob_snap,
+                        fields: vec![2],
+                        properties: HashMap::from([("ndv".into(), cat_ndv.to_string())]),
+                    },
+                ],
+            };
+
+        let state_with =
+            |stats_config: IcebergStatisticsConfig| {
+                SessionStateBuilder::new()
+                    .with_config(SessionConfig::new().with_extension(Arc::new(
+                        IcebergStatisticsSessionConfig::new(stats_config),
+                    )))
+                    .build()
+            };
+
+        let table_url =
+            Url::parse("memory:///t3/").map_err(|e| DataFusionError::Internal(e.to_string()))?;
+        let store_ctx = StoreContext::new(Arc::new(InMemory::new()), &table_url)?;
+
+        let build_scan = |snap: &Snapshot,
+                          snaps: &[Snapshot],
+                          stats_files: Vec<StatisticsFile>|
+         -> datafusion::common::Result<IcebergScan> {
+            let mut scan = IcebergScan::new(
+                "memory:///t3/",
+                schema.clone(),
+                snap.clone(),
+                vec![PartitionSpec::unpartitioned_spec()],
+                0,
+            )?;
+            scan.snapshots = Arc::new(snaps.iter().map(|s| (s.snapshot_id(), s.clone())).collect());
+            scan.statistics_files = stats_files;
+            Ok(scan)
+        };
+
+        let default_state = state_with(IcebergStatisticsConfig::default());
+        let append_only_state = state_with(IcebergStatisticsConfig {
+            puffin_ndv_fallback_operations: vec![IcebergFallbackOperation::Append],
+            ..IcebergStatisticsConfig::default()
+        });
+        let overwrite_zero_drift_state = state_with(IcebergStatisticsConfig {
+            puffin_ndv_max_row_drift: 0.0,
+            puffin_ndv_fallback_operations: vec![IcebergFallbackOperation::Overwrite],
+            ..IcebergStatisticsConfig::default()
+        });
+
+        // 1. Shared V2 position deletes + whole-file DELETE dropping data files creates newly
+        //    dangling deletes: refuse both fallback across the drop and post-stats MoR scaling,
+        //    while exact-snapshot stats remain readable.
+        let s1 = make_snap(
+            1,
+            None,
+            Operation::Append,
+            &[("total-records", "2000"), ("added-records", "2000")],
+        )?;
+        let s2 = make_snap(
+            2,
+            Some(1),
+            Operation::Delete,
+            &[
+                ("total-records", "2000"),
+                ("total-position-deletes", "910"),
+                ("added-position-deletes", "910"),
+            ],
+        )?;
+        let s3 = make_snap(
+            3,
+            Some(2),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-position-deletes", "910"),
+                ("deleted-records", "1000"),
+            ],
+        )?;
+        let s4 = make_snap(
+            4,
+            Some(3),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-position-deletes", "915"),
+                ("added-position-deletes", "5"),
+            ],
+        )?;
+        let scan_exact_s3 = build_scan(
+            &s3,
+            &[s1.clone(), s2.clone(), s3.clone()],
+            vec![make_stats(3, 3, 990, 4)],
+        )?;
+        assert_eq!(
+            scan_exact_s3
+                .load_table_ndv(&default_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 990), (2, 4)])
+        );
+        let scan_post_drop_mor = build_scan(
+            &s4,
+            &[s1.clone(), s2.clone(), s3.clone(), s4.clone()],
+            vec![make_stats(3, 3, 990, 4)],
+        )?;
+        assert!(
+            scan_post_drop_mor
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+        let scan_across_drop = build_scan(
+            &s3,
+            &[s1.clone(), s2.clone(), s3.clone()],
+            vec![make_stats(1, 1, 2000, 4)],
+        )?;
+        assert!(
+            scan_across_drop
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+        // Expired parent of a data-file-dropping Delete with active position deletes is also rejected.
+        let scan_expired_drop = build_scan(
+            &s3,
+            std::slice::from_ref(&s3),
+            vec![make_stats(2, 2, 1090, 4)],
+        )?;
+        assert!(
+            scan_expired_drop
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        // 2a. Expired ancestry at Append after Replace with dangling deletes (< 50% of total_records).
+        let exp_a1 = make_snap(
+            20,
+            Some(19),
+            Operation::Append,
+            &[
+                ("total-records", "650"),
+                ("total-position-deletes", "400"),
+                ("added-records", "50"),
+            ],
+        )?;
+        let exp_a2 = make_snap(
+            21,
+            Some(20),
+            Operation::Delete,
+            &[
+                ("total-records", "650"),
+                ("total-position-deletes", "425"),
+                ("added-position-deletes", "25"),
+            ],
+        )?;
+        let scan_exp_append = build_scan(
+            &exp_a2,
+            &[exp_a1, exp_a2.clone()],
+            vec![make_stats(20, 20, 650, 4)],
+        )?;
+        assert!(
+            scan_exp_append
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        // 2b. Expired ancestry at second Replace carrying delta properties with dangling deletes.
+        let exp_r1 = make_snap(
+            30,
+            Some(29),
+            Operation::Replace,
+            &[
+                ("total-records", "600"),
+                ("total-position-deletes", "400"),
+                ("deleted-records", "600"),
+                ("added-records", "600"),
+            ],
+        )?;
+        let exp_r2 = make_snap(
+            31,
+            Some(30),
+            Operation::Delete,
+            &[
+                ("total-records", "600"),
+                ("total-position-deletes", "420"),
+                ("added-position-deletes", "20"),
+            ],
+        )?;
+        let scan_exp_replace = build_scan(
+            &exp_r2,
+            &[exp_r1, exp_r2.clone()],
+            vec![make_stats(30, 30, 600, 4)],
+        )?;
+        assert!(
+            scan_exp_replace
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        // 2c. No expiration, > 64 snapshots after Replace exhausting MAX_LIVE_BOUND_PEEK_STEPS.
+        let mut chain = vec![
+            make_snap(100, None, Operation::Append, &[("total-records", "1000")])?,
+            make_snap(
+                101,
+                Some(100),
+                Operation::Delete,
+                &[
+                    ("total-records", "1000"),
+                    ("total-position-deletes", "400"),
+                    ("added-position-deletes", "400"),
+                ],
+            )?,
+            make_snap(
+                102,
+                Some(101),
+                Operation::Replace,
+                &[
+                    ("total-records", "600"),
+                    ("total-position-deletes", "400"),
+                    ("deleted-records", "1000"),
+                    ("added-records", "600"),
+                ],
+            )?,
+        ];
+        let mut total = 600u64;
+        for step in 0..=MAX_LIVE_BOUND_PEEK_STEPS {
+            let id = 103 + (step as i64);
+            total += 1;
+            chain.push(make_snap(
+                id,
+                Some(id - 1),
+                Operation::Append,
+                &[
+                    ("total-records", &total.to_string()),
+                    ("total-position-deletes", "400"),
+                    ("added-records", "1"),
+                ],
+            )?);
+        }
+        let big_append_id = 103 + (MAX_LIVE_BOUND_PEEK_STEPS as i64) + 1;
+        total += 100;
+        chain.push(make_snap(
+            big_append_id,
+            Some(big_append_id - 1),
+            Operation::Append,
+            &[
+                ("total-records", &total.to_string()),
+                ("total-position-deletes", "400"),
+                ("added-records", "100"),
+            ],
+        )?);
+        let mor_del_id = big_append_id + 1;
+        let mor_del = make_snap(
+            mor_del_id,
+            Some(big_append_id),
+            Operation::Delete,
+            &[
+                ("total-records", &total.to_string()),
+                ("total-position-deletes", "425"),
+                ("added-position-deletes", "25"),
+            ],
+        )?;
+        chain.push(mor_del.clone());
+        let scan_peek_truncated = build_scan(
+            &mor_del,
+            &chain,
+            vec![make_stats(big_append_id, big_append_id, total, 4)],
+        )?;
+        assert!(
+            scan_peek_truncated
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        // 2d. Peek loop resolves an expired non-Replace parent with zero position deletes.
+        let p_del = make_snap(
+            401,
+            Some(400),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-position-deletes", "50"),
+                ("added-position-deletes", "50"),
+            ],
+        )?;
+        let p_app = make_snap(
+            402,
+            Some(401),
+            Operation::Append,
+            &[
+                ("total-records", "1010"),
+                ("total-position-deletes", "50"),
+                ("added-records", "10"),
+            ],
+        )?;
+        let scan_peek_expired_non_replace = build_scan(
+            &p_app,
+            &[p_del, p_app.clone()],
+            vec![make_stats(401, 401, 950, 4)],
+        )?;
+        assert_eq!(
+            scan_peek_expired_non_replace
+                .load_table_ndv(&append_only_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 950), (2, 4)])
+        );
+
+        // 3. Overwrite omitting optional added-records cannot bound churn even with max_row_drift=0.0.
+        let ov_base = make_snap(500, None, Operation::Append, &[("total-records", "1000")])?;
+        let ov_no_added = make_snap(
+            501,
+            Some(500),
+            Operation::Overwrite,
+            &[("total-records", "1000")],
+        )?;
+        let scan_ov_no_added = build_scan(
+            &ov_no_added,
+            &[ov_base, ov_no_added.clone()],
+            vec![make_stats(500, 500, 1000, 4)],
+        )?;
+        assert!(
+            scan_ov_no_added
+                .load_table_ndv(&overwrite_zero_drift_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        // 4. Non-Replace removal of dangling position deletes is rejected across all three variants:
+        //    (a) equal K data + K dangling pos deletes (zero-churn fast path / bounds_contradicted),
+        //    (b) 510 data + 500 dangling pos deletes after snapshot expiration (cur pos deletes = 0),
+        //    (c) simultaneous removed-position-deletes = R and added-position-deletes = A >= R.
+        let d_base = make_snap(
+            600,
+            None,
+            Operation::Append,
+            &[("total-records", "1500"), ("added-records", "1500")],
+        )?;
+        let d_mor = make_snap(
+            601,
+            Some(600),
+            Operation::Delete,
+            &[
+                ("total-records", "1500"),
+                ("total-position-deletes", "500"),
+                ("added-position-deletes", "500"),
+            ],
+        )?;
+        let d_rep = make_snap(
+            602,
+            Some(601),
+            Operation::Replace,
+            &[
+                ("total-records", "1000"),
+                ("total-position-deletes", "500"),
+                ("deleted-records", "1000"),
+                ("added-records", "500"),
+            ],
+        )?;
+        let d_drop_equal = make_snap(
+            603,
+            Some(602),
+            Operation::Delete,
+            &[
+                ("total-records", "500"),
+                ("total-position-deletes", "0"),
+                ("deleted-records", "500"),
+                ("removed-position-deletes", "500"),
+            ],
+        )?;
+        let scan_drop_equal = build_scan(
+            &d_drop_equal,
+            &[
+                d_base.clone(),
+                d_mor.clone(),
+                d_rep.clone(),
+                d_drop_equal.clone(),
+            ],
+            vec![make_stats(602, 602, 1000, 55)],
+        )?;
+        assert!(
+            scan_drop_equal
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        let d_drop_510 = make_snap(
+            604,
+            Some(602),
+            Operation::Delete,
+            &[
+                ("total-records", "490"),
+                ("total-position-deletes", "0"),
+                ("deleted-records", "510"),
+                ("removed-position-deletes", "500"),
+            ],
+        )?;
+        let scan_drop_510_expired = build_scan(
+            &d_drop_510,
+            &[d_rep.clone(), d_drop_510.clone()],
+            vec![make_stats(602, 602, 1000, 54)],
+        )?;
+        assert!(
+            scan_drop_510_expired
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+        let scan_drop_510_parent_expired = build_scan(
+            &d_drop_510,
+            std::slice::from_ref(&d_drop_510),
+            vec![make_stats(602, 602, 1000, 54)],
+        )?;
+        assert!(
+            scan_drop_510_parent_expired
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        let d_swap_pos = make_snap(
+            605,
+            Some(602),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-position-deletes", "500"),
+                ("removed-position-deletes", "200"),
+                ("added-position-deletes", "200"),
+            ],
+        )?;
+        let scan_swap_pos = build_scan(
+            &d_swap_pos,
+            &[
+                d_base.clone(),
+                d_mor.clone(),
+                d_rep.clone(),
+                d_swap_pos.clone(),
+            ],
+            vec![make_stats(602, 602, 1000, 55)],
+        )?;
+        assert!(
+            scan_swap_pos
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+        // Same simultaneous remove+add in the live-bound peek loop is also rejected.
+        let d_swap_then_append = make_snap(
+            606,
+            Some(605),
+            Operation::Append,
+            &[
+                ("total-records", "1010"),
+                ("total-position-deletes", "500"),
+                ("added-records", "10"),
+            ],
+        )?;
+        let scan_swap_peek = build_scan(
+            &d_swap_then_append,
+            &[d_base, d_mor, d_rep, d_swap_pos, d_swap_then_append.clone()],
+            vec![make_stats(605, 605, 800, 40)],
+        )?;
+        assert!(
+            scan_swap_peek
+                .load_table_ndv(&append_only_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        // 4d. Pure V3 Deletion Vector merge on live data files (removed-dvs == removed-delete-files
+        //     <= added-dvs, no data files dropped) remains eligible for Yao scaling.
+        let v3_base = make_snap(
+            650,
+            None,
+            Operation::Append,
+            &[("total-records", "1000"), ("added-records", "1000")],
+        )?;
+        let v3_del1 = make_snap(
+            651,
+            Some(650),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-position-deletes", "100"),
+                ("added-position-deletes", "100"),
+                ("added-delete-files", "1"),
+                ("added-dvs", "1"),
+            ],
+        )?;
+        let v3_del2 = make_snap(
+            652,
+            Some(651),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-position-deletes", "500"),
+                ("removed-position-deletes", "100"),
+                ("added-position-deletes", "500"),
+                ("removed-delete-files", "1"),
+                ("removed-dvs", "1"),
+                ("added-delete-files", "1"),
+                ("added-dvs", "1"),
+            ],
+        )?;
+        let drift55_state = state_with(IcebergStatisticsConfig {
+            puffin_ndv_max_row_drift: 0.55,
+            ..IcebergStatisticsConfig::default()
+        });
+        let scan_v3_dv_merge = build_scan(
+            &v3_del2,
+            &[v3_base, v3_del1, v3_del2.clone()],
+            vec![make_stats(650, 650, 1000, 4)],
+        )?;
+        assert_eq!(
+            scan_v3_dv_merge
+                .load_table_ndv(&drift55_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 500), (2, 4)])
+        );
+
+        // 5. Expired StatisticsFile(S2) carrying a stale expired blob(S1) is rejected because
+        //    zero Replace steps were observed from S2.
+        let exp_s3 = make_snap(
+            703,
+            Some(702),
+            Operation::Append,
+            &[("total-records", "5110"), ("added-records", "10")],
+        )?;
+        let scan_expired_stale_blob = build_scan(
+            &exp_s3,
+            std::slice::from_ref(&exp_s3),
+            vec![make_stats(702, 701, 100, 2)],
+        )?;
+        assert!(
+            scan_expired_stale_blob
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
         Ok(())
     }
 }

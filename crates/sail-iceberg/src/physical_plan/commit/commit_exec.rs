@@ -20,6 +20,7 @@ use datafusion::physical_plan::{
 use datafusion_common::{DataFusionError, Result, internal_err};
 use futures::StreamExt;
 use futures::stream::once;
+use object_store::ObjectStoreExt;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -51,6 +52,7 @@ use crate::operations::metadata_commit::{
 use crate::operations::{SnapshotProducer, SnapshotUpdateKind, Transaction};
 use crate::physical_plan::action_schema::{CommitMeta, decode_actions_and_meta_from_batch};
 use crate::physical_plan::commit::IcebergCommitInfo;
+use crate::procedure::RewriteStatisticsMode;
 use crate::spec::catalog::TableUpdate;
 use crate::spec::partition::UnboundPartitionSpec;
 use crate::spec::snapshots::MAIN_BRANCH;
@@ -164,6 +166,13 @@ fn empty_rewrite_is_noop(
         || (snapshot_update_kind.is_targeted_rewrite() && dynamic_partition_overwrite)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RewriteStatisticsCommitConfig {
+    pub(crate) mode: RewriteStatisticsMode,
+    pub(crate) digested_deletes: bool,
+    pub(crate) allow_inline_recompute: bool,
+}
+
 #[derive(Debug)]
 pub struct IcebergCommitExec {
     input: Arc<dyn ExecutionPlan>,
@@ -178,6 +187,7 @@ pub struct IcebergCommitExec {
     dynamic_partition_overwrite: bool,
     overwrite_filter: Option<OverwriteFilter>,
     row_level_conflict: Option<RowLevelConflictValidation>,
+    rewrite_statistics: Option<RewriteStatisticsCommitConfig>,
     output: CommitOutput,
     cache: Arc<PlanProperties>,
 }
@@ -213,6 +223,7 @@ impl IcebergCommitExec {
             dynamic_partition_overwrite: false,
             overwrite_filter: None,
             row_level_conflict: None,
+            rewrite_statistics: None,
             output: CommitOutput::Command(CommandOutput::Count),
             cache,
         }
@@ -286,6 +297,14 @@ impl IcebergCommitExec {
         row_level_conflict: Option<RowLevelConflictValidation>,
     ) -> Self {
         self.row_level_conflict = row_level_conflict;
+        self
+    }
+
+    pub(crate) fn with_rewrite_statistics(
+        mut self,
+        rewrite_statistics: Option<RewriteStatisticsCommitConfig>,
+    ) -> Self {
+        self.rewrite_statistics = rewrite_statistics;
         self
     }
 
@@ -969,7 +988,8 @@ impl ExecutionPlan for IcebergCommitExec {
         .with_referenced_data_file_paths(self.referenced_data_file_paths.clone())
         .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
         .with_overwrite_filter(self.overwrite_filter.clone())
-        .with_row_level_conflict(self.row_level_conflict.clone());
+        .with_row_level_conflict(self.row_level_conflict.clone())
+        .with_rewrite_statistics(self.rewrite_statistics);
         if let CommitOutput::Command(output) = &self.output {
             commit = commit.with_output(*output);
         }
@@ -1047,6 +1067,7 @@ impl IcebergCommitExec {
         let dynamic_partition_overwrite = self.dynamic_partition_overwrite;
         let overwrite_filter = self.overwrite_filter.clone();
         let row_level_conflict = self.row_level_conflict.clone();
+        let rewrite_statistics = self.rewrite_statistics;
         let output = self.output.clone();
         async move {
             let object_store = get_object_store_from_context(&context, &table_url)?;
@@ -1570,7 +1591,7 @@ impl IcebergCommitExec {
                         .await?
                 };
 
-                // Apply updates (only handle the ones we emit: AddSnapshot, SetSnapshotRef)
+                // Apply updates (AddSnapshot, SetSnapshotRef, and optional SetStatistics)
                 let action_requirements = prepared_snapshot.action_commit().requirements().to_vec();
                 if let Err(error) =
                     Self::validate_requirements(Some(&table_meta), &action_requirements)
@@ -1579,10 +1600,66 @@ impl IcebergCommitExec {
                     return Err(error);
                 }
                 let mut action_updates = prepared_snapshot.action_commit().updates().to_vec();
-                let snapshot_id = action_updates.iter().find_map(|update| match update {
-                    TableUpdate::AddSnapshot { snapshot } => Some(snapshot.snapshot_id()),
+                let added_snapshot = action_updates.iter().find_map(|update| match update {
+                    TableUpdate::AddSnapshot { snapshot } => Some(snapshot.clone()),
                     _ => None,
                 });
+                let snapshot_id = added_snapshot
+                    .as_ref()
+                    .map(crate::spec::Snapshot::snapshot_id);
+                if snapshot_update_kind == SnapshotUpdateKind::RewriteDataFiles
+                    && let Some(stats_config) = rewrite_statistics
+                    && let Some(new_snapshot) = added_snapshot.as_ref()
+                {
+                    match crate::procedure::stats::table::prepare_rewrite_statistics(
+                        &context,
+                        &store_ctx,
+                        &table_url,
+                        &table_meta,
+                        new_snapshot,
+                        stats_config.mode,
+                        stats_config.digested_deletes,
+                        stats_config.allow_inline_recompute,
+                    )
+                    .await
+                    {
+                        Ok(Some((stats_file, stats_bytes))) => {
+                            match store_ctx.statistics_object(&context, &stats_file.statistics_path)
+                            {
+                                Ok((stats_store, stats_path)) => {
+                                    match stats_store.put(&stats_path, stats_bytes.into()).await {
+                                        Ok(_) => {
+                                            prepared_snapshot
+                                                .register_created_path(stats_store, stats_path);
+                                            action_updates.push(TableUpdate::SetStatistics {
+                                                statistics: stats_file,
+                                            });
+                                        }
+                                        Err(error) => {
+                                            log::warn!(
+                                                "Skipping Iceberg Puffin statistics attachment during rewrite_data_files because staging '{}' failed: {error}",
+                                                stats_file.statistics_path
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    log::warn!(
+                                        "Skipping Iceberg Puffin statistics attachment during rewrite_data_files because resolving '{}' failed: {error}",
+                                        stats_file.statistics_path
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            log::warn!(
+                                "Skipping Iceberg Puffin statistics attachment during rewrite_data_files for snapshot {}: {error}",
+                                new_snapshot.snapshot_id()
+                            );
+                        }
+                    }
+                }
                 let removed_delete_files_count = action_updates
                     .iter()
                     .find_map(|update| {

@@ -29,11 +29,16 @@ use url::Url;
 use super::alpha::{AlphaSketch, CompactSketchUnion};
 use crate::datasource::IcebergScan;
 use crate::io::StoreContext;
-use crate::io::puffin::{PUFFIN_MAGIC, append_puffin_footer, read_puffin_blobs};
+use crate::io::puffin::{
+    MAX_PUFFIN_STATS_BYTES, PUFFIN_MAGIC, append_puffin_footer_with_properties,
+    is_replace_ancestor, read_puffin_blobs, read_puffin_file,
+};
 use crate::physical_plan::IcebergTableStatsExec;
+use crate::physical_plan::write_location::resolve_metadata_directory;
+use crate::procedure::rewrite_data_files::RewriteStatisticsMode;
 use crate::spec::{
-    BlobMetadata, Datum, Literal, PrimitiveType, Schema, Snapshot, StatisticsFile, TableMetadata,
-    Type,
+    BlobMetadata, Datum, Literal, Operation, PrimitiveType, Schema, Snapshot, StatisticsFile,
+    TableMetadata, Type,
 };
 use crate::utils::conversions::array_value_to_literal;
 
@@ -69,7 +74,10 @@ impl PrecomputedTableStats {
         build_puffin_file(
             ctx,
             store,
-            metadata,
+            metadata
+                .statistics
+                .iter()
+                .find(|file| file.snapshot_id == self.snapshot_id && file.key_metadata.is_none()),
             self.snapshot_id,
             self.sequence_number,
             &self.per_column_sketches,
@@ -1077,6 +1085,38 @@ pub(crate) fn select_columns(
         .collect()
 }
 
+fn select_eligible_columns_by_field_ids(
+    schema: &Schema,
+    candidate_ids: impl IntoIterator<Item = i32>,
+) -> Vec<TableStatsColumnSpec> {
+    let mut seen = HashSet::new();
+    let mut specs = Vec::new();
+    for id in candidate_ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(field) = schema.field_by_id(id) else {
+            continue;
+        };
+        let Type::Primitive(primitive) = field.field_type.as_ref() else {
+            continue;
+        };
+        if *primitive == PrimitiveType::Variant {
+            continue;
+        }
+        let Some(path) = schema.field_path_by_id(id) else {
+            continue;
+        };
+        specs.push(TableStatsColumnSpec {
+            field_id: id,
+            primitive: primitive.clone(),
+            root_column: path[0].name.clone(),
+            nested_path: path[1..].iter().map(|f| f.name.clone()).collect(),
+        });
+    }
+    specs
+}
+
 pub(crate) fn repartition_scan_for_stats(
     plan: Arc<dyn ExecutionPlan>,
     target_partitions: usize,
@@ -1141,6 +1181,20 @@ pub(super) async fn compute(
         plan_datafusion_err!("Missing schema for snapshot {}", snapshot.snapshot_id())
     })?;
     let selected = select_columns(schema, names)?;
+    compute_for_selected_columns(ctx, url, metadata, snapshot, schema, selected)
+        .await?
+        .to_statistics_file(ctx, store, metadata, path)
+        .await
+}
+
+async fn compute_for_selected_columns(
+    ctx: &TaskContext,
+    url: &Url,
+    metadata: &TableMetadata,
+    snapshot: &Snapshot,
+    schema: &Schema,
+    selected: Vec<TableStatsColumnSpec>,
+) -> Result<PrecomputedTableStats> {
     let mut scan = IcebergScan::new(
         url,
         schema.clone(),
@@ -1176,16 +1230,448 @@ pub(super) async fn compute(
     };
     let worker = Arc::new(IcebergTableStatsExec::try_new(plan, selected)?);
     let stream = execute_stream(worker, session.task_ctx())?;
-    merge_sketch_stream(&stats_plan, stream)
-        .await?
-        .to_statistics_file(ctx, store, metadata, path)
+    merge_sketch_stream(&stats_plan, stream).await
+}
+
+const THETA_BLOB_TYPE: &str = "apache-datasketches-theta-v1";
+
+fn statistics_file_path(
+    metadata: &TableMetadata,
+    table_url: &Url,
+    snapshot_id: i64,
+) -> Result<String> {
+    let filename = format!("{snapshot_id}-{}.stats", uuid::Uuid::new_v4());
+    let directory = resolve_metadata_directory(&metadata.properties, table_url)?;
+    match &directory {
+        Some(url) => url
+            .join(&filename)
+            .map(|url| url.to_string())
+            .map_err(|error| plan_datafusion_err!("Invalid metadata path: {error}")),
+        None => crate::table::metadata_loader::relative_metadata_location(
+            table_url,
+            &format!("metadata/{filename}"),
+        ),
+    }
+}
+
+/// Walks the `parent_snapshot_id` chain crossing only `Operation::Replace` steps to find an
+/// exact, unencrypted `StatisticsFile` whose logical data matches `starting_snapshot_id`.
+#[cfg(test)]
+pub(crate) fn find_exact_replace_chain_statistics(
+    metadata: &TableMetadata,
+    starting_snapshot_id: i64,
+) -> Option<&StatisticsFile> {
+    find_exact_replace_chain_statistics_with_chain(metadata, starting_snapshot_id)
+        .map(|(file, _)| file)
+}
+
+fn find_exact_replace_chain_statistics_with_chain(
+    metadata: &TableMetadata,
+    starting_snapshot_id: i64,
+) -> Option<(&StatisticsFile, HashSet<i64>)> {
+    let snapshots_by_id: HashMap<i64, &Snapshot> = metadata
+        .snapshots
+        .iter()
+        .map(|s| (s.snapshot_id(), s))
+        .collect();
+    let mut visited = HashSet::new();
+    let mut replace_chain_ids = HashSet::new();
+    let mut current = Some(starting_snapshot_id);
+    while let Some(snapshot_id) = current {
+        if !visited.insert(snapshot_id) {
+            break;
+        }
+        replace_chain_ids.insert(snapshot_id);
+        if let Some(file) = metadata
+            .statistics
+            .iter()
+            .find(|f| f.snapshot_id == snapshot_id)
+        {
+            if file.key_metadata.is_some() {
+                return None;
+            }
+            let has_stale_theta = file.blob_metadata.iter().any(|blob| {
+                !valid_for_replace_chain(&snapshots_by_id, &replace_chain_ids, snapshot_id, blob)
+            });
+            if has_stale_theta {
+                return None;
+            }
+            return Some((file, replace_chain_ids));
+        }
+        let Some(snapshot) = snapshots_by_id.get(&snapshot_id) else {
+            break;
+        };
+        if snapshot.summary().operation != Operation::Replace {
+            break;
+        }
+        current = snapshot.parent_snapshot_id();
+    }
+    None
+}
+
+fn valid_for_replace_chain(
+    snapshots_by_id: &HashMap<i64, &Snapshot>,
+    replace_chain_ids: &HashSet<i64>,
+    file_snapshot_id: i64,
+    blob: &BlobMetadata,
+) -> bool {
+    if blob.r#type != THETA_BLOB_TYPE
+        || blob.fields.len() != 1
+        || replace_chain_ids.contains(&blob.snapshot_id)
+    {
+        return true;
+    }
+    is_replace_ancestor(file_snapshot_id, blob.snapshot_id, |id| {
+        snapshots_by_id.get(&id).copied()
+    })
+}
+
+/// Per the Iceberg table specification, `TableMetadata.statistics[*].blob_metadata[*].properties`
+/// may store a subset of the corresponding Puffin footer blob's `properties`.
+fn blob_metadata_matches_footer_blob(
+    table_blob: &BlobMetadata,
+    footer_blob: &BlobMetadata,
+) -> bool {
+    table_blob.r#type == footer_blob.r#type
+        && table_blob.snapshot_id == footer_blob.snapshot_id
+        && table_blob.sequence_number == footer_blob.sequence_number
+        && table_blob.fields == footer_blob.fields
+        && table_blob
+            .properties
+            .iter()
+            .all(|(k, v)| footer_blob.properties.get(k) == Some(v))
+}
+
+fn take_matching_table_blob_metadata<'a>(
+    source_metadata: &'a [BlobMetadata],
+    unmatched: &mut [bool],
+    footer_blob: &BlobMetadata,
+) -> Option<&'a BlobMetadata> {
+    let best_idx = source_metadata
+        .iter()
+        .enumerate()
+        .filter(|&(idx, candidate)| {
+            unmatched[idx] && blob_metadata_matches_footer_blob(candidate, footer_blob)
+        })
+        .max_by_key(|(_, candidate)| candidate.properties.len())
+        .map(|(idx, _)| idx)?;
+    unmatched[best_idx] = false;
+    Some(&source_metadata[best_idx])
+}
+
+/// Walks the `parent_snapshot_id` chain across any operation to find the nearest unencrypted
+/// ancestor `StatisticsFile`.
+pub(crate) fn find_nearest_ancestor_statistics(
+    metadata: &TableMetadata,
+    starting_snapshot_id: i64,
+) -> Option<&StatisticsFile> {
+    let snapshots_by_id: HashMap<i64, &Snapshot> = metadata
+        .snapshots
+        .iter()
+        .map(|s| (s.snapshot_id(), s))
+        .collect();
+    let mut visited = HashSet::new();
+    let mut current = Some(starting_snapshot_id);
+    while let Some(snapshot_id) = current {
+        if !visited.insert(snapshot_id) {
+            break;
+        }
+        if let Some(file) = metadata
+            .statistics
+            .iter()
+            .find(|f| f.snapshot_id == snapshot_id && f.key_metadata.is_none())
+        {
+            return Some(file);
+        }
+        let Some(snapshot) = snapshots_by_id.get(&snapshot_id) else {
+            break;
+        };
+        current = snapshot.parent_snapshot_id();
+    }
+    None
+}
+
+pub(crate) struct PuffinInheritanceTarget<'a> {
+    pub(crate) snapshots: &'a [Snapshot],
+    pub(crate) replace_chain_ids: &'a HashSet<i64>,
+    pub(crate) new_snapshot_id: i64,
+    pub(crate) schema: &'a Schema,
+    pub(crate) target_path: String,
+}
+
+/// Copies retained Puffin blobs from `source` to a new Puffin file for `target.new_snapshot_id`
+/// by transferring each blob's raw stored (still compressed) bytes verbatim without
+/// decompressing or recompressing.
+pub(crate) async fn inherit_puffin_raw(
+    ctx: &TaskContext,
+    store: &StoreContext,
+    source: &StatisticsFile,
+    target: PuffinInheritanceTarget<'_>,
+) -> Result<Option<(StatisticsFile, Vec<u8>)>> {
+    inherit_puffin_raw_with_limit(ctx, store, source, target, MAX_PUFFIN_STATS_BYTES).await
+}
+
+async fn inherit_puffin_raw_with_limit(
+    ctx: &TaskContext,
+    store: &StoreContext,
+    source: &StatisticsFile,
+    target: PuffinInheritanceTarget<'_>,
+    max_bytes: u64,
+) -> Result<Option<(StatisticsFile, Vec<u8>)>> {
+    if source.key_metadata.is_some() {
+        return Ok(None);
+    }
+    let (storage, object) = store.statistics_object(ctx, &source.statistics_path)?;
+    let response = storage.get(&object).await?;
+    if response.meta.size > max_bytes {
+        log::warn!(
+            "Skipping Iceberg Puffin inheritance because source statistics file '{}' size {} exceeds limit {max_bytes}",
+            source.statistics_path,
+            response.meta.size
+        );
+        return Ok(None);
+    }
+    let content = response.bytes().await?;
+    let stored = read_puffin_file(&content)?;
+    let snapshots_by_id: HashMap<i64, &Snapshot> = target
+        .snapshots
+        .iter()
+        .map(|s| (s.snapshot_id(), s))
+        .collect();
+
+    let mut bytes = PUFFIN_MAGIC.to_vec();
+    let mut descriptors = Vec::with_capacity(stored.blobs.len());
+    let mut blob_metadata = Vec::with_capacity(source.blob_metadata.len());
+    let mut unmatched_source_metadata = vec![true; source.blob_metadata.len()];
+
+    for (mut descriptor, payload) in stored.blobs {
+        let blob: BlobMetadata = serde_json::from_value(descriptor.clone())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if !valid_for_replace_chain(
+            &snapshots_by_id,
+            target.replace_chain_ids,
+            source.snapshot_id,
+            &blob,
+        ) {
+            return Ok(None);
+        }
+        // Retain all non-Theta blobs verbatim; for single-field Theta sketches, drop fields
+        // that no longer exist in the target schema.
+        if blob.r#type == THETA_BLOB_TYPE
+            && blob.fields.len() == 1
+            && target.schema.field_by_id(blob.fields[0]).is_none()
+        {
+            continue;
+        }
+        descriptor["offset"] = bytes.len().into();
+        bytes.extend_from_slice(&payload);
+        let matched = take_matching_table_blob_metadata(
+            &source.blob_metadata,
+            &mut unmatched_source_metadata,
+            &blob,
+        )
+        .cloned();
+        descriptors.push(descriptor);
+        blob_metadata.extend(matched);
+    }
+
+    if descriptors.is_empty() {
+        return Ok(None);
+    }
+
+    let footer = append_puffin_footer_with_properties(&mut bytes, descriptors, stored.properties)?;
+    Ok(Some((
+        StatisticsFile {
+            snapshot_id: target.new_snapshot_id,
+            statistics_path: target.target_path,
+            file_size_in_bytes: bytes.len() as i64,
+            file_footer_size_in_bytes: footer,
+            key_metadata: None,
+            blob_metadata,
+        },
+        bytes,
+    )))
+}
+
+/// Prepares a Puffin `StatisticsFile` and raw bytes for a `rewrite_data_files` snapshot:
+/// - Pure file reorganization (or when an exact `Replace`-chain Puffin already exists):
+///   raw compressed blob bytes are passed through without decompression or recompression.
+/// - MoR delete digestion without exact parent stats: when enabled by `mode`, bypass-recomputes
+///   fresh Theta sketches on `new_snapshot` to self-heal stale statistics.
+pub(crate) async fn prepare_rewrite_statistics(
+    ctx: &TaskContext,
+    store: &StoreContext,
+    table_url: &Url,
+    metadata: &TableMetadata,
+    new_snapshot: &Snapshot,
+    mode: RewriteStatisticsMode,
+    digested_deletes: bool,
+    allow_inline_recompute: bool,
+) -> Result<Option<(StatisticsFile, Vec<u8>)>> {
+    if mode == RewriteStatisticsMode::None {
+        return Ok(None);
+    }
+    let Some(parent_id) = new_snapshot.parent_snapshot_id() else {
+        return Ok(None);
+    };
+    let schema = match new_snapshot.schema_id() {
+        Some(id) => metadata.schemas.iter().find(|s| s.schema_id() == id),
+        None => metadata.current_schema(),
+    };
+    let Some(schema) = schema else {
+        return Ok(None);
+    };
+
+    if !(digested_deletes && mode == RewriteStatisticsMode::Refresh)
+        && let Some((exact_stats, replace_chain_ids)) =
+            find_exact_replace_chain_statistics_with_chain(metadata, parent_id)
+    {
+        let target_path = statistics_file_path(metadata, table_url, new_snapshot.snapshot_id())?;
+        crate::procedure::expire_snapshots::checked_metadata_path(store, table_url, &target_path)?;
+        return match inherit_puffin_raw(
+            ctx,
+            store,
+            exact_stats,
+            PuffinInheritanceTarget {
+                snapshots: &metadata.snapshots,
+                replace_chain_ids: &replace_chain_ids,
+                new_snapshot_id: new_snapshot.snapshot_id(),
+                schema,
+                target_path,
+            },
+        )
         .await
+        {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                log::warn!(
+                    "Skipping Iceberg Puffin inheritance during rewrite_data_files because source statistics file '{}' could not be read: {error}",
+                    exact_stats.statistics_path
+                );
+                Ok(None)
+            }
+        };
+    }
+
+    if !digested_deletes || !allow_inline_recompute || mode == RewriteStatisticsMode::Inherit {
+        return Ok(None);
+    }
+
+    prepare_rewrite_refresh(ctx, store, table_url, metadata, new_snapshot, mode).await
+}
+
+/// Refresh statistics inline or once after partial-progress batches consumed deletes.
+pub(crate) async fn prepare_rewrite_refresh(
+    ctx: &TaskContext,
+    store: &StoreContext,
+    table_url: &Url,
+    metadata: &TableMetadata,
+    snapshot: &Snapshot,
+    mode: RewriteStatisticsMode,
+) -> Result<Option<(StatisticsFile, Vec<u8>)>> {
+    if !matches!(
+        mode,
+        RewriteStatisticsMode::Auto | RewriteStatisticsMode::Refresh
+    ) {
+        return Ok(None);
+    }
+    // Check each commit attempt, including retries after a concurrent
+    // compute_table_stats published a file for the same snapshot.
+    if metadata
+        .statistics
+        .iter()
+        .any(|file| file.snapshot_id == snapshot.snapshot_id())
+    {
+        return Ok(None);
+    }
+    let schema = match snapshot.schema_id() {
+        Some(id) => metadata.schemas.iter().find(|s| s.schema_id() == id),
+        None => metadata.current_schema(),
+    };
+    let Some(schema) = schema else {
+        return Ok(None);
+    };
+    let ancestor_stats = snapshot
+        .parent_snapshot_id()
+        .and_then(|parent_id| find_nearest_ancestor_statistics(metadata, parent_id));
+    let mut ids = match ancestor_stats {
+        Some(ancestor) => tracked_theta_field_ids(ctx, store, ancestor).await,
+        None => Vec::new(),
+    };
+    // Refresh expands the tracked set, which can include explicitly selected
+    // nested fields, with the default top-level primitives.
+    if mode == RewriteStatisticsMode::Refresh {
+        ids.extend(schema.fields().iter().map(|field| field.id));
+    }
+    let selected = select_eligible_columns_by_field_ids(schema, ids);
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let target_path = statistics_file_path(metadata, table_url, snapshot.snapshot_id())?;
+    crate::procedure::expire_snapshots::checked_metadata_path(store, table_url, &target_path)?;
+    let computed =
+        compute_for_selected_columns(ctx, table_url, metadata, snapshot, schema, selected).await?;
+    let exact_parent = snapshot.parent_snapshot_id().and_then(|id| {
+        find_exact_replace_chain_statistics_with_chain(metadata, id).map(|(file, _)| file)
+    });
+    let (file, bytes) = build_puffin_file(
+        ctx,
+        store,
+        exact_parent,
+        computed.snapshot_id,
+        computed.sequence_number,
+        &computed.per_column_sketches,
+        target_path,
+    )
+    .await?;
+    Ok(Some((file, bytes)))
+}
+
+async fn tracked_theta_field_ids(
+    ctx: &TaskContext,
+    store: &StoreContext,
+    source: &StatisticsFile,
+) -> Vec<i32> {
+    let mut ids: Vec<i32> = source
+        .blob_metadata
+        .iter()
+        .filter(|blob| blob.r#type == THETA_BLOB_TYPE && blob.fields.len() == 1)
+        .map(|blob| blob.fields[0])
+        .collect();
+    if !ids.is_empty() || source.key_metadata.is_some() {
+        return ids;
+    }
+    if let Ok((storage, object)) = store.statistics_object(ctx, &source.statistics_path)
+        && let Ok(response) = storage.get(&object).await
+    {
+        if response.meta.size > MAX_PUFFIN_STATS_BYTES {
+            log::warn!(
+                "Skipping Puffin tracked-column inspection for '{}' because size {} exceeds limit {MAX_PUFFIN_STATS_BYTES}",
+                source.statistics_path,
+                response.meta.size
+            );
+            return ids;
+        }
+        if let Ok(content) = response.bytes().await
+            && let Ok(blobs) = read_puffin_blobs(&content)
+        {
+            for (descriptor, _) in blobs {
+                if let Ok(blob) = serde_json::from_value::<BlobMetadata>(descriptor)
+                    && blob.r#type == THETA_BLOB_TYPE
+                    && blob.fields.len() == 1
+                {
+                    ids.push(blob.fields[0]);
+                }
+            }
+        }
+    }
+    ids
 }
 
 async fn build_puffin_file(
     ctx: &TaskContext,
     store: &StoreContext,
-    metadata: &TableMetadata,
+    existing: Option<&StatisticsFile>,
     snapshot_id: i64,
     sequence_number: i64,
     per_column_sketches: &[(i32, (Vec<u8>, i64))],
@@ -1197,7 +1683,7 @@ async fn build_puffin_file(
     for (field_id, (compact, estimate)) in per_column_sketches {
         let payload = zstd::bulk::compress(compact, 0)?;
         let blob = BlobMetadata {
-            r#type: "apache-datasketches-theta-v1".into(),
+            r#type: THETA_BLOB_TYPE.into(),
             snapshot_id,
             sequence_number,
             fields: vec![*field_id],
@@ -1212,18 +1698,42 @@ async fn build_puffin_file(
         descriptors.push(descriptor);
         blob_metadata.push(blob);
     }
-    // A snapshot has one statistics file, so blobs that are not recomputed must be copied.
-    if let Some(existing) = metadata
-        .statistics
-        .iter()
-        .find(|file| file.snapshot_id == snapshot_id)
-    {
+    // For refresh, retain opaque blobs from an exact parent. An unavailable
+    // parent file must not prevent publishing newly computed sketches.
+    let mut properties = None;
+    if let Some(existing) = existing {
         let computed = blob_metadata.len();
-        let (storage, object) = store.statistics_object(ctx, &existing.statistics_path)?;
-        let content = storage.get(&object).await?.bytes().await?;
-        for (mut descriptor, payload) in read_puffin_blobs(&content)? {
+        let inherited = existing.snapshot_id != snapshot_id;
+        let stored = async {
+            let (storage, object) = store.statistics_object(ctx, &existing.statistics_path)?;
+            let response = storage.get(&object).await?;
+            if inherited && response.meta.size > MAX_PUFFIN_STATS_BYTES {
+                return datafusion_common::exec_err!(
+                    "Iceberg Puffin file exceeds the inheritance size limit"
+                );
+            }
+            read_puffin_file(&response.bytes().await?)
+        }
+        .await;
+        let stored = match stored {
+            Ok(file) => file,
+            Err(error) if inherited => {
+                log::warn!("Skipping unreadable parent Puffin file during refresh: {error}");
+                crate::io::puffin::StoredPuffinFile {
+                    blobs: vec![],
+                    properties: None,
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        properties = stored.properties;
+        let mut unmatched_existing_metadata = vec![true; existing.blob_metadata.len()];
+        for (mut descriptor, payload) in stored.blobs {
             let blob: BlobMetadata = serde_json::from_value(descriptor.clone())
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if inherited && blob.r#type == THETA_BLOB_TYPE && blob.fields.len() == 1 {
+                continue;
+            }
             if blob_metadata[..computed]
                 .iter()
                 .any(|new| new.r#type == blob.r#type && new.fields == blob.fields)
@@ -1232,15 +1742,19 @@ async fn build_puffin_file(
             }
             descriptor["offset"] = bytes.len().into();
             bytes.extend_from_slice(&payload);
-            descriptors.push(descriptor);
             // Some readers reject blob types they do not know, so a blob that its writer left out
             // of the table metadata stays out.
-            if existing.blob_metadata.contains(&blob) {
-                blob_metadata.push(blob);
-            }
+            let matched = take_matching_table_blob_metadata(
+                &existing.blob_metadata,
+                &mut unmatched_existing_metadata,
+                &blob,
+            )
+            .cloned();
+            descriptors.push(descriptor);
+            blob_metadata.extend(matched);
         }
     }
-    let footer = append_puffin_footer(&mut bytes, descriptors)?;
+    let footer = append_puffin_footer_with_properties(&mut bytes, descriptors, properties)?;
     Ok((
         StatisticsFile {
             snapshot_id,
@@ -1312,6 +1826,7 @@ mod tests {
     use datafusion::arrow::datatypes::{Field, Fields};
 
     use super::*;
+    use crate::io::puffin::append_puffin_footer;
 
     #[test]
     fn repartition_preserves_distinct_counts_above_union() -> Result<()> {
@@ -1579,5 +2094,347 @@ mod tests {
         expected.update_u32_le(10);
         expected.update_u32_le(30);
         assert_eq!((bytes, ndv), expected.compact());
+    }
+
+    #[tokio::test]
+    async fn inherit_puffin_raw_skips_files_exceeding_size_limit() -> Result<()> {
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+
+        use crate::spec::NestedField;
+
+        let url = Url::parse("memory:///puffin_limit/")
+            .map_err(|e| DataFusionError::Internal(e.to_string()))?;
+        let store = Arc::new(InMemory::new());
+        let session = SessionStateBuilder::new().with_default_features().build();
+        session.runtime_env().register_object_store(
+            &url,
+            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+        );
+        let store_ctx = StoreContext::new(store.clone(), &url)?;
+
+        let mut bytes = PUFFIN_MAGIC.to_vec();
+        bytes.extend_from_slice(&[0u8; 64]);
+        let blob = BlobMetadata {
+            r#type: THETA_BLOB_TYPE.into(),
+            snapshot_id: 1,
+            sequence_number: 1,
+            fields: vec![1],
+            properties: HashMap::from([("ndv".into(), "10".into())]),
+        };
+        let mut descriptor =
+            serde_json::to_value(&blob).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        descriptor["offset"] = 4usize.into();
+        descriptor["length"] = 64usize.into();
+        let mut props = serde_json::Map::new();
+        props.insert("created-by".into(), "Apache Iceberg 1.12.0".into());
+        let footer = append_puffin_footer_with_properties(
+            &mut bytes,
+            vec![descriptor],
+            Some(props.clone()),
+        )?;
+        let stats_path = "memory:///puffin_limit/metadata/s1.stats";
+        store
+            .put(
+                &ObjectPath::from("puffin_limit/metadata/s1.stats"),
+                bytes.clone().into(),
+            )
+            .await?;
+
+        let source = StatisticsFile {
+            snapshot_id: 1,
+            statistics_path: stats_path.into(),
+            file_size_in_bytes: bytes.len() as i64,
+            file_footer_size_in_bytes: footer,
+            key_metadata: None,
+            blob_metadata: vec![blob],
+        };
+        let schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields([Arc::new(NestedField::optional(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Int),
+            ))])
+            .build()
+            .map_err(|e| DataFusionError::Internal(e.to_string()))?;
+
+        let replace_chain_ids = HashSet::from([1]);
+        let skipped = inherit_puffin_raw_with_limit(
+            &session.task_ctx(),
+            &store_ctx,
+            &source,
+            PuffinInheritanceTarget {
+                snapshots: &[],
+                replace_chain_ids: &replace_chain_ids,
+                new_snapshot_id: 2,
+                schema: &schema,
+                target_path: "memory:///puffin_limit/metadata/s2.stats".into(),
+            },
+            32,
+        )
+        .await?;
+        assert!(skipped.is_none());
+
+        let inherited = inherit_puffin_raw_with_limit(
+            &session.task_ctx(),
+            &store_ctx,
+            &source,
+            PuffinInheritanceTarget {
+                snapshots: &[],
+                replace_chain_ids: &replace_chain_ids,
+                new_snapshot_id: 2,
+                schema: &schema,
+                target_path: "memory:///puffin_limit/metadata/s2.stats".into(),
+            },
+            (bytes.len() as u64) + 1,
+        )
+        .await?;
+        let (_, inherited_bytes) = inherited.ok_or_else(|| {
+            DataFusionError::Internal("expected inherited puffin file".to_string())
+        })?;
+        assert_eq!(read_puffin_file(&inherited_bytes)?.properties, Some(props));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replace_chain_and_inherit_puffin_reject_expired_stale_theta_and_preserve_subset_props()
+    -> Result<()> {
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+
+        use crate::spec::{FormatVersion, NestedField, PartitionSpec, Summary};
+
+        let make_snap = |id: i64, parent: Option<i64>, op: Operation| -> Result<Snapshot> {
+            let mut builder = Snapshot::builder()
+                .with_snapshot_id(id)
+                .with_sequence_number(id)
+                .with_timestamp_ms(id * 1000)
+                .with_manifest_list(format!("memory:///puffin_r3/metadata/snap-{id}.avro"))
+                .with_summary(Summary::new(op))
+                .with_schema_id(0);
+            if let Some(p) = parent {
+                builder = builder.with_parent_snapshot_id(p);
+            }
+            builder
+                .build()
+                .map_err(|e| DataFusionError::Internal(e.to_string()))
+        };
+
+        let schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields([Arc::new(NestedField::optional(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Int),
+            ))])
+            .build()
+            .map_err(|e| DataFusionError::Internal(e.to_string()))?;
+
+        let make_metadata = |snapshots: Vec<Snapshot>, statistics: Vec<StatisticsFile>| {
+            let current_snapshot_id = snapshots.last().map(Snapshot::snapshot_id);
+            TableMetadata {
+                format_version: FormatVersion::V2,
+                table_uuid: None,
+                location: "memory:///puffin_r3".to_string(),
+                last_sequence_number: 10,
+                last_updated_ms: 10_000,
+                last_column_id: 1,
+                schemas: vec![schema.clone()],
+                current_schema_id: 0,
+                partition_specs: vec![PartitionSpec::unpartitioned_spec()],
+                default_spec_id: 0,
+                last_partition_id: 0,
+                properties: HashMap::new(),
+                current_snapshot_id,
+                snapshots,
+                snapshot_log: vec![],
+                metadata_log: vec![],
+                sort_orders: vec![],
+                default_sort_order_id: Some(0),
+                refs: HashMap::new(),
+                statistics,
+                partition_statistics: vec![],
+                encryption_keys: vec![],
+                next_row_id: Some(0),
+            }
+        };
+
+        let theta_blob = |snapshot_id: i64| BlobMetadata {
+            r#type: THETA_BLOB_TYPE.into(),
+            snapshot_id,
+            sequence_number: snapshot_id,
+            fields: vec![1],
+            properties: HashMap::from([("ndv".into(), "4".into())]),
+        };
+
+        // 1. Live non-Replace S2 carrying a Theta blob referencing expired S1 is rejected.
+        let s2_append = make_snap(2, Some(1), Operation::Append)?;
+        let stale_stats_s2 = StatisticsFile {
+            snapshot_id: 2,
+            statistics_path: "memory:///puffin_r3/metadata/s2.stats".into(),
+            file_size_in_bytes: 100,
+            file_footer_size_in_bytes: 40,
+            key_metadata: None,
+            blob_metadata: vec![theta_blob(1)],
+        };
+        let meta_non_replace = make_metadata(vec![s2_append.clone()], vec![stale_stats_s2.clone()]);
+        assert!(find_exact_replace_chain_statistics(&meta_non_replace, 2).is_none());
+
+        // 2. Expired file snapshot S2 under live Replace S3 carrying expired S1 blob is rejected.
+        let s3_replace_over_expired = make_snap(3, Some(2), Operation::Replace)?;
+        let meta_expired_file_snap =
+            make_metadata(vec![s3_replace_over_expired], vec![stale_stats_s2]);
+        assert!(find_exact_replace_chain_statistics(&meta_expired_file_snap, 3).is_none());
+
+        // 3. A missing intermediate snapshot requires evidence of exact inheritance.
+        let s2_replace = make_snap(2, Some(1), Operation::Replace)?;
+        let meta_replace_1hop = make_metadata(
+            vec![s2_replace],
+            vec![StatisticsFile {
+                snapshot_id: 2,
+                statistics_path: "memory:///puffin_r3/metadata/s2.stats".into(),
+                file_size_in_bytes: 100,
+                file_footer_size_in_bytes: 40,
+                key_metadata: None,
+                blob_metadata: vec![theta_blob(1)],
+            }],
+        );
+        assert!(find_exact_replace_chain_statistics(&meta_replace_1hop, 2).is_some());
+
+        let s3_replace_multi = make_snap(3, Some(2), Operation::Replace)?;
+        let meta_replace_multi = make_metadata(
+            vec![s3_replace_multi],
+            vec![StatisticsFile {
+                snapshot_id: 3,
+                statistics_path: "memory:///puffin_r3/metadata/s3.stats".into(),
+                file_size_in_bytes: 100,
+                file_footer_size_in_bytes: 40,
+                key_metadata: None,
+                blob_metadata: vec![theta_blob(1)],
+            }],
+        );
+        assert!(find_exact_replace_chain_statistics(&meta_replace_multi, 3).is_none());
+
+        // 4. Empty table blob_metadata with a stale Theta blob in the Puffin footer is rejected
+        //    during raw inheritance, while a valid Puffin footer with extra properties preserves
+        //    the table metadata's spec-compliant property subset.
+        let url = Url::parse("memory:///puffin_r3/")
+            .map_err(|e| DataFusionError::Internal(e.to_string()))?;
+        let store = Arc::new(InMemory::new());
+        let session = SessionStateBuilder::new().with_default_features().build();
+        session.runtime_env().register_object_store(
+            &url,
+            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+        );
+        let store_ctx = StoreContext::new(store.clone(), &url)?;
+
+        // Skip a deferred refresh on retry before opening the manifest list.
+        assert!(
+            prepare_rewrite_refresh(
+                &session.task_ctx(),
+                &store_ctx,
+                &url,
+                &meta_replace_multi,
+                &meta_replace_multi.snapshots[0],
+                RewriteStatisticsMode::Refresh,
+            )
+            .await?
+            .is_none()
+        );
+
+        let write_puffin = |blob_snapshot_id: i64, extra_prop: bool| -> Result<(Vec<u8>, i64)> {
+            let mut bytes = PUFFIN_MAGIC.to_vec();
+            let payload = b"synthetic-theta-payload";
+            let offset = bytes.len();
+            bytes.extend_from_slice(payload);
+            let mut props = HashMap::from([("ndv".to_string(), "4".to_string())]);
+            if extra_prop {
+                props.insert("sketch-k".to_string(), "4096".to_string());
+            }
+            let footer_blob = BlobMetadata {
+                r#type: THETA_BLOB_TYPE.into(),
+                snapshot_id: blob_snapshot_id,
+                sequence_number: blob_snapshot_id,
+                fields: vec![1],
+                properties: props,
+            };
+            let mut descriptor = serde_json::to_value(&footer_blob)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            descriptor["offset"] = offset.into();
+            descriptor["length"] = payload.len().into();
+            let footer = append_puffin_footer(&mut bytes, vec![descriptor])?;
+            Ok((bytes, footer))
+        };
+
+        let (stale_bytes, stale_footer) = write_puffin(1, false)?;
+        let stale_path = "memory:///puffin_r3/metadata/s2-empty-meta.stats";
+        store
+            .put(
+                &ObjectPath::from("puffin_r3/metadata/s2-empty-meta.stats"),
+                stale_bytes.clone().into(),
+            )
+            .await?;
+        let source_empty_meta = StatisticsFile {
+            snapshot_id: 2,
+            statistics_path: stale_path.into(),
+            file_size_in_bytes: stale_bytes.len() as i64,
+            file_footer_size_in_bytes: stale_footer,
+            key_metadata: None,
+            blob_metadata: vec![],
+        };
+        let chain_s2 = HashSet::from([2]);
+        let rejected = inherit_puffin_raw(
+            &session.task_ctx(),
+            &store_ctx,
+            &source_empty_meta,
+            PuffinInheritanceTarget {
+                snapshots: std::slice::from_ref(&s2_append),
+                replace_chain_ids: &chain_s2,
+                new_snapshot_id: 3,
+                schema: &schema,
+                target_path: "memory:///puffin_r3/metadata/s3-out.stats".into(),
+            },
+        )
+        .await?;
+        assert!(rejected.is_none());
+
+        let (subset_bytes, subset_footer) = write_puffin(2, true)?;
+        let subset_path = "memory:///puffin_r3/metadata/s2-subset.stats";
+        store
+            .put(
+                &ObjectPath::from("puffin_r3/metadata/s2-subset.stats"),
+                subset_bytes.clone().into(),
+            )
+            .await?;
+        let table_blob_subset = theta_blob(2);
+        let source_subset = StatisticsFile {
+            snapshot_id: 2,
+            statistics_path: subset_path.into(),
+            file_size_in_bytes: subset_bytes.len() as i64,
+            file_footer_size_in_bytes: subset_footer,
+            key_metadata: None,
+            blob_metadata: vec![table_blob_subset.clone()],
+        };
+        let (inherited_file, inherited_bytes) = inherit_puffin_raw(
+            &session.task_ctx(),
+            &store_ctx,
+            &source_subset,
+            PuffinInheritanceTarget {
+                snapshots: std::slice::from_ref(&s2_append),
+                replace_chain_ids: &chain_s2,
+                new_snapshot_id: 3,
+                schema: &schema,
+                target_path: "memory:///puffin_r3/metadata/s3-subset.stats".into(),
+            },
+        )
+        .await?
+        .ok_or_else(|| DataFusionError::Internal("expected inherited puffin file".to_string()))?;
+        assert_eq!(inherited_file.blob_metadata, vec![table_blob_subset]);
+        let footer_blobs = read_puffin_blobs(&inherited_bytes)?;
+        assert_eq!(footer_blobs.len(), 1);
+        assert_eq!(footer_blobs[0].0["properties"]["ndv"], "4");
+        assert_eq!(footer_blobs[0].0["properties"]["sketch-k"], "4096");
+        Ok(())
     }
 }
