@@ -1073,10 +1073,6 @@ fn assign_new_ids(field: &mut NestedField, last_id: &mut i32, current: &Schema) 
     }
 }
 
-fn names_match(left: &str, right: &str, case_sensitive: bool) -> bool {
-    left == right || (!case_sensitive && left.eq_ignore_ascii_case(right))
-}
-
 fn update_nested_field(
     fields: &mut [Arc<NestedField>],
     path: &[String],
@@ -1091,7 +1087,7 @@ fn update_nested_field(
         fields.iter().map(|field| field.name.as_str()),
         name,
         case_sensitive,
-    )
+    )?
     .map(|i| &mut fields[i])
     .ok_or_else(|| DataFusionError::Plan(format!("Column '{name}' does not exist")))?;
     update_nested_field_target(
@@ -1120,28 +1116,24 @@ fn update_nested_field_target(
             *value = crate::spec::StructType::new(fields);
             Ok(())
         }
-        Type::List(value) if names_match(segment, "element", case_sensitive) => {
-            update_nested_field_target(
-                Arc::make_mut(&mut value.element_field),
-                tail,
-                full_path,
-                case_sensitive,
-                update,
-            )
-        }
-        Type::Map(_) if names_match(segment, "key", case_sensitive) => plan_err!(
+        Type::List(value) if segment == "element" => update_nested_field_target(
+            Arc::make_mut(&mut value.element_field),
+            tail,
+            full_path,
+            case_sensitive,
+            update,
+        ),
+        Type::Map(_) if segment == "key" => plan_err!(
             "Cannot alter map keys in Iceberg column '{}'",
             full_path.join(".")
         ),
-        Type::Map(value) if names_match(segment, "value", case_sensitive) => {
-            update_nested_field_target(
-                Arc::make_mut(&mut value.value_field),
-                tail,
-                full_path,
-                case_sensitive,
-                update,
-            )
-        }
+        Type::Map(value) if segment == "value" => update_nested_field_target(
+            Arc::make_mut(&mut value.value_field),
+            tail,
+            full_path,
+            case_sensitive,
+            update,
+        ),
         _ => plan_err!("Column '{}' is not a nested field", full_path.join(".")),
     }
 }

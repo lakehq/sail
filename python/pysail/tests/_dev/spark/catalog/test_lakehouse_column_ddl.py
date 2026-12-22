@@ -445,3 +445,33 @@ def test_delta_noop_non_leaf_type_alter_with_column_mapping(spark, tmp_path):
         assert spark.sql(f"SHOW CREATE TABLE {table}").first()[0] == create_ddl_before
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_nested_type_change_rejects_ambiguous_fields_and_invalid_selectors(spark, tmp_path, fmt):
+    table = f"nested_type_resolution_{fmt}"
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    location = escape_sql_string_literal(str(tmp_path))
+    properties = "TBLPROPERTIES ('delta.enableTypeWidening'='true')" if fmt == "delta" else ""
+    try:
+        spark.conf.set(key, "true")
+        spark.sql(
+            f"CREATE TABLE {table} (s STRUCT<`\u0131`: INT, i: INT>, a ARRAY<INT>, m MAP<INT, INT>) "
+            f"USING {fmt} LOCATION '{location}' {properties}"
+        )
+        before = metadata_schema(tmp_path, fmt)
+        spark.conf.set(key, "false")
+        for column, error in [
+            ("s.I", "AMBIGUOUS_COLUMN_OR_FIELD"),
+            ("s.i", "AMBIGUOUS_COLUMN_OR_FIELD"),
+            ("a.ELEMENT", "expected 'element'|not a nested field"),
+            ("m.KEY", "expected 'key'|not a nested field"),
+            ("m.VALUE", "expected 'key'|not a nested field"),
+        ]:
+            with pytest.raises(Exception, match=error):
+                spark.sql(f"ALTER TABLE {table} ALTER COLUMN {column} TYPE BIGINT")
+            assert metadata_schema(tmp_path, fmt) == before
+    finally:
+        spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

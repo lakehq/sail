@@ -6,11 +6,11 @@ use aws_sdk_glue::types::TableInput;
 use sail_catalog::data_type::hive::HiveTypeDialect;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::provider::AlterTableOptions;
-use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::iceberg::WRITE_LOCATION_PROPERTIES;
 use sail_common_datafusion::catalog::managed::{
     metadata_location_update, previous_metadata_location_update,
 };
+use sail_common_datafusion::catalog::resolve_storage_column_index;
 use sail_common_datafusion::column_features::ColumnFeatureKey;
 
 pub(crate) fn validate_column_path(name: &[String]) -> CatalogResult<()> {
@@ -181,22 +181,24 @@ pub(crate) fn apply_alter_table_input(
         _ => unreachable!(),
     };
     let column_name = &name[0];
-    let column = input
-        .storage_descriptor
-        .iter_mut()
-        .flat_map(|storage| storage.columns.iter_mut().flatten())
-        .chain(input.partition_keys.iter_mut().flatten())
-        .find(|column| column.name == *column_name);
-    let column = match column {
-        Some(column) => Some(column),
-        None if allow_case_insensitive_storage_names => input
+    let index = resolve_storage_column_index(
+        input
+            .storage_descriptor
+            .iter()
+            .flat_map(|storage| storage.columns.iter().flatten())
+            .chain(input.partition_keys.iter().flatten())
+            .map(|column| column.name.as_str()),
+        column_name,
+        !allow_case_insensitive_storage_names,
+    );
+    let column = index.and_then(|i| {
+        input
             .storage_descriptor
             .iter_mut()
             .flat_map(|storage| storage.columns.iter_mut().flatten())
             .chain(input.partition_keys.iter_mut().flatten())
-            .find(|column| spark_case_insensitive_name_eq(&column.name, column_name)),
-        None => None,
-    };
+            .nth(i)
+    });
     let Some(column) = column else {
         if is_delta {
             return Ok(());

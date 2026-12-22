@@ -173,3 +173,47 @@ def test_glue_delta_nested_type_sync(spark, tmp_path, moto_endpoint, stored_type
         assert sorted(tuple(row.s) for row in spark.table(name).collect()) == [(1, "old"), (3000000000, "new")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_glue_parquet_rejects_nested_type_changes(spark, tmp_path, moto_endpoint):
+    table = "parquet_nested_type"
+    name = f"test_db.{table}"
+    client = _glue_client(moto_endpoint)
+    try:
+        spark.sql(f"CREATE TABLE {name} (s STRUCT<x: BIGINT>) USING parquet LOCATION '{tmp_path.as_uri()}'")
+        spark.sql(f"INSERT INTO {name} SELECT named_struct('x', 4000000000L)")
+        for target in ["INT", "ARRAY<INT>"]:
+            with pytest.raises(Exception, match="Nested ALTER COLUMN TYPE requires"):
+                spark.sql(f"ALTER TABLE {name} ALTER COLUMN s.x TYPE {target}")
+            stored = client.get_table(DatabaseName="test_db", Name=table)["Table"]
+            assert stored["StorageDescriptor"]["Columns"][0]["Type"] == "struct<x:bigint>"
+            assert spark.table(name).first().s.x == 4000000000
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_glue_delta_retry_synchronizes_primitive_types(spark, tmp_path, moto_endpoint):
+    table = "retry_type_sync"
+    name = f"test_db.{table}"
+    client = _glue_client(moto_endpoint)
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (s STRUCT<x: INT>, y INT) USING delta LOCATION '{tmp_path.as_uri()}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+        )
+        original = client.get_table(DatabaseName="test_db", Name=table)["Table"]
+        for column in ["s.x", "y"]:
+            spark.sql(f"ALTER TABLE {name} ALTER COLUMN {column} TYPE BIGINT")
+        versions = set((tmp_path / "_delta_log").glob("*.json"))
+        assert len(versions) == 3
+
+        # Reproduce a failed Glue update after the Delta commits.
+        keys = ("Name", "Parameters", "StorageDescriptor", "PartitionKeys", "TableType")
+        client.update_table(DatabaseName="test_db", TableInput={k: original[k] for k in keys if k in original})
+        for column in ["s.x", "y"]:
+            spark.sql(f"ALTER TABLE {name} ALTER COLUMN {column} TYPE BIGINT")
+        stored = client.get_table(DatabaseName="test_db", Name=table)["Table"]
+        assert [c["Type"] for c in stored["StorageDescriptor"]["Columns"]] == ["struct<x:bigint>", "bigint"]
+        assert set((tmp_path / "_delta_log").glob("*.json")) == versions
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")

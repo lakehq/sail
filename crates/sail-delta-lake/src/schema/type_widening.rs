@@ -122,10 +122,6 @@ pub fn collect_type_changes(
     Ok(out)
 }
 
-fn names_match(left: &str, right: &str, case_sensitive: bool) -> bool {
-    left == right || (!case_sensitive && left.eq_ignore_ascii_case(right))
-}
-
 pub(crate) fn alter_column_type(
     schema: &StructType,
     path: &[String],
@@ -144,6 +140,7 @@ pub(crate) fn alter_column_type(
         name,
         case_sensitive,
     )
+    .map_err(|e| DeltaTableError::schema(e.to_string()))?
     .ok_or_else(|| DeltaTableError::missing_column(full_path.join(".")))?;
     let schema =
         StructType::try_from_results(schema.fields().enumerate().map(|(index, field)| {
@@ -373,7 +370,7 @@ fn alter_nested_data_type(
             data_type,
             case_sensitive,
         )?))),
-        DataType::Array(array) if names_match(name, "element", case_sensitive) => {
+        DataType::Array(array) if name == "element" => {
             Ok(DataType::Array(Box::new(ArrayType::new(
                 alter_nested_data_type(
                     array.element_type(),
@@ -385,32 +382,28 @@ fn alter_nested_data_type(
                 array.contains_null(),
             ))))
         }
-        DataType::Map(map) if names_match(name, "key", case_sensitive) => {
-            Ok(DataType::Map(Box::new(MapType::new(
-                alter_nested_data_type(
-                    map.key_type(),
-                    nested_path,
-                    full_path,
-                    data_type,
-                    case_sensitive,
-                )?,
-                map.value_type().clone(),
-                map.value_contains_null(),
-            ))))
-        }
-        DataType::Map(map) if names_match(name, "value", case_sensitive) => {
-            Ok(DataType::Map(Box::new(MapType::new(
-                map.key_type().clone(),
-                alter_nested_data_type(
-                    map.value_type(),
-                    nested_path,
-                    full_path,
-                    data_type,
-                    case_sensitive,
-                )?,
-                map.value_contains_null(),
-            ))))
-        }
+        DataType::Map(map) if name == "key" => Ok(DataType::Map(Box::new(MapType::new(
+            alter_nested_data_type(
+                map.key_type(),
+                nested_path,
+                full_path,
+                data_type,
+                case_sensitive,
+            )?,
+            map.value_type().clone(),
+            map.value_contains_null(),
+        )))),
+        DataType::Map(map) if name == "value" => Ok(DataType::Map(Box::new(MapType::new(
+            map.key_type().clone(),
+            alter_nested_data_type(
+                map.value_type(),
+                nested_path,
+                full_path,
+                data_type,
+                case_sensitive,
+            )?,
+            map.value_contains_null(),
+        )))),
         DataType::Array(_) => Err(DeltaTableError::schema(format!(
             "expected 'element' for array column path, found '{name}'"
         ))),

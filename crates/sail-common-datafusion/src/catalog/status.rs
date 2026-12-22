@@ -396,26 +396,35 @@ impl TableColumnStatus {
     }
 }
 
-/// Prefer the exact stored spelling, then use Spark's session resolver.
+/// Spark resolves a field only if the session resolver finds a unique match.
 pub fn resolve_column_index<'a>(
     names: impl Iterator<Item = &'a str>,
     target: &str,
     case_sensitive: bool,
-) -> Option<usize> {
-    let mut fallback = None;
-    for (index, name) in names.enumerate() {
-        if name == target {
-            return Some(index);
-        }
-        if !case_sensitive && fallback.is_none() && spark_case_insensitive_name_eq(name, target) {
-            fallback = Some(index);
-        }
+) -> Result<Option<usize>> {
+    let mut matches = names.enumerate().filter(|(_, name)| {
+        *name == target || (!case_sensitive && spark_case_insensitive_name_eq(name, target))
+    });
+    let index = matches.next().map(|(index, _)| index);
+    if matches.next().is_some() {
+        return plan_err!("[AMBIGUOUS_COLUMN_OR_FIELD] Column or field '{target}' is ambiguous");
     }
-    fallback
+    Ok(index)
 }
 
-fn names_match(left: &str, right: &str, case_sensitive: bool) -> bool {
-    left == right || (!case_sensitive && left.eq_ignore_ascii_case(right))
+/// Hive may normalize names even for case-sensitive tables. After checking the
+/// authoritative schema, prefer the exact stored spelling for catalog sync.
+pub fn resolve_storage_column_index<'a>(
+    names: impl Iterator<Item = &'a str> + Clone,
+    target: &str,
+    case_sensitive: bool,
+) -> Option<usize> {
+    let exact = names.clone().position(|name| name == target);
+    if case_sensitive || exact.is_some() {
+        return exact;
+    }
+    // An ambiguous fallback in a stale descriptor is unsafe to update.
+    resolve_column_index(names, target, false).ok().flatten()
 }
 
 pub fn alter_column_type(
@@ -432,7 +441,7 @@ pub fn alter_column_type(
         columns.iter().map(|column| column.name.as_str()),
         name,
         case_sensitive,
-    );
+    )?;
     let Some(column) = column_index.map(|i| &mut columns[i]) else {
         return plan_err!("column '{}' does not exist", path.join("."));
     };
@@ -519,7 +528,7 @@ fn alter_nested_data_type(
                 fields.iter().map(|field| field.name().as_str()),
                 name,
                 case_sensitive,
-            )
+            )?
             .ok_or_else(|| {
                 datafusion_common::plan_datafusion_err!(
                     "column path segment '{}' does not exist",
@@ -545,24 +554,12 @@ fn alter_nested_data_type(
                 .collect::<Result<Vec<_>>>()?;
             Ok(DataType::Struct(Fields::from(fields)))
         }
-        DataType::List(field) if names_match(name, "element", case_sensitive) => {
-            Ok(DataType::List(Arc::new(alter_type_field(
-                field,
-                nested_path,
-                data_type,
-                metadata,
-                case_sensitive,
-            )?)))
-        }
-        DataType::LargeList(field) if names_match(name, "element", case_sensitive) => {
-            Ok(DataType::LargeList(Arc::new(alter_type_field(
-                field,
-                nested_path,
-                data_type,
-                metadata,
-                case_sensitive,
-            )?)))
-        }
+        DataType::List(field) if name == "element" => Ok(DataType::List(Arc::new(
+            alter_type_field(field, nested_path, data_type, metadata, case_sensitive)?,
+        ))),
+        DataType::LargeList(field) if name == "element" => Ok(DataType::LargeList(Arc::new(
+            alter_type_field(field, nested_path, data_type, metadata, case_sensitive)?,
+        ))),
         DataType::Map(field, sorted) => {
             let DataType::Struct(entries) = field.data_type() else {
                 return plan_err!("map field must contain key/value entries");
@@ -570,9 +567,9 @@ fn alter_nested_data_type(
             if entries.len() != 2 {
                 return plan_err!("map field must contain key/value entries");
             }
-            let target_index = if names_match(name, "key", case_sensitive) {
+            let target_index = if name == "key" {
                 0
-            } else if names_match(name, "value", case_sensitive) {
+            } else if name == "value" {
                 1
             } else {
                 return plan_err!(

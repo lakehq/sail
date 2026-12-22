@@ -20,7 +20,7 @@ use sail_common_datafusion::catalog::managed::{
 };
 use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseOperation, ReplacementAuthority, TableKind, TableReplacement,
-    TableStatus, resolve_column_index,
+    TableStatus, resolve_storage_column_index,
 };
 use sail_common_hms::hms::{
     EnvironmentContext, GetTableRequest, Table, ThriftHiveMetastoreAlterTableException,
@@ -273,7 +273,7 @@ pub(crate) fn apply_alter_table_options(
             let storage_case_sensitive =
                 case_sensitive && !is_iceberg && !is_delta && !has_spark_schema;
             let partition_keys = hms_table.partition_keys.as_deref().unwrap_or(&[]);
-            let column_pos = resolve_column_index(
+            let column_pos = resolve_storage_column_index(
                 columns
                     .iter()
                     .chain(partition_keys)

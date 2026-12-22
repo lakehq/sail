@@ -1166,6 +1166,15 @@ impl CatalogCommand {
                         "Snapshot references require an Iceberg table with a location".into(),
                     ));
                 }
+                if let AlterTableOptions::AlterColumnType { name, .. } = &options
+                    && name.len() > 1
+                    && (location.is_none() || !format.as_deref().is_some_and(is_lakehouse_format))
+                {
+                    // Only a lake source validates that existing files remain readable.
+                    return Err(CatalogError::NotSupported(
+                        "Nested ALTER COLUMN TYPE requires a Delta or Iceberg table with a location".into(),
+                    ));
+                }
                 if matches!(options, AlterTableOptions::SyncIdentity { .. }) {
                     if !matches!(table_status.kind, TableKind::Table { .. }) {
                         return Err(CatalogError::InvalidArgument(format!(

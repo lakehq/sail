@@ -19,7 +19,7 @@ use sail_common_datafusion::catalog::managed::{
 };
 use sail_common_datafusion::catalog::{
     DatabaseStatus, TableColumnStatus, TableKind, TableStatus, identity_partition_fields,
-    resolve_column_index,
+    resolve_storage_column_index,
 };
 use sail_common_datafusion::column_features::{
     ColumnFeatureKey, ColumnFeatures, ColumnFeaturesBuilder,
@@ -495,7 +495,7 @@ fn find_spark_json_field_index(
     target: &str,
     case_sensitive: bool,
 ) -> Option<usize> {
-    resolve_column_index(
+    resolve_storage_column_index(
         fields.iter().map(|field| {
             field
                 .get("name")
@@ -505,10 +505,6 @@ fn find_spark_json_field_index(
         target,
         case_sensitive,
     )
-}
-
-fn spark_segment_matches(left: &str, right: &str, case_sensitive: bool) -> bool {
-    left == right || (!case_sensitive && left.eq_ignore_ascii_case(right))
 }
 
 fn alter_spark_schema_type_json(
@@ -547,19 +543,19 @@ fn alter_spark_schema_type_json(
             })?;
             alter_spark_schema_type_json(field_type, rest, target_type, case_sensitive)
         }
-        "array" if spark_segment_matches(segment, "element", case_sensitive) => {
+        "array" if segment == "element" => {
             let element_type = type_value.get_mut("elementType").ok_or_else(|| {
                 CatalogError::External("Spark array type is missing elementType".to_string())
             })?;
             alter_spark_schema_type_json(element_type, rest, target_type, case_sensitive)
         }
-        "map" if spark_segment_matches(segment, "key", case_sensitive) => {
+        "map" if segment == "key" => {
             let key_type = type_value.get_mut("keyType").ok_or_else(|| {
                 CatalogError::External("Spark map type is missing keyType".to_string())
             })?;
             alter_spark_schema_type_json(key_type, rest, target_type, case_sensitive)
         }
-        "map" if spark_segment_matches(segment, "value", case_sensitive) => {
+        "map" if segment == "value" => {
             let value_type = type_value.get_mut("valueType").ok_or_else(|| {
                 CatalogError::External("Spark map type is missing valueType".to_string())
             })?;

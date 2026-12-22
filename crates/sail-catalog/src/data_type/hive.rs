@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use chumsky::prelude::*;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit};
-use sail_common_datafusion::catalog::resolve_column_index;
+use sail_common_datafusion::catalog::resolve_storage_column_index;
 
 use crate::error::{CatalogError, CatalogResult};
 
@@ -59,17 +59,16 @@ impl HiveType<'_> {
     }
 
     fn child(&self, name: &str, case_sensitive: bool) -> Option<&Self> {
-        let matches = |candidate: &str| {
-            candidate == name || (!case_sensitive && candidate.eq_ignore_ascii_case(name))
-        };
         match &self.kind {
-            HiveTypeKind::Struct(fields) => {
-                resolve_column_index(fields.iter().map(|(name, _)| *name), name, case_sensitive)
-                    .map(|i| &fields[i].1)
-            }
-            HiveTypeKind::Array(element) if matches("element") => Some(element),
-            HiveTypeKind::Map(entries) if matches("key") => Some(&entries.0),
-            HiveTypeKind::Map(entries) if matches("value") => Some(&entries.1),
+            HiveTypeKind::Struct(fields) => resolve_storage_column_index(
+                fields.iter().map(|(name, _)| *name),
+                name,
+                case_sensitive,
+            )
+            .map(|i| &fields[i].1),
+            HiveTypeKind::Array(element) if name == "element" => Some(element),
+            HiveTypeKind::Map(entries) if name == "key" => Some(&entries.0),
+            HiveTypeKind::Map(entries) if name == "value" => Some(&entries.1),
             _ => None,
         }
     }

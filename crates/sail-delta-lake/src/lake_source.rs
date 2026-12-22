@@ -2485,6 +2485,7 @@ impl DeltaLakeSource {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let target_type = DeltaDataType::try_from(&data_type)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let is_primitive = matches!(target_type, DeltaDataType::Primitive(_));
         let candidate_kernel = alter_delta_column_type(
             &current_kernel,
             &column_path,
@@ -2497,7 +2498,9 @@ impl DeltaLakeSource {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
         if type_changes.is_empty() {
-            return Ok(true);
+            // A retry after a failed external catalog update must still sync the
+            // leaf. Replacing a whole container would discard nested metadata.
+            return Ok(!is_primitive || snapshot.protocol().is_catalog_managed());
         }
         if !snapshot.table_properties().enable_type_widening() {
             return plan_err!(
