@@ -1282,16 +1282,34 @@ fn active_dictionary_mask<K: ArrowDictionaryKeyType>(
     let mut active = BooleanBufferBuilder::new(dict_len);
     active.append_n(dict_len, false);
     let keys = dict.keys();
-    for (i, key) in keys.values().iter().enumerate() {
-        if keys.is_valid(i) && active_mask.is_none_or(|n| n.is_valid(i)) {
+    let effective_mask = active_mask.filter(|n| n.null_count() > 0);
+    let mut seen_active = 0usize;
+    if keys.null_count() == 0 && effective_mask.is_none() {
+        for key in keys.values() {
             let idx = key.as_usize();
-            if idx < dict_len {
+            if idx < dict_len && !active.get_bit(idx) {
                 active.set_bit(idx, true);
+                seen_active += 1;
+                if seen_active == dict_len {
+                    return None;
+                }
+            }
+        }
+    } else {
+        for (i, key) in keys.values().iter().enumerate() {
+            if keys.is_valid(i) && effective_mask.is_none_or(|n| n.is_valid(i)) {
+                let idx = key.as_usize();
+                if idx < dict_len && !active.get_bit(idx) {
+                    active.set_bit(idx, true);
+                    seen_active += 1;
+                    if seen_active == dict_len {
+                        return None;
+                    }
+                }
             }
         }
     }
-    let mask = NullBuffer::new(active.finish());
-    (mask.null_count() > 0).then_some(mask)
+    Some(NullBuffer::new(active.finish()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

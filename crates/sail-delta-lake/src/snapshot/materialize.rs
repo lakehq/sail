@@ -165,21 +165,6 @@ fn parse_scan_row_columns(raw: RecordBatch, snapshot: &DeltaSnapshot) -> DeltaRe
     )?)
 }
 
-pub(crate) fn parse_partition_values_array(
-    batch: &RecordBatch,
-    partition_schema: &StructType,
-    path: &str,
-    column_mapping_mode: ColumnMappingMode,
-) -> DeltaResult<StructArray> {
-    parse_partition_values_array_in_tz(
-        batch,
-        partition_schema,
-        path,
-        column_mapping_mode,
-        &SparkTimeZone::UTC,
-    )
-}
-
 pub(crate) fn parse_partition_values_array_in_tz(
     batch: &RecordBatch,
     partition_schema: &StructType,
@@ -342,8 +327,9 @@ mod tests {
 
     use datafusion::arrow::array::{Array, Int32Array};
     use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
+    use sail_common::datetime::timezone::SparkTimeZone;
 
-    use super::{encode_snapshot_add_rows, parse_partition_values_array};
+    use super::{encode_snapshot_add_rows, parse_partition_values_array_in_tz};
     use crate::spec::{Add, ColumnMappingMode, DeltaError, DeltaResult, StructType};
 
     fn mapped_field(logical_name: &str, physical_name: &str) -> Field {
@@ -368,11 +354,12 @@ mod tests {
         };
         let batch = encode_snapshot_add_rows(&[action])?;
 
-        let parsed = parse_partition_values_array(
+        let parsed = parse_partition_values_array_in_tz(
             &batch,
             &partition_schema,
             "partitionValues",
             ColumnMappingMode::Name,
+            &SparkTimeZone::UTC,
         )?;
         let source = parsed
             .column_by_name("col-source")

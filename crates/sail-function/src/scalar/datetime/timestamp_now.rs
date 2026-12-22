@@ -63,8 +63,8 @@ pub enum ClockKind {
     },
 }
 
-/// Unified Spark clock UDF replacing `TimestampNow`, `CurrentDate`, `CurrentTime`,
-/// `LocalTimestamp`, `current_timezone()`, and clock-dependent typed SQL literals.
+/// Spark clock UDF covering `current_timezone()`, `current_timestamp()`, `current_date()`,
+/// `current_time()`, `localtimestamp()`, and clock-dependent typed SQL literals.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SparkClock {
     kind: ClockKind,

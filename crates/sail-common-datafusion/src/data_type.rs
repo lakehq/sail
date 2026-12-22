@@ -419,9 +419,10 @@ fn normalize_coercion_encoding_inner(
 /// `TypeCoercion` boundary.
 ///
 /// Only a top-level `is_simple_flat_dictionary(dt)` is preserved when `preserve_simple_flat_dict`
-/// is `true` (preserving merge-base `coalesce(d, d)`). When stripping a `Dictionary` that can
-/// carry NULL keys over a `Union`, `Struct`, or non-zero `FixedSizeList` containing a non-nullable
-/// `Union`, widens a child to `nullable = true` so Arrow `take` succeeds without error.
+/// is `true` (preserving dictionary encoding on uniform dictionary inputs such as
+/// `coalesce(d, d)`). When stripping a `Dictionary` that can carry NULL keys over a `Union`,
+/// `Struct`, or non-zero `FixedSizeList` containing a non-nullable `Union`, widens a child to
+/// `nullable = true` so Arrow `take` succeeds without error.
 pub fn normalize_coercion_encoding(
     dt: &adt::DataType,
     preserve_simple_flat_dict: bool,

@@ -2125,8 +2125,8 @@ pub(super) mod tests {
                 partition: 0,
                 attempt: 0,
             };
-            let output =
-                TaskOutputBuilder::new(&job, &key, stage, &RemoteExecutionCodec, 1).build()?;
+            let output = TaskOutputBuilder::new(&job, &key, stage, &RemoteExecutionCodec::new(), 1)
+                .build()?;
             // The first stage is read by the second stage, which is read by the driver.
             // The tasks that produce the result of the job never wait for the client.
             assert!(matches!(

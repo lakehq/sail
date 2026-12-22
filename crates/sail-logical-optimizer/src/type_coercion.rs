@@ -355,7 +355,7 @@ fn analyze_internal(
 }
 
 /// Unpacks any `Dictionary` or `RunEndEncoded` encoding on `expr` (including nested encodings)
-/// via `normalize_coercion_encoding(dt, false)` at Tier-3 coercion boundaries.
+/// via `normalize_coercion_encoding(dt, false)` at coercion boundaries.
 fn unpack_encoded_expr(expr: Expr, schema: &DFSchema) -> Result<(Expr, FieldRef)> {
     let (_, field) = expr.to_field(schema)?;
     let src_dt = field.data_type();
@@ -1513,7 +1513,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 Ok(Transformed::yes(expr))
             }
             Expr::ScalarFunction(ScalarFunction { func, args }) => {
-                // Tier 1: already-lowered SparkCast keeps its direct operand intact.
+                // Already-lowered SparkCast keeps its direct operand intact.
                 if func.inner().is::<SparkCast>() {
                     return Ok(Transformed::no(Expr::ScalarFunction(
                         ScalarFunction::new_udf(func, args),
@@ -1567,7 +1567,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             }
             Expr::WindowFunction(window_fun) => {
                 // Treat already-rewritten SparkTemporalRangeUdwf as coerced so re-analyzing
-                // a temporary view preserves Tier-2 `first_value(dict_col)` verbatim.
+                // a temporary view preserves `first_value(dict_col)` verbatim.
                 if matches!(
                     &window_fun.fun,
                     WindowFunctionDefinition::WindowUDF(udf)
@@ -3403,7 +3403,7 @@ fn coerce_case_expression(case: Case, schema: &DFSchema) -> Result<Case> {
     // Note that case-when and when-boolean expression coercions are mutually exclusive
     // Only one or the other can occur for a case expression, whilst then-else expression coercion will always occur
 
-    // Unpack encoded operands at Tier-3 entry and prepare fields and types.
+    // Unpack encoded operands before CASE coercion and prepare fields and types.
     let (case_expr_unpacked, case_field) = match case.expr {
         Some(expr) => {
             let (e, f) = unpack_encoded_expr(*expr, schema)?;

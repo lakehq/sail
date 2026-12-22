@@ -61,7 +61,8 @@ impl TaskPreparation {
     ) -> ExecutionResult<SendableRecordBatchStream> {
         let context =
             task_context_with_extension(&context, Arc::new(TaskAttemptNumber(key.attempt)));
-        let plan = proto_to_physical_plan(&context, &RemoteExecutionCodec, proto)?;
+        let codec = RemoteExecutionCodec::with_task_context(Arc::clone(&context));
+        let plan = proto_to_physical_plan(&context, &codec, proto)?;
         let plan = self.rewrite_file_scans(plan)?;
         let plan = self.rewrite_shuffle(
             key,
@@ -167,7 +168,8 @@ impl TaskPreparation {
         };
         let plan = result.data()?;
         let schema = plan.schema();
-        let partitioning = output.shuffle_partitioning(&context, &schema, &RemoteExecutionCodec)?;
+        let codec = RemoteExecutionCodec::with_task_context(Arc::clone(&context));
+        let partitioning = output.shuffle_partitioning(&context, &schema, &codec)?;
         // The writer encodes the rows as they are written, without a channel column.
         let writer = streams.writer(
             key.clone(),

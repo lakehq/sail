@@ -37,6 +37,7 @@ mod simplify_expressions;
 mod subquery_aliases;
 pub mod temporal_range_window;
 pub mod type_coercion;
+mod window_short_circuit;
 
 pub use correlated_limit::exists_by_count;
 use eliminate_sorts::EliminateSorts;

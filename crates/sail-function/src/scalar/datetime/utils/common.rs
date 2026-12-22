@@ -46,7 +46,7 @@ pub enum TimestampUnit {
 
 /// Parses a Spark `TIMESTAMPADD` / `TIMESTAMPDIFF` datetime unit keyword (matching Spark
 /// `SqlBaseParser.g4` `datetimeUnit` and `DateTimeUtils.timestampAdd`).
-pub fn parse_timestamp_unit_opt(unit: &str, allow_day_of_year: bool) -> Option<TimestampUnit> {
+fn parse_timestamp_unit_opt(unit: &str, allow_day_of_year: bool) -> Option<TimestampUnit> {
     let trimmed = unit.trim();
     let norm = trimmed
         .get(..8)

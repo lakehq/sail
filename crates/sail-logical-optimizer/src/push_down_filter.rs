@@ -1008,9 +1008,9 @@ impl OptimizerRule for PushDownFilter {
             );
         }
 
-        // Place cheap infallible predicates before expensive/fallible ones, so the `AND`
-        // evaluator's right-side short-circuit can skip evaluating expensive predicates on
-        // rows already filtered out while every fallible predicate stays after its guards.
+        // Place cheap infallible predicates before expensive infallible ones within each
+        // contiguous infallible segment so `AND` short-circuiting can skip expensive checks on
+        // filtered-out rows without reordering across any fallible predicate.
         let (new_predicates, reorder_changed) =
             reorder_predicates(new_predicates, filter_schema.as_ref(), ansi_mode);
 
@@ -1498,13 +1498,14 @@ impl OptimizerRule for PushDownFilter {
                 }
 
                 // Single left-to-right pass preserving exact original conjunct order in
-                // `new_predicate`. Once any earlier conjunct is encountered (subquery, volatile,
-                // Exact, Inexact, or Unsupported), `barrier = true` prevents pushing subsequent
-                // fallible conjuncts into `scan.filters` ahead of earlier guards.
+                // `new_predicate`. Once any earlier conjunct is encountered (pre-existing
+                // `scan.filters`, subquery, volatile, Exact, Inexact, or Unsupported),
+                // `barrier = true` prevents pushing subsequent fallible conjuncts into
+                // `scan.filters` ahead of or alongside earlier guards.
                 let mut push_to_scan: Vec<&Expr> = Vec::new();
                 let mut new_predicate: Vec<Expr> = Vec::with_capacity(filter_predicates.len());
                 let mut removed_exact = false;
-                let mut barrier = false;
+                let mut barrier = !scan.filters.is_empty();
 
                 for (idx, &pred) in filter_predicates.iter().enumerate() {
                     let Some(support) = support_by_index.get(&idx) else {

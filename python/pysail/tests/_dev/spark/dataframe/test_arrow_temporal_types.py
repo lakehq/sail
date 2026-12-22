@@ -725,7 +725,7 @@ def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: 
         assert [tuple(r) for r in rows] == [(i, v is None, *(v is None,) * 4) for i, v in enumerate(indices)]
 
     # 2. GROUP BY / DISTINCT on REE(Int64), ORDER BY Dict(FSB) & REE(Struct), GROUP BY Dict(Bool),
-    # Tier-2 window first_value(dict), Tier-3 set ops / VALUES / map_zip_with / operators.
+    # window first_value(dict), and binary/set/container operations (VALUES, map_zip_with, operators).
     ree_i64 = pa.RunEndEncodedArray.from_arrays(
         pa.array([1, 3], type=pa.int32()),
         pa.array([10, 20], type=pa.int64()),
@@ -806,7 +806,7 @@ def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: 
         assert pa.types.is_run_end_encoded(sort_tbl.schema.field("ree_st").type)
         assert [v["a"] for v in sort_tbl.column("ree_st").to_pylist()] == [10, 20, 30]
 
-        # Tier-2 window first_value(dict_str) preserves Dictionary encoding.
+        # Window first_value(dict_str) preserves Dictionary encoding.
         fv_out = tmp_path / "dict_first_value_out"
         (
             spark.table("arrow_tier_t")
@@ -816,7 +816,7 @@ def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: 
         )
         assert pa.types.is_dictionary(_read_arrow(fv_out).schema.field("fv").type)
 
-        # Tier-3 binary/set/container operations mixing Dict/REE and plain columns.
+        # Binary/set/container operations mixing Dict/REE and plain columns.
         expr_row = spark.sql(
             """
             SELECT

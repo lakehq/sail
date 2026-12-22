@@ -232,6 +232,7 @@ impl Downgrade {
             .with_actions(actions)
             .build(Some(self.snapshot.clone()), self.log.clone(), operation)
             .await?;
+        let session_tz = self.snapshot.session_tz();
         self.snapshot = Arc::new(
             DeltaSnapshot::try_new_authoritative(
                 self.log.as_ref(),
@@ -239,7 +240,8 @@ impl Downgrade {
                 Some(next),
             )
             .await?,
-        );
+        )
+        .with_session_tz(session_tz);
         Ok(())
     }
 

@@ -19,6 +19,41 @@ use crate::data_type::{
     is_infallible_arrow_cast, is_positive_finite_scalar, is_safe_divisor_scalar, is_zero_scalar,
     unwrap_dictionary_and_ree,
 };
+use crate::short_circuit::ShortCircuitBinaryExpr;
+
+/// Call-site metadata passed to concrete-UDF fallibility overrides.
+pub struct ScalarUdfCall<'a> {
+    pub udf: &'a dyn ScalarUDFImpl,
+    pub first_arg_dt: Option<&'a DataType>,
+    pub arg_count: usize,
+    pub second_str_lit: Option<Option<&'a str>>,
+    pub last_str_lit: Option<Option<&'a str>>,
+}
+
+#[inline]
+fn scalar_value_as_str_lit(sv: &ScalarValue) -> Option<Option<&str>> {
+    match sv {
+        ScalarValue::Utf8(s) | ScalarValue::LargeUtf8(s) | ScalarValue::Utf8View(s) => {
+            Some(s.as_deref())
+        }
+        ScalarValue::Null => Some(None),
+        _ => None,
+    }
+}
+
+#[inline]
+fn logical_expr_as_str_lit(expr: &Expr) -> Option<Option<&str>> {
+    match GuardExpr::strip_alias(expr) {
+        Expr::Literal(sv, _) => scalar_value_as_str_lit(sv),
+        _ => None,
+    }
+}
+
+#[inline]
+fn physical_expr_as_str_lit(expr: &Arc<dyn PhysicalExpr>) -> Option<Option<&str>> {
+    expr.downcast_ref::<Literal>()
+        .and_then(|lit| scalar_value_as_str_lit(lit.value()))
+}
 
 /// Returns `true` if the named scalar or higher-order UDF can raise a runtime error on
 /// valid-typed inputs under `ansi_mode`.
@@ -42,6 +77,7 @@ pub fn scalar_udf_can_fail(name: &str, ansi_mode: bool) -> bool {
             | "spark_time_sub_interval"
             | "spark_date_add_interval"
             | "spark_date_sub_interval"
+            | "negate_duration"
             | "spark_time_from_seconds"
             | "spark_time_from_millis"
             | "spark_time_from_micros"
@@ -79,6 +115,16 @@ pub fn scalar_udf_can_fail(name: &str, ansi_mode: bool) -> bool {
             | "spark_array_element"
             | "spark_map_element"
             | "spark_div"
+            | "spark_aes_encrypt"
+            | "spark_aes_decrypt"
+            | "to_number"
+            | "spark_to_char"
+            | "map_from_arrays"
+            | "map_from_entries"
+            | "str_to_map"
+            | "transform_keys"
+            | "window_buckets"
+            | "uuid_cast"
     ) {
         return true;
     }
@@ -99,7 +145,7 @@ pub fn scalar_udf_can_fail(name: &str, ansi_mode: bool) -> bool {
 }
 
 #[inline]
-fn negate_type_can_fail(dt: &DataType) -> bool {
+pub fn negate_type_can_fail(dt: &DataType) -> bool {
     !matches!(
         unwrap_dictionary_and_ree(dt),
         DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Null
@@ -107,7 +153,7 @@ fn negate_type_can_fail(dt: &DataType) -> bool {
 }
 
 #[inline]
-fn abs_type_can_fail(dt: &DataType) -> bool {
+pub fn abs_type_can_fail(dt: &DataType) -> bool {
     !matches!(
         unwrap_dictionary_and_ree(dt),
         DataType::Float16
@@ -134,7 +180,19 @@ fn scalar_udf_can_fail_with_arg(
     if matches!(name, "abs" | "spark_abs") {
         return ansi_mode && first_arg_dt.is_none_or(abs_type_can_fail);
     }
+    if name == "negative" {
+        return ansi_mode && first_arg_dt.is_none_or(negate_type_can_fail);
+    }
     scalar_udf_can_fail(name, ansi_mode)
+}
+
+#[inline]
+fn builtin_udf_can_fail(call: &ScalarUdfCall<'_>, name: &str, ansi_mode: bool) -> bool {
+    let any: &dyn std::any::Any = call.udf;
+    if let Some(u) = any.downcast_ref::<crate::uuid::UuidCast>() {
+        return !u.safe() || data_type_contains_map(u.target().data_type());
+    }
+    scalar_udf_can_fail_with_arg(name, call.first_arg_dt, ansi_mode)
 }
 
 #[inline]
@@ -245,7 +303,7 @@ trait FallibilityExpr<'a, S: Copy>: GuardExpr<'a> {
         pred: &mut P,
     ) -> bool
     where
-        F: Fn(&dyn ScalarUDFImpl, Option<&DataType>) -> Option<bool>,
+        F: Fn(&ScalarUdfCall<'_>) -> Option<bool>,
         P: FnMut(Self, &mut CaseGuard<Self>) -> bool;
 }
 
@@ -340,16 +398,22 @@ impl<'a, 's> FallibilityExpr<'a, Option<&'s DFSchema>> for &'a Expr {
         pred: &mut P,
     ) -> bool
     where
-        F: Fn(&dyn ScalarUDFImpl, Option<&DataType>) -> Option<bool>,
+        F: Fn(&ScalarUdfCall<'_>) -> Option<bool>,
         P: FnMut(Self, &mut CaseGuard<Self>) -> bool,
     {
         let self_can_fail = match self {
             Expr::ScalarFunction(ScalarFunction { func, args }) => {
                 let first_arg_dt =
                     schema.and_then(|s| args.first().and_then(|a| a.get_type(s).ok()));
-                udf_override(func.inner().as_ref(), first_arg_dt.as_ref()).unwrap_or_else(|| {
-                    scalar_udf_can_fail_with_arg(func.name(), first_arg_dt.as_ref(), ansi_mode)
-                })
+                let call = ScalarUdfCall {
+                    udf: func.inner().as_ref(),
+                    first_arg_dt: first_arg_dt.as_ref(),
+                    arg_count: args.len(),
+                    second_str_lit: args.get(1).and_then(logical_expr_as_str_lit),
+                    last_str_lit: args.last().and_then(logical_expr_as_str_lit),
+                };
+                udf_override(&call)
+                    .unwrap_or_else(|| builtin_udf_can_fail(&call, func.name(), ansi_mode))
             }
             Expr::HigherOrderFunction(HigherOrderFunction { func, .. }) => {
                 scalar_udf_can_fail(func.name(), ansi_mode)
@@ -362,14 +426,14 @@ impl<'a, 's> FallibilityExpr<'a, Option<&'s DFSchema>> for &'a Expr {
                 left,
                 op: Operator::Plus | Operator::Minus | Operator::Multiply,
                 right,
-            }) => schema.is_some_and(|s| {
+            }) => schema.is_none_or(|s| {
                 left.get_type(s)
                     .ok()
-                    .is_some_and(|dt| is_interval_or_duration(&dt))
+                    .is_none_or(|dt| is_interval_or_duration(&dt))
                     || right
                         .get_type(s)
                         .ok()
-                        .is_some_and(|dt| is_interval_or_duration(&dt))
+                        .is_none_or(|dt| is_interval_or_duration(&dt))
             }),
             _ => false,
         };
@@ -400,8 +464,12 @@ fn physical_expr_is_volatile(expr: &dyn PhysicalExpr) -> bool {
 
 impl<'a> GuardExpr<'a> for &'a dyn PhysicalExpr {
     fn as_binary(self) -> Option<(Self, Operator, Self)> {
-        self.downcast_ref::<PhysicalBinaryExpr>()
-            .map(|b| (b.left().as_ref(), *b.op(), b.right().as_ref()))
+        if let Some(b) = self.downcast_ref::<PhysicalBinaryExpr>() {
+            Some((b.left().as_ref(), *b.op(), b.right().as_ref()))
+        } else {
+            self.downcast_ref::<ShortCircuitBinaryExpr>()
+                .map(|b| (b.left().as_ref(), b.op(), b.right().as_ref()))
+        }
     }
 
     fn as_literal(self) -> Option<&'a ScalarValue> {
@@ -472,7 +540,7 @@ impl<'a, 's> FallibilityExpr<'a, &'s Schema> for &'a dyn PhysicalExpr {
         pred: &mut P,
     ) -> bool
     where
-        F: Fn(&dyn ScalarUDFImpl, Option<&DataType>) -> Option<bool>,
+        F: Fn(&ScalarUdfCall<'_>) -> Option<bool>,
         P: FnMut(Self, &mut CaseGuard<Self>) -> bool,
     {
         if physical_expr_node_can_fail_with(self, schema, ansi_mode, udf_override) {
@@ -806,7 +874,7 @@ fn expr_can_fail_rec<'a, S: Copy, E: FallibilityExpr<'a, S>, F>(
     guard: &mut CaseGuard<E>,
 ) -> bool
 where
-    F: Fn(&dyn ScalarUDFImpl, Option<&DataType>) -> Option<bool>,
+    F: Fn(&ScalarUdfCall<'_>) -> Option<bool>,
 {
     let expr = expr.strip_alias();
     if let Some(case_failed) = expr.any_in_case(guard, true, &mut |sub, g| {
@@ -856,16 +924,10 @@ pub fn logical_expr_can_fail_with<F>(
     udf_override: F,
 ) -> bool
 where
-    F: Fn(&dyn ScalarUDFImpl, Option<&DataType>) -> Option<bool>,
+    F: Fn(&ScalarUdfCall<'_>) -> Option<bool>,
 {
     let mut guard = CaseGuard::new();
     expr_can_fail_rec(expr, schema, ansi_mode, &udf_override, &mut guard)
-}
-
-/// Returns `true` when evaluating logical `expr` can raise a runtime error using the default
-/// name-based UDF table (conservatively treating all `spark_cast` calls as fallible).
-pub fn logical_expr_can_fail(expr: &Expr, schema: Option<&DFSchema>, ansi_mode: bool) -> bool {
-    logical_expr_can_fail_with(expr, schema, ansi_mode, |_, _| None)
 }
 
 /// Returns `true` when evaluating the single physical expression node `node` (without recursing
@@ -877,13 +939,20 @@ pub fn physical_expr_node_can_fail_with<F>(
     udf_override: F,
 ) -> bool
 where
-    F: Fn(&dyn ScalarUDFImpl, Option<&DataType>) -> Option<bool>,
+    F: Fn(&ScalarUdfCall<'_>) -> Option<bool>,
 {
     if let Some(func) = node.downcast_ref::<ScalarFunctionExpr>() {
-        let first_arg_dt = func.args().first().and_then(|a| a.data_type(schema).ok());
-        return udf_override(func.fun().inner().as_ref(), first_arg_dt.as_ref()).unwrap_or_else(
-            || scalar_udf_can_fail_with_arg(func.name(), first_arg_dt.as_ref(), ansi_mode),
-        );
+        let args = func.args();
+        let first_arg_dt = args.first().and_then(|a| a.data_type(schema).ok());
+        let call = ScalarUdfCall {
+            udf: func.fun().inner().as_ref(),
+            first_arg_dt: first_arg_dt.as_ref(),
+            arg_count: args.len(),
+            second_str_lit: args.get(1).and_then(physical_expr_as_str_lit),
+            last_str_lit: args.last().and_then(physical_expr_as_str_lit),
+        };
+        return udf_override(&call)
+            .unwrap_or_else(|| builtin_udf_can_fail(&call, func.name(), ansi_mode));
     }
     if let Some(hof) = node.downcast_ref::<HigherOrderFunctionExpr>() {
         return scalar_udf_can_fail(hof.name(), ansi_mode);
@@ -916,12 +985,12 @@ where
                     .left()
                     .data_type(schema)
                     .ok()
-                    .is_some_and(|dt| is_interval_or_duration(&dt))
+                    .is_none_or(|dt| is_interval_or_duration(&dt))
                     || binary
                         .right()
                         .data_type(schema)
                         .ok()
-                        .is_some_and(|dt| is_interval_or_duration(&dt))
+                        .is_none_or(|dt| is_interval_or_duration(&dt))
             }
             _ => false,
         };
@@ -938,7 +1007,7 @@ pub fn physical_expr_can_fail_with<F>(
     udf_override: F,
 ) -> bool
 where
-    F: Fn(&dyn ScalarUDFImpl, Option<&DataType>) -> Option<bool>,
+    F: Fn(&ScalarUdfCall<'_>) -> Option<bool>,
 {
     let mut guard = CaseGuard::new();
     expr_can_fail_rec(expr.as_ref(), schema, ansi_mode, &udf_override, &mut guard)
@@ -952,18 +1021,8 @@ pub fn physical_expr_is_volatile_or_can_fail_with<F>(
     udf_override: F,
 ) -> bool
 where
-    F: Fn(&dyn ScalarUDFImpl, Option<&DataType>) -> Option<bool>,
+    F: Fn(&ScalarUdfCall<'_>) -> Option<bool>,
 {
     physical_expr_is_volatile(expr.as_ref())
         || physical_expr_can_fail_with(expr, schema, ansi_mode, udf_override)
-}
-
-/// Returns `true` when evaluating physical `expr` is volatile or can raise a runtime error using
-/// the default name-based UDF table.
-pub fn physical_expr_is_volatile_or_can_fail(
-    expr: &Arc<dyn PhysicalExpr>,
-    schema: &Schema,
-    ansi_mode: bool,
-) -> bool {
-    physical_expr_is_volatile_or_can_fail_with(expr, schema, ansi_mode, |_, _| None)
 }

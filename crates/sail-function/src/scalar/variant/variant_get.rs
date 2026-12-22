@@ -959,6 +959,10 @@ fn spark_type_to_arrow(raw: &str, timestamp_ntz: bool) -> Result<(DataType, Opti
     }
 }
 
+pub(crate) fn is_valid_variant_path(path: &str) -> bool {
+    spark_path_to_variant_path(path, "variant_get").is_ok()
+}
+
 fn spark_path_to_variant_path(path: &str, name: &str) -> Result<VariantPath<'static>> {
     spark_variant_path_parser()
         .parse(path)

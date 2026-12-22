@@ -50,6 +50,16 @@ impl ToNumber {
     pub fn safe(&self) -> bool {
         self.safe
     }
+
+    pub(crate) fn is_valid_format(format: &str) -> bool {
+        RegexSpec::try_from(format)
+            .and_then(|spec| {
+                let _ = NumberComponents::try_from(&spec)?;
+                let _ = create_regex_expression(&spec)?;
+                Ok(())
+            })
+            .is_ok()
+    }
 }
 
 impl Default for ToNumber {

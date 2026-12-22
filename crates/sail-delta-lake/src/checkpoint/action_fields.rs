@@ -18,11 +18,12 @@ use datafusion::arrow::json::writer::{Encoder, EncoderFactory, LineDelimited, Nu
 use datafusion::arrow::json::{EncoderOptions, WriterBuilder};
 use datafusion::arrow::record_batch::RecordBatch;
 use sail_common::datetime::calendar::{civil_from_days, write_iso_date};
+use sail_common::datetime::timezone::SparkTimeZone;
 
 use crate::conversion::scalar::{format_delta_non_finite_float, write_delta_stats_timestamp_ticks};
 use crate::schema::effective_column_mapping_mode;
 use crate::snapshot::materialize::{
-    parse_partition_values_array, partition_struct_type, stats_arrow_schema,
+    parse_partition_values_array_in_tz, partition_struct_type, stats_arrow_schema,
 };
 use crate::spec::fields::{FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_STATS_PARSED};
 use crate::spec::{
@@ -37,6 +38,7 @@ pub(crate) struct AddAugmentationConfig {
     stats_parsed_schema: Option<ArrowSchemaRef>,
     partition_values_parsed_schema: Option<StructType>,
     column_mapping_mode: ColumnMappingMode,
+    session_tz: SparkTimeZone,
 }
 
 impl AddAugmentationConfig {
@@ -44,6 +46,7 @@ impl AddAugmentationConfig {
         protocol: &Protocol,
         metadata: &Metadata,
         domain_metadata: &HashMap<String, DomainMetadata>,
+        session_tz: SparkTimeZone,
     ) -> DeltaResult<Self> {
         let properties = TableProperties::from(metadata.configuration().iter());
         let write_stats_as_struct = properties.checkpoint_write_stats_as_struct.unwrap_or(true);
@@ -82,6 +85,7 @@ impl AddAugmentationConfig {
             stats_parsed_schema,
             partition_values_parsed_schema,
             column_mapping_mode,
+            session_tz,
         })
     }
 
@@ -145,11 +149,12 @@ impl AddAugmentationConfig {
                 ))])),
                 vec![pv_col],
             )?;
-            let partition_values_parsed = parse_partition_values_array(
+            let partition_values_parsed = parse_partition_values_array_in_tz(
                 &inner_batch,
                 partition_schema,
                 "partitionValues",
                 self.column_mapping_mode,
+                &self.session_tz,
             )?;
             add_fields.push(Arc::new(Field::new(
                 FIELD_NAME_PARTITION_VALUES_PARSED,

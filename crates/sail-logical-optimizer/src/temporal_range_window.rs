@@ -56,6 +56,11 @@ use crate::lower_spark_casts::resolve_tz_pair;
 
 const RANGE_ORDER_COLUMN_PREFIX: &str = "__sail_range_order_";
 
+/// Maximum day offset routed to DataFusion's native `Date32 + IntervalMonthDayNano`
+/// `BoundedWindowAggExec` (10,000 years, keeping normal dates far inside Arrow's `NaiveDate`
+/// arithmetic bounds while routing extreme offsets to [`SparkTemporalRangeUdwf`]).
+const MAX_NATIVE_DATE32_RANGE_DAYS: i32 = 3_652_425;
+
 /// Rewrites finite-offset temporal `RANGE` window frames to either native unit-matched
 /// `Duration` bounds or [`SparkTemporalRangeUdwf`].
 ///
@@ -104,11 +109,49 @@ fn rewrite_window_plan(
     pin_timezone: bool,
 ) -> Result<Transformed<LogicalPlan>> {
     let mut resolved_tz: Option<(Arc<str>, SparkTimeZone)> = None;
+    let ansi_mode = config.execution.enable_ansi_mode;
     plan.transform_up_with_subqueries(|node| {
         let LogicalPlan::Window(window) = node else {
             return Ok(Transformed::no(node));
         };
-        rewrite_window_node(window, config, pin_timezone, &mut resolved_tz)
+        let transformed = rewrite_window_node(window, config, pin_timezone, &mut resolved_tz)?;
+        if pin_timezone {
+            return Ok(transformed);
+        }
+        match transformed.data {
+            LogicalPlan::Window(window) => {
+                let mat = crate::window_short_circuit::rewrite_window(window, ansi_mode)?;
+                Ok(Transformed::new(
+                    mat.data,
+                    transformed.transformed || mat.transformed,
+                    mat.tnr,
+                ))
+            }
+            LogicalPlan::Projection(mut post) => match Arc::unwrap_or_clone(post.input) {
+                LogicalPlan::Window(inner_window) => {
+                    let mat = crate::window_short_circuit::rewrite_window(inner_window, ansi_mode)?;
+                    post.input = Arc::new(mat.data);
+                    Ok(Transformed::new(
+                        LogicalPlan::Projection(post),
+                        transformed.transformed || mat.transformed,
+                        mat.tnr,
+                    ))
+                }
+                other_input => {
+                    post.input = Arc::new(other_input);
+                    Ok(Transformed::new(
+                        LogicalPlan::Projection(post),
+                        transformed.transformed,
+                        transformed.tnr,
+                    ))
+                }
+            },
+            other => Ok(Transformed::new(
+                other,
+                transformed.transformed,
+                transformed.tnr,
+            )),
+        }
     })
 }
 
@@ -250,6 +293,43 @@ fn try_normalize_native_bound(
     }
 }
 
+/// Attempts to convert a single `Date32` `WindowFrameBound` into a constant-day
+/// `IntervalMonthDayNano(0, days, 0)` bound so constant-day `Date32` `RANGE` windows can run in
+/// streaming `BoundedWindowAggExec`. Returns `None` for calendar-month bounds, sub-day offsets,
+/// or extreme day offsets requiring [`SparkTemporalRangeUdwf`].
+fn try_normalize_native_date32_bound(bound: &WindowFrameBound) -> Option<WindowFrameBound> {
+    match bound {
+        WindowFrameBound::CurrentRow => Some(WindowFrameBound::CurrentRow),
+        WindowFrameBound::Preceding(v) if v.is_null() => Some(WindowFrameBound::Preceding(
+            ScalarValue::IntervalMonthDayNano(None),
+        )),
+        WindowFrameBound::Following(v) if v.is_null() => Some(WindowFrameBound::Following(
+            ScalarValue::IntervalMonthDayNano(None),
+        )),
+        WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v) => {
+            let delta = extract_bound_delta(v)?;
+            if delta.months != 0 || delta.sub_day_nanos % i128::from(NANOS_PER_DAY) != 0 {
+                return None;
+            }
+            let total_days = i128::from(delta.days)
+                .checked_add(delta.sub_day_nanos / i128::from(NANOS_PER_DAY))?;
+            let abs_days = i32::try_from(total_days.abs()).ok()?;
+            if abs_days > MAX_NATIVE_DATE32_RANGE_DAYS {
+                return None;
+            }
+            let sv =
+                ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, abs_days, 0)));
+            let is_preceding = matches!(bound, WindowFrameBound::Preceding(_));
+            let flipped = total_days < 0;
+            if is_preceding ^ flipped {
+                Some(WindowFrameBound::Preceding(sv))
+            } else {
+                Some(WindowFrameBound::Following(sv))
+            }
+        }
+    }
+}
+
 fn classify_window_function(
     wf: &WindowFunction,
     input_schema: &DFSchema,
@@ -278,8 +358,26 @@ fn classify_window_function(
     let order_dt = unwrap_dictionary_and_ree(&raw_order_dt).clone();
 
     match &order_dt {
-        DataType::Date32 | DataType::Date64 | DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+        DataType::Date64 | DataType::Timestamp(TimeUnit::Nanosecond, _) => {
             Ok(TemporalRangeAction::RewriteToUdwf { order_dt })
+        }
+        DataType::Date32 => {
+            let norm_start = try_normalize_native_date32_bound(&wf.params.window_frame.start_bound);
+            let norm_end = try_normalize_native_date32_bound(&wf.params.window_frame.end_bound);
+            let Some((start_bound, end_bound)) = norm_start.zip(norm_end) else {
+                return Ok(TemporalRangeAction::RewriteToUdwf { order_dt });
+            };
+            // Post-flip check: DataFusion's WindowFrameStateRange / SlidingAggregateWindowExpr
+            // can underflow or miscompute when start is finite Following or end is finite Preceding.
+            if matches!(&start_bound, WindowFrameBound::Following(v) if !v.is_null())
+                || matches!(&end_bound, WindowFrameBound::Preceding(v) if !v.is_null())
+            {
+                return Ok(TemporalRangeAction::RewriteToUdwf { order_dt });
+            }
+            Ok(TemporalRangeAction::NormalizeNativeBounds {
+                start_bound,
+                end_bound,
+            })
         }
         DataType::Timestamp(
             unit @ (TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond),

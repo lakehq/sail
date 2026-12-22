@@ -406,9 +406,7 @@ use crate::plan::r#gen::{
     ZOrderKeyExprNode,
 };
 use crate::plan::{StageInputExec, r#gen};
-use crate::proto::converter::{
-    MAX_EMPTY_GROUPING_SETS, lookup_decode_context_udaf, lookup_decode_context_udwf,
-};
+use crate::proto::converter::MAX_EMPTY_GROUPING_SETS;
 use crate::proto::decode::{
     try_decode_field_ref, try_decode_message, try_decode_physical_expr_with_converter,
     try_decode_physical_plan_with_converter, try_decode_schema,
@@ -491,7 +489,22 @@ fn encode_spark_context_udf(
     }
 }
 
-pub struct RemoteExecutionCodec;
+#[derive(Default)]
+pub struct RemoteExecutionCodec {
+    task_ctx: Option<Arc<TaskContext>>,
+}
+
+impl RemoteExecutionCodec {
+    pub fn new() -> Self {
+        Self { task_ctx: None }
+    }
+
+    pub fn with_task_context(task_ctx: Arc<TaskContext>) -> Self {
+        Self {
+            task_ctx: Some(task_ctx),
+        }
+    }
+}
 
 impl Debug for RemoteExecutionCodec {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -6083,7 +6096,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
     fn try_decode_udaf(&self, name: &str, buf: &[u8]) -> Result<Arc<AggregateUDF>> {
         // Driver-local tasks do not register default aggregate functions.
         if buf.is_empty() {
-            if let Some(udaf) = lookup_decode_context_udaf(name) {
+            if let Some(udaf) = self
+                .task_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.aggregate_functions().get(name).cloned())
+            {
                 return Ok(udaf);
             }
             static DEFAULT_FUNCTIONS: LazyLock<HashMap<String, Arc<AggregateUDF>>> =
@@ -6461,7 +6478,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
 
     fn try_decode_udwf(&self, name: &str, buf: &[u8]) -> Result<Arc<WindowUDF>> {
         if buf.is_empty() {
-            if let Some(udwf) = lookup_decode_context_udwf(name) {
+            if let Some(udwf) = self
+                .task_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.window_functions().get(name).cloned())
+            {
                 return Ok(udwf);
             }
             static DEFAULT_FUNCTIONS: LazyLock<HashMap<String, Arc<WindowUDF>>> =
@@ -8555,7 +8576,7 @@ mod tests {
     }
 
     fn round_trip_udf(udf: ScalarUDF) -> Result<Arc<ScalarUDF>> {
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let name = udf.name().to_string();
         let mut buf = vec![];
         codec.try_encode_udf(&udf, &mut buf)?;
@@ -8563,7 +8584,7 @@ mod tests {
     }
 
     fn round_trip_udaf(udaf: AggregateUDF) -> Result<Arc<AggregateUDF>> {
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let name = udaf.name().to_string();
         let mut buf = vec![];
         codec.try_encode_udaf(&udaf, &mut buf)?;
@@ -8580,7 +8601,7 @@ mod tests {
             true,
         )]));
         let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let context = TaskContext::default();
         let columns = vec![
             IdentityGenerateColumn {
@@ -8902,7 +8923,7 @@ mod tests {
     }
 
     fn round_trip_udwf_arc(udwf: Arc<WindowUDF>) -> Result<Arc<WindowUDF>> {
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let name = udwf.name().to_string();
         let mut buf = vec![];
         codec.try_encode_udwf(udwf.as_ref(), &mut buf)?;
@@ -8962,7 +8983,7 @@ mod tests {
             "s3://bucket/table".into(),
             iceberg_schema.clone(),
         );
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, Arc::new(plan))?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let decoded = decoded
@@ -8999,7 +9020,7 @@ mod tests {
         });
         let metadata = IcebergMetadataRelationExec::try_from_serialized(schema, &scan.to_string())?;
         let expected_scan = metadata.serialized_scan()?;
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, Arc::new(metadata))?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let decoded = decoded
@@ -9081,7 +9102,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
         let plan: Arc<dyn ExecutionPlan> =
             Arc::new(TailExec::new(Arc::new(EmptyExec::new(schema.clone())), 3));
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, plan)?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let decoded = decoded
@@ -9134,7 +9155,7 @@ mod tests {
             LakeProcedureRootPlacement::Distributed,
         )?);
 
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, plan)?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let decoded = decoded
@@ -9250,7 +9271,7 @@ mod tests {
             LakeProcedureRootPlacement::Coordinator,
         )?);
 
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, plan)?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let decoded = decoded
@@ -9337,7 +9358,7 @@ mod tests {
         };
         let maintenance = DeltaMaintenanceExec::try_new(call.clone(), Default::default(), None)?
             .with_optimize(rewrite, plan)?;
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, Arc::new(maintenance))?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let maintenance = decoded
@@ -9440,7 +9461,7 @@ mod tests {
             None,
         ));
 
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, plan)?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let scan = decoded
@@ -9515,7 +9536,7 @@ mod tests {
                 .collect()
         };
 
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
 
         // 1. Filter column index exceeds narrowed output_schema length, with input_file_projection
         //    still bound to output_schema.
@@ -9742,7 +9763,7 @@ mod tests {
         )?);
         let expected_schema = plan.schema();
 
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, plan)?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let discovery = decoded
@@ -9770,7 +9791,7 @@ mod tests {
         ]));
         let table_url = Url::parse("file:///tmp/delta-table")
             .map_err(|e| plan_datafusion_err!("invalid test table URL: {e}"))?;
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
 
         for operation_mode in [
             DeletionVectorRowOperationMode::Update,
@@ -9842,7 +9863,7 @@ mod tests {
             false,
         )?);
 
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, plan)?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let recursive_query = decoded
@@ -9906,7 +9927,7 @@ mod tests {
         let expected_schema = scan.schema();
         let plan = Arc::new(RemoteDataSourceExec::new(&scan)) as Arc<dyn ExecutionPlan>;
 
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, plan)?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let scan = decoded
@@ -9952,7 +9973,7 @@ mod tests {
         ])
         .ok_or_else(|| plan_datafusion_err!("expected non-empty top-k ordering"))?;
         let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
 
         for window_fn_kind in [WindowFnKind::RowNumber, WindowFnKind::Rank] {
             let plan = Arc::new(PartitionedTopKExec::try_new(
@@ -10030,7 +10051,7 @@ mod tests {
             write_context,
         )?);
 
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, plan)?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let writer = decoded
@@ -10100,7 +10121,7 @@ mod tests {
             options,
             write_context,
         )?);
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, plan)?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let writer = decoded
@@ -10277,7 +10298,7 @@ mod tests {
                 SnapshotUpdateKind::Truncate,
             )
             .with_table_replacement(Some(replacement));
-            let codec = RemoteExecutionCodec;
+            let codec = RemoteExecutionCodec::new();
             let bytes = try_encode_physical_plan(&codec, Arc::new(plan))?;
             let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
             let commit = decoded
@@ -10306,7 +10327,7 @@ mod tests {
         let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
         let url = Url::parse("file:///tmp/delta-staged-create-codec/")
             .map_err(|e| plan_datafusion_err!("{e}"))?;
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         for staging_context in [Some("v1".into()), Some("preview".into()), None] {
             let staged = DeltaStagedCreate {
                 catalog_table: vec!["catalog".into(), "schema".into(), "table".into()],
@@ -10370,7 +10391,7 @@ mod tests {
                     .with_removed_data_file_paths(vec!["data/old.parquet".to_string()]),
                 );
 
-                let codec = RemoteExecutionCodec;
+                let codec = RemoteExecutionCodec::new();
                 let bytes = try_encode_physical_plan(&codec, plan)?;
                 let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
                 let commit = decoded.downcast_ref::<IcebergCommitExec>().ok_or_else(|| {
@@ -10398,7 +10419,7 @@ mod tests {
             .with_expected_snapshot_id(Some(Some(7)))
             .with_overwrite_filter(Some(overwrite_filter.clone())),
         );
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, plan)?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let commit = decoded
@@ -10421,7 +10442,7 @@ mod tests {
         let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
         let url = Url::parse("file:///tmp/command-output-codec/")
             .map_err(|e| plan_datafusion_err!("{e}"))?;
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         for output in [
             CommandOutput::Empty,
             CommandOutput::Count,
@@ -10562,7 +10583,7 @@ mod tests {
             None,
         )?);
 
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, plan)?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let writer = decoded
@@ -10594,7 +10615,7 @@ mod tests {
         use crate::proto::converter::RemotePhysicalProtoConverter;
 
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let input = try_encode_physical_plan(&codec, Arc::new(EmptyExec::new(schema)))?;
         let sink_mode = codec.try_encode_physical_sink_mode(&PhysicalSinkMode::Append)?;
         let node = ExtendedPhysicalPlanNode {
@@ -10734,7 +10755,7 @@ mod tests {
         .with_file_compression_type(FileCompressionType::GZIP)
         .build();
         let plan = DataSourceExec::from_data_source(file_scan) as Arc<dyn ExecutionPlan>;
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
 
         let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
         let decoded =
@@ -10754,7 +10775,7 @@ mod tests {
     #[test]
     fn test_remote_plan_round_trip_preserves_arrow_and_avro_struct_field_matching() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
 
         for matching in [
             StructFieldMatching::Name,
@@ -10835,7 +10856,7 @@ mod tests {
         let plan = Arc::new(FilterExec::try_new(Arc::clone(&dynamic_filter), scan)?)
             as Arc<dyn ExecutionPlan>;
 
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
         let decoded =
             crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
@@ -10927,7 +10948,7 @@ mod tests {
         )
         .build();
         let plan = DataSourceExec::from_data_source(file_scan) as Arc<dyn ExecutionPlan>;
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
 
         let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
         let decoded =
@@ -10985,7 +11006,7 @@ mod tests {
         .with_projection_indices(Some(vec![2, 0, 1]))?
         .build();
         let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = crate::proto::encode_remote_physical_plan(&codec, Arc::clone(&plan))?;
         let decoded =
             crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
@@ -11068,7 +11089,7 @@ mod tests {
         ])
         .build();
         let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = crate::proto::encode_remote_physical_plan(&codec, Arc::clone(&plan))?;
         let decoded =
             crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
@@ -11191,7 +11212,7 @@ mod tests {
                     data_sequence_number: 7,
                 }),
             )?;
-            let codec = RemoteExecutionCodec;
+            let codec = RemoteExecutionCodec::new();
             let bytes = try_encode_physical_plan(&codec, Arc::new(plan))?;
             let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
             let decoded = decoded
@@ -11300,7 +11321,7 @@ mod tests {
         let decode_context = PhysicalExprDecodeCtx::new(&schema, &context);
 
         assert!(
-            RemoteExecutionCodec
+            RemoteExecutionCodec::new()
                 .try_decode_expr(&buf, &[input], &decode_context)
                 .is_err()
         );
@@ -11311,7 +11332,7 @@ mod tests {
         )) as Arc<dyn PhysicalExpr>;
         let encode_context = PhysicalExprEncodeCtx::new(&context);
         assert!(
-            RemoteExecutionCodec
+            RemoteExecutionCodec::new()
                 .try_encode_expr(&unknown, &mut Vec::new(), &encode_context)
                 .is_err()
         );
@@ -11337,10 +11358,10 @@ mod tests {
         let context = UnusedPhysicalExprCodecContext;
         let encode_context = PhysicalExprEncodeCtx::new(&context);
         let mut buf = Vec::new();
-        RemoteExecutionCodec.try_encode_expr(&expression, &mut buf, &encode_context)?;
+        RemoteExecutionCodec::new().try_encode_expr(&expression, &mut buf, &encode_context)?;
         let schema = Schema::empty();
         let decode_context = PhysicalExprDecodeCtx::new(&schema, &context);
-        let decoded = RemoteExecutionCodec.try_decode_expr(&buf, &[], &decode_context)?;
+        let decoded = RemoteExecutionCodec::new().try_decode_expr(&buf, &[], &decode_context)?;
         let decoded_hilbert = decoded
             .downcast_ref::<sail_delta_lake::clustering::hilbert::HilbertKeyExpr>()
             .ok_or_else(|| plan_datafusion_err!("expected HilbertKeyExpr after decode"))?;
@@ -11379,10 +11400,10 @@ mod tests {
         let context = UnusedPhysicalExprCodecContext;
         let encode_context = PhysicalExprEncodeCtx::new(&context);
         let mut buf = Vec::new();
-        RemoteExecutionCodec.try_encode_expr(&expression, &mut buf, &encode_context)?;
+        RemoteExecutionCodec::new().try_encode_expr(&expression, &mut buf, &encode_context)?;
         let schema = Schema::empty();
         let decode_context = PhysicalExprDecodeCtx::new(&schema, &context);
-        let decoded = RemoteExecutionCodec.try_decode_expr(&buf, &[], &decode_context)?;
+        let decoded = RemoteExecutionCodec::new().try_decode_expr(&buf, &[], &decode_context)?;
         let decoded_zorder = decoded
             .downcast_ref::<sail_delta_lake::clustering::zorder::ZOrderKeyExpr>()
             .ok_or_else(|| plan_datafusion_err!("expected ZOrderKeyExpr after decode"))?;
@@ -11415,7 +11436,7 @@ mod tests {
             [PhysicalSortExpr::new_default(Arc::clone(&expr))].into(),
             Arc::new(EmptyExec::new(Arc::clone(&schema))),
         ));
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, plan)?;
         let decoded_plan = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let sort = decoded_plan
@@ -11717,7 +11738,7 @@ mod tests {
                 false,
                 None,
             )?;
-            let codec = RemoteExecutionCodec;
+            let codec = RemoteExecutionCodec::new();
             let converter = DefaultPhysicalProtoConverter {};
             let proto = serialize_physical_window_expr(&expr, &codec, &converter)?;
             let mut task_context = TaskContext::default();
@@ -11773,7 +11794,7 @@ mod tests {
         expr: &Arc<dyn PhysicalExpr>,
         schema: &Schema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_expr(&codec, expr)?;
         let ctx = TaskContext::default();
         try_decode_physical_expr(&ctx, &codec, &bytes, schema)
@@ -12539,7 +12560,7 @@ mod tests {
             input,
         )?;
 
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, Arc::new(projection))?;
         let ctx = TaskContext::default();
         let decoded = try_decode_physical_plan(&ctx, &codec, &bytes)?;
@@ -12577,7 +12598,7 @@ mod tests {
         options.global.skip_arrow_metadata = true;
         options.global.bloom_filter_on_write = true;
         let write_id = uuid::Uuid::from_u128(42);
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
 
         for (
             ordering,
@@ -12635,7 +12656,7 @@ mod tests {
     fn test_round_trip_partition_commit_nodes() -> Result<()> {
         use datafusion::physical_plan::empty::EmptyExec;
 
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let ctx = TaskContext::default();
         let write_id = uuid::Uuid::from_u128(99);
         let store_url = datafusion::execution::object_store::ObjectStoreUrl::parse("s3://bucket")?;
@@ -12770,7 +12791,7 @@ mod tests {
             std::num::NonZeroUsize::MIN,
         )?;
         assert_eq!(write.data_schema(), &planned);
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, Arc::new(write))?;
         let plan = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let decoded = plan
@@ -12806,7 +12827,7 @@ mod tests {
             )
             .with_overwrite(overwrite)
             .with_success_file(!overwrite);
-            let codec = RemoteExecutionCodec;
+            let codec = RemoteExecutionCodec::new();
             let bytes = try_encode_physical_plan(&codec, Arc::new(commit))?;
             let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
             let decoded = decoded
@@ -12858,7 +12879,7 @@ mod tests {
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         )?;
         assert_eq!(checkpoint.required_input_ordering(), required_ordering);
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
 
         let bytes = try_encode_physical_plan(&codec, checkpoint)?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
@@ -12910,7 +12931,7 @@ mod tests {
             Partitioning::Hash(vec![key], 4),
             Some(ordering),
         );
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
 
         let bytes = try_encode_physical_plan(&codec, Arc::new(checkpoint))?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
@@ -12949,7 +12970,7 @@ mod tests {
         ));
         let scan = DataSourceExec::new(source);
         let remote_scan = RemoteDataSourceExec::new(&scan);
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
 
         let bytes = try_encode_physical_plan(&codec, Arc::new(remote_scan))?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
@@ -12968,7 +12989,7 @@ mod tests {
         use crate::task::definition::{TaskOutput, TaskOutputDistribution, TaskOutputLocator};
 
         let (physical, schema_ref, list) = build_filter()?;
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let key = try_encode_physical_expr(&codec, &physical)?;
         let output = TaskOutput {
             distribution: TaskOutputDistribution::Hash {
@@ -13004,7 +13025,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, true)]));
         let plan = RangePartitionSampleExec::try_new(Arc::new(EmptyExec::new(schema)), 300)?;
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, Arc::new(plan.clone()))?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let decoded = decoded
@@ -13027,7 +13048,7 @@ mod tests {
             Partitioning::RoundRobinBatch(4),
         )?);
         let plan = RangePartitionResampleExec::try_new(input, 0.25, vec![1, 3])?;
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, Arc::new(plan.clone()))?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let decoded = decoded
@@ -13089,7 +13110,7 @@ mod tests {
         )])
         .ok_or_else(|| plan_datafusion_err!("expected an ordering"))?;
         let plan = RangeChannelExec::try_new(input, split_points, ordering.clone())?;
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let bytes = try_encode_physical_plan(&codec, Arc::new(plan.clone()))?;
         let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
         let decoded = decoded
@@ -13134,7 +13155,7 @@ mod tests {
                 SplitPoint::new(vec![ScalarValue::Int64(Some(20))]),
             ],
         )?;
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let encoded = encode_remote_partitioning(&codec, &Partitioning::Range(expected.clone()))?;
         let wire: task_gen::TaskOutputDistribution = TaskOutputDistribution::Range {
             partitioning: Arc::from(encoded),
@@ -13960,7 +13981,7 @@ mod tests {
     #[test]
     fn test_round_trip_csv_exec_node_preserves_eq_filters() -> Result<()> {
         let ctx = datafusion::prelude::SessionContext::new();
-        let codec = RemoteExecutionCodec;
+        let codec = RemoteExecutionCodec::new();
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::Utf8, true),
             Field::new("b", DataType::Utf8, true),

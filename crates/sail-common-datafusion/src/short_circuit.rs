@@ -126,6 +126,24 @@ impl Display for ShortCircuitBinaryExpr {
     }
 }
 
+#[inline]
+fn normalize_boolean_rhs(rhs: ColumnarValue) -> Result<ColumnarValue> {
+    match rhs {
+        ColumnarValue::Scalar(ScalarValue::Null) => {
+            Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None)))
+        }
+        ColumnarValue::Scalar(ScalarValue::Boolean(_)) => Ok(rhs),
+        ColumnarValue::Array(arr) => {
+            let _ = as_boolean_array(&arr)?;
+            Ok(ColumnarValue::Array(arr))
+        }
+        other => internal_err!(
+            "ShortCircuitBinaryExpr expected Boolean RHS, got {}",
+            other.data_type()
+        ),
+    }
+}
+
 fn combine_kleene(op: Operator, lhs: &BooleanArray, rhs: &BooleanArray) -> Result<BooleanArray> {
     let out = match op {
         Operator::And => and_kleene(lhs, rhs)?,
@@ -266,7 +284,7 @@ impl PhysicalExpr for ShortCircuitBinaryExpr {
                 if b == short_val {
                     Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(short_val))))
                 } else {
-                    self.right.evaluate(batch)
+                    normalize_boolean_rhs(self.right.evaluate(batch)?)
                 }
             }
             ColumnarValue::Scalar(ScalarValue::Boolean(None) | ScalarValue::Null) => {
@@ -329,7 +347,7 @@ impl PhysicalExpr for ShortCircuitBinaryExpr {
                 if undecided_count == len {
                     let rhs = self.right.evaluate(batch)?;
                     if !lhs_undecided_has_nulls {
-                        return Ok(rhs);
+                        return normalize_boolean_rhs(rhs);
                     }
                     return match rhs {
                         ColumnarValue::Scalar(ScalarValue::Boolean(Some(b))) if b == short_val => {

@@ -7760,6 +7760,7 @@ dependencies = [
  "sail-data-source",
  "sail-function",
  "sail-physical-plan",
+ "sail-python-udf",
  "tokio",
 ]
 

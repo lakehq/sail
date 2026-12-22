@@ -22,6 +22,7 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr
 use futures::stream::{self, StreamExt};
 use sail_catalog::lakehouse::RegisterStagedDeltaTableRequest;
 use sail_catalog::manager::CatalogManager;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::catalog::delta::{DeltaCatalogManaged, DeltaCreatedVersion};
 use sail_common_datafusion::command::CommandOutput;
@@ -1096,6 +1097,9 @@ impl ExecutionPlan for DeltaCommitExec {
                         .await?
                         {
                             Some(bootstrap_reference) => {
+                                let bootstrap_reference = bootstrap_reference.with_session_tz(
+                                    properties.session_tz().unwrap_or(SparkTimeZone::UTC),
+                                );
                                 let operation = Self::write_operation_for_sink_mode(
                                     &partition_columns,
                                     &sink_mode,
@@ -1129,6 +1133,9 @@ impl ExecutionPlan for DeltaCommitExec {
                                         )
                                         .await
                                         .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                                    )
+                                    .with_session_tz(
+                                        properties.session_tz().unwrap_or(SparkTimeZone::UTC),
                                     ),
                                 };
                                 let operation = Self::write_operation_for_sink_mode(

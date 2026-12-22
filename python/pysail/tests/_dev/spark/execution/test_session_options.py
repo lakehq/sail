@@ -349,8 +349,9 @@ def test_cluster_arrow_nanosecond_cast_and_query_start_clock_unity(remote, tmp_p
     ],
 )
 def test_cluster_csv_and_json_write_honor_session_timezone(remote, tmp_path, tz, expected_ts_text):
-    """Distributed CSV and JSON writers wrap SparkCsvSink/SparkJsonSink on stage-root decode
-    and format timestamps in the active session timezone."""
+    """Distributed CSV and JSON writers round-trip SparkCsvSink/SparkJsonSink through
+    SparkCsvSinkExecNode/SparkJsonSinkExecNode protos and format timestamps in the active
+    session timezone."""
     csv_dir = tmp_path / "cluster_csv"
     json_dir = tmp_path / "cluster_json"
     with spark_session_factory(remote) as sessions:

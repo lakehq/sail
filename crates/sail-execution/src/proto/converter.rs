@@ -9,11 +9,8 @@ use datafusion::arrow::datatypes::{ArrowPrimitiveType, FieldRef, Float16Type, Sc
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{Result, ScalarValue, plan_datafusion_err, plan_err};
 use datafusion::datasource::sink::DataSinkExec;
-use datafusion::execution::TaskContext;
 use datafusion::logical_expr::physical_planning_context::ScalarSubqueryResults;
-use datafusion::logical_expr::{
-    AggregateUDF, HigherOrderUDF, LambdaParametersProgress, ValueOrLambda, WindowUDF,
-};
+use datafusion::logical_expr::{HigherOrderUDF, LambdaParametersProgress, ValueOrLambda};
 use datafusion::physical_expr::expressions::{LambdaExpr, LambdaVariable, Literal};
 use datafusion::physical_expr::{HigherOrderFunctionExpr, PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::ExecutionPlan;
@@ -47,70 +44,6 @@ use crate::proto::encode::{try_encode_field_ref, try_encode_higher_order_udf};
 // Limit the allocation represented by a single count on the wire.
 pub(super) const MAX_EMPTY_GROUPING_SETS: usize = 65_536;
 
-struct DecodeFunctionRegistries {
-    aggregate_functions: HashMap<String, Arc<AggregateUDF>>,
-    window_functions: HashMap<String, Arc<WindowUDF>>,
-}
-
-thread_local! {
-    static DECODE_FUNCTION_REGISTRIES: RefCell<Option<DecodeFunctionRegistries>> =
-        const { RefCell::new(None) };
-}
-
-struct DecodeFunctionRegistriesGuard {
-    previous: Option<DecodeFunctionRegistries>,
-}
-
-impl Drop for DecodeFunctionRegistriesGuard {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        let _ = DECODE_FUNCTION_REGISTRIES.try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = previous;
-            }
-        });
-    }
-}
-
-fn enter_decode_function_registries(ctx: &TaskContext) -> Option<DecodeFunctionRegistriesGuard> {
-    let registries = DecodeFunctionRegistries {
-        aggregate_functions: ctx.aggregate_functions().clone(),
-        window_functions: ctx.window_functions().clone(),
-    };
-    DECODE_FUNCTION_REGISTRIES
-        .try_with(|cell| {
-            let mut slot = cell.try_borrow_mut().ok()?;
-            let previous = slot.replace(registries);
-            Some(DecodeFunctionRegistriesGuard { previous })
-        })
-        .ok()
-        .flatten()
-}
-
-pub(super) fn lookup_decode_context_udaf(name: &str) -> Option<Arc<AggregateUDF>> {
-    DECODE_FUNCTION_REGISTRIES
-        .try_with(|cell| {
-            cell.try_borrow()
-                .ok()?
-                .as_ref()
-                .and_then(|registries| registries.aggregate_functions.get(name).cloned())
-        })
-        .ok()
-        .flatten()
-}
-
-pub(super) fn lookup_decode_context_udwf(name: &str) -> Option<Arc<WindowUDF>> {
-    DECODE_FUNCTION_REGISTRIES
-        .try_with(|cell| {
-            cell.try_borrow()
-                .ok()?
-                .as_ref()
-                .and_then(|registries| registries.window_functions.get(name).cloned())
-        })
-        .ok()
-        .flatten()
-}
-
 #[derive(Default)]
 pub(super) struct RemotePhysicalProtoConverter {
     decoded_expressions: RefCell<HashMap<u64, Arc<dyn PhysicalExpr>>>,
@@ -128,11 +61,6 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
         proto: &PhysicalPlanNode,
         ctx: &PhysicalPlanDecodeContext<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let _registry_guard = matches!(
-            proto.physical_plan_type,
-            Some(physical_plan_node::PhysicalPlanType::Window(_))
-        )
-        .then(|| enter_decode_function_registries(ctx.task_ctx()));
         if let Some(results) = ctx.scalar_subquery_results() {
             let converter = ScopedPhysicalProtoConverter {
                 inner: self,
@@ -718,7 +646,7 @@ mod tests {
         let body = Arc::new(Column::new("parameter", 0)) as Arc<dyn PhysicalExpr>;
         let lambda = Arc::new(LambdaExpr::try_new(vec!["parameter".to_string()], body)?)
             as Arc<dyn PhysicalExpr>;
-        let inputs = vec![converter.physical_expr_to_proto(&lambda, &RemoteExecutionCodec)?];
+        let inputs = vec![converter.physical_expr_to_proto(&lambda, &RemoteExecutionCodec::new())?];
         let mut signature = HigherOrderSignature::variadic_any(Volatility::Immutable);
         signature.lambda_parameters_max_iterations = 2;
         let fun = HigherOrderUDF::new_from_impl(TestInference {
@@ -727,7 +655,8 @@ mod tests {
         });
         let mut fields = vec![ValueOrLambda::Lambda(None)];
         let task_context = TaskContext::default();
-        let ctx = PhysicalPlanDecodeContext::new(&task_context, &RemoteExecutionCodec);
+        let codec = RemoteExecutionCodec::new();
+        let ctx = PhysicalPlanDecodeContext::new(&task_context, &codec);
         converter.resolve_lambda_parameters(&fun, &inputs, &Schema::empty(), &mut fields, &ctx)
     }
 
@@ -912,11 +841,12 @@ mod tests {
 
         let converter = RemotePhysicalProtoConverter::default();
         let task_ctx = TaskContext::default();
-        let ctx = PhysicalPlanDecodeContext::new(&task_ctx, &RemoteExecutionCodec);
+        let codec = RemoteExecutionCodec::new();
+        let ctx = PhysicalPlanDecodeContext::new(&task_ctx, &codec);
 
         // Top-level metadata-bearing ScalarFunctionExpr wraps in ScalarUdfMetadata
         // with `inner.expr_id = None` and preserves its full return_field on decode.
-        let proto = converter.physical_expr_to_proto(&st_geom, &RemoteExecutionCodec)?;
+        let proto = converter.physical_expr_to_proto(&st_geom, &RemoteExecutionCodec::new())?;
         let Some(physical_expr_node::ExprType::Extension(ext)) = proto.expr_type.as_ref() else {
             return plan_err!("expected ScalarUdfMetadata extension wrapper");
         };
@@ -948,7 +878,7 @@ mod tests {
         );
         let decode_converter = RemotePhysicalProtoConverter::default();
         let nested_proto =
-            decode_converter.physical_expr_to_proto(&nested, &RemoteExecutionCodec)?;
+            decode_converter.physical_expr_to_proto(&nested, &RemoteExecutionCodec::new())?;
         let nested_proto = PhysicalExprNode::decode(nested_proto.encode_to_vec().as_slice())
             .map_err(|e| plan_datafusion_err!("{e}"))?;
         let decoded_nested =
@@ -981,13 +911,14 @@ mod tests {
         assert!(expr.return_field(&schema)?.metadata().is_empty());
 
         let converter = RemotePhysicalProtoConverter::default();
-        let proto = converter.physical_expr_to_proto(&expr, &RemoteExecutionCodec)?;
+        let proto = converter.physical_expr_to_proto(&expr, &RemoteExecutionCodec::new())?;
         assert!(matches!(
             proto.expr_type,
             Some(physical_expr_node::ExprType::ScalarUdf(_))
         ));
         let task_ctx = TaskContext::default();
-        let ctx = PhysicalPlanDecodeContext::new(&task_ctx, &RemoteExecutionCodec);
+        let codec = RemoteExecutionCodec::new();
+        let ctx = PhysicalPlanDecodeContext::new(&task_ctx, &codec);
         let decoded = converter.proto_to_physical_expr(&proto, &schema, &ctx)?;
         assert_eq!(decoded.return_field(&schema)?, expr.return_field(&schema)?);
         Ok(())

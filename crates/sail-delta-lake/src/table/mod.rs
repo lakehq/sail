@@ -2073,6 +2073,7 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use sail_common::datetime::timezone::SparkTimeZone;
 
     use super::{
         DeltaTable, earliest_searchable_version, effective_catalog_commit_end_version,
@@ -2525,7 +2526,13 @@ mod tests {
         // Layout 1: Retained JSON versions {0, 2, 3, 4, 5} with a checkpoint at 3.
         let gap_dir = TempDir::new("sail-delta-ts-gap")?;
         let (gap_log_store, _) = build_six_version_table(gap_dir.path()).await?;
-        create_checkpoint_for(3, gap_log_store.as_ref(), uuid::Uuid::new_v4()).await?;
+        create_checkpoint_for(
+            3,
+            gap_log_store.as_ref(),
+            uuid::Uuid::new_v4(),
+            SparkTimeZone::UTC,
+        )
+        .await?;
         let gap_store = gap_log_store.object_store(None);
         gap_store.delete(&commit_path(1)).await?;
         // Set explicit mtimes so v2 has a later mtime than v3..v5 if mistakenly included.

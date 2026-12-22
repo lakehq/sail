@@ -10,17 +10,30 @@ use datafusion_common::{DFSchema, Result, TableReference};
 use datafusion_expr::expr::BinaryExpr;
 use datafusion_expr::{Expr, Operator};
 use indexmap::{Equivalent, IndexSet};
-use sail_common_datafusion::fallibility::logical_expr_can_fail_with;
-use sail_function::scalar::scalar_udf_can_fail_override;
+use sail_common_datafusion::fallibility::{ScalarUdfCall, logical_expr_can_fail_with};
+use sail_python_udf::udf::pyspark_cogroup_map_udf::PySparkCoGroupMapUDF;
+use sail_python_udf::udf::pyspark_udf::PySparkUDF;
+use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
+
+fn scalar_udf_can_fail_override(call: &ScalarUdfCall<'_>) -> Option<bool> {
+    let any: &dyn std::any::Any = call.udf;
+    if any.is::<PySparkUDF>()
+        || any.is::<PySparkUnresolvedUDF>()
+        || any.is::<PySparkCoGroupMapUDF>()
+    {
+        return Some(true);
+    }
+    sail_function::scalar::scalar_udf_can_fail_override(call)
+}
 
 /// Returns `true` when evaluating `expr` can raise a runtime error under `ansi_mode`.
 pub(crate) fn expr_can_fail(expr: &Expr, schema: Option<&DFSchema>, ansi_mode: bool) -> bool {
     logical_expr_can_fail_with(expr, schema, ansi_mode, scalar_udf_can_fail_override)
 }
 
-/// Returns `true` when `expr` contains a boolean `AND`/`OR` whose right-hand side can fail under
-/// `ansi_mode`, so pushing it directly into a `TableScan` provider would bypass physical
-/// [`ShortCircuitBinaryExpr`](sail_common_datafusion::short_circuit::ShortCircuitBinaryExpr).
+/// Returns `true` when `expr` contains a boolean `AND`/`OR` whose right-hand side is volatile or
+/// can fail under `ansi_mode`, so pushing it directly into a `TableScan` provider would bypass
+/// physical [`ShortCircuitBinaryExpr`](sail_common_datafusion::short_circuit::ShortCircuitBinaryExpr).
 pub(crate) fn expr_needs_short_circuit(
     expr: &Expr,
     schema: Option<&DFSchema>,
@@ -33,7 +46,7 @@ pub(crate) fn expr_needs_short_circuit(
                 op: Operator::And | Operator::Or,
                 right,
                 ..
-            }) if expr_can_fail(right, schema, ansi_mode)
+            }) if right.is_volatile() || expr_can_fail(right, schema, ansi_mode)
         ))
     })
     .unwrap_or(true)
@@ -243,29 +256,66 @@ pub(crate) fn reorder_predicates(
         return (predicates, false);
     }
 
-    // Classify fallible conjuncts as expensive so cheap infallible predicates can move ahead
-    // while every fallible conjunct preserves its exact relative order with all earlier guards.
-    let classes: Vec<bool> = predicates
+    // Treat every fallible conjunct as a two-sided reordering barrier: cheap infallible
+    // conjuncts may move ahead of expensive infallible conjuncts only within each
+    // contiguous infallible segment. This guarantees neither can a fallible conjunct move
+    // ahead of an earlier guard nor can a later conjunct jump ahead of an earlier fallible
+    // conjunct to suppress its error.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PredicateClass {
+        Cheap,
+        Expensive,
+        Fallible,
+    }
+
+    let classes: Vec<PredicateClass> = predicates
         .iter()
-        .map(|p| !expr_can_fail(p, Some(schema), ansi_mode) && is_cheap_predicate(p))
+        .map(|p| {
+            if expr_can_fail(p, Some(schema), ansi_mode) {
+                PredicateClass::Fallible
+            } else if is_cheap_predicate(p) {
+                PredicateClass::Cheap
+            } else {
+                PredicateClass::Expensive
+            }
+        })
         .collect();
 
-    let needs_reorder = classes.windows(2).any(|w| matches!(w, [false, true]));
+    let mut needs_reorder = false;
+    let mut seen_expensive = false;
+    for &class in &classes {
+        match class {
+            PredicateClass::Fallible => seen_expensive = false,
+            PredicateClass::Expensive => seen_expensive = true,
+            PredicateClass::Cheap => {
+                if seen_expensive {
+                    needs_reorder = true;
+                    break;
+                }
+            }
+        }
+    }
     if !needs_reorder {
         return (predicates, false);
     }
 
-    let mut cheap = Vec::with_capacity(predicates.len());
+    let mut reordered = Vec::with_capacity(predicates.len());
+    let mut cheap = Vec::new();
     let mut expensive = Vec::new();
-    for (p, is_cheap) in predicates.into_iter().zip(classes) {
-        if is_cheap {
-            cheap.push(p);
-        } else {
-            expensive.push(p);
+    for (p, class) in predicates.into_iter().zip(classes) {
+        match class {
+            PredicateClass::Cheap => cheap.push(p),
+            PredicateClass::Expensive => expensive.push(p),
+            PredicateClass::Fallible => {
+                reordered.append(&mut cheap);
+                reordered.append(&mut expensive);
+                reordered.push(p);
+            }
         }
     }
-    cheap.extend(expensive);
-    (cheap, true)
+    reordered.append(&mut cheap);
+    reordered.append(&mut expensive);
+    (reordered, true)
 }
 
 fn is_cheap_predicate(expr: &Expr) -> bool {

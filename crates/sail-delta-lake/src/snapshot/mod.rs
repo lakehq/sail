@@ -454,14 +454,17 @@ impl DeltaSnapshot {
             return Err(DeltaTableError::generic("Cannot downgrade snapshot"));
         }
 
+        let session_tz = self.session_tz;
         let replay_hint = (!self.config.require_files).then(|| self.replay_hint());
-        *self = Self::try_new(
+        let mut next = Self::try_new(
             log_store,
             self.config.clone(),
             Some(target_version),
             replay_hint.as_ref(),
         )
         .await?;
+        next.session_tz = session_tz;
+        *self = next;
         Ok(())
     }
 
@@ -2112,9 +2115,14 @@ mod tests {
         // Recreate 0000.json, materialize 0000.checkpoint.parquet, then delete 0000.json
         // and poison 0000.crc with stale metadata to verify the checkpoint is authoritative.
         store.put(&commit_path, commit_bytes.into()).await.unwrap();
-        crate::checkpoint::create_checkpoint_for(0, log_store.as_ref(), Uuid::new_v4())
-            .await
-            .unwrap();
+        crate::checkpoint::create_checkpoint_for(
+            0,
+            log_store.as_ref(),
+            Uuid::new_v4(),
+            SparkTimeZone::UTC,
+        )
+        .await
+        .unwrap();
         store.delete(&commit_path).await.unwrap();
         let stale_metadata = metadata
             .clone()

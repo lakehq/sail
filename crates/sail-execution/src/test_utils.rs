@@ -145,7 +145,7 @@ pub(crate) fn encode_memory_plan(
     schema: SchemaRef,
 ) -> Result<Arc<[u8]>, TestError> {
     let plan = MemorySourceConfig::try_new_exec(partitions, schema, None)?;
-    let bytes = encode_remote_physical_plan(&RemoteExecutionCodec, plan)?;
+    let bytes = encode_remote_physical_plan(&RemoteExecutionCodec::new(), plan)?;
     Ok(Arc::from(bytes))
 }
 

@@ -16,6 +16,7 @@ use sail_catalog::lakehouse::{
     DeltaCommitOutcome, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
 };
 use sail_catalog::manager::CatalogManager;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogCommit, DeltaCatalogCommitInfo, DeltaCommitActions, DeltaDomainMetadataInfo,
@@ -499,6 +500,9 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                             log_store,
                             staged.version,
                             post_commit_checkpoint_interval(&reference, staged.metadata.as_ref()),
+                            properties
+                                .session_tz()
+                                .unwrap_or_else(|| reference.session_tz()),
                         )
                         .await;
                     }
@@ -562,6 +566,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
             }
             other => NonRetryableError::wrap(DataFusionError::External(Box::new(other))),
         })?;
+        let session_tz = snapshot.session_tz();
         let replay_hint = snapshot.replay_hint();
         let require_files = snapshot.load_config().require_files;
         let snapshot = DeltaSnapshot::try_new(
@@ -576,7 +581,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         )
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        Ok(Arc::new(snapshot))
+        Ok(Arc::new(snapshot).with_session_tz(session_tz))
     }
 }
 
@@ -1073,11 +1078,16 @@ fn post_commit_checkpoint_interval(
 /// and the commits before it are published in `_delta_log`. A failure to write the checkpoint
 /// does not fail the commit, since the log can always be replayed without it. Returns whether
 /// the checkpoint is written.
-async fn checkpoint_published_commit(log_store: &LogStoreRef, version: i64, interval: i64) -> bool {
+async fn checkpoint_published_commit(
+    log_store: &LogStoreRef,
+    version: i64,
+    interval: i64,
+    session_tz: SparkTimeZone,
+) -> bool {
     if !should_create_checkpoint(version, interval) {
         return false;
     }
-    match create_checkpoint_for(version, log_store.as_ref(), Uuid::new_v4()).await {
+    match create_checkpoint_for(version, log_store.as_ref(), Uuid::new_v4(), session_tz).await {
         Ok(()) => true,
         Err(error) => {
             warn!(

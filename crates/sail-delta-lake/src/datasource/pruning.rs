@@ -412,22 +412,6 @@ pub(crate) fn partition_filter_mask(
 /// Prune a set of `Add` actions using a DataFusion physical predicate and per-file stats.
 ///
 /// Returns a boolean mask aligned with `adds` where `true` means "keep".
-#[cfg(test)]
-pub(crate) fn prune_adds_by_physical_predicate(
-    adds: &[Add],
-    table_schema: SchemaRef,
-    predicate: Arc<dyn datafusion_physical_expr::PhysicalExpr>,
-    column_mapping_mode: ColumnMappingMode,
-) -> Result<Vec<bool>> {
-    prune_adds_by_physical_predicate_in_tz(
-        adds,
-        table_schema,
-        predicate,
-        column_mapping_mode,
-        SparkTimeZone::UTC,
-    )
-}
-
 pub(crate) fn prune_adds_by_physical_predicate_in_tz(
     adds: &[Add],
     table_schema: SchemaRef,
@@ -474,22 +458,6 @@ struct AddStatsPruningStatistics<'adds> {
 }
 
 impl<'adds> AddStatsPruningStatistics<'adds> {
-    #[cfg(test)]
-    fn try_new(
-        table_schema: SchemaRef,
-        adds: &'adds [Add],
-        referenced_columns: std::collections::HashSet<String>,
-        column_mapping_mode: ColumnMappingMode,
-    ) -> Result<Self> {
-        Self::try_new_in_tz(
-            table_schema,
-            adds,
-            referenced_columns,
-            column_mapping_mode,
-            SparkTimeZone::UTC,
-        )
-    }
-
     fn try_new_in_tz(
         table_schema: SchemaRef,
         adds: &'adds [Add],
@@ -897,9 +865,10 @@ mod tests {
     };
     use datafusion_common::pruning::PruningStatistics;
     use datafusion_common::{Column, DataFusionError, Result, ScalarValue};
+    use sail_common::datetime::timezone::SparkTimeZone;
 
     use super::{
-        AddStatsPruningStatistics, prune_adds_by_physical_predicate, select_files_for_limit,
+        AddStatsPruningStatistics, prune_adds_by_physical_predicate_in_tz, select_files_for_limit,
     };
     use crate::spec::{Add, ColumnMappingMode, DeletionVectorDescriptor};
 
@@ -1007,11 +976,12 @@ mod tests {
         let mut referenced_columns = HashSet::new();
         referenced_columns.insert("dec_col".to_string());
 
-        let stats = AddStatsPruningStatistics::try_new(
+        let stats = AddStatsPruningStatistics::try_new_in_tz(
             table_schema,
             &adds,
             referenced_columns,
             ColumnMappingMode::None,
+            SparkTimeZone::UTC,
         )?;
         let array = stats.row_counts().ok_or_else(|| {
             DataFusionError::Internal("row count stats should be available".to_string())
@@ -1039,11 +1009,12 @@ mod tests {
         let mut referenced_columns = HashSet::new();
         referenced_columns.insert("date_col".to_string());
 
-        let stats = AddStatsPruningStatistics::try_new(
+        let stats = AddStatsPruningStatistics::try_new_in_tz(
             table_schema,
             &adds,
             referenced_columns,
             ColumnMappingMode::None,
+            SparkTimeZone::UTC,
         )?;
         let array = stats
             .null_counts(&Column::from_name("date_col"))
@@ -1089,20 +1060,22 @@ mod tests {
 
         for mode in [ColumnMappingMode::Name, ColumnMappingMode::Id] {
             assert_eq!(
-                prune_adds_by_physical_predicate(
+                prune_adds_by_physical_predicate_in_tz(
                     &adds,
                     Arc::clone(&schema),
                     Arc::clone(&is_null),
                     mode,
+                    SparkTimeZone::UTC,
                 )?,
                 vec![false, true]
             );
             assert_eq!(
-                prune_adds_by_physical_predicate(
+                prune_adds_by_physical_predicate_in_tz(
                     &adds,
                     Arc::clone(&schema),
                     Arc::clone(&is_not_null),
                     mode,
+                    SparkTimeZone::UTC,
                 )?,
                 vec![true, false]
             );
@@ -1123,11 +1096,12 @@ mod tests {
         ];
         let referenced_columns = HashSet::from(["part_col".to_string()]);
 
-        let stats = AddStatsPruningStatistics::try_new(
+        let stats = AddStatsPruningStatistics::try_new_in_tz(
             table_schema,
             &adds,
             referenced_columns,
             ColumnMappingMode::None,
+            SparkTimeZone::UTC,
         )?;
         let array = stats
             .min_values(&Column::from_name("part_col"))
@@ -1158,11 +1132,12 @@ mod tests {
             ..add_with_partition_value("p", value)
         })
         .collect::<Vec<_>>();
-        let stats = AddStatsPruningStatistics::try_new(
+        let stats = AddStatsPruningStatistics::try_new_in_tz(
             table_schema,
             &adds,
             HashSet::from(["p".to_string()]),
             ColumnMappingMode::None,
+            SparkTimeZone::UTC,
         )?;
         let column = Column::from_name("p");
         let bounds = stats
@@ -1220,11 +1195,12 @@ mod tests {
         ));
 
         assert_eq!(
-            prune_adds_by_physical_predicate(
+            prune_adds_by_physical_predicate_in_tz(
                 &[add],
                 table_schema,
                 predicate,
                 ColumnMappingMode::Name,
+                SparkTimeZone::UTC,
             )?,
             vec![true]
         );
@@ -1254,11 +1230,12 @@ mod tests {
                 "maxValues":{"payload":{"event_time":"1970-01-01T00:00:10.654","record_count":7}}
             }"#,
         )];
-        let stats = AddStatsPruningStatistics::try_new(
+        let stats = AddStatsPruningStatistics::try_new_in_tz(
             table_schema,
             &adds,
             HashSet::from(["payload".to_string()]),
             ColumnMappingMode::None,
+            SparkTimeZone::UTC,
         )?;
 
         let min_values = stats
@@ -1319,11 +1296,12 @@ mod tests {
                 }}"#,
             );
             let add = add_with_stats(&stats_json);
-            let stats = AddStatsPruningStatistics::try_new(
+            let stats = AddStatsPruningStatistics::try_new_in_tz(
                 Arc::clone(&table_schema),
                 std::slice::from_ref(&add),
                 HashSet::from(["event_time".to_string()]),
                 ColumnMappingMode::None,
+                SparkTimeZone::UTC,
             )?;
             let timestamp_bound = |values: Option<ArrayRef>, bound: &str| -> Result<i64> {
                 let values = values.ok_or_else(|| {
@@ -1359,11 +1337,12 @@ mod tests {
             ));
 
             assert_eq!(
-                prune_adds_by_physical_predicate(
+                prune_adds_by_physical_predicate_in_tz(
                     std::slice::from_ref(&add),
                     table_schema,
                     predicate,
                     ColumnMappingMode::None,
+                    SparkTimeZone::UTC,
                 )?,
                 vec![true]
             );
@@ -1382,11 +1361,12 @@ mod tests {
             "partition_time",
             Some("2024-01-15 10:30:00.123456"),
         )];
-        let stats = AddStatsPruningStatistics::try_new(
+        let stats = AddStatsPruningStatistics::try_new_in_tz(
             table_schema,
             &adds,
             HashSet::from(["partition_time".to_string()]),
             ColumnMappingMode::None,
+            SparkTimeZone::UTC,
         )?;
         let max_values = stats
             .max_values(&Column::from_name("partition_time"))

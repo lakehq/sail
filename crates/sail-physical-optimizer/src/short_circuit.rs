@@ -3,17 +3,25 @@
 //! Physical fallibility oracle integration and post-pushdown short-circuit predicate rewrite.
 //!
 //! Runs after physical `FilterPushdown(Pre)` so safe guard conjuncts are pushed down into
-//! Parquet/Delta/Iceberg scans first, and remaining fallible `AND`/`OR` predicates are lowered
-//! into [`ShortCircuitBinaryExpr`] without duplicating RHS subexpressions.
+//! Parquet/Delta/Iceberg scans first, and remaining fallible or volatile `AND`/`OR` predicates
+//! are lowered into [`ShortCircuitBinaryExpr`] without duplicating RHS subexpressions.
 
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::config::ConfigOptions;
-use datafusion::physical_expr::expressions::BinaryExpr;
-use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
+use datafusion::functions_window::cume_dist::CumeDist;
+use datafusion::functions_window::ntile::Ntile as DfNtile;
+use datafusion::functions_window::rank::Rank;
+use datafusion::functions_window::row_number::RowNumber;
+use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
+use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, CastExpr};
+use datafusion::physical_expr::window::{
+    PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr, WindowExpr,
+};
+use datafusion::physical_expr::{LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -24,17 +32,38 @@ use datafusion::physical_plan::joins::{
 };
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::partial_sort::PartialSortExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::windows::{
+    BoundedWindowAggExec, WindowAggExec, WindowUDFExpr, create_udwf_window_expr,
+};
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_expr::Operator;
+use sail_common_datafusion::data_type::{decimal_params, unwrap_dictionary_and_ree};
 use sail_common_datafusion::fallibility::{
-    physical_expr_can_fail_with, physical_expr_is_volatile_or_can_fail_with,
+    ScalarUdfCall, physical_expr_can_fail_with, physical_expr_is_volatile_or_can_fail_with,
     physical_expr_node_can_fail_with,
 };
 use sail_common_datafusion::short_circuit::ShortCircuitBinaryExpr;
-use sail_function::scalar::scalar_udf_can_fail_override;
+use sail_function::window::{FirstLastValue, Ntile as SailNtile, SparkTemporalRangeUdwf};
+use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::streaming::filter::StreamFilterExec;
+use sail_python_udf::udf::pyspark_cogroup_map_udf::PySparkCoGroupMapUDF;
+use sail_python_udf::udf::pyspark_udf::PySparkUDF;
+use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
+
+fn scalar_udf_can_fail_override(call: &ScalarUdfCall<'_>) -> Option<bool> {
+    let any: &dyn std::any::Any = call.udf;
+    if any.is::<PySparkUDF>()
+        || any.is::<PySparkUnresolvedUDF>()
+        || any.is::<PySparkCoGroupMapUDF>()
+    {
+        return Some(true);
+    }
+    sail_function::scalar::scalar_udf_can_fail_override(call)
+}
 
 /// Returns `true` when evaluating physical `expr` is volatile or can raise a runtime error
 /// under `ansi_mode`.
@@ -51,14 +80,18 @@ pub(crate) fn physical_expr_is_volatile_or_can_fail(
     )
 }
 
-/// Returns `true` when `expr` contains a boolean `AND`/`OR` whose right-hand side is volatile or
-/// can fail under `ansi_mode`, so pushing it into a scan would bypass [`ShortCircuitBinaryExpr`].
+/// Returns `true` when `expr` contains a [`ShortCircuitBinaryExpr`] or a boolean `AND`/`OR`
+/// whose right-hand side is volatile or can fail under `ansi_mode`, so pushing it into a scan
+/// would bypass [`ShortCircuitBinaryExpr`].
 fn physical_expr_needs_short_circuit(
     expr: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
     ansi_mode: bool,
 ) -> bool {
     expr.exists(|node| {
+        if node.downcast_ref::<ShortCircuitBinaryExpr>().is_some() {
+            return Ok(true);
+        }
         if let Some(binary) = node.downcast_ref::<BinaryExpr>()
             && matches!(binary.op(), Operator::And | Operator::Or)
         {
@@ -112,8 +145,8 @@ pub(crate) fn allow_pushdown_for_expr(
         && !physical_expr_needs_short_circuit(expr, schema, ansi_mode)
 }
 
-/// Rewrites `BinaryExpr(And | Or)` with fallible right-hand sides across `plan` into
-/// [`ShortCircuitBinaryExpr`].
+/// Rewrites `BinaryExpr(And | Or)` with fallible or volatile right-hand sides across `plan`
+/// into [`ShortCircuitBinaryExpr`].
 pub(crate) fn rewrite_short_circuit_predicates(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
@@ -271,37 +304,12 @@ fn rewrite_plan_node(
             .aggr_expr()
             .iter()
             .map(|value| {
-                if value.is_reversed() {
+                let (rebuilt_opt, changed) =
+                    rewrite_aggregate_expr(value.as_ref(), &schema, ansi_mode)?;
+                if !changed {
                     return Ok(Arc::clone(value));
                 }
-                let mut expr_changed = false;
-                let arguments = value
-                    .expressions()
-                    .into_iter()
-                    .map(|argument| {
-                        let rewritten = rewrite_expr(argument, schema.as_ref(), ansi_mode, false)?;
-                        expr_changed |= rewritten.transformed;
-                        Ok(rewritten.data)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let ordering = value
-                    .order_bys()
-                    .iter()
-                    .map(|sort| {
-                        let rewritten = rewrite_expr(
-                            Arc::clone(&sort.expr),
-                            schema.as_ref(),
-                            ansi_mode,
-                            false,
-                        )?;
-                        expr_changed |= rewritten.transformed;
-                        Ok(rewritten.data)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                if !expr_changed {
-                    return Ok(Arc::clone(value));
-                }
-                let Some(rebuilt) = value.with_new_expressions(arguments, ordering) else {
+                let Some(rebuilt) = rebuilt_opt else {
                     return Ok(Arc::clone(value));
                 };
                 aggr_changed = true;
@@ -358,23 +366,81 @@ fn rewrite_plan_node(
         return Ok(Transformed::yes(Arc::new(rebuilt)));
     }
 
+    if let Some(window) = plan.downcast_ref::<WindowAggExec>() {
+        if window.window_expr().is_empty() {
+            return Ok(Transformed::no(plan));
+        }
+        let schema = window.input().schema();
+        let (new_window_exprs, changed) =
+            rewrite_window_exprs(window.window_expr(), &schema, ansi_mode)?;
+        if !changed {
+            return Ok(Transformed::no(plan));
+        }
+        let rebuilt = WindowAggExec::try_new(
+            new_window_exprs,
+            Arc::clone(window.input()),
+            !window.partition_keys().is_empty(),
+        )?;
+        return Ok(Transformed::yes(Arc::new(rebuilt)));
+    }
+
+    if let Some(window) = plan.downcast_ref::<BoundedWindowAggExec>() {
+        if window.window_expr().is_empty() {
+            return Ok(Transformed::no(plan));
+        }
+        let schema = window.input().schema();
+        let (new_window_exprs, changed) =
+            rewrite_window_exprs(window.window_expr(), &schema, ansi_mode)?;
+        if !changed {
+            return Ok(Transformed::no(plan));
+        }
+        let rebuilt = BoundedWindowAggExec::try_new(
+            new_window_exprs,
+            Arc::clone(window.input()),
+            window.input_order_mode.clone(),
+            !window.partition_keys().is_empty(),
+        )?
+        .with_state_observer(window.state_observer().cloned())?;
+        return Ok(Transformed::yes(Arc::new(rebuilt)));
+    }
+
+    if let Some(repartition) = plan.downcast_ref::<RepartitionExec>() {
+        let Partitioning::Hash(exprs, n) = repartition.partitioning() else {
+            return Ok(Transformed::no(plan));
+        };
+        let schema = repartition.input().schema();
+        let (new_exprs, changed) = rewrite_expr_list(exprs, schema.as_ref(), ansi_mode)?;
+        if !changed {
+            return Ok(Transformed::no(plan));
+        }
+        let mut rebuilt = RepartitionExec::try_new(
+            Arc::clone(repartition.input()),
+            Partitioning::Hash(new_exprs, *n),
+        )?;
+        if repartition.preserve_order() {
+            rebuilt = rebuilt.with_preserve_order();
+        }
+        return Ok(Transformed::yes(Arc::new(rebuilt)));
+    }
+
+    if let Some(repartition) = plan.downcast_ref::<ExplicitRepartitionExec>() {
+        let Partitioning::Hash(exprs, n) = repartition.properties().output_partitioning() else {
+            return Ok(Transformed::no(plan));
+        };
+        let schema = repartition.input().schema();
+        let (new_exprs, changed) = rewrite_expr_list(exprs, schema.as_ref(), ansi_mode)?;
+        if !changed {
+            return Ok(Transformed::no(plan));
+        }
+        return Ok(Transformed::yes(Arc::new(ExplicitRepartitionExec::new(
+            Arc::clone(repartition.input()),
+            Partitioning::Hash(new_exprs, *n),
+        ))));
+    }
+
     if let Some(sort) = plan.downcast_ref::<SortExec>() {
         let schema = sort.input().schema();
-        let mut changed = false;
-        let new_exprs = sort
-            .expr()
-            .iter()
-            .map(|sort_expr| {
-                let rewritten = rewrite_expr(
-                    Arc::clone(&sort_expr.expr),
-                    schema.as_ref(),
-                    ansi_mode,
-                    false,
-                )?;
-                changed |= rewritten.transformed;
-                Ok(PhysicalSortExpr::new(rewritten.data, sort_expr.options))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let (new_exprs, changed) = rewrite_sort_exprs(sort.expr(), schema.as_ref(), ansi_mode)?;
         if !changed {
             return Ok(Transformed::no(plan));
         }
@@ -387,7 +453,318 @@ fn rewrite_plan_node(
         return Ok(Transformed::yes(Arc::new(rebuilt)));
     }
 
+    if let Some(partial_sort) = plan.downcast_ref::<PartialSortExec>() {
+        let schema = partial_sort.input().schema();
+        let (new_exprs, changed) =
+            rewrite_sort_exprs(partial_sort.expr(), schema.as_ref(), ansi_mode)?;
+        if !changed {
+            return Ok(Transformed::no(plan));
+        }
+        let Some(new_ordering) =
+            LexOrdering::new(new_exprs).filter(|o| o.len() >= partial_sort.common_prefix_length())
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        let rebuilt = PartialSortExec::new(
+            new_ordering,
+            Arc::clone(partial_sort.input()),
+            partial_sort.common_prefix_length(),
+        )
+        .with_fetch(partial_sort.fetch())
+        .with_preserve_partitioning(partial_sort.preserve_partitioning());
+        return Ok(Transformed::yes(Arc::new(rebuilt)));
+    }
+
+    if let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() {
+        let schema = merge.input().schema();
+        let (new_exprs, changed) = rewrite_sort_exprs(merge.expr(), schema.as_ref(), ansi_mode)?;
+        if !changed {
+            return Ok(Transformed::no(plan));
+        }
+        let Some(new_ordering) = LexOrdering::new(new_exprs) else {
+            return Ok(Transformed::no(plan));
+        };
+        let rebuilt = SortPreservingMergeExec::new(new_ordering, Arc::clone(merge.input()))
+            .with_fetch(merge.fetch());
+        return Ok(Transformed::yes(Arc::new(rebuilt)));
+    }
+
     Ok(Transformed::no(plan))
+}
+
+fn rewrite_expr_list(
+    exprs: &[Arc<dyn PhysicalExpr>],
+    schema: &Schema,
+    ansi_mode: bool,
+) -> Result<(Vec<Arc<dyn PhysicalExpr>>, bool)> {
+    let mut changed = false;
+    let rewritten = exprs
+        .iter()
+        .map(|expr| {
+            let next = rewrite_expr(Arc::clone(expr), schema, ansi_mode, false)?;
+            changed |= next.transformed;
+            Ok(next.data)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((rewritten, changed))
+}
+
+fn rewrite_sort_exprs(
+    sort_exprs: &[PhysicalSortExpr],
+    schema: &Schema,
+    ansi_mode: bool,
+) -> Result<(Vec<PhysicalSortExpr>, bool)> {
+    let mut changed = false;
+    let rewritten = sort_exprs
+        .iter()
+        .map(|sort| {
+            let next = rewrite_expr(Arc::clone(&sort.expr), schema, ansi_mode, false)?;
+            changed |= next.transformed;
+            Ok(PhysicalSortExpr::new(next.data, sort.options))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((rewritten, changed))
+}
+
+fn rebuild_aggregate_expr(
+    value: &AggregateFunctionExpr,
+    arguments: Vec<Arc<dyn PhysicalExpr>>,
+    ordering: Vec<Arc<dyn PhysicalExpr>>,
+    schema: &SchemaRef,
+) -> Result<Option<AggregateFunctionExpr>> {
+    if !value.is_reversed() {
+        return Ok(value.with_new_expressions(arguments, ordering));
+    }
+    if arguments.len() != value.expressions().len() || ordering.len() != value.order_bys().len() {
+        return Ok(None);
+    }
+    let new_order_bys = value
+        .order_bys()
+        .iter()
+        .zip(ordering)
+        .map(|(req, new_expr)| PhysicalSortExpr::new(new_expr, req.options))
+        .collect();
+    let mut builder = AggregateExprBuilder::new(Arc::new(value.fun().clone()), arguments)
+        .order_by(new_order_bys)
+        .schema(Arc::clone(schema))
+        .alias(value.name().to_string())
+        .with_ignore_nulls(value.ignore_nulls())
+        .with_distinct(value.is_distinct())
+        .with_reversed(true);
+    if let Some(human_display) = value.human_display() {
+        builder = builder.human_display(human_display);
+        if let Some(alias) = value.human_display_alias() {
+            builder = builder.human_display_alias(alias);
+        }
+    }
+    builder.build().map(Some)
+}
+
+fn rewrite_aggregate_expr(
+    value: &AggregateFunctionExpr,
+    schema: &SchemaRef,
+    ansi_mode: bool,
+) -> Result<(Option<AggregateFunctionExpr>, bool)> {
+    let mut expr_changed = false;
+    let arguments = value
+        .expressions()
+        .into_iter()
+        .map(|argument| {
+            let rewritten = rewrite_expr(argument, schema.as_ref(), ansi_mode, false)?;
+            expr_changed |= rewritten.transformed;
+            Ok(rewritten.data)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ordering = value
+        .order_bys()
+        .iter()
+        .map(|sort| {
+            let rewritten =
+                rewrite_expr(Arc::clone(&sort.expr), schema.as_ref(), ansi_mode, false)?;
+            expr_changed |= rewritten.transformed;
+            Ok(rewritten.data)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if !expr_changed {
+        return Ok((None, false));
+    }
+    Ok((
+        rebuild_aggregate_expr(value, arguments, ordering, schema)?,
+        true,
+    ))
+}
+
+fn window_udf_rebuilds_losslessly(udf: &WindowUDFExpr) -> bool {
+    let inner = udf.fun().inner();
+    inner.is::<SparkTemporalRangeUdwf>()
+        || inner.is::<FirstLastValue>()
+        || inner.is::<RowNumber>()
+        || inner.is::<Rank>()
+        || inner.is::<CumeDist>()
+        || inner.is::<DfNtile>()
+        || inner.is::<SailNtile>()
+}
+
+fn rewrite_window_exprs(
+    window_exprs: &[Arc<dyn WindowExpr>],
+    schema: &SchemaRef,
+    ansi_mode: bool,
+) -> Result<(Vec<Arc<dyn WindowExpr>>, bool)> {
+    let mut any_changed = false;
+    let rewritten = window_exprs
+        .iter()
+        .map(|expr| {
+            let (next, changed) = rewrite_window_expr(expr, schema, ansi_mode)?;
+            any_changed |= changed;
+            Ok(next)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((rewritten, any_changed))
+}
+
+fn rewrite_window_expr(
+    window_expr: &Arc<dyn WindowExpr>,
+    schema: &SchemaRef,
+    ansi_mode: bool,
+) -> Result<(Arc<dyn WindowExpr>, bool)> {
+    let any = window_expr.as_any();
+
+    if let Some(plain) = any.downcast_ref::<PlainAggregateWindowExpr>() {
+        let agg = plain.get_aggregate_expr();
+        let (new_agg_opt, agg_changed) = rewrite_aggregate_expr(agg, schema, ansi_mode)?;
+        let (new_part, part_changed) =
+            rewrite_expr_list(plain.partition_by(), schema.as_ref(), ansi_mode)?;
+        let (new_order, order_changed) =
+            rewrite_sort_exprs(plain.order_by(), schema.as_ref(), ansi_mode)?;
+        if !agg_changed && !part_changed && !order_changed {
+            return Ok((Arc::clone(window_expr), false));
+        }
+        let new_agg = match new_agg_opt {
+            Some(rebuilt) => Arc::new(rebuilt),
+            None => Arc::new(agg.clone()),
+        };
+        return Ok((
+            Arc::new(PlainAggregateWindowExpr::new(
+                new_agg,
+                &new_part,
+                &new_order,
+                Arc::clone(plain.get_window_frame()),
+                None,
+            )),
+            true,
+        ));
+    }
+
+    if let Some(sliding) = any.downcast_ref::<SlidingAggregateWindowExpr>() {
+        let agg = sliding.get_aggregate_expr();
+        let (new_agg_opt, agg_changed) = rewrite_aggregate_expr(agg, schema, ansi_mode)?;
+        let (new_part, part_changed) =
+            rewrite_expr_list(sliding.partition_by(), schema.as_ref(), ansi_mode)?;
+        let (new_order, order_changed) =
+            rewrite_sort_exprs(sliding.order_by(), schema.as_ref(), ansi_mode)?;
+        if !agg_changed && !part_changed && !order_changed {
+            return Ok((Arc::clone(window_expr), false));
+        }
+        if !agg.is_reversed() && agg.order_bys().is_empty() {
+            let new_args = match &new_agg_opt {
+                Some(rebuilt) => rebuilt.expressions(),
+                None => agg.expressions(),
+            };
+            let new_order_exprs = new_order.iter().map(|s| Arc::clone(&s.expr)).collect();
+            if let Some(rebuilt) = sliding.with_new_expressions(new_args, new_part, new_order_exprs)
+            {
+                return Ok((rebuilt, true));
+            }
+            return Ok((Arc::clone(window_expr), false));
+        }
+        let new_agg = match new_agg_opt {
+            Some(rebuilt) => Arc::new(rebuilt),
+            None => Arc::new(agg.clone()),
+        };
+        return Ok((
+            Arc::new(SlidingAggregateWindowExpr::new(
+                new_agg,
+                &new_part,
+                &new_order,
+                Arc::clone(sliding.get_window_frame()),
+                None,
+            )),
+            true,
+        ));
+    }
+
+    if let Some(standard) = any.downcast_ref::<StandardWindowExpr>() {
+        let (new_part, part_changed) =
+            rewrite_expr_list(standard.partition_by(), schema.as_ref(), ansi_mode)?;
+        let (new_order, order_changed) =
+            rewrite_sort_exprs(standard.order_by(), schema.as_ref(), ansi_mode)?;
+
+        // Only rebuild `WindowUDFExpr` directly when the UDWF does not store `ignore_nulls` or
+        // `is_reversed` in DataFusion's private `WindowUDFExpr` fields; opaque UDWFs such as
+        // `nth_value`/`lead`/`lag` have their short-circuit args materialized in a pre-projection.
+        let mut func_changed = false;
+        let new_func = if let Some(window_udf) = standard
+            .get_standard_func_expr()
+            .as_any()
+            .downcast_ref::<WindowUDFExpr>()
+            && window_udf_rebuilds_losslessly(window_udf)
+        {
+            let filter_idx = window_udf
+                .fun()
+                .inner()
+                .downcast_ref::<SparkTemporalRangeUdwf>()
+                .and_then(|u| {
+                    u.config()
+                        .has_filter
+                        .then(|| window_udf.args().len().saturating_sub(1))
+                });
+            let mut args_changed = false;
+            let new_args = window_udf
+                .args()
+                .iter()
+                .enumerate()
+                .map(|(idx, arg)| {
+                    let rewritten = rewrite_expr(
+                        Arc::clone(arg),
+                        schema.as_ref(),
+                        ansi_mode,
+                        filter_idx == Some(idx),
+                    )?;
+                    args_changed |= rewritten.transformed;
+                    Ok(rewritten.data)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if args_changed {
+                func_changed = true;
+                create_udwf_window_expr(
+                    window_udf.fun(),
+                    &new_args,
+                    schema.as_ref(),
+                    standard.name().to_string(),
+                    false,
+                )?
+            } else {
+                Arc::clone(standard.get_standard_func_expr())
+            }
+        } else {
+            Arc::clone(standard.get_standard_func_expr())
+        };
+
+        if !func_changed && !part_changed && !order_changed {
+            return Ok((Arc::clone(window_expr), false));
+        }
+        return Ok((
+            Arc::new(StandardWindowExpr::new(
+                new_func,
+                &new_part,
+                &new_order,
+                Arc::clone(standard.get_window_frame()),
+            )),
+            true,
+        ));
+    }
+
+    Ok((Arc::clone(window_expr), false))
 }
 
 fn rewrite_join_filter(
@@ -454,92 +831,138 @@ fn rewrite_expr(
     Ok(rewrite_expr_inner(expr, schema, ansi_mode, top_level_and_spine)?.0)
 }
 
-/// Single-pass $O(N)$ bottom-up rewrite returning `(rewritten_expr, subtree_can_fail)`.
+#[derive(Clone, Copy, Debug, Default)]
+struct SubtreeFlags {
+    can_fail: bool,
+    is_volatile: bool,
+}
+
+impl SubtreeFlags {
+    #[inline]
+    fn merge(self, other: Self) -> Self {
+        Self {
+            can_fail: self.can_fail || other.can_fail,
+            is_volatile: self.is_volatile || other.is_volatile,
+        }
+    }
+
+    #[inline]
+    fn needs_short_circuit(self) -> bool {
+        self.can_fail || self.is_volatile
+    }
+}
+
+/// Bottom-up rewrite returning `(rewritten_expr, subtree_flags)`.
+///
+/// Runs in single-pass $O(N)$ over boolean `AND`/`OR` spines without re-traversing right-hand
+/// sides; only `CaseExpr` (and guarded `Float64 -> Decimal` casts or wrapped-literal divisors)
+/// consult [`physical_expr_can_fail_with`] once on themselves so `CaseGuard` can refine
+/// fallibility before propagating upward.
 fn rewrite_expr_inner(
     expr: Arc<dyn PhysicalExpr>,
     schema: &Schema,
     ansi_mode: bool,
     top_level_and_spine: bool,
-) -> Result<(Transformed<Arc<dyn PhysicalExpr>>, bool)> {
+) -> Result<(Transformed<Arc<dyn PhysicalExpr>>, SubtreeFlags)> {
     if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
         && matches!(binary.op(), Operator::And | Operator::Or)
     {
         let op = *binary.op();
         let child_top_level_and = top_level_and_spine && op == Operator::And;
-        let (new_left, left_can_fail) = rewrite_expr_inner(
+        let (new_left, left_flags) = rewrite_expr_inner(
             Arc::clone(binary.left()),
             schema,
             ansi_mode,
             child_top_level_and,
         )?;
-        let (new_right, right_can_fail) = rewrite_expr_inner(
+        let (new_right, right_flags) = rewrite_expr_inner(
             Arc::clone(binary.right()),
             schema,
             ansi_mode,
             child_top_level_and,
         )?;
-        let effective_right_can_fail = right_can_fail
-            && physical_expr_can_fail_with(
-                &new_right.data,
-                schema,
-                ansi_mode,
-                scalar_udf_can_fail_override,
-            );
-        let subtree_can_fail = left_can_fail || effective_right_can_fail;
-        if effective_right_can_fail {
+        let subtree_flags = left_flags.merge(right_flags);
+        if right_flags.needs_short_circuit() {
             let short_circuit = ShortCircuitBinaryExpr::try_new(
                 new_left.data,
                 op,
                 new_right.data,
                 child_top_level_and,
             )?;
-            return Ok((Transformed::yes(Arc::new(short_circuit)), subtree_can_fail));
+            return Ok((Transformed::yes(Arc::new(short_circuit)), subtree_flags));
         }
         if new_left.transformed || new_right.transformed {
             return Ok((
                 Transformed::yes(Arc::new(BinaryExpr::new(new_left.data, op, new_right.data))),
-                subtree_can_fail,
+                subtree_flags,
             ));
         }
-        return Ok((Transformed::no(expr), subtree_can_fail));
+        return Ok((Transformed::no(expr), subtree_flags));
     }
 
     if let Some(sc) = expr.downcast_ref::<ShortCircuitBinaryExpr>() {
         let op = sc.op();
         let null_as_false = sc.null_as_false();
         let child_top_level_and = top_level_and_spine && null_as_false;
-        let (new_left, left_can_fail) = rewrite_expr_inner(
+        let (new_left, left_flags) = rewrite_expr_inner(
             Arc::clone(sc.left()),
             schema,
             ansi_mode,
             child_top_level_and,
         )?;
-        let (new_right, right_can_fail) = rewrite_expr_inner(
+        let (new_right, right_flags) = rewrite_expr_inner(
             Arc::clone(sc.right()),
             schema,
             ansi_mode,
             child_top_level_and,
         )?;
-        let subtree_can_fail = left_can_fail || right_can_fail;
+        let subtree_flags = left_flags.merge(right_flags);
         if new_left.transformed || new_right.transformed {
             let rebuilt =
                 ShortCircuitBinaryExpr::try_new(new_left.data, op, new_right.data, null_as_false)?;
-            return Ok((Transformed::yes(Arc::new(rebuilt)), subtree_can_fail));
+            return Ok((Transformed::yes(Arc::new(rebuilt)), subtree_flags));
         }
-        return Ok((Transformed::no(expr), subtree_can_fail));
+        return Ok((Transformed::no(expr), subtree_flags));
     }
 
+    let is_case = expr.downcast_ref::<CaseExpr>().is_some();
+    let is_float_to_decimal_cast = expr.downcast_ref::<CastExpr>().is_some_and(|c| {
+        decimal_params(c.cast_type()).is_some()
+            && c.expr()
+                .data_type(schema)
+                .ok()
+                .is_some_and(|dt| matches!(unwrap_dictionary_and_ree(&dt), DataType::Float64))
+    });
+    let is_div_or_mod = expr
+        .downcast_ref::<BinaryExpr>()
+        .is_some_and(|b| matches!(b.op(), Operator::Divide | Operator::Modulo));
     let self_can_fail = physical_expr_node_can_fail_with(
         expr.as_ref(),
         schema,
         ansi_mode,
         scalar_udf_can_fail_override,
     );
-    let mut any_child_can_fail = false;
+    let self_is_volatile = expr.is_volatile_node();
+    let mut child_flags = SubtreeFlags::default();
     let transformed = expr.map_children(|child| {
-        let (new_child, child_can_fail) = rewrite_expr_inner(child, schema, ansi_mode, false)?;
-        any_child_can_fail |= child_can_fail;
+        let (new_child, flags) = rewrite_expr_inner(child, schema, ansi_mode, false)?;
+        child_flags = child_flags.merge(flags);
         Ok(new_child)
     })?;
-    Ok((transformed, self_can_fail || any_child_can_fail))
+    let mut can_fail = self_can_fail || child_flags.can_fail;
+    if (is_case && child_flags.can_fail)
+        || ((is_float_to_decimal_cast || is_div_or_mod) && self_can_fail && !child_flags.can_fail)
+    {
+        can_fail = physical_expr_can_fail_with(
+            &transformed.data,
+            schema,
+            ansi_mode,
+            scalar_udf_can_fail_override,
+        );
+    }
+    let flags = SubtreeFlags {
+        can_fail,
+        is_volatile: self_is_volatile || child_flags.is_volatile,
+    };
+    Ok((transformed, flags))
 }

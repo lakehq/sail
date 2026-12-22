@@ -16,7 +16,9 @@ use datafusion::prelude::SessionConfig;
 use futures::future::BoxFuture;
 use log::*;
 use object_store::{Error as ObjectStoreError, ObjectStoreExt, PutMode, PutOptions};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use uuid::Uuid;
@@ -1415,6 +1417,7 @@ pub struct CommitProperties {
     max_retries: usize,
     create_checkpoint: bool,
     cleanup_expired_logs: Option<bool>,
+    session_tz: Option<SparkTimeZone>,
 }
 
 impl Default for CommitProperties {
@@ -1430,6 +1433,7 @@ impl Default for CommitProperties {
             all_files_in_crc: None,
             create_checkpoint: true,
             cleanup_expired_logs: None,
+            session_tz: None,
         }
     }
 }
@@ -1443,8 +1447,13 @@ impl CommitProperties {
     pub(crate) fn with_checksum_config(config: &SessionConfig) -> datafusion_common::Result<Self> {
         Ok(Self {
             all_files_in_crc: AllFilesInCrc::from_session(config)?,
+            session_tz: Some(session_spark_time_zone(config.options())),
             ..Self::default()
         })
+    }
+
+    pub(crate) fn session_tz(&self) -> Option<SparkTimeZone> {
+        self.session_tz
     }
 
     /// Attach operation metrics that will be merged into the Delta log `commitInfo` action
@@ -1559,6 +1568,7 @@ impl From<CommitProperties> for CommitBuilder {
             user_metadata: value.user_metadata,
             reads_target_table: value.reads_target_table,
             read_scope: value.read_scope,
+            session_tz: value.session_tz,
             ..Default::default()
         }
     }
@@ -1577,6 +1587,7 @@ pub struct CommitBuilder {
     post_commit_hook: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
     operation_id: Uuid,
+    session_tz: Option<SparkTimeZone>,
 }
 
 impl Default for CommitBuilder {
@@ -1593,6 +1604,7 @@ impl Default for CommitBuilder {
             post_commit_hook: None,
             post_commit_hook_handler: None,
             operation_id: Uuid::new_v4(),
+            session_tz: None,
         }
     }
 }
@@ -1659,6 +1671,10 @@ impl CommitBuilder {
         let read_scope = self.read_scope.unwrap_or_else(|| {
             CommitReadScope::infer(&data.actions, &data.operation, self.reads_target_table)
         });
+        let session_tz = self
+            .session_tz
+            .or_else(|| table_data.as_ref().map(|snapshot| snapshot.session_tz()))
+            .unwrap_or(SparkTimeZone::UTC);
         PreCommit {
             log_store,
             table_data,
@@ -1668,6 +1684,7 @@ impl CommitBuilder {
             post_commit_hook: self.post_commit_hook,
             post_commit_hook_handler: self.post_commit_hook_handler,
             operation_id: self.operation_id,
+            session_tz,
         }
     }
 }
@@ -1682,6 +1699,7 @@ pub struct PreCommit {
     post_commit_hook: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
     operation_id: Uuid,
+    session_tz: SparkTimeZone,
 }
 
 impl std::future::IntoFuture for PreCommit {
@@ -1725,6 +1743,7 @@ impl PreCommit {
                 post_commit: this.post_commit_hook,
                 post_commit_hook_handler: this.post_commit_hook_handler,
                 operation_id: this.operation_id,
+                session_tz: this.session_tz,
             })
         })
     }
@@ -1760,6 +1779,7 @@ pub struct PreparedCommit {
     post_commit: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
     operation_id: Uuid,
+    session_tz: SparkTimeZone,
 }
 
 // impl PreparedCommit<'_> {
@@ -1830,7 +1850,7 @@ impl std::future::IntoFuture for PreparedCommit {
                         )) {
                             return Err(TransactionError::CommitConflict(CommitConflictError::ConcurrentTransaction).into());
                         }
-                        read_snapshot = Some(Arc::new(snapshot));
+                        read_snapshot = Some(Arc::new(snapshot).with_session_tz(this.session_tz));
                     }
 
                     if let Some(snapshot) = &read_snapshot {
@@ -1994,6 +2014,7 @@ impl std::future::IntoFuture for PreparedCommit {
                             metrics: CommitMetrics {
                                 num_retries: attempt_number as u64 - 1,
                             },
+                            session_tz: this.session_tz,
                         });
                     }
                     Err(TransactionError::VersionAlreadyExists(version)) => {
@@ -2256,6 +2277,7 @@ pub struct PostCommit {
     table_data: Option<Arc<DeltaSnapshot>>,
     custom_execute_handler: Option<Arc<dyn CustomExecuteHandler>>,
     metrics: CommitMetrics,
+    session_tz: SparkTimeZone,
 }
 
 fn apply_domain_metadata_actions(
@@ -3072,7 +3094,7 @@ impl PostCommit {
                     )
                     .await
                     {
-                        Ok(s) => Arc::new(s),
+                        Ok(s) => Arc::new(s).with_session_tz(self.session_tz),
                         Err(err) => {
                             debug!(
                                 "CRC full-snapshot fallback: fresh replay also failed for version {}: {err}",
@@ -3092,7 +3114,7 @@ impl PostCommit {
             )
             .await
             {
-                Ok(s) => Arc::new(s),
+                Ok(s) => Arc::new(s).with_session_tz(self.session_tz),
                 Err(err) => {
                     debug!(
                         "CRC full-snapshot fallback: failed to load snapshot for version {}: {err}",
@@ -3341,7 +3363,7 @@ impl std::future::IntoFuture for PostCommit {
             )
             .await
             {
-                Ok(s) => Some(Arc::new(s)),
+                Ok(s) => Some(Arc::new(s).with_session_tz(this.session_tz)),
                 Err(e) => {
                     warn!(
                         "Post-commit: failed to load state for version {} (post-commit activities skipped): {e}",
@@ -3404,6 +3426,7 @@ impl std::future::IntoFuture for PostCommit {
                     this.version,
                     this.log_store.as_ref(),
                     post_commit_operation_id,
+                    this.session_tz,
                 )
                 .await
                 {
@@ -5974,6 +5997,7 @@ mod tests {
             table_data: None,
             custom_execute_handler: None,
             metrics: CommitMetrics { num_retries: 0 },
+            session_tz: SparkTimeZone::UTC,
         };
 
         let checksum = post_commit
