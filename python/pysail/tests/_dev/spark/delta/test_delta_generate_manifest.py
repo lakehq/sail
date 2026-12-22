@@ -319,7 +319,14 @@ def test_generate_manifest_cleanup_only_removes_manifests_and_checksums(spark, t
 
     # A visible file would be read as another manifest. Fail before touching the existing layout.
     # LocalFileSystem omits interrupted upload names ending in #digits from object listings.
-    for conflict in [root / "p=old" / "other", root / "manifest#1", root / "p=current" / "manifest#23"]:
+    # Hive also opens interrupted copies that Spark hides.
+    for conflict in [
+        root / "p=old" / "other",
+        root / "manifest#1",
+        root / "p=current" / "manifest#23",
+        root / "p=current" / "manifest._COPYING_",
+        root / "p=old" / "manifest._COPYING_",
+    ]:
         conflict.write_bytes(b"file:/other.parquet\n")
         before = _tree(path)
         with pytest.raises(Exception, match="unexpected file"):
@@ -335,6 +342,51 @@ def test_generate_manifest_cleanup_only_removes_manifests_and_checksums(spark, t
     expected = _expected_manifests_from_delta_log(path)["p=current/manifest"]
     assert (root / "p=current" / "manifest").read_text().splitlines() == expected
     assert spark.read.text(str(root)).collect() == [Row(value=expected[0], p="current")]
+
+
+def test_generate_manifest_rejects_visible_directories_in_manifest_leaf(spark, tmp_path):
+    path = tmp_path / "table"
+    target = f"delta.`{path}`"
+    spark.sql(f"CREATE TABLE {target} (id INT) USING delta").collect()
+    spark.sql(f"INSERT INTO {target} VALUES (1)").collect()  # noqa: S608
+    generate = f"GENERATE symlink_format_manifest FOR TABLE {target}"
+
+    root = path / _MANIFEST_DIR
+    old = root / "p=old"
+    old.mkdir(parents=True)
+    # Hive tries to open a visible directory as a manifest, even if it only
+    # contains hidden files after stale manifests are removed.
+    with pytest.raises(Exception, match="unexpected directory"):
+        spark.sql(generate).collect()
+    (old / "manifest").write_bytes(b"stale")
+    hidden = old / ".manifest-upload#1"
+    hidden.write_bytes(b"keep")
+    before = _tree(path)
+    with pytest.raises(Exception, match="unexpected file"):
+        spark.sql(generate).collect()
+    assert _tree(path) == before
+
+    hidden.unlink()
+    spark.sql(generate).collect()
+    assert not old.exists()
+    _assert_manifest_matches_delta_log(path, expected_num_files=1)
+
+
+def test_generate_manifest_preflights_blocked_output_before_replacing_checksummed_manifests(spark, tmp_path):
+    path = tmp_path / "table"
+    target = f"delta.`{path}`"
+    spark.sql(f"CREATE TABLE {target} (id INT, p STRING) USING delta PARTITIONED BY (p)").collect()
+    spark.sql(f"INSERT INTO {target} VALUES (1, 'a'), (2, 'z')").collect()  # noqa: S608
+    root = path / _MANIFEST_DIR
+    first = root / "p=a"
+    first.mkdir(parents=True)
+    (first / "manifest").write_bytes(b"old")
+    (first / ".manifest.crc").write_bytes(b"previous checksum")
+    (root / "p=z" / "manifest").mkdir(parents=True)
+    before = _tree(path)
+    with pytest.raises(Exception, match="unexpected directory"):
+        spark.sql(f"GENERATE symlink_format_manifest FOR TABLE {target}").collect()
+    assert _tree(path) == before
 
 
 def test_generate_manifest_cleans_empty_parent_dirs_for_sibling_subpartitions(spark, tmp_path):

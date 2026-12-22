@@ -68,6 +68,15 @@ pub(super) async fn execute(
         None
     };
     let stale = list_stale_manifests(&store, &desired, local_dir.as_deref()).await?;
+    // Hadoop validates any existing checksum on read. Invalidate it before replacing
+    // a manifest so a later write failure cannot leave a mismatched pair.
+    let (checksums, stale) = stale.into_iter().partition(|path| {
+        path.filename() == Some(".manifest.crc")
+            && path
+                .parent()
+                .is_some_and(|parent| desired.contains_key(&parent.join(MANIFEST_FILE_NAME)))
+    });
+    delete_stale_manifests(&store, checksums, concurrency).await?;
     write_manifests(&store, &desired, concurrency, local_dir.is_some()).await?;
     let deleted = delete_stale_manifests(&store, stale, concurrency).await?;
     cleanup_empty_local_dirs(snapshot.table_url(), &deleted);
@@ -256,6 +265,24 @@ fn is_manifest_file(path: &Path) -> bool {
         && parts.all(|part| part.as_ref().contains('='))
 }
 
+// Hive SymlinkTextInputFormat opens every non-hidden child of a manifest
+// directory, including ._COPYING_ suffixes and directories left behind by
+// obsolete partitions. A hidden file inside such a directory keeps it alive.
+fn visible_to_hive(path: &Path, desired: &BTreeMap<Path, Vec<String>>) -> bool {
+    let mut child = path.clone();
+    while let Some(parent) = child.parent() {
+        if child
+            .filename()
+            .is_some_and(|name| !name.starts_with(['.', '_']))
+            && desired.contains_key(&parent.clone().join(MANIFEST_FILE_NAME))
+        {
+            return true;
+        }
+        child = parent;
+    }
+    false
+}
+
 async fn list_stale_manifests(
     store: &Arc<dyn ObjectStore>,
     desired: &BTreeMap<Path, Vec<String>>,
@@ -269,9 +296,15 @@ async fn list_stale_manifests(
         }
         if is_manifest_file(&path) {
             stale.push(path);
-        } else if path
-            .prefix_match(&manifest_root)
-            .is_some_and(|mut parts| parts.all(|part| !is_hidden_path_name(part.as_ref())))
+        } else if visible_to_hive(&path, desired)
+            || path.prefix_match(&manifest_root).is_some_and(|mut parts| {
+                // Previously registered Hive partitions can still point at a stale
+                // leaf. Only ignore names that both Spark and Hive hide.
+                parts.all(|part| {
+                    let name = part.as_ref();
+                    !is_hidden_path_name(name) || !name.starts_with(['.', '_'])
+                })
+            })
         {
             // Readers would treat an unrelated visible file as another manifest.
             return plan_err!("Cannot generate manifests with unexpected file: {path}");
@@ -294,7 +327,9 @@ async fn list_stale_manifests(
                 Err(err) => return Err(err.into()),
             }
             let mut entries = tokio::fs::read_dir(root).await?;
+            let mut empty = true;
             while let Some(entry) = entries.next_entry().await? {
+                empty = false;
                 let name = entry.file_name();
                 let name = name.to_str().ok_or_else(|| {
                     DataFusionError::Plan("Invalid file name in manifest directory".into())
@@ -304,12 +339,20 @@ async fn list_stale_manifests(
                 let path = dir.clone().join(part);
                 let kind = entry.file_type().await?;
                 if kind.is_dir() {
+                    if desired.contains_key(&path) {
+                        return plan_err!(
+                            "Cannot generate manifests with unexpected directory: {path}"
+                        );
+                    }
                     pending.push(path);
                 } else if kind.is_file() {
                     check(path)?;
                 } else {
                     return plan_err!("Cannot generate manifests with unexpected file: {path}");
                 }
+            }
+            if empty && visible_to_hive(&dir, desired) {
+                return plan_err!("Cannot generate manifests with unexpected directory: {dir}");
             }
         }
     } else {
