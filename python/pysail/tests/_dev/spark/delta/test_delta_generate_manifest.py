@@ -356,8 +356,11 @@ def test_generate_manifest_rejects_visible_directories_in_manifest_leaf(spark, t
     old.mkdir(parents=True)
     # Hive tries to open a visible directory as a manifest, even if it only
     # contains hidden files after stale manifests are removed.
+    unrelated = root / "unrelated"
+    unrelated.mkdir()
     with pytest.raises(Exception, match="unexpected directory"):
         spark.sql(generate).collect()
+    unrelated.rmdir()
     (old / "manifest").write_bytes(b"stale")
     hidden = old / ".manifest-upload#1"
     hidden.write_bytes(b"keep")
@@ -369,6 +372,59 @@ def test_generate_manifest_rejects_visible_directories_in_manifest_leaf(spark, t
     hidden.unlink()
     spark.sql(generate).collect()
     assert not old.exists()
+    _assert_manifest_matches_delta_log(path, expected_num_files=1)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="Requires POSIX directory permissions",
+)
+def test_generate_manifest_retries_failed_partition_cleanup(spark, tmp_path):
+    path = tmp_path / "table"
+    target = f"delta.`{path}`"
+    spark.sql(f"CREATE TABLE {target} (id INT) USING delta").collect()
+    spark.sql(f"INSERT INTO {target} VALUES (1)").collect()  # noqa: S608
+    generate = f"GENERATE symlink_format_manifest FOR TABLE {target}"
+    root = path / _MANIFEST_DIR
+    old = root / "p=old"
+    leaf = old / "q=2"
+    leaf.mkdir(parents=True)
+    (leaf / "manifest").write_bytes(b"stale")
+    marker = root / "_SUCCESS"
+    marker.write_bytes(b"keep")
+
+    # Allow the obsolete file to be deleted but block removal of its parent directory.
+    mode = old.stat().st_mode
+    try:
+        old.chmod(0o555)
+        with pytest.raises(Exception, match=r"(?i)permission denied"):
+            spark.sql(generate).collect()
+    finally:
+        old.chmod(mode)
+    assert list(leaf.iterdir()) == []
+    spark.sql(generate).collect()
+    assert not old.exists()
+    assert marker.read_bytes() == b"keep"
+    assert (root / "manifest").read_text().splitlines() == _expected_manifests_from_delta_log(path)["manifest"]
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="Requires POSIX directory permissions",
+)
+def test_generate_manifest_keeps_repopulated_partition_under_read_only_parent(spark, tmp_path):
+    path = tmp_path / "table"
+    target = f"delta.`{path}`"
+    spark.sql(f"CREATE TABLE {target} (id INT, p STRING) USING delta PARTITIONED BY (p)").collect()
+    spark.sql(f"INSERT INTO {target} VALUES (1, 'a')").collect()  # noqa: S608
+    root = path / _MANIFEST_DIR
+    (root / "p=a").mkdir(parents=True)
+    mode = root.stat().st_mode
+    try:
+        root.chmod(0o555)
+        spark.sql(f"GENERATE symlink_format_manifest FOR TABLE {target}").collect()
+    finally:
+        root.chmod(mode)
     _assert_manifest_matches_delta_log(path, expected_num_files=1)
 
 

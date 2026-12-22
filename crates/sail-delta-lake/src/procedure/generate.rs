@@ -67,7 +67,8 @@ pub(super) async fn execute(
     } else {
         None
     };
-    let stale = list_stale_manifests(&store, &desired, local_dir.as_deref()).await?;
+    let (stale, mut empty_dirs) =
+        list_stale_manifests(&store, &desired, local_dir.as_deref()).await?;
     // Hadoop validates any existing checksum on read. Invalidate it before replacing
     // a manifest so a later write failure cannot leave a mismatched pair.
     let (checksums, stale) = stale.into_iter().partition(|path| {
@@ -79,7 +80,10 @@ pub(super) async fn execute(
     delete_stale_manifests(&store, checksums, concurrency).await?;
     write_manifests(&store, &desired, concurrency, local_dir.is_some()).await?;
     let deleted = delete_stale_manifests(&store, stale, concurrency).await?;
-    cleanup_empty_local_dirs(snapshot.table_url(), &deleted);
+    if let Some(table_dir) = local_dir {
+        empty_dirs.extend(deleted.iter().filter_map(Path::parent));
+        cleanup_empty_local_dirs(&table_dir, &empty_dirs)?;
+    }
 
     Ok(RecordBatch::new_empty(schema))
 }
@@ -255,13 +259,15 @@ async fn write_manifests(
 // A previous layout may have different partition columns. Only remove files that
 // GENERATE or Hadoop writes, leaving unrelated objects under the same prefix alone.
 fn is_manifest_file(path: &Path) -> bool {
+    matches!(path.filename(), Some(MANIFEST_FILE_NAME | ".manifest.crc"))
+        && path.parent().is_some_and(|dir| is_manifest_dir(&dir))
+}
+
+fn is_manifest_dir(path: &Path) -> bool {
     let mut parts = path.parts();
     parts
         .next()
         .is_some_and(|part| part.as_ref() == MANIFEST_LOCATION)
-        && parts
-            .next_back()
-            .is_some_and(|part| matches!(part.as_ref(), MANIFEST_FILE_NAME | ".manifest.crc"))
         && parts.all(|part| part.as_ref().contains('='))
 }
 
@@ -287,7 +293,8 @@ async fn list_stale_manifests(
     store: &Arc<dyn ObjectStore>,
     desired: &BTreeMap<Path, Vec<String>>,
     local_dir: Option<&std::path::Path>,
-) -> Result<Vec<Path>> {
+) -> Result<(Vec<Path>, Vec<Path>)> {
+    let mut empty_dirs = Vec::new();
     let manifest_root = Path::from(MANIFEST_LOCATION);
     let mut stale = Vec::new();
     let mut check = |path: Path| -> Result<()> {
@@ -351,8 +358,13 @@ async fn list_stale_manifests(
                     return plan_err!("Cannot generate manifests with unexpected file: {path}");
                 }
             }
-            if empty && visible_to_hive(&dir, desired) {
-                return plan_err!("Cannot generate manifests with unexpected directory: {dir}");
+            if empty && dir != manifest_root {
+                if is_manifest_dir(&dir) {
+                    // A failed cleanup can leave a partition with no file to list on retry.
+                    empty_dirs.push(dir);
+                } else if visible_to_hive(&dir, desired) {
+                    return plan_err!("Cannot generate manifests with unexpected directory: {dir}");
+                }
             }
         }
     } else {
@@ -365,7 +377,7 @@ async fn list_stale_manifests(
             }
         }
     }
-    Ok(stale)
+    Ok((stale, empty_dirs))
 }
 
 async fn delete_stale_manifests(
@@ -389,30 +401,33 @@ async fn delete_stale_manifests(
 }
 
 /// Remove empty partition directories left behind under `_symlink_format_manifest/` on local storage.
-fn cleanup_empty_local_dirs(table_url: &Url, deleted: &[Path]) {
-    if deleted.is_empty() || table_url.scheme() != "file" || table_url.host_str().is_some() {
-        return;
-    }
-    let Ok(table_dir) = table_url.to_file_path() else {
-        return;
-    };
-    let manifest_root_fs = table_dir.join(MANIFEST_LOCATION);
-    for path in deleted {
-        let mut fs_path = table_dir.clone();
-        for part in path.parts() {
-            fs_path.push(part.as_ref());
-        }
-        let mut current = fs_path.parent();
-        while let Some(dir) = current {
-            if dir == manifest_root_fs || !dir.starts_with(&manifest_root_fs) {
-                break;
+fn cleanup_empty_local_dirs(table_dir: &std::path::Path, dirs: &[Path]) -> Result<()> {
+    use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+
+    let manifest_root = table_dir.join(MANIFEST_LOCATION);
+    for path in dirs {
+        let mut dir = table_dir.join(path.as_ref());
+        while dir != manifest_root && dir.starts_with(&manifest_root) {
+            match std::fs::remove_dir(&dir) {
+                Ok(()) => {}
+                Err(err) if matches!(err.kind(), DirectoryNotEmpty | NotFound) => break,
+                Err(err) => {
+                    // A writable partition under a read-only parent may have received
+                    // new manifests since preflight. POSIX can report permission denied
+                    // before checking whether the directory is populated.
+                    if dir.read_dir()?.next().transpose()?.is_some() {
+                        break;
+                    }
+                    return Err(DataFusionError::from(err).context(format!(
+                        "Could not remove obsolete manifest directory {}",
+                        dir.display()
+                    )));
+                }
             }
-            if std::fs::remove_dir(dir).is_err() {
-                break;
-            }
-            current = dir.parent();
+            dir.pop();
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -839,15 +854,13 @@ mod tests {
             std::fs::create_dir_all(two_root.join(rel))?;
         }
         std::fs::write(two_root.join("p1=b/p2=z/manifest"), "file:/kept\n")?;
-        let two_url = Url::from_directory_path(&two_level)
-            .map_err(|()| DataFusionError::Plan("invalid temp dir url".into()))?;
         cleanup_empty_local_dirs(
-            &two_url,
+            &two_level,
             &[
-                Path::from("_symlink_format_manifest/p1=a/p2=x/manifest"),
-                Path::from("_symlink_format_manifest/p1=a/p2=y/manifest"),
+                Path::from("_symlink_format_manifest/p1=a/p2=x"),
+                Path::from("_symlink_format_manifest/p1=a/p2=y"),
             ],
-        );
+        )?;
         assert!(!two_root.join("p1=a").exists());
         assert!(two_root.join("p1=b/p2=z/manifest").is_file());
 
@@ -857,16 +870,14 @@ mod tests {
         for rel in ["p1=a/p2=x/p3=1", "p1=a/p2=x/p3=2", "p1=a/p2=y/p3=1"] {
             std::fs::create_dir_all(three_root.join(rel))?;
         }
-        let three_url = Url::from_directory_path(&three_level)
-            .map_err(|()| DataFusionError::Plan("invalid temp dir url".into()))?;
         cleanup_empty_local_dirs(
-            &three_url,
+            &three_level,
             &[
-                Path::from("_symlink_format_manifest/p1=a/p2=x/p3=1/manifest"),
-                Path::from("_symlink_format_manifest/p1=a/p2=x/p3=2/manifest"),
-                Path::from("_symlink_format_manifest/p1=a/p2=y/p3=1/manifest"),
+                Path::from("_symlink_format_manifest/p1=a/p2=x/p3=1"),
+                Path::from("_symlink_format_manifest/p1=a/p2=x/p3=2"),
+                Path::from("_symlink_format_manifest/p1=a/p2=y/p3=1"),
             ],
-        );
+        )?;
         assert!(!three_root.join("p1=a").exists());
         assert_eq!(std::fs::read_dir(&three_root)?.count(), 0);
 
