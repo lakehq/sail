@@ -1374,6 +1374,7 @@ impl CatalogProvider for GlueCatalogProvider {
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         vec![
             LakehouseCapability::CatalogManagedCreate,
+            LakehouseCapability::RequireEmptyManagedLocation,
             LakehouseCapability::CredentialVending,
             LakehouseCapability::IcebergTableDisplay,
             LakehouseCapability::IcebergPointerGarbageCollection,

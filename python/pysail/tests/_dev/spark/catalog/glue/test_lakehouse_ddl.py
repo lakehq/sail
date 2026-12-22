@@ -209,3 +209,35 @@ def test_glue_rename_protects_registered_partitions(spark, tmp_path, moto_endpoi
     finally:
         for name in (source, target):
             spark.sql(f"DROP TABLE IF EXISTS test_db.{name}")
+
+
+def test_glue_rename_protects_occupied_default_location(spark, tmp_path, moto_endpoint):
+    client = _glue_client(moto_endpoint)
+    database = "rename_delta_db"
+    source = f"{database}.src"
+    target = f"{database}.dst"
+    spark.sql(f"CREATE DATABASE {database} LOCATION '{tmp_path.as_uri()}'")
+    try:
+        spark.sql(f"CREATE TABLE {source} (id INT) USING delta")
+        spark.sql(f"INSERT INTO {source} VALUES (1)")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {source} (id INT) USING delta")
+        location = client.get_table(DatabaseName=database, Name="src")["Table"]["StorageDescriptor"]["Location"]
+        spark.sql(f"ALTER TABLE {source} RENAME TO dst")
+        for query in (
+            f"CREATE TABLE {source} (id INT) USING delta",
+            f"CREATE TABLE {source} USING delta AS SELECT 2 AS id",
+            f"CREATE OR REPLACE TABLE {source} USING delta AS SELECT 3 AS id",
+        ):
+            with pytest.raises(Exception, match="LOCATION_ALREADY_EXISTS"):
+                spark.sql(query).collect()
+            with pytest.raises(client.exceptions.EntityNotFoundException):
+                client.get_table(DatabaseName=database, Name="src")
+            assert [row.id for row in spark.table(target).collect()] == [1]
+
+        # Explicit registration still permits two names for the same Delta log.
+        spark.sql(f"CREATE TABLE {source} USING delta LOCATION '{escape_sql_string_literal(location)}'")
+        assert [row.id for row in spark.table(source).collect()] == [1]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {source}")
+        spark.sql(f"DROP TABLE IF EXISTS {target}")
+        spark.sql(f"DROP DATABASE IF EXISTS {database}")

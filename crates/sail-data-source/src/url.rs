@@ -798,6 +798,13 @@ impl TryFrom<GlobUrl> for ListingTableUrl {
     }
 }
 
+/// Check the storage prefix directly, including hidden files such as a Delta log.
+pub async fn table_location_has_objects(ctx: &dyn Session, location: &str) -> Result<bool> {
+    let url = ListingTableUrl::try_new(resolve_table_url(location.to_owned())?, None)?;
+    let store = ctx.runtime_env().object_store(&url)?;
+    Ok(store.list(Some(url.prefix())).try_next().await?.is_some())
+}
+
 /// Check an input location after a read found no data. A local directory can
 /// exist without children, while object stores can represent it by a prefix.
 pub async fn ensure_read_path_exists(ctx: &dyn Session, url: &ListingTableUrl) -> Result<()> {
