@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::logical_expr_common::casts::try_cast_literal_to_type;
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::utils::split_conjunction;
-use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Operator, lit};
+use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF, lit};
+use sail_common::datetime::parse::parse_special_datetime;
 use sail_common_datafusion::datasource::MergeInfo;
 use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_function::scalar::datetime::date::Date;
+use sail_function::scalar::datetime::timestamp_cast::SparkCast;
 
 // Bound per-key memory and the size of the metadata predicate sent to workers.
 const MAX_DISTINCT_KEYS: usize = 64;
@@ -178,6 +181,40 @@ fn inline_expr_values(
                 })
                 .collect()
         }
+        Expr::Cast(cast) if *cast.field.data_type() == DataType::Date32 => {
+            let is_literal_arg = matches!(cast.expr.as_ref(), Expr::Literal(_, _));
+            inline_expr_values(&cast.expr, input, evaluator)?
+                .into_iter()
+                .map(|value| {
+                    // `Expr::Cast` carries no session timezone, so only evaluate source types
+                    // whose conversion to `Date32` is timezone-independent.
+                    if !matches!(
+                        value,
+                        ScalarValue::Null
+                            | ScalarValue::Date32(_)
+                            | ScalarValue::Date64(_)
+                            | ScalarValue::Utf8(_)
+                            | ScalarValue::LargeUtf8(_)
+                            | ScalarValue::Utf8View(_)
+                            | ScalarValue::TimestampSecond(_, None)
+                            | ScalarValue::TimestampMillisecond(_, None)
+                            | ScalarValue::TimestampMicrosecond(_, None)
+                            | ScalarValue::TimestampNanosecond(_, None)
+                    ) {
+                        return None;
+                    }
+                    eval_spark_cast_value(
+                        value,
+                        Arc::clone(&cast.field),
+                        is_literal_arg,
+                        Some(Arc::from("UTC")),
+                        true,
+                        false,
+                        evaluator,
+                    )
+                })
+                .collect()
+        }
         Expr::ScalarFunction(function) if function.func.inner().is::<Date>() => {
             let [arg] = function.args.as_slice() else {
                 return None;
@@ -191,6 +228,77 @@ fn inline_expr_values(
                 })
                 .collect()
         }
+        Expr::ScalarFunction(function) if function.func.inner().is::<SparkCast>() => {
+            let spark_cast = function.func.inner().downcast_ref::<SparkCast>()?;
+            let timezone: Option<Arc<str>> = spark_cast.timezone().map(Arc::from);
+            let [arg] = function.args.as_slice() else {
+                return None;
+            };
+            let is_literal_arg = matches!(arg, Expr::Literal(_, _));
+            inline_expr_values(arg, input, evaluator)?
+                .into_iter()
+                .map(|value| {
+                    if timezone.is_none()
+                        && matches!(
+                            value,
+                            ScalarValue::TimestampSecond(_, Some(_))
+                                | ScalarValue::TimestampMillisecond(_, Some(_))
+                                | ScalarValue::TimestampMicrosecond(_, Some(_))
+                                | ScalarValue::TimestampNanosecond(_, Some(_))
+                        )
+                    {
+                        return None;
+                    }
+                    eval_spark_cast_value(
+                        value,
+                        Arc::clone(spark_cast.target_field()),
+                        is_literal_arg,
+                        timezone.clone().or_else(|| Some(Arc::from("UTC"))),
+                        spark_cast.ansi_mode(),
+                        spark_cast.is_try(),
+                        evaluator,
+                    )
+                })
+                .collect()
+        }
         _ => None,
     }
+}
+
+fn eval_spark_cast_value(
+    value: ScalarValue,
+    target_field: FieldRef,
+    is_literal_arg: bool,
+    timezone: Option<Arc<str>>,
+    ansi_mode: bool,
+    is_try: bool,
+    evaluator: &LiteralEvaluator,
+) -> Option<ScalarValue> {
+    let is_special = !is_literal_arg
+        && matches!(
+            &value,
+            ScalarValue::Utf8(Some(s))
+                | ScalarValue::LargeUtf8(Some(s))
+                | ScalarValue::Utf8View(Some(s))
+                if parse_special_datetime(s).is_some()
+        );
+    if is_special {
+        return None;
+    }
+    let value_dt = value.data_type();
+    let lit_expr = lit(value);
+    let probe = SparkCast::for_cast(
+        &Field::new("", value_dt, true),
+        target_field,
+        Some(&lit_expr),
+        timezone,
+        ansi_mode,
+        is_try,
+    );
+    if probe.uses_query_start() {
+        return None;
+    }
+    evaluator
+        .evaluate(&ScalarUDF::from(probe).call(vec![lit_expr]))
+        .ok()
 }

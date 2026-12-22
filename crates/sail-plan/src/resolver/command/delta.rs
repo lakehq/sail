@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
 use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion::functions::expr_fn::{character_length, concat, isnan, lpad, right, to_hex, trunc};
 use datafusion::functions::regex::expr_fn::regexp_replace;
@@ -38,6 +38,7 @@ use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::datetime::timestamp_cast::SparkCast;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from::MapFromEntries;
 use sail_function::scalar::math::unhex::UnHex;
@@ -1564,32 +1565,25 @@ impl PlanResolver<'_> {
                     cast(integer, to.clone())
                 }
             }
-            (DataType::Timestamp(_, Some(_)), DataType::Boolean) if legacy => {
-                let value = if from_outer == from {
-                    value
-                } else {
-                    cast(value, from.clone())
-                };
-                cast(value, DataType::Int64).not_eq(lit(0_i64))
-            }
-            (DataType::Boolean, DataType::Timestamp(to_unit, Some(_))) if legacy => {
-                let value = if from_outer == from {
-                    value
-                } else {
-                    cast(value, from.clone())
-                };
-                let micros = cast(
-                    cast(value, DataType::Int64),
-                    DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+            (DataType::Timestamp(_, Some(_)), DataType::Boolean)
+            | (DataType::Boolean, DataType::Timestamp(_, Some(_)))
+                if legacy =>
+            {
+                let target_field = Arc::new(
+                    to_field
+                        .clone()
+                        .with_data_type(to.clone())
+                        .with_nullable(true),
                 );
-                if *to_unit == TimeUnit::Microsecond {
-                    micros
-                } else {
-                    cast(
-                        micros,
-                        DataType::Timestamp(*to_unit, Some(Arc::from("UTC"))),
-                    )
-                }
+                ScalarUDF::from(SparkCast::for_cast(
+                    from_field,
+                    target_field,
+                    Some(&value),
+                    None,
+                    false,
+                    false,
+                ))
+                .call(vec![value])
             }
             _ if from.is_signed_integer() && to.is_binary() => {
                 if !legacy {

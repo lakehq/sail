@@ -99,7 +99,8 @@ def test_conf_unset_of_the_session_time_zone_resets_the_datafusion_time_zone(spa
     assert zone != "Pacific/Kiritimati"
     assert spark.conf.get(KEY) == zone
     assert spark.conf.get(KEY, "Atlantic/Reykjavik") == "Atlantic/Reykjavik"
-    assert KEY not in spark.conf.getAll
+    if hasattr(spark.conf, "getAll"):
+        assert KEY not in spark.conf.getAll
     assert_time_zones_agree(spark)
 
 
@@ -157,14 +158,30 @@ def test_conf_set_and_unset_succeed_with_unrelated_bogus_config_and_ansi_reset(s
         spark.conf.set("spark.sql.ansi.enabled", old_ansi)
 
     try:
+        spark.sql("RESET spark.sql.ansi.enabled").collect()
+        default_ansi = spark.conf.get("spark.sql.ansi.enabled")
+        assert spark.conf.get("spark.sql.ansi.enabled", "SENTINEL") == "SENTINEL"
+
         spark.sql("SET spark.sql.ansi.enabled = false").collect()
         spark.sql("SET datafusion.execution.enable_ansi_mode = true").collect()
         assert spark.conf.get("spark.sql.ansi.enabled") == "true"
         spark.sql("SET datafusion.execution.enable_ansi_mode = false").collect()
         assert spark.conf.get("spark.sql.ansi.enabled") == "false"
         assert spark.sql("SELECT CAST('bad' AS INT) AS v").first().v is None
+
+        # Set the opposite of Spark's version default (`false` on 3.5, `true` on 4.x)
+        # so RESET visibly restores both `spark.sql.ansi.enabled` and DataFusion ANSI mode.
+        opposite = "true" if default_ansi == "false" else "false"
+        spark.sql(f"SET datafusion.execution.enable_ansi_mode = {opposite}").collect()
+        assert spark.conf.get("spark.sql.ansi.enabled") == opposite
         spark.sql("RESET datafusion.execution.enable_ansi_mode").collect()
-        assert spark.conf.get("spark.sql.ansi.enabled") == old_ansi
+        assert spark.conf.get("spark.sql.ansi.enabled") == default_ansi
+        assert spark.conf.get("spark.sql.ansi.enabled", "SENTINEL") == "SENTINEL"
+        if default_ansi == "true":
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql("SELECT CAST('bad' AS INT) AS v").collect()
+        else:
+            assert spark.sql("SELECT CAST('bad' AS INT) AS v").first().v is None
     finally:
         spark.conf.set("spark.sql.ansi.enabled", old_ansi)
 

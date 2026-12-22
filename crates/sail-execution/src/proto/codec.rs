@@ -15,7 +15,9 @@ use datafusion::common::{
     Constraint, Constraints, JoinSide, Result, ScalarValue, Statistics, plan_datafusion_err,
     plan_err,
 };
+use datafusion::datasource::file_format::csv::CsvSink;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+use datafusion::datasource::file_format::json::JsonSink;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
@@ -132,8 +134,8 @@ use sail_data_source::formats::arrow::{ArrowSink, ArrowSource};
 use sail_data_source::formats::avro::{AvroSink, AvroSource};
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
-use sail_data_source::formats::csv::CsvSource;
-use sail_data_source::formats::json::JsonSource as SailJsonSource;
+use sail_data_source::formats::csv::{CsvSource, SparkCsvSink};
+use sail_data_source::formats::json::{JsonSource as SailJsonSource, SparkJsonSink};
 use sail_data_source::formats::noop::NoopSinkExec;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::formats::python::{
@@ -1815,6 +1817,70 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Ok(Arc::new(DataSinkExec::new(
                     Arc::clone(input),
                     Arc::new(sink),
+                    sort_order,
+                )))
+            }
+            NodeKind::SparkCsvSink(r#gen::SparkCsvSinkExecNode { sink, sort_order }) => {
+                let [input] = inputs else {
+                    return plan_err!(
+                        "Spark CSV sink expects exactly one input, got {}",
+                        inputs.len()
+                    );
+                };
+                let proto_sink: datafusion_proto::protobuf::CsvSink = try_decode_message(&sink)?;
+                let inner = CsvSink::try_from(&proto_sink)?;
+                let sort_order = sort_order
+                    .map(|order| {
+                        let nodes = order
+                            .physical_sort_expr_nodes
+                            .iter()
+                            .map(|node| try_decode_message(node))
+                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
+                        parse_physical_sort_exprs(
+                            &nodes,
+                            &PhysicalPlanDecodeContext::new(ctx, self),
+                            &input.schema(),
+                            proto_converter,
+                        )
+                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
+                    })
+                    .transpose()?
+                    .flatten();
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(SparkCsvSink::new(Arc::new(inner))),
+                    sort_order,
+                )))
+            }
+            NodeKind::SparkJsonSink(r#gen::SparkJsonSinkExecNode { sink, sort_order }) => {
+                let [input] = inputs else {
+                    return plan_err!(
+                        "Spark JSON sink expects exactly one input, got {}",
+                        inputs.len()
+                    );
+                };
+                let proto_sink: datafusion_proto::protobuf::JsonSink = try_decode_message(&sink)?;
+                let inner = JsonSink::try_from(&proto_sink)?;
+                let sort_order = sort_order
+                    .map(|order| {
+                        let nodes = order
+                            .physical_sort_expr_nodes
+                            .iter()
+                            .map(|node| try_decode_message(node))
+                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
+                        parse_physical_sort_exprs(
+                            &nodes,
+                            &PhysicalPlanDecodeContext::new(ctx, self),
+                            &input.schema(),
+                            proto_converter,
+                        )
+                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
+                    })
+                    .transpose()?
+                    .flatten();
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(SparkJsonSink::new(Arc::new(inner))),
                     sort_order,
                 )))
             }
@@ -3890,6 +3956,20 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     base_config: try_encode_message(
                         datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())?,
                     )?,
+                    sort_order,
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<SparkCsvSink>() {
+                NodeKind::SparkCsvSink(r#gen::SparkCsvSinkExecNode {
+                    sink: try_encode_message(datafusion_proto::protobuf::CsvSink::try_from(
+                        sink.inner().as_ref(),
+                    )?)?,
+                    sort_order,
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<SparkJsonSink>() {
+                NodeKind::SparkJsonSink(r#gen::SparkJsonSinkExecNode {
+                    sink: try_encode_message(datafusion_proto::protobuf::JsonSink::try_from(
+                        sink.inner().as_ref(),
+                    )?)?,
                     sort_order,
                 })
             } else if let Some(sink) = data_sink.sink().downcast_ref::<TextSink>() {

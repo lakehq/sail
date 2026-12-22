@@ -1018,9 +1018,7 @@ fn lifted_scope<'a>(
                 );
                 supported &= ancestors.get(..nearest).is_some_and(|slice| {
                     slice.iter().rev().all(|node| match node {
-                        LogicalPlan::Projection(_)
-                        | LogicalPlan::Filter(_)
-                        | LogicalPlan::SubqueryAlias(_) => true,
+                        LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => true,
                         LogicalPlan::Unnest(_) => !plain,
                         LogicalPlan::Aggregate(aggregate) => {
                             let grouping = has_grouping_set(&aggregate.group_expr);

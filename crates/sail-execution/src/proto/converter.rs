@@ -8,10 +8,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, FieldRef, Float16Type, Schema};
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{Result, ScalarValue, plan_datafusion_err, plan_err};
-use datafusion::datasource::file_format::csv::CsvSink;
-use datafusion::datasource::file_format::json::JsonSink;
-use datafusion::datasource::physical_plan::FileSink;
-use datafusion::datasource::sink::{DataSink, DataSinkExec};
+use datafusion::datasource::sink::DataSinkExec;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion::logical_expr::{
@@ -114,35 +111,6 @@ pub(super) fn lookup_decode_context_udwf(name: &str) -> Option<Arc<WindowUDF>> {
         .flatten()
 }
 
-fn wrap_spark_text_sink(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    let Some(exec) = plan.downcast_ref::<DataSinkExec>() else {
-        return plan;
-    };
-    if let Some(csv_sink) = exec.sink().downcast_ref::<CsvSink>() {
-        let inner = Arc::new(CsvSink::new(
-            csv_sink.config().clone(),
-            csv_sink.writer_options().clone(),
-        ));
-        return Arc::new(DataSinkExec::new(
-            Arc::clone(exec.input()),
-            Arc::new(SparkCsvSink::new(inner)) as Arc<dyn DataSink>,
-            exec.sort_order().clone(),
-        ));
-    }
-    if let Some(json_sink) = exec.sink().downcast_ref::<JsonSink>() {
-        let inner = Arc::new(JsonSink::new(
-            json_sink.config().clone(),
-            json_sink.writer_options().clone(),
-        ));
-        return Arc::new(DataSinkExec::new(
-            Arc::clone(exec.input()),
-            Arc::new(SparkJsonSink::new(inner)) as Arc<dyn DataSink>,
-            exec.sort_order().clone(),
-        ));
-    }
-    plan
-}
-
 #[derive(Default)]
 pub(super) struct RemotePhysicalProtoConverter {
     decoded_expressions: RefCell<HashMap<u64, Arc<dyn PhysicalExpr>>>,
@@ -165,16 +133,15 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
             Some(physical_plan_node::PhysicalPlanType::Window(_))
         )
         .then(|| enter_decode_function_registries(ctx.task_ctx()));
-        let plan = if let Some(results) = ctx.scalar_subquery_results() {
+        if let Some(results) = ctx.scalar_subquery_results() {
             let converter = ScopedPhysicalProtoConverter {
                 inner: self,
                 results,
             };
-            converter.default_proto_to_execution_plan(proto, ctx)?
+            converter.default_proto_to_execution_plan(proto, ctx)
         } else {
-            self.default_proto_to_execution_plan(proto, ctx)?
-        };
-        Ok(wrap_spark_text_sink(plan))
+            self.default_proto_to_execution_plan(proto, ctx)
+        }
     }
 
     fn execution_plan_to_proto(
@@ -182,31 +149,12 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
         plan: &Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
     ) -> Result<PhysicalPlanNode> {
-        if let Some(exec) = plan.downcast_ref::<DataSinkExec>() {
-            if let Some(spark_csv) = exec.sink().downcast_ref::<SparkCsvSink>() {
-                let unwrapped: Arc<dyn ExecutionPlan> = Arc::new(DataSinkExec::new(
-                    Arc::clone(exec.input()),
-                    Arc::clone(spark_csv.inner()) as Arc<dyn DataSink>,
-                    exec.sort_order().clone(),
-                ));
-                return PhysicalPlanNode::try_from_physical_plan_with_converter(
-                    unwrapped, codec, self,
-                );
-            }
-            if let Some(spark_json) = exec.sink().downcast_ref::<SparkJsonSink>() {
-                let unwrapped: Arc<dyn ExecutionPlan> = Arc::new(DataSinkExec::new(
-                    Arc::clone(exec.input()),
-                    Arc::clone(spark_json.inner()) as Arc<dyn DataSink>,
-                    exec.sort_order().clone(),
-                ));
-                return PhysicalPlanNode::try_from_physical_plan_with_converter(
-                    unwrapped, codec, self,
-                );
-            }
-        }
-        let custom_file_sink = plan
-            .downcast_ref::<DataSinkExec>()
-            .is_some_and(|exec| exec.sink().is::<ArrowSink>() || exec.sink().is::<AvroSink>());
+        let custom_file_sink = plan.downcast_ref::<DataSinkExec>().is_some_and(|exec| {
+            exec.sink().is::<ArrowSink>()
+                || exec.sink().is::<AvroSink>()
+                || exec.sink().is::<SparkCsvSink>()
+                || exec.sink().is::<SparkJsonSink>()
+        });
         if custom_file_sink || plan.is::<PartitionedTopKExec>() {
             // The DataFusion fallback extension encoder bypasses the converter for
             // extension inputs. These nodes consume inputs instead of embedded plans.

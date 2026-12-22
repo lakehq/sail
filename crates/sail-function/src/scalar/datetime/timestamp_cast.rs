@@ -801,12 +801,8 @@ fn cast_uses_query_start(src_field: &Field, dst_field: &Field, arg_expr: Option<
             if let Some(kind) = parse_special_datetime(s) {
                 return kind != SpecialDatetimeKind::Epoch;
             }
-            if matches!(dst_field.data_type(), DataType::Timestamp(_, _))
+            matches!(dst_field.data_type(), DataType::Timestamp(_, _))
                 && parse_timestamp_string(s).is_some_and(|p| p.just_time)
-            {
-                return true;
-            }
-            false
         }
         (DataType::Struct(sf), DataType::Struct(df)) => sf
             .iter()

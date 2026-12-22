@@ -403,6 +403,38 @@ fn extract_or_clause(expr: &Expr, schema_columns: &HashSet<ColumnReference>) -> 
     predicate
 }
 
+/// Returns `true` when `plan` is an `Inner` join or a passthrough wrapper above one,
+/// meaning physical `JoinReorder` may reorder inner joins within this subtree.
+fn plan_is_inner_join_chain(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Join(join) => join.join_type == JoinType::Inner,
+        LogicalPlan::Projection(p) => plan_is_inner_join_chain(p.input.as_ref()),
+        LogicalPlan::SubqueryAlias(a) => plan_is_inner_join_chain(a.input.as_ref()),
+        LogicalPlan::Filter(f) => plan_is_inner_join_chain(f.input.as_ref()),
+        LogicalPlan::Repartition(r) => plan_is_inner_join_chain(r.input.as_ref()),
+        _ => false,
+    }
+}
+
+/// Collects conjuncts already enforced by `Filter` and `Inner` `Join` filters in `plan`
+/// without crossing nodes that rename columns (`Projection`, `SubqueryAlias`, etc.).
+fn collect_existing_conjuncts<'a>(plan: &'a LogicalPlan, out: &mut HashSet<&'a Expr>) {
+    match plan {
+        LogicalPlan::Filter(filter) => {
+            out.extend(split_conjunction(&filter.predicate));
+            collect_existing_conjuncts(filter.input.as_ref(), out);
+        }
+        LogicalPlan::Join(join) if join.join_type == JoinType::Inner => {
+            if let Some(filter) = &join.filter {
+                out.extend(split_conjunction(filter));
+            }
+            collect_existing_conjuncts(join.left.as_ref(), out);
+            collect_existing_conjuncts(join.right.as_ref(), out);
+        }
+        _ => {}
+    }
+}
+
 /// push down join/cross-join
 fn push_down_all_join(
     predicates: Vec<Expr>,
@@ -449,13 +481,37 @@ fn push_down_all_join(
     let mut keep_predicates = vec![];
     let mut join_conditions = vec![];
     let mut checker = ColumnChecker::new(left_schema, right_schema);
+    let can_absorb_unguarded_multi_side = is_inner_join
+        && on_filter.is_empty()
+        && !plan_is_inner_join_chain(join.left.as_ref())
+        && !plan_is_inner_join_chain(join.right.as_ref());
     for predicate in predicates {
         // Never move a fallible parent WHERE conjunct into left_push, right_push, or
         // join_conditions: it must remain above the Join so it cannot execute before
         // join matching, ON filters, or on unmatched rows, nor be hoisted onto TableScan
         // via ExtractEquijoinPredicate + FilterNullJoinKeys on subsequent passes.
+        // Exception: an unguarded, non-equijoin, genuinely multi-side Inner join predicate
+        // with no prior ON/WHERE guards and no child inner-join chain evaluates on the
+        // exact same matched pairs inside `join.filter` as in a `Filter` above the join.
         if expr_can_fail(&predicate, Some(join_schema.as_ref()), ansi_mode) {
-            keep_predicates.push(predicate);
+            if can_absorb_unguarded_multi_side
+                && keep_predicates.is_empty()
+                && join_conditions.is_empty()
+                && !checker.is_left_only(&predicate)
+                && !checker.is_right_only(&predicate)
+                && !matches!(
+                    predicate,
+                    Expr::BinaryExpr(BinaryExpr {
+                        op: Operator::Eq | Operator::IsNotDistinctFrom,
+                        ..
+                    })
+                )
+                && can_evaluate_as_join_condition(&predicate)?
+            {
+                join_conditions.push(predicate);
+            } else {
+                keep_predicates.push(predicate);
+            }
         } else if left_preserved && checker.is_left_only(&predicate) {
             left_push.push(predicate);
         } else if right_preserved && checker.is_right_only(&predicate) {
@@ -495,60 +551,90 @@ fn push_down_all_join(
         }
     }
 
+    let mut existing_left = HashSet::new();
+    collect_existing_conjuncts(join.left.as_ref(), &mut existing_left);
+    let mut existing_right = HashSet::new();
+    collect_existing_conjuncts(join.right.as_ref(), &mut existing_right);
+
     // Extract from OR clause, generate new predicates for both side of join if possible.
-    // We only track the unpushable predicates above.
+    // We only track the unpushable predicates above, skipping clauses already enforced on
+    // the target child so subsequent optimizer passes do not re-push duplicates.
     if left_preserved {
-        left_push.extend(extract_or_clauses_for_join(
-            &keep_predicates,
-            &left_schema_columns,
-            join_schema.as_ref(),
-            ansi_mode,
-        ));
-        left_push.extend(extract_or_clauses_for_join(
-            &join_conditions,
-            &left_schema_columns,
-            join_schema.as_ref(),
-            ansi_mode,
-        ));
+        left_push.extend(
+            extract_or_clauses_for_join(
+                &keep_predicates,
+                &left_schema_columns,
+                join_schema.as_ref(),
+                ansi_mode,
+            )
+            .filter(|e| e.is_volatile() || !existing_left.contains(e)),
+        );
+        left_push.extend(
+            extract_or_clauses_for_join(
+                &join_conditions,
+                &left_schema_columns,
+                join_schema.as_ref(),
+                ansi_mode,
+            )
+            .filter(|e| e.is_volatile() || !existing_left.contains(e)),
+        );
     }
     if right_preserved {
-        right_push.extend(extract_or_clauses_for_join(
-            &keep_predicates,
-            &right_schema_columns,
-            join_schema.as_ref(),
-            ansi_mode,
-        ));
-        right_push.extend(extract_or_clauses_for_join(
-            &join_conditions,
-            &right_schema_columns,
-            join_schema.as_ref(),
-            ansi_mode,
-        ));
+        right_push.extend(
+            extract_or_clauses_for_join(
+                &keep_predicates,
+                &right_schema_columns,
+                join_schema.as_ref(),
+                ansi_mode,
+            )
+            .filter(|e| e.is_volatile() || !existing_right.contains(e)),
+        );
+        right_push.extend(
+            extract_or_clauses_for_join(
+                &join_conditions,
+                &right_schema_columns,
+                join_schema.as_ref(),
+                ansi_mode,
+            )
+            .filter(|e| e.is_volatile() || !existing_right.contains(e)),
+        );
     }
 
     // For predicates from join filter, we should check with if a join side is preserved
     // in term of join filtering.
     if on_left_preserved {
-        left_push.extend(extract_or_clauses_for_join(
-            &on_filter_join_conditions,
-            &left_schema_columns,
-            join_schema.as_ref(),
-            ansi_mode,
-        ));
+        left_push.extend(
+            extract_or_clauses_for_join(
+                &on_filter_join_conditions,
+                &left_schema_columns,
+                join_schema.as_ref(),
+                ansi_mode,
+            )
+            .filter(|e| e.is_volatile() || !existing_left.contains(e)),
+        );
     }
     if on_right_preserved {
-        right_push.extend(extract_or_clauses_for_join(
-            &on_filter_join_conditions,
-            &right_schema_columns,
-            join_schema.as_ref(),
-            ansi_mode,
-        ));
+        right_push.extend(
+            extract_or_clauses_for_join(
+                &on_filter_join_conditions,
+                &right_schema_columns,
+                join_schema.as_ref(),
+                ansi_mode,
+            )
+            .filter(|e| e.is_volatile() || !existing_right.contains(e)),
+        );
     }
 
-    // Keep ON filter conditions before any non-fallible WHERE conditions moved into the join.
+    let left_push: IndexSet<Expr> = left_push.into_iter().collect();
+    let right_push: IndexSet<Expr> = right_push.into_iter().collect();
+
+    // Keep ON filter conditions before any WHERE conditions moved into the join,
+    // deduplicating while preserving order across optimizer passes.
     let join_conditions_empty = join_conditions.is_empty();
-    on_filter_join_conditions.extend(join_conditions);
-    join.filter = conjunction(on_filter_join_conditions);
+    let mut combined_join_conditions: IndexSet<Expr> =
+        on_filter_join_conditions.into_iter().collect();
+    combined_join_conditions.extend(join_conditions);
+    join.filter = conjunction(combined_join_conditions);
 
     if join_conditions_empty && left_push.is_empty() && right_push.is_empty() {
         // wrap the join on the filter whose predicates must be kept, if any
@@ -922,14 +1008,11 @@ impl OptimizerRule for PushDownFilter {
             );
         }
 
-        // Place cheap predicates before expensive ones, so the `AND`
-        // evaluator's right-side short-circuit can skip evaluating expensive
-        // predicates on rows that have already been filtered out.
-        let (new_predicates, reorder_changed) = if has_fallible {
-            (new_predicates, false)
-        } else {
-            reorder_predicates(new_predicates, filter_schema.as_ref(), ansi_mode)
-        };
+        // Place cheap infallible predicates before expensive/fallible ones, so the `AND`
+        // evaluator's right-side short-circuit can skip evaluating expensive predicates on
+        // rows already filtered out while every fallible predicate stays after its guards.
+        let (new_predicates, reorder_changed) =
+            reorder_predicates(new_predicates, filter_schema.as_ref(), ansi_mode);
 
         // An OR branch can change without changing the number of conjuncts.
         // Ignore permutations from grouping comparisons by column: the cost

@@ -29,7 +29,8 @@ use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_expr::Operator;
 use sail_common_datafusion::fallibility::{
-    physical_expr_is_volatile_or_can_fail_with, physical_expr_node_can_fail_with,
+    physical_expr_can_fail_with, physical_expr_is_volatile_or_can_fail_with,
+    physical_expr_node_can_fail_with,
 };
 use sail_common_datafusion::short_circuit::ShortCircuitBinaryExpr;
 use sail_function::scalar::scalar_udf_can_fail_override;
@@ -477,8 +478,15 @@ fn rewrite_expr_inner(
             ansi_mode,
             child_top_level_and,
         )?;
-        let subtree_can_fail = left_can_fail || right_can_fail;
-        if right_can_fail {
+        let effective_right_can_fail = right_can_fail
+            && physical_expr_can_fail_with(
+                &new_right.data,
+                schema,
+                ansi_mode,
+                scalar_udf_can_fail_override,
+            );
+        let subtree_can_fail = left_can_fail || effective_right_can_fail;
+        if effective_right_can_fail {
             let short_circuit = ShortCircuitBinaryExpr::try_new(
                 new_left.data,
                 op,

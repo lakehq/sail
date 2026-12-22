@@ -239,18 +239,16 @@ pub(crate) fn reorder_predicates(
     schema: &DFSchema,
     ansi_mode: bool,
 ) -> (Vec<Expr>, bool) {
-    if predicates.len() <= 1 {
+    if predicates.len() <= 1 || predicates.iter().any(Expr::is_volatile) {
         return (predicates, false);
     }
 
-    if predicates
+    // Classify fallible conjuncts as expensive so cheap infallible predicates can move ahead
+    // while every fallible conjunct preserves its exact relative order with all earlier guards.
+    let classes: Vec<bool> = predicates
         .iter()
-        .any(|p| p.is_volatile() || expr_can_fail(p, Some(schema), ansi_mode))
-    {
-        return (predicates, false);
-    }
-
-    let classes: Vec<bool> = predicates.iter().map(is_cheap_predicate).collect();
+        .map(|p| !expr_can_fail(p, Some(schema), ansi_mode) && is_cheap_predicate(p))
+        .collect();
 
     let needs_reorder = classes.windows(2).any(|w| matches!(w, [false, true]));
     if !needs_reorder {

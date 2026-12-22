@@ -1197,6 +1197,53 @@ pub fn is_safe_divisor_scalar(scalar: &ScalarValue) -> bool {
     }
 }
 
+/// Returns `true` if `scalar` is a non-null numeric literal equal to zero (including `-0.0`).
+pub fn is_zero_scalar(scalar: &ScalarValue) -> bool {
+    match scalar {
+        ScalarValue::Int8(Some(0))
+        | ScalarValue::Int16(Some(0))
+        | ScalarValue::Int32(Some(0))
+        | ScalarValue::Int64(Some(0))
+        | ScalarValue::UInt8(Some(0))
+        | ScalarValue::UInt16(Some(0))
+        | ScalarValue::UInt32(Some(0))
+        | ScalarValue::UInt64(Some(0))
+        | ScalarValue::Decimal32(Some(0), _, _)
+        | ScalarValue::Decimal64(Some(0), _, _)
+        | ScalarValue::Decimal128(Some(0), _, _) => true,
+        ScalarValue::Decimal256(Some(v), _, _) => *v == i256::ZERO,
+        ScalarValue::Float16(Some(v)) => v.to_f32() == 0.0,
+        ScalarValue::Float32(Some(v)) => *v == 0.0,
+        ScalarValue::Float64(Some(v)) => *v == 0.0,
+        _ => false,
+    }
+}
+
+/// Returns `true` if `scalar` is a non-null, finite, strictly positive numeric literal.
+pub fn is_positive_finite_scalar(scalar: &ScalarValue) -> bool {
+    match scalar {
+        ScalarValue::Int8(Some(v)) => *v > 0,
+        ScalarValue::Int16(Some(v)) => *v > 0,
+        ScalarValue::Int32(Some(v)) => *v > 0,
+        ScalarValue::Int64(Some(v)) => *v > 0,
+        ScalarValue::UInt8(Some(v)) => *v > 0,
+        ScalarValue::UInt16(Some(v)) => *v > 0,
+        ScalarValue::UInt32(Some(v)) => *v > 0,
+        ScalarValue::UInt64(Some(v)) => *v > 0,
+        ScalarValue::Decimal32(Some(v), _, _) => *v > 0,
+        ScalarValue::Decimal64(Some(v), _, _) => *v > 0,
+        ScalarValue::Decimal128(Some(v), _, _) => *v > 0,
+        ScalarValue::Decimal256(Some(v), _, _) => *v > i256::ZERO,
+        ScalarValue::Float16(Some(v)) => {
+            let f = v.to_f32();
+            f.is_finite() && f > 0.0
+        }
+        ScalarValue::Float32(Some(v)) => v.is_finite() && *v > 0.0,
+        ScalarValue::Float64(Some(v)) => v.is_finite() && *v > 0.0,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

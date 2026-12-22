@@ -102,6 +102,8 @@ message ExtendedPhysicalPlanNode {
     AvroSinkExecNode avro_sink = 85;
     IcebergStatisticsExecNode iceberg_statistics = 86;
     IcebergTableStatsExecNode iceberg_table_stats = 87;
+    SparkCsvSinkExecNode spark_csv_sink = 88;
+    SparkJsonSinkExecNode spark_json_sink = 89;
   }
 }
 
@@ -1230,6 +1232,18 @@ message ArrowSinkExecNode {
 // The input is carried by the enclosing extension node.
 message AvroSinkExecNode {
   bytes base_config = 1;
+  optional PhysicalSortExprNodeCollection sort_order = 2;
+}
+
+// The input is carried by the enclosing extension node.
+message SparkCsvSinkExecNode {
+  bytes sink = 1;
+  optional PhysicalSortExprNodeCollection sort_order = 2;
+}
+
+// The input is carried by the enclosing extension node.
+message SparkJsonSinkExecNode {
+  bytes sink = 1;
   optional PhysicalSortExprNodeCollection sort_order = 2;
 }
 
