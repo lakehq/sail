@@ -629,8 +629,18 @@ def test_memory_delta_save_as_table_overwrite_unregistered_location(spark: Spark
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-@pytest.mark.parametrize("api", ["sql", "v2"])
-def test_memory_delta_staged_replace_rejects_ignored_predicate(spark: SparkSession, tmp_path: Path, api: str) -> None:
+@pytest.mark.parametrize(
+    ("api", "option", "value"),
+    [
+        ("sql", "replaceWhere", "id = 1"),
+        ("v2", "replaceWhere", "id = 1"),
+        ("sql", "replaceUsing", "id"),
+        ("sql", "replaceOn", "target.id = source.id"),
+    ],
+)
+def test_memory_delta_staged_replace_rejects_ignored_predicate(
+    spark: SparkSession, tmp_path: Path, api: str, option: str, value: str
+) -> None:
     table = "default.delta_replace_where"
     table_dir = tmp_path / "target"
     location = escape_sql_string_literal(str(table_dir))
@@ -638,13 +648,16 @@ def test_memory_delta_staged_replace_rejects_ignored_predicate(spark: SparkSessi
         spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}'")
         spark.sql(f"INSERT INTO {table} VALUES (1), (2)")
         before = _delta_log_commits(table_dir)
+        error = (
+            "replaceWhere" if option == "replaceWhere" else "DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING"
+        )
         if api == "sql":
-            sql = f"REPLACE TABLE {table} USING delta OPTIONS (replaceWhere='id = 1') AS SELECT 1 AS id"
-            with pytest.raises(PySparkException, match="replaceWhere"):
+            sql = f"REPLACE TABLE {table} USING delta OPTIONS ({option}='{value}') AS SELECT 1 AS id"
+            with pytest.raises(PySparkException, match=error):
                 spark.sql(sql).collect()
         else:
-            writer = spark.sql("SELECT 1 AS id").writeTo(table).using("delta").option("replaceWhere", "id = 1")
-            with pytest.raises(PySparkException, match="replaceWhere"):
+            writer = spark.sql("SELECT 1 AS id").writeTo(table).using("delta").option(option, value)
+            with pytest.raises(PySparkException, match=error):
                 writer.replace()
         assert _delta_log_commits(table_dir) == before
         assert [row.id for row in spark.table(table).orderBy("id").collect()] == [1, 2]

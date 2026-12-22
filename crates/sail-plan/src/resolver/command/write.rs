@@ -748,20 +748,21 @@ impl PlanResolver<'_> {
                                 error_if_absent: false
                             }
                     );
+                // `REPLACE TABLE ... AS SELECT` and DataFrameWriterV2 `replace` / `createOrReplace`
+                // replace the table's definition together with its data; V1 `saveAsTable(overwrite)`
+                // replaces only the data.
+                let is_table_replace = matches!(mode, WriteMode::Replace { .. });
+                let defines_table = write_v2_create_replace || is_table_replace;
                 if effective_is_delta
-                    && ((write_v2_create_replace
+                    && ((defines_table
                         && find_write_option(&sink_info.options, "replaceUsing").is_some())
-                        || ((write_v2_create_replace || creates_missing_table)
+                        || ((defines_table || creates_missing_table)
                             && find_write_option(&sink_info.options, "replaceOn").is_some()))
                 {
                     return Err(PlanError::analysis(
                         "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] DataFrame Writer V2 create()/replace()/createOrReplace() cannot be used with the `replaceOn` or `replaceUsing` option for Delta tables.",
                     ));
                 }
-                // `REPLACE TABLE ... AS SELECT` and DataFrameWriterV2 `replace` / `createOrReplace`
-                // replace the table's definition together with its data; V1 `saveAsTable(overwrite)`
-                // replaces only the data.
-                let is_table_replace = matches!(mode, WriteMode::Replace { .. });
                 let replace_table_metadata = info.is_some() && is_table_replace;
                 let mut v1_delta_in_place_overwrite = false;
                 let mut v1_delta_overwrite_schema = false;
