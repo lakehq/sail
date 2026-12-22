@@ -285,7 +285,6 @@ impl PlanResolver<'_> {
             sample,
             options,
         } = table;
-        let table_reference = self.resolve_table_reference(&name);
         let reference: Vec<String> = name.clone().into();
         let manager = self.ctx.extension::<CatalogManager>()?;
         let data_source_registry = self.ctx.extension::<DataSourceRegistry>()?;
@@ -356,10 +355,11 @@ impl PlanResolver<'_> {
                 required_format,
             ));
         }
-        let table_reference = match table_reference {
-            Ok(table_reference) => table_reference,
-            Err(_) if lake_relation.is_some() => state.register_relation_name(reference.clone()),
-            Err(error) => return Err(error),
+        // Preserve the written qualifier when it exceeds DataFusion's three-part limit.
+        let table_reference = if reference.len() > 3 {
+            state.register_relation_name(reference)
+        } else {
+            self.resolve_table_reference(&name)?
         };
         let plan = match &status.kind {
             TableKind::Table { format, .. } => {

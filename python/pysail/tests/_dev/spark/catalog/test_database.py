@@ -176,3 +176,16 @@ def test_use_without_keyword_after_a_catalog_reads_a_database_of_that_catalog(ca
 def test_use_without_a_name_is_a_parse_error(spark, sql):
     with pytest.raises(Exception, match=r"(?i)parse|syntax|expected"):
         spark.sql(sql).collect()
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Uses nested namespaces in the Sail memory catalog")
+def test_read_table_in_nested_namespace(spark, tmp_path):
+    spark.sql("CREATE NAMESPACE sail.ns_api")
+    try:
+        spark.sql("CREATE NAMESPACE sail.ns_api.child")
+        spark.sql(f"CREATE TABLE sail.ns_api.child.t USING parquet LOCATION '{tmp_path}' AS SELECT 7 AS v")
+        assert spark.table("sail.ns_api.child.t").collect() == [Row(v=7)]
+        assert spark.read.table("sail.ns_api.child.t").collect() == [Row(v=7)]
+    finally:
+        spark.sql("DROP NAMESPACE IF EXISTS sail.ns_api.child CASCADE")
+        spark.sql("DROP NAMESPACE sail.ns_api CASCADE")
