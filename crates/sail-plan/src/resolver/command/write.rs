@@ -3169,19 +3169,18 @@ impl PlanResolver<'_> {
             super::delta::validate_no_duplicate_delta_fields(input.schema().as_arrow().fields())?;
         }
         if !sql_insert && matches!(column_match, WriteColumnMatch::ByName) {
-            self.validate_delta_writer_schema(input.schema(), info, mode, merge_schema)?;
+            Self::validate_delta_writer_columns(input.schema(), info, mode)?;
+            self.validate_delta_write_types(input.schema(), info, merge_schema)?;
         }
         Ok(())
     }
 
-    // Check the original writer schema before column expressions or implicit
-    // NULLs can hide missing partition columns and incompatible input types.
-    pub(super) fn validate_delta_writer_schema(
-        &self,
+    // Check the writer's columns before implicit NULLs can hide missing
+    // partition columns or leave a Parquet file without any data fields.
+    pub(super) fn validate_delta_writer_columns(
         input: &DFSchema,
         info: &TableInfo,
         mode: &WriteMode,
-        merge_schema: bool,
     ) -> PlanResult<()> {
         let supplied = input
             .fields()
@@ -3235,7 +3234,6 @@ impl PlanResolver<'_> {
                 "[DELTA_NON_PARTITION_COLUMN_ABSENT.{reason}] Data written into Delta needs to contain at least one non-partitioned column",
             )));
         }
-        let widening = self.delta_write_widening(info, merge_schema)?;
         for field in input.fields() {
             if super::delta::has_untyped_collection_element(field.data_type(), false) {
                 return Err(PlanError::analysis(format!(
@@ -3243,6 +3241,18 @@ impl PlanResolver<'_> {
                     field.name()
                 )));
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_delta_write_types(
+        &self,
+        input: &DFSchema,
+        info: &TableInfo,
+        merge_schema: bool,
+    ) -> PlanResult<()> {
+        let widening = self.delta_write_widening(info, merge_schema)?;
+        for field in input.fields() {
             if let Some(column) = info
                 .columns
                 .iter()

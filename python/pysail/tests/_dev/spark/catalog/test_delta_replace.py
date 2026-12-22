@@ -1130,6 +1130,11 @@ def test_memory_delta_overwrite_merge_schema_unicode_name(spark: SparkSession, t
 @pytest.mark.parametrize(
     ("definition", "query", "partitioned", "error", "expected"),
     [
+        ("k INT, p INT", "3 AS k, NULL AS p", True, "DELTA_PARTITION_COLUMN_NOT_FOUND", None),
+        ("k INT, p INT", "NULL AS k, 3 AS p", True, "DELTA_NON_PARTITION_COLUMN_ABSENT", None),
+        ("k INT, p INT", "3 AS p", True, "DELTA_NON_PARTITION_COLUMN_ABSENT", None),
+        ("k INT, p INT", "NULL AS k, NULL AS p", False, "Cannot write a schema with an empty group", None),
+        ("k INT, p INT", "3 AS k, CAST(NULL AS INT) AS p", True, None, (3, None)),
         ("k INT, p INT DEFAULT 7", "3 AS k, NULL AS p", True, "DELTA_PARTITION_COLUMN_NOT_FOUND", None),
         (
             "k INT, p INT GENERATED ALWAYS AS (k)",

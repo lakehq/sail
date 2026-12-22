@@ -585,18 +585,6 @@ impl PlanResolver<'_> {
                 || column.default.is_some()
                 || column.identity.is_some()
         });
-        if is_full_overwrite {
-            self.validate_delta_overwrite_input(input.schema(), &columns, state)
-                .await?;
-        }
-        if !mode.is_replace_matching()
-            && !has_column_expressions
-            && !Self::plan_has_default_column_value(&input)?
-            && constraints.is_empty()
-        {
-            return Ok(input);
-        }
-
         let table_info = TableInfo {
             catalog_table: None,
             default_values: Default::default(),
@@ -610,6 +598,19 @@ impl PlanResolver<'_> {
             properties: metadata.properties,
             write_options: vec![],
         };
+        if is_full_overwrite {
+            Self::validate_delta_writer_columns(input.schema(), &table_info, mode)?;
+            self.validate_delta_overwrite_input(input.schema(), &table_info.columns, state)
+                .await?;
+        }
+        if !mode.is_replace_matching()
+            && !has_column_expressions
+            && !Self::plan_has_default_column_value(&input)?
+            && constraints.is_empty()
+        {
+            return Ok(input);
+        }
+
         self.validate_replace_matching(
             mode,
             &input,
@@ -644,7 +645,7 @@ impl PlanResolver<'_> {
                 .await;
         }
         if is_full_overwrite {
-            self.validate_delta_writer_schema(input.schema(), &table_info, mode, merge_schema)?;
+            self.validate_delta_write_types(input.schema(), &table_info, merge_schema)?;
         }
         // Without schema evolution the projection casts to the stored struct type.
         // Resolve nested names first so case differences cannot turn values into NULL.
