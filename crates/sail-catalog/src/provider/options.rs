@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field};
@@ -13,6 +13,8 @@ use sail_common_datafusion::catalog::{
     TemporaryViewSource,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::error::{CatalogError, CatalogResult};
 
 /// Options for creating a database in a catalog.
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -35,6 +37,37 @@ pub enum AlterDatabaseOptions {
     SetProperties { properties: Vec<(String, String)> },
     UnsetProperties { keys: Vec<String>, if_exists: bool },
     SetLocation { location: String },
+}
+
+impl AlterDatabaseOptions {
+    pub fn validate(&self) -> CatalogResult<()> {
+        let check_location = |location: &str| {
+            if location.is_empty() {
+                return Err(CatalogError::InvalidArgument(
+                    "Database location cannot be empty".into(),
+                ));
+            }
+            Ok(())
+        };
+        match self {
+            Self::SetProperties { properties } => {
+                let mut seen = HashSet::new();
+                for (key, value) in properties {
+                    if !seen.insert(key) {
+                        return Err(CatalogError::InvalidArgument(format!(
+                            "Duplicate database property key: {key}"
+                        )));
+                    }
+                    if key.eq_ignore_ascii_case("location") {
+                        check_location(value)?;
+                    }
+                }
+            }
+            Self::SetLocation { location } => check_location(location)?,
+            Self::UnsetProperties { .. } => {}
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]

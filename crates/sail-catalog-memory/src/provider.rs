@@ -766,6 +766,8 @@ impl CatalogProvider for MemoryCatalogProvider {
         database: &Namespace,
         options: AlterDatabaseOptions,
     ) -> CatalogResult<()> {
+        options.validate()?;
+        let _location = self.location_gate.read().await;
         let _access = self.namespace_gate(database).write_owned().await;
         let mut db = self.databases.get_mut(database).ok_or_else(|| {
             CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
@@ -1757,6 +1759,31 @@ mod tests {
         drop(remote_res);
 
         let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alter_database_location_waits_for_purge() -> Result<(), Box<dyn std::error::Error>> {
+        let database = Namespace::try_from(vec!["default"])?;
+        let provider = MemoryCatalogProvider::new("mem".into(), database.clone(), None);
+        let purge = provider.location_gate.write().await;
+        let mut alter = provider.alter_database(
+            &database,
+            AlterDatabaseOptions::SetLocation {
+                location: "warehouse".into(),
+            },
+        );
+        tokio::select! {
+            biased;
+            result = &mut alter => panic!("location changed during purge: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        drop(purge);
+        alter.await?;
+        assert_eq!(
+            provider.get_database(&database).await?.location.as_deref(),
+            Some("warehouse")
+        );
         Ok(())
     }
 

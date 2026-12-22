@@ -282,7 +282,41 @@ impl CatalogManager {
         provider.get_view(&database, &view).await
     }
 
-    pub async fn rename_view(&self, view: &[String], destination: &[String]) -> CatalogResult<()> {
+    pub async fn rename_view(
+        &self,
+        view: &[String],
+        destination: &[String],
+        case_sensitive: bool,
+    ) -> CatalogResult<()> {
+        if let [name] = view {
+            let target = match destination {
+                [target] => Some(target.as_str()),
+                _ => None,
+            };
+            if self
+                .temporary_views
+                .try_rename_view(name, target, case_sensitive)?
+            {
+                return Ok(());
+            }
+        } else if let [namespace @ .., name] = view
+            && self.is_global_temp_namespace(namespace)?
+        {
+            let target = match destination {
+                [target] => Some(target.as_str()),
+                [namespace @ .., target] if self.is_global_temp_namespace(namespace)? => {
+                    Some(target.as_str())
+                }
+                _ => None,
+            };
+            if GLOBAL_TEMPORARY_VIEW_MANAGER.try_rename_view(name, target, case_sensitive)? {
+                return Ok(());
+            }
+            return Err(CatalogError::NotFound(
+                crate::error::CatalogObject::View,
+                name.clone(),
+            ));
+        }
         let (provider, source, target) = self.resolve_rename_view_target(view, destination)?;
         provider
             .rename_view(

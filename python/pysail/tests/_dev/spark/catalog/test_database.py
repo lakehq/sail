@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from pyspark.errors import AnalysisException
+from pyspark.errors import AnalysisException, PySparkException
 from pyspark.sql import Row
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
@@ -176,3 +176,13 @@ def test_use_without_keyword_after_a_catalog_reads_a_database_of_that_catalog(ca
 def test_use_without_a_name_is_a_parse_error(spark, sql):
     with pytest.raises(Exception, match=r"(?i)parse|syntax|expected"):
         spark.sql(sql).collect()
+
+
+@pytest.mark.parametrize("change", ["SET DBPROPERTIES ('k'='a', 'k'='b')", "SET LOCATION ''"])
+def test_alter_database_rejects_invalid_update_without_mutation(spark, databases, change):
+    databases("alter_invalid")
+    spark.sql("ALTER DATABASE alter_invalid SET DBPROPERTIES ('k'='original')")
+    before = spark.sql("DESCRIBE DATABASE EXTENDED alter_invalid").collect()
+    with pytest.raises(PySparkException):
+        spark.sql(f"ALTER DATABASE alter_invalid {change}").collect()
+    assert spark.sql("DESCRIBE DATABASE EXTENDED alter_invalid").collect() == before

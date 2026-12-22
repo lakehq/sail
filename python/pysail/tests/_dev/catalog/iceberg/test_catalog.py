@@ -530,6 +530,14 @@ def test_update_namespace_properties(
     fetched = iceberg_rest_catalog.get_database(namespace)
     assert fetched.location == "s3://bucket/custom_ns"
 
+    with pytest.raises(ValueError, match="Duplicate database property key: env"):
+        iceberg_rest_catalog.set_database_properties(namespace, [("env", "staging"), ("env", "prod")])
+    with pytest.raises(ValueError, match="location cannot be empty"):
+        iceberg_rest_catalog.set_database_location(namespace, "")
+    unchanged = iceberg_rest_catalog.get_database(namespace)
+    assert unchanged.location == fetched.location
+    assert _properties(unchanged) == _properties(fetched)
+
     iceberg_rest_catalog.unset_database_properties(namespace, ["env"])
     props = _properties(iceberg_rest_catalog.get_database(namespace))
     assert "env" not in props

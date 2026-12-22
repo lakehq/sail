@@ -2307,6 +2307,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         database: &Namespace,
         options: AlterDatabaseOptions,
     ) -> CatalogResult<()> {
+        options.validate()?;
         let catalog_config = self.resolved_catalog_config().await?;
         self.require_endpoint(
             catalog_config,

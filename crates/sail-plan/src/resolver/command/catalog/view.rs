@@ -184,6 +184,7 @@ impl PlanResolver<'_> {
                     view: view.into(),
                     destination: name.into(),
                     if_exists,
+                    case_sensitive: self.config.case_sensitive,
                 };
                 self.resolve_catalog_command(command)
             }

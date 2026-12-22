@@ -118,3 +118,41 @@ def test_dataframe_temp_view_rejects_invalid_names(spark, method, name):
 )
 def test_drop_missing_global_temp_view_returns_false(spark):
     assert not spark.catalog.dropGlobalTempView(f"missing_global_view_{uuid.uuid4().hex}")
+
+
+def test_rename_shadowing_temp_view_preserves_permanent_view(spark):
+    name = f"shadow_{uuid.uuid4().hex}"
+    renamed = f"{name}_renamed"
+    try:
+        spark.sql(f"CREATE VIEW default.{name} AS SELECT 1 AS value")
+        spark.sql(f"CREATE TEMP VIEW {name} AS SELECT 2 AS value")
+        with pytest.raises(PySparkException):
+            spark.sql(f"ALTER VIEW {name} RENAME TO default.{renamed}")
+        spark.sql(f"ALTER VIEW {name} RENAME TO {renamed}")
+        assert spark.table(renamed).collect() == [Row(value=2)]
+        assert spark.table(name).collect() == [Row(value=1)]
+        assert spark.table(f"default.{name}").collect() == [Row(value=1)]
+        assert not spark.catalog.tableExists(f"default.{renamed}")
+    finally:
+        for view in (name, renamed):
+            spark.catalog.dropTempView(view)
+            spark.sql(f"DROP VIEW IF EXISTS default.{view}")
+
+
+def test_rename_global_temp_view_preserves_scope_and_rejects_conflict(spark, observer):
+    name = f"global_{uuid.uuid4().hex}"
+    renamed = f"{name}_renamed"
+    try:
+        spark.sql("SELECT 1 AS value").createGlobalTempView(name)
+        spark.sql("SELECT 2 AS value").createGlobalTempView(renamed)
+        with pytest.raises(PySparkException):
+            spark.sql(f"ALTER VIEW global_temp.{name} RENAME TO {renamed}")
+        assert observer.table(f"global_temp.{renamed}").collect() == [Row(value=2)]
+        spark.catalog.dropGlobalTempView(renamed)
+        spark.sql(f"ALTER VIEW global_temp.{name} RENAME TO global_temp.{renamed}")
+        assert not observer.catalog.tableExists(f"global_temp.{name}")
+        assert observer.table(f"global_temp.{renamed}").collect() == [Row(value=1)]
+        assert not observer.catalog.tableExists(renamed)
+    finally:
+        for view in (name, renamed):
+            spark.catalog.dropGlobalTempView(view)

@@ -228,6 +228,7 @@ pub enum CatalogCommand {
         view: Vec<String>,
         destination: Vec<String>,
         if_exists: bool,
+        case_sensitive: bool,
     },
     CreateTemporaryView {
         view: String,
@@ -1598,8 +1599,12 @@ impl CatalogCommand {
                 view,
                 destination,
                 if_exists,
+                case_sensitive,
             } => {
-                match manager.rename_view(&view, &destination).await {
+                match manager
+                    .rename_view(&view, &destination, case_sensitive)
+                    .await
+                {
                     Ok(()) => {}
                     Err(CatalogError::NotFound(CatalogObject::View, _)) if if_exists => {}
                     Err(e) => return Err(e),
