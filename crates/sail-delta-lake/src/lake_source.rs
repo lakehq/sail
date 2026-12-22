@@ -678,15 +678,16 @@ impl LakeSource for DeltaLakeSource {
                 case_sensitive,
                 ..
             } => {
-                self.alter_table_column_type(
-                    ctx,
-                    path,
-                    lakehouse_table.as_ref(),
-                    column_path,
-                    data_type,
-                    case_sensitive,
-                )
-                .await
+                return self
+                    .alter_table_column_type(
+                        ctx,
+                        path,
+                        lakehouse_table.as_ref(),
+                        column_path,
+                        data_type,
+                        case_sensitive,
+                    )
+                    .await;
             }
             LakeSourceAlterTableOperation::AlterColumnDefault {
                 column_path,
@@ -2469,7 +2470,9 @@ impl DeltaLakeSource {
         column_path: Vec<String>,
         data_type: ArrowDataType,
         case_sensitive: bool,
-    ) -> Result<bool> {
+    ) -> Result<sail_common_datafusion::lakesource::LakeSourceAlterTableResult> {
+        use sail_common_datafusion::lakesource::LakeSourceAlterTableResult;
+
         let table = crate::ddl::open_table(ctx, path, lakehouse_table).await?;
 
         let snapshot = table
@@ -2500,7 +2503,12 @@ impl DeltaLakeSource {
         if type_changes.is_empty() {
             // A retry after a failed external catalog update must still sync the
             // leaf. Replacing a whole container would discard nested metadata.
-            return Ok(!is_primitive || snapshot.protocol().is_catalog_managed());
+            let catalog_updated = !is_primitive || snapshot.protocol().is_catalog_managed();
+            return Ok(LakeSourceAlterTableResult {
+                catalog_updated,
+                schema: (!catalog_updated).then(|| Arc::new(snapshot.schema().clone())),
+                ..Default::default()
+            });
         }
         if !snapshot.table_properties().enable_type_widening() {
             return plan_err!(
@@ -2533,12 +2541,15 @@ impl DeltaLakeSource {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
         let kmode = snapshot.effective_column_mapping_mode();
-        let (_final_kernel, updated_metadata) =
+        let (final_kernel, updated_metadata) =
             evolve_schema(&current_kernel, &candidate_kernel, current_metadata, kmode)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
         let actions = vec![CommitAction::Metadata(updated_metadata)];
-        crate::ddl::commit(
+        // Other registrations of the same location may have changed the
+        // schema since the catalog last cached it.
+        let schema = Arc::new(Schema::try_from(&final_kernel)?);
+        let catalog_updated = crate::ddl::commit(
             ctx,
             lakehouse_table,
             snapshot,
@@ -2549,7 +2560,12 @@ impl DeltaLakeSource {
                 position: None,
             },
         )
-        .await
+        .await?;
+        Ok(LakeSourceAlterTableResult {
+            catalog_updated,
+            schema: Some(schema),
+            ..Default::default()
+        })
     }
 
     async fn alter_table_column_default(
@@ -2710,8 +2726,10 @@ pub(crate) fn operation_column_json(
     schema: &StructType,
     column_path: &[String],
 ) -> crate::spec::DeltaResult<serde_json::Value> {
-    let field = resolve_operation_column_field(schema, column_path)?;
-    operation_column_json_for_field(&field, column_path)
+    // Delta history records the stored spelling of every path component.
+    let mut resolved = Vec::with_capacity(column_path.len());
+    let field = resolve_operation_column_field(schema, column_path, column_path, &mut resolved)?;
+    operation_column_json_for_field(&field, &resolved)
 }
 
 pub(crate) fn ensure_not_catalog_managed_delta(
@@ -2726,98 +2744,61 @@ pub(crate) fn ensure_not_catalog_managed_delta(
 
 fn resolve_operation_column_field(
     schema: &StructType,
-    column_path: &[String],
+    path: &[String],
+    full_path: &[String],
+    resolved: &mut Vec<String>,
 ) -> crate::spec::DeltaResult<StructField> {
-    let Some((name, nested_path)) = column_path.split_first() else {
+    let Some((name, mut rest)) = path.split_first() else {
         return Err(DeltaTableError::schema(
             "ALTER COLUMN TYPE requires a column name",
         ));
     };
     let field = schema
-        .field(name)
+        .field(name.as_str())
         .or_else(|| {
             schema
                 .fields()
                 .find(|field| spark_case_insensitive_name_eq(field.name(), name))
         })
-        .ok_or_else(|| DeltaTableError::missing_column(column_path.join(".")))?;
-    if nested_path.is_empty() {
-        Ok(field.clone())
-    } else {
-        resolve_operation_nested_field(field.data_type(), nested_path, column_path)
-    }
-}
-
-fn resolve_operation_nested_field(
-    data_type: &DeltaDataType,
-    path: &[String],
-    full_path: &[String],
-) -> crate::spec::DeltaResult<StructField> {
-    let Some((name, nested_path)) = path.split_first() else {
-        return Err(DeltaTableError::schema(
-            "ALTER COLUMN TYPE requires a column name",
-        ));
-    };
-
-    match data_type {
-        DeltaDataType::Struct(struct_type) => {
-            let field = struct_type
-                .field(name)
-                .or_else(|| {
-                    struct_type
-                        .fields()
-                        .find(|field| spark_case_insensitive_name_eq(field.name(), name))
-                })
-                .ok_or_else(|| DeltaTableError::missing_column(full_path.join(".")))?;
-            if nested_path.is_empty() {
-                Ok(field.clone())
-            } else {
-                resolve_operation_nested_field(field.data_type(), nested_path, full_path)
+        .ok_or_else(|| DeltaTableError::missing_column(full_path.join(".")))?;
+    resolved.push(field.name().clone());
+    let mut data_type = field.data_type();
+    while let Some((segment, tail)) = rest.split_first() {
+        let (child, nullable) = match data_type {
+            DeltaDataType::Struct(struct_type) => {
+                return resolve_operation_column_field(struct_type, rest, full_path, resolved);
             }
+            DeltaDataType::Array(array) if segment == "element" => {
+                (array.element_type(), array.contains_null())
+            }
+            DeltaDataType::Map(map) if segment == "key" => (map.key_type(), false),
+            DeltaDataType::Map(map) if segment == "value" => {
+                (map.value_type(), map.value_contains_null())
+            }
+            DeltaDataType::Array(_) => {
+                return Err(DeltaTableError::schema(format!(
+                    "expected 'element' for array column path, found '{segment}'"
+                )));
+            }
+            DeltaDataType::Map(_) => {
+                return Err(DeltaTableError::schema(format!(
+                    "expected 'key' or 'value' for map column path, found '{segment}'"
+                )));
+            }
+            other => {
+                return Err(DeltaTableError::schema(format!(
+                    "cannot resolve ALTER COLUMN TYPE path segment '{segment}' through {other}"
+                )));
+            }
+        };
+        resolved.push(segment.clone());
+        if tail.is_empty() {
+            return Ok(StructField::new(segment.clone(), child.clone(), nullable));
         }
-        DeltaDataType::Array(array) if name.eq_ignore_ascii_case("element") => {
-            synthetic_operation_field(
-                "element",
-                array.element_type(),
-                array.contains_null(),
-                nested_path,
-                full_path,
-            )
-        }
-        DeltaDataType::Map(map) if name.eq_ignore_ascii_case("key") => {
-            synthetic_operation_field("key", map.key_type(), false, nested_path, full_path)
-        }
-        DeltaDataType::Map(map) if name.eq_ignore_ascii_case("value") => synthetic_operation_field(
-            "value",
-            map.value_type(),
-            map.value_contains_null(),
-            nested_path,
-            full_path,
-        ),
-        DeltaDataType::Array(_) => Err(DeltaTableError::schema(format!(
-            "expected 'element' for array column path, found '{name}'"
-        ))),
-        DeltaDataType::Map(_) => Err(DeltaTableError::schema(format!(
-            "expected 'key' or 'value' for map column path, found '{name}'"
-        ))),
-        other => Err(DeltaTableError::schema(format!(
-            "cannot resolve ALTER COLUMN TYPE path segment '{name}' through {other}"
-        ))),
+        data_type = child;
+        rest = tail;
     }
-}
-
-fn synthetic_operation_field(
-    name: &str,
-    data_type: &DeltaDataType,
-    nullable: bool,
-    nested_path: &[String],
-    full_path: &[String],
-) -> crate::spec::DeltaResult<StructField> {
-    if nested_path.is_empty() {
-        Ok(StructField::new(name, data_type.clone(), nullable))
-    } else {
-        resolve_operation_nested_field(data_type, nested_path, full_path)
-    }
+    Ok(field.clone())
 }
 
 /// Merge an existing protocol with a desired one. The result preserves every feature and

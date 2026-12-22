@@ -475,3 +475,63 @@ def test_nested_type_change_rejects_ambiguous_fields_and_invalid_selectors(spark
     finally:
         spark.conf.set(key, previous)
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_delta_nested_type_change_history_uses_stored_names(spark, tmp_path):
+    from pysail.testing._dev.spark.steps.delta import _latest_commit_info
+
+    table = "delta_nested_type_history"
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.conf.set(key, "false")
+        spark.sql(
+            f"CREATE TABLE {table} (Payload ARRAY<MAP<INT, STRUCT<Count: INT>>>) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true', 'delta.columnMapping.mode'='name')"
+        )
+        for path, stored_name, nullable in [
+            ("payload.element.value.count", "Payload.element.value.Count", True),
+            ("payload.element.key", "Payload.element.key", False),
+        ]:
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN {path} TYPE BIGINT")
+            info = _latest_commit_info(tmp_path)
+            assert info["operation"] == "CHANGE COLUMN"
+            column = json.loads(info["operationParameters"]["column"])
+            assert (column["name"], column["type"], column["nullable"]) == (stored_name, "long", nullable)
+    finally:
+        spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("fields", "change", "column", "expected"),
+    [
+        ("v: INT", "ADD COLUMNS (s.i INT)", "s.I", "struct<v:int,i:bigint>"),
+        ("i: INT, `\u0131`: INT", "DROP COLUMN s.`\u0131`", "s.i", "struct<i:bigint>"),
+    ],
+)
+def test_delta_nested_type_change_refreshes_stale_registration(spark, tmp_path, fields, change, column, expected):
+    table = "delta_stale_type"
+    alias = "delta_other_registration"
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.conf.set(key, "true")
+        spark.sql(
+            f"CREATE TABLE {table} (s STRUCT<{fields}>) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true', 'delta.columnMapping.mode'='name')"
+        )
+        spark.sql(f"CREATE TABLE {alias} USING delta LOCATION '{location}'")
+        spark.sql(f"ALTER TABLE {alias} {change}")
+        spark.conf.set(key, "false")
+        for _ in range(2):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN {column} TYPE BIGINT")
+            assert spark.table(table).schema["s"].dataType.simpleString() == expected
+            assert spark.sql(f"DESCRIBE TABLE {table}").first().data_type == expected
+            assert len(list((tmp_path / "_delta_log").glob("*.json"))) == 3
+    finally:
+        spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {alias}")
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
