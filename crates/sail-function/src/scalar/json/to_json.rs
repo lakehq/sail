@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::fmt::Display;
 use std::sync::Arc;
 
 use base64::Engine;
@@ -272,39 +272,9 @@ enum JsonValue {
     RawNumber(Box<RawValue>),
     String(String),
     Array(Vec<JsonValue>),
-    Object(JsonObject),
-}
-
-#[derive(Default)]
-struct JsonObject {
-    entries: Vec<(String, JsonValue)>,
-    indices: HashMap<String, usize>,
-}
-
-impl JsonObject {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn insert(&mut self, key: String, value: JsonValue) {
-        if let Some(&idx) = self.indices.get(&key) {
-            self.entries[idx].1 = value;
-        } else {
-            let idx = self.entries.len();
-            self.indices.insert(key.clone(), idx);
-            self.entries.push((key, value));
-        }
-    }
-}
-
-impl Serialize for JsonObject {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.entries.len()))?;
-        for (k, v) in &self.entries {
-            map.serialize_entry(k, v)?;
-        }
-        map.end()
-    }
+    /// Entries in the order they are written. Spark writes every struct field and every map
+    /// entry, so a name that repeats is written more than once.
+    Object(Vec<(String, JsonValue)>),
 }
 
 impl Serialize for JsonValue {
@@ -316,7 +286,13 @@ impl Serialize for JsonValue {
             JsonValue::RawNumber(raw) => raw.serialize(serializer),
             JsonValue::String(s) => serializer.serialize_str(s),
             JsonValue::Array(arr) => arr.serialize(serializer),
-            JsonValue::Object(obj) => obj.serialize(serializer),
+            JsonValue::Object(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (key, value) in entries {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
         }
     }
 }
@@ -408,6 +384,11 @@ fn array_value_to_json(
         }
         DataType::Decimal128(_, scale) => {
             let arr = array.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>();
+            let value = arr.value(index);
+            decimal_to_json_number(value, *scale)
+        }
+        DataType::Decimal256(_, scale) => {
+            let arr = array.as_primitive::<datafusion::arrow::datatypes::Decimal256Type>();
             let value = arr.value(index);
             decimal_to_json_number(value, *scale)
         }
@@ -534,7 +515,7 @@ fn struct_to_json(
         None
     };
 
-    let mut map = JsonObject::new();
+    let mut entries = Vec::with_capacity(fields.len());
     for position in 0..fields.len() {
         let field_index = sorted_indices
             .as_ref()
@@ -545,11 +526,11 @@ fn struct_to_json(
         let is_null = column.data_type() == &DataType::Null || column.is_null(row_index);
         if !is_null || !options.ignore_null_fields {
             let value = array_value_to_json(column, row_index, options)?;
-            map.insert(field.name().clone(), value);
+            entries.push((field.name().clone(), value));
         }
     }
 
-    Ok(JsonValue::Object(map))
+    Ok(JsonValue::Object(entries))
 }
 
 fn list_to_json(
@@ -582,23 +563,19 @@ fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> R
     let keys = struct_array.column(0);
     let values = struct_array.column(1);
 
-    let mut map = JsonObject::new();
+    let mut entries = (0..keys.len())
+        .map(|index| {
+            Ok((
+                map_key_to_string(keys, index, options)?,
+                array_value_to_json(values, index, options)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     if options.sort_keys {
-        let mut entries = (0..keys.len())
-            .map(|index| Ok((map_key_to_string(keys, index, options)?, index)))
-            .collect::<Result<Vec<_>>>()?;
         entries.sort_by(|(left, _), (right, _)| compare_spark_json_keys(left, right));
-        for (key, index) in entries {
-            insert_json_map_value(&mut map, key, values, index, options)?;
-        }
-    } else {
-        for index in 0..keys.len() {
-            let key = map_key_to_string(keys, index, options)?;
-            insert_json_map_value(&mut map, key, values, index, options)?;
-        }
     }
 
-    Ok(JsonValue::Object(map))
+    Ok(JsonValue::Object(entries))
 }
 
 fn map_key_to_string(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<String> {
@@ -609,18 +586,6 @@ fn map_key_to_string(array: &ArrayRef, index: usize, options: &ToJsonOptions) ->
         value => serde_json::to_string(&value)
             .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error))),
     }
-}
-
-fn insert_json_map_value(
-    map: &mut JsonObject,
-    key: String,
-    values: &ArrayRef,
-    index: usize,
-    options: &ToJsonOptions,
-) -> Result<()> {
-    let value = array_value_to_json(values, index, options)?;
-    map.insert(key, value);
-    Ok(())
 }
 
 // Spark orders JSON keys with Java String ordering, which compares UTF-16 code units.
@@ -692,10 +657,13 @@ fn format_date(days: i32, format: &DateTimeFormat) -> String {
 /// Formats a DECIMAL value using Java `BigDecimal.toString()` rules (matching Spark's
 /// `JacksonGenerator`): plain fixed-point notation when `scale >= 0` and the adjusted
 /// exponent `(digits.len() - 1) - scale >= -6`; scientific notation (`E`) otherwise
-/// (including negative scales, which always use `E+`).
-fn format_decimal(value: i128, scale: i8) -> String {
-    let sign = if value < 0 { "-" } else { "" };
-    let digits = value.unsigned_abs().to_string();
+/// (including negative scales, which always use `E+`). `value` is the unscaled integer.
+fn format_decimal(value: impl Display, scale: i8) -> String {
+    let unscaled = value.to_string();
+    let (sign, digits) = match unscaled.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", unscaled.as_str()),
+    };
     let adjusted = (digits.len() as i64 - 1) - i64::from(scale);
 
     if scale >= 0 && adjusted >= -6 {
@@ -723,7 +691,7 @@ fn format_decimal(value: i128, scale: i8) -> String {
     }
 }
 
-fn decimal_to_json_number(value: i128, scale: i8) -> Result<JsonValue> {
+fn decimal_to_json_number(value: impl Display, scale: i8) -> Result<JsonValue> {
     let decimal_str = format_decimal(value, scale);
     let raw = RawValue::from_string(decimal_str)
         .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
@@ -785,7 +753,7 @@ fn find_key_value(options: &MapArray, search_key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
-    use datafusion::arrow::datatypes::Fields;
+    use datafusion::arrow::datatypes::{Fields, i256};
     use sail_common::spec::SAIL_MAP_FIELD_NAME;
 
     use super::*;
@@ -928,7 +896,7 @@ mod tests {
         assert_eq!(format_decimal(5, 2), "0.05");
         assert_eq!(format_decimal(0, 2), "0.00");
         assert_eq!(format_decimal(100, 2), "1.00");
-        assert_eq!(format_decimal(12_500_000_000, 9), "12.500000000");
+        assert_eq!(format_decimal(12_500_000_000_i128, 9), "12.500000000");
         assert_eq!(
             format_decimal(12_345_678_901_234_567_890_123_456_789_i128, 9),
             "12345678901234567890.123456789"
@@ -961,6 +929,15 @@ mod tests {
             format_decimal(i128::MIN, 38),
             "-1.70141183460469231731687303715884105728"
         );
+        assert_eq!(
+            format_decimal(i256::MAX, 2),
+            "578960446186580977117854925043439539266349923328202820197287920039565648199.67"
+        );
+        assert_eq!(
+            format_decimal(i256::MIN, 2),
+            "-578960446186580977117854925043439539266349923328202820197287920039565648199.68"
+        );
+        assert_eq!(format_decimal(i256::from_i128(-123), 40), "-1.23E-38");
     }
 
     #[test]
