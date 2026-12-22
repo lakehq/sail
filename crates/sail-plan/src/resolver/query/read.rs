@@ -472,6 +472,12 @@ impl PlanResolver<'_> {
                 .await?
             }
             TableKind::TemporaryView { plan, .. } | TableKind::GlobalTemporaryView { plan, .. } => {
+                if let Some(view) = &state.config().persistent_view {
+                    return Err(PlanError::analysis(format!(
+                        "Cannot create view {view} that references temporary view: [{}]",
+                        reference.join(".")
+                    )));
+                }
                 if temporal.is_some() {
                     return Err(PlanError::unsupported(
                         "SQL time travel is not supported for temporary views",

@@ -329,6 +329,34 @@ def test_view_dependencies_use_creation_namespace_after_rename(remote: str, iceb
             assert spark.sql(query).first().value == 11
 
 
+def test_create_view_rejects_temporary_dependencies_before_publication(remote: str, iceberg_rest_endpoint: str) -> None:
+    ns = NAMESPACE
+    original = f"sail.{ns}.persistent"
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.sql(f"USE sail.{ns}")
+        spark.sql(f"CREATE VIEW sail.{ns}.shadowed AS SELECT 11 AS x")
+        spark.sql(f"CREATE VIEW {original} AS SELECT 22 AS x")
+        before = _load_view_result(iceberg_rest_endpoint, ns, "persistent")
+        spark.sql("CREATE TEMP VIEW shadowed AS SELECT 33 AS x")
+        spark.sql("CREATE GLOBAL TEMP VIEW ddl_global AS SELECT 44 AS x")
+        try:
+            for dependency in ("shadowed", "global_temp.ddl_global"):
+                query = f"SELECT x FROM {dependency}"  # noqa: S608
+                with pytest.raises(Exception, match="references temporary view"):
+                    spark.sql(f"CREATE VIEW sail.{ns}.invalid AS {query}").collect()
+                with pytest.raises(Exception, match="references temporary view"):
+                    spark.sql(f"CREATE OR REPLACE VIEW {original} AS {query}").collect()
+
+            assert _load_view_result(iceberg_rest_endpoint, ns, "persistent") == before
+            assert spark.sql(f"SELECT x FROM {original}").first().x == 22  # noqa: S608
+            # A CTE of the same name resolves locally and is safe to persist.
+            spark.sql(f"CREATE VIEW sail.{ns}.invalid AS WITH shadowed AS (SELECT 55 AS x) SELECT x FROM shadowed")  # noqa: S608
+            assert spark.sql("SELECT x FROM invalid").first().x == 55
+        finally:
+            spark.sql("DROP VIEW IF EXISTS global_temp.ddl_global")
+
+
 def test_rename_view_same_and_cross_namespace_end_to_end(
     spark: SparkSession,
     iceberg_rest_endpoint: str,
