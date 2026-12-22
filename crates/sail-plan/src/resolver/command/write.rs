@@ -1410,6 +1410,19 @@ impl PlanResolver<'_> {
                         sink_info.options.push(OptionLayer::OptionList {
                             items: vec![("path".to_string(), replacement.location.clone())],
                         });
+                        if !is_table_replace {
+                            // A V1 overwrite can register an existing Delta log under a new
+                            // name. Its column expressions and constraints still govern the data.
+                            input = self
+                                .rewrite_data_source_delta_table_features(
+                                    input,
+                                    &write_format,
+                                    &mut mode,
+                                    &mut sink_info,
+                                    state,
+                                )
+                                .await?;
+                        }
                         table_replacement = Some(replacement);
                     } else if !in_place_delta_replace {
                         if uses_delta_in_place_replace

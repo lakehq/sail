@@ -693,3 +693,43 @@ def test_memory_delta_replace_query_columns_are_nullable(spark: SparkSession, tm
         assert rows[2].nested is None
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("schema", "query", "overwrite_schema", "error"),
+    [
+        ("k INT", "-1 AS k", False, "DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"),
+        ("k INT", "-1 AS k", True, "DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"),
+        ("k INT, z INT GENERATED ALWAYS AS (k + 1)", "7 AS k, 9 AS z", False, "DELTA_GENERATED_COLUMNS_VALUE_MISMATCH"),
+        (
+            "k BIGINT GENERATED ALWAYS AS IDENTITY, z INT",
+            "CAST(5 AS BIGINT) AS k, 3 AS z",
+            False,
+            "GENERATED ALWAYS AS IDENTITY",
+        ),
+    ],
+)
+def test_memory_delta_overwrite_unregistered_table_constraints(
+    spark: SparkSession, tmp_path: Path, *, schema: str, query: str, overwrite_schema: bool, error: str
+) -> None:
+    table = "default.delta_overwrite_constrained"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    properties = "TBLPROPERTIES ('delta.constraints.positive' = 'k > 0')" if schema == "k INT" else ""
+    try:
+        spark.sql(f"CREATE TABLE {table} ({schema}) USING delta LOCATION '{location}' {properties}")
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        original = spark.table(table).collect()
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+
+        writer = spark.sql(f"SELECT {query}").write.format("delta").mode("overwrite").option("path", str(table_dir))
+        if overwrite_schema:
+            writer = writer.option("overwriteSchema", "true")
+        with pytest.raises(PySparkException, match=error):
+            writer.saveAsTable(table)
+        assert not spark.catalog.tableExists(table)
+        assert _delta_log_commits(table_dir) == commits
+        assert spark.read.format("delta").load(str(table_dir)).collect() == original
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
