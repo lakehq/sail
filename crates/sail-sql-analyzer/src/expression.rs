@@ -84,10 +84,10 @@ impl TryFrom<Vec<WindowModifier>> for WindowModifiers {
         Ok(output)
     }
 }
-fn negated(expr: spec::Expr) -> spec::Expr {
+fn function_call(name: &str, arguments: Vec<spec::Expr>) -> spec::Expr {
     spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-        function_name: spec::ObjectName::bare("not"),
-        arguments: vec![expr],
+        function_name: spec::ObjectName::bare(name),
+        arguments,
         named_arguments: vec![],
         is_distinct: false,
         is_user_defined_function: false,
@@ -96,6 +96,10 @@ fn negated(expr: spec::Expr) -> spec::Expr {
         filter: None,
         order_by: None,
     })
+}
+
+fn negated(expr: spec::Expr) -> spec::Expr {
+    function_call("not", vec![expr])
 }
 
 #[expect(clippy::type_complexity)]
@@ -411,56 +415,10 @@ pub fn from_ast_expression(expr: Expr) -> SqlResult<spec::Expr> {
             })
         }
         Expr::Like(expr, not, _, quantifier, pattern, escape) => {
-            let expr = from_ast_expression(*expr)?;
-            let pattern = from_ast_quantified_pattern(quantifier, *pattern)?;
-            let mut arguments = vec![expr, pattern];
-            if let Some(escape) = from_ast_pattern_escape_string(escape)? {
-                arguments.push(spec::Expr::Literal(spec::Literal::Utf8 {
-                    value: Some(escape.to_string()),
-                }))
-            };
-            let expr = spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-                function_name: spec::ObjectName::bare("like"),
-                arguments,
-                named_arguments: vec![],
-                is_distinct: false,
-                is_user_defined_function: false,
-                is_internal: None,
-                ignore_nulls: None,
-                filter: None,
-                order_by: None,
-            });
-            if not.is_some() {
-                Ok(negated(expr))
-            } else {
-                Ok(expr)
-            }
+            from_ast_pattern_match("like", *expr, not.is_some(), quantifier, *pattern, escape)
         }
         Expr::ILike(expr, not, _, quantifier, pattern, escape) => {
-            let expr = from_ast_expression(*expr)?;
-            let pattern = from_ast_quantified_pattern(quantifier, *pattern)?;
-            let mut arguments = vec![expr, pattern];
-            if let Some(escape) = from_ast_pattern_escape_string(escape)? {
-                arguments.push(spec::Expr::Literal(spec::Literal::Utf8 {
-                    value: Some(escape.to_string()),
-                }));
-            };
-            let expr = spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-                function_name: spec::ObjectName::bare("ilike"),
-                arguments,
-                named_arguments: vec![],
-                is_distinct: false,
-                is_user_defined_function: false,
-                is_internal: None,
-                ignore_nulls: None,
-                filter: None,
-                order_by: None,
-            });
-            if not.is_some() {
-                Ok(negated(expr))
-            } else {
-                Ok(expr)
-            }
+            from_ast_pattern_match("ilike", *expr, not.is_some(), quantifier, *pattern, escape)
         }
         Expr::RLike(expr, not, _, pattern) => {
             let expr = from_ast_expression(*expr)?;
@@ -1151,41 +1109,60 @@ pub(crate) fn from_ast_identifier_list(identifiers: IdentList) -> SqlResult<Vec<
     Ok(names.into_items().map(|x| x.value.into()).collect())
 }
 
-fn from_ast_quantified_pattern(
+/// Resolves `LIKE` and `ILIKE`, with or without a quantifier.
+/// Like Spark, a quantified pattern becomes one match per pattern, joined with `AND` for `ALL`
+/// and with `OR` for `ANY` and `SOME`. `NOT` applies to each match and not to the result.
+fn from_ast_pattern_match(
+    function: &str,
+    expr: Expr,
+    not: bool,
     quantifier: Option<PatternQuantifier>,
     pattern: Expr,
+    escape: Option<PatternEscape>,
 ) -> SqlResult<spec::Expr> {
-    let Some(quantifier) = quantifier else {
-        return from_ast_expression(pattern);
+    let expr = from_ast_expression(expr)?;
+    let escape = from_ast_pattern_escape_string(escape)?;
+    let (operator, patterns) = match quantifier {
+        None => ("and", vec![from_ast_expression(pattern)?]),
+        Some(_) if escape.is_some() => {
+            return Err(SqlError::invalid("ESCAPE with a quantified pattern"));
+        }
+        Some(PatternQuantifier::All(_)) => ("and", from_ast_quantified_patterns(pattern)?),
+        Some(PatternQuantifier::Any(_) | PatternQuantifier::Some(_)) => {
+            ("or", from_ast_quantified_patterns(pattern)?)
+        }
     };
-    let quantifier = match quantifier {
-        PatternQuantifier::All(_) => "all",
-        PatternQuantifier::Any(_) => "any",
-        PatternQuantifier::Some(_) => "some",
-    };
-    let Expr::Atom(AtomExpr::Tuple(_, arguments, _)) = pattern else {
-        return Err(SqlError::invalid("quantified pattern expression"));
-    };
-    let arguments = arguments
-        .into_items()
-        .map(|x| {
-            let NamedExpr { expr, alias: None } = x else {
-                return Err(SqlError::invalid("pattern expression with alias"));
-            };
-            from_ast_expression(expr)
+    patterns
+        .into_iter()
+        .map(|pattern| {
+            let mut arguments = vec![expr.clone(), pattern];
+            if let Some(escape) = escape {
+                arguments.push(spec::Expr::Literal(spec::Literal::Utf8 {
+                    value: Some(escape.to_string()),
+                }));
+            }
+            let matched = function_call(function, arguments);
+            if not { negated(matched) } else { matched }
         })
-        .collect::<SqlResult<Vec<_>>>()?;
-    Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-        function_name: spec::ObjectName::bare(quantifier),
-        arguments,
-        named_arguments: vec![],
-        is_distinct: false,
-        is_user_defined_function: false,
-        is_internal: None,
-        ignore_nulls: None,
-        filter: None,
-        order_by: None,
-    }))
+        .reduce(|left, right| function_call(operator, vec![left, right]))
+        .ok_or_else(|| SqlError::invalid("empty quantified pattern"))
+}
+
+fn from_ast_quantified_patterns(pattern: Expr) -> SqlResult<Vec<spec::Expr>> {
+    match pattern {
+        // A single pattern in parentheses is not parsed as a tuple.
+        Expr::Atom(AtomExpr::Nested(_, pattern, _)) => Ok(vec![from_ast_expression(*pattern)?]),
+        Expr::Atom(AtomExpr::Tuple(_, patterns, _)) => patterns
+            .into_items()
+            .map(|x| {
+                let NamedExpr { expr, alias: None } = x else {
+                    return Err(SqlError::invalid("pattern expression with alias"));
+                };
+                from_ast_expression(expr)
+            })
+            .collect(),
+        _ => Err(SqlError::invalid("quantified pattern expression")),
+    }
 }
 
 fn from_ast_pattern_escape_string(escape: Option<PatternEscape>) -> SqlResult<Option<char>> {
