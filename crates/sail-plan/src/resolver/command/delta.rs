@@ -626,7 +626,9 @@ impl PlanResolver<'_> {
                 )
                 .await;
         }
-        let table_info = if merge_schema && mode.is_replace_matching() {
+        // Full V1 overwrites can also evolve the schema while evaluating existing
+        // generated, identity and default columns. Keep new input fields in the projection.
+        let table_info = if merge_schema && (mode.is_replace_matching() || is_full_overwrite) {
             self.extend_replace_matching_schema(
                 &table_info,
                 input.schema(),

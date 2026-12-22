@@ -795,3 +795,44 @@ def test_memory_delta_overwrite_unregistered_partition_mode(
     finally:
         spark.conf.set(setting, previous)
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("feature", "definition", "provided", "expected"),
+    [
+        ("generated", "p INT GENERATED ALWAYS AS (k + 1)", "", 10),
+        ("generated", "p INT GENERATED ALWAYS AS (k + 1)", ", 10 AS p", 10),
+        ("identity", "p BIGINT GENERATED ALWAYS AS IDENTITY", "", 3),
+        ("default", "p INT DEFAULT 7", "", 7),
+    ],
+)
+def test_memory_delta_overwrite_unregistered_merge_schema(
+    spark: SparkSession, tmp_path: Path, feature: str, definition: str, provided: str, expected: int
+) -> None:
+    table = "default.delta_merge_features"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    properties = "TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')" if feature == "default" else ""
+    try:
+        spark.sql(f"CREATE TABLE {table} (k INT, {definition}) USING delta LOCATION '{location}' {properties}")
+        spark.sql(f"INSERT INTO {table} (k) VALUES (1), (2)")
+        spark.sql(f"DROP TABLE {table}")
+        (
+            spark.sql(f"SELECT 9 AS k{provided}, 5 AS extra")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("mergeSchema", "true")
+            .saveAsTable(table)
+        )
+        fields = json.loads(_latest_metadata(table_dir)["schemaString"])["fields"]
+        assert [field["name"] for field in fields] == ["k", "p", "extra"]
+        assert fields[2]["nullable"] is True
+        spark.sql(f"INSERT INTO {table} (k) VALUES (11)")
+        next_value = {"generated": 12, "identity": 4, "default": 7}[feature]
+        assert [(row.k, row.p, row.extra) for row in spark.table(table).orderBy("k").collect()] == [
+            (9, expected, 5),
+            (11, next_value, None),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
