@@ -8,9 +8,8 @@
 //! data/catalog loss on partial failures or lost replies:
 //! - Both `CreateTable` and `DeleteTable` run with SDK retries disabled so indeterminate
 //!   failures enter explicit readback verification.
-//! - On an indeterminate `CreateTable` failure, readback verifies whether the destination
-//!   was created with matching table identity and rolls it back when safe so the source
-//!   remains intact and retryable.
+//! - A matching destination cannot identify which caller created it, so an indeterminate
+//!   `CreateTable` never triggers deletion of either name.
 //! - Before deleting either registration, verify both sides. Glue does not support
 //!   conditional deletion, so writers must still coordinate with renames.
 
@@ -247,21 +246,9 @@ impl GlueRename<'_> {
                 return Err(definitive);
             }
 
-            let source = self.read_table(self.source_db, source_name).await?;
-            if !source
-                .as_ref()
-                .is_some_and(|current| is_same_live_glue_source_table(self.source, current))
-            {
-                return Err(self.unknown(DisplayErrorContext(&err)));
-            }
-            return self
-                .rollback(CatalogError::External(format!(
-                    "Failed to create destination Glue table '{}.{}' (rolled back): {}",
-                    self.dest_db,
-                    self.destination.name(),
-                    DisplayErrorContext(&err)
-                )))
-                .await;
+            // Another caller can have created an identical destination and already
+            // be deleting the source. Only a successful create establishes ownership.
+            return Err(self.unknown(DisplayErrorContext(&err)));
         }
 
         // DeleteTable has no version precondition. Check both registrations as close as
@@ -1047,7 +1034,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rename_indeterminate_create_after_server_created_dest_rolls_back_and_allows_retry() {
+    async fn rename_indeterminate_create_preserves_both_registrations() {
         let state = Arc::new(Mutex::new(MockGlueState::new()));
         {
             let mut guard = state.lock().unwrap();
@@ -1068,21 +1055,81 @@ mod tests {
             .rename_table(&db1, "src", &db1, "dst")
             .await
             .unwrap_err();
-        assert!(matches!(err, CatalogError::External(_)), "{err:?}");
+        assert!(
+            matches!(err, CatalogError::CommitStateUnknown(_)),
+            "{err:?}"
+        );
+        let guard = state.lock().unwrap();
+        assert!(guard.tables.contains_key(&("db1".into(), "src".into())));
+        assert!(guard.tables.contains_key(&("db1".into(), "dst".into())));
+        assert!(
+            !guard
+                .calls
+                .iter()
+                .any(|(action, _)| action == "DeleteTable")
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_out_create_must_not_undo_an_overlapping_rename() {
+        let gate = |action| {
+            Arc::new(ActionGate {
+                action,
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+                completed: Arc::new(tokio::sync::Notify::new()),
+            })
+        };
+        let first_create = gate("CreateTable");
+        let second_delete = gate("DeleteTable");
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
         {
-            let guard = state.lock().unwrap();
-            assert!(guard.tables.contains_key(&("db1".into(), "src".into())));
-            assert!(!guard.tables.contains_key(&("db1".into(), "dst".into())));
+            let mut guard = state.lock().unwrap();
+            guard.insert_delta_table("db1", "src", "s3://warehouse/db1/src");
+            guard.gate = Some(first_create.clone());
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db = Namespace::try_from(vec!["db1"]).unwrap();
+        let first = provider.rename_table(&db, "src", &db, "dst");
+        tokio::pin!(first);
+        tokio::select! {
+            result = &mut first => panic!("expected create to be pending, got {result:?}"),
+            _ = first_create.entered.notified() => {}
         }
 
-        // Clean retry succeeds idempotently.
-        provider
-            .rename_table(&db1, "src", &db1, "dst")
-            .await
-            .unwrap();
+        // The second caller creates the matching destination and starts deleting src.
+        state.lock().unwrap().gate = Some(second_delete.clone());
+        let second = provider.rename_table(&db, "src", &db, "dst");
+        tokio::pin!(second);
+        tokio::select! {
+            result = &mut second => panic!("expected delete to be pending, got {result:?}"),
+            _ = second_delete.entered.notified() => {}
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            guard.gate = None;
+            guard.faults.push_back(Fault {
+                action: "CreateTable",
+                status: 504,
+                body: json!({"__type": "RequestTimeout", "Message": "gateway timeout"}).to_string(),
+                apply_mutation_before_fault: false,
+                post_mutation_insert: None,
+            });
+        }
+        first_create.release.notify_one();
+        let result = first.await;
+        second_delete.release.notify_one();
+        second.await.unwrap();
+        assert!(
+            matches!(result, Err(CatalogError::CommitStateUnknown(_))),
+            "{result:?}"
+        );
         let guard = state.lock().unwrap();
         assert!(!guard.tables.contains_key(&("db1".into(), "src".into())));
-        assert!(guard.tables.contains_key(&("db1".into(), "dst".into())));
+        assert_eq!(
+            guard.tables[&("db1".into(), "dst".into())]["StorageDescriptor"]["Location"],
+            "s3://warehouse/db1/src"
+        );
     }
 
     #[tokio::test]
