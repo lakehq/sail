@@ -201,8 +201,9 @@ impl GlueRename<'_> {
     }
 
     // Glue can fold table names to lower case. Compare the full copied descriptor, including
-    // columns and parameters, without service-generated fields such as timestamps and version.
-    async fn verify_destination(&self) -> CatalogResult<()> {
+    // columns and parameters. After the first readback, also check the service-generated
+    // revision so a recreation with identical input is not mistaken for our destination.
+    async fn verify_destination(&self, previous: Option<&Table>) -> CatalogResult<Table> {
         let Some(dest) = self
             .read_table(self.dest_db, self.destination.name())
             .await?
@@ -213,10 +214,14 @@ impl GlueRename<'_> {
         if actual.name.eq_ignore_ascii_case(self.destination.name()) {
             actual.name.clone_from(&self.destination.name);
         }
-        if actual != self.destination {
+        if actual != self.destination
+            || previous.is_some_and(|prior| {
+                prior.create_time() != dest.create_time() || prior.version_id() != dest.version_id()
+            })
+        {
             return Err(self.unknown("destination has changed"));
         }
-        Ok(())
+        Ok(dest)
     }
 
     async fn execute(&self) -> CatalogResult<()> {
@@ -253,7 +258,7 @@ impl GlueRename<'_> {
 
         // DeleteTable has no version precondition. Check both registrations as close as
         // possible to deletion to avoid discarding a concurrent commit or replacement.
-        self.verify_destination().await?;
+        let destination = self.verify_destination(None).await?;
         let Some(current) = self.read_table(self.source_db, source_name).await? else {
             return Err(self.unknown("source disappeared before deletion"));
         };
@@ -266,10 +271,13 @@ impl GlueRename<'_> {
                 return Err(self.unknown("source was replaced before deletion"));
             }
             return self
-                .rollback(CatalogError::Conflict(format!(
-                    "Glue table '{}.{source_name}' changed during rename",
-                    self.source_db
-                )))
+                .rollback(
+                    &destination,
+                    CatalogError::Conflict(format!(
+                        "Glue table '{}.{source_name}' changed during rename",
+                        self.source_db
+                    )),
+                )
                 .await;
         }
 
@@ -304,20 +312,20 @@ impl GlueRename<'_> {
                 // A timeout can precede the server's delete. Seeing the source now does
                 // not prove that it will survive, so retain the destination in that case.
                 return match definitive {
-                    Some(failure) => self.rollback(failure).await,
+                    Some(failure) => self.rollback(&destination, failure).await,
                     None => Err(self.unknown(DisplayErrorContext(&err))),
                 };
             }
             if definitive.is_some() {
                 return Err(self.unknown(DisplayErrorContext(&err)));
             }
-            self.verify_destination().await?;
+            self.verify_destination(Some(&destination)).await?;
         }
         Ok(())
     }
 
-    async fn rollback(&self, failure: CatalogError) -> CatalogResult<()> {
-        self.verify_destination().await?;
+    async fn rollback(&self, destination: &Table, failure: CatalogError) -> CatalogResult<()> {
+        self.verify_destination(Some(destination)).await?;
         match self
             .client
             .delete_table()
@@ -363,7 +371,9 @@ fn same_glue_table_identity(source: &Table, dest: &Table) -> bool {
 /// still the original live source table (including after a concurrent in-place `UpdateTable`
 /// such as an Iceberg commit or Delta property update) rather than a replacement object.
 fn is_same_live_glue_source_table(original_source: &Table, observed_source: &Table) -> bool {
-    if observed_source.table_type() == Some("VIRTUAL_VIEW") {
+    if observed_source.table_type() == Some("VIRTUAL_VIEW")
+        || original_source.create_time() != observed_source.create_time()
+    {
         return false;
     }
     if same_glue_table_identity(original_source, observed_source) {
@@ -963,6 +973,48 @@ mod tests {
                     .count(),
                 usize::from(replace_on_rollback)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_requires_the_observed_revisions_even_with_identical_table_input() {
+        for (name, field, value) in [
+            ("src", "CreateTime", json!(1_700_000_010)),
+            ("dst", "CreateTime", json!(1_700_000_010)),
+            ("dst", "VersionId", json!("2")),
+        ] {
+            let state = Arc::new(Mutex::new(MockGlueState::new()));
+            let key = ("db1".to_string(), name.to_string());
+            {
+                let mut guard = state.lock().unwrap();
+                guard.insert_delta_table("db1", "src", "s3://warehouse/db1/src");
+                let source = guard.tables.get_mut(&("db1".into(), "src".into())).unwrap();
+                source["CreateTime"] = json!(1_700_000_000);
+                let mut replacement = source.clone();
+                replacement["Name"] = json!(name);
+                if name == "dst" {
+                    replacement.as_object_mut().unwrap().remove("CreateTime");
+                }
+                replacement[field] = value.clone();
+                guard.faults.push_back(Fault {
+                    action: "DeleteTable",
+                    status: 400,
+                    body: json!({"__type": "AccessDeniedException", "Message": "denied"})
+                        .to_string(),
+                    apply_mutation_before_fault: false,
+                    post_mutation_insert: Some((key.clone(), replacement)),
+                });
+            }
+            let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+            let db = Namespace::try_from(vec!["db1"]).unwrap();
+            let result = provider.rename_table(&db, "src", &db, "dst").await;
+            assert!(
+                matches!(result, Err(CatalogError::CommitStateUnknown(_))),
+                "{result:?}"
+            );
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.tables[&key][field], value);
+            assert!(guard.tables.contains_key(&("db1".into(), "dst".into())));
         }
     }
 
