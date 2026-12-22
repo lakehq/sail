@@ -1489,3 +1489,41 @@ def test_memory_delta_overwrite_lambda_dependency(
             assert [(r.k, r.arr) for r in spark.table(table).collect()] == [(4, [1, 2])]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_memory_delta_overwrite_retry_after_adding_check_constraint(spark: SparkSession, tmp_path: Path) -> None:
+    table = "default.delta_overwrite_retry_after_check"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+
+    def overwrite(app: str | None, version: int) -> None:
+        writer = (
+            spark.sql("SELECT CAST(1 AS SMALLINT) AS k, 7 AS v")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+        )
+        if app is not None:
+            writer = writer.option("txnAppId", app).option("txnVersion", version)
+        writer.saveAsTable(table)
+
+    try:
+        spark.sql(f"CREATE TABLE {table} (k INT, v INT) USING delta LOCATION '{location}'")
+        spark.sql(f"DROP TABLE {table}")
+        overwrite("first", 1)
+        spark.sql(f"ALTER TABLE {table} ADD CONSTRAINT pos CHECK (k > 0)")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        errors = []
+        for app, version in [(None, 1), ("other", 1), ("first", 2)]:
+            with pytest.raises(PySparkException, match="DELTA_CONSTRAINT_DATA_TYPE_MISMATCH") as exc:
+                overwrite(app, version)
+            errors.append((type(exc.value), str(exc.value)))
+            assert not spark.catalog.tableExists(table)
+            assert _delta_log_commits(table_dir) == commits
+        assert errors[0] == errors[1] == errors[2]
+        overwrite("first", 1)
+        assert [tuple(row) for row in spark.table(table).collect()] == [(1, 7)]
+        assert _delta_log_commits(table_dir) == commits
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

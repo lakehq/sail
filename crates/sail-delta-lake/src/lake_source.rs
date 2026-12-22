@@ -921,6 +921,7 @@ pub(crate) async fn plan_delta_write(
     let mut table_definition_replace: Option<TableDefinitionReplace> = None;
     let mut table_replacement: Option<sail_common_datafusion::catalog::TableReplacement> = None;
     let mut replacement_case_sensitive = false;
+    let mut retry_validation_error = None;
     let mut replace = None;
     let mut predicate_columns = 0;
     let mut mode = match mode {
@@ -984,9 +985,11 @@ pub(crate) async fn plan_delta_write(
             replacement,
             replace_metadata,
             case_sensitive,
+            retry_validation_error: deferred,
             ..
         } => {
             replacement_case_sensitive = case_sensitive;
+            retry_validation_error = deferred;
             if replacement
                 .partition_by
                 .iter()
@@ -1327,6 +1330,9 @@ pub(crate) async fn plan_delta_write(
         return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
             output.schema(),
         )));
+    }
+    if let Some(message) = retry_validation_error {
+        return Err(DataFusionError::Plan(message));
     }
     // The first commit of the write creates the table that the catalog staged, with the
     // protocol and the metadata of the table definition.

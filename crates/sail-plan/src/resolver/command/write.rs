@@ -556,6 +556,7 @@ impl PlanResolver<'_> {
         let mut preconditions = vec![];
         let mut skip_preconditions_on_empty_exec = false;
         let mut table_replacement = None;
+        let mut retry_validation_error = None;
         let mut staged_create = None;
         let mut table_definition_replace = None;
         let mut access_cleanups = TableAccessCleanupGuard::default();
@@ -587,6 +588,7 @@ impl PlanResolver<'_> {
                             &write_format,
                             &mut mode,
                             &mut sink_info,
+                            None,
                             state,
                         )
                         .await?;
@@ -1427,6 +1429,9 @@ impl PlanResolver<'_> {
                                     )],
                                 });
                             }
+                            let has_transaction = ["txnAppId", "txnVersion"].iter().all(|key| {
+                                Self::find_last_write_option(&sink_info.options, &[*key]).is_some()
+                            });
                             // A V1 overwrite can register an existing Delta log under a new
                             // name. Its column expressions and constraints still govern the data.
                             input = self
@@ -1435,6 +1440,7 @@ impl PlanResolver<'_> {
                                     &write_format,
                                     &mut mode,
                                     &mut sink_info,
+                                    has_transaction.then_some(&mut retry_validation_error),
                                     state,
                                 )
                                 .await?;
@@ -1803,6 +1809,7 @@ impl PlanResolver<'_> {
                         replacement: Box::new(replacement),
                         replace_metadata: is_table_replace,
                         case_sensitive: self.config.case_sensitive,
+                        retry_validation_error,
                         mode: match mode {
                             WriteMode::Append { .. } => spec::SaveMode::Append,
                             WriteMode::ErrorIfExists => spec::SaveMode::ErrorIfExists,
