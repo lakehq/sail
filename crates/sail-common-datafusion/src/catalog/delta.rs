@@ -88,7 +88,10 @@ pub struct DeltaCatalogCommit {
 #[async_trait::async_trait]
 pub trait DeltaMetadataHistory: Send + Sync {
     /// An old definition may no longer be available after log cleanup.
-    async fn definition(&self, version: i64) -> Option<DeltaCommitActions>;
+    async fn definition(
+        &self,
+        version: i64,
+    ) -> datafusion_common::Result<Option<DeltaCommitActions>>;
 
     /// Last definition-changing version and its original timestamp in the inclusive range.
     async fn latest_metadata_commit(

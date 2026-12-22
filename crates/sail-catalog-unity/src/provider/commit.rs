@@ -228,8 +228,11 @@ impl UnityCatalogProvider {
             });
         let published = match (&sync.history, metadata.last_commit_version) {
             (Some(history), Some(v)) if v >= 0 && (unchanged || needs_history) => {
-                history.definition(v).await
+                history.definition(v).await?
             }
+            // An external registration may include the initial user configuration
+            // before the service records its first synchronization.
+            (Some(history), None) if needs_history => history.definition(0).await?,
             _ => None,
         };
         if unchanged && published.as_ref() == Some(&sync.delta_log) {
@@ -1021,10 +1024,11 @@ fn delta_metadata_updates(
                 // if its name overlaps a service property. Consult the definition
                 // that was actually published before classifying ambiguous keys.
                 let catalog_only = !base.configuration.contains_key(key)
-                    && published.map_or_else(
-                        || is_catalog_property(key),
-                        |previous| !previous.configuration.contains_key(key),
-                    );
+                    && published.is_none_or(|previous| !previous.configuration.contains_key(key))
+                    // Without a published version, v0 only disambiguates reserved
+                    // names. Registration may have occurred after the table evolved.
+                    && (is_catalog_property(key)
+                        || (published.is_some() && catalog.is_some_and(|c| c.last_commit_version.is_some())));
                 if is_delta_derived_property(key) || catalog_only {
                     return None;
                 }

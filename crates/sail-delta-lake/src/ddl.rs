@@ -1494,15 +1494,27 @@ struct MetadataHistory(LogStoreRef);
 
 #[async_trait::async_trait]
 impl DeltaMetadataHistory for MetadataHistory {
-    async fn definition(&self, version: i64) -> Option<DeltaCommitActions> {
+    async fn definition(&self, version: i64) -> Result<Option<DeltaCommitActions>> {
+        use object_store::ObjectStoreExt;
+
+        // The published version can predate the oldest retained log entry.
+        match self
+            .0
+            .object_store(None)
+            .head(&crate::spec::commit_path(version))
+            .await
+        {
+            Ok(_) => {}
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
         let config = DeltaSnapshotConfig {
             require_files: false,
             ..Default::default()
         };
-        let snapshot = DeltaSnapshot::try_new(self.0.as_ref(), config, Some(version), None)
-            .await
-            .ok()?;
-        (snapshot.version() == version).then(|| delta_commit_actions_from_actions(&snapshot, &[]))
+        let snapshot = DeltaSnapshot::try_new(self.0.as_ref(), config, Some(version), None).await?;
+        Ok((snapshot.version() == version)
+            .then(|| delta_commit_actions_from_actions(&snapshot, &[])))
     }
 
     async fn latest_metadata_commit(&self, start: i64, end: i64) -> Result<Option<(i64, i64)>> {
@@ -1512,6 +1524,21 @@ impl DeltaMetadataHistory for MetadataHistory {
         // do not identify the last metadata update. Only inspect the unpublished range.
         for version in (start..=end).rev() {
             let Some(bytes) = self.0.read_commit_entry(version).await? else {
+                // A checkpoint may cover entries removed by retention cleanup.
+                let entries = crate::delta_log::list_delta_log_entries_from(
+                    self.0.object_store(None),
+                    version,
+                )
+                .await?;
+                if crate::delta_log::complete_checkpoint_file_sets(entries)
+                    .iter()
+                    .any(|set| (version..=end).contains(&set.version()))
+                {
+                    log::warn!(
+                        "Cannot verify the last metadata change before checkpoint cleanup at Delta version {version}. Leaving the catalog version unchanged."
+                    );
+                    return Ok(None);
+                }
                 return plan_err!(
                     "Delta log version {version} is unavailable for catalog metadata recovery"
                 );

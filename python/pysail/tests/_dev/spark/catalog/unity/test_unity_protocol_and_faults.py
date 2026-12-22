@@ -555,6 +555,40 @@ def test_external_iceberg_alter_rejected_before_storage(
         spark.sql(f"DROP TABLE {source}")
 
 
+def test_external_delta_noop_after_checkpoint_cleanup(
+    spark: SparkSession,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    unity_storage_root: Path,
+    database: str,
+) -> None:
+    """A valid checkpoint may outlive the log entries for the last published definition."""
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.ext_checkpoint"
+    location = unity_storage_root / database / "ext_checkpoint"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT) USING delta LOCATION '{escape_sql_string_literal(str(location))}' "
+        "TBLPROPERTIES ('delta.checkpointInterval' = '2')"
+    )
+    for value in (1, 2, 3):
+        spark.sql(f"INSERT INTO {table} VALUES ({value})")
+    log_dir = location / "_delta_log"
+    assert (log_dir / f"{2:020}.checkpoint.parquet").is_file()
+    for version in (0, 1):
+        _delta_commit_file(location, version).unlink()
+        (log_dir / f"{version:020}.crc").unlink(missing_ok=True)
+    before = _tree(location)
+    unity_fault_proxy.reset()
+    try:
+        for statement in ("ALTER COLUMN id TYPE INT", "ALTER COLUMN id DROP DEFAULT", "CLUSTER BY NONE"):
+            spark.sql(f"ALTER TABLE {table} {statement}")
+        assert _tree(location) == before
+        assert not any(r.method == "POST" and "/delta/v1/" in r.rel_path for r in unity_fault_proxy.records("main"))
+        assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,), (3,)]
+    finally:
+        unity_fault_proxy.reset()
+
+
 def test_external_delta_sync_recovers_missed_updates(
     spark: SparkSession,
     unity_rest_url: str,
@@ -567,7 +601,10 @@ def test_external_delta_sync_recovers_missed_updates(
     _require_v1(unity_uses_delta_api)
     table = f"{database}.ext_retry"
     location = escape_sql_string_literal(str(unity_storage_root / database / "ext_retry"))
-    spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}'")
+    spark.sql(
+        f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}' "
+        "TBLPROPERTIES ('spark.sql.fixture' = 'initial')"
+    )
     post_path = f"/delta/v1/catalogs/{DEFAULT_CATALOG}/schemas/{database}/tables/ext_retry"
 
     def deny_update(alter: str) -> None:
@@ -586,11 +623,14 @@ def test_external_delta_sync_recovers_missed_updates(
 
     unity_fault_proxy.reset()
     try:
+        assert _unity_table_info(unity_rest_url, table)["properties"]["spark.sql.fixture"] == "initial"
+        deny_update("UNSET TBLPROPERTIES ('spark.sql.fixture')")
         prop = "SET TBLPROPERTIES ('missing' = 'yes', 'option.fixture' = 'created', 'owner' = 'before')"
         deny_update(prop)
         spark.sql(f"ALTER TABLE {table} {prop}")
         properties = _delta_api_table(unity_rest_url, table)["metadata"]["properties"]
         assert properties["missing"] == "yes"
+        assert "spark.sql.fixture" not in properties
         assert properties["option.fixture"] == "created"
         assert properties["owner"] == "before"
         spark.sql(f"COMMENT ON TABLE {table} IS 'clear me'")
