@@ -697,7 +697,27 @@ impl ExecutionPlan for DeltaCommitExec {
                 }
             }
 
-            if !has_data && commit_context.transaction.is_none() {
+            // A missing count from any removal partition must not become a partial total.
+            // Exact scan/DV operation counts remain authoritative when available.
+            if unknown_touched_rows {
+                operation_metrics.num_touched_rows = None;
+            }
+
+            // Prepend initial actions
+            let mut final_actions = initial_actions;
+            for dm in &commit_context.domain_metadata_actions {
+                final_actions.push(CommitAction::DomainMetadata(dm.clone()));
+            }
+            final_actions.extend(actions);
+            if let Some(mut txn) = commit_context.transaction.clone() {
+                txn.last_updated = Some(Utc::now().timestamp_millis());
+                final_actions.push(CommitAction::Txn(txn));
+            }
+            // Empty overwrites may emit writer metrics but no log actions. They still
+            // register a missing name, just like an idempotent retry.
+            if (!has_data && commit_context.transaction.is_none())
+                || !has_commit_payload_actions(&final_actions)
+            {
                 if let Some(replacement) = table_replacement
                     && !replacement.existing
                 {
@@ -716,22 +736,6 @@ impl ExecutionPlan for DeltaCommitExec {
                         })?;
                 }
                 return output.empty_batch();
-            }
-            // A missing count from any removal partition must not become a partial total.
-            // Exact scan/DV operation counts remain authoritative when available.
-            if unknown_touched_rows {
-                operation_metrics.num_touched_rows = None;
-            }
-
-            // Prepend initial actions
-            let mut final_actions = initial_actions;
-            for dm in &commit_context.domain_metadata_actions {
-                final_actions.push(CommitAction::DomainMetadata(dm.clone()));
-            }
-            final_actions.extend(actions);
-            if let Some(mut txn) = commit_context.transaction.clone() {
-                txn.last_updated = Some(Utc::now().timestamp_millis());
-                final_actions.push(CommitAction::Txn(txn));
             }
             if !table_exists {
                 (final_actions, _) = apply_identity_high_water_marks(
@@ -756,10 +760,6 @@ impl ExecutionPlan for DeltaCommitExec {
                 final_actions.len(),
                 kinds
             );
-
-            if !has_commit_payload_actions(&final_actions) {
-                return output.empty_batch();
-            }
 
             let catalog_managed_table = match lakehouse_table.as_ref() {
                 Some(lakehouse_table)

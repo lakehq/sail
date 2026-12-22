@@ -1264,24 +1264,25 @@ pub(crate) async fn plan_delta_write(
     let snapshot_is_catalog_managed = table_snapshot
         .as_ref()
         .is_some_and(|snapshot| snapshot.protocol().is_catalog_managed());
-    if let (Some(snapshot), Some(app_id), Some(version)) = (
+    let already_committed = match (
         &table_snapshot,
         &delta_options.txn_app_id,
         delta_options.txn_version,
-    ) && snapshot
-        .transaction_version(app_id)?
-        .is_some_and(|recorded| recorded >= version)
+    ) {
+        (Some(snapshot), Some(app_id), Some(version)) => snapshot
+            .transaction_version(app_id)?
+            .is_some_and(|recorded| recorded >= version),
+        _ => false,
+    };
+    // A V1 overwrite or retry can register an existing log without committing any
+    // actions. Start with its stored definition, which a later commit can update.
+    if let (Some(snapshot), Some(replacement)) = (&table_snapshot, &mut table_replacement)
+        && !replacement.existing
+        && (already_committed || !replaces_metadata)
     {
-        // An idempotent retry skips rewriting `_delta_log`, but still registers a missing
-        // catalog table against the existing Delta snapshot at execution time.
-        if let Some(mut replacement) = table_replacement
-            && !replacement.existing
-        {
-            ensure_not_catalog_managed_delta(
-                snapshot,
-                "CREATE OR REPLACE TABLE without the catalog",
-            )?;
-            populate_replacement_from_delta_metadata(&mut replacement, snapshot.metadata())?;
+        ensure_not_catalog_managed_delta(snapshot, "CREATE OR REPLACE TABLE without the catalog")?;
+        populate_replacement_from_delta_metadata(replacement, snapshot.metadata())?;
+        if already_committed || replacement.cluster_by.is_none() {
             replacement.cluster_by = if crate::clustering::is_liquid_clustered(snapshot) {
                 Some(crate::clustering::extract_logical_clustering_columns(
                     snapshot,
@@ -1289,6 +1290,12 @@ pub(crate) async fn plan_delta_write(
             } else {
                 None
             };
+        }
+    }
+    if already_committed {
+        if let (Some(snapshot), Some(replacement)) = (&table_snapshot, table_replacement)
+            && !replacement.existing
+        {
             let partition_columns = replacement
                 .partition_by
                 .iter()

@@ -3219,31 +3219,41 @@ impl PlanResolver<'_> {
                     "[DELTA_NON_PARTITION_COLUMN_ABSENT.ALL_PARTITION_COLUMNS] Data written into Delta needs to contain at least one non-partitioned column",
                 ));
             }
-            let widening = self.delta_write_widening(info, merge_schema)?;
-            for field in input.schema().fields() {
-                if super::delta::has_untyped_collection_element(field.data_type(), false) {
-                    return Err(PlanError::analysis(format!(
-                        "[DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE] Found nested NullType in column `{}`",
-                        field.name()
-                    )));
-                }
-                if let Some(column) = info
-                    .columns
-                    .iter()
-                    .find(|c| spark_case_insensitive_name_eq(&c.name, field.name()))
-                    && !super::delta::compatible_delta_write_type(
-                        &column.field(),
-                        field.as_ref(),
-                        merge_schema,
-                        widening.as_deref(),
-                    )
-                {
-                    return Err(PlanError::analysis(format!(
-                        "[DELTA_FAILED_TO_MERGE_FIELDS] Failed to merge fields '{}' and '{}'",
-                        column.name,
-                        field.name()
-                    )));
-                }
+            self.validate_delta_write_types(input.schema(), info, merge_schema)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_delta_write_types(
+        &self,
+        input: &DFSchema,
+        info: &TableInfo,
+        merge_schema: bool,
+    ) -> PlanResult<()> {
+        let widening = self.delta_write_widening(info, merge_schema)?;
+        for field in input.fields() {
+            if super::delta::has_untyped_collection_element(field.data_type(), false) {
+                return Err(PlanError::analysis(format!(
+                    "[DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE] Found nested NullType in column `{}`",
+                    field.name()
+                )));
+            }
+            if let Some(column) = info
+                .columns
+                .iter()
+                .find(|c| spark_case_insensitive_name_eq(&c.name, field.name()))
+                && !super::delta::compatible_delta_write_type(
+                    &column.field(),
+                    field.as_ref(),
+                    merge_schema,
+                    widening.as_deref(),
+                )
+            {
+                return Err(PlanError::analysis(format!(
+                    "[DELTA_FAILED_TO_MERGE_FIELDS] Failed to merge fields '{}' and '{}'",
+                    column.name,
+                    field.name()
+                )));
             }
         }
         Ok(())

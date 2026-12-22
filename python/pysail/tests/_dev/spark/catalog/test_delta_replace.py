@@ -836,3 +836,99 @@ def test_memory_delta_overwrite_unregistered_merge_schema(
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("mode", ["static", "dynamic"])
+def test_memory_delta_empty_overwrite_registers_existing_log(spark: SparkSession, tmp_path: Path, mode: str) -> None:
+    table = "default.delta_empty_overwrite"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    partitioning = "PARTITIONED BY (p)" if mode == "dynamic" else ""
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (k INT, p INT) USING delta {partitioning} LOCATION '{location}' "
+            "TBLPROPERTIES ('custom.keep'='yes')"
+        )
+        if mode == "dynamic":
+            spark.sql(f"INSERT INTO {table} VALUES (1, 2), (2, 3)")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        (
+            spark.sql("SELECT 1 AS k, 8 AS p WHERE false")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("partitionOverwriteMode", mode)
+            .option("path", str(table_dir))
+            .saveAsTable(table)
+        )
+        assert _delta_log_commits(table_dir) == commits
+        assert spark.table(table).columns == ["k", "p"]
+        expected = [(1, 2), (2, 3)] if mode == "dynamic" else []
+        assert [(row.k, row.p) for row in spark.table(table).orderBy("k").collect()] == expected
+        props = {row.key: row.value for row in spark.sql(f"SHOW TBLPROPERTIES {table}").collect()}
+        assert props["custom.keep"] == "yes"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("definition", "query", "merge_schema"),
+    [
+        ("p INT GENERATED ALWAYS AS (k + 1)", "CAST(1.6 AS DOUBLE) AS k, 4 AS extra", True),
+        ("p INT GENERATED ALWAYS AS (k + 1)", "'123' AS k", True),
+        ("p INT GENERATED ALWAYS AS (k + 1)", "CAST(7 AS BIGINT) AS k", False),
+        ("p INT DEFAULT 7", "CAST(1.6 AS DOUBLE) AS k", False),
+        ("p BIGINT GENERATED ALWAYS AS IDENTITY", "CAST(1.6 AS DOUBLE) AS k", True),
+    ],
+)
+def test_memory_delta_overwrite_rejects_incompatible_column_types(
+    spark: SparkSession, tmp_path: Path, *, definition: str, query: str, merge_schema: bool
+) -> None:
+    table = "default.delta_overwrite_types"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    properties = "TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')" if "DEFAULT" in definition else ""
+    try:
+        spark.sql(f"CREATE TABLE {table} (k INT, {definition}) USING delta LOCATION '{location}' {properties}")
+        spark.sql(f"INSERT INTO {table} (k) VALUES (5)")
+        original = spark.table(table).collect()
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        writer = spark.sql(f"SELECT {query}").write.format("delta").mode("overwrite").option("path", str(table_dir))
+        with pytest.raises(PySparkException, match="DELTA_FAILED_TO_MERGE_FIELDS"):
+            writer.option("mergeSchema", merge_schema).saveAsTable(table)
+        assert not spark.catalog.tableExists(table)
+        assert _delta_log_commits(table_dir) == commits
+        assert spark.read.format("delta").load(str(table_dir)).collect() == original
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_memory_delta_overwrite_check_constraint_with_omitted_column(spark: SparkSession, tmp_path: Path) -> None:
+    table = "default.delta_overwrite_check"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (k INT, p INT) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.constraints.positive'='k > 0')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1, 2)")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        writer = (
+            spark.sql("SELECT CAST(9.6 AS DOUBLE) AS k, 2 AS p")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+        )
+        with pytest.raises(PySparkException, match="Schema mismatch"):
+            writer.saveAsTable(table)
+        assert not spark.catalog.tableExists(table)
+        assert _delta_log_commits(table_dir) == commits
+        spark.sql("SELECT 9 AS k").write.format("delta").mode("overwrite").option("path", str(table_dir)).saveAsTable(
+            table
+        )
+        assert [(row.k, row.p) for row in spark.table(table).collect()] == [(9, None)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

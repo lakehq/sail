@@ -614,7 +614,9 @@ impl PlanResolver<'_> {
             info.sql_insert,
             merge_schema,
         )?;
-        if merge_schema && !has_column_expressions && !Self::plan_has_default_column_value(&input)?
+        if (merge_schema || is_full_overwrite)
+            && !has_column_expressions
+            && !Self::plan_has_default_column_value(&input)?
         {
             return self
                 .apply_delta_check_constraints_with_table_columns(
@@ -625,6 +627,11 @@ impl PlanResolver<'_> {
                     state,
                 )
                 .await;
+        }
+        // Check the original writer schema before the column-expression projection
+        // casts supplied values to the table types.
+        if is_full_overwrite {
+            self.validate_delta_write_types(input.schema(), &table_info, merge_schema)?;
         }
         // Full V1 overwrites can also evolve the schema while evaluating existing
         // generated, identity and default columns. Keep new input fields in the projection.
