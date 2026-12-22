@@ -555,6 +555,41 @@ def test_external_iceberg_alter_rejected_before_storage(
         spark.sql(f"DROP TABLE {source}")
 
 
+def test_external_delta_sync_preserves_catalog_only_properties(
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    unity_storage_root: Path,
+    database: str,
+) -> None:
+    """Properties set through Unity alone must survive both no-op and unrelated ALTERs."""
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.ext_properties"
+    location = unity_storage_root / database / "ext_properties"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{escape_sql_string_literal(str(location))}'")
+    spark.sql(f"INSERT INTO {table} VALUES (99)")
+    table_id = _delta_api_table(unity_rest_url, table)["metadata"]["table-uuid"]
+    properties = {"governance.retention": "business", "option.storage": "keep"}
+    response = requests.post(
+        f"{unity_rest_url}/delta/v1/catalogs/{DEFAULT_CATALOG}/schemas/{database}/tables/ext_properties",
+        json={
+            "requirements": [{"type": "assert-table-uuid", "uuid": table_id}],
+            "updates": [{"action": "set-properties", "updates": properties}],
+        },
+        timeout=10,
+    )
+    response.raise_for_status()
+    assert properties.items() <= _delta_api_table(unity_rest_url, table)["metadata"]["properties"].items()
+    before = _tree(location)
+    spark.sql(f"ALTER TABLE {table} ALTER COLUMN id TYPE INT")
+    assert _tree(location) == before
+    assert properties.items() <= _delta_api_table(unity_rest_url, table)["metadata"]["properties"].items()
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('unrelated' = 'yes')")
+    current = _delta_api_table(unity_rest_url, table)["metadata"]["properties"]
+    assert properties.items() <= current.items()
+    assert current["unrelated"] == "yes"
+
+
 def test_external_delta_noop_after_checkpoint_cleanup(
     spark: SparkSession,
     unity_fault_proxy: UnityFaultProxy,

@@ -336,7 +336,7 @@ async fn test_external_delta_sync_preserves_catalog_properties_and_removes_unset
                 "table-type": "EXTERNAL",
                 "last-commit-version": 1,
                 "properties": {
-                    "missed.removal": "x",
+                    "governance.retention": "business",
                     "option.unset": "y",
                     "spark.sql.unset": "z",
                     "io.unitycatalog.tableId": DELTA_TABLE_ID,
@@ -379,7 +379,7 @@ async fn test_external_delta_sync_preserves_catalog_properties_and_removes_unset
         .unwrap();
     assert_eq!(
         removals["removals"],
-        serde_json::json!(["missed.removal", "option.unset", "spark.sql.unset"])
+        serde_json::json!(["option.unset", "spark.sql.unset"])
     );
 }
 

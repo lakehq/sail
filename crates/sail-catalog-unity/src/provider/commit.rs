@@ -832,7 +832,7 @@ fn delta_update_table_request(
 // Bound the recovery work even for a long-lived table with service-only properties.
 const REGISTRATION_HISTORY_LIMIT: i64 = 64;
 
-/// Recover evidence for user keys whose names overlap service-owned properties.
+/// Recover evidence for user keys missing from the latest Delta configuration.
 /// The table may have been registered after creation. Check the state just before
 /// each recent definition change, stopping as soon as every candidate is accounted for.
 async fn registration_properties(
@@ -846,8 +846,7 @@ async fn registration_properties(
         .iter()
         .flatten()
         .filter(|(key, _)| {
-            is_catalog_property(key)
-                && !is_delta_derived_property(key)
+            !is_delta_derived_property(key)
                 && base.is_none_or(|base| !base.configuration.contains_key(*key))
         })
         .filter_map(|(key, value)| Some((key.as_str(), value.as_str()?)))
@@ -1016,20 +1015,6 @@ fn is_external_delta_sync_unsupported(
     }
 }
 
-/// Catalog-only properties outside Delta's user configuration. A key present in the
-/// base log is still eligible for an explicit UNSET, even if its name overlaps.
-fn is_catalog_property(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    key.starts_with("io.unitycatalog.")
-        || key.starts_with("spark.sql.")
-        || key.starts_with("option.")
-        || matches!(
-            key.as_str(),
-            "table_id" | "uctableid" | "transient_lastddltime"
-        )
-        || !sail_common_datafusion::catalog::display::is_user_table_property(&key)
-}
-
 /// Compare managed changes to the base log and external changes to the catalog snapshot.
 fn delta_metadata_updates(
     base: &DeltaMetadataInfo,
@@ -1081,14 +1066,14 @@ fn delta_metadata_updates(
             .iter()
             .filter_map(|(key, value)| {
                 let value = value.as_str()?;
-                // A prior failed UNSET can remove a key from the base log, even
-                // if its name overlaps a service property. Consult the definition
-                // that was actually published before classifying ambiguous keys.
+                // A missing key can be catalog-only, regardless of its name.
+                // For an earlier UNSET, require evidence of the same key and
+                // value in Delta before removing it from the catalog.
                 let catalog_only = !base.configuration.contains_key(key)
-                    && prior_properties.is_none_or(|previous| !previous.contains_key(key))
-                    && (is_catalog_property(key)
-                        || (prior_properties.is_some()
-                            && catalog.is_some_and(|c| c.last_commit_version.is_some())));
+                    && prior_properties
+                        .and_then(|previous| previous.get(key))
+                        .map(String::as_str)
+                        != Some(value);
                 if is_delta_derived_property(key) || catalog_only {
                     return None;
                 }
