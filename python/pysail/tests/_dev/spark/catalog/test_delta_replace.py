@@ -1580,3 +1580,50 @@ def test_memory_delta_overwrite_retry_after_definition_change(
         assert _delta_log_commits(table_dir) == commits
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("query", "constraint", "merge_schema", "default", "expected"),
+    [
+        ("named_struct('Y', 1) a, 5 b", "a.x IS NULL", False, "", ((None, 1), 5)),
+        ("named_struct('Y', 1, 'Z', 13) a, 5 b", "a.x IS NULL", True, "", ((None, 1, 13), 5)),
+        ("named_struct('Y', 1, 'Z', 13) a", "a.x IS NULL", True, "DEFAULT 9", ((None, 1, 13), 9)),
+        ("named_struct('y', 1) a, 5 b", "a.x IS NOT NULL", True, "", "DELTA_VIOLATE_CONSTRAINT"),
+        ("named_struct('y', 1) a, 5 b", "a['x'] IS NULL", True, "", "DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES"),
+    ],
+)
+def test_memory_delta_overwrite_check_missing_struct_field(
+    spark: SparkSession,
+    tmp_path: Path,
+    *,
+    query: str,
+    constraint: str,
+    merge_schema: bool,
+    default: str,
+    expected: tuple | str,
+) -> None:
+    table = "default.delta_overwrite_nested_check"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(f"CREATE TABLE {table} (a STRUCT<x:INT,y:INT>, b INT {default}) USING delta LOCATION '{location}'")
+        spark.sql(f"ALTER TABLE {table} ADD CONSTRAINT pos CHECK ({constraint})")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        writer = (
+            spark.sql(f"SELECT {query}")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("mergeSchema", merge_schema)
+        )
+        if isinstance(expected, str):
+            with pytest.raises(PySparkException, match=expected):
+                writer.saveAsTable(table)
+            assert not spark.catalog.tableExists(table)
+            assert _delta_log_commits(table_dir) == commits
+        else:
+            writer.saveAsTable(table)
+            assert spark.table(table).collect() == [expected]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

@@ -647,6 +647,7 @@ impl PlanResolver<'_> {
                     input,
                     constraints,
                     Some(&table_info.columns),
+                    is_full_overwrite.then_some(metadata.schema.fields()),
                     &partition_columns,
                     state,
                 )
@@ -699,6 +700,7 @@ impl PlanResolver<'_> {
             input,
             constraints,
             Some(&table_info.columns),
+            is_full_overwrite.then_some(metadata.schema.fields()),
             &partition_columns,
             state,
         )
@@ -1125,6 +1127,7 @@ impl PlanResolver<'_> {
             input,
             constraints,
             table_columns,
+            None,
             &partition_columns,
             state,
         )
@@ -1142,6 +1145,7 @@ impl PlanResolver<'_> {
         self.apply_delta_check_constraints_with_table_columns(
             input,
             constraints,
+            None,
             None,
             partition_columns,
             state,
@@ -1165,6 +1169,7 @@ impl PlanResolver<'_> {
             input,
             constraints,
             Some(&info.columns),
+            None,
             &partition_columns,
             state,
         )
@@ -1271,6 +1276,7 @@ impl PlanResolver<'_> {
         input: LogicalPlan,
         constraints: Vec<DeltaCheckConstraint>,
         table_columns: Option<&[TableColumnStatus]>,
+        omitted_struct_fields: Option<&Fields>,
         extra_partition_columns: &[String],
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
@@ -1323,12 +1329,14 @@ impl PlanResolver<'_> {
         let intermediate = LogicalPlanBuilder::new(input)
             .project(intermediate_exprs)?
             .build()?;
+        let mut scope = state.enter_config_scope();
+        scope.state().config_mut().omitted_struct_fields = omitted_struct_fields.cloned();
         let constraints = self
             .resolve_delta_check_constraints(
                 constraints,
                 intermediate.schema(),
                 &partition_columns,
-                state,
+                scope.state(),
             )
             .await?;
         let filtered = apply_delta_check_constraint_filter(intermediate, &constraints, None)?;
