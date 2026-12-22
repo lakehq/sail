@@ -585,6 +585,10 @@ impl PlanResolver<'_> {
                 || column.default.is_some()
                 || column.identity.is_some()
         });
+        if is_full_overwrite {
+            self.validate_delta_overwrite_input(input.schema(), &columns, state)
+                .await?;
+        }
         if !mode.is_replace_matching()
             && !has_column_expressions
             && !Self::plan_has_default_column_value(&input)?
@@ -693,6 +697,47 @@ impl PlanResolver<'_> {
             state,
         )
         .await
+    }
+
+    // Delta resolves omitted generation expressions against the incoming
+    // fields and defaults, before padding missing nullable fields with NULL.
+    async fn validate_delta_overwrite_input(
+        &self,
+        input: &DFSchema,
+        columns: &[TableColumnStatus],
+        state: &mut PlanResolverState,
+    ) -> PlanResult<()> {
+        let mut supplied = HashMap::new();
+        for field in input.fields() {
+            supplied.insert(
+                spark_case_insensitive_name_key(field.name()),
+                delta_overwrite_field(field)?,
+            );
+        }
+        let mut fields = Vec::new();
+        let mut expressions = Vec::new();
+        for column in columns {
+            if let Some(input) = supplied.remove(&spark_case_insensitive_name_key(&column.name)) {
+                if let Some(field) = input {
+                    fields.push(field.with_name(&column.name));
+                }
+            } else if let Some(expression) = &column.generated_always_as {
+                expressions.push(expression);
+            } else if column.default.is_some() || column.identity.is_some() {
+                fields.push(column.field());
+            }
+        }
+        if expressions.is_empty() {
+            return Ok(());
+        }
+        let schema = Schema::new(fields);
+        let ids = state.register_fields(schema.fields());
+        let schema = Arc::new(DFSchema::try_from(rename_schema(&schema, &ids)?)?);
+        for expression in expressions {
+            self.resolve_expression(parse_delta_generation_expr(expression)?, &schema, state)
+                .await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn validate_delta_create_checks(
@@ -2028,6 +2073,33 @@ pub(super) fn has_untyped_collection_element(data_type: &DataType, in_collection
     }
 }
 // SPDX-SnippetEnd
+
+// Delta drops NullType fields recursively. A struct must still contain
+// at least one physical field, even if a sibling or default supplies data.
+fn delta_overwrite_field(field: &Field) -> PlanResult<Option<Field>> {
+    match field.data_type() {
+        DataType::Null => Ok(None),
+        DataType::Struct(fields) => {
+            let mut children = Vec::new();
+            for child in fields {
+                if let Some(child) = delta_overwrite_field(child)? {
+                    children.push(child);
+                }
+            }
+            if children.is_empty() {
+                return Err(PlanError::analysis(
+                    "Cannot write a schema with an empty group",
+                ));
+            }
+            Ok(Some(
+                field
+                    .clone()
+                    .with_data_type(DataType::Struct(children.into())),
+            ))
+        }
+        _ => Ok(Some(field.clone())),
+    }
+}
 
 pub(super) fn compatible_delta_write_type(
     target: &Field,

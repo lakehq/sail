@@ -1184,3 +1184,141 @@ def test_memory_delta_overwrite_distinguishes_null_type_from_omission(
             assert [(r.k, r.p) for r in spark.table(table).collect()] == [expected]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("definition", "values", "query", "merge_schema", "expected"),
+    [
+        (
+            "k STRUCT<a:INT,b:INT>, v INT GENERATED ALWAYS AS (k.a + 1)",
+            "NULL, NULL",
+            "named_struct('B',13) AS k",
+            False,
+            None,
+        ),
+        (
+            "k STRUCT<a:INT,b:INT>, v INT GENERATED ALWAYS AS (k.b + 1)",
+            "NULL, NULL",
+            "named_struct('B',13) AS k",
+            False,
+            14,
+        ),
+        ("k INT, a INT, v INT GENERATED ALWAYS AS (k + a)", "1, 2, 3", "11 AS k", False, None),
+        ("k INT, a INT, v INT GENERATED ALWAYS AS (k + a)", "1, 2, 3", "11 AS k", True, None),
+        ("k INT, a INT DEFAULT 7, v INT GENERATED ALWAYS AS (k + a)", "1, 2, 3", "11 AS k", True, 18),
+    ],
+)
+def test_memory_delta_overwrite_checks_generated_dependencies_before_padding(
+    spark: SparkSession,
+    tmp_path: Path,
+    *,
+    definition: str,
+    values: str,
+    query: str,
+    merge_schema: bool,
+    expected: int | None,
+) -> None:
+    table = "default.delta_overwrite_dependency"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    properties = "TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')" if "DEFAULT" in definition else ""
+    try:
+        spark.sql(f"CREATE TABLE {table} ({definition}) USING delta LOCATION '{location}' {properties}")
+        spark.sql(f"INSERT INTO {table} VALUES ({values})")
+        original = spark.table(table).collect()
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        writer = (
+            spark.sql(f"SELECT {query}")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("mergeSchema", merge_schema)
+        )
+        if expected is None:
+            with pytest.raises(PySparkException, match="missing from the schema"):
+                writer.saveAsTable(table)
+            assert not spark.catalog.tableExists(table)
+            assert _delta_log_commits(table_dir) == commits
+            assert spark.read.format("delta").load(str(table_dir)).collect() == original
+        else:
+            writer.saveAsTable(table)
+            assert [row.v for row in spark.table(table).collect()] == [expected]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("data_type", "query", "merge_schema"),
+    [
+        ("STRUCT<a:INT,b:INT>", "named_struct('a',NULL) AS k", False),
+        ("STRUCT<a:INT,b:INT>", "named_struct('a',NULL) AS k", True),
+        ("STRUCT<a:INT,b:INT>", "named_struct('a',NULL) AS k, 5 AS v", False),
+        ("STRUCT<a:INT,b:INT>", "named_struct('a',NULL,'b',NULL) AS k, 5 AS v", True),
+        ("STRUCT<a:STRUCT<c:INT>,b:INT>", "named_struct('a',named_struct('c',NULL),'b',3) AS k", False),
+    ],
+)
+def test_memory_delta_overwrite_rejects_nested_empty_group(
+    spark: SparkSession, tmp_path: Path, *, data_type: str, query: str, merge_schema: bool
+) -> None:
+    table = "default.delta_overwrite_nested_empty"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    default = "" if "AS v" in query else "DEFAULT 7"
+    properties = "TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')" if default else ""
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (k {data_type}, v INT {default}) USING delta LOCATION '{location}' {properties}"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (NULL, 4)")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        writer = (
+            spark.sql(f"SELECT {query}")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("mergeSchema", merge_schema)
+        )
+        with pytest.raises(PySparkException, match="Cannot write a schema with an empty group"):
+            writer.saveAsTable(table)
+        assert not spark.catalog.tableExists(table)
+        assert _delta_log_commits(table_dir) == commits
+        rows = spark.read.format("delta").load(str(table_dir)).collect()
+        assert [(row.k, row.v) for row in rows] == [(None, 4)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("named_struct('a', CAST(NULL AS INT))", (None, None)),
+        ("named_struct('a', NULL, 'b', 2)", (None, 2)),
+        ("NULL", None),
+    ],
+)
+def test_memory_delta_overwrite_accepts_nested_nulls(
+    spark: SparkSession, tmp_path: Path, value: str, expected: tuple[None, int | None] | None
+) -> None:
+    table = "default.delta_overwrite_nested_null"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (k STRUCT<a:INT,b:INT>, v INT DEFAULT 7) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')"
+        )
+        spark.sql(f"DROP TABLE {table}")
+        (
+            spark.sql(f"SELECT {value} AS k")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .saveAsTable(table)
+        )
+        assert [(tuple(row.k) if row.k is not None else None, row.v) for row in spark.table(table).collect()] == [
+            (expected, 7)
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
