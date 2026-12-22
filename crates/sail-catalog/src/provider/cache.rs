@@ -1176,6 +1176,7 @@ mod tests {
                 database: database.clone().into(),
                 name: view.to_string(),
                 kind: TableKind::View {
+                    resolution_context: None,
                     definition: "SELECT 1".to_string(),
                     columns: vec![],
                     comment: None,
@@ -1191,6 +1192,7 @@ mod tests {
                 database: database.clone().into(),
                 name: view.to_string(),
                 kind: TableKind::View {
+                    resolution_context: None,
                     definition: "SELECT 1".to_string(),
                     columns: vec![],
                     comment: None,
@@ -1207,6 +1209,7 @@ mod tests {
                 database: database.clone().into(),
                 name: "v1".to_string(),
                 kind: TableKind::View {
+                    resolution_context: None,
                     definition: "SELECT 1".to_string(),
                     columns: vec![],
                     comment: None,
@@ -1262,6 +1265,7 @@ mod tests {
                 database: database.clone().into(),
                 name: view.to_string(),
                 kind: TableKind::View {
+                    resolution_context: None,
                     definition: "SELECT 1".to_string(),
                     columns: vec![],
                     comment: None,
@@ -1386,6 +1390,7 @@ mod tests {
 
         // Invalidate view cache via create_view
         let view_options = CreateViewOptions {
+            resolution_context: None,
             columns: vec![],
             definition: "SELECT 1".to_string(),
             if_not_exists: false,

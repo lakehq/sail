@@ -1341,6 +1341,7 @@ impl CatalogProvider for MemoryCatalogProvider {
     ) -> CatalogResult<TableStatus> {
         let _access = self.table_access(database, view).await;
         let CreateViewOptions {
+            resolution_context: _,
             columns,
             definition,
             if_not_exists,
@@ -1393,6 +1394,7 @@ impl CatalogProvider for MemoryCatalogProvider {
             database: database.clone().into(),
             name: view.to_string(),
             kind: TableKind::View {
+                resolution_context: None,
                 columns,
                 definition,
                 comment,

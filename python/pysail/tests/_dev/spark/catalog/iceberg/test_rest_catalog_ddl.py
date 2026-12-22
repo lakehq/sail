@@ -309,6 +309,26 @@ def test_reserved_namespace_properties_are_case_insensitive(
         spark.sql(f"DROP NAMESPACE IF EXISTS {ns} CASCADE")
 
 
+def test_view_dependencies_use_creation_namespace_after_rename(remote: str, iceberg_rest_endpoint: str) -> None:
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.sql(f"CREATE VIEW sail.{NAMESPACE}.dep AS SELECT 11 AS value")
+        spark.sql(f"CREATE VIEW sail.{NAMESPACE_TARGET}.dep AS SELECT 22 AS value")
+        spark.sql(f"USE sail.{NAMESPACE}")
+        spark.sql(f"CREATE VIEW sail.{NAMESPACE_TARGET}.cross_ns AS SELECT value FROM dep")  # noqa: S608
+        spark.sql(f"CREATE VIEW sail.{NAMESPACE}.original AS SELECT value FROM dep")  # noqa: S608
+        spark.sql(f"USE sail.{NAMESPACE_TARGET}")
+        spark.sql(f"ALTER VIEW sail.{NAMESPACE}.original RENAME TO sail.{NAMESPACE_TARGET}.moved")
+        assert spark.sql("SELECT value FROM dep").first().value == 22
+        spark.sql("CREATE TEMP VIEW dep AS SELECT 33 AS value")
+        for view in ("moved", "cross_ns"):
+            metadata = _load_view_result(iceberg_rest_endpoint, NAMESPACE_TARGET, view)["metadata"]
+            assert metadata["versions"][0]["default-namespace"] == [NAMESPACE]
+            assert spark.sql(f"SELECT value FROM {view}").first().value == 11  # noqa: S608
+            query = f"WITH dep AS (SELECT 44 AS value) SELECT value FROM {view}"  # noqa: S608
+            assert spark.sql(query).first().value == 11
+
+
 def test_rename_view_same_and_cross_namespace_end_to_end(
     spark: SparkSession,
     iceberg_rest_endpoint: str,
@@ -528,7 +548,11 @@ def test_register_view_from_metadata_file_preserves_storage_and_queries(
             spark.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{ns}")
             spark.sql(f"DROP VIEW IF EXISTS {orig_view}")
             try:
-                spark.sql(f"CREATE VIEW {orig_view} AS SELECT 7 AS id, 'kept' AS status")
+                spark.sql(f"USE sail.{ns}")
+                spark.sql(f"CREATE VIEW sail.{ns}.reg_dep AS SELECT 7 AS id, 'kept' AS status")
+                spark.sql(f"CREATE VIEW {orig_view} AS SELECT id, status FROM reg_dep")  # noqa: S608
+                spark.sql(f"USE sail.{NAMESPACE_TARGET}")
+                spark.sql("CREATE TEMP VIEW reg_dep AS SELECT 9 AS id, 'wrong' AS status")
                 loaded = _load_view_result(iceberg_rest_endpoint, ns, "v_orig")
                 meta_loc = loaded["metadata-location"]
                 expected_uuid = loaded["metadata"]["view-uuid"]

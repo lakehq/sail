@@ -30,6 +30,7 @@ use sail_common_datafusion::catalog::{
     CapabilityFingerprint, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
     DatabaseStatus, IcebergRestTableSessionRef, S3Endpoint, ScanAuthority, StorageCredential,
     TableAccessSessionRef, TableColumnStatus, TableKind, TableStatus, TableStorageCredentials,
+    ViewResolutionContext,
 };
 use sail_iceberg::utils::partition_transform::catalog_partition_field_from_iceberg;
 use sail_iceberg::{
@@ -1913,6 +1914,13 @@ impl IcebergRestCatalogProvider {
             database: database.clone().into(),
             name: view.to_string(),
             kind: TableKind::View {
+                resolution_context: current_version.map(|version| ViewResolutionContext {
+                    catalog: version
+                        .default_catalog
+                        .clone()
+                        .unwrap_or_else(|| catalog.to_owned()),
+                    namespace: version.default_namespace.0.clone(),
+                }),
                 definition,
                 columns,
                 comment,
@@ -3564,6 +3572,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let catalog_config = self.resolved_catalog_config().await?;
 
         let CreateViewOptions {
+            resolution_context,
             columns,
             definition,
             if_not_exists,
@@ -3635,8 +3644,14 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             representations: vec![crate::r#gen::ViewRepresentation::SqlViewRepresentation(
                 Box::new(sql_representation),
             )],
-            default_catalog: None,
-            default_namespace: Box::new(database.clone().into()),
+            default_catalog: resolution_context
+                .as_ref()
+                .map(|context| context.catalog.clone())
+                .filter(|catalog| catalog != &self.name),
+            default_namespace: Box::new(match resolution_context {
+                Some(context) => crate::r#gen::Namespace(context.namespace),
+                None => database.clone().into(),
+            }),
         };
 
         let mut props = HashMap::new();
@@ -3734,6 +3749,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 database: (*identifier.namespace).into(),
                 name: identifier.name,
                 kind: TableKind::View {
+                    resolution_context: None,
                     definition: String::new(),
                     columns: Vec::new(),
                     comment: None,
@@ -5740,6 +5756,7 @@ mod tests {
                     &namespace,
                     "v1",
                     CreateViewOptions {
+                        resolution_context: None,
                         columns: vec![],
                         definition: "SELECT 1".to_string(),
                         if_not_exists: false,
@@ -5819,6 +5836,7 @@ mod tests {
                 &namespace,
                 "v1",
                 CreateViewOptions {
+                    resolution_context: None,
                     columns: vec![],
                     definition: "SELECT 2 AS x".to_string(),
                     if_not_exists: false,
@@ -7039,6 +7057,7 @@ mod tests {
 
     fn view_options(definition: &str) -> CreateViewOptions {
         CreateViewOptions {
+            resolution_context: None,
             columns: vec![CreateViewColumnOptions {
                 name: "x".to_string(),
                 data_type: DataType::Int64,
@@ -8167,6 +8186,7 @@ mod tests {
                 columns,
                 comment,
                 properties,
+                ..
             } => {
                 assert_eq!(definition, "SELECT id, data FROM table1 WHERE id > 100");
 
@@ -10464,6 +10484,7 @@ mod tests {
                 columns,
                 comment,
                 properties,
+                ..
             } => {
                 assert_eq!(definition, "SELECT 42 AS id");
                 assert_eq!(columns.len(), 1);

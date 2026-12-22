@@ -122,6 +122,13 @@ impl FunctionStatus {
     }
 }
 
+/// Defaults stored with a persistent view for resolving references in its SQL.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct ViewResolutionContext {
+    pub catalog: String,
+    pub namespace: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableKind {
     Table {
@@ -145,6 +152,7 @@ pub enum TableKind {
         is_external: bool,
     },
     View {
+        resolution_context: Option<ViewResolutionContext>,
         definition: String,
         columns: Vec<TableColumnStatus>,
         comment: Option<String>,

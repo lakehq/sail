@@ -219,6 +219,7 @@ pub(crate) fn view_to_status(
         database: database.clone().into(),
         name,
         kind: TableKind::View {
+            resolution_context: None,
             definition,
             columns: columns_from_hms(table.sd.as_ref(), None)?,
             comment: extract_property(table.parameters.as_ref(), COMMENT_KEY),
@@ -495,6 +496,7 @@ pub(crate) fn build_view(
     options: CreateViewOptions,
 ) -> CatalogResult<Table> {
     let CreateViewOptions {
+        resolution_context: _,
         columns,
         definition,
         if_not_exists: _,
@@ -2711,6 +2713,7 @@ mod tests {
             "default",
             "v",
             CreateViewOptions {
+                resolution_context: None,
                 columns: vec![CreateViewColumnOptions {
                     name: "id".to_string(),
                     data_type: DataType::Int64,

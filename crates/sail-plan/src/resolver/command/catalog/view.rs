@@ -74,9 +74,11 @@ impl PlanResolver<'_> {
                 })
                 .collect()
         };
+        let manager = self.ctx.extension::<CatalogManager>()?;
         let command = CatalogCommand::CreateView {
             view: view.into(),
             options: CreateViewOptions {
+                resolution_context: Some(manager.view_resolution_context()?),
                 definition,
                 columns,
                 comment,

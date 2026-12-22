@@ -3067,6 +3067,7 @@ fn format_show_create_table(
             columns,
             comment,
             properties,
+            ..
         } => {
             if as_serde {
                 return Err(CatalogError::NotSupported(format!(
@@ -5313,6 +5314,7 @@ mod tests {
             database: vec!["default".to_string()],
             name: "v_events".to_string(),
             kind: TableKind::View {
+                resolution_context: None,
                 definition: "SELECT id FROM events".to_string(),
                 columns: vec![TableColumnStatus {
                     metadata: Default::default(),

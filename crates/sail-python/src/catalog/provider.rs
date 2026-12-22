@@ -353,6 +353,7 @@ impl PyCatalogProvider {
     ) -> PyResult<PyTableStatus> {
         let database = namespace(database)?;
         let options = CreateViewOptions {
+            resolution_context: None,
             columns: view_columns(columns)?,
             definition,
             if_not_exists,

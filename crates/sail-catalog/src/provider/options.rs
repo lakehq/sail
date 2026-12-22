@@ -10,7 +10,7 @@ use sail_common_datafusion::catalog::delta::DeltaProtocolInfo;
 pub use sail_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
-    TemporaryViewSource,
+    TemporaryViewSource, ViewResolutionContext,
 };
 use serde::{Deserialize, Serialize};
 
@@ -239,6 +239,7 @@ pub struct DropTableOptions {
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CreateViewOptions {
+    pub resolution_context: Option<ViewResolutionContext>,
     pub columns: Vec<CreateViewColumnOptions>,
     pub definition: String,
     pub if_not_exists: bool,

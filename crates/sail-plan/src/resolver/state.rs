@@ -9,7 +9,7 @@ use datafusion_expr::{Expr, LogicalPlan, TableSource};
 use sail_catalog::lakehouse::{LakehouseResolvedTable, catalog_table_id};
 use sail_common::spec;
 use sail_common_datafusion::catalog::lakehouse::CatalogTableIdentity;
-use sail_common_datafusion::catalog::{TableKind, TableStatus};
+use sail_common_datafusion::catalog::{TableKind, TableStatus, ViewResolutionContext};
 use sail_common_datafusion::datasource::LakeSnapshotPins;
 
 use crate::error::{PlanError, PlanResult};
@@ -340,6 +340,8 @@ pub(super) struct PlanResolverState {
     missing_input_boundaries: MissingInputBoundaries,
     /// The aggregate state for the current query.
     aggregate_state: AggregateState,
+    /// Persistent views currently being expanded, using the statement lookup cache's identities.
+    active_views: Vec<CatalogTableLookup>,
     /// The CTEs for the current query.
     ctes: HashMap<TableReference, Arc<CteInfo>>,
     /// Output attributes of the CTE definitions referenced so far; later references renew them.
@@ -409,6 +411,7 @@ impl PlanResolverState {
             missing_input_boundaries: MissingInputBoundaries::default(),
             aggregate_state: AggregateState::default(),
             ctes: HashMap::new(),
+            active_views: Vec::new(),
             cte_reference_origins: HashSet::new(),
             next_cte_definition_index: 0,
             shared_cte_definitions: Vec::new(),
@@ -708,6 +711,33 @@ impl PlanResolverState {
 
     pub fn enter_cte_scope(&mut self) -> CteScope<'_> {
         CteScope::new(self)
+    }
+
+    pub fn enter_view_scope(&mut self, view: &CatalogTableLookup) -> PlanResult<ViewScope<'_>> {
+        if self
+            .active_views
+            .iter()
+            .any(|active| Arc::ptr_eq(active, view))
+        {
+            return Err(PlanError::invalid(format!(
+                "Recursive view: {}",
+                view.0.name
+            )));
+        }
+        self.active_views.push(Arc::clone(view));
+        Ok(ViewScope {
+            previous_ctes: std::mem::take(&mut self.ctes),
+            state: self,
+        })
+    }
+
+    pub fn view_context(&self) -> Option<&ViewResolutionContext> {
+        match &self.active_views.last()?.0.kind {
+            TableKind::View {
+                resolution_context, ..
+            } => resolution_context.as_ref(),
+            _ => None,
+        }
     }
 
     pub fn get_cte(&self, table_ref: &TableReference) -> Option<Arc<CteInfo>> {
@@ -1132,6 +1162,24 @@ impl<'a> CteScope<'a> {
 
 impl Drop for CteScope<'_> {
     fn drop(&mut self) {
+        self.state.ctes = std::mem::take(&mut self.previous_ctes);
+    }
+}
+
+pub(crate) struct ViewScope<'a> {
+    state: &'a mut PlanResolverState,
+    previous_ctes: HashMap<TableReference, Arc<CteInfo>>,
+}
+
+impl ViewScope<'_> {
+    pub(crate) fn state(&mut self) -> &mut PlanResolverState {
+        self.state
+    }
+}
+
+impl Drop for ViewScope<'_> {
+    fn drop(&mut self) {
+        self.state.active_views.pop();
         self.state.ctes = std::mem::take(&mut self.previous_ctes);
     }
 }

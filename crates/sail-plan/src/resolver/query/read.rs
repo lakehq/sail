@@ -266,6 +266,16 @@ impl PlanResolver<'_> {
         required_format: Option<&str>,
         state: &mut PlanResolverState,
     ) -> Result<CatalogTableLookup, CatalogError> {
+        if let Some(context) = state.view_context() {
+            // Caller temporary views and unqualified lookup cache entries must not
+            // shadow dependencies resolved in the view's namespace.
+            let table = manager.resolve_view_dependency(context, reference)?;
+            return if required_format.is_some() {
+                Self::lookup_catalog_table(manager, &table, state).await
+            } else {
+                Self::lookup_catalog_object(manager, table, state).await
+            };
+        }
         if required_format.is_some() {
             Self::lookup_catalog_table(manager, reference, state).await
         } else {
@@ -445,19 +455,19 @@ impl PlanResolver<'_> {
             TableKind::View {
                 definition,
                 columns,
-                comment: _,
-                properties: _,
+                ..
             } => {
                 if temporal.is_some() {
                     return Err(PlanError::unsupported(
                         "SQL time travel is not supported for views",
                     ));
                 }
+                let mut scope = state.enter_view_scope(&lookup)?;
                 self.resolve_table_view(
                     definition.clone(),
                     columns.clone(),
                     table_reference.clone(),
-                    state,
+                    scope.state(),
                 )
                 .await?
             }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use sail_common::utils::string::spark_case_insensitive_name_eq;
-use sail_common_datafusion::catalog::{TableKind, TableStatus};
+use sail_common_datafusion::catalog::{TableKind, TableStatus, ViewResolutionContext};
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::manager::CatalogManager;
@@ -280,6 +280,35 @@ impl CatalogManager {
     pub async fn get_view<T: AsRef<str>>(&self, view: &[T]) -> CatalogResult<TableStatus> {
         let (provider, database, view) = self.resolve_object(view)?;
         provider.get_view(&database, &view).await
+    }
+
+    pub fn view_resolution_context(&self) -> CatalogResult<ViewResolutionContext> {
+        let state = self.state()?;
+        Ok(ViewResolutionContext {
+            catalog: state.default_catalog.to_string(),
+            namespace: state.default_database.clone().into(),
+        })
+    }
+
+    /// Qualify a persistent view dependency using the defaults saved with its SQL.
+    pub fn resolve_view_dependency(
+        &self,
+        context: &ViewResolutionContext,
+        reference: &[String],
+    ) -> CatalogResult<Vec<String>> {
+        let state = self.state()?;
+        if let [first, _, ..] = reference
+            && state.catalogs.contains_key(first.as_str())
+        {
+            return Ok(reference.to_vec());
+        }
+        state.get_catalog(&context.catalog)?;
+        let mut parts = vec![context.catalog.clone()];
+        if reference.len() == 1 {
+            parts.extend_from_slice(&context.namespace);
+        }
+        parts.extend_from_slice(reference);
+        Ok(parts)
     }
 
     pub async fn rename_view(
