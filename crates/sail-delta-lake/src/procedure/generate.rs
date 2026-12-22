@@ -9,7 +9,7 @@ use bytes::Bytes;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result, internal_datafusion_err, plan_err};
 use datafusion::execution::SessionState;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, stream::FuturesUnordered};
 use object_store::path::{Path, PathPart};
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use sail_common::utils::hive_partition::{escape_path_name, get_partition_value_string};
@@ -209,6 +209,30 @@ fn manifest_entry_uri(table_url: &Url, add_path: &str) -> Result<String> {
     Ok(uri)
 }
 
+// Dropping a buffered stream on the first error can interrupt a local PUT
+// between staging and rename. Stop scheduling new work, but let each started
+// operation finish before the caller can retry.
+async fn run_manifest_operations<T>(
+    mut operations: impl Iterator<Item = impl Future<Output = Result<T>>>,
+    concurrency: usize,
+) -> Result<Vec<T>> {
+    let mut pending: FuturesUnordered<_> = operations.by_ref().take(concurrency).collect();
+    let mut completed = Vec::new();
+    while let Some(result) = pending.next().await {
+        match result {
+            Ok(value) => completed.push(value),
+            Err(err) => {
+                while pending.next().await.is_some() {}
+                return Err(err);
+            }
+        }
+        if let Some(next) = operations.next() {
+            pending.push(next);
+        }
+    }
+    Ok(completed)
+}
+
 async fn write_manifests(
     store: &Arc<dyn ObjectStore>,
     desired: &BTreeMap<Path, Vec<String>>,
@@ -228,31 +252,28 @@ async fn write_manifests(
             (path.clone(), payload)
         })
         .collect();
-    futures::stream::iter(writes)
-        .map(|(path, payload)| {
-            let store = Arc::clone(store);
-            async move {
-                if local {
-                    // LocalFileSystem stages PUTs as <name>#<number>. Keep both the upload
-                    // and the staged object hidden from readers until the atomic rename.
-                    let parent = path.parent().ok_or_else(|| {
-                        internal_datafusion_err!("missing manifest parent directory")
-                    })?;
-                    let staged = parent.join(format!(".manifest-{}", uuid::Uuid::new_v4()));
-                    store.put(&staged, payload).await?;
-                    if let Err(err) = store.rename(&staged, &path).await {
-                        let _ = store.delete(&staged).await;
-                        return Err(err.into());
-                    }
-                } else {
-                    store.put(&path, payload).await?;
+    let operations = writes.into_iter().map(|(path, payload)| {
+        let store = Arc::clone(store);
+        async move {
+            if local {
+                // LocalFileSystem stages PUTs as <name>#<number>. Keep both the upload
+                // and the staged object hidden from readers until the atomic rename.
+                let parent = path
+                    .parent()
+                    .ok_or_else(|| internal_datafusion_err!("missing manifest parent directory"))?;
+                let staged = parent.join(format!(".manifest-{}", uuid::Uuid::new_v4()));
+                store.put(&staged, payload).await?;
+                if let Err(err) = store.rename(&staged, &path).await {
+                    let _ = store.delete(&staged).await;
+                    return Err(err.into());
                 }
-                Ok::<_, DataFusionError>(())
+            } else {
+                store.put(&path, payload).await?;
             }
-        })
-        .buffer_unordered(concurrency)
-        .try_collect::<Vec<_>>()
-        .await?;
+            Ok::<_, DataFusionError>(())
+        }
+    });
+    run_manifest_operations(operations, concurrency).await?;
     Ok(())
 }
 
@@ -385,19 +406,16 @@ async fn delete_stale_manifests(
     stale: Vec<Path>,
     concurrency: usize,
 ) -> Result<Vec<Path>> {
-    futures::stream::iter(stale)
-        .map(|path| {
-            let store = Arc::clone(store);
-            async move {
-                match store.delete(&path).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(path),
-                    Err(err) => Err(DataFusionError::ObjectStore(Box::new(err))),
-                }
+    let operations = stale.into_iter().map(|path| {
+        let store = Arc::clone(store);
+        async move {
+            match store.delete(&path).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(path),
+                Err(err) => Err(DataFusionError::ObjectStore(Box::new(err))),
             }
-        })
-        .buffer_unordered(concurrency)
-        .try_collect()
-        .await
+        }
+    });
+    run_manifest_operations(operations, concurrency).await
 }
 
 /// Remove empty partition directories left behind under `_symlink_format_manifest/` on local storage.
@@ -461,6 +479,35 @@ mod tests {
             ],
             procedure,
         }
+    }
+
+    #[tokio::test]
+    async fn failed_manifest_operation_drains_started_writes_and_stops_scheduling() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let failure = tokio::sync::Notify::new();
+        let finished = AtomicBool::new(false);
+        let operations = (0..3).map(|index| {
+            let finished = &finished;
+            let failure = &failure;
+            async move {
+                match index {
+                    0 => {
+                        failure.notified().await;
+                        finished.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    1 => {
+                        failure.notify_one();
+                        plan_err!("write failed")
+                    }
+                    _ => unreachable!("no more writes should start after an error"),
+                }
+            }
+        });
+        let result = run_manifest_operations(operations, 2).await;
+        assert!(result.is_err());
+        assert!(finished.load(Ordering::SeqCst));
     }
 
     #[test]

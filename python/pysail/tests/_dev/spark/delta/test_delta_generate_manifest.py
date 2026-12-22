@@ -428,6 +428,40 @@ def test_generate_manifest_keeps_repopulated_partition_under_read_only_parent(sp
     _assert_manifest_matches_delta_log(path, expected_num_files=1)
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="Requires POSIX directory permissions",
+)
+def test_generate_manifest_failure_does_not_strand_sibling_uploads(spark, tmp_path):
+    path = tmp_path / "table"
+    target = f"delta.`{path}`"
+    spark.sql(f"CREATE TABLE {target} (id INT, p STRING) USING delta PARTITIONED BY (p)").collect()
+    spark.sql(
+        f"INSERT INTO {target} VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e'),(6,'f'),(7,'g'),(8,'h')"  # noqa: S608
+    ).collect()
+    generate = f"GENERATE symlink_format_manifest FOR TABLE {target}"
+    spark.sql(generate).collect()
+    root = path / _MANIFEST_DIR
+    blocked = root / "p=d"
+    mode = blocked.stat().st_mode
+    try:
+        blocked.chmod(0o555)
+        with pytest.raises(Exception, match=r"(?i)permission denied"):
+            spark.sql(generate).collect()
+    finally:
+        blocked.chmod(mode)
+
+    spark.sql(generate).collect()
+    assert not list(root.rglob(".manifest-*"))
+    # A hidden staged file would keep an old partition visible to Hive.
+    spark.createDataFrame([(200, "new")], "id INT, p STRING").write.format("delta").mode("overwrite").option(
+        "overwriteSchema", "true"
+    ).save(str(path))
+    spark.sql(generate).collect()
+    assert list(root.iterdir()) == [root / "manifest"]
+    _assert_manifest_matches_delta_log(path, expected_num_files=1)
+
+
 def test_generate_manifest_preflights_blocked_output_before_replacing_checksummed_manifests(spark, tmp_path):
     path = tmp_path / "table"
     target = f"delta.`{path}`"
