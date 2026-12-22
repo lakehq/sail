@@ -2046,6 +2046,16 @@ impl CatalogProvider for GlueCatalogProvider {
             hive::uses_spark_datasource_provider(format_info.logical_format),
         );
 
+        let mut table_input = hive::build_table_input(
+            table,
+            storage_descriptor,
+            partition_columns,
+            comment.as_deref(),
+            properties,
+            format_info.logical_format,
+            replacement.is_external,
+        )?;
+
         if replacement.existing {
             // Re-verify catalog preconditions before committing `_delta_log`.
             let existing_table = match client
@@ -2097,15 +2107,6 @@ impl CatalogProvider for GlueCatalogProvider {
             // Commit to `_delta_log` atomically. If this fails, Glue is untouched.
             publication.await?;
 
-            let mut table_input = hive::build_table_input(
-                table,
-                storage_descriptor,
-                partition_columns,
-                comment.as_deref(),
-                properties,
-                format_info.logical_format,
-                replacement.is_external,
-            )?;
             if let Some(existing_type) = existing_table.table_type().filter(|s| !s.is_empty()) {
                 table_input.table_type = Some(existing_type.to_string());
             }
@@ -2137,17 +2138,32 @@ impl CatalogProvider for GlueCatalogProvider {
             };
         }
 
-        // New table creation via `CREATE OR REPLACE`: commit version 0 first, then register.
+        // Check the raw entry, including views. A concurrent creator may already own this path.
+        match client
+            .get_table()
+            .set_catalog_id(self.catalog_id())
+            .database_name(&database_name)
+            .name(table)
+            .send()
+            .await
+        {
+            Ok(_) => {
+                return Err(CatalogError::Conflict(format!(
+                    "Table '{database_name}.{table}' was concurrently created"
+                )));
+            }
+            Err(err)
+                if err
+                    .as_service_error()
+                    .is_some_and(|e| e.is_entity_not_found_exception()) => {}
+            Err(err) => {
+                return Err(CatalogError::External(format!(
+                    "Failed to verify Glue table before replacement: {}",
+                    DisplayErrorContext(&err)
+                )));
+            }
+        }
         publication.await?;
-        let table_input = hive::build_table_input(
-            table,
-            storage_descriptor,
-            partition_columns,
-            comment.as_deref(),
-            properties,
-            format_info.logical_format,
-            replacement.is_external,
-        )?;
         match client
             .create_table()
             .set_catalog_id(self.catalog_id())
@@ -4061,6 +4077,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!staged_missing.replacement.existing);
+        // A name that appeared during preparation must prevent storage publication.
+        state.lock().unwrap().table_exists = true;
+        let called = Arc::clone(&pub_called);
+        let preflight = provider
+            .publish_table_replacement(
+                staged_missing.replacement.clone(),
+                Box::pin(async move {
+                    called.store(true, Ordering::SeqCst);
+                    Ok(())
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(preflight, CatalogError::Conflict(_)));
+        assert!(!pub_called.load(Ordering::SeqCst));
+        assert!(state.lock().unwrap().last_create_body.is_none());
+        state.lock().unwrap().table_exists = false;
+        // Registration without a storage change retains the ordinary CreateTable conflict.
         state.lock().unwrap().fail_create_already_exists = true;
         let create_conflict = provider
             .publish_table_replacement(staged_missing.replacement, Box::pin(async { Ok(()) }))

@@ -285,10 +285,6 @@ pub(crate) async fn replace_delta_table_with_lock(
             )));
         }
 
-        // Commit to `_delta_log` atomically while holding the HMS table lock.
-        publication.await?;
-        storage_committed = true;
-
         // Hive Metastore forbids changing `partition_keys` via `alter_table`.
         // Newly created Sail and Spark+Delta-Spark HMS Delta tables leave `partition_keys`
         // empty, so all columns go into `sd.cols`. If an existing legacy table already has
@@ -376,6 +372,10 @@ pub(crate) async fn replace_delta_table_with_lock(
         }
         hms_table.parameters = Some(parameters);
         inject_spark_metadata(&mut hms_table, &columns, &[], "delta")?;
+
+        // Commit to `_delta_log` atomically while holding the HMS table lock.
+        publication.await?;
+        storage_committed = true;
 
         HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
     }

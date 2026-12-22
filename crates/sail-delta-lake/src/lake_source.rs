@@ -2516,29 +2516,10 @@ impl DeltaLakeSource {
         }
 
         let commit_properties = CommitProperties::from_session_config(ctx.session_config())?;
-        let publication = Box::pin(async move {
-            CommitBuilder::from(commit_properties)
-                .with_actions(actions)
-                .build(replace_snapshot, log_store, operation)
-                .await
-                .map(|_| ())
-                .map_err(crate::physical_plan::delta_error_to_catalog_error)
-        });
-        manager
-            .publish_table_replacement(replacement, publication)
-            .await
-            .map_err(|err| {
-                let is_unknown = matches!(
-                    &err,
-                    sail_catalog::error::CatalogError::CommitStateUnknown(_)
-                );
-                let df_err = DataFusionError::External(Box::new(err));
-                if is_unknown {
-                    NonRetryableError::wrap(df_err)
-                } else {
-                    df_err
-                }
-            })?;
+        let commit = CommitBuilder::from(commit_properties)
+            .with_actions(actions)
+            .build(replace_snapshot, log_store, operation);
+        crate::physical_plan::publish_delta_replacement(&manager, replacement, commit).await?;
         Ok(())
     }
 }

@@ -365,10 +365,11 @@ def test_hms_delta_replace_concurrent_write_conflict(
     assert jvm_spark.table(fqn).columns == ["id", "label"]
 
 
-class _AlterTableDropProxy:
-    """TCP proxy forwarding HMS Thrift traffic until an armed `alter_table` call arrives."""
+class _HmsDropProxy:
+    """TCP proxy forwarding HMS Thrift traffic until an armed call arrives."""
 
-    def __init__(self, upstream_host: str, upstream_port: int) -> None:
+    def __init__(self, upstream_host: str, upstream_port: int, method: bytes) -> None:
+        self._method = method
         self._upstream = (upstream_host, upstream_port)
         self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -397,13 +398,13 @@ class _AlterTableDropProxy:
             client.close()
             return
 
-        def forward(src: socket.socket, dst: socket.socket, *, inspect_alter: bool) -> None:
+        def forward(src: socket.socket, dst: socket.socket, *, inspect_request: bool) -> None:
             try:
                 while True:
                     chunk = src.recv(65536)
                     if not chunk:
                         break
-                    if inspect_alter and self.armed and b"alter_table" in chunk:
+                    if inspect_request and self.armed and self._method in chunk:
                         with self._lock:
                             self.dropped_count += 1
                             self.armed = False
@@ -417,8 +418,8 @@ class _AlterTableDropProxy:
                 with suppress(OSError):
                     dst.shutdown(socket.SHUT_RDWR)
 
-        t1 = threading.Thread(target=forward, args=(client, upstream), kwargs={"inspect_alter": True}, daemon=True)
-        t2 = threading.Thread(target=forward, args=(upstream, client), kwargs={"inspect_alter": False}, daemon=True)
+        t1 = threading.Thread(target=forward, args=(client, upstream), kwargs={"inspect_request": True}, daemon=True)
+        t2 = threading.Thread(target=forward, args=(upstream, client), kwargs={"inspect_request": False}, daemon=True)
         t1.start()
         t2.start()
         t1.join()
@@ -449,7 +450,7 @@ def test_hms_delta_replace_publish_timeout_returns_unknown_state(
     assert [v for v, _ in _s3_delta_commits(location, hms_s3_env)] == [0, 1]
 
     upstream_host, upstream_port_str = hms_s3_metastore_endpoint.rsplit(":", 1)
-    proxy = _AlterTableDropProxy(upstream_host, int(upstream_port_str))
+    proxy = _HmsDropProxy(upstream_host, int(upstream_port_str), b"alter_table")
     try:
         catalogs_config = f'[{{name="sail", type="hms", uris=["127.0.0.1:{proxy.port}"]}}]'
         with (
@@ -475,6 +476,45 @@ def test_hms_delta_replace_publish_timeout_returns_unknown_state(
     assert [(r.k, r.v) for r in spark.sql(f"SELECT k, v FROM {fqn}").collect()] == [(2, "after")]
     jvm_spark.catalog.refreshTable(fqn)
     assert [(r.k, r.v) for r in jvm_spark.sql(f"SELECT k, v FROM {fqn}").collect()] == [(2, "after")]
+
+
+@pytest.mark.parametrize("kind", ["query", "schema"])
+def test_hms_delta_replace_registration_failure_after_commit(
+    spark: SparkSession,
+    hms_s3_database: str,
+    hms_s3_metastore_endpoint: str,
+    hms_s3_env: dict[str, str],
+    kind: str,
+) -> None:
+    table = f"delta_registration_failure_{kind}"
+    fqn = f"{hms_s3_database}.{table}"
+    location = f"s3://hms-warehouse/{hms_s3_database}/{table}"
+    if kind == "query":
+        spark.sql("SELECT 1 AS id").write.format("delta").save(location)
+        sql = f"CREATE OR REPLACE TABLE {fqn} USING delta LOCATION '{location}' AS SELECT 8 AS id"
+    else:
+        sql = f"CREATE OR REPLACE TABLE {fqn} (id INT) USING delta LOCATION '{location}'"
+
+    upstream_host, upstream_port = hms_s3_metastore_endpoint.rsplit(":", 1)
+    proxy = _HmsDropProxy(upstream_host, int(upstream_port), b"create_table")
+    try:
+        catalogs_config = f'[{{name="sail", type="hms", uris=["127.0.0.1:{proxy.port}"]}}]'
+        with (
+            spark_connect_server(envs={"SAIL_CATALOG__LIST": catalogs_config, **hms_s3_env}) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            faulty_spark = sessions.create()
+            assert not faulty_spark.catalog.tableExists(fqn)
+            proxy.armed = True
+            with pytest.raises(PySparkException, match=r"Delta log commit succeeded.*catalog publication failed"):
+                faulty_spark.sql(sql).collect()
+            assert proxy.dropped_count == 1
+    finally:
+        proxy.close()
+
+    assert not spark.catalog.tableExists(fqn)
+    assert [v for v, _ in _s3_delta_commits(location, hms_s3_env)] == ([0, 1] if kind == "query" else [0])
+    assert [row.id for row in spark.read.format("delta").load(location).collect()] == ([8] if kind == "query" else [])
 
 
 def _hms_table_properties(jvm_spark: SparkSession, database: str, table: str) -> dict[str, str]:

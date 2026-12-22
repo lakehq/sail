@@ -37,7 +37,7 @@ pub use action_schema::{
 };
 pub use commit_exec::{DeltaCommitExec, DeltaStagedCreate};
 pub(crate) use commit_exec::{
-    delta_error_to_catalog_error, merge_identity_high_water_marks,
+    merge_identity_high_water_marks, publish_delta_replacement,
     sync_identity_high_water_mark_in_schema,
 };
 pub use discovery_exec::DeltaDiscoveryExec;

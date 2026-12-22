@@ -1260,41 +1260,14 @@ impl ExecutionPlan for DeltaCommitExec {
                 if identity_only_metadata_update {
                     commit_properties = commit_properties.with_tag(IDENTITY_COMMITINFO_TAG, "true");
                 }
-                let (tx, rx) = tokio::sync::oneshot::channel();
                 let mut builder =
                     CommitBuilder::from(commit_properties).with_actions(final_actions);
                 if let Some(read_scope) = explicit_read_scope {
                     builder = builder.with_read_scope(read_scope);
                 }
-                let reference_for_commit = reference.clone();
-                let log_store_for_commit = log_store.clone();
-                let publication = Box::pin(async move {
-                    let finalized = builder
-                        .build(reference_for_commit, log_store_for_commit, operation)
-                        .await
-                        .map_err(delta_error_to_catalog_error)?;
-                    let _ = tx.send(finalized);
-                    Ok(())
-                });
+                let commit = builder.build(reference.clone(), log_store.clone(), operation);
                 let manager = context.extension::<CatalogManager>()?;
-                manager
-                    .publish_table_replacement(replacement, publication)
-                    .await
-                    .map_err(|err| {
-                        let is_unknown = matches!(&err, CatalogError::CommitStateUnknown(_));
-                        let df_err = DataFusionError::External(Box::new(err));
-                        if is_unknown {
-                            NonRetryableError::wrap(df_err)
-                        } else {
-                            df_err
-                        }
-                    })?;
-                rx.await.map_err(|_| {
-                    DataFusionError::Internal(
-                        "Delta replacement publication completed without commit metrics"
-                            .to_string(),
-                    )
-                })?
+                publish_delta_replacement(&manager, replacement, commit).await?
             } else {
                 operation_metrics.finalize_for(&operation);
                 result = commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
@@ -1355,7 +1328,51 @@ impl ExecutionPlan for DeltaCommitExec {
     }
 }
 
-pub(crate) fn delta_error_to_catalog_error(err: DeltaError) -> CatalogError {
+/// A replacement may fail to register after committing storage. Only a successful log
+/// commit makes a subsequent catalog conflict unsafe to retry. Registration-only paths
+/// use the catalog directly and retain their normal conflict handling.
+pub(crate) async fn publish_delta_replacement(
+    manager: &CatalogManager,
+    replacement: TableReplacement,
+    commit: crate::transaction::PreCommit,
+) -> Result<FinalizedCommit> {
+    let name = replacement.catalog_table.join(".");
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let publication = Box::pin(async move {
+        let finalized = commit.await.map_err(delta_error_to_catalog_error)?;
+        let _ = tx.send(finalized);
+        Ok(())
+    });
+    if let Err(err) = manager
+        .publish_table_replacement(replacement, publication)
+        .await
+    {
+        let err = if rx.try_recv().is_ok() {
+            CatalogError::CommitStateUnknown(
+                format!(
+                    "Delta log commit succeeded for '{name}', but catalog publication failed: {err}"
+                )
+                .into(),
+            )
+        } else {
+            err
+        };
+        let is_unknown = matches!(&err, CatalogError::CommitStateUnknown(_));
+        let err = DataFusionError::External(Box::new(err));
+        return Err(if is_unknown {
+            NonRetryableError::wrap(err)
+        } else {
+            err
+        });
+    }
+    rx.await.map_err(|_| {
+        DataFusionError::Internal(
+            "Delta replacement publication completed without commit metrics".to_string(),
+        )
+    })
+}
+
+fn delta_error_to_catalog_error(err: DeltaError) -> CatalogError {
     match &err {
         DeltaError::Transaction(crate::spec::TransactionError::CommitConflict(conflict)) => {
             return CatalogError::Conflict(conflict.to_string());

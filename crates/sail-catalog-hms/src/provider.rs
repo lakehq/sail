@@ -1591,7 +1591,6 @@ impl CatalogProvider for HmsCatalogProvider {
                 .await;
             }
 
-            publication.await?;
             let format = HiveCatalogFormat::from_format("delta")?;
             let columns_for_metadata = columns.clone();
             let mut hms_table = build_generic_table(
@@ -1610,6 +1609,23 @@ impl CatalogProvider for HmsCatalogProvider {
             inject_spark_metadata(&mut hms_table, &columns_for_metadata, &[], "delta")?;
 
             let (_, client) = self.current_client().await?;
+            match Self::get_table_with_client(
+                &client,
+                &db_name,
+                table,
+                "Failed to verify HMS table before replacement",
+            )
+            .await
+            {
+                Ok(_) => {
+                    return Err(CatalogError::Conflict(format!(
+                        "Table '{db_name}.{table}' was concurrently created"
+                    )));
+                }
+                Err(CatalogError::NotFound(_, _)) => {}
+                Err(err) => return Err(err),
+            }
+            publication.await?;
             return match client.create_table(hms_table).await {
                 Ok(sail_thrift::MaybeException::Ok(())) => Ok(()),
                 Ok(sail_thrift::MaybeException::Exception(
