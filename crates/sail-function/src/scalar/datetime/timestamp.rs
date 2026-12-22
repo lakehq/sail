@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, PrimitiveArray, new_empty_array, new_null_array};
+use arrow::array::{
+    Array, ArrayRef, PrimitiveArray, PrimitiveBuilder, new_empty_array, new_null_array,
+};
 use arrow::datatypes::{
     DataType, Date32Type, Date64Type, Field, FieldRef, TimeUnit, TimestampMicrosecondType,
 };
@@ -10,7 +12,9 @@ use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, inte
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common::datetime::calendar::{MICROS_PER_DAY, MILLIS_PER_DAY};
+use sail_common::datetime::calendar::{
+    MICROS_PER_DAY, MICROS_PER_SECOND, MILLIS_PER_DAY, civil_to_micros_i64,
+};
 use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone};
 use sail_common_datafusion::array::record_batch::cast_timestamp_array_tz_and_unit_masked;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
@@ -24,6 +28,79 @@ use crate::scalar::datetime::utils::format::DateTimeFormat;
 use crate::scalar::string::utils::memo::StrMemo;
 
 pub mod numeric;
+
+#[derive(Clone, Copy)]
+enum FixedDateTimePattern {
+    /// `yyyy/MM/dd HH:mm:ss` or `yyyy-MM-dd HH:mm:ss`
+    YmdHms { date_sep: u8 },
+}
+
+impl FixedDateTimePattern {
+    fn from_format(format: &str) -> Option<Self> {
+        match format {
+            "yyyy/MM/dd HH:mm:ss" => Some(Self::YmdHms { date_sep: b'/' }),
+            "yyyy-MM-dd HH:mm:ss" => Some(Self::YmdHms { date_sep: b'-' }),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn parse_local_micros(self, value: &str) -> Option<i64> {
+        match self {
+            Self::YmdHms { date_sep } => {
+                let Ok(
+                    [
+                        y0,
+                        y1,
+                        y2,
+                        y3,
+                        s0,
+                        m0,
+                        m1,
+                        s1,
+                        d0,
+                        d1,
+                        sp,
+                        h0,
+                        h1,
+                        c0,
+                        mi0,
+                        mi1,
+                        c1,
+                        sc0,
+                        sc1,
+                    ],
+                ) = <[u8; 19]>::try_from(value.as_bytes())
+                else {
+                    return None;
+                };
+                if s0 != date_sep || s1 != date_sep || sp != b' ' || c0 != b':' || c1 != b':' {
+                    return None;
+                }
+                let y_hi = parse_2_digits(y0, y1)?;
+                let y_lo = parse_2_digits(y2, y3)?;
+                let year = i64::from(y_hi) * 100 + i64::from(y_lo);
+                // `yyyy` is YearOfEra (1..=9999); let the general parser reject year 0000.
+                if year == 0 {
+                    return None;
+                }
+                let month = parse_2_digits(m0, m1)?;
+                let day = parse_2_digits(d0, d1)?;
+                let hour = parse_2_digits(h0, h1)?;
+                let minute = parse_2_digits(mi0, mi1)?;
+                let second = parse_2_digits(sc0, sc1)?;
+                civil_to_micros_i64(year, month, day, hour, minute, second, 0)
+            }
+        }
+    }
+}
+
+#[inline]
+fn parse_2_digits(b0: u8, b1: u8) -> Option<u8> {
+    let d0 = b0.wrapping_sub(b'0');
+    let d1 = b1.wrapping_sub(b'0');
+    (d0 <= 9 && d1 <= 9).then_some(d0 * 10 + d1)
+}
 
 /// Spark 2-argument formatted timestamp parser (`to_timestamp(str, fmt)`,
 /// `to_timestamp_ltz(str, fmt)`, `to_timestamp_ntz(str, fmt)`, `try_to_timestamp(str, fmt)`).
@@ -345,36 +422,85 @@ impl ScalarUDFImpl for Timestamp {
             }
         };
 
-        let values: Vec<Option<i64>> = if let Some(scalar_pat) = fmt_acc.as_scalar_str() {
+        let mut builder =
+            PrimitiveBuilder::<TimestampMicrosecondType>::with_capacity(val_acc.len());
+        if let Some(scalar_pat) = fmt_acc.as_scalar_str() {
             let Some(pat) = scalar_pat else {
                 return wrap_columnar_output(new_null_array(&out_dt, val_acc.len()), all_scalars);
             };
             let compiled = DateTimeFormat::for_parsing_cached(pat)?;
-            (0..val_acc.len())
-                .map(|i| match val_acc.value_at(i) {
-                    None => Ok(None),
-                    Some(s) => parse_one(s, compiled.as_ref()),
-                })
-                .collect::<Result<_>>()?
+            if let Some(fast) = FixedDateTimePattern::from_format(pat) {
+                if !is_ltz {
+                    for i in 0..val_acc.len() {
+                        match val_acc.value_at(i) {
+                            None => builder.append_null(),
+                            Some(s) => match fast.parse_local_micros(s) {
+                                Some(local_micros) => builder.append_value(local_micros),
+                                None => builder.append_option(parse_one(s, compiled.as_ref())?),
+                            },
+                        }
+                    }
+                } else if let Some(fixed_secs) = spark_tz.fixed_offset_secs() {
+                    let fixed_offset_micros = i64::from(fixed_secs) * MICROS_PER_SECOND;
+                    for i in 0..val_acc.len() {
+                        match val_acc.value_at(i) {
+                            None => builder.append_null(),
+                            Some(s) => {
+                                if let Some(local_micros) = fast.parse_local_micros(s)
+                                    && let Some(utc_micros) =
+                                        local_micros.checked_sub(fixed_offset_micros)
+                                {
+                                    builder.append_value(utc_micros);
+                                } else {
+                                    builder.append_option(parse_one(s, compiled.as_ref())?);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut local_span: Option<LocalSafeSpan> = None;
+                    for i in 0..val_acc.len() {
+                        match val_acc.value_at(i) {
+                            None => builder.append_null(),
+                            Some(s) => {
+                                if let Some(local_micros) = fast.parse_local_micros(s)
+                                    && let Some(utc_micros) = spark_tz.local_to_utc_ticks_with_span(
+                                        local_micros,
+                                        TimeUnit::Microsecond,
+                                        &mut local_span,
+                                    )
+                                {
+                                    builder.append_value(utc_micros);
+                                } else {
+                                    builder.append_option(parse_one(s, compiled.as_ref())?);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for i in 0..val_acc.len() {
+                    match val_acc.value_at(i) {
+                        None => builder.append_null(),
+                        Some(s) => builder.append_option(parse_one(s, compiled.as_ref())?),
+                    }
+                }
+            }
         } else {
             let mut fmt_memo = StrMemo::<Arc<DateTimeFormat>>::new();
-            (0..val_acc.len())
-                .map(|i| {
-                    let (Some(s), Some(pat)) = (val_acc.value_at(i), fmt_acc.value_at(i)) else {
-                        return Ok(None);
-                    };
-                    let compiled =
-                        fmt_memo.get_or_try_insert_ref(pat, DateTimeFormat::for_parsing_cached)?;
-                    parse_one(s, compiled.as_ref())
-                })
-                .collect::<Result<_>>()?
-        };
+            for i in 0..val_acc.len() {
+                let (Some(s), Some(pat)) = (val_acc.value_at(i), fmt_acc.value_at(i)) else {
+                    builder.append_null();
+                    continue;
+                };
+                let compiled =
+                    fmt_memo.get_or_try_insert_ref(pat, DateTimeFormat::for_parsing_cached)?;
+                builder.append_option(parse_one(s, compiled.as_ref())?);
+            }
+        }
 
         let tz_label = self.is_ltz.then(|| Arc::from("UTC"));
-        let out: ArrayRef = Arc::new(
-            PrimitiveArray::<TimestampMicrosecondType>::from_iter(values)
-                .with_timezone_opt(tz_label),
-        );
+        let out: ArrayRef = Arc::new(builder.finish().with_timezone_opt(tz_label));
         wrap_columnar_output(out, all_scalars)
     }
 }

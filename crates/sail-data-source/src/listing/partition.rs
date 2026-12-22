@@ -428,9 +428,17 @@ fn infer_partition_type(
             DataType::Utf8
         }
     };
-    match (current, &inferred) {
-        (DataType::Null, _) => inferred,
-        (a, b) if a == b => inferred,
+    merge_partition_types(current, &inferred, timestamp_type)
+}
+
+fn merge_partition_types(
+    current: &DataType,
+    incoming: &DataType,
+    timestamp_type: &DataType,
+) -> DataType {
+    match (current, incoming) {
+        (DataType::Null, other) | (other, DataType::Null) => other.clone(),
+        (a, b) if a == b => a.clone(),
         (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32) => DataType::Int64,
         (DataType::Int32, DataType::Float64) | (DataType::Float64, DataType::Int32) => {
             DataType::Float64
@@ -527,6 +535,46 @@ impl PartitionDiscovery {
             };
         }
         Ok(true)
+    }
+
+    pub(super) fn merge(&mut self, other: Self, options: Option<&BasePathOptions>) -> Result<()> {
+        self.conflicting_bases |= other.conflicting_bases;
+        if let Some(other_base) = other.base {
+            if options.is_some_and(|o| !o.ignore_invalid_paths)
+                && self
+                    .base
+                    .as_ref()
+                    .is_some_and(|b| !directory_names_match(b, &other_base, false))
+            {
+                self.conflicting_bases = true;
+            }
+            self.base.get_or_insert(other_base);
+        }
+        self.directories.extend(other.directories);
+        let Some(other_columns) = other.columns else {
+            return Ok(());
+        };
+        let Some(columns) = self.columns.as_mut() else {
+            self.columns = Some(other_columns);
+            return Ok(());
+        };
+        let case_sensitive = options.is_none_or(|o| o.case_sensitive);
+        if columns.len() != other_columns.len()
+            || columns
+                .iter()
+                .zip(&other_columns)
+                .any(|((key, _), (name, _))| !directory_names_match(key, name, case_sensitive))
+        {
+            return plan_err!("found mixed partition columns: {columns:?} and {other_columns:?}");
+        }
+        let timestamp_type = options
+            .and_then(|o| o.timestamp_type.as_ref())
+            .cloned()
+            .unwrap_or(DataType::Utf8);
+        for ((_, ty), (_, other_ty)) in columns.iter_mut().zip(other_columns) {
+            *ty = merge_partition_types(ty, &other_ty, &timestamp_type);
+        }
+        Ok(())
     }
 
     pub(super) fn has_partitions(&self) -> bool {

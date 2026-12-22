@@ -877,15 +877,29 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::Csv(r#gen::CsvExecNode {
                 base_config,
                 options,
+                eq_filters,
             }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
                 let options = try_decode_message::<gen_datafusion_common::CsvOptions>(&options)?;
                 let csv_options: CsvOptions = (&options).try_into()?;
                 let file_compression_type: FileCompressionType = csv_options.compression.into();
+                let eq_filters = eq_filters
+                    .into_iter()
+                    .map(|filter| {
+                        let column_index = usize::try_from(filter.column_index).map_err(|_| {
+                            plan_datafusion_err!(
+                                "CSV eq filter column index out of range: {}",
+                                filter.column_index
+                            )
+                        })?;
+                        Ok((column_index, filter.value))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 let config_options = ctx.session_config().options();
                 let source = CsvSource::new(table_schema)
                     .with_csv_options(csv_options)
+                    .with_eq_filters(eq_filters)
                     .with_session_timezone(session_time_zone(config_options).map(Arc::<str>::from))
                     .with_query_start(query_start(config_options));
                 let source = parse_protobuf_file_scan_config(
@@ -3398,9 +3412,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     let options = try_encode_message(gen_datafusion_common::CsvOptions::try_from(
                         &csv_options,
                     )?)?;
+                    let eq_filters = csv_source
+                        .eq_filters()
+                        .iter()
+                        .map(|(column_index, value)| r#gen::CsvEqFilter {
+                            column_index: *column_index as u64,
+                            value: value.clone(),
+                        })
+                        .collect();
                     NodeKind::Csv(r#gen::CsvExecNode {
                         base_config,
                         options,
+                        eq_filters,
                     })
                 } else if let Some(parquet_source) = file_source.downcast_ref::<ParquetSource>() {
                     // The Parquet node carries the adapter configuration separately.
@@ -13898,6 +13921,44 @@ mod tests {
 
         downcast_udf::<WithMetadataFunc>(&decoded, "WithMetadataFunc")?;
         assert_eq!(decoded.name(), "with_metadata");
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_csv_exec_node_preserves_eq_filters() -> Result<()> {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let codec = RemoteExecutionCodec;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        let eq_filters = vec![(0, b"D".to_vec()), (1, b"DUNIT".to_vec())];
+        let csv_source =
+            CsvSource::new(TableSchema::from(schema)).with_eq_filters(eq_filters.clone());
+        let file_scan = FileScanConfigBuilder::new(
+            datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+            Arc::new(csv_source),
+        )
+        .build();
+        let plan = DataSourceExec::from_data_source(file_scan);
+        let remote = Arc::new(RemoteDataSourceExec::new(plan.as_ref()));
+        let converter = datafusion_proto::physical_plan::DefaultPhysicalProtoConverter {};
+
+        let mut buf = Vec::new();
+        codec.try_encode(remote, &mut buf, &converter)?;
+        let decoded = codec.try_decode(&buf, &[], &ctx.task_ctx(), &converter)?;
+        let data_source = decoded
+            .downcast_ref::<DataSourceExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected DataSourceExec"))?;
+        let scan_config = data_source
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .ok_or_else(|| plan_datafusion_err!("expected FileScanConfig"))?;
+        let decoded_csv = scan_config
+            .file_source()
+            .downcast_ref::<CsvSource>()
+            .ok_or_else(|| plan_datafusion_err!("expected CsvSource"))?;
+        assert_eq!(decoded_csv.eq_filters(), eq_filters.as_slice());
         Ok(())
     }
 }

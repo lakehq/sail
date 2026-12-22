@@ -17,6 +17,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::{SortOptions, filter_record_batch};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::runtime::SpawnedTask;
 use datafusion::execution::context::TaskContext;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, OrderingRequirements, PhysicalSortExpr};
@@ -859,12 +860,61 @@ impl DeltaWriterExec {
                 return internal_err!("tracked identity missing from Delta writer schema");
             }
             let mut total_rows = 0u64;
-            let mut data = stream;
+            let input_schema = stream.schema();
+            // Decouple upstream scan/transform from Parquet encoding and object-store uploads
+            // using a small bounded channel when running inside a Tokio runtime so I/O and CPU
+            // overlap without unbounded buffering.
+            enum InputBatches {
+                Prefetched {
+                    rx: tokio::sync::mpsc::Receiver<Result<RecordBatch>>,
+                    producer: Option<SpawnedTask<()>>,
+                },
+                Direct(SendableRecordBatchStream),
+            }
+            impl InputBatches {
+                async fn next(&mut self) -> Option<Result<RecordBatch>> {
+                    match self {
+                        Self::Prefetched { rx, producer } => match rx.recv().await {
+                            Some(item) => Some(item),
+                            None => {
+                                if let Some(handle) = producer.take()
+                                    && let Err(err) = handle.join().await
+                                {
+                                    return Some(Err(DataFusionError::ExecutionJoin(Box::new(
+                                        err,
+                                    ))));
+                                }
+                                None
+                            }
+                        },
+                        Self::Direct(stream) => stream.next().await,
+                    }
+                }
+            }
+            const WRITE_PREFETCH_BATCHES: usize = 4;
+            let mut data = if tokio::runtime::Handle::try_current().is_ok() {
+                let (tx, rx) = tokio::sync::mpsc::channel(WRITE_PREFETCH_BATCHES);
+                let producer = SpawnedTask::spawn(async move {
+                    let mut stream = stream;
+                    while let Some(batch_result) = stream.next().await {
+                        let is_err = batch_result.is_err();
+                        if tx.send(batch_result).await.is_err() || is_err {
+                            break;
+                        }
+                    }
+                });
+                InputBatches::Prefetched {
+                    rx,
+                    producer: Some(producer),
+                }
+            } else {
+                InputBatches::Direct(stream)
+            };
             let mut write_time_ms: u64 = 0;
             let uses_writer_metrics = options.is_metric_column(OPERATION_COLUMN);
             let count_source = options.is_metric_column(MERGE_SOURCE_METRIC_COLUMN);
             let mut merge_row_metrics = if uses_writer_metrics {
-                MergeRowMetrics::try_new(data.schema().as_ref())?
+                MergeRowMetrics::try_new(input_schema.as_ref())?
             } else {
                 MergeRowMetrics::default()
             };
