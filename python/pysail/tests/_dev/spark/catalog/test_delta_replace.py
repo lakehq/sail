@@ -1327,3 +1327,87 @@ def test_memory_delta_overwrite_accepts_nested_nulls(
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("query", "merge_schema", "error"),
+    [
+        ("CAST(2 AS SMALLINT) AS k, 3 AS z", False, "DELTA_GENERATED_COLUMNS_DATA_TYPE_MISMATCH"),
+        ("CAST(2 AS TINYINT) AS k, 3 AS v, 3 AS z", True, "DELTA_GENERATED_COLUMNS_DATA_TYPE_MISMATCH"),
+        ("NULL AS k, CAST(NULL AS INT) AS v, 3 AS z", False, "DELTA_GENERATED_COLUMNS_DATA_TYPE_MISMATCH"),
+        ("2 AS k, CAST(3 AS SMALLINT) AS z", False, None),
+        ("2 AS k, CAST(3 AS SMALLINT) AS v, 3 AS z", True, None),
+    ],
+)
+def test_memory_delta_overwrite_type_changes_on_generated_dependencies(
+    spark: SparkSession, tmp_path: Path, *, query: str, merge_schema: bool, error: str | None
+) -> None:
+    table = "default.delta_overwrite_generated_dependency_type"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (k INT, v INT GENERATED ALWAYS AS (k + 1), z INT) USING delta LOCATION '{location}'"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1, 2, 3)")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        writer = (
+            spark.sql(f"SELECT {query}")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("mergeSchema", merge_schema)
+        )
+        if error:
+            with pytest.raises(PySparkException, match=error):
+                writer.saveAsTable(table)
+            assert not spark.catalog.tableExists(table)
+            assert _delta_log_commits(table_dir) == commits
+            rows = spark.read.format("delta").load(str(table_dir)).collect()
+            assert [tuple(row) for row in rows] == [(1, 2, 3)]
+        else:
+            writer.saveAsTable(table)
+            assert [tuple(row) for row in spark.table(table).collect()] == [(2, 3, 3)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(("merge_schema", "with_default"), [(False, False), (True, True)])
+def test_memory_delta_overwrite_type_changes_on_check_dependencies(
+    spark: SparkSession, tmp_path: Path, *, merge_schema: bool, with_default: bool
+) -> None:
+    table = "default.delta_overwrite_check_dependency_type"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    default = ", v INT DEFAULT 9" if with_default else ""
+    feature = ", 'delta.feature.allowColumnDefaults'='supported'" if with_default else ""
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (k STRUCT<a:INT,b:INT>{default}) USING delta LOCATION '{location}' "
+            f"TBLPROPERTIES ('delta.constraints.positive'='k.a > 0'{feature})"
+        )
+        spark.sql(f"INSERT INTO {table} (k) VALUES (named_struct('a',1,'b',2))")
+        original = spark.table(table).collect()
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+
+        def overwrite(a: str, b: str) -> None:
+            (
+                spark.sql(f"SELECT named_struct('a',{a},'b',{b}) AS k")
+                .write.format("delta")
+                .mode("overwrite")
+                .option("path", str(table_dir))
+                .option("mergeSchema", merge_schema)
+                .saveAsTable(table)
+            )
+
+        with pytest.raises(PySparkException, match="DELTA_CONSTRAINT_DATA_TYPE_MISMATCH"):
+            overwrite("CAST(3 AS SMALLINT)", "4")
+        assert not spark.catalog.tableExists(table)
+        assert _delta_log_commits(table_dir) == commits
+        assert spark.read.format("delta").load(str(table_dir)).collect() == original
+        overwrite("3", "CAST(4 AS SMALLINT)")
+        assert [(row.k.a, row.k.b) for row in spark.table(table).collect()] == [(3, 4)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

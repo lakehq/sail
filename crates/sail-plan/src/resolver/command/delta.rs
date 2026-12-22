@@ -600,8 +600,16 @@ impl PlanResolver<'_> {
         };
         if is_full_overwrite {
             Self::validate_delta_writer_columns(input.schema(), &table_info, mode)?;
-            self.validate_delta_overwrite_input(input.schema(), &table_info.columns, state)
-                .await?;
+            if has_column_expressions || !constraints.is_empty() {
+                self.validate_delta_write_types(input.schema(), &table_info, merge_schema)?;
+            }
+            self.validate_delta_overwrite_input(
+                input.schema(),
+                &table_info.columns,
+                &constraints,
+                state,
+            )
+            .await?;
         }
         if !mode.is_replace_matching()
             && !has_column_expressions
@@ -643,9 +651,6 @@ impl PlanResolver<'_> {
                     state,
                 )
                 .await;
-        }
-        if is_full_overwrite {
-            self.validate_delta_write_types(input.schema(), &table_info, merge_schema)?;
         }
         // Without schema evolution the projection casts to the stored struct type.
         // Resolve nested names first so case differences cannot turn values into NULL.
@@ -706,19 +711,56 @@ impl PlanResolver<'_> {
         &self,
         input: &DFSchema,
         columns: &[TableColumnStatus],
+        constraints: &[DeltaCheckConstraint],
         state: &mut PlanResolverState,
     ) -> PlanResult<()> {
         let mut supplied = HashMap::new();
         for field in input.fields() {
             supplied.insert(
                 spark_case_insensitive_name_key(field.name()),
-                delta_overwrite_field(field)?,
+                (field.as_ref(), delta_overwrite_field(field)?),
             );
+        }
+        // Even compatible changes such as SMALLINT to INT are disallowed
+        // for fields referenced by a CHECK or generation expression.
+        let mut changed = Vec::new();
+        for column in columns {
+            if let Some((source, _)) = supplied.get(&spark_case_insensitive_name_key(&column.name))
+            {
+                delta_changed_field_paths(
+                    &column.data_type,
+                    source.data_type(),
+                    std::slice::from_ref(&column.name),
+                    &mut changed,
+                );
+            }
+        }
+        if !changed.is_empty() {
+            for constraint in constraints {
+                if matches!(constraint.violation, DeltaConstraintViolation::Check) {
+                    validate_delta_dependent_expression(
+                        &constraint.expression,
+                        &changed,
+                        "DELTA_CONSTRAINT_DATA_TYPE_MISMATCH",
+                    )?;
+                }
+            }
+            for column in columns {
+                if let Some(expression) = &column.generated_always_as {
+                    validate_delta_dependent_expression(
+                        expression,
+                        &changed,
+                        "DELTA_GENERATED_COLUMNS_DATA_TYPE_MISMATCH",
+                    )?;
+                }
+            }
         }
         let mut fields = Vec::new();
         let mut expressions = Vec::new();
         for column in columns {
-            if let Some(input) = supplied.remove(&spark_case_insensitive_name_key(&column.name)) {
+            if let Some((_, input)) =
+                supplied.remove(&spark_case_insensitive_name_key(&column.name))
+            {
                 if let Some(field) = input {
                     fields.push(field.with_name(&column.name));
                 }
@@ -2074,6 +2116,77 @@ pub(super) fn has_untyped_collection_element(data_type: &DataType, in_collection
     }
 }
 // SPDX-SnippetEnd
+
+// Compare supplied fields by name. Missing struct children and additions
+// are handled separately by dependency resolution and schema evolution.
+fn delta_changed_field_paths(
+    stored: &DataType,
+    supplied: &DataType,
+    path: &[String],
+    changes: &mut Vec<Vec<String>>,
+) {
+    let mut descend = |name: &str, left: &Field, right: &Field| {
+        let mut nested = path.to_vec();
+        nested.push(name.to_string());
+        delta_changed_field_paths(left.data_type(), right.data_type(), &nested, changes);
+    };
+    match (stored, supplied) {
+        (DataType::Struct(left), DataType::Struct(right)) => {
+            for field in left {
+                if let Some(other) = right
+                    .iter()
+                    .find(|f| spark_case_insensitive_name_eq(f.name(), field.name()))
+                {
+                    descend(field.name(), field, other);
+                }
+            }
+        }
+        (
+            DataType::List(l) | DataType::LargeList(l),
+            DataType::List(r) | DataType::LargeList(r),
+        ) => descend("element", l, r),
+        (DataType::Map(l, _), DataType::Map(r, _)) => {
+            delta_changed_field_paths(l.data_type(), r.data_type(), path, changes)
+        }
+        _ if !same_delta_column_type(stored, supplied) => changes.push(path.to_vec()),
+        _ => {}
+    }
+}
+
+fn validate_delta_dependent_expression(
+    expression: &str,
+    changes: &[Vec<String>],
+    error: &str,
+) -> PlanResult<()> {
+    let expr = parse_delta_generation_expr(expression)?;
+    let mut dependency = None;
+    crate::resolver::query::visit_expression_with_lambda_scope(
+        &expr,
+        false,
+        &mut |node, in_lambda| {
+            if let spec::Expr::UnresolvedAttribute { name, .. } = node
+                && !in_lambda
+                && dependency.is_none()
+            {
+                // Either path may be a prefix of the other. A reference to a.b
+                // depends on the type of a, but not on the type of a.c.
+                dependency = changes.iter().find(|path| {
+                    name.parts()
+                        .iter()
+                        .zip(path.iter())
+                        .all(|(a, b)| spark_case_insensitive_name_eq(a.as_ref(), b))
+                });
+            }
+        },
+    );
+    if let Some(path) = dependency {
+        return Err(PlanError::analysis(format!(
+            "[{error}] Cannot change the type of column `{}` referenced by expression `{expression}`",
+            path.join(".")
+        )));
+    }
+    Ok(())
+}
 
 // Delta drops NullType fields recursively. A struct must still contain
 // at least one physical field, even if a sibling or default supplies data.
