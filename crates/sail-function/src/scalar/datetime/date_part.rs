@@ -23,17 +23,16 @@ use datafusion_expr::{
 };
 use sail_common::datetime::calendar::{
     MILLIS_PER_DAY, NANOS_PER_DAY, NANOS_PER_MICRO, SECONDS_PER_DAY, civil_from_days, day_of_year,
-    days_from_civil, iso_weekday_zero_monday, ticks_per_day, ticks_per_second,
+    days_from_civil, iso_week_of_year, iso_weekday_zero_monday, ticks_per_day, ticks_per_second,
 };
-use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
+use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone, UtcSpan};
 use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata, YearMonthIntervalField};
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{field_spark_interval_metadata, field_time_precision};
 
-use crate::scalar::datetime::convert_tz::is_offset_stable_36h;
 use crate::scalar::datetime::utils::common::{
     make_timestamp_scalar, resolve_optional_spark_tz, scalar_str_ref, short_circuit_empty_or_null,
-    unpack_array_if_encoded, with_time_array, with_timestamp_array, wrap_columnar_output,
+    time_tick_i64, unpack_array_if_encoded, with_time_array, with_timestamp_array,
+    wrap_columnar_output,
 };
 
 macro_rules! with_duration_array {
@@ -93,12 +92,7 @@ enum ExtractPart {
 
 impl ExtractPart {
     fn parse(raw: &str) -> Option<Self> {
-        let stripped = raw
-            .strip_prefix('\'')
-            .and_then(|p| p.strip_suffix('\''))
-            .or_else(|| raw.strip_prefix('"').and_then(|p| p.strip_suffix('"')))
-            .unwrap_or(raw);
-        match stripped.to_ascii_lowercase().as_str() {
+        match raw.to_ascii_lowercase().as_str() {
             "year" | "years" | "y" | "yr" | "yrs" => Some(Self::Year),
             "yearofweek" | "isoyear" => Some(Self::YearOfWeek),
             "quarter" | "qtr" => Some(Self::Quarter),
@@ -118,14 +112,13 @@ impl ExtractPart {
     }
 }
 
-/// Unified Spark `date_part` / `extract` (`integer_seconds == false`) and standalone integer
-/// extractors (`integer_seconds == true`). Returns Spark 1-based `DOW` (`1 = Sun .. 7 = Sat`)
-/// directly and `Float64` for `EPOCH`.
+/// Unified Spark `date_part` / `extract` (`integer_seconds == false`, name `"date_part"`) and
+/// standalone integer extractors (`integer_seconds == true`, name `"spark_integer_date_part"`).
+/// Returns Spark 1-based `DOW` (`1 = Sun .. 7 = Sat`) directly and `Float64` for `EPOCH`.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct DatePart {
     timezone: Option<Arc<str>>,
     parsed_timezone: Option<SparkTimeZone>,
-    interval_qualifier: Option<Arc<str>>,
     integer_seconds: bool,
     signature: Signature,
 }
@@ -138,25 +131,20 @@ impl Default for DatePart {
 
 impl DatePart {
     pub fn new() -> Self {
-        Self::from_parts(None, None, false)
+        Self::from_parts(None, false)
     }
 
     pub fn integer() -> Self {
-        Self::from_parts(None, None, true)
+        Self::from_parts(None, true)
     }
 
-    pub fn from_parts(
-        timezone: Option<Arc<str>>,
-        interval_qualifier: Option<Arc<str>>,
-        integer_seconds: bool,
-    ) -> Self {
+    pub fn from_parts(timezone: Option<Arc<str>>, integer_seconds: bool) -> Self {
         let parsed_timezone = timezone
             .as_deref()
             .and_then(|s| SparkTimeZone::parse(s).ok());
         Self {
             timezone,
             parsed_timezone,
-            interval_qualifier,
             integer_seconds,
             signature: Signature::user_defined(Volatility::Immutable),
         }
@@ -170,42 +158,20 @@ impl DatePart {
         self
     }
 
-    pub fn with_interval_qualifier(mut self, interval_qualifier: Option<Arc<str>>) -> Self {
-        self.interval_qualifier = interval_qualifier;
-        self
-    }
-
     pub fn timezone(&self) -> Option<&str> {
         self.timezone.as_deref()
-    }
-
-    pub fn interval_qualifier(&self) -> Option<&str> {
-        self.interval_qualifier.as_deref()
     }
 
     pub fn integer_seconds(&self) -> bool {
         self.integer_seconds
     }
 
-    fn resolve_interval_metadata(
+    fn return_type_for_part(
         &self,
+        raw_part: &str,
+        part: ExtractPart,
         temporal_field: &Field,
-    ) -> Result<Option<SparkIntervalMetadata>> {
-        if let Some(raw) = self.interval_qualifier.as_deref() {
-            return SparkIntervalMetadata::from_json(raw)
-                .map(Some)
-                .map_err(|e| exec_datafusion_err!("{e}"));
-        }
-        field_spark_interval_metadata(temporal_field)
-    }
-
-    fn return_type_for_part(&self, raw_part: &str, temporal_field: &Field) -> Result<DataType> {
-        let Some(part) = ExtractPart::parse(raw_part) else {
-            return plan_err!(
-                "[INVALID_EXTRACT_FIELD_TYPE] Unsupported extract field '{raw_part}'"
-            );
-        };
-        let leaf_dt = unwrap_dictionary_and_ree(temporal_field.data_type());
+    ) -> Result<DataType> {
         let sub_int = if self.integer_seconds {
             DataType::Int32
         } else {
@@ -219,7 +185,7 @@ impl DatePart {
                 DataType::Decimal128(p, s)
             }
         };
-        match leaf_dt {
+        match temporal_field.data_type() {
             DataType::Null | DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
                 Ok(match part {
                     ExtractPart::Epoch => DataType::Float64,
@@ -233,11 +199,12 @@ impl DatePart {
                 ExtractPart::Second => Ok(sec_dt(temporal_field)),
                 ExtractPart::Epoch => Ok(DataType::Float64),
                 _ => plan_err!(
-                    "[INVALID_EXTRACT_FIELD_TYPE] Cannot extract field '{raw_part}' from TIME type {leaf_dt}"
+                    "[INVALID_EXTRACT_FIELD_TYPE] Cannot extract field '{raw_part}' from TIME type {}",
+                    temporal_field.data_type()
                 ),
             },
             DataType::Interval(IntervalUnit::YearMonth) => {
-                let (s, e) = match self.resolve_interval_metadata(temporal_field)? {
+                let (s, e) = match field_spark_interval_metadata(temporal_field)? {
                     Some(SparkIntervalMetadata::YearMonth {
                         start_field,
                         end_field,
@@ -257,7 +224,7 @@ impl DatePart {
                 }
             }
             DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime) => {
-                let (s, e) = match self.resolve_interval_metadata(temporal_field)? {
+                let (s, e) = match field_spark_interval_metadata(temporal_field)? {
                     Some(SparkIntervalMetadata::DayTime {
                         start_field,
                         end_field,
@@ -305,7 +272,7 @@ fn seconds_decimal_type(field: &Field) -> (u8, i8) {
     if let Some(p) = field_time_precision(field) {
         return (2 + p, p as i8);
     }
-    match unwrap_dictionary_and_ree(field.data_type()) {
+    match field.data_type() {
         DataType::Timestamp(TimeUnit::Nanosecond, _) | DataType::Duration(TimeUnit::Nanosecond) => {
             (11, 9)
         }
@@ -320,13 +287,11 @@ fn interval_overflow_err(detail: &str) -> datafusion_common::DataFusionError {
     )
 }
 
-/// Returns ISO-8601 `(iso_week_year, iso_week)` (`1..=53`) for proleptic Gregorian epoch `days`.
-pub(crate) fn iso_week_of_year(days: i64) -> Option<(i64, u8)> {
-    let dow_mon0 = i64::from(iso_weekday_zero_monday(days));
-    let thursday_days = days.checked_add(3 - dow_mon0)?;
-    let (iso_year, tm, td) = civil_from_days(thursday_days);
-    let doy_thursday = day_of_year(iso_year, tm, td)?;
-    Some((iso_year, u8::try_from((doy_thursday - 1) / 7 + 1).ok()?))
+#[inline]
+fn checked_i32_part(val: i64) -> Result<i32> {
+    i32::try_from(val).map_err(|_| {
+        exec_datafusion_err!("[DATETIME_OVERFLOW] date_part value {val} overflows Int32")
+    })
 }
 
 fn extract_datetime_int32_part(local_days: i64, subday_sec: i64, part: ExtractPart) -> Result<i32> {
@@ -359,9 +324,103 @@ fn extract_datetime_int32_part(local_days: i64, subday_sec: i64, part: ExtractPa
         ExtractPart::Second => subday_sec.rem_euclid(60),
         ExtractPart::Epoch => return exec_err!("unexpected EPOCH in integer date_part extraction"),
     };
-    i32::try_from(val).map_err(|_| {
-        exec_datafusion_err!("[DATETIME_OVERFLOW] date_part value {val} overflows Int32")
-    })
+    checked_i32_part(val)
+}
+
+/// Fast hoisted `Date32` integer extraction avoiding per-row `match part` dispatch.
+fn extract_date32_int32_array(
+    arr: &arrow::array::PrimitiveArray<Date32Type>,
+    part: ExtractPart,
+) -> Result<Int32Array> {
+    match part {
+        ExtractPart::Year => arr.try_unary(|d| checked_i32_part(civil_from_days(i64::from(d)).0)),
+        ExtractPart::Month => Ok(arr.unary(|d| i32::from(civil_from_days(i64::from(d)).1))),
+        ExtractPart::Quarter => {
+            Ok(arr.unary(|d| i32::from((civil_from_days(i64::from(d)).1 - 1) / 3 + 1)))
+        }
+        ExtractPart::Day | ExtractPart::DayOfMonth => {
+            Ok(arr.unary(|d| i32::from(civil_from_days(i64::from(d)).2)))
+        }
+        ExtractPart::Dow => {
+            Ok(arr.unary(|d| i32::from((iso_weekday_zero_monday(i64::from(d)) + 1) % 7) + 1))
+        }
+        ExtractPart::IsoDow => {
+            Ok(arr.unary(|d| i32::from(iso_weekday_zero_monday(i64::from(d))) + 1))
+        }
+        ExtractPart::Hour | ExtractPart::Minute | ExtractPart::Second => Ok(arr.unary(|_| 0_i32)),
+        _ => arr.try_unary(|d| extract_datetime_int32_part(i64::from(d), 0, part)),
+    }
+}
+
+/// Computes `(local_days, subday_sec)` for a timestamp tick using an `i64` fast path
+/// (zero `i128` software divisions on 99.9999% of inputs), falling back to `i128` only on overflow.
+#[inline]
+fn timestamp_tick_local_days_and_sec<T: ArrowTimestampType>(
+    ticks: i64,
+    spark_tz: Option<&SparkTimeZone>,
+    span: &Cell<Option<UtcSpan>>,
+) -> Result<(i64, i64)> {
+    let tps_i64 = ticks_per_second(T::UNIT);
+    let tpd_i64 = ticks_per_day(T::UNIT);
+    let off = spark_tz.map_or(0, |tz| {
+        let mut s = span.get();
+        let o = tz.offset_secs_at_utc_ticks_with_span(ticks, T::UNIT, &mut s);
+        span.set(s);
+        o
+    });
+    if let Some(off_ticks) = i64::from(off).checked_mul(tps_i64)
+        && let Some(local) = ticks.checked_add(off_ticks)
+    {
+        return Ok((
+            local.div_euclid(tpd_i64),
+            local.rem_euclid(tpd_i64) / tps_i64,
+        ));
+    }
+    let tps = i128::from(tps_i64);
+    let tpd = i128::from(tpd_i64);
+    let local = i128::from(ticks) + i128::from(off) * tps;
+    let days = i64::try_from(local.div_euclid(tpd))
+        .map_err(|_| exec_datafusion_err!("[DATETIME_OVERFLOW] timestamp day out of range"))?;
+    Ok((days, (local.rem_euclid(tpd) / tps) as i64))
+}
+
+/// Fast hoisted `Timestamp` integer extraction (`i64` arithmetic + hoisted `match part`).
+fn extract_timestamp_int32_array<T: ArrowTimestampType>(
+    arr: &arrow::array::PrimitiveArray<T>,
+    spark_tz: Option<&SparkTimeZone>,
+    part: ExtractPart,
+) -> Result<Int32Array> {
+    let span = Cell::new(None::<UtcSpan>);
+    macro_rules! run_hoisted {
+        (|$days:ident, $sec:ident| $expr:expr) => {
+            arr.try_unary(|ticks| {
+                let ($days, $sec) = timestamp_tick_local_days_and_sec::<T>(ticks, spark_tz, &span)?;
+                $expr
+            })
+        };
+    }
+    match part {
+        ExtractPart::Year => run_hoisted!(|days, _sec| checked_i32_part(civil_from_days(days).0)),
+        ExtractPart::Month => run_hoisted!(|days, _sec| Ok(i32::from(civil_from_days(days).1))),
+        ExtractPart::Quarter => {
+            run_hoisted!(|days, _sec| Ok(i32::from((civil_from_days(days).1 - 1) / 3 + 1)))
+        }
+        ExtractPart::Day | ExtractPart::DayOfMonth => {
+            run_hoisted!(|days, _sec| Ok(i32::from(civil_from_days(days).2)))
+        }
+        ExtractPart::Dow => {
+            run_hoisted!(|days, _sec| Ok(i32::from((iso_weekday_zero_monday(days) + 1) % 7) + 1))
+        }
+        ExtractPart::IsoDow => {
+            run_hoisted!(|days, _sec| Ok(i32::from(iso_weekday_zero_monday(days)) + 1))
+        }
+        ExtractPart::Hour => run_hoisted!(|_days, sec| Ok((sec.div_euclid(3_600)) as i32)),
+        ExtractPart::Minute => {
+            run_hoisted!(|_days, sec| Ok((sec.div_euclid(60).rem_euclid(60)) as i32))
+        }
+        ExtractPart::Second => run_hoisted!(|_days, sec| Ok((sec.rem_euclid(60)) as i32)),
+        _ => run_hoisted!(|days, sec| extract_datetime_int32_part(days, sec, part)),
+    }
 }
 
 fn unary_i8_or_i32<T>(
@@ -402,9 +461,14 @@ impl DatePart {
                 let a = arr
                     .as_primitive_opt::<Date32Type>()
                     .ok_or_else(|| exec_datafusion_err!("expected Date32"))?;
+                let local_span = Cell::new(None::<LocalSafeSpan>);
                 let out: Float64Array = a.unary(|d| {
-                    tz.days_to_utc_ticks(d, TimeUnit::Second)
-                        .map_or_else(|| f64::from(d) * (SECONDS_PER_DAY as f64), |s| s as f64)
+                    let mut s = local_span.get();
+                    let res = tz
+                        .days_to_utc_ticks_with_span(d, TimeUnit::Second, &mut s)
+                        .map_or_else(|| f64::from(d) * (SECONDS_PER_DAY as f64), |sec| sec as f64);
+                    local_span.set(s);
+                    res
                 });
                 Arc::new(out)
             }
@@ -417,15 +481,20 @@ impl DatePart {
                 let a = arr
                     .as_primitive_opt::<Date64Type>()
                     .ok_or_else(|| exec_datafusion_err!("expected Date64"))?;
+                let local_span = Cell::new(None::<LocalSafeSpan>);
                 let out: Float64Array = a.unary(|ms| {
-                    if ms.rem_euclid(MILLIS_PER_DAY) == 0
-                        && let Ok(d) = i32::try_from(ms.div_euclid(MILLIS_PER_DAY))
-                        && let Some(s) = tz.days_to_utc_ticks(d, TimeUnit::Second)
-                    {
-                        s as f64
-                    } else {
-                        (ms as f64) / 1_000.0
-                    }
+                    let days = ms.div_euclid(MILLIS_PER_DAY);
+                    let rem_ms = ms.rem_euclid(MILLIS_PER_DAY);
+                    let mut s = local_span.get();
+                    let day_secs = i32::try_from(days)
+                        .ok()
+                        .and_then(|d| tz.days_to_utc_ticks_with_span(d, TimeUnit::Second, &mut s))
+                        .map_or_else(
+                            || (days as f64) * (SECONDS_PER_DAY as f64),
+                            |sec| sec as f64,
+                        );
+                    local_span.set(s);
+                    day_secs + (rem_ms as f64) / 1_000.0
                 });
                 Arc::new(out)
             }
@@ -436,9 +505,7 @@ impl DatePart {
             })?,
             DataType::Time32(_) | DataType::Time64(_) => with_time_array!(&arr, |_T, a, unit| {
                 let scale = ticks_per_second(unit) as f64;
-                let out: Float64Array = a.unary(|v| {
-                    (crate::scalar::datetime::utils::common::time_tick_i64(v) as f64) / scale
-                });
+                let out: Float64Array = a.unary(|v| (time_tick_i64(v) as f64) / scale);
                 Ok(Arc::new(out) as ArrayRef)
             })?,
             other => return exec_err!("Spark `date_part` EPOCH unsupported on type {other}"),
@@ -472,16 +539,21 @@ impl DatePart {
                 let a = arr
                     .as_primitive_opt::<Date32Type>()
                     .ok_or_else(|| exec_datafusion_err!("expected Date32"))?;
-                let span = Cell::new(None::<UtcSpan>);
+                let local_span = Cell::new(None::<LocalSafeSpan>);
+                let utc_span = Cell::new(None::<UtcSpan>);
                 wrap(a.unary::<_, Decimal128Type>(|d| {
-                    tz.days_to_utc_micros(d).map_or(0, |utc_us| {
-                        let mut s = span.get();
+                    let mut ls = local_span.get();
+                    let utc_us_opt =
+                        tz.days_to_utc_ticks_with_span(d, TimeUnit::Microsecond, &mut ls);
+                    local_span.set(ls);
+                    utc_us_opt.map_or(0, |utc_us| {
+                        let mut us = utc_span.get();
                         let off = tz.offset_secs_at_utc_ticks_with_span(
                             utc_us,
                             TimeUnit::Microsecond,
-                            &mut s,
+                            &mut us,
                         );
-                        span.set(s);
+                        utc_span.set(us);
                         (i128::from(utc_us) + i128::from(off) * 1_000_000).rem_euclid(60_000_000)
                     })
                 }))?
@@ -535,10 +607,14 @@ impl DatePart {
                 if diff == 0 {
                     wrap(a.unary::<_, Decimal128Type>(|v| i128::from(v).rem_euclid(tpm)))
                 } else if diff > 0 {
-                    let mul = 10_i128.pow(diff as u32);
+                    let mul = 10_i128.checked_pow(diff as u32).ok_or_else(|| {
+                        exec_datafusion_err!("scale difference {diff} overflows Decimal128")
+                    })?;
                     wrap(a.unary::<_, Decimal128Type>(|v| i128::from(v).rem_euclid(tpm) * mul))
                 } else {
-                    let div = 10_i128.pow(diff.unsigned_abs());
+                    let div = 10_i128.checked_pow(diff.unsigned_abs()).ok_or_else(|| {
+                        exec_datafusion_err!("scale difference {diff} overflows Decimal128")
+                    })?;
                     wrap(a.unary::<_, Decimal128Type>(|v| i128::from(v).rem_euclid(tpm) / div))
                 }
             })?,
@@ -589,9 +665,7 @@ impl DatePart {
                 let a = arr
                     .as_primitive_opt::<Date32Type>()
                     .ok_or_else(|| exec_datafusion_err!("expected Date32"))?;
-                Arc::new(a.try_unary::<_, Int32Type, _>(|d| {
-                    extract_datetime_int32_part(i64::from(d), 0, part)
-                })?)
+                Arc::new(extract_date32_int32_array(a, part)?)
             }
             DataType::Date64 => {
                 let a = arr
@@ -616,40 +690,18 @@ impl DatePart {
                         )
                     })
                     .transpose()?;
-                let span = Cell::new(None::<UtcSpan>);
                 with_timestamp_array!(&arr, |T, a| {
-                    let (tps, tpd) = (
-                        i128::from(ticks_per_second(T::UNIT)),
-                        i128::from(ticks_per_day(T::UNIT)),
-                    );
-                    let out: Int32Array = a.try_unary(|ticks| {
-                        let off = spark_tz.as_ref().map_or(0, |tz| {
-                            let mut s = span.get();
-                            let o = tz.offset_secs_at_utc_ticks_with_span(ticks, T::UNIT, &mut s);
-                            span.set(s);
-                            o
-                        });
-                        let local = i128::from(ticks) + i128::from(off) * tps;
-                        let days = i64::try_from(local.div_euclid(tpd)).map_err(|_| {
-                            exec_datafusion_err!("[DATETIME_OVERFLOW] timestamp day out of range")
-                        })?;
-                        extract_datetime_int32_part(
-                            days,
-                            (local.rem_euclid(tpd) / tps) as i64,
-                            part,
-                        )
-                    })?;
-                    Ok(Arc::new(out) as ArrayRef)
+                    Ok(Arc::new(extract_timestamp_int32_array::<T>(
+                        a,
+                        spark_tz.as_ref(),
+                        part,
+                    )?) as ArrayRef)
                 })?
             }
             DataType::Time32(_) | DataType::Time64(_) => with_time_array!(&arr, |_T, a, unit| {
                 let tps = ticks_per_second(unit);
                 let out: Int32Array = a.try_unary(|v| {
-                    extract_datetime_int32_part(
-                        0,
-                        crate::scalar::datetime::utils::common::time_tick_i64(v).div_euclid(tps),
-                        part,
-                    )
+                    extract_datetime_int32_part(0, time_tick_i64(v).div_euclid(tps), part)
                 })?;
                 Ok(Arc::new(out) as ArrayRef)
             })?,
@@ -722,7 +774,11 @@ impl DatePart {
 
 impl ScalarUDFImpl for DatePart {
     fn name(&self) -> &str {
-        "date_part"
+        if self.integer_seconds {
+            "spark_integer_date_part"
+        } else {
+            "date_part"
+        }
     }
 
     fn signature(&self) -> &Signature {
@@ -733,7 +789,7 @@ impl ScalarUDFImpl for DatePart {
         let [part_dt, val_dt] = arg_types else {
             return plan_err!("`date_part` requires 2 arguments, got {}", arg_types.len());
         };
-        let part_coerced = match unwrap_dictionary_and_ree(part_dt) {
+        let part_coerced = match part_dt {
             DataType::Null => DataType::Utf8,
             dt if dt.is_string() => part_dt.clone(),
             _ => {
@@ -742,7 +798,7 @@ impl ScalarUDFImpl for DatePart {
                 );
             }
         };
-        let val_coerced = match unwrap_dictionary_and_ree(val_dt) {
+        let val_coerced = match val_dt {
             DataType::Date32
             | DataType::Date64
             | DataType::Timestamp(_, _)
@@ -769,10 +825,8 @@ impl ScalarUDFImpl for DatePart {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let [field_opt, _] = take_function_args(self.name(), args.scalar_arguments)?;
         let [part_field, temporal_field] = take_function_args(self.name(), args.arg_fields)?;
-        let input_nullable = temporal_field.is_nullable()
-            || unwrap_dictionary_and_ree(temporal_field.data_type()).is_null()
-            || unpacked_values_nullable(temporal_field.data_type());
-        if unwrap_dictionary_and_ree(part_field.data_type()).is_null() {
+        let input_nullable = temporal_field.is_nullable() || temporal_field.data_type().is_null();
+        if part_field.data_type().is_null() {
             return Ok(Arc::new(Field::new(self.name(), DataType::Float64, true)));
         }
         let Some(sv) = *field_opt else {
@@ -787,13 +841,18 @@ impl ScalarUDFImpl for DatePart {
         else {
             return Ok(Arc::new(Field::new(self.name(), DataType::Float64, true)));
         };
-        let dt = self.return_type_for_part(raw_part, temporal_field.as_ref())?;
+        let Some(part) = ExtractPart::parse(raw_part) else {
+            return plan_err!(
+                "[INVALID_EXTRACT_FIELD_TYPE] Unsupported extract field '{raw_part}'"
+            );
+        };
+        let dt = self.return_type_for_part(raw_part, part, temporal_field.as_ref())?;
         let time_static_invoke_nullable = matches!(
-            unwrap_dictionary_and_ree(temporal_field.data_type()),
+            temporal_field.data_type(),
             DataType::Time32(_) | DataType::Time64(_)
         ) && matches!(
-            ExtractPart::parse(raw_part),
-            Some(ExtractPart::Hour | ExtractPart::Minute | ExtractPart::Second)
+            part,
+            ExtractPart::Hour | ExtractPart::Minute | ExtractPart::Second
         );
         Ok(Arc::new(Field::new(
             self.name(),
@@ -911,8 +970,8 @@ impl ScalarUDFImpl for DatePart {
                     ) else {
                         return Ok(PreimageResult::None);
                     };
-                    if !is_offset_stable_36h(&tz, s_us, TimeUnit::Microsecond)
-                        || !is_offset_stable_36h(&tz, n_us, TimeUnit::Microsecond)
+                    if !tz.is_offset_stable_36h(s_us, TimeUnit::Microsecond)
+                        || !tz.is_offset_stable_36h(n_us, TimeUnit::Microsecond)
                         || tz.offset_secs_at_utc_ticks(lo, unit)
                             != tz.offset_secs_at_utc_ticks(hi, unit)
                     {

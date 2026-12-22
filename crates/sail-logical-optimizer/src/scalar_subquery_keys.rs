@@ -20,22 +20,10 @@ use datafusion_expr::{
     Expr, ExprSchemable, JoinType, LogicalPlan, Operator, ScalarUDF, Volatility, bitwise_and, lit,
 };
 use projection::project_with_keys;
-use sail_common::datetime::calendar::unit_rank;
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
-use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzMode};
-use sail_function::scalar::datetime::date::Date;
-use sail_function::scalar::datetime::lower_cast::cast_udf_info;
-use sail_function::scalar::datetime::time::Time;
-use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::{
-    ContainerTemporalCast, TimestampUnitDownscale,
-};
+use sail_function::scalar::datetime::timestamp_cast::SparkCast;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
-use crate::decorrelate_cast_keys::is_exact_widening_scalar_cast;
 use crate::float_decimal_keys::restore_cast_keys;
 
 mod projection;
@@ -233,48 +221,37 @@ fn normalize_lateral_subquery(
     ))
 }
 
-/// Returns whether `try_cast` is a lossless encoded-column unpack emitted by
-/// `widen_encoded_cast_nullability` (unpacking a `Dictionary` or `RunEndEncoded` column to its
-/// underlying non-`Union` value type or all-`Null` cast).
-pub(crate) fn is_encoded_unpack_try_cast(try_cast: &TryCast, schema: &DFSchema) -> bool {
-    let Expr::Column(column) = try_cast.expr.as_ref() else {
-        return false;
-    };
-    let Ok((_, src_field)) = schema.qualified_field_from_column(column) else {
-        return false;
-    };
-    let src_dt = src_field.data_type();
-    if !matches!(
-        src_dt,
-        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
-    ) {
-        return false;
-    }
-    let unwrapped = unwrap_dictionary_and_ree(src_dt);
-    if matches!(unwrapped, DataType::Union(_, _)) {
-        return false;
-    }
-    let target = try_cast.field.data_type();
-    unwrapped.is_null() || unwrapped == target
+fn is_spark_cast_udf(function: &ScalarFunction) -> bool {
+    function.args.len() == 1 && function.func.inner().is::<SparkCast>()
 }
 
-fn is_encoded_unpack_cast(expression: &Expr, schema: &DFSchema) -> bool {
-    match expression {
-        Expr::TryCast(try_cast) => is_encoded_unpack_try_cast(try_cast, schema),
-        Expr::Cast(cast) => matches!(
-            cast.expr.as_ref(),
-            Expr::TryCast(inner) if is_encoded_unpack_try_cast(inner, schema)
-        ),
-        _ => false,
-    }
+fn expr_has_spark_cast(expr: &Expr) -> bool {
+    expr.exists(|e| {
+        Ok(matches!(
+            e,
+            Expr::ScalarFunction(func) if is_spark_cast_udf(func)
+        ))
+    })
+    .unwrap_or(false)
 }
 
-fn is_sail_cast_udf(function: &ScalarFunction) -> bool {
-    function.args.len() == 1 && cast_udf_info(function.func.inner().as_ref()).is_some()
+/// Returns `true` when `expr` is a correlated equality comparing a single-column `SparkCast`
+/// (or cast chain over a column) against an outer-reference-only expression.
+pub(crate) fn is_spark_cast_key(expr: &Expr) -> bool {
+    let Expr::BinaryExpr(binary) = expr else {
+        return false;
+    };
+    if binary.op != Operator::Eq {
+        return false;
+    }
+    let is_cast_chain = |e: &Expr| cast_chain_column(e).is_some();
+    let is_outer = |e: &Expr| e.contains_outer() && !e.any_column_refs();
+    (is_cast_chain(&binary.left) && is_outer(&binary.right))
+        || (is_cast_chain(&binary.right) && is_outer(&binary.left))
 }
 
 /// Returns the single leaf [`Column`] if `expression` is a non-empty chain of single-column casts
-/// (`Expr::Cast`, `Expr::TryCast`, and 1-argument Sail cast UDFs) over a [`Column`].
+/// (`Expr::Cast`, `Expr::TryCast`, and 1-argument [`SparkCast`] UDFs) over a [`Column`].
 fn cast_chain_column(expression: &Expr) -> Option<&Column> {
     let mut current = expression;
     let mut depth = 0usize;
@@ -288,7 +265,7 @@ fn cast_chain_column(expression: &Expr) -> Option<&Column> {
                 current = try_cast.expr.as_ref();
                 depth += 1;
             }
-            Expr::ScalarFunction(function) if is_sail_cast_udf(function) => {
+            Expr::ScalarFunction(function) if is_spark_cast_udf(function) => {
                 let [arg] = function.args.as_slice() else {
                     return None;
                 };
@@ -360,7 +337,7 @@ fn strip_identity_cast<'a>(expression: &'a Expr, schema: &DFSchema) -> &'a Expr 
     let same_type = match inner {
         Expr::Cast(inner_cast) => inner_cast.field.data_type() == cast.field.data_type(),
         Expr::TryCast(inner_try_cast) => inner_try_cast.field.data_type() == cast.field.data_type(),
-        Expr::ScalarFunction(func) if is_sail_cast_udf(func) => {
+        Expr::ScalarFunction(func) if is_spark_cast_udf(func) => {
             inner.get_type(schema).ok().as_ref() == Some(cast.field.data_type())
         }
         _ => false,
@@ -528,7 +505,7 @@ fn lift_keys(
 ) -> Result<Transformed<LogicalPlan>> {
     let mut has_aggregate = false;
     let mut has_cast = false;
-    let mut has_encoded_unpack_cast = false;
+    let mut has_spark_cast = false;
     let mut has_window = false;
     let mut has_grouping_sets = false;
     let mut has_column = false;
@@ -547,7 +524,7 @@ fn lift_keys(
                     Some((Expr::Column(_), _)) => has_column = true,
                     Some((inner, _)) => {
                         has_cast = true;
-                        has_encoded_unpack_cast |= is_encoded_unpack_cast(inner, input_schema);
+                        has_spark_cast |= expr_has_spark_cast(inner);
                     }
                     None => {}
                 }
@@ -564,7 +541,7 @@ fn lift_keys(
     {
         return Ok(Transformed::no(plan.clone()));
     }
-    let allow_volatile = has_encoded_unpack_cast && !has_window;
+    let allow_volatile = has_spark_cast && !has_window;
     let mut eligible = true;
     let mut reads_grouping_id = false;
     // An inner column compared to an outer value already selects one group per
@@ -773,9 +750,8 @@ enum KeyCast {
     Cast(FieldRef),
     /// A single `TRY_CAST(column AS T)`.
     TryCast(FieldRef),
-    /// Any single-column Sail cast chain (1-arg Sail cast UDFs or multi-stage `Cast`/`TryCast`/UDF
-    /// compositions such as `TimestampUnitDownscale(ConvertTz(col))`, `ToUtf8(Date(col))`, or
-    /// `Cast(TryCast(encoded_col))`).
+    /// Any single-column Sail cast chain (1-arg `SparkCast` UDFs or multi-stage `Cast`/`TryCast`/
+    /// `SparkCast` compositions).
     Chain { field: FieldRef, expr: Expr },
 }
 
@@ -1029,7 +1005,9 @@ fn lifted_scope<'a>(
                 );
                 supported &= ancestors.get(..nearest).is_some_and(|slice| {
                     slice.iter().rev().all(|node| match node {
-                        LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => true,
+                        LogicalPlan::Projection(_)
+                        | LogicalPlan::Filter(_)
+                        | LogicalPlan::SubqueryAlias(_) => true,
                         LogicalPlan::Unnest(_) => !plain,
                         LogicalPlan::Aggregate(aggregate) => {
                             let grouping = has_grouping_set(&aggregate.group_expr);
@@ -1361,7 +1339,6 @@ impl Lift<'_> {
             outer,
         } in pending.drain(..)
         {
-            let has_cast = cast.is_some();
             let data_type = match &cast {
                 Some(cast) => cast.field().data_type().clone(),
                 None => input
@@ -1421,13 +1398,12 @@ impl Lift<'_> {
                     Some(cast) => cast.apply(Expr::Column(column)),
                     None => Expr::Column(column),
                 };
-                let needs_cast = has_cast && !is_infallible_cast_expr(&value, input.schema());
                 let key = if canonical {
                     normalize_private_float_key(value, &data_type, merge_nans)
                 } else {
                     value
                 };
-                (key, needs_cast)
+                (key, false)
             };
             let column = if let Some((_, column)) = computed.iter().find(|(expr, _)| expr == &key) {
                 column.clone()
@@ -1444,12 +1420,11 @@ impl Lift<'_> {
                 self.hidden.insert(column.name.clone());
                 column
             };
-            // Keep bare keys as columns for uncast keys and infallible computed cast keys.
-            // Deferred shortcuts (raw input keys) and potentially fallible computed casts keep
-            // `Expr::Cast` to cast each group or shield against filter pushdown across local
-            // predicates (`DecorrelateWithCastRestore::predicate` temporarily strips identity
-            // pushdown-shield casts during `EXISTS` decorrelation so count-bug compensation
-            // remains active, then restores them on the resulting join before `PushDownFilter`).
+            // Emit bare columns for uncast and lifted computed cast keys so DataFusion's
+            // native `DecorrelatePredicateSubquery` retains count-bug compensation, while
+            // Sail's `EliminateCrossJoin` and `PushDownFilter` fallibility barriers protect
+            // fallible keys against premature pushdown. Deferred injective shortcuts keep
+            // `Expr::Cast` to cast each grouped key.
             let compared = if needs_comparison_cast {
                 Expr::Cast(Cast::new(Box::new(Expr::Column(column.clone())), data_type))
             } else {
@@ -1466,217 +1441,6 @@ impl Lift<'_> {
             None => input,
         }))
     }
-}
-
-/// Returns whether a single-column cast chain is guaranteed not to raise a runtime cast error on
-/// any value of its input type. Infallible lifted keys need no identity `CAST` pushdown shield.
-fn is_infallible_cast_expr(expr: &Expr, schema: &DFSchema) -> bool {
-    match expr {
-        Expr::Column(_) => true,
-        Expr::TryCast(try_cast) => {
-            is_infallible_cast_expr(&try_cast.expr, schema)
-                && (is_encoded_unpack_try_cast(try_cast, schema)
-                    || (!try_cast.field.data_type().is_nested()
-                        && !matches!(
-                            try_cast.field.data_type(),
-                            DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
-                        )
-                        && try_cast
-                            .expr
-                            .get_type(schema)
-                            .is_ok_and(|src| !unwrap_dictionary_and_ree(&src).is_nested())))
-        }
-        Expr::Cast(cast) => {
-            if !is_infallible_cast_expr(&cast.expr, schema) {
-                return false;
-            }
-            let Ok(src) = cast.expr.get_type(schema) else {
-                return false;
-            };
-            let tgt = cast.field.data_type();
-            if &src == tgt {
-                return true;
-            }
-            let src_leaf = unwrap_dictionary_and_ree(&src);
-            if matches!(src_leaf, DataType::Union(_, _)) {
-                return false;
-            }
-            is_infallible_scalar_cast(src_leaf, tgt)
-        }
-        Expr::ScalarFunction(function) if is_sail_cast_udf(function) => {
-            let [arg] = function.args.as_slice() else {
-                return false;
-            };
-            if !is_infallible_cast_expr(arg, schema) {
-                return false;
-            }
-            let Ok(arg_dt) = arg.get_type(schema) else {
-                return false;
-            };
-            is_infallible_sail_cast_udf(function, arg, unwrap_dictionary_and_ree(&arg_dt), schema)
-        }
-        _ => false,
-    }
-}
-
-fn is_infallible_scalar_cast(from: &DataType, to: &DataType) -> bool {
-    if is_exact_widening_scalar_cast(from, to) {
-        return true;
-    }
-    matches!(
-        (from, to),
-        (
-            DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-                | DataType::Float16
-                | DataType::Float32,
-            DataType::Float32 | DataType::Float64,
-        ) | (
-            DataType::Boolean,
-            DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-                | DataType::Float32
-                | DataType::Float64
-                | DataType::Utf8
-                | DataType::LargeUtf8
-                | DataType::Utf8View,
-        ) | (
-            DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-                | DataType::Float16
-                | DataType::Float32
-                | DataType::Float64,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-        )
-    )
-}
-
-/// Returns `true` when `expr` is a `TimestampUnitDownscale` strictly downscaling from
-/// `TimeUnit::Nanosecond` (whose entire `i64` range is `[1677, 2262]`, leaving ~290,000+ years of
-/// `i64` headroom in `Microsecond`/`Millisecond`/`Second` so `ConvertTz` cannot overflow in any
-/// timezone).
-fn is_nanos_downscaled_timestamp(expr: &Expr, schema: &DFSchema) -> bool {
-    let Expr::ScalarFunction(func) = expr else {
-        return false;
-    };
-    let Some(downscale) = func.func.inner().downcast_ref::<TimestampUnitDownscale>() else {
-        return false;
-    };
-    if downscale.target_unit() == TimeUnit::Nanosecond {
-        return false;
-    }
-    let [inner_arg] = func.args.as_slice() else {
-        return false;
-    };
-    inner_arg.get_type(schema).is_ok_and(|dt| {
-        matches!(
-            unwrap_dictionary_and_ree(&dt),
-            DataType::Timestamp(TimeUnit::Nanosecond, _)
-        )
-    })
-}
-
-fn is_infallible_sail_cast_udf(
-    function: &ScalarFunction,
-    arg: &Expr,
-    arg_leaf: &DataType,
-    schema: &DFSchema,
-) -> bool {
-    let inner = function.func.inner();
-    let Some(info) = cast_udf_info(inner.as_ref()) else {
-        return false;
-    };
-    if inner.is::<ContainerTemporalCast>() {
-        return false;
-    }
-    if let Some(ts) = inner.downcast_ref::<Timestamp>() {
-        return ts.is_try() && ts.null_on_overflow();
-    }
-    if let Some(date) = inner.downcast_ref::<Date>() {
-        return match arg_leaf {
-            DataType::Null
-            | DataType::Date32
-            | DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _) => true,
-            DataType::Date64 | DataType::Timestamp(_, _) => date.null_on_overflow(),
-            dt if dt.is_string() => date.null_on_error(),
-            _ => false,
-        };
-    }
-    if let Some(conv) = inner.downcast_ref::<ConvertTz>() {
-        if arg_leaf.is_null() {
-            return true;
-        }
-        let parsed_pair = (
-            conv.fixed_source_tz()
-                .and_then(|s| SparkTimeZone::parse(s).ok()),
-            conv.fixed_target_tz()
-                .and_then(|s| SparkTimeZone::parse(s).ok()),
-        );
-        return match (conv.mode(), parsed_pair) {
-            (ConvertTzMode::TryCast, (Some(_), Some(_))) => true,
-            (ConvertTzMode::Cast, (Some(src), Some(tgt))) => {
-                (src == tgt && src.fixed_offset_secs().is_some())
-                    || is_nanos_downscaled_timestamp(arg, schema)
-            }
-            _ => false,
-        };
-    }
-    if let Some(downscale) = inner.downcast_ref::<TimestampUnitDownscale>() {
-        return matches!(arg_leaf, DataType::Null)
-            || matches!(
-                arg_leaf,
-                DataType::Timestamp(u, _) if unit_rank(*u) >= unit_rank(downscale.target_unit())
-            );
-    }
-    if inner.is::<Time>() {
-        return matches!(
-            arg_leaf,
-            DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _) | DataType::Null
-        ) || (arg_leaf.is_string() && info.null_on_error);
-    }
-    if inner.is::<ToUtf8>() || inner.is::<ToLargeUtf8>() || inner.is::<ToUtf8View>() {
-        return matches!(
-            arg_leaf,
-            DataType::Null
-                | DataType::Boolean
-                | DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-                | DataType::Float16
-                | DataType::Float32
-                | DataType::Float64
-                | DataType::Date32
-                | DataType::Timestamp(_, _)
-                | DataType::Decimal32(_, _)
-                | DataType::Decimal64(_, _)
-                | DataType::Decimal128(_, _)
-                | DataType::Decimal256(_, _)
-        );
-    }
-    info.null_on_error
 }
 
 fn normalize_private_float_key(expr: Expr, data_type: &DataType, merge_nans: bool) -> Expr {

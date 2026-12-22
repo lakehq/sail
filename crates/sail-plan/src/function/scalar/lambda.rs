@@ -11,6 +11,10 @@ use datafusion_expr::{
     ExprSchemable, HigherOrderUDF, LambdaParametersProgress, ValueOrLambda, cast, expr, lit,
 };
 use datafusion_functions_nested::expr_fn;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::metadata::{
+    coerced_type_field, field_with_type_metadata, fields_have_same_logical_type,
+};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_aggregate::{ArrayAggregate, accumulator_field};
@@ -20,7 +24,6 @@ use sail_function::scalar::array::array_forall::ArrayForall;
 use sail_function::scalar::array::array_sort::ArraySort;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::array::array_zip_with::ArrayZipWith;
-use sail_function::scalar::datetime::lower_cast::contains_temporal_or_interval_type;
 use sail_function::scalar::map::map_filter::MapFilter;
 use sail_function::scalar::map::map_zip_with::MapZipWith;
 use sail_function::scalar::map::transform_keys::TransformKeys;
@@ -30,7 +33,9 @@ use sail_logical_optimizer::type_coercion::TypeCoercionRewriter;
 
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{
+    ScalarFunction, ScalarFunctionInput, contains_temporal_or_interval_type,
+};
 
 static SPARK_ARRAY_FILTER_UDF: LazyLock<Arc<HigherOrderUDF>> =
     LazyLock::new(|| Arc::new(HigherOrderUDF::new_from_impl(ArrayFilter::new())));
@@ -629,22 +634,23 @@ fn zip_with(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     )))
 }
 
-fn map_key_type(data_type: &DataType) -> Option<&DataType> {
-    let DataType::Map(entries, _) = data_type else {
+fn map_key_field(data_type: &DataType) -> Option<&FieldRef> {
+    let DataType::Map(entries, _) = unwrap_dictionary_and_ree(data_type) else {
         return None;
     };
     let DataType::Struct(fields) = entries.data_type() else {
         return None;
     };
-    fields.first().map(|field| field.data_type())
+    fields.first()
 }
 
 fn cast_map_temporal_key(
     map: expr::Expr,
     map_type: &DataType,
-    target_key_type: &DataType,
+    target_key_field: &Field,
 ) -> expr::Expr {
-    let DataType::Map(entries, sorted) = map_type else {
+    let raw_map_type = unwrap_dictionary_and_ree(map_type);
+    let DataType::Map(entries, sorted) = raw_map_type else {
         return map;
     };
     let DataType::Struct(fields) = entries.data_type() else {
@@ -653,18 +659,17 @@ fn cast_map_temporal_key(
     let [key_field, value_field] = fields.as_ref() else {
         return map;
     };
-    if key_field.data_type() == target_key_type
+    if (map_type == raw_map_type && fields_have_same_logical_type(key_field, target_key_field))
         || (!contains_temporal_or_interval_type(key_field.data_type())
-            && !contains_temporal_or_interval_type(target_key_type))
+            && !contains_temporal_or_interval_type(target_key_field.data_type()))
     {
         return map;
     }
-    let new_key_field = Arc::new(
-        key_field
-            .as_ref()
-            .clone()
-            .with_data_type(target_key_type.clone()),
-    );
+    let new_key_field = Arc::new(field_with_type_metadata(
+        key_field.name(),
+        target_key_field,
+        key_field.is_nullable(),
+    ));
     let new_entries = Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(
         vec![new_key_field, Arc::clone(value_field)].into(),
     )));
@@ -690,12 +695,20 @@ fn map_zip_with(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     )?;
     let left_type = left.get_type(schema.as_ref())?;
     let right_type = right.get_type(schema.as_ref())?;
-    if let (Some(left_key), Some(right_key)) = (map_key_type(&left_type), map_key_type(&right_type))
-        && let Some(target_key_type) =
-            set_operation_coercion(left_key, right_key, plan_config.ansi_mode)
+    if let (Some(left_key), Some(right_key)) =
+        (map_key_field(&left_type), map_key_field(&right_type))
+        && let Some(target_key_type) = set_operation_coercion(
+            left_key.data_type(),
+            right_key.data_type(),
+            plan_config.ansi_mode,
+        )
     {
-        left = cast_map_temporal_key(left, &left_type, &target_key_type);
-        right = cast_map_temporal_key(right, &right_type, &target_key_type);
+        let target_key_field = coerced_type_field(
+            &Field::new("key", target_key_type, false),
+            &[left_key.as_ref(), right_key.as_ref()],
+        )?;
+        left = cast_map_temporal_key(left, &left_type, &target_key_field);
+        right = cast_map_temporal_key(right, &right_type, &target_key_field);
     }
     let right = lambda_with_fresh_parameter(right, "__map_zip_right")?;
     let udf = MapZipWith::new(plan_config.ansi_mode);

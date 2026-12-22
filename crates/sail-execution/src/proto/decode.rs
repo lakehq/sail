@@ -27,7 +27,7 @@ use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::array::array_zip_with::ArrayZipWith;
 use sail_function::scalar::array::sequence::{Sequence, SequenceLazy};
 use sail_function::scalar::conditional::coalesce_lazy::CoalesceLazy;
-use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzLazy, ConvertTzMode};
+use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzLazy};
 use sail_function::scalar::map::map_filter::MapFilter;
 use sail_function::scalar::map::map_zip_with::MapZipWith;
 use sail_function::scalar::map::transform_keys::TransformKeys;
@@ -265,25 +265,8 @@ pub(super) fn try_decode_higher_order_udf(
             };
             Arc::new(HigherOrderUDF::new_from_impl(udf))
         }
-        HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzUdf {
-            mode,
-            output_ltz,
-            fixed_source_tz,
-            fixed_target_tz,
-        }) => {
-            let mode = match r#gen::ConvertTzMode::try_from(mode)
-                .map_err(|_| plan_datafusion_err!("invalid convert_tz mode: {mode}"))?
-            {
-                r#gen::ConvertTzMode::Function => ConvertTzMode::Function,
-                r#gen::ConvertTzMode::Cast => ConvertTzMode::Cast,
-                r#gen::ConvertTzMode::TryCast => ConvertTzMode::TryCast,
-            };
-            let convert_tz = ConvertTz::from_parts(
-                mode,
-                output_ltz,
-                fixed_source_tz.map(Arc::from),
-                fixed_target_tz.map(Arc::from),
-            );
+        HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzLazyUdf { output_ltz }) => {
+            let convert_tz = ConvertTz::with_output_ltz(output_ltz);
             Arc::new(HigherOrderUDF::new_from_impl(ConvertTzLazy::new(
                 convert_tz,
             )))

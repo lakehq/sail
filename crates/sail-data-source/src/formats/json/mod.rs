@@ -12,10 +12,12 @@ use crate::options::r#gen::{JsonReadOptions, JsonWriteOptions};
 
 mod options;
 mod read;
-mod write;
+pub mod source;
+pub mod write;
 
 pub use read::JsonReadFormat;
-pub use write::JsonWriteFormat;
+pub use source::JsonSource;
+pub use write::{JsonWriteFormat, SparkJsonSink};
 
 pub type JsonDataSource = ListingDataSource<JsonFormatFactory>;
 

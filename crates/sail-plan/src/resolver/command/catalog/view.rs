@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use datafusion::common::config::ConfigOptions;
 use datafusion_common::TableReference;
 use datafusion_expr::{LogicalPlan, SubqueryAlias};
 use sail_catalog::command::CatalogCommand;
@@ -15,6 +16,7 @@ use sail_common::spec;
 use sail_common_datafusion::catalog::TemporaryViewSource;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
+use sail_common_datafusion::session::time_zone::{session_time_zone, set_spark_session_time_zone};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -152,7 +154,15 @@ impl PlanResolver<'_> {
         // so that each read of the view reloads current snapshots through the reading
         // statement's shared lookup cache and snapshot pins.
         let input = Self::store_view_plan(input, &reads)?;
-        let view_config = self.effective_config_options()?;
+        // Construct a clean `ConfigOptions` snapshot directly from the session (guaranteed
+        // free of any per-query `QueryStartTimestamp`) with the view's creation-time
+        // timezone and ANSI mode.
+        let mut view_config: ConfigOptions =
+            (**self.ctx.state_ref().read().config().options()).clone();
+        if session_time_zone(&view_config) != Some(self.config.session_timezone.as_ref()) {
+            set_spark_session_time_zone(&mut view_config, &self.config.session_timezone)?;
+        }
+        view_config.execution.enable_ansi_mode = self.config.ansi_mode;
         let input = analyze_view_plan_with_ctes(input, &view_config)?;
         let input: CatalogLogicalPlanId = self
             .ctx

@@ -14,8 +14,7 @@ use pyo3::{Py, PyAny, Python};
 use crate::array::{build_list_array, get_list_field, get_struct_array_type};
 use crate::cereal::pyspark_udf::PySparkUdfPayload;
 use crate::config::PySparkUdfConfig;
-use crate::conversion::{TryFromPy, TryToPy, cast_py_output_array};
-use crate::error::PyUdfResult;
+use crate::conversion::{TryToPy, call_py_array_udf};
 use crate::lazy::LazyPyObject;
 use crate::python::spark::PySpark;
 use crate::python::with_blocking_python;
@@ -190,22 +189,20 @@ impl ScalarUDFImpl for PySparkCoGroupMapUDF {
         }
         let udf = with_blocking_python(|py| self.udf(py))?;
         let field = get_list_field(self.output_type())?;
-        let wire_opts = self.config.wire_options();
+        let large_var_types = self.config.arrow_use_large_var_types;
         let arrays = (0..left.len())
             .map(|i| {
                 let left = Self::get_group(&left, i)?;
                 let right = Self::get_group(&right, i)?;
-                let data = with_blocking_python(|py| -> PyUdfResult<_> {
-                    let output = udf.call1(
+                call_py_array_udf(field.data_type(), |py| {
+                    udf.call1(
                         py,
                         (
-                            left.try_to_py_with_options(py, &wire_opts)?,
-                            right.try_to_py_with_options(py, &wire_opts)?,
+                            left.try_to_py(py, large_var_types)?,
+                            right.try_to_py(py, large_var_types)?,
                         ),
-                    )?;
-                    Ok(ArrayData::try_from_py(py, &output)?)
-                })?;
-                cast_py_output_array(data, field.data_type())
+                    )
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         let array = build_list_array(&arrays, &self.output_type)?;

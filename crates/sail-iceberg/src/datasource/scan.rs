@@ -535,9 +535,8 @@ impl IcebergScan {
             StoreContext::new(object_store, &table_url)?.with_session_cache(session, &table_url);
         let concurrency = usize::from(session.config().options().execution.meta_fetch_concurrency);
         let manifests = self.load_manifest_list(&store_ctx).await?;
-        let data_manifests = self.prune_data_manifests(&manifests, &[], Some(predicate));
         let files = self
-            .load_data_files_from_manifests(&[], &store_ctx, data_manifests, concurrency)
+            .load_data_files_with_seq(&[], &store_ctx, &manifests, concurrency)
             .await?;
         let selected = crate::datasource::copy_on_write::select_copy_on_write_files(
             predicate,

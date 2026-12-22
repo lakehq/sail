@@ -5,11 +5,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use arrow::datatypes::{DataType, TimeUnit};
 use chrono::{DateTime, SecondsFormat};
+use datafusion::common::config::ConfigOptions;
 use datafusion_common::{DFSchema, ScalarValue};
-use datafusion_expr::{Expr, LogicalPlan};
+use datafusion_expr::{Expr, LogicalPlan, cast, lit};
 use sail_common::spec;
-use sail_function::scalar::datetime::timestamp::TimestampParser;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::TABLE_CHANGES;
@@ -41,7 +42,7 @@ impl PlanResolver<'_> {
             ))
         })?;
 
-        let config_options = Arc::new(self.effective_config_options()?);
+        let config_options = self.query_config_options()?;
         let mut options = vec![("readChangeFeed".to_string(), "true".to_string())];
         for (prefix, argument) in ["starting", "ending"].into_iter().zip(arguments) {
             let expr = state.bind_query_parameters(argument)?;
@@ -50,7 +51,8 @@ impl PlanResolver<'_> {
                 function,
                 prefix,
                 expr,
-                &self.config.session_timezone,
+                &config_options,
+                &schema,
             )?);
         }
 
@@ -102,7 +104,8 @@ fn cdf_boundary_option(
     function: &str,
     prefix: &str,
     expr: Expr,
-    timezone: &str,
+    config_options: &Arc<ConfigOptions>,
+    schema: &DFSchema,
 ) -> PlanResult<(String, String)> {
     let Expr::Literal(value, _) = expr else {
         return Err(PlanError::invalid(format!(
@@ -118,10 +121,22 @@ fn cdf_boundary_option(
         ScalarValue::Int32(_) | ScalarValue::Int64(_) => {
             return Ok((format!("{prefix}Version"), value.to_string()));
         }
-        value if let Some(Some(text)) = value.try_as_str() => TimestampParser::Ltz {
-            default_timezone: timezone.to_owned(),
+        value if let Some(Some(text)) = value.try_as_str() => {
+            let target = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
+            let casted = PlanResolver::evaluate_constant_expr_with_options(
+                config_options,
+                schema,
+                cast(lit(text.to_owned()), target),
+            )?;
+            match casted {
+                ScalarValue::TimestampMicrosecond(Some(us), Some(_)) => us,
+                _ => {
+                    return Err(PlanError::invalid(format!(
+                        "{function} {prefix} boundary '{text}' is not a valid timestamp"
+                    )));
+                }
+            }
         }
-        .parse_unformatted(text)?,
         ScalarValue::TimestampSecond(Some(s), Some(_)) => s
             .checked_mul(1_000_000)
             .ok_or_else(|| PlanError::invalid("CDF boundary timestamp is out of range"))?,

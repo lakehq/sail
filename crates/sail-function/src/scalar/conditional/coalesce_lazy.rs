@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::Array;
-use arrow::compute::interleave;
+use arrow::array::{Array, ArrayRef};
+use arrow::compute::{cast_with_options, interleave};
 use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 use datafusion_expr::expr::{HigherOrderFunction, Lambda};
@@ -16,7 +17,6 @@ use datafusion_expr::{
 };
 
 use crate::scalar::conditional::coalesce::CoalesceFunc;
-use crate::scalar::conditional::greatest_least_nullif::cast_array_to_field;
 use crate::scalar::utils::lambda::{evaluate_lambda_all_rows, evaluate_lambda_rows};
 
 /// `coalesce` that evaluates its arguments lazily, from left to right, and
@@ -157,22 +157,14 @@ impl HigherOrderUDFImpl for CoalesceLazy {
 
     fn invoke_with_args(&self, args: HigherOrderFunctionArgs) -> Result<ColumnarValue> {
         check_args(&args.args)?;
+        let return_type = args.return_type();
         let number_rows = args.number_rows;
-        let first_field = match args.arg_fields.first() {
-            Some(ValueOrLambda::Value(field)) => Some(field.as_ref()),
-            _ => None,
-        };
-        let mut arg_iter = args.args.iter();
-        let first = match arg_iter.next() {
+        let mut args = args.args.iter();
+        let first = match args.next() {
             Some(ValueOrLambda::Value(value)) => value.to_array(number_rows)?,
             _ => return exec_err!("coalesce expected a value as the first argument"),
         };
-        let first = cast_array_to_field(
-            &first,
-            first_field,
-            args.return_field.as_ref(),
-            &args.config_options,
-        )?;
+        let first = cast_to(first, return_type)?;
 
         // The rows that are still NULL, which the next argument is evaluated on.
         let mut pending = match first.logical_nulls() {
@@ -193,7 +185,7 @@ impl HigherOrderUDFImpl for CoalesceLazy {
         // Rows that stay NULL keep pointing at the (NULL) first argument.
         let mut picks = (0..number_rows).map(|row| (0, row)).collect::<Vec<_>>();
         let mut sources = vec![first];
-        for (idx, arg) in arg_iter.enumerate() {
+        for arg in args {
             if pending.is_empty() {
                 break;
             }
@@ -205,16 +197,7 @@ impl HigherOrderUDFImpl for CoalesceLazy {
             } else {
                 evaluate_lambda_rows(lambda, &pending)?
             };
-            let lambda_field = match args.arg_fields.get(idx + 1) {
-                Some(ValueOrLambda::Lambda(field)) => Some(field.as_ref()),
-                _ => None,
-            };
-            let value = cast_array_to_field(
-                &value,
-                lambda_field,
-                args.return_field.as_ref(),
-                &args.config_options,
-            )?;
+            let value = cast_to(value, return_type)?;
             let source = sources.len();
             let nulls = value.logical_nulls();
             let mut next_pending =
@@ -240,6 +223,21 @@ impl HigherOrderUDFImpl for CoalesceLazy {
             .map(|array| array.as_ref())
             .collect::<Vec<_>>();
         Ok(ColumnarValue::Array(interleave(&sources, &picks)?))
+    }
+}
+
+/// The arguments are coerced to a common type, but nested field nullability
+/// or metadata can still differ from the return type, which `interleave` rejects.
+/// The cast is not "safe", so a value that cannot be converted is an error.
+fn cast_to(array: ArrayRef, data_type: &DataType) -> Result<ArrayRef> {
+    if array.data_type() == data_type {
+        Ok(array)
+    } else {
+        Ok(cast_with_options(
+            array.as_ref(),
+            data_type,
+            &DEFAULT_CAST_OPTIONS,
+        )?)
     }
 }
 

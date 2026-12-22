@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{RecordBatch, StringArray};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference, plan_err};
 use datafusion::execution::TaskContext;
 use datafusion::functions::core::expr_fn::get_field;
@@ -18,6 +18,7 @@ use datafusion_expr::{
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CreateTemporaryViewOptions;
+use sail_common::datetime::parse::{TimestampParseOptions, parse_iso_timestamp_ticks};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
@@ -37,7 +38,7 @@ use crate::datasource::changelog::{
     CHANGE_TYPE_UPDATE_AFTER, CHANGE_TYPE_UPDATE_BEFORE, ChangelogSnapshot, IcebergChangelogScan,
 };
 use crate::logical::IcebergChangelogTableSource;
-use crate::options::{parse_timestamp_millis_with_timezone, snapshot_selector};
+use crate::options::snapshot_selector;
 use crate::spec::types::{NestedFieldRef, Type};
 use crate::spec::{Operation, Schema, TableMetadata};
 
@@ -113,7 +114,17 @@ fn parse_changelog_timestamp(key: &str, value: &str, session_tz: &SparkTimeZone)
     if let Ok(millis) = trimmed.parse::<i64>() {
         return Ok(millis);
     }
-    if let Some(millis) = parse_timestamp_millis_with_timezone(trimmed, session_tz) {
+    if let Ok(millis) = parse_iso_timestamp_ticks(
+        trimmed,
+        TimeUnit::Millisecond,
+        true,
+        session_tz,
+        TimestampParseOptions {
+            allow_tz_for_ntz: true,
+            allow_just_time: false,
+            ..Default::default()
+        },
+    ) {
         return Ok(millis);
     }
     plan_err!("Invalid '{key}' timestamp option value '{value}'")

@@ -217,8 +217,8 @@ impl PlanResolver<'_> {
                 .map(|(name, value)| (name.as_ref().to_string(), value))
                 .collect(),
         )?;
-        let session = self.ctx.state();
-        let options = Arc::new(self.effective_config_options()?);
+        let session = Arc::clone(self.session_state()?);
+        let options = self.query_config_options()?;
         let schema = Arc::new(DFSchema::empty());
         let mut values = Vec::with_capacity(bound.len());
         for (parameter, argument) in procedure.parameters.iter().zip(bound) {
@@ -508,7 +508,7 @@ impl PlanResolver<'_> {
                 };
                 let metadata = registry
                     .get_lake_source(&call.lake_source)?
-                    .infer_metadata(&session, *info.clone())
+                    .infer_metadata(session.as_ref(), *info.clone())
                     .await?;
                 let names = state.register_fields(metadata.schema.fields());
                 let schema = Arc::new(DFSchema::try_from(
@@ -571,7 +571,7 @@ impl PlanResolver<'_> {
             }
         }
         let plan = provider
-            .plan_procedure(&session, planning_target, &call)
+            .plan_procedure(session.as_ref(), planning_target, &call)
             .await?;
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(

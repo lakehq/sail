@@ -11,13 +11,13 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use sail_common::datetime::calendar::{NANOS_PER_SECOND, ticks_per_second};
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{field_time_precision, field_with_time_precision};
 
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, invalid_time_unit_err, scalar_str_ref, short_circuit_empty_or_null,
-    unpack_array_if_encoded, with_time_array, wrap_columnar_output,
+    StringArgAccessor, invalid_time_unit_err, parse_time_unit_nanos, scalar_str_ref,
+    short_circuit_empty_or_null, unpack_array_if_encoded, with_time_array, wrap_columnar_output,
 };
+use crate::scalar::string::utils::memo::StrMemo;
 
 trait TimeTick: Copy {
     /// Truncates `self` toward zero to a multiple of `divisor` (`divisor > 1`).
@@ -59,34 +59,9 @@ impl TimeTrunc {
     }
 }
 
-/// Returns the truncation unit size in nanoseconds, matching Spark's `toUpperCase(Locale.ROOT)`.
-#[inline]
-fn truncation_unit_nanos(unit: &str) -> Option<i64> {
-    fn match_ascii(s: &str) -> Option<i64> {
-        if s.eq_ignore_ascii_case("MICROSECOND") {
-            Some(1_000)
-        } else if s.eq_ignore_ascii_case("MILLISECOND") {
-            Some(1_000_000)
-        } else if s.eq_ignore_ascii_case("SECOND") {
-            Some(1_000_000_000)
-        } else if s.eq_ignore_ascii_case("MINUTE") {
-            Some(60_000_000_000)
-        } else if s.eq_ignore_ascii_case("HOUR") {
-            Some(3_600_000_000_000)
-        } else {
-            None
-        }
-    }
-    if unit.is_ascii() {
-        match_ascii(unit)
-    } else {
-        match_ascii(&unit.to_uppercase())
-    }
-}
-
 #[inline]
 fn output_time_data_type(dt: &DataType) -> DataType {
-    match unwrap_dictionary_and_ree(dt) {
+    match dt {
         t @ (DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
         | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)) => t.clone(),
         _ => DataType::Time64(TimeUnit::Microsecond),
@@ -134,8 +109,8 @@ where
             b.append_null();
             continue;
         };
-        let unit_nanos = *unit_memo.get_or_try_insert(raw, |u| {
-            truncation_unit_nanos(u)
+        let unit_nanos = *unit_memo.get_or_try_insert_ref(raw, |u| {
+            parse_time_unit_nanos(u)
                 .map(Ok)
                 .unwrap_or_else(|| invalid_time_unit_err("time_trunc", u))
         })?;
@@ -217,7 +192,7 @@ impl ScalarUDFImpl for TimeTrunc {
                     ColumnarValue::Array(new_null_array(&out_dt, number_rows))
                 });
             };
-            let Some(unit_nanos) = truncation_unit_nanos(unit_str) else {
+            let Some(unit_nanos) = parse_time_unit_nanos(unit_str) else {
                 return invalid_time_unit_err("time_trunc", unit_str);
             };
             let out_arr = with_time_array!(&time_arr, |T, arr, unit| {
@@ -244,7 +219,7 @@ impl ScalarUDFImpl for TimeTrunc {
                 arg_types.len()
             );
         };
-        let unit_coerced = match unwrap_dictionary_and_ree(unit_dt) {
+        let unit_coerced = match unit_dt {
             DataType::Null => DataType::Utf8,
             dt if dt.is_string() => unit_dt.clone(),
             _ => {
@@ -253,7 +228,7 @@ impl ScalarUDFImpl for TimeTrunc {
                 );
             }
         };
-        let time_coerced = match unwrap_dictionary_and_ree(time_dt) {
+        let time_coerced = match time_dt {
             DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
             | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => time_dt.clone(),
             DataType::Null | DataType::Timestamp(_, _) => DataType::Time64(TimeUnit::Microsecond),

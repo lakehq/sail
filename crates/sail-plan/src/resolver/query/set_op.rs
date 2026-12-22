@@ -10,13 +10,12 @@ use datafusion_common::{Column, JoinType, NullEquality, ScalarValue};
 use datafusion_expr::builder::project;
 use datafusion_expr::expr::WindowFunctionParams;
 use datafusion_expr::{
-    Cast, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Union, WindowFrame,
-    WindowFunctionDefinition, cast, expr,
+    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Union, WindowFrame,
+    WindowFunctionDefinition, expr,
 };
 use sail_common::spec;
 use sail_common_datafusion::metadata::{
-    TYPE_METADATA_KEYS, coerce_nested_type, coerced_type_field, overlay_type_metadata,
-    sync_top_level_type_metadata,
+    cast_expr_to_field, coerce_nested_type, coerced_type_field, overlay_type_metadata,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_logical_optimizer::type_coercion::{TypeCoercion, coerce_union_schema};
@@ -220,9 +219,9 @@ impl PlanResolver<'_> {
             SetOpType::Except | SetOpType::Intersect => {
                 // Set equality and multiplicity apply to coerced values. In
                 // particular, distinct integers may become the same float.
-                let config_options = self.effective_config_options()?;
-                let left = TypeCoercion::new().analyze(left, &config_options)?;
-                let right = TypeCoercion::new().analyze(right, &config_options)?;
+                let config_options = self.query_config_options()?;
+                let left = TypeCoercion::new().analyze(left, config_options.as_ref())?;
+                let right = TypeCoercion::new().analyze(right, config_options.as_ref())?;
                 let join_type = if matches!(set_op_type, SetOpType::Intersect) {
                     JoinType::LeftSemi
                 } else {
@@ -277,34 +276,8 @@ impl PlanResolver<'_> {
                         .map(|(column, target_field)| {
                             let value = Expr::Column(column.clone());
                             let (_, source_field) = value.to_field(plan.schema())?;
-                            let data_type = target_field.data_type();
-                            let target_meta = target_field.metadata();
-                            let dt_differs = source_field.data_type() != data_type;
-                            let type_meta_differs = TYPE_METADATA_KEYS.iter().any(|key| {
-                                source_field.metadata().get(key) != target_meta.get(key)
-                            });
-                            let value = if !dt_differs && !type_meta_differs {
-                                value
-                            } else if !type_meta_differs
-                                && target_meta.is_empty()
-                                && source_field.metadata().is_empty()
-                            {
-                                cast(value, data_type.clone())
-                            } else {
-                                let cast_meta = sync_top_level_type_metadata(
-                                    source_field.metadata(),
-                                    target_meta,
-                                );
-                                let cast_field = Arc::new(
-                                    Field::new(
-                                        "cast",
-                                        data_type.clone(),
-                                        source_field.is_nullable(),
-                                    )
-                                    .with_metadata(cast_meta),
-                                );
-                                Expr::Cast(Cast::new_from_field(Box::new(value), cast_field))
-                            };
+                            let value =
+                                cast_expr_to_field(value, source_field.as_ref(), target_field);
                             Ok(value.alias_qualified(column.relation, column.name))
                         })
                         .collect::<PlanResult<Vec<_>>>()?;

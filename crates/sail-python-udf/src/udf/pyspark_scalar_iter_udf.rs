@@ -117,7 +117,7 @@ impl StreamUDF for PySparkScalarPandasIterUDF {
             input,
             function,
             Arc::clone(&self.output_schema),
-            self.config.wire_options(),
+            self.config.arrow_use_large_var_types,
         )))
     }
 }

@@ -1,42 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::cell::Cell;
 use std::sync::Arc;
 
-use arrow::array::{
-    ArrayRef, AsArray, Date32Array, PrimitiveArray, new_empty_array, new_null_array,
-};
+use arrow::array::{Array, Date32Array, new_empty_array, new_null_array};
 use arrow::datatypes::{
-    ArrowPrimitiveType, ArrowTimestampType, DataType, Date32Type, Date64Type, Field, FieldRef,
-    TimeUnit,
+    ArrowTimestampType, DataType, Date32Type, Date64Type, Field, FieldRef, TimeUnit,
 };
-use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
-use datafusion_expr::interval_arithmetic::Interval;
-use datafusion_expr::preimage::PreimageResult;
-use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
-    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use sail_common::datetime::calendar::{MILLIS_PER_DAY, ticks_per_day};
-use sail_common::datetime::parse::{
-    evaluate_special_date, parse_date_string, parse_special_datetime,
-};
+use sail_common::datetime::parse::parse_date_string;
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::session::time_zone::effective_query_start_utc_micros;
-use sail_common_datafusion::utils::items::ItemTaker;
 
-use crate::scalar::datetime::convert_tz::date_utc_bounds_ticks;
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, is_empty_or_any_all_null, make_timestamp_scalar,
-    resolve_optional_spark_tz, scalar_str_ref, unpack_array_if_encoded, with_timestamp_array,
-    wrap_columnar_output,
+    StringArgAccessor, is_empty_or_any_all_null, resolve_optional_spark_tz, to_primitive_array,
+    unpack_columnar_to_array, with_timestamp_array, wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
+use crate::scalar::string::utils::memo::StrMemo;
 
+/// Spark 2-argument formatted date parser (`to_date(str, fmt)` / `try_to_date(str, fmt)`).
+/// All 1-argument `to_date(expr)` / `CAST(expr AS DATE)` operations route through `SparkCast`.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Date {
     signature: Signature,
@@ -44,37 +30,27 @@ pub struct Date {
     timezone: Option<Arc<str>>,
     parsed_timezone: Option<SparkTimeZone>,
     ansi_mode: bool,
-    force_nullable: bool,
-    null_on_overflow: bool,
 }
 
 impl Date {
     pub fn new(is_try: bool) -> Self {
-        Self::from_parts(is_try, None, !is_try, false, is_try)
+        Self::from_parts(is_try, None, !is_try)
     }
 
     pub fn with_timezone(is_try: bool, timezone: Option<Arc<str>>) -> Self {
-        Self::from_parts(is_try, timezone, !is_try, false, is_try)
+        Self::from_parts(is_try, timezone, !is_try)
     }
 
-    pub fn from_parts(
-        is_try: bool,
-        timezone: Option<Arc<str>>,
-        ansi_mode: bool,
-        force_nullable: bool,
-        null_on_overflow: bool,
-    ) -> Self {
+    pub fn from_parts(is_try: bool, timezone: Option<Arc<str>>, ansi_mode: bool) -> Self {
         let parsed_timezone = timezone
             .as_deref()
             .and_then(|s| SparkTimeZone::parse(s).ok());
         Self {
-            signature: Signature::variadic_any(Volatility::Immutable),
+            signature: Signature::any(2, Volatility::Immutable),
             is_try,
             timezone,
             parsed_timezone,
             ansi_mode,
-            force_nullable,
-            null_on_overflow,
         }
     }
 
@@ -82,34 +58,29 @@ impl Date {
         self.ansi_mode = ansi_mode;
         self
     }
-    pub fn with_null_on_overflow(mut self, null_on_overflow: bool) -> Self {
-        self.null_on_overflow = null_on_overflow;
-        self
-    }
+
     pub fn is_try(&self) -> bool {
         self.is_try
     }
+
     pub fn timezone(&self) -> Option<&str> {
         self.timezone.as_deref()
     }
+
     pub fn ansi_mode(&self) -> bool {
         self.ansi_mode
     }
-    pub fn force_nullable(&self) -> bool {
-        self.force_nullable
-    }
-    pub fn null_on_overflow(&self) -> bool {
-        self.null_on_overflow
-    }
+
     pub fn null_on_error(&self) -> bool {
         self.is_try || !self.ansi_mode
     }
 
-    pub fn string_to_date32(value: &str, is_try: bool) -> Result<Option<i32>> {
+    /// Parses an unformatted ISO date string to Arrow `Date32` epoch days (shared with `SparkCast`).
+    pub fn string_to_date32(value: &str, safe: bool) -> Result<Option<i32>> {
         if let Some(days) = parse_date_string(value) {
             return Ok(Some(days));
         }
-        if is_try {
+        if safe {
             return Ok(None);
         }
         let sql_value = value.replace('\\', "\\\\").replace('\'', "\\'");
@@ -141,55 +112,79 @@ impl Date {
         }
     }
 
-    fn convert_typed_1arg(
+    fn eval_typed_2arg(
         &self,
         arg: &ColumnarValue,
-        leaf_type: &DataType,
-        config: &ConfigOptions,
-        number_rows: usize,
-    ) -> Result<Option<ColumnarValue>> {
-        let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
-        let rows = if is_scalar { 1 } else { number_rows };
-        let out_arr: ArrayRef = match leaf_type {
-            DataType::Date32 => unpack_array_if_encoded(&arg.to_array(rows)?)?,
+        fmt_acc: &StringArgAccessor,
+        spark_tz: &SparkTimeZone,
+        rows: usize,
+        all_scalar: bool,
+    ) -> Result<ColumnarValue> {
+        let arr = unpack_columnar_to_array(arg, rows)?;
+        let safe = self.is_try;
+        let out: Date32Array = match arr.data_type() {
+            DataType::Date32 => {
+                let d32 = to_primitive_array::<Date32Type>(&arr, "date", self.name())?;
+                (0..d32.len())
+                    .map(|i| {
+                        if d32.is_null(i) || fmt_acc.value_at(i).is_none() {
+                            None
+                        } else {
+                            Some(d32.value(i))
+                        }
+                    })
+                    .collect()
+            }
             DataType::Date64 => {
-                let arr = unpack_array_if_encoded(&arg.to_array(rows)?)?;
-                let prim = arr
-                    .as_primitive_opt::<Date64Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Date64Array"))?;
-                Arc::new(map_to_date32(prim, self.null_on_overflow, |ms| {
-                    i32::try_from(ms.div_euclid(MILLIS_PER_DAY)).ok()
-                })?)
-            }
-            DataType::Timestamp(_, Some(_)) => {
-                let tz = resolve_optional_spark_tz(
-                    self.parsed_timezone,
-                    self.timezone.as_deref(),
-                    config,
-                )?;
-                let arr = unpack_array_if_encoded(&arg.to_array(rows)?)?;
-                let span = Cell::new(None::<UtcSpan>);
-                Arc::new(with_timestamp_array!(&arr, |T, prim| {
-                    map_to_date32(prim, self.null_on_overflow, |ticks| {
-                        let mut s = span.get();
-                        let d = tz.utc_ticks_to_days_with_span(ticks, T::UNIT, &mut s);
-                        span.set(s);
-                        d
+                let d64 = to_primitive_array::<Date64Type>(&arr, "date", self.name())?;
+                (0..d64.len())
+                    .map(|i| {
+                        if d64.is_null(i) || fmt_acc.value_at(i).is_none() {
+                            return Ok(None);
+                        }
+                        match i32::try_from(d64.value(i).div_euclid(MILLIS_PER_DAY)) {
+                            Ok(d) => Ok(Some(d)),
+                            Err(_) if safe => Ok(None),
+                            Err(_) => exec_err!("[DATETIME_OVERFLOW] date out of range"),
+                        }
                     })
-                })?)
+                    .collect::<Result<_>>()?
             }
-            DataType::Timestamp(_, None) => {
-                let arr = unpack_array_if_encoded(&arg.to_array(rows)?)?;
-                Arc::new(with_timestamp_array!(&arr, |T, prim| {
-                    let tpd = ticks_per_day(T::UNIT);
-                    map_to_date32(prim, self.null_on_overflow, |ticks| {
-                        i32::try_from(ticks.div_euclid(tpd)).ok()
-                    })
-                })?)
+            DataType::Timestamp(_, tz_opt) => {
+                let is_ltz = tz_opt.is_some();
+                let mut span: Option<UtcSpan> = None;
+                with_timestamp_array!(&arr, |T, prim| {
+                    let tpd = ticks_per_day(<T as ArrowTimestampType>::UNIT);
+                    (0..prim.len())
+                        .map(|i| {
+                            if prim.is_null(i) || fmt_acc.value_at(i).is_none() {
+                                return Ok(None);
+                            }
+                            let res = if is_ltz {
+                                spark_tz.utc_ticks_to_days_with_span(
+                                    prim.value(i),
+                                    <T as ArrowTimestampType>::UNIT,
+                                    &mut span,
+                                )
+                            } else {
+                                i32::try_from(prim.value(i).div_euclid(tpd)).ok()
+                            };
+                            match res {
+                                Some(d) => Ok(Some(d)),
+                                None if safe => Ok(None),
+                                None => exec_err!("[DATETIME_OVERFLOW] date out of range"),
+                            }
+                        })
+                        .collect::<Result<_>>()
+                })?
             }
-            _ => return Ok(None),
+            other => {
+                return exec_err!(
+                    "`spark_date` expects STRING, DATE, or TIMESTAMP input, got {other}"
+                );
+            }
         };
-        Ok(Some(wrap_columnar_output(out_arr, is_scalar)?))
+        wrap_columnar_output(Arc::new(out), all_scalar)
     }
 }
 
@@ -209,44 +204,11 @@ impl ScalarUDFImpl for Date {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let field_nullable = |f: &Field| {
-            f.is_nullable()
-                || unpacked_values_nullable(f.data_type())
-                || unwrap_dictionary_and_ree(f.data_type()).is_null()
-        };
-        let typed_nullable = |dt: &DataType, arg_null: bool, force: bool| match dt {
-            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, Some(_)) => {
-                arg_null || self.null_on_overflow || force
-            }
-            _ => true,
-        };
-        let nullable = match args.arg_fields {
-            [arg1] => typed_nullable(
-                unwrap_dictionary_and_ree(arg1.data_type()),
-                field_nullable(arg1),
-                self.force_nullable,
-            ),
-            [arg1, fmt] => {
-                let dt = unwrap_dictionary_and_ree(arg1.data_type());
-                let (a_null, f_null) = (field_nullable(arg1), field_nullable(fmt));
-                if matches!(
-                    dt,
-                    DataType::Date32
-                        | DataType::Date64
-                        | DataType::Timestamp(_, _)
-                        | DataType::Null
-                ) {
-                    typed_nullable(
-                        dt,
-                        a_null,
-                        self.force_nullable || self.is_try || !self.ansi_mode || f_null,
-                    )
-                } else {
-                    self.is_try || !self.ansi_mode || a_null || f_null || self.force_nullable
-                }
-            }
-            _ => true,
-        };
+        let nullable = self.null_on_error()
+            || args
+                .arg_fields
+                .iter()
+                .any(|f| f.is_nullable() || f.data_type().is_null());
         Ok(Arc::new(Field::new(
             self.name(),
             DataType::Date32,
@@ -254,264 +216,81 @@ impl ScalarUDFImpl for Date {
         )))
     }
 
-    fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
-        !matches!(args, [arg] if scalar_str_ref(arg).ok().flatten().and_then(parse_special_datetime).is_some())
-    }
-
-    fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
-        let spark_tz = resolve_optional_spark_tz(
-            self.parsed_timezone,
-            self.timezone.as_deref(),
-            info.config_options(),
-        )?;
-        let now_us = info
-            .query_execution_start_time()
-            .map(|dt| dt.timestamp_micros())
-            .unwrap_or_else(|| effective_query_start_utc_micros(info.config_options(), None));
-
-        if args.len() == 1 {
-            let arg = args.one()?;
-            if let Expr::Literal(ref sv, _) = arg
-                && let Ok(Some(s)) = scalar_str_ref(sv)
-                && let Some(days) = evaluate_special_date(s, &spark_tz, now_us)
-            {
-                return Ok(ExprSimplifyResult::Simplified(Expr::Literal(
-                    ScalarValue::Date32(Some(days)),
-                    None,
-                )));
-            }
-            return Ok(ExprSimplifyResult::Original(vec![arg]));
-        }
-
-        if args.len() == 2 {
-            let (arg1, format) = args.two()?;
-            if matches!(
-                unwrap_dictionary_and_ree(&info.get_data_type(&arg1)?),
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
-            ) {
-                let fmt_dt = info.get_data_type(&format)?;
-                let fmt_nullable = info.nullable(&format)?
-                    || unwrap_dictionary_and_ree(&fmt_dt).is_null()
-                    || unpacked_values_nullable(&fmt_dt);
-                let pruned = Self::from_parts(
-                    self.is_try,
-                    self.timezone.clone(),
-                    self.ansi_mode,
-                    self.force_nullable || self.is_try || !self.ansi_mode || fmt_nullable,
-                    self.null_on_overflow,
-                );
-                return Ok(ExprSimplifyResult::Simplified(
-                    ScalarUDF::from(pruned).call(vec![arg1]),
-                ));
-            }
-            return Ok(ExprSimplifyResult::Original(vec![arg1, format]));
-        }
-
-        Ok(ExprSimplifyResult::Original(args))
-    }
-
-    fn preimage(
-        &self,
-        args: &[Expr],
-        lit_expr: &Expr,
-        info: &SimplifyContext,
-    ) -> Result<PreimageResult> {
-        let [arg] = args else {
-            return Ok(PreimageResult::None);
-        };
-        let Expr::Literal(ScalarValue::Date32(Some(target_days)), _) = lit_expr else {
-            return Ok(PreimageResult::None);
-        };
-        match arg.get_type(info.schema())? {
-            DataType::Timestamp(unit, tz_opt) => {
-                if self.null_on_overflow && matches!(unit, TimeUnit::Second | TimeUnit::Millisecond)
-                {
-                    return Ok(PreimageResult::None);
-                }
-                let (lo, hi, label) = if tz_opt.is_some() {
-                    let Ok(tz) = resolve_optional_spark_tz(
-                        self.parsed_timezone,
-                        self.timezone.as_deref(),
-                        info.config_options(),
-                    ) else {
-                        return Ok(PreimageResult::None);
-                    };
-                    let Some((lo, hi)) = date_utc_bounds_ticks(&tz, *target_days, unit) else {
-                        return Ok(PreimageResult::None);
-                    };
-                    (lo, hi, Some(Arc::from("UTC")))
-                } else {
-                    let Some(next_days) = target_days.checked_add(1) else {
-                        return Ok(PreimageResult::None);
-                    };
-                    let tpd = i128::from(ticks_per_day(unit));
-                    let (Ok(lo), Ok(hi)) = (
-                        i64::try_from(i128::from(*target_days) * tpd),
-                        i64::try_from(i128::from(next_days) * tpd),
-                    ) else {
-                        return Ok(PreimageResult::None);
-                    };
-                    (lo, hi, None)
-                };
-                Ok(PreimageResult::Range {
-                    expr: arg.clone(),
-                    interval: Box::new(Interval::try_new(
-                        make_timestamp_scalar(lo, unit, label.clone()),
-                        make_timestamp_scalar(hi, unit, label),
-                    )?),
-                })
-            }
-            _ => Ok(PreimageResult::None),
-        }
-    }
-
-    fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> {
-        if let [input] = inputs
-            && !self.null_on_overflow
-        {
-            let dt = input.range.data_type();
-            let is_monotone = match unwrap_dictionary_and_ree(&dt) {
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None) => true,
-                DataType::Timestamp(_, Some(_)) => self
-                    .parsed_timezone
-                    .is_some_and(|tz| tz.fixed_offset_secs().is_some()),
-                _ => false,
-            };
-            if is_monotone {
-                return Ok(input.sort_properties);
-            }
-        }
-        Ok(SortProperties::Unordered)
-    }
-
-    fn evaluate_bounds(&self, _input: &[&Interval]) -> Result<Interval> {
-        Interval::make_unbounded(&DataType::Date32)
+    fn is_strict(&self) -> bool {
+        !self.null_on_error()
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs {
-            args,
-            number_rows,
-            config_options,
-            ..
-        } = args;
-        let (arg, format) = match args.len() {
-            1 => (args.one()?, None),
-            2 => {
-                let (a, f) = args.two()?;
-                (a, Some(f))
-            }
-            _ => return exec_err!("spark_date requires 1 or 2 arguments"),
+        let [arg, fmt_col] = args.args.as_slice() else {
+            return exec_err!(
+                "`spark_date` formatted parser expects 2 arguments, got {}",
+                args.args.len()
+            );
         };
-        if number_rows == 0 {
+        if args.number_rows == 0 {
             return Ok(ColumnarValue::Array(new_empty_array(&DataType::Date32)));
         }
-
-        let arg_dt = arg.data_type();
-        if let Some(converted) = self.convert_typed_1arg(
-            &arg,
-            unwrap_dictionary_and_ree(&arg_dt),
-            &config_options,
-            number_rows,
-        )? {
-            return Ok(converted);
+        let all_scalar = matches!(
+            (arg, fmt_col),
+            (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
+        );
+        let rows = if all_scalar { 1 } else { args.number_rows };
+        if is_empty_or_any_all_null(rows, &[arg, fmt_col]) {
+            return Ok(if all_scalar {
+                ColumnarValue::Scalar(ScalarValue::Date32(None))
+            } else {
+                ColumnarValue::Array(new_null_array(&DataType::Date32, rows))
+            });
         }
 
-        let safe = self.null_on_error();
-        let all_scalar = matches!(&arg, ColumnarValue::Scalar(_))
-            && format
-                .as_ref()
-                .is_none_or(|f| matches!(f, ColumnarValue::Scalar(_)));
-        let rows = if all_scalar { 1 } else { number_rows };
+        let spark_tz = resolve_optional_spark_tz(
+            self.parsed_timezone,
+            self.timezone.as_deref(),
+            &args.config_options,
+        )?;
+        let fmt_acc = StringArgAccessor::try_from_columnar(fmt_col, rows)?;
+        if matches!(
+            arg.data_type(),
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+        ) {
+            return self.eval_typed_2arg(arg, &fmt_acc, &spark_tz, rows, all_scalar);
+        }
 
-        let out: Date32Array = match format {
-            None => {
-                if is_empty_or_any_all_null(rows, &[&arg]) {
-                    return Ok(if all_scalar {
-                        ColumnarValue::Scalar(ScalarValue::Date32(None))
-                    } else {
-                        ColumnarValue::Array(new_null_array(&DataType::Date32, rows))
-                    });
-                }
-                let val_acc = StringArgAccessor::try_from_columnar(&arg, rows)?;
-                let mut special_ctx: Option<(SparkTimeZone, i64)> = None;
-                (0..val_acc.len())
-                    .map(|i| {
-                        let Some(s) = val_acc.value_at(i) else {
-                            return Ok(None);
-                        };
-                        if all_scalar && parse_special_datetime(s).is_some() {
-                            let (tz, now_us) = match special_ctx {
-                                Some(ctx) => ctx,
-                                None => {
-                                    let ctx = (
-                                        resolve_optional_spark_tz(
-                                            self.parsed_timezone,
-                                            self.timezone.as_deref(),
-                                            &config_options,
-                                        )?,
-                                        effective_query_start_utc_micros(&config_options, None),
-                                    );
-                                    special_ctx = Some(ctx);
-                                    ctx
-                                }
-                            };
-                            if let Some(d) = evaluate_special_date(s, &tz, now_us) {
-                                return Ok(Some(d));
-                            }
-                        }
-                        Self::string_to_date32(s, safe)
-                    })
-                    .collect::<Result<_>>()?
-            }
-            Some(fmt_col) => {
-                if is_empty_or_any_all_null(rows, &[&arg, &fmt_col]) {
-                    return Ok(if all_scalar {
-                        ColumnarValue::Scalar(ScalarValue::Date32(None))
-                    } else {
-                        ColumnarValue::Array(new_null_array(&DataType::Date32, rows))
-                    });
-                }
-                let val_acc = StringArgAccessor::try_from_columnar(&arg, rows)?;
-                let fmt_acc = StringArgAccessor::try_from_columnar(&fmt_col, rows)?;
-                if val_acc.len() != fmt_acc.len() {
-                    return exec_err!(
-                        "spark_date value and format arrays must have the same length"
-                    );
-                }
-                let spark_tz = resolve_optional_spark_tz(
-                    self.parsed_timezone,
-                    self.timezone.as_deref(),
-                    &config_options,
-                )?;
-                let mut fmt_memo = StrMemo::<Arc<DateTimeFormat>>::new();
-                (0..val_acc.len())
-                    .map(|i| {
-                        let (Some(s), Some(pat)) = (val_acc.value_at(i), fmt_acc.value_at(i))
-                        else {
-                            return Ok(None);
-                        };
-                        let fmt =
-                            fmt_memo.get_or_try_insert(pat, DateTimeFormat::for_parsing_cached)?;
-                        Self::formatted_string_to_date32(s, fmt.as_ref(), &spark_tz, safe)
-                    })
-                    .collect::<Result<_>>()?
-            }
+        let val_acc = StringArgAccessor::try_from_columnar(arg, rows)?;
+        if val_acc.len() != fmt_acc.len() {
+            return exec_err!("spark_date value and format arrays must have the same length");
+        }
+        let safe = self.null_on_error();
+
+        let out: Date32Array = if let Some(scalar_pat) = fmt_acc.as_scalar_str() {
+            let Some(pat) = scalar_pat else {
+                return wrap_columnar_output(
+                    new_null_array(&DataType::Date32, val_acc.len()),
+                    all_scalar,
+                );
+            };
+            let compiled = DateTimeFormat::for_parsing_cached(pat)?;
+            (0..val_acc.len())
+                .map(|i| match val_acc.value_at(i) {
+                    None => Ok(None),
+                    Some(s) => {
+                        Self::formatted_string_to_date32(s, compiled.as_ref(), &spark_tz, safe)
+                    }
+                })
+                .collect::<Result<_>>()?
+        } else {
+            let mut fmt_memo = StrMemo::<Arc<DateTimeFormat>>::new();
+            (0..val_acc.len())
+                .map(|i| {
+                    let (Some(s), Some(pat)) = (val_acc.value_at(i), fmt_acc.value_at(i)) else {
+                        return Ok(None);
+                    };
+                    let fmt =
+                        fmt_memo.get_or_try_insert_ref(pat, DateTimeFormat::for_parsing_cached)?;
+                    Self::formatted_string_to_date32(s, fmt.as_ref(), &spark_tz, safe)
+                })
+                .collect::<Result<_>>()?
         };
         wrap_columnar_output(Arc::new(out), all_scalar)
-    }
-}
-
-fn map_to_date32<T: ArrowPrimitiveType<Native = i64>>(
-    prim: &PrimitiveArray<T>,
-    null_on_overflow: bool,
-    to_days: impl Fn(i64) -> Option<i32>,
-) -> Result<Date32Array> {
-    if null_on_overflow {
-        Ok(prim.unary_opt::<_, Date32Type>(to_days))
-    } else {
-        prim.try_unary::<_, Date32Type, _>(|v| {
-            to_days(v).ok_or_else(|| exec_datafusion_err!("[DATETIME_OVERFLOW] date out of range"))
-        })
     }
 }

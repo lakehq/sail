@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use datafusion_common::{Column, DFSchema, ScalarValue};
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, col, lit};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, cast, col, lit};
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::datetime::parse::{
@@ -26,7 +26,6 @@ use sail_common_datafusion::datasource::{
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::time_zone::effective_query_start_utc_micros;
 use sail_data_source::listing::{cast_catalog_partition_value, cast_interval_partition_value};
-use sail_function::scalar::datetime::date::Date;
 
 use crate::config::{DefaultTimestampType, StoreAssignmentPolicy};
 use crate::error::{PlanError, PlanResult};
@@ -58,9 +57,6 @@ fn parse_partition_timestamp(
     {
         return Ok(micros);
     }
-    if !is_ltz && parse_timestamp_string(value).is_some_and(|parsed| parsed.just_time) {
-        return Err(invalid());
-    }
     parse_iso_timestamp_ticks(
         value,
         TimeUnit::Microsecond,
@@ -68,7 +64,7 @@ fn parse_partition_timestamp(
         zone,
         TimestampParseOptions {
             allow_tz_for_ntz: true,
-            allow_just_time: true,
+            allow_just_time: is_ltz,
             now_utc_micros: Some(now_utc_micros),
             ..Default::default()
         },
@@ -358,7 +354,7 @@ impl PlanResolver<'_> {
                 };
                 let parse_tz = is_ltz.then_some(&self.config.spark_timezone);
                 let now_us =
-                    effective_query_start_utc_micros(&self.effective_config_options()?, None);
+                    effective_query_start_utc_micros(self.query_config_options()?.as_ref(), None);
                 let micros = parse_partition_timestamp(&value, parse_tz, now_us)?;
                 spec::Expr::Literal(spec::Literal::TimestampMicrosecond {
                     microseconds: Some(micros),
@@ -447,18 +443,14 @@ impl PlanResolver<'_> {
                 let timezone = zone.as_ref().map(|_| &self.config.spark_timezone);
                 let canonical_zone = zone.as_ref().map(|_| Arc::from("UTC"));
                 let now_us =
-                    effective_query_start_utc_micros(&self.effective_config_options()?, None);
+                    effective_query_start_utc_micros(self.query_config_options()?.as_ref(), None);
                 ScalarValue::TimestampMicrosecond(
                     Some(parse_partition_timestamp(&text, timezone, now_us)?),
                     canonical_zone,
                 )
             }
             (DataType::Date32, ScalarValue::Utf8(Some(text))) => {
-                let date_expr = ScalarUDF::from(Date::with_timezone(
-                    false,
-                    Some(Arc::clone(&self.config.session_timezone)),
-                ))
-                .call(vec![lit(text)]);
+                let date_expr = cast(lit(text), DataType::Date32);
                 self.evaluate_constant_expr(date_expr, &schema)?
             }
             (_, value) => value,

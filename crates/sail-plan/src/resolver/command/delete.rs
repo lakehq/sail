@@ -58,7 +58,7 @@ impl PlanResolver<'_> {
         registry
             .get_lake_source(&target_format)?
             .plan_row_level_operation(
-                &self.ctx.state(),
+                self.session_state()?.as_ref(),
                 RowLevelOperation::Delete(Box::new(delete_info)),
             )
             .await

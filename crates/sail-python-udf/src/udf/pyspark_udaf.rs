@@ -3,20 +3,18 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayData, ArrayRef};
+use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{Result, ScalarValue, internal_err};
 use datafusion::logical_expr::{Accumulator, Signature, Volatility};
 use datafusion_expr::AggregateUDFImpl;
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use pyo3::{Py, PyAny, Python};
-use sail_common_datafusion::schema::PySparkWireOptions;
 
 use crate::accumulator::{BatchAggregateAccumulator, BatchAggregator};
 use crate::cereal::pyspark_udf::PySparkUdfPayload;
 use crate::config::PySparkUdfConfig;
-use crate::conversion::{TryFromPy, TryToPy, cast_py_output_array};
-use crate::error::PyUdfResult;
+use crate::conversion::{TryToPy, call_py_array_udf};
 use crate::lazy::LazyPyObject;
 use crate::python::spark::PySpark;
 use crate::python::with_blocking_python;
@@ -158,7 +156,7 @@ impl PySparkGroupAggregateUDF {
         let aggregator = Box::new(PySparkGroupAggregator {
             udf,
             output_type: self.output_type.clone(),
-            wire_options: self.config.wire_options(),
+            large_var_types: self.config.arrow_use_large_var_types,
         });
         Ok(BatchAggregateAccumulator::new(
             self.input_types.clone(),
@@ -210,17 +208,14 @@ impl AggregateUDFImpl for PySparkGroupAggregateUDF {
 struct PySparkGroupAggregator {
     udf: Py<PyAny>,
     output_type: DataType,
-    wire_options: PySparkWireOptions,
+    large_var_types: bool,
 }
 
 impl BatchAggregator for PySparkGroupAggregator {
     fn call(&self, args: &[ArrayRef]) -> Result<ArrayRef> {
-        let data = with_blocking_python(|py| -> PyUdfResult<_> {
-            let output = self
-                .udf
-                .call1(py, (args.try_to_py_with_options(py, &self.wire_options)?,))?;
-            Ok(ArrayData::try_from_py(py, &output)?)
-        })?;
-        cast_py_output_array(data, &self.output_type)
+        call_py_array_udf(&self.output_type, |py| {
+            self.udf
+                .call1(py, (args.try_to_py(py, self.large_var_types)?,))
+        })
     }
 }

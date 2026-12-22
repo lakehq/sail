@@ -241,10 +241,6 @@ impl ParquetReadSchema<'_> {
                     *sorted,
                 )
             }
-            DataType::RunEndEncoded(run_ends, values) => DataType::RunEndEncoded(
-                Arc::clone(run_ends),
-                self.reconcile_field(values, columns, None, false)?,
-            ),
             _ => {
                 let column = columns.next().ok_or_else(|| {
                     internal_datafusion_err!(
@@ -262,10 +258,7 @@ impl ParquetReadSchema<'_> {
                         self.int96_type.cloned()
                     }
                     DataType::Timestamp(_, zone) if is_nanos_timestamp(column) => {
-                        Some(DataType::Timestamp(
-                            TimeUnit::Nanosecond,
-                            zone.as_ref().map(|_| Arc::from("UTC")),
-                        ))
+                        Some(DataType::Timestamp(TimeUnit::Nanosecond, zone.clone()))
                     }
                     DataType::Date64
                         if matches!(self.durations, DurationHints::Storage)
@@ -930,9 +923,6 @@ fn merge_parquet_field(
         }
         (DataType::Map(a, sorted), DataType::Map(b, _)) => {
             DataType::Map(merge_parquet_field(a, b, matching)?, *sorted)
-        }
-        (DataType::RunEndEncoded(ends, a), DataType::RunEndEncoded(_, b)) => {
-            DataType::RunEndEncoded(Arc::clone(ends), merge_parquet_field(a, b, matching)?)
         }
         (a, b) => {
             return plan_err!(

@@ -4,8 +4,7 @@ use std::ops::Range;
 
 use datafusion::arrow::array::{Array, MapArray, StringArray};
 use datafusion::error::Result;
-use datafusion_common::{exec_datafusion_err, exec_err};
-use sail_common::datetime::timezone::SparkTimeZone;
+use datafusion_common::exec_err;
 use sail_common::spec::{SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
 
 /// Which CSV expression function is reading the options.
@@ -303,9 +302,6 @@ pub(super) fn validate_options(map: &MapArray, function: CsvFunction) -> Result<
         return exec_err!(
             "[CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION] The codec {value} is not available. Available codecs are bzip2, deflate, uncompressed, snappy, none, lz4, gzip."
         );
-    }
-    if let Some(tz) = find_option(map, "timeZone") {
-        SparkTimeZone::parse(tz).map_err(|e| exec_datafusion_err!("{e}"))?;
     }
     Ok(())
 }

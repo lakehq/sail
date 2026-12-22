@@ -2,12 +2,11 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::functions_nested::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
@@ -18,7 +17,7 @@ use sail_function::scalar::map::str_to_map::StrToMap;
 
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{ScalarFunction, ScalarFunctionInput, normalize_pre_coercion_type};
 
 fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     use crate::function::common::ScalarFunctionBuilder as F;
@@ -102,13 +101,13 @@ fn ansi_map_common_type(left: &DataType, right: &DataType) -> Option<DataType> {
     if left.is_null() {
         return Some(right.clone());
     }
-    let left = unwrap_dictionary_and_ree(left);
-    let right = unwrap_dictionary_and_ree(right);
+    let left = normalize_pre_coercion_type(left);
+    let right = normalize_pre_coercion_type(right);
     if left == right {
-        return Some(left.clone());
+        return Some(left);
     }
     if left.is_string() != right.is_string() {
-        let atomic = if left.is_string() { right } else { left };
+        let atomic = if left.is_string() { &right } else { &left };
         return if atomic.is_integer() {
             Some(DataType::Int64)
         } else if atomic.is_numeric() {
@@ -124,7 +123,7 @@ fn ansi_map_common_type(left: &DataType, right: &DataType) -> Option<DataType> {
     if left.is_numeric() && right.is_numeric() && (left.is_floating() || right.is_floating()) {
         return Some(DataType::Float64);
     }
-    comparison_coercion(left, right)
+    comparison_coercion(&left, &right)
 }
 
 fn map_from_arrays(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -154,32 +153,6 @@ fn map_from_entries(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 fn map_entries(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let map = input.arguments.one()?;
     Ok(ScalarUDF::from(MapEntries::new()).call(vec![map]))
-}
-
-fn map_keys_with_metadata(map: expr::Expr, schema: &DFSchemaRef) -> expr::Expr {
-    let keys = expr_fn::map_keys(map.clone());
-    let Ok((_, map_field)) = map.to_field(schema.as_ref()) else {
-        return keys;
-    };
-    let DataType::Map(entries, _) = unwrap_dictionary_and_ree(map_field.data_type()) else {
-        return keys;
-    };
-    let DataType::Struct(fields) = entries.data_type() else {
-        return keys;
-    };
-    let Some(key_field) = fields.first() else {
-        return keys;
-    };
-    let item_field = field_with_type_metadata(Field::LIST_FIELD_DEFAULT_NAME, key_field, true);
-    if item_field.metadata().is_empty() {
-        return keys;
-    }
-    cast(keys, DataType::List(Arc::new(item_field)))
-}
-
-fn map_keys(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    let map = input.arguments.one()?;
-    Ok(map_keys_with_metadata(map, input.function_context.schema))
 }
 
 fn map_concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -214,7 +187,7 @@ fn map_concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .arguments
         .iter()
         .map(|map| {
-            let map_keys = map_keys_with_metadata(map.clone(), schema);
+            let map_keys = expr_fn::map_keys(map.clone());
             let mut map_values = expr_fn::map_values(map.clone());
             if any_null_value
                 && let Ok(DataType::List(item_field)) = map_values.get_type(schema.as_ref())
@@ -259,10 +232,7 @@ fn map_concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 
 fn map_contains_key(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (map, key) = input.arguments.two()?;
-    Ok(expr_fn::array_has(
-        map_keys_with_metadata(map, input.function_context.schema),
-        key,
-    ))
+    Ok(expr_fn::array_has(expr_fn::map_keys(map), key))
 }
 
 fn str_to_map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -291,7 +261,7 @@ pub(super) fn list_built_in_map_functions() -> Vec<(&'static str, ScalarFunction
         ("map_entries", F::custom(map_entries)),
         ("map_from_arrays", F::custom(map_from_arrays)),
         ("map_from_entries", F::custom(map_from_entries)),
-        ("map_keys", F::custom(map_keys)),
+        ("map_keys", F::unary(expr_fn::map_keys)),
         ("map_values", F::unary(expr_fn::map_values)),
         ("str_to_map", F::custom(str_to_map)),
     ]

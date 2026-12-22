@@ -4,15 +4,11 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, DictionaryArray, FixedSizeListArray, GenericListViewArray,
-    OffsetSizeTrait, PrimitiveArray, RunArray, StructArray, UInt64Array, UnionArray,
-    downcast_integer, make_array,
+    OffsetSizeTrait, StructArray, UInt64Array, downcast_integer,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
-use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, Fields, Int16Type, Int32Type, Int64Type, RunEndIndexType,
-    UnionFields,
-};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::arrow::util::display::FormatOptions;
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
@@ -43,7 +39,7 @@ pub fn is_compatible_string_or_binary_storage(a: &DataType, b: &DataType) -> boo
 ///
 /// This UDF takes a single input column and a target type (including nested
 /// `Struct`, `List`, `LargeList`, `FixedSizeList`, `ListView`, `LargeListView`,
-/// `Map`, `Dictionary`, `RunEndEncoded`, and `Union` containers) and returns the same underlying values
+/// `Map`, and `Dictionary` containers) and returns the same underlying values
 /// with nested field definitions rewritten positionally to match the target,
 /// normalizing compatible string/binary leaf storage (`Utf8`/`LargeUtf8`/`Utf8View`
 /// and `Binary`/`LargeBinary`/`BinaryView`) when needed. When the input type
@@ -318,78 +314,6 @@ fn rename_positionally(
                 other => exec_err!("spark_struct_rename: unsupported dictionary key type: {other}")
             }
         }
-        (
-            DataType::RunEndEncoded(src_run_ends, _),
-            DataType::RunEndEncoded(tgt_run_ends, tgt_values),
-        ) => {
-            if src_run_ends.data_type() != tgt_run_ends.data_type() {
-                return exec_err!(
-                    "spark_struct_rename: run-end index type mismatch: {} vs {}",
-                    src_run_ends.data_type(),
-                    tgt_run_ends.data_type()
-                );
-            }
-            match src_run_ends.data_type() {
-                DataType::Int16 => {
-                    rename_run_array::<Int16Type>(arr, tgt_run_ends, tgt_values, prepare_for_cast)
-                }
-                DataType::Int32 => {
-                    rename_run_array::<Int32Type>(arr, tgt_run_ends, tgt_values, prepare_for_cast)
-                }
-                DataType::Int64 => {
-                    rename_run_array::<Int64Type>(arr, tgt_run_ends, tgt_values, prepare_for_cast)
-                }
-                other => {
-                    exec_err!("spark_struct_rename: unsupported run-end index type: {other}")
-                }
-            }
-        }
-        (DataType::Union(src_fields, src_mode), DataType::Union(tgt_fields, tgt_mode)) => {
-            if src_mode != tgt_mode {
-                return exec_err!(
-                    "spark_struct_rename: union mode mismatch: {src_mode:?} vs {tgt_mode:?}"
-                );
-            }
-            if src_fields.len() != tgt_fields.len()
-                || tgt_fields
-                    .iter()
-                    .any(|(t_id, _)| !src_fields.iter().any(|(s_id, _)| s_id == t_id))
-            {
-                return exec_err!(
-                    "spark_struct_rename: union fields mismatch: {src_fields:?} vs {tgt_fields:?}"
-                );
-            }
-            let src = arr.as_any().downcast_ref::<UnionArray>().ok_or_else(|| {
-                datafusion_common::DataFusionError::Internal(
-                    "spark_struct_rename: expected UnionArray".to_string(),
-                )
-            })?;
-            let mut new_children = Vec::with_capacity(tgt_fields.len());
-            let mut new_type_ids = Vec::with_capacity(tgt_fields.len());
-            let mut new_fields = Vec::with_capacity(tgt_fields.len());
-            for (type_id, tgt_field) in tgt_fields.iter() {
-                let child = src.child(type_id);
-                let renamed_child =
-                    rename_positionally(child, tgt_field.data_type(), prepare_for_cast)?;
-                let new_field = Arc::new(
-                    tgt_field
-                        .as_ref()
-                        .clone()
-                        .with_data_type(renamed_child.data_type().clone()),
-                );
-                new_type_ids.push(type_id);
-                new_fields.push(new_field);
-                new_children.push(renamed_child);
-            }
-            let union_fields = UnionFields::try_new(new_type_ids, new_fields)?;
-            let renamed = UnionArray::try_new(
-                union_fields,
-                src.type_ids().clone(),
-                src.offsets().cloned(),
-                new_children,
-            )?;
-            Ok(Arc::new(renamed))
-        }
         (source_type, target_type) if source_type == target_type => Ok(Arc::clone(arr)),
         (source_type, target_type)
             if is_compatible_string_or_binary_storage(source_type, target_type) =>
@@ -427,46 +351,6 @@ fn rename_list_view<O: OffsetSizeTrait>(
         src.nulls().cloned(),
     )?;
     Ok(Arc::new(renamed))
-}
-
-fn rename_run_array<K: RunEndIndexType>(
-    arr: &ArrayRef,
-    tgt_run_ends: &FieldRef,
-    tgt_values: &FieldRef,
-    prepare_for_cast: bool,
-) -> Result<ArrayRef> {
-    let src = arr.as_any().downcast_ref::<RunArray<K>>().ok_or_else(|| {
-        datafusion_common::DataFusionError::Internal(
-            "spark_struct_rename: expected RunArray".to_string(),
-        )
-    })?;
-    let active_values = src.values_slice();
-    let new_values = rename_positionally(&active_values, tgt_values.data_type(), prepare_for_cast)?;
-    if !tgt_values.is_nullable() && new_values.logical_null_count() > 0 {
-        return exec_err!(
-            "spark_struct_rename: found nulls for non-nullable RunEndEncoded field '{}'",
-            tgt_values.name()
-        );
-    }
-    let run_ends = PrimitiveArray::<K>::from_iter_values(src.run_ends().sliced_values());
-    let new_run = RunArray::<K>::try_new(&run_ends, new_values.as_ref())?;
-    let new_values_field = Arc::new(
-        tgt_values
-            .as_ref()
-            .clone()
-            .with_data_type(new_values.data_type().clone()),
-    );
-    let target_dt = DataType::RunEndEncoded(Arc::clone(tgt_run_ends), new_values_field);
-    if new_run.data_type() == &target_dt {
-        Ok(Arc::new(new_run))
-    } else {
-        let data = new_run
-            .into_data()
-            .into_builder()
-            .data_type(target_dt)
-            .build()?;
-        Ok(make_array(data))
-    }
 }
 
 fn has_hidden_children(arr: &ArrayRef) -> bool {

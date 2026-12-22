@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::functions::expr_fn;
 use datafusion::functions::regex::expr_fn as regex_fn;
 use datafusion::functions::regex::regexpcount::RegexpCountFunc;
 use datafusion_common::types::NativeType;
-use datafusion_common::{DFSchema, ScalarValue};
+use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit, try_cast, when};
 use datafusion_functions_nested::expr_fn::array_element;
 use datafusion_spark::function::math::expr_fn as math_fn;
@@ -17,9 +17,11 @@ use datafusion_spark::function::string::format_string::FormatStringFunc;
 use datafusion_spark::function::string::length::SparkLengthFunc;
 use regex_syntax::hir::Look;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::metadata::{
+    cast_with_type_metadata, field_spark_interval_metadata_raw,
+};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
-use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::string::base32::{FromBase32, ToBase32};
 use sail_function::scalar::string::base64::{Base64, Unbase64};
 use sail_function::scalar::string::btrim::BTrimFunc;
@@ -51,6 +53,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
 use crate::function::scalar::datetime::date_format;
 use crate::function::scalar::lambda::lambda_with_fresh_parameter;
+use crate::resolver::spark_interval_metadata_for_expression;
 
 fn is_single_capture_extract(pattern: &expr::Expr, replacement: &expr::Expr) -> bool {
     let (expr::Expr::Literal(pattern, _), expr::Expr::Literal(replacement, _)) =
@@ -282,6 +285,25 @@ fn contains(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     in_str_str_out_bool(expr_fn::contains)(input)
 }
 
+fn cast_to_spark_utf8(arg: expr::Expr, schema: &DFSchemaRef) -> PlanResult<expr::Expr> {
+    let (_, field) = arg.to_field(schema.as_ref())?;
+    let arg = if field_spark_interval_metadata_raw(field.as_ref()).is_none()
+        && let Some(interval) = spark_interval_metadata_for_expression(&arg, schema)?
+    {
+        let mut metadata = field.metadata().clone();
+        metadata.insert(
+            sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+            interval.to_json()?,
+        );
+        let annotated = Field::new("cast", field.data_type().clone(), field.is_nullable())
+            .with_metadata(metadata);
+        cast_with_type_metadata(arg, &annotated)
+    } else {
+        arg
+    };
+    Ok(cast(arg, DataType::Utf8))
+}
+
 /// Spark measures the character length of string data and the byte length of binary data,
 /// so binary must reach the function as-is. Any other type is measured as its string form,
 /// via the Spark-compatible cast rather than the Arrow one, which renders a timestamp with
@@ -312,11 +334,7 @@ fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<expr::E
         | DataType::Union(_, _) => Err(PlanError::invalid(format!(
             "`{name}` does not support {data_type} input"
         ))),
-        _ => Ok(ScalarUDF::from(
-            ToUtf8::new()
-                .with_timezone(Some(function_context.plan_config.session_timezone.clone())),
-        )
-        .call(vec![arg])),
+        _ => cast_to_spark_utf8(arg, function_context.schema),
     }
 }
 
@@ -387,23 +405,7 @@ fn implicit_string_argument(
         | NativeType::Map(_) => arg,
         NativeType::Binary => cast_to_logical_string_or_try(arg, schema, false)?,
         NativeType::FixedSizeBinary(_) => cast(cast(arg, DataType::Binary), DataType::Utf8),
-        _ => {
-            // TODO: Match Spark's scientific notation for non-ANSI decimals
-            //  once the shared numeric formatter supports it.
-            let mut arguments = vec![arg];
-            if let Some(interval) = field
-                .metadata()
-                .get(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
-            {
-                // Physical expression serialization does not preserve intermediate field metadata.
-                arguments.push(lit(interval.clone()));
-            }
-            ScalarUDF::new_from_impl(
-                ToUtf8::new()
-                    .with_timezone(Some(function_context.plan_config.session_timezone.clone())),
-            )
-            .call(arguments)
-        }
+        _ => cast_to_spark_utf8(arg, schema)?,
     })
 }
 

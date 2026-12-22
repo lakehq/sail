@@ -5,10 +5,9 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, NullBufferBuilder,
-    OffsetSizeTrait, StructArray, new_null_array,
+    OffsetSizeTrait, StructArray, make_array, new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
     DataType as ArrowDataType, Field, Fields, Schema as ArrowSchema, SchemaRef,
 };
@@ -17,10 +16,8 @@ use datafusion_common::{DataFusionError, Result, exec_err};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::array::record_batch::{
-    cast_array_recursively, normalize_array_timestamps_to_utc,
-};
-use sail_common_datafusion::array::transform::{
-    TimestampShiftDirection, shift_timestamp_array_ticks_masked, visible_offset_slice,
+    cast_array_recursively, cast_timestamp_array_tz_and_unit_masked, cast_with_options_euclid,
+    mask_inactive_slots, visible_offset_slice,
 };
 use sail_common_datafusion::schema_evolution::{
     StructFieldMatching, cast_array_with_schema_evolution_relaxed_tz,
@@ -288,24 +285,6 @@ fn adapt_array_to_physical_field_inner(
     spark_timezone: SparkTimeZone,
     parent_nulls: Option<&NullBuffer>,
 ) -> Result<ArrayRef> {
-    if !physical_field.is_nullable()
-        && (0..source.len()).any(|index| {
-            parent_nulls.is_none_or(|nulls| nulls.is_valid(index))
-                && (source.data_type() == &ArrowDataType::Null || source.is_null(index))
-        })
-    {
-        return exec_err!(
-            "required field '{}' contains null values",
-            logical_field.name()
-        );
-    }
-
-    if source.data_type() == &ArrowDataType::Null
-        || (!source.is_empty() && source.null_count() == source.len())
-    {
-        return Ok(new_null_array(physical_field.data_type(), source.len()));
-    }
-
     if let Some(target_unpack) = match (source.data_type(), physical_field.data_type()) {
         (ArrowDataType::Dictionary(_, v), target)
             if !matches!(target, ArrowDataType::Dictionary(_, _)) =>
@@ -339,7 +318,7 @@ fn adapt_array_to_physical_field_inner(
         }
         _ => None,
     } {
-        let converted = cast(source, &target_unpack)?;
+        let converted = cast_with_options_euclid(source, &target_unpack, &Default::default())?;
         return adapt_array_to_physical_field_inner(
             &converted,
             logical_field,
@@ -347,6 +326,34 @@ fn adapt_array_to_physical_field_inner(
             spark_timezone,
             parent_nulls,
         );
+    }
+
+    if !physical_field.is_nullable() {
+        let has_active_null = if source.data_type() == &ArrowDataType::Null {
+            parent_nulls.map_or(!source.is_empty(), |nulls| {
+                nulls.null_count() < source.len()
+            })
+        } else if source.logical_null_count() == 0 {
+            false
+        } else {
+            match (parent_nulls, source.logical_nulls()) {
+                (None, _) => true,
+                (Some(parent), Some(src_nulls)) => !parent.contains(&src_nulls),
+                (Some(_), None) => false,
+            }
+        };
+        if has_active_null {
+            return exec_err!(
+                "required field '{}' contains null values",
+                logical_field.name()
+            );
+        }
+    }
+
+    if source.data_type() == &ArrowDataType::Null
+        || (!source.is_empty() && source.null_count() == source.len())
+    {
+        return Ok(new_null_array(physical_field.data_type(), source.len()));
     }
 
     match (logical_field.data_type(), physical_field.data_type()) {
@@ -388,8 +395,8 @@ fn adapt_array_to_physical_field_inner(
                             combined.as_ref(),
                         ),
                         None if physical.is_nullable()
-                            || source_struct
-                                .nulls()
+                            || combined
+                                .as_ref()
                                 .is_some_and(|nulls| nulls.null_count() == source_struct.len()) =>
                         {
                             Ok(new_null_array(physical.data_type(), source_struct.len()))
@@ -577,6 +584,7 @@ fn adapt_array_to_physical_field_inner(
         _ => cast_leaf_for_delta_write(
             source,
             physical_field.data_type(),
+            physical_field.is_nullable(),
             spark_timezone,
             parent_nulls,
         ),
@@ -589,6 +597,12 @@ fn expand_offset_nulls<O: OffsetSizeTrait>(
 ) -> Option<NullBuffer> {
     let nulls = nulls?;
     if nulls.null_count() == 0 {
+        return None;
+    }
+    let has_non_empty_null_span = nulls.iter().zip(offsets.windows(2)).any(|(valid, window)| {
+        !valid && matches!(window, [start, end] if end.as_usize() > start.as_usize())
+    });
+    if !has_non_empty_null_span {
         return None;
     }
     let total = offsets
@@ -613,6 +627,7 @@ fn expand_offset_nulls<O: OffsetSizeTrait>(
 fn cast_leaf_for_delta_write(
     source: &ArrayRef,
     target_type: &ArrowDataType,
+    target_nullable: bool,
     spark_timezone: SparkTimeZone,
     parent_nulls: Option<&NullBuffer>,
 ) -> Result<ArrayRef> {
@@ -620,44 +635,34 @@ fn cast_leaf_for_delta_write(
         return Ok(Arc::clone(source));
     }
     match (source.data_type(), target_type) {
-        (ArrowDataType::Timestamp(_, Some(_)), ArrowDataType::Timestamp(_, Some(_))) => {
-            let utc = normalize_array_timestamps_to_utc(source)?;
-            cast_array_recursively(&utc, target_type)
-        }
-        (
-            ArrowDataType::Timestamp(unit_from, None),
-            ArrowDataType::Timestamp(unit_to, Some(target_tz)),
-        ) => {
-            let localized = shift_timestamp_array_ticks_masked(
+        (ArrowDataType::Timestamp(_, _), ArrowDataType::Timestamp(_, _)) => {
+            cast_timestamp_array_tz_and_unit_masked(
                 source,
+                target_type,
                 spark_timezone,
-                TimestampShiftDirection::LocalToUtc,
-                Some(Arc::clone(target_tz)),
                 false,
                 parent_nulls,
-            )?;
-            if unit_from == unit_to {
-                Ok(localized)
+            )
+        }
+        _ => {
+            if let Some(nulls) = parent_nulls.filter(|n| n.null_count() > 0) {
+                let masked = mask_inactive_slots(source, nulls)?;
+                let out = cast_array_recursively(&masked, target_type)?;
+                if !target_nullable
+                    && out.null_count() > 0
+                    && out.to_data().child_data().is_empty()
+                    && !matches!(out.data_type(), ArrowDataType::Null)
+                    && out.nulls().is_some_and(|n| nulls.contains(n))
+                {
+                    return Ok(make_array(
+                        out.to_data().into_builder().nulls(None).build()?,
+                    ));
+                }
+                Ok(out)
             } else {
-                cast_array_recursively(&localized, target_type)
+                cast_array_recursively(source, target_type)
             }
         }
-        (ArrowDataType::Timestamp(unit_from, Some(_)), ArrowDataType::Timestamp(unit_to, None)) => {
-            let wall_clock = shift_timestamp_array_ticks_masked(
-                source,
-                spark_timezone,
-                TimestampShiftDirection::UtcToLocal,
-                None,
-                false,
-                parent_nulls,
-            )?;
-            if unit_from == unit_to {
-                Ok(wall_clock)
-            } else {
-                cast_array_recursively(&wall_clock, target_type)
-            }
-        }
-        _ => cast_array_recursively(source, target_type),
     }
 }
 

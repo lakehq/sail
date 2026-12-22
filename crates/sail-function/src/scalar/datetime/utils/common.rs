@@ -1,33 +1,151 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, Int32Array, Int64Array, LargeStringArray, PrimitiveArray,
-    PrimitiveBuilder, RunArray, StringArray, StringViewArray, UInt64Array, new_empty_array,
-    new_null_array,
+    Array, ArrayRef, AsArray, Int32Array, LargeStringArray, PrimitiveArray, RunArray, StringArray,
+    StringViewArray, UInt64Array, new_empty_array, new_null_array,
 };
 use arrow::buffer::{NullBuffer, ScalarBuffer};
-use arrow::compute::{CastOptions, cast, cast_with_options, take};
+use arrow::compute::{cast, take};
 use arrow::datatypes::{
-    ArrowDictionaryKeyType, ArrowPrimitiveType, DataType, Date32Type, Date64Type, Field, Int8Type,
-    Int16Type, Int32Type, Int64Type, RunEndIndexType, TimeUnit, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
+    ArrowDictionaryKeyType, ArrowNativeType, ArrowPrimitiveType, DataType, Date32Type, Date64Type,
+    Decimal128Type, Int8Type, Int16Type, Int32Type, Int64Type, RunEndIndexType,
+    Time32MillisecondType, Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::{
-    Result, ScalarValue, exec_datafusion_err, exec_err, internal_datafusion_err,
-};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::ColumnarValue;
-use sail_common::datetime::calendar::MILLIS_PER_DAY;
+use sail_common::datetime::calendar::{
+    MILLIS_PER_DAY, NANOS_PER_DAY, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SECOND,
+};
 use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
-use crate::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
+use crate::scalar::string::utils::memo::StrMemo;
+
+/// Spark evaluation mode shared across parsing and arithmetic UDFs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EvalMode {
+    Legacy,
+    Ansi,
+    Try,
+}
+
+impl EvalMode {
+    #[inline]
+    pub const fn from_flags(ansi_mode: bool, is_try: bool) -> Self {
+        if is_try {
+            Self::Try
+        } else if ansi_mode {
+            Self::Ansi
+        } else {
+            Self::Legacy
+        }
+    }
+
+    #[inline]
+    pub const fn is_safe(self) -> bool {
+        !matches!(self, Self::Ansi)
+    }
+
+    #[inline]
+    pub const fn is_ansi(self) -> bool {
+        matches!(self, Self::Ansi)
+    }
+
+    #[inline]
+    pub const fn is_try(self) -> bool {
+        matches!(self, Self::Try)
+    }
+}
+
+/// Supported units for `timestampadd` and `timestampdiff`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TimestampUnit {
+    Year,
+    Quarter,
+    Month,
+    Week,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Millisecond,
+    Microsecond,
+}
+
+pub(crate) fn parse_timestamp_unit(
+    unit: &str,
+    fn_name: &str,
+    allow_day_of_year: bool,
+) -> Result<TimestampUnit> {
+    let trimmed = unit.trim();
+    let norm = trimmed
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("SQL_TSI_"))
+        .and_then(|_| trimmed.get(8..))
+        .unwrap_or(trimmed);
+    if norm.eq_ignore_ascii_case("MICROSECOND") || norm.eq_ignore_ascii_case("FRAC_SECOND") {
+        Ok(TimestampUnit::Microsecond)
+    } else if norm.eq_ignore_ascii_case("MILLISECOND") || norm.eq_ignore_ascii_case("MILLI_SECOND")
+    {
+        Ok(TimestampUnit::Millisecond)
+    } else if norm.eq_ignore_ascii_case("SECOND") {
+        Ok(TimestampUnit::Second)
+    } else if norm.eq_ignore_ascii_case("MINUTE") {
+        Ok(TimestampUnit::Minute)
+    } else if norm.eq_ignore_ascii_case("HOUR") {
+        Ok(TimestampUnit::Hour)
+    } else if norm.eq_ignore_ascii_case("DAY")
+        || (allow_day_of_year && norm.eq_ignore_ascii_case("DAYOFYEAR"))
+    {
+        Ok(TimestampUnit::Day)
+    } else if norm.eq_ignore_ascii_case("WEEK") {
+        Ok(TimestampUnit::Week)
+    } else if norm.eq_ignore_ascii_case("MONTH") {
+        Ok(TimestampUnit::Month)
+    } else if norm.eq_ignore_ascii_case("QUARTER") {
+        Ok(TimestampUnit::Quarter)
+    } else if norm.eq_ignore_ascii_case("YEAR") {
+        Ok(TimestampUnit::Year)
+    } else {
+        exec_err!(
+            "[INVALID_PARAMETER_VALUE.DATETIME_UNIT] The value of parameter(s) `unit` in `{fn_name}` is invalid: got \"{unit}\"."
+        )
+    }
+}
+
+/// Parses a Spark `TIME` unit (`HOUR`/`MINUTE`/`SECOND`/`MILLISECOND`/`MICROSECOND`) into its
+/// nanosecond step size (shared by `time_diff` and `time_trunc`), matching JVM Spark's
+/// `toUpperCase(Locale.ROOT)` Unicode case folding (e.g. Turkish dotless `'ı'`).
+#[inline]
+pub(crate) fn parse_time_unit_nanos(unit: &str) -> Option<i64> {
+    fn match_ascii(s: &str) -> Option<i64> {
+        if s.eq_ignore_ascii_case("MICROSECOND") {
+            Some(NANOS_PER_MICRO)
+        } else if s.eq_ignore_ascii_case("MILLISECOND") {
+            Some(NANOS_PER_MILLI)
+        } else if s.eq_ignore_ascii_case("SECOND") {
+            Some(NANOS_PER_SECOND)
+        } else if s.eq_ignore_ascii_case("MINUTE") {
+            Some(60 * NANOS_PER_SECOND)
+        } else if s.eq_ignore_ascii_case("HOUR") {
+            Some(3_600 * NANOS_PER_SECOND)
+        } else {
+            None
+        }
+    }
+    if unit.is_ascii() {
+        match_ascii(unit)
+    } else {
+        match_ascii(&unit.to_uppercase())
+    }
+}
 
 fn unpack_scalar_if_encoded(scalar: ScalarValue) -> ScalarValue {
     match scalar {
@@ -56,14 +174,34 @@ fn unpack_dict_take<K: ArrowDictionaryKeyType>(array: &ArrayRef) -> Result<Array
     unpack_array_if_encoded(&take(dict.values().as_ref(), dict.keys(), None)?)
 }
 
+/// O(N) linear expansion of a `RunArray` into physical indices before `take`.
 fn unpack_run_take<R: RunEndIndexType>(array: &ArrayRef) -> Result<ArrayRef> {
     let run = array
         .as_any()
         .downcast_ref::<RunArray<R>>()
         .ok_or_else(|| exec_datafusion_err!("expected RunArray, got {}", array.data_type()))?;
-    let indices =
-        UInt64Array::from_iter_values((0..run.len()).map(|i| run.get_physical_index(i) as u64));
-    unpack_array_if_encoded(&take(run.values().as_ref(), &indices, None)?)
+    let len = run.len();
+    let offset = run.offset();
+    let mut indices = Vec::with_capacity(len);
+    let mut prev_end = 0usize;
+    for (phys_idx, end_native) in run.run_ends().values().iter().enumerate() {
+        let end = end_native.as_usize();
+        if end <= offset {
+            prev_end = end;
+            continue;
+        }
+        let start = prev_end.max(offset);
+        let stop = end.min(offset.saturating_add(len));
+        if start < stop {
+            indices.resize(indices.len() + (stop - start), phys_idx as u64);
+        }
+        prev_end = end;
+        if indices.len() >= len {
+            break;
+        }
+    }
+    let idx_array = UInt64Array::from(indices);
+    unpack_array_if_encoded(&take(run.values().as_ref(), &idx_array, None)?)
 }
 
 /// Unpacks an Arrow array when wrapped in `Dictionary` or `RunEndEncoded` via Arrow's native
@@ -115,12 +253,61 @@ pub(crate) fn unpack_columnar_to_array(col: &ColumnarValue, num_rows: usize) -> 
     }
 }
 
+fn run_array_all_null<R: RunEndIndexType>(arr: &dyn Array) -> bool {
+    let Some(run) = arr.as_any().downcast_ref::<RunArray<R>>() else {
+        return false;
+    };
+    let len = run.len();
+    if len == 0 {
+        return true;
+    }
+    let vals = run.values();
+    if !vals.is_nullable() {
+        return false;
+    }
+    let offset = run.offset();
+    let end_limit = offset.saturating_add(len);
+    let mut prev_end = 0usize;
+    for (phys_idx, end_native) in run.run_ends().values().iter().enumerate() {
+        let end = end_native.as_usize();
+        if end > offset && prev_end < end_limit && vals.is_valid(phys_idx) {
+            return false;
+        }
+        prev_end = end;
+        if prev_end >= end_limit {
+            break;
+        }
+    }
+    true
+}
+
+#[inline]
+fn array_is_all_null(a: &dyn Array) -> bool {
+    if a.is_empty() {
+        return true;
+    }
+    if !a.is_nullable() {
+        return false;
+    }
+    match a.data_type() {
+        DataType::Null => true,
+        DataType::RunEndEncoded(re, _) => match re.data_type() {
+            DataType::Int16 => run_array_all_null::<Int16Type>(a),
+            DataType::Int32 => run_array_all_null::<Int32Type>(a),
+            DataType::Int64 => run_array_all_null::<Int64Type>(a),
+            _ => a.logical_null_count() == a.len(),
+        },
+        DataType::Dictionary(_, _) | DataType::Union(_, _) => a.logical_null_count() == a.len(),
+        _ => a.null_count() == a.len(),
+    }
+}
+
 #[inline]
 pub fn is_empty_or_any_all_null<C: Borrow<ColumnarValue>>(number_rows: usize, cols: &[C]) -> bool {
     number_rows == 0
         || cols.iter().any(|col| match col.borrow() {
             ColumnarValue::Scalar(s) => s.is_null(),
-            ColumnarValue::Array(a) => a.is_empty() || a.logical_null_count() == a.len(),
+            ColumnarValue::Array(a) => array_is_all_null(a.as_ref()),
         })
 }
 
@@ -144,81 +331,6 @@ pub fn short_circuit_empty_or_null(
             return_type,
             number_rows,
         ))))
-    }
-}
-
-/// Bounded per-batch string lookup cache with a 1-slot MRU fast path and clear-on-overflow
-/// eviction (capped at `4096` entries by default to prevent unbounded dictionary OOM).
-pub struct StrMemo<V> {
-    max_entries: usize,
-    entries: Vec<(Arc<str>, V)>,
-    index: HashMap<Arc<str>, usize>,
-    last_idx: Option<usize>,
-}
-
-impl<V> Default for StrMemo<V> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<V> StrMemo<V> {
-    pub const DEFAULT_MAX_ENTRIES: usize = 4096;
-
-    pub fn new() -> Self {
-        Self::with_max_entries(Self::DEFAULT_MAX_ENTRIES)
-    }
-
-    fn with_max_entries(max_entries: usize) -> Self {
-        Self {
-            max_entries: max_entries.max(1),
-            entries: Vec::new(),
-            index: HashMap::new(),
-            last_idx: None,
-        }
-    }
-
-    /// Looks up `key`, calling `parse` on cache miss. Errors are never cached.
-    #[inline]
-    pub fn get_or_try_insert(
-        &mut self,
-        key: &str,
-        parse: impl FnOnce(&str) -> Result<V>,
-    ) -> Result<&V> {
-        let hit_idx = if let Some(idx) = self.last_idx
-            && self
-                .entries
-                .get(idx)
-                .is_some_and(|(k, _)| k.as_ref() == key)
-        {
-            Some(idx)
-        } else if let Some(&idx) = self.index.get(key) {
-            self.last_idx = Some(idx);
-            Some(idx)
-        } else {
-            None
-        };
-        let idx = match hit_idx {
-            Some(idx) => idx,
-            None => {
-                let value = parse(key)?;
-                if self.entries.len() >= self.max_entries {
-                    self.entries.clear();
-                    self.index.clear();
-                    self.last_idx = None;
-                }
-                let idx = self.entries.len();
-                let arc_key: Arc<str> = Arc::from(key);
-                self.entries.push((Arc::clone(&arc_key), value));
-                self.index.insert(arc_key, idx);
-                self.last_idx = Some(idx);
-                idx
-            }
-        };
-        self.entries
-            .get(idx)
-            .map(|(_, v)| v)
-            .ok_or_else(|| internal_datafusion_err!("StrMemo entry missing after insert"))
     }
 }
 
@@ -317,6 +429,16 @@ impl StringArgAccessor {
             Self::Utf8View(a) => a.null_count() == a.len(),
         }
     }
+
+    /// Returns `Some(value)` when this accessor holds a constant scalar string.
+    #[inline]
+    pub fn as_scalar_str(&self) -> Option<Option<&str>> {
+        match self {
+            Self::Scalar { value, .. } => Some(value.as_deref()),
+            Self::Null { .. } => Some(None),
+            _ => None,
+        }
+    }
 }
 
 #[inline]
@@ -353,6 +475,9 @@ pub(crate) fn resolve_required_spark_tz(
 #[inline]
 pub(crate) fn wrap_columnar_output(array: ArrayRef, is_scalar: bool) -> Result<ColumnarValue> {
     if is_scalar {
+        if array.is_empty() {
+            return internal_err!("cannot convert empty array to scalar output");
+        }
         Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
             array.as_ref(),
             0,
@@ -362,16 +487,27 @@ pub(crate) fn wrap_columnar_output(array: ArrayRef, is_scalar: bool) -> Result<C
     }
 }
 
-/// Returns `true` when coercing `field` to a Spark integral (`INT` / `BIGINT`) parameter can
-/// introduce `NULL`, matching Spark `Cast.forceNullable(_, IntegralType)` (string or fractional
-/// including decimal inputs, or already-nullable inputs).
-pub(crate) fn int_arg_forces_nullable(field: &Field) -> bool {
-    let dt = field.data_type();
-    if field.is_nullable() || dt.is_null() || unpacked_values_nullable(dt) {
-        return true;
+/// Expands a binary `(left, right)` pair into equal-length unpacked arrays.
+pub(crate) fn expand_binary_arrays(
+    left: &ColumnarValue,
+    right: &ColumnarValue,
+    number_rows: usize,
+) -> Result<(ArrayRef, ArrayRef, bool)> {
+    let all_scalars = matches!(
+        (left, right),
+        (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
+    );
+    let rows = if all_scalars { 1 } else { number_rows };
+    let l = unpack_columnar_to_array(left, rows)?;
+    let r = unpack_columnar_to_array(right, rows)?;
+    if l.len() != r.len() {
+        return exec_err!(
+            "binary datetime arrays must have equal length, got {} and {}",
+            l.len(),
+            r.len()
+        );
     }
-    let leaf = unwrap_dictionary_and_ree(dt);
-    leaf.is_string() || leaf.is_floating() || leaf.is_decimal()
+    Ok((l, r, all_scalars))
 }
 
 pub(crate) enum DateCol {
@@ -407,155 +543,76 @@ impl DateCol {
     }
 }
 
-trait IntArgType: ArrowPrimitiveType {
-    const SQL_TYPE: &'static str;
-    const ARG_NAME: &'static str;
-    fn scalar_fast(scalar: &ScalarValue) -> Option<Self::Native>;
-    fn parse_ansi(s: &str) -> Option<Self::Native>;
-    fn parse_legacy(s: &str) -> Option<Self::Native>;
+pub(crate) enum TimeCol {
+    Null,
+    Second(PrimitiveArray<Time32SecondType>),
+    Millisecond(PrimitiveArray<Time32MillisecondType>),
+    Microsecond(PrimitiveArray<Time64MicrosecondType>),
+    Nanosecond(PrimitiveArray<Time64NanosecondType>),
 }
 
-impl IntArgType for Int32Type {
-    const SQL_TYPE: &'static str = "INT";
-    const ARG_NAME: &'static str = "delta";
-
-    #[inline]
-    fn scalar_fast(scalar: &ScalarValue) -> Option<i32> {
-        match scalar {
-            ScalarValue::Int32(Some(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn parse_ansi(s: &str) -> Option<i32> {
-        s.parse::<i32>().ok()
-    }
-
-    #[inline]
-    fn parse_legacy(s: &str) -> Option<i32> {
-        parse_spark_legacy_string_to_i64(s).and_then(|v| i32::try_from(v).ok())
-    }
-}
-
-impl IntArgType for Int64Type {
-    const SQL_TYPE: &'static str = "BIGINT";
-    const ARG_NAME: &'static str = "quantity";
-
-    #[inline]
-    fn scalar_fast(scalar: &ScalarValue) -> Option<i64> {
-        match scalar {
-            ScalarValue::Int64(Some(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn parse_ansi(s: &str) -> Option<i64> {
-        s.parse::<i64>().ok()
-    }
-
-    #[inline]
-    fn parse_legacy(s: &str) -> Option<i64> {
-        parse_spark_legacy_string_to_i64(s)
-    }
-}
-
-fn cast_arg_to_int<T: IntArgType>(
-    col: &ColumnarValue,
-    ansi_mode: bool,
-    rows: usize,
-    fn_name: &str,
-) -> Result<PrimitiveArray<T>> {
-    if let ColumnarValue::Scalar(s) = col {
-        let inner = unpack_scalar_ref_if_encoded(s);
-        if let Some(v) = T::scalar_fast(inner) {
-            return Ok(PrimitiveArray::<T>::from_value(v, rows));
-        }
-        if inner.is_null() {
-            return Ok(PrimitiveArray::<T>::new_null(rows));
-        }
-    }
-    if unwrap_dictionary_and_ree(&col.data_type()).is_string() {
-        let acc = StringArgAccessor::try_from_columnar(col, rows)?;
-        let mut b = PrimitiveBuilder::<T>::with_capacity(rows);
-        for i in 0..rows {
-            let Some(s) = acc.value_at(i) else {
-                b.append_null();
-                continue;
-            };
-            if ansi_mode {
-                let v = T::parse_ansi(s.trim_matches(|c: char| c <= ' ' || c == '\x7f'))
-                    .ok_or_else(|| {
-                        exec_datafusion_err!(
-                            "[CAST_INVALID_INPUT] The value '{s}' of the type \"STRING\" cannot be cast to \"{}\" because it is malformed.",
-                            T::SQL_TYPE
-                        )
-                    })?;
-                b.append_value(v);
-            } else {
-                b.append_option(T::parse_legacy(s));
+impl TimeCol {
+    pub(crate) fn from_array(array: &ArrayRef, fn_name: &str) -> Result<Self> {
+        match array.data_type() {
+            DataType::Null => Ok(Self::Null),
+            DataType::Time32(TimeUnit::Second) => {
+                Ok(Self::Second(to_primitive_array(array, "time", fn_name)?))
             }
+            DataType::Time32(TimeUnit::Millisecond) => Ok(Self::Millisecond(to_primitive_array(
+                array, "time", fn_name,
+            )?)),
+            DataType::Time64(TimeUnit::Microsecond) => Ok(Self::Microsecond(to_primitive_array(
+                array, "time", fn_name,
+            )?)),
+            DataType::Time64(TimeUnit::Nanosecond) => Ok(Self::Nanosecond(to_primitive_array(
+                array, "time", fn_name,
+            )?)),
+            other => exec_err!("`{fn_name}` expects TIME argument, got {other}"),
         }
-        return Ok(b.finish());
     }
-    let unpacked = unpack_columnar_to_array(col, rows)?;
-    if unpacked.data_type() == &DataType::Null {
-        return Ok(PrimitiveArray::<T>::new_null(rows));
-    }
-    if unpacked.data_type() == &T::DATA_TYPE {
-        return to_primitive_array::<T>(&unpacked, T::ARG_NAME, fn_name);
-    }
-    if !unpacked.data_type().is_numeric() {
-        return exec_err!(
-            "Unsupported {} parameter type: {}",
-            T::SQL_TYPE,
-            unpacked.data_type()
-        );
-    }
-    let casted = cast_with_options(
-        unpacked.as_ref(),
-        &T::DATA_TYPE,
-        &CastOptions {
-            safe: !ansi_mode,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| {
-        if T::DATA_TYPE == DataType::Int64 && matches!(unpacked.data_type(), DataType::UInt64) {
-            exec_datafusion_err!("[CAST_OVERFLOW] Cannot cast UINT64 to BIGINT: {e}")
-        } else {
-            exec_datafusion_err!(
-                "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION] Cannot cast {} to {}: {e}",
-                unpacked.data_type(),
-                T::SQL_TYPE
-            )
-        }
-    })?;
-    to_primitive_array::<T>(&casted, T::ARG_NAME, fn_name)
-}
 
-pub(crate) fn cast_arg_to_int32(
-    col: &ColumnarValue,
-    ansi_mode: bool,
-    rows: usize,
-    fn_name: &str,
-) -> Result<Int32Array> {
-    cast_arg_to_int::<Int32Type>(col, ansi_mode, rows, fn_name)
-}
-
-pub(crate) fn cast_arg_to_int64(
-    col: &ColumnarValue,
-    ansi_mode: bool,
-    rows: usize,
-    fn_name: &str,
-) -> Result<Int64Array> {
-    cast_arg_to_int::<Int64Type>(col, ansi_mode, rows, fn_name)
+    #[inline]
+    pub(crate) fn nanos_at(&self, idx: usize) -> Result<Option<i64>> {
+        let raw = match self {
+            Self::Null => return Ok(None),
+            Self::Second(a) => {
+                if idx >= a.len() || a.is_null(idx) {
+                    return Ok(None);
+                }
+                i64::from(a.value(idx)).checked_mul(NANOS_PER_SECOND)
+            }
+            Self::Millisecond(a) => {
+                if idx >= a.len() || a.is_null(idx) {
+                    return Ok(None);
+                }
+                i64::from(a.value(idx)).checked_mul(NANOS_PER_MILLI)
+            }
+            Self::Microsecond(a) => {
+                if idx >= a.len() || a.is_null(idx) {
+                    return Ok(None);
+                }
+                a.value(idx).checked_mul(NANOS_PER_MICRO)
+            }
+            Self::Nanosecond(a) => {
+                if idx >= a.len() || a.is_null(idx) {
+                    return Ok(None);
+                }
+                Some(a.value(idx))
+            }
+        };
+        let Some(ns) = raw.filter(|&v| (0..NANOS_PER_DAY).contains(&v)) else {
+            return exec_err!("[DATETIME_OVERFLOW] TIME value out of valid range [0, 1 day)");
+        };
+        Ok(Some(ns))
+    }
 }
 
 #[inline]
-pub fn parse_spark_tz_cached(memo: &mut StrMemo<SparkTimeZone>, tz: &str) -> Result<SparkTimeZone> {
-    memo.get_or_try_insert(tz, is_valid_spark_timezone_const)
+pub(crate) fn parse_spark_tz_cached<'a>(
+    memo: &mut StrMemo<'a, SparkTimeZone>,
+    tz: &'a str,
+) -> Result<SparkTimeZone> {
+    memo.get_or_try_insert_ref(tz, is_valid_spark_timezone_const)
         .copied()
 }
 
@@ -725,6 +782,46 @@ pub fn to_primitive_array<T: ArrowPrimitiveType>(
             array.data_type()
         )
     })
+}
+
+/// Reads a `Decimal128` column as its raw unscaled `i128` values.
+pub(crate) fn to_decimal128_array(
+    col: &ColumnarValue,
+    arg_name: &str,
+    fn_name: &str,
+    number_rows: usize,
+) -> Result<PrimitiveArray<Decimal128Type>> {
+    match col {
+        ColumnarValue::Array(array) => {
+            to_primitive_array::<Decimal128Type>(array, arg_name, fn_name)
+        }
+        ColumnarValue::Scalar(ScalarValue::Decimal128(Some(value), _, _)) => {
+            Ok(PrimitiveArray::<Decimal128Type>::from_value(
+                *value,
+                number_rows,
+            ))
+        }
+        other => {
+            exec_err!("Unsupported {arg_name} arg {other:?} for Spark function `{fn_name}`")
+        }
+    }
+}
+
+pub(crate) fn to_int32_array(
+    col: &ColumnarValue,
+    arg_name: &str,
+    fn_name: &str,
+    number_rows: usize,
+) -> Result<Int32Array> {
+    match col {
+        ColumnarValue::Array(array) => to_primitive_array::<Int32Type>(array, arg_name, fn_name),
+        ColumnarValue::Scalar(ScalarValue::Int32(Some(value))) => {
+            Ok(Int32Array::from_value(*value, number_rows))
+        }
+        other => {
+            exec_err!("Unsupported {arg_name} arg {other:?} for Spark function `{fn_name}`")
+        }
+    }
 }
 
 #[inline]

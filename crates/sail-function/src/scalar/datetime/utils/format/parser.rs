@@ -3,8 +3,8 @@
 use datafusion_common::{Result, exec_err};
 
 use super::pattern::{
-    DateTimeField, DateTimeFieldSpec, DateTimeFormat, DateTimeItem, FieldStyle, FractionField,
-    FractionSpec, PatternUse, ResolverStyle, SignStyle, ZoneField, ZoneSpec, ZoneStyle,
+    DateTimeField, DateTimeFieldSpec, DateTimeFormat, DateTimeItem, FieldStyle, FractionSpec,
+    PatternUse, SignStyle, ZoneField, ZoneSpec, ZoneStyle,
 };
 
 pub(crate) fn parse_datetime_pattern(
@@ -20,11 +20,7 @@ pub(crate) fn parse_datetime_pattern(
             "[INVALID_DATETIME_PATTERN] invalid datetime pattern: unexpected closing optional section"
         );
     }
-    Ok(DateTimeFormat {
-        items,
-        locale: Default::default(),
-        resolver_style: ResolverStyle::Strict,
-    })
+    Ok(DateTimeFormat { items })
 }
 
 /// Returns `true` iff `chars` contains at least one unquoted `'G'` era designator, matching
@@ -112,9 +108,8 @@ fn parse_items(
                 }
                 let count = *position - token_start;
 
-                validate_pattern_field(symbol, count, pattern_use)?;
                 flush_literal(&mut items, &mut literal);
-                items.push(build_field_item(symbol, count, pattern_use, has_era)?);
+                items.push(parse_field_item(symbol, count, pattern_use, has_era)?);
             }
             _ => {
                 literal.push(ch);
@@ -166,15 +161,30 @@ fn flush_literal(items: &mut Vec<DateTimeItem>, literal: &mut String) {
     }
 }
 
-fn validate_pattern_field(symbol: char, count: usize, pattern_use: PatternUse) -> Result<()> {
+#[inline]
+fn field_item(
+    kind: DateTimeField,
+    width: usize,
+    style: FieldStyle,
+    sign_style: SignStyle,
+) -> Result<DateTimeItem> {
+    Ok(DateTimeItem::Field(DateTimeFieldSpec {
+        kind,
+        width,
+        style,
+        sign_style,
+    }))
+}
+
+fn parse_field_item(
+    symbol: char,
+    count: usize,
+    pattern_use: PatternUse,
+    has_era: bool,
+) -> Result<DateTimeItem> {
     if matches!(symbol, 'Y' | 'W' | 'w' | 'u' | 'e' | 'c') {
         return exec_err!(
             "[INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_WEEK_BASED_PATTERN] invalid datetime pattern: week-based pattern letter '{symbol}'"
-        );
-    }
-    if matches!(symbol, 'A' | 'B' | 'n' | 'N' | 'p') {
-        return exec_err!(
-            "[INVALID_DATETIME_PATTERN.ILLEGAL_CHARACTER] invalid datetime pattern: unsupported pattern letter '{symbol}'"
         );
     }
     if pattern_use == PatternUse::Parsing && matches!(symbol, 'E' | 'F' | 'q' | 'Q') {
@@ -184,96 +194,31 @@ fn validate_pattern_field(symbol: char, count: usize, pattern_use: PatternUse) -
     }
 
     match symbol {
-        'G' | 'M' | 'L' | 'E' | 'Q' | 'q' if count > 4 => {
-            exec_err!(
-                "[INVALID_DATETIME_PATTERN.LENGTH] invalid datetime pattern: text field width must be 1 through 4"
-            )
+        'G' => {
+            if count > 4 {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN.LENGTH] invalid datetime pattern: text field width must be 1 through 4"
+                );
+            }
+            let style = if count == 4 {
+                FieldStyle::TextFull
+            } else {
+                FieldStyle::TextShort
+            };
+            field_item(DateTimeField::Era, count, style, SignStyle::Normal)
         }
-        'y' if count > 6 => {
-            exec_err!(
-                "[INVALID_DATETIME_PATTERN.LENGTH] invalid datetime pattern: 'y' width must be 1 through 6"
-            )
-        }
-        'F' | 'a' if count != 1 => {
-            exec_err!(
-                "[INVALID_DATETIME_PATTERN] invalid datetime pattern: '{symbol}' requires width 1"
-            )
-        }
-        'd' if count > 2 => {
-            exec_err!(
-                "[INVALID_DATETIME_PATTERN] invalid datetime pattern: 'd' width must be 1 or 2"
-            )
-        }
-        'D' if count > 3 => {
-            exec_err!(
-                "[INVALID_DATETIME_PATTERN] invalid datetime pattern: 'D' width must be 1 through 3"
-            )
-        }
-        'H' | 'h' | 'k' | 'K' | 'm' | 's' if count > 2 => {
-            exec_err!(
-                "[INVALID_DATETIME_PATTERN] invalid datetime pattern: '{symbol}' width must be 1 or 2"
-            )
-        }
-        'S' if count > 9 => {
-            exec_err!(
-                "[INVALID_DATETIME_PATTERN] invalid datetime pattern: 'S' width must be 1 through 9"
-            )
-        }
-        'V' if count != 2 => {
-            exec_err!("[INVALID_DATETIME_PATTERN] invalid datetime pattern: 'V' requires width 2")
-        }
-        'O' if count != 1 && count != 4 => {
-            exec_err!(
-                "[INVALID_DATETIME_PATTERN] invalid datetime pattern: 'O' requires width 1 or 4"
-            )
-        }
-        'X' | 'x' | 'Z' if count > 5 => {
-            exec_err!(
-                "[INVALID_DATETIME_PATTERN] invalid datetime pattern: offset width must be 1 through 5"
-            )
-        }
-        'z' if count > 4 => {
-            exec_err!(
-                "[INVALID_DATETIME_PATTERN] invalid datetime pattern: 'z' width must be 1 through 4"
-            )
-        }
-        'D' | 'E' | 'F' | 'G' | 'H' | 'K' | 'L' | 'M' | 'O' | 'Q' | 'S' | 'V' | 'X' | 'Z' | 'a'
-        | 'd' | 'h' | 'k' | 'm' | 'q' | 's' | 'x' | 'y' | 'z' => Ok(()),
-        _ if symbol.is_ascii_alphabetic() => {
-            exec_err!(
-                "[INVALID_DATETIME_PATTERN.ILLEGAL_CHARACTER] invalid datetime pattern: unsupported pattern letter '{symbol}'"
-            )
-        }
-        _ => Ok(()),
-    }
-}
-
-fn build_field_item(
-    symbol: char,
-    count: usize,
-    pattern_use: PatternUse,
-    has_era: bool,
-) -> Result<DateTimeItem> {
-    match symbol {
-        'G' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::Era,
-            width: count,
-            style: match count {
-                1..=3 => FieldStyle::TextShort,
-                4 => FieldStyle::TextFull,
-                _ => FieldStyle::TextNarrow,
-            },
-            sign_style: SignStyle::Normal,
-        })),
-        'y' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: if has_era {
+        'y' => {
+            if count > 6 {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN.LENGTH] invalid datetime pattern: 'y' width must be 1 through 6"
+                );
+            }
+            let kind = if has_era {
                 DateTimeField::YearOfEra
             } else {
                 DateTimeField::ProlepticYear
-            },
-            width: count,
-            style: FieldStyle::Numeric,
-            sign_style: if count == 2 {
+            };
+            let sign_style = if count == 2 {
                 SignStyle::Never
             } else if count >= 4 {
                 SignStyle::ExceedsPad
@@ -281,260 +226,196 @@ fn build_field_item(
                 SignStyle::NotNegative
             } else {
                 SignStyle::Normal
-            },
-        })),
-        'u' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::ProlepticYear,
-            width: count,
-            style: FieldStyle::Numeric,
-            sign_style: if count == 2 {
-                SignStyle::Never
-            } else if count >= 4 {
-                SignStyle::ExceedsPad
+            };
+            field_item(kind, count, FieldStyle::Numeric, sign_style)
+        }
+        'Q' | 'q' | 'M' | 'L' => {
+            if count > 4 {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN.LENGTH] invalid datetime pattern: text field width must be 1 through 4"
+                );
+            }
+            let kind = if matches!(symbol, 'Q' | 'q') {
+                DateTimeField::QuarterOfYear
             } else {
-                SignStyle::Normal
-            },
-        })),
-        'Y' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::WeekBasedYear,
-            width: count,
-            style: FieldStyle::Numeric,
-            sign_style: if count == 2 {
-                SignStyle::Never
-            } else if count >= 4 {
-                SignStyle::ExceedsPad
-            } else {
-                SignStyle::Normal
-            },
-        })),
-        'Q' | 'q' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::QuarterOfYear,
-            width: count,
-            style: match count {
+                DateTimeField::MonthOfYear
+            };
+            let style = match count {
                 1 | 2 => FieldStyle::Numeric,
                 3 => FieldStyle::TextShort,
-                4 => FieldStyle::TextFull,
-                _ => FieldStyle::TextNarrow,
-            },
-            sign_style: SignStyle::NotNegative,
-        })),
-        'M' | 'L' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::MonthOfYear,
-            width: count,
-            style: match count {
-                1 => FieldStyle::Numeric,
-                2 => FieldStyle::LocalizedNumeric,
-                3 => FieldStyle::TextShort,
-                4 => FieldStyle::TextFull,
-                _ => FieldStyle::TextNarrow,
-            },
-            sign_style: SignStyle::NotNegative,
-        })),
-        'd' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::DayOfMonth,
-            width: count,
-            style: if count == 1 {
-                FieldStyle::Numeric
+                _ => FieldStyle::TextFull,
+            };
+            field_item(kind, count, style, SignStyle::NotNegative)
+        }
+        'E' => {
+            if count > 4 {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN.LENGTH] invalid datetime pattern: text field width must be 1 through 4"
+                );
+            }
+            let style = if count == 4 {
+                FieldStyle::TextFull
             } else {
-                FieldStyle::LocalizedNumeric
-            },
-            sign_style: SignStyle::NotNegative,
-        })),
-        'D' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::DayOfYear,
-            width: count,
-            style: FieldStyle::LocalizedNumeric,
-            sign_style: SignStyle::NotNegative,
-        })),
-        'E' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::DayOfWeek,
-            width: count,
-            style: match count {
-                1..=3 => FieldStyle::TextShort,
-                4 => FieldStyle::TextFull,
-                _ => FieldStyle::TextNarrow,
-            },
-            sign_style: SignStyle::Normal,
-        })),
-        'e' | 'c' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::DayOfWeek,
-            width: count,
-            style: match count {
-                1 | 2 => FieldStyle::Numeric,
-                3 => FieldStyle::TextShort,
-                4 => FieldStyle::TextFull,
-                _ => FieldStyle::TextNarrow,
-            },
-            sign_style: SignStyle::NotNegative,
-        })),
-        'w' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::WeekOfWeekBasedYear,
-            width: count,
-            style: if count == 1 {
-                FieldStyle::Numeric
+                FieldStyle::TextShort
+            };
+            field_item(DateTimeField::DayOfWeek, count, style, SignStyle::Normal)
+        }
+        'F' | 'a' => {
+            if count != 1 {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN] invalid datetime pattern: '{symbol}' requires width 1"
+                );
+            }
+            if symbol == 'F' {
+                field_item(
+                    DateTimeField::AlignedWeekOfMonth,
+                    1,
+                    FieldStyle::Numeric,
+                    SignStyle::NotNegative,
+                )
             } else {
-                FieldStyle::LocalizedNumeric
-            },
-            sign_style: SignStyle::NotNegative,
-        })),
-        'W' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::WeekOfMonth,
-            width: count,
-            style: FieldStyle::Numeric,
-            sign_style: SignStyle::NotNegative,
-        })),
-        'F' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::AlignedWeekOfMonth,
-            width: count,
-            style: FieldStyle::Numeric,
-            sign_style: SignStyle::NotNegative,
-        })),
-        'a' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::AmPmOfDay,
-            width: count,
-            style: FieldStyle::TextShort,
-            sign_style: SignStyle::Normal,
-        })),
-        'H' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::HourOfDay,
-            width: count,
-            style: if count == 1 {
-                FieldStyle::Numeric
-            } else {
-                FieldStyle::LocalizedNumeric
-            },
-            sign_style: SignStyle::NotNegative,
-        })),
-        'k' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::ClockHourOfDay,
-            width: count,
-            style: if count == 1 {
-                FieldStyle::Numeric
-            } else {
-                FieldStyle::LocalizedNumeric
-            },
-            sign_style: SignStyle::NotNegative,
-        })),
-        'K' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::HourOfAmPm,
-            width: count,
-            style: if count == 1 {
-                FieldStyle::Numeric
-            } else {
-                FieldStyle::LocalizedNumeric
-            },
-            sign_style: SignStyle::NotNegative,
-        })),
-        'h' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::ClockHourOfAmPm,
-            width: count,
-            style: if count == 1 {
-                FieldStyle::Numeric
-            } else {
-                FieldStyle::LocalizedNumeric
-            },
-            sign_style: SignStyle::NotNegative,
-        })),
-        'm' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::MinuteOfHour,
-            width: count,
-            style: if count == 1 {
-                FieldStyle::Numeric
-            } else {
-                FieldStyle::LocalizedNumeric
-            },
-            sign_style: SignStyle::NotNegative,
-        })),
-        's' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::SecondOfMinute,
-            width: count,
-            style: if count == 1 {
-                FieldStyle::Numeric
-            } else {
-                FieldStyle::LocalizedNumeric
-            },
-            sign_style: SignStyle::NotNegative,
-        })),
-        'S' => Ok(DateTimeItem::Fraction(FractionSpec {
-            field: FractionField::NanoOfSecond,
-            min_width: if pattern_use == PatternUse::Parsing {
-                1
-            } else {
-                count
-            },
-            max_width: count.min(9),
-            decimal_point: false,
-        })),
-        'A' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::MilliOfDay,
-            width: count,
-            style: FieldStyle::LocalizedNumeric,
-            sign_style: SignStyle::NotNegative,
-        })),
-        'n' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::NanoOfSecond,
-            width: count,
-            style: FieldStyle::LocalizedNumeric,
-            sign_style: SignStyle::NotNegative,
-        })),
-        'N' => Ok(DateTimeItem::Field(DateTimeFieldSpec {
-            kind: DateTimeField::NanoOfDay,
-            width: count,
-            style: FieldStyle::LocalizedNumeric,
-            sign_style: SignStyle::NotNegative,
-        })),
-        'X' | 'x' => Ok(DateTimeItem::Zone(ZoneSpec {
-            kind: ZoneField::IsoOffset,
-            width: count,
-            zero_as_z: symbol == 'X',
-            style: match count {
-                1..=2 => ZoneStyle::Short,
-                _ => ZoneStyle::Full,
-            },
-        })),
-        'Z' => Ok(DateTimeItem::Zone(ZoneSpec {
-            kind: if count == 4 {
-                ZoneField::LocalizedOffset
-            } else if count == 5 {
-                ZoneField::IsoOffset
-            } else {
-                ZoneField::Rfc822Offset
-            },
-            width: count,
-            zero_as_z: count == 5,
-            style: match count {
-                1..=3 => ZoneStyle::Short,
-                _ => ZoneStyle::Full,
-            },
-        })),
-        'O' => Ok(DateTimeItem::Zone(ZoneSpec {
-            kind: ZoneField::LocalizedOffset,
-            width: count,
-            zero_as_z: false,
-            style: if count == 1 {
-                ZoneStyle::Short
-            } else {
-                ZoneStyle::Full
-            },
-        })),
-        'V' => Ok(DateTimeItem::Zone(ZoneSpec {
-            kind: ZoneField::ZoneId,
-            width: count,
-            zero_as_z: false,
-            style: ZoneStyle::Id,
-        })),
-        'z' => Ok(DateTimeItem::Zone(ZoneSpec {
-            kind: ZoneField::ZoneName,
-            width: count,
-            zero_as_z: false,
-            style: if count <= 3 {
-                ZoneStyle::Short
-            } else {
-                ZoneStyle::Full
-            },
-        })),
+                field_item(
+                    DateTimeField::AmPmOfDay,
+                    1,
+                    FieldStyle::TextShort,
+                    SignStyle::Normal,
+                )
+            }
+        }
+        'D' => {
+            if count > 3 {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN] invalid datetime pattern: 'D' width must be 1 through 3"
+                );
+            }
+            field_item(
+                DateTimeField::DayOfYear,
+                count,
+                FieldStyle::Numeric,
+                SignStyle::NotNegative,
+            )
+        }
+        'd' | 'H' | 'h' | 'k' | 'K' | 'm' | 's' => {
+            if count > 2 {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN] invalid datetime pattern: '{symbol}' width must be 1 or 2"
+                );
+            }
+            let kind = match symbol {
+                'd' => DateTimeField::DayOfMonth,
+                'H' => DateTimeField::HourOfDay,
+                'k' => DateTimeField::ClockHourOfDay,
+                'K' => DateTimeField::HourOfAmPm,
+                'h' => DateTimeField::ClockHourOfAmPm,
+                'm' => DateTimeField::MinuteOfHour,
+                _ => DateTimeField::SecondOfMinute,
+            };
+            field_item(kind, count, FieldStyle::Numeric, SignStyle::NotNegative)
+        }
+        'S' => {
+            if count > 9 {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN] invalid datetime pattern: 'S' width must be 1 through 9"
+                );
+            }
+            Ok(DateTimeItem::Fraction(FractionSpec {
+                min_width: if pattern_use == PatternUse::Parsing {
+                    1
+                } else {
+                    count
+                },
+                max_width: count,
+            }))
+        }
+        'X' | 'x' => {
+            if count > 5 {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN] invalid datetime pattern: offset width must be 1 through 5"
+                );
+            }
+            Ok(DateTimeItem::Zone(ZoneSpec {
+                kind: ZoneField::IsoOffset,
+                width: count,
+                zero_as_z: symbol == 'X',
+                style: if count <= 2 {
+                    ZoneStyle::Short
+                } else {
+                    ZoneStyle::Full
+                },
+            }))
+        }
+        'Z' => {
+            if count > 5 {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN] invalid datetime pattern: offset width must be 1 through 5"
+                );
+            }
+            Ok(DateTimeItem::Zone(ZoneSpec {
+                kind: if count == 4 {
+                    ZoneField::LocalizedOffset
+                } else if count == 5 {
+                    ZoneField::IsoOffset
+                } else {
+                    ZoneField::Rfc822Offset
+                },
+                width: count,
+                zero_as_z: count == 5,
+                style: if count <= 3 {
+                    ZoneStyle::Short
+                } else {
+                    ZoneStyle::Full
+                },
+            }))
+        }
+        'O' => {
+            if count != 1 && count != 4 {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN] invalid datetime pattern: 'O' requires width 1 or 4"
+                );
+            }
+            Ok(DateTimeItem::Zone(ZoneSpec {
+                kind: ZoneField::LocalizedOffset,
+                width: count,
+                zero_as_z: false,
+                style: if count == 1 {
+                    ZoneStyle::Short
+                } else {
+                    ZoneStyle::Full
+                },
+            }))
+        }
+        'V' => {
+            if count != 2 {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN] invalid datetime pattern: 'V' requires width 2"
+                );
+            }
+            Ok(DateTimeItem::Zone(ZoneSpec {
+                kind: ZoneField::ZoneId,
+                width: 2,
+                zero_as_z: false,
+                style: ZoneStyle::Id,
+            }))
+        }
+        'z' => {
+            if count > 4 {
+                return exec_err!(
+                    "[INVALID_DATETIME_PATTERN] invalid datetime pattern: 'z' width must be 1 through 4"
+                );
+            }
+            Ok(DateTimeItem::Zone(ZoneSpec {
+                kind: ZoneField::ZoneName,
+                width: count,
+                zero_as_z: false,
+                style: if count <= 3 {
+                    ZoneStyle::Short
+                } else {
+                    ZoneStyle::Full
+                },
+            }))
+        }
         _ => exec_err!(
-            "[INVALID_DATETIME_PATTERN.ILLEGAL_CHARACTER] unsupported datetime pattern symbol: '{symbol}'"
+            "[INVALID_DATETIME_PATTERN.ILLEGAL_CHARACTER] invalid datetime pattern: unsupported pattern letter '{symbol}'"
         ),
     }
 }

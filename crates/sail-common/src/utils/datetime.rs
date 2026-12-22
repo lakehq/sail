@@ -3,7 +3,7 @@
 //! Re-exports of [`crate::datetime`] utilities.
 
 pub use crate::datetime::calendar::{
-    MAX_TIME_ZONE_OFFSET_MICROS, MICROS_PER_HOUR, MICROS_PER_SECOND,
+    MAX_TIME_ZONE_OFFSET_MICROS, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SECOND,
 };
 pub use crate::datetime::{get_system_timezone, is_fixed_zero_offset_timezone};
 

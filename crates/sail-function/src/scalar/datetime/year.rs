@@ -2,22 +2,24 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray, Int32Array};
-use arrow::datatypes::{DataType, Date32Type, Date64Type, Field, FieldRef};
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, internal_err, plan_err};
+use chrono::{Datelike, NaiveDate};
+use datafusion::arrow::array::{ArrayRef, AsArray, Int32Array};
+use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef};
+use datafusion_common::types::NativeType;
+use datafusion_common::{
+    Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
+};
 use datafusion_expr::preimage::PreimageResult;
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_expr_common::interval_arithmetic::Interval;
-use sail_common::datetime::calendar::{MILLIS_PER_DAY, civil_from_days, date32_from_civil};
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
-use crate::scalar::datetime::utils::common::unpack_array_if_encoded;
 
-/// Spark-compatible `year` expression backed by wide proleptic Gregorian `calendar.rs` (`±5.88M` years).
+/// Spark-compatible `year` expression
+/// <https://spark.apache.org/docs/latest/api/sql/index.html#year>
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Year {
     signature: Signature,
@@ -60,78 +62,56 @@ impl ScalarUDFImpl for Year {
                 args.arg_fields.len(),
             ));
         };
-        let nullable = arg.is_nullable()
-            || arg.data_type().is_null()
-            || unpacked_values_nullable(arg.data_type());
+        let nullable = arg.is_nullable() || arg.data_type().is_null();
         Ok(Arc::new(Field::new(self.name(), DataType::Int32, nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs {
-            args, number_rows, ..
-        } = args;
+        let ScalarFunctionArgs { args, .. } = args;
         let [arg] = args.as_slice() else {
             return Err(invalid_arg_count_exec_err("year", (1, 1), args.len()));
         };
-        let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
-        if let ColumnarValue::Scalar(sv) = arg {
-            match sv {
-                s if s.is_null() => return Ok(ColumnarValue::Scalar(ScalarValue::Int32(None))),
-                ScalarValue::Date32(Some(days)) => {
-                    return Ok(ColumnarValue::Scalar(ScalarValue::Int32(Some(
-                        days_to_year(i64::from(*days))?,
-                    ))));
+        match arg {
+            ColumnarValue::Scalar(ScalarValue::Date32(days)) => {
+                if let Some(days) = days {
+                    Ok(ColumnarValue::Scalar(ScalarValue::Int32(Some(
+                        date32_to_year(*days)?,
+                    ))))
+                } else {
+                    Ok(ColumnarValue::Scalar(ScalarValue::Int32(None)))
                 }
-                ScalarValue::Date64(Some(ms)) => {
-                    return Ok(ColumnarValue::Scalar(ScalarValue::Int32(Some(
-                        days_to_year(ms.div_euclid(MILLIS_PER_DAY))?,
-                    ))));
-                }
-                _ => {}
             }
-        }
-        let rows = if is_scalar { 1 } else { number_rows };
-        let array = unpack_array_if_encoded(&arg.to_array(rows)?)?;
-        let result: ArrayRef = match array.data_type() {
-            DataType::Null => Arc::new(Int32Array::new_null(array.len())),
-            DataType::Date32 => {
-                let arr = array
-                    .as_primitive_opt::<Date32Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Date32 array"))?;
-                let out: Int32Array = arr.try_unary(|d| days_to_year(i64::from(d)))?;
-                Arc::new(out)
+            ColumnarValue::Array(array) => {
+                let result = match array.data_type() {
+                    DataType::Date32 => {
+                        let result: Int32Array = array
+                            .as_primitive::<Date32Type>()
+                            .try_unary(date32_to_year)?;
+                        Ok(Arc::new(result) as ArrayRef)
+                    }
+                    other => Err(unsupported_data_type_exec_err("year", "DATE", other)),
+                }?;
+                Ok(ColumnarValue::Array(result))
             }
-            DataType::Date64 => {
-                let arr = array
-                    .as_primitive_opt::<Date64Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Date64 array"))?;
-                let out: Int32Array =
-                    arr.try_unary(|ms| days_to_year(ms.div_euclid(MILLIS_PER_DAY)))?;
-                Arc::new(out)
-            }
-            other => return Err(unsupported_data_type_exec_err("year", "DATE", other)),
-        };
-        if is_scalar {
-            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-                result.as_ref(),
-                0,
-            )?))
-        } else {
-            Ok(ColumnarValue::Array(result))
+            other => exec_err!("Unsupported arg {other:?} for Spark function `year`"),
         }
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        let [dt] = arg_types else {
+        if arg_types.len() != 1 {
             return Err(invalid_arg_count_exec_err("year", (1, 1), arg_types.len()));
-        };
-        match unwrap_dictionary_and_ree(dt) {
-            DataType::Date32 | DataType::Date64 => Ok(vec![dt.clone()]),
-            DataType::Null | DataType::Timestamp(_, _) => Ok(vec![DataType::Date32]),
-            t if t.is_string() => Ok(vec![DataType::Date32]),
-            _ => plan_err!(
-                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The argument of the Spark `year` function can only be a date, string or timestamp, but got {dt}"
-            ),
+        }
+        let native: NativeType = (&arg_types[0]).into();
+        if matches!(
+            native,
+            NativeType::Date | NativeType::String | NativeType::Null | NativeType::Timestamp(_, _)
+        ) {
+            Ok(vec![DataType::Date32])
+        } else {
+            plan_err!(
+                "The argument of the Spark `year` function can only be a date, string or timestamp, but got {}",
+                &arg_types[0]
+            )
         }
     }
 
@@ -139,12 +119,9 @@ impl ScalarUDFImpl for Year {
         &self,
         args: &[Expr],
         lit_expr: &Expr,
-        info: &SimplifyContext,
+        _info: &SimplifyContext,
     ) -> Result<PreimageResult> {
-        let [value_expr] = args else {
-            return Ok(PreimageResult::None);
-        };
-        if !matches!(info.get_data_type(value_expr)?, DataType::Date32) {
+        if args.len() != 1 {
             return Ok(PreimageResult::None);
         }
         let Expr::Literal(lit, _) = lit_expr else {
@@ -153,24 +130,17 @@ impl ScalarUDFImpl for Year {
         let Some(year) = lit_as_year(lit) else {
             return Ok(PreimageResult::None);
         };
-        let Some(next_year) = i64::from(year).checked_add(1) else {
+        let Some(first_of_year) = NaiveDate::from_ymd_opt(year, 1, 1) else {
             return Ok(PreimageResult::None);
         };
-        let (Some(lo_d), Some(hi_d)) = (
-            date32_from_civil(i64::from(year), 1, 1),
-            date32_from_civil(next_year, 1, 1),
-        ) else {
+        let Some(first_of_next_year) = NaiveDate::from_ymd_opt(year + 1, 1, 1) else {
             return Ok(PreimageResult::None);
         };
-        if lo_d >= hi_d {
-            return Ok(PreimageResult::None);
-        }
+        let lo = ScalarValue::Date32(Some(Date32Type::from_naive_date(first_of_year)));
+        let hi = ScalarValue::Date32(Some(Date32Type::from_naive_date(first_of_next_year)));
         Ok(PreimageResult::Range {
-            expr: value_expr.clone(),
-            interval: Box::new(Interval::try_new(
-                ScalarValue::Date32(Some(lo_d)),
-                ScalarValue::Date32(Some(hi_d)),
-            )?),
+            expr: args[0].clone(),
+            interval: Box::new(Interval::try_new(lo, hi)?),
         })
     }
 }
@@ -183,9 +153,9 @@ fn lit_as_year(v: &ScalarValue) -> Option<i32> {
     }
 }
 
-fn days_to_year(days: i64) -> Result<i32> {
-    let (year, _, _) = civil_from_days(days);
-    i32::try_from(year).map_err(|_| {
-        exec_datafusion_err!("[DATETIME_OVERFLOW] Spark `year`: year {year} overflows Int32")
-    })
+fn date32_to_year(days: i32) -> Result<i32> {
+    let date = Date32Type::to_naive_date_opt(days).ok_or_else(|| {
+        exec_datafusion_err!("Spark `year`: unable to convert days {days} to date")
+    })?;
+    Ok(date.year())
 }

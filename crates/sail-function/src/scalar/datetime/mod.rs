@@ -2,16 +2,11 @@
 
 pub mod convert_tz;
 pub mod date;
-pub mod date_arithmetic;
 pub mod date_format;
 pub mod date_part;
 pub mod date_trunc;
-pub mod epoch_time;
 pub mod interval;
-pub mod interval_arithmetic;
 pub mod last_day;
-pub mod lower_cast;
-pub mod make_date;
 pub mod make_time;
 pub mod make_timestamp;
 pub mod make_ym_interval;
@@ -24,7 +19,6 @@ pub mod timestamp;
 pub mod timestamp_add_interval;
 pub mod timestamp_cast;
 pub mod timestamp_now;
-pub mod timestamp_numeric;
 pub mod unix_timestamp;
 pub mod utils;
 pub mod window_buckets;

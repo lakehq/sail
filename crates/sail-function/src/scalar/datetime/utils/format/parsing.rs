@@ -13,10 +13,10 @@ use sail_common::datetime::timezone::{MAX_ZONE_OFFSET_SECS, SparkTimeZone};
 
 use super::locale::LocaleData;
 use super::pattern::{
-    DateTimeField, DateTimeFieldSpec, DateTimeFormat, DateTimeItem, FieldStyle, FractionField,
-    FractionSpec, SignStyle, ZoneField, ZoneSpec, ZoneStyle,
+    DateTimeField, DateTimeFieldSpec, DateTimeFormat, DateTimeItem, FieldStyle, FractionSpec,
+    LocaleSpec, SignStyle, ZoneField, ZoneSpec, ZoneStyle,
 };
-use super::zone_names::{parse_full_zone_name, parse_region_zone_id, parse_short_zone_name};
+use super::zone_names::{parse_full_zone_name, parse_region_zone_prefix, parse_short_zone_prefix};
 
 /// Wide proleptic Gregorian parse result supporting `±5.88M` years, nanosecond fractions,
 /// explicit UTC offsets, and pre-parsed [`SparkTimeZone`].
@@ -49,7 +49,8 @@ impl WideParsedDateTime {
     }
 
     /// Localizes the parsed date-time to UTC epoch microseconds (`Timestamp(Microsecond, Some("UTC"))`),
-    /// honoring any parsed numeric offset or zone before falling back to `default_zone`.
+    /// honoring any parsed zone (`VV`/`z`/`zzzz`) before numeric offsets (`X`/`x`/`Z`/`O`) and
+    /// falling back to `default_zone`.
     #[inline]
     pub fn to_utc_micros(self, default_zone: &SparkTimeZone) -> Result<i64> {
         self.to_utc_ticks(TimeUnit::Microsecond, default_zone)
@@ -57,8 +58,8 @@ impl WideParsedDateTime {
 
     /// Localizes the parsed date-time to UTC epoch ticks in `unit`, preserving sub-microsecond
     /// nanoseconds for `TimeUnit::Nanosecond` and wide `i128` spans for `Second`/`Millisecond`.
-    /// Matches Spark `TimestampFormatter.extractMicros` (`ZonedDateTime.of(ld, lt, zoneId)`),
-    /// always resolving DST fall-back overlaps to the earlier offset.
+    /// Matches Spark `TimestampFormatter.extractMicros` (`TemporalQueries.zone()` checks `ZoneId`
+    /// before `ZoneOffset`, then `ZonedDateTime.of(ld, lt, zoneId)`).
     pub fn to_utc_ticks(self, unit: TimeUnit, default_zone: &SparkTimeZone) -> Result<i64> {
         let dt = self.datetime;
         let local_micros = civil_to_micros_i128(
@@ -72,14 +73,7 @@ impl WideParsedDateTime {
         )
         .ok_or_else(|| exec_datafusion_err!("[DATETIME_OVERFLOW] parsed datetime out of range"))?;
 
-        let utc_micros_i128: i128 = if let Some(off_secs) = self.offset_secs {
-            local_micros
-                .checked_sub(i128::from(off_secs) * i128::from(MICROS_PER_SECOND))
-                .ok_or_else(|| {
-                    exec_datafusion_err!("[DATETIME_OVERFLOW] timestamp offset overflow")
-                })?
-        } else {
-            let zone = self.timezone.as_ref().unwrap_or(default_zone);
+        let localize_with_zone = |zone: &SparkTimeZone| -> Result<i128> {
             let wide_utc = zone
                 .local_to_utc_micros_wide_i128(local_micros, None, false)
                 .ok_or_else(|| {
@@ -92,7 +86,19 @@ impl WideParsedDateTime {
                     "[DATETIME_OVERFLOW] parsed timestamp overflows i64 microseconds"
                 ));
             }
-            wide_utc
+            Ok(wide_utc)
+        };
+
+        let utc_micros_i128: i128 = if let Some(zone) = self.timezone {
+            localize_with_zone(&zone)?
+        } else if let Some(off_secs) = self.offset_secs {
+            local_micros
+                .checked_sub(i128::from(off_secs) * i128::from(MICROS_PER_SECOND))
+                .ok_or_else(|| {
+                    exec_datafusion_err!("[DATETIME_OVERFLOW] timestamp offset overflow")
+                })?
+        } else {
+            localize_with_zone(default_zone)?
         };
 
         let ticks_i128 = match unit {
@@ -184,7 +190,7 @@ impl DateTimeFormat {
             &self.items,
             value,
             0,
-            self.locale.data(),
+            LocaleSpec::Default.data(),
             &mut state,
             AdjacentNumericRun::None,
         )?;
@@ -207,12 +213,7 @@ fn trailing_fixed_digits_after(items: &[DateTimeItem], current_idx: usize) -> us
     let mut total = 0usize;
     for item in rest {
         match item {
-            DateTimeItem::Field(spec)
-                if matches!(
-                    spec.style,
-                    FieldStyle::Numeric | FieldStyle::LocalizedNumeric
-                ) =>
-            {
+            DateTimeItem::Field(spec) if spec.style == FieldStyle::Numeric => {
                 if let Some(fixed) = fixed_numeric_width(spec) {
                     total += fixed;
                 } else {
@@ -260,10 +261,7 @@ fn parse_items(
             DateTimeItem::Field(field_spec) => {
                 let reserve = trailing_fixed_digits_after(items, idx);
                 position = parse_field_spec(field_spec, value, position, locale, reserve, state)?;
-                if matches!(
-                    field_spec.style,
-                    FieldStyle::Numeric | FieldStyle::LocalizedNumeric
-                ) {
+                if field_spec.style == FieldStyle::Numeric {
                     adjacent_numeric_run = adjacent_numeric_run
                         .include(field_has_variable_width_in_numeric_run(field_spec));
                 } else {
@@ -383,12 +381,14 @@ fn parse_number(
     Ok((position + digits, acc))
 }
 
-/// Parses a year field according to OpenJDK 17 `DateTimeFormatter` (`ResolverStyle.STRICT`):
+/// Parses a year field according to OpenJDK 17 `DateTimeFormatter` (`ResolverStyle.STRICT` /
+/// `NumberPrinterParser`):
 /// - `'yy'` (`SignStyle::Never`): unsigned `2` digits -> `2000 + yy` (rejects `'+'`/`'-'`).
-/// - `'yyyy'..'yyyyyy'` (`SignStyle::ExceedsPad`): `'+'` requires `(width + 1)..=7` digits;
-///   `'-'` (proleptic only) requires `width..=7` digits (rejecting `-0`); unsigned requires `width`.
+/// - `'yyyy'..'yyyyyy'` (`SignStyle::ExceedsPad`): `'+'` requires `(width + 1)..=10` digits
+///   (accepting zero-padded `"+00000"`); `'-'` (proleptic only) requires `width..=10` digits
+///   (rejecting `-0`); unsigned requires `width`.
 /// - `'y'` / `'yyy'` (`SignStyle::Normal` / `NotNegative`): rejects `'+'`; `'-'` (proleptic only)
-///   and unsigned both accept `width..=7` digits (`'yyy'` accepts 3- and 4-digit years like `2024`).
+///   and unsigned both accept `width..=10` digits.
 fn parse_year_number(
     value: &str,
     position: usize,
@@ -398,7 +398,7 @@ fn parse_year_number(
     reserve_trailing_digits: usize,
 ) -> Result<(usize, i64)> {
     let first_byte = value.as_bytes().get(position).copied();
-    let max_d = 7.max(width);
+    let max_d = 10.max(width);
     match sign_style {
         SignStyle::Never => {
             if matches!(first_byte, Some(b'+' | b'-')) {
@@ -419,12 +419,9 @@ fn parse_year_number(
                 let (next, raw) = parse_number(
                     value,
                     position + 1,
-                    (min_d, 7.max(min_d)),
+                    (min_d, 10.max(min_d)),
                     reserve_trailing_digits,
                 )?;
-                if raw == 0 {
-                    return Err(exec_datafusion_err!("+0 year is invalid in strict mode"));
-                }
                 Ok((
                     next,
                     i64::try_from(raw).map_err(|_| exec_datafusion_err!("year overflow"))?,
@@ -490,8 +487,7 @@ fn parse_era(
     let [bc, ad] = match style {
         FieldStyle::TextShort => locale.eras_short,
         FieldStyle::TextFull => locale.eras_full,
-        FieldStyle::TextNarrow => locale.eras_narrow,
-        _ => {
+        FieldStyle::Numeric => {
             return Err(exec_datafusion_err!(
                 "unsupported datetime era field style: {style:?}"
             ));
@@ -624,7 +620,6 @@ fn parse_localized_offset(value: &str, position: usize, style: ZoneStyle) -> Res
     }
     let sign = parse_offset_sign(value, next)?;
     if style == ZoneStyle::Full {
-        // Full localized offset ('OOOO' / 'ZZZZ'): strictly `GMT±HH:MM[:SS]`.
         let (pos_h, hours) = parse_number(value, next + 1, (2, 2), 0)?;
         let pos_colon = consume_literal(value, pos_h, ":")?;
         let (mut pos, minutes) = parse_number(value, pos_colon, (2, 2), 0)?;
@@ -635,7 +630,6 @@ fn parse_localized_offset(value: &str, position: usize, style: ZoneStyle) -> Res
         return offset_secs_from_components(sign, hours, minutes, seconds).map(|secs| (pos, secs));
     }
 
-    // Short localized offset ('O'): `GMT±H[:MM[:SS]]` or `GMT±HH[:MM[:SS]]`.
     let (mut pos, hours) = parse_number(value, next + 1, (1, 2), 0)?;
     let mut minutes = 0u64;
     let mut seconds = 0u64;
@@ -649,7 +643,6 @@ fn parse_localized_offset(value: &str, position: usize, style: ZoneStyle) -> Res
 }
 
 fn parse_rfc822_offset(value: &str, position: usize) -> Result<(usize, i32)> {
-    // OpenJDK `OffsetIdPrinterParser("+HHMM", "+0000")` ('Z', 'ZZ', 'ZZZ'): strictly `±HHMM`.
     let sign = parse_offset_sign(value, position)?;
     let (next_h, hours) = parse_number(value, position + 1, (2, 2), 0)?;
     let (next, minutes) = parse_number(value, next_h, (2, 2), 0)?;
@@ -704,26 +697,37 @@ fn offset_secs_from_components(sign: i32, hours: u64, minutes: u64, seconds: u64
     Ok(sign * total)
 }
 
-/// Parses OpenJDK 17 timezone tokens with strict style separation and case-insensitive matching:
+#[inline]
+fn pick_longer(
+    primary: Option<(usize, SparkTimeZone)>,
+    secondary: Option<(usize, SparkTimeZone)>,
+) -> Option<(usize, SparkTimeZone)> {
+    match (primary, secondary) {
+        (Some(a), Some(b)) => {
+            if b.0 > a.0 {
+                Some(b)
+            } else {
+                Some(a)
+            }
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+/// Parses OpenJDK 17 timezone tokens via longest-prefix matching (supporting adjacent delimiters
+/// and digits such as `'z-yyyy-MM-dd'`, `'VV-yyyy-MM-dd'`, `'VV/yyyy'`, `'zyyyy'`):
 /// - `'VV'` (`ZoneStyle::Id`): `Z`, `±HH:MM[:SS]`, `(UTC|GMT|UT)[±HH:MM[:SS]]`, and IANA/`SystemV/*`
 ///   region IDs (strictly rejecting Java `SHORT_IDS` such as `PST`, `EST`, `IST`).
-/// - `'z'` (`ZoneStyle::Short`): offsets, short CLDR abbreviations (`PST`, `PDT`, `NST`, ...), and
-///   region IDs (rejecting full display names such as `"Pacific Standard Time"`).
-/// - `'zzzz'` (`ZoneStyle::Full`): offsets, full CLDR display names (`"Pacific Standard Time"`,
-///   `"Philippine Standard Time"`, ...), and region IDs (rejecting short-only abbreviations).
+/// - `'z'` (`ZoneStyle::Short`): offsets, short CLDR abbreviations, and region IDs (excluding
+///   `Etc/GMT[+-0]*` and full display names).
+/// - `'zzzz'` (`ZoneStyle::Full`): offsets, full CLDR display names, and region IDs (excluding
+///   `Etc/GMT[+-0]*` and short-only abbreviations).
 fn parse_zone_id_or_name(
     value: &str,
     position: usize,
     style: ZoneStyle,
     state: &mut WideParseState,
 ) -> Result<usize> {
-    if style == ZoneStyle::Full
-        && let Some((next, tz)) = parse_full_zone_name(value, position)
-    {
-        state.timezone = Some(tz);
-        return Ok(next);
-    }
-
     // Pure signed colon offset (`+08:00`, `-05:30:45`).
     if let Some((next, secs)) = parse_colon_offset(value, position) {
         set_consistent(&mut state.offset_secs, secs, "OffsetSeconds")?;
@@ -742,41 +746,20 @@ fn parse_zone_id_or_name(
         }
     }
 
-    let Some(tail) = value.get(position..) else {
-        return Err(exec_datafusion_err!(
-            "expected timezone at byte offset {position}"
-        ));
+    let matched = match style {
+        ZoneStyle::Short => pick_longer(
+            parse_short_zone_prefix(value, position),
+            parse_region_zone_prefix(value, position, false),
+        ),
+        ZoneStyle::Full => pick_longer(
+            parse_full_zone_name(value, position),
+            parse_region_zone_prefix(value, position, false),
+        ),
+        ZoneStyle::Id => parse_region_zone_prefix(value, position, true),
     };
-    let mut token_len = 0usize;
-    for ch in tail.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '/' | '_' | '-' | '+') {
-            token_len += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if token_len == 0 {
-        return Err(exec_datafusion_err!(
-            "expected timezone name at byte offset {position}"
-        ));
-    }
-    let next = position + token_len;
-    let Some(token) = value.get(position..next) else {
-        return Err(exec_datafusion_err!(
-            "invalid UTF-8 boundary in timezone at byte offset {position}"
-        ));
-    };
-
-    let tz = match style {
-        ZoneStyle::Short => {
-            parse_short_zone_name(token).or_else(|| parse_region_zone_id(token, false))
-        }
-        ZoneStyle::Full => parse_region_zone_id(token, false),
-        ZoneStyle::Id => parse_region_zone_id(token, true),
-    }
-    .ok_or_else(|| {
+    let (next, tz) = matched.ok_or_else(|| {
         exec_datafusion_err!(
-            "[INVALID_TIMEZONE] Unrecognized timezone '{token}' at byte offset {position}"
+            "[INVALID_TIMEZONE] Unrecognized timezone at byte offset {position} in '{value}'"
         )
     })?;
     state.timezone = Some(tz);
@@ -828,7 +811,6 @@ fn parse_bounded_u8(
 
 impl WideParseState {
     fn resolve(mut self) -> Result<WideParsedDateTime> {
-        // 1. Resolve YearOfEra + Era -> ProlepticYear
         if let Some(yoe) = self.year_of_era {
             let resolved_year = if self.era_bc.unwrap_or(false) {
                 1_i64
@@ -846,7 +828,6 @@ impl WideParseState {
             ));
         }
 
-        // 2. Resolve date fields (Year, Month/Day, or Ordinal DayOfYear)
         let year = self.proleptic_year.unwrap_or(1970);
         let (year, month, day) = if let Some(ordinal) = self.ordinal {
             let max_doy = if is_leap_year(year) { 366 } else { 365 };
@@ -888,7 +869,6 @@ impl WideParseState {
             (year, month, day)
         };
 
-        // 3. Resolve time-of-day fields (ClockHour / 12h + AM/PM defaults)
         if let Some(ch24) = self.clock_hour_24 {
             let mapped = if ch24 == 24 { 0 } else { ch24 };
             set_consistent(&mut self.hour_24, mapped, "HourOfDay")?;
@@ -915,9 +895,7 @@ impl WideParseState {
                 }
                 h24
             }
-            // Bare 'h'/'K' without 'a' defaults to AM (`DateTimeFormatterHelper.toLocalTime`).
             (None, Some(h12), maybe_pm) => h12 + if maybe_pm.unwrap_or(false) { 12 } else { 0 },
-            // Bare 'a' without hour defaults to 12:00 for PM and 00:00 for AM.
             (None, None, Some(is_pm)) => {
                 if is_pm {
                     12
@@ -1076,13 +1054,9 @@ fn parse_fraction_spec(
     position: usize,
     state: &mut WideParseState,
 ) -> Result<usize> {
-    match spec.field {
-        FractionField::NanoOfSecond => {
-            let (next, nanos) = parse_fraction(value, position, spec.min_width, spec.max_width)?;
-            set_consistent(&mut state.nanosecond, nanos, "NanoOfSecond")?;
-            Ok(next)
-        }
-    }
+    let (next, nanos) = parse_fraction(value, position, spec.min_width, spec.max_width)?;
+    set_consistent(&mut state.nanosecond, nanos, "NanoOfSecond")?;
+    Ok(next)
 }
 
 fn parse_zone_spec(

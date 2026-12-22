@@ -3,12 +3,15 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
-    Time64NanosecondArray, new_empty_array, new_null_array,
+    Array, ArrayRef, AsArray, Time32MillisecondBuilder, Time32SecondBuilder,
+    Time64MicrosecondArray, Time64MicrosecondBuilder, Time64NanosecondBuilder,
 };
-use arrow::datatypes::{ArrowTimestampType, DataType, Field, FieldRef, TimeUnit};
-use datafusion_common::config::ConfigOptions;
-use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
+use arrow::datatypes::{
+    DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
+    DurationSecondType, Field, FieldRef, IntervalDayTimeType, IntervalUnit, TimeUnit,
+};
+use datafusion_common::utils::take_function_args;
+use datafusion_common::{Result, exec_datafusion_err, exec_err, internal_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -18,69 +21,93 @@ use sail_common::datetime::calendar::{
 };
 use sail_common::datetime::parse::parse_time_nanoseconds;
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::metadata::{field_time_precision, field_with_time_precision};
+use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata};
+use sail_common_datafusion::metadata::{
+    field_spark_interval_metadata, field_time_precision, field_with_time_precision,
+    time_data_type_for_precision,
+};
 
-use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
+use crate::error::{invalid_arg_count_exec_err, unsupported_data_types_exec_err};
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, resolve_optional_spark_tz, short_circuit_empty_or_null,
-    unpack_array_if_encoded, with_time_array, with_timestamp_array, wrap_columnar_output,
+    StringArgAccessor, TimeCol, expand_binary_arrays, short_circuit_empty_or_null,
+    wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
+use crate::scalar::string::utils::memo::StrMemo;
 
 const DEFAULT_TIME_PATTERN: &str = "HH:mm:ss.SSSSSS";
 
-pub fn time_data_type_for_precision(precision: u8) -> DataType {
-    match precision {
-        0 => DataType::Time32(TimeUnit::Second),
-        1..=3 => DataType::Time32(TimeUnit::Millisecond),
-        4..=6 => DataType::Time64(TimeUnit::Microsecond),
-        _ => DataType::Time64(TimeUnit::Nanosecond),
-    }
-}
-
-pub fn time_precision_for_data_type(dt: &DataType) -> Option<u8> {
-    match dt {
-        DataType::Time32(TimeUnit::Second) => Some(0),
-        DataType::Time32(TimeUnit::Millisecond) => Some(3),
-        DataType::Time64(TimeUnit::Microsecond) => Some(6),
-        DataType::Time64(TimeUnit::Nanosecond) => Some(9),
-        _ => None,
-    }
-}
-
+/// Truncates `nanos` to `precision` fractional digits (`0..=9`) with zero overflow risk across
+/// the full `i64` domain (including `i64::MIN`).
 #[inline]
-fn truncate_nanos(nanos: i64, precision: u8) -> i64 {
+pub(crate) fn truncate_nanos(nanos: i64, precision: u8) -> i64 {
     let p = precision.min(9);
     if p == 9 {
         nanos
     } else {
         let factor = 10_i64.pow(9 - u32::from(p));
-        nanos.div_euclid(factor) * factor
+        nanos - (nanos % factor)
     }
 }
 
-fn finish_time_array_from_nanos(values: Vec<Option<i64>>, precision: u8) -> ArrayRef {
-    match precision {
-        0 => Arc::new(Time32SecondArray::from_iter(values.into_iter().map(|v| {
-            v.map(|ns| truncate_nanos(ns, precision).div_euclid(NANOS_PER_SECOND) as i32)
-        }))),
-        1..=3 => Arc::new(Time32MillisecondArray::from_iter(values.into_iter().map(
-            |v| v.map(|ns| truncate_nanos(ns, precision).div_euclid(NANOS_PER_MILLI) as i32),
-        ))),
-        4..=6 => Arc::new(Time64MicrosecondArray::from_iter(values.into_iter().map(
-            |v| v.map(|ns| truncate_nanos(ns, precision).div_euclid(NANOS_PER_MICRO)),
-        ))),
-        _ => Arc::new(Time64NanosecondArray::from_iter(
-            values
-                .into_iter()
-                .map(|v| v.map(|ns| truncate_nanos(ns, precision))),
-        )),
+pub(crate) fn finish_time_array_from_nanos(
+    values: Vec<Option<i64>>,
+    precision: u8,
+) -> Result<ArrayRef> {
+    let p = precision.min(9);
+    match p {
+        0 => {
+            let mut b = Time32SecondBuilder::with_capacity(values.len());
+            for v in values {
+                match v {
+                    None => b.append_null(),
+                    Some(ns) => {
+                        let secs =
+                            i32::try_from(truncate_nanos(ns, p).div_euclid(NANOS_PER_SECOND))
+                                .map_err(|_| {
+                                    exec_datafusion_err!("[DATETIME_OVERFLOW] TIME overflow")
+                                })?;
+                        b.append_value(secs);
+                    }
+                }
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        1..=3 => {
+            let mut b = Time32MillisecondBuilder::with_capacity(values.len());
+            for v in values {
+                match v {
+                    None => b.append_null(),
+                    Some(ns) => {
+                        let ms = i32::try_from(truncate_nanos(ns, p).div_euclid(NANOS_PER_MILLI))
+                            .map_err(|_| {
+                            exec_datafusion_err!("[DATETIME_OVERFLOW] TIME overflow")
+                        })?;
+                        b.append_value(ms);
+                    }
+                }
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        4..=6 => {
+            let mut b = Time64MicrosecondBuilder::with_capacity(values.len());
+            for v in values {
+                b.append_option(v.map(|ns| truncate_nanos(ns, p).div_euclid(NANOS_PER_MICRO)));
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        _ => {
+            let mut b = Time64NanosecondBuilder::with_capacity(values.len());
+            for v in values {
+                b.append_option(v.map(|ns| truncate_nanos(ns, p)));
+            }
+            Ok(Arc::new(b.finish()))
+        }
     }
 }
 
 #[inline]
-fn timestamp_ticks_to_tod_nanos(
+pub(crate) fn timestamp_ticks_to_tod_nanos(
     ticks: i64,
     unit: TimeUnit,
     tz: Option<&SparkTimeZone>,
@@ -99,180 +126,98 @@ fn timestamp_ticks_to_tod_nanos(
     ((local_tod * npt).rem_euclid(i128::from(NANOS_PER_DAY))) as i64
 }
 
-/// Spark-compatible `to_time` / `try_to_time` (`is_cast == false`) and
-/// `CAST` / `TRY_CAST` to `TIME(p)` (`is_cast == true`).
+/// Spark-compatible `to_time` / `try_to_time` (`Time::new(is_try)`).
+/// Per Apache Spark `timeExpressions.scala:124`, `to_time` always throws `[CANNOT_PARSE_TIME]` on
+/// malformed input even in legacy mode unless `is_try == true`. All `CAST(... AS TIME(p))`
+/// operations route through `SparkCast`.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Time {
     signature: Signature,
     is_try: bool,
-    timezone: Option<Arc<str>>,
-    parsed_timezone: Option<SparkTimeZone>,
-    ansi_mode: bool,
-    precision: u8,
-    is_cast: bool,
 }
 
 impl Time {
     pub fn new(is_try: bool) -> Self {
-        Self::from_parts(is_try, None, true, 6, false)
-    }
-
-    pub fn new_cast(
-        ansi_mode: bool,
-        timezone: Option<Arc<str>>,
-        precision: u8,
-        is_try: bool,
-    ) -> Self {
-        Self::from_parts(is_try, timezone, ansi_mode, precision, true)
-    }
-
-    pub fn from_parts(
-        is_try: bool,
-        timezone: Option<Arc<str>>,
-        ansi_mode: bool,
-        precision: u8,
-        is_cast: bool,
-    ) -> Self {
-        let parsed_timezone = timezone
-            .as_deref()
-            .and_then(|s| SparkTimeZone::parse(s).ok());
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
             is_try,
-            timezone,
-            parsed_timezone,
-            ansi_mode,
-            precision: precision.min(9),
-            is_cast,
         }
     }
 
     pub fn is_try(&self) -> bool {
         self.is_try
     }
-    pub fn timezone(&self) -> Option<&str> {
-        self.timezone.as_deref()
-    }
-    pub fn ansi_mode(&self) -> bool {
-        self.ansi_mode
-    }
-    pub fn precision(&self) -> u8 {
-        self.precision
-    }
-    pub fn is_cast(&self) -> bool {
-        self.is_cast
-    }
-    pub fn null_on_error(&self) -> bool {
-        self.is_try || (self.is_cast && !self.ansi_mode)
-    }
+}
 
-    fn target_data_type(&self) -> DataType {
-        if self.is_cast {
-            time_data_type_for_precision(self.precision)
+impl ScalarUDFImpl for Time {
+    fn name(&self) -> &str {
+        if self.is_try {
+            "try_to_time"
         } else {
-            DataType::Time64(TimeUnit::Microsecond)
+            "to_time"
         }
     }
 
-    fn invoke_cast(
-        &self,
-        arg: &ColumnarValue,
-        config: &ConfigOptions,
-        number_rows: usize,
-    ) -> Result<ColumnarValue> {
-        let out_dt = self.target_data_type();
-        let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
-        let rows = if is_scalar { 1 } else { number_rows };
-        let leaf_dt = unwrap_dictionary_and_ree(&arg.data_type()).clone();
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
 
-        if matches!(leaf_dt, DataType::Null) {
-            return Ok(if is_scalar {
-                ColumnarValue::Scalar(ScalarValue::try_new_null(&out_dt)?)
-            } else if number_rows == 0 {
-                ColumnarValue::Array(new_empty_array(&out_dt))
-            } else {
-                ColumnarValue::Array(new_null_array(&out_dt, number_rows))
-            });
-        }
-
-        let values: Vec<Option<i64>> = if leaf_dt.is_string() {
-            let safe = self.null_on_error();
-            let acc = StringArgAccessor::try_from_columnar(arg, rows)?;
-            (0..acc.len())
-                .map(|i| match acc.value_at(i) {
-                    None => Ok(None),
-                    Some(s) => match parse_time_nanoseconds(s) {
-                        Some(ns) => Ok(Some(ns)),
-                        None if safe => Ok(None),
-                        None => exec_err!(
-                            "[CAST_INVALID_INPUT] The value '{s}' of the type \"STRING\" cannot be cast to \"TIME({})\" because it is malformed.",
-                            self.precision
-                        ),
-                    },
-                })
-                .collect::<Result<_>>()?
-        } else {
-            let arr = unpack_array_if_encoded(&arg.to_array(rows)?)?;
-            match &leaf_dt {
-                DataType::Time32(_) | DataType::Time64(_) => {
-                    with_time_array!(&arr, |_T, a, unit| {
-                        let scale = NANOS_PER_SECOND / ticks_per_second(unit);
-                        Ok((0..a.len())
-                            .map(|i| {
-                                (!a.is_null(i)).then(|| {
-                                    crate::scalar::datetime::utils::common::time_tick_i64(
-                                        a.value(i),
-                                    )
-                                    .saturating_mul(scale)
-                                })
-                            })
-                            .collect())
-                    })?
-                }
-                DataType::Timestamp(_, tz_opt) => {
-                    let spark_tz = tz_opt
-                        .is_some()
-                        .then(|| {
-                            resolve_optional_spark_tz(
-                                self.parsed_timezone,
-                                self.timezone.as_deref(),
-                                config,
-                            )
-                        })
-                        .transpose()?;
-                    let mut cached_span = None;
-                    with_timestamp_array!(&arr, |T, a| {
-                        Ok((0..a.len())
-                            .map(|i| {
-                                (!a.is_null(i)).then(|| {
-                                    timestamp_ticks_to_tod_nanos(
-                                        a.value(i),
-                                        T::UNIT,
-                                        spark_tz.as_ref(),
-                                        &mut cached_span,
-                                    )
-                                })
-                            })
-                            .collect())
-                    })?
-                }
-                other => {
-                    return Err(unsupported_data_type_exec_err(
-                        self.name(),
-                        "STRING, TIME, TIMESTAMP or NULL",
-                        other,
-                    ));
-                }
-            }
-        };
-
-        wrap_columnar_output(
-            finish_time_array_from_nanos(values, self.precision),
-            is_scalar,
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
         )
     }
 
-    fn invoke_parse_function(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Time64(TimeUnit::Microsecond),
+            true,
+        )))
+    }
+
+    fn is_strict(&self) -> bool {
+        !self.is_try
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        if !(1..=2).contains(&arg_types.len()) {
+            return plan_err!(
+                "`{}` expects 1 or 2 arguments, got {}",
+                self.name(),
+                arg_types.len()
+            );
+        }
+        let Some(first) = arg_types.first() else {
+            return plan_err!("`{}` expects at least 1 argument", self.name());
+        };
+        let first_coerced = match first {
+            dt if dt.is_string() => first.clone(),
+            DataType::Null => DataType::Utf8,
+            other => {
+                return plan_err!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{}` due to data type mismatch: The first parameter requires the \"STRING\" type, however got \"{other}\".",
+                    self.name()
+                );
+            }
+        };
+        let mut coerced = vec![first_coerced];
+        if let Some(format) = arg_types.get(1) {
+            match format {
+                dt if dt.is_string() => coerced.push(format.clone()),
+                DataType::Null => coerced.push(DataType::Utf8),
+                other => {
+                    return plan_err!(
+                        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{}` due to data type mismatch: The second parameter requires the \"STRING\" type, however got \"{other}\".",
+                        self.name()
+                    );
+                }
+            }
+        }
+        Ok(coerced)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ScalarFunctionArgs {
             args, number_rows, ..
         } = args;
@@ -284,11 +229,10 @@ impl Time {
         }
         for (idx, a) in args.iter().enumerate() {
             let dt = a.data_type();
-            let leaf = unwrap_dictionary_and_ree(&dt);
-            if !leaf.is_string() && !leaf.is_null() {
+            if !dt.is_string() && !dt.is_null() {
                 let ord = if idx == 0 { "first" } else { "second" };
                 return exec_err!(
-                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{}` due to data type mismatch: The {ord} parameter requires the \"STRING\" type, however got \"{leaf}\".",
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{}` due to data type mismatch: The {ord} parameter requires the \"STRING\" type, however got \"{dt}\".",
                     self.name()
                 );
             }
@@ -301,6 +245,7 @@ impl Time {
         let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
         let rows = if all_scalars { 1 } else { number_rows };
         let val_acc = StringArgAccessor::try_from_columnar(first, rows)?;
+        let is_try = self.is_try;
 
         let out: Time64MicrosecondArray = if let Some(fmt_arg) = args.get(1) {
             let fmt_acc = StringArgAccessor::try_from_columnar(fmt_arg, rows)?;
@@ -312,40 +257,67 @@ impl Time {
                     fmt_acc.len()
                 );
             }
-            let is_try = self.is_try;
-            let mut fmt_memo = StrMemo::<Option<Arc<DateTimeFormat>>>::new();
-            (0..val_acc.len())
-                .map(|i| {
-                    let (Some(value), Some(pattern)) = (val_acc.value_at(i), fmt_acc.value_at(i))
-                    else {
-                        return Ok(None);
-                    };
-                    let compiled_opt = fmt_memo.get_or_try_insert(pattern, |pat| {
-                        match DateTimeFormat::for_time_parsing_cached(pat) {
-                            Ok(f) => Ok(Some(f)),
-                            Err(_) if is_try => Ok(None),
-                            Err(e) => Err(e),
-                        }
-                    })?;
-                    match compiled_opt {
-                        Some(format) => match format.parse_wide(value) {
-                            Ok(parsed) => Ok(Some(parsed.to_time_nanos().div_euclid(NANOS_PER_MICRO))),
-                            Err(_) if is_try => Ok(None),
-                            Err(_) => exec_err!(
-                                "[CANNOT_PARSE_TIME] The input string '{value}' cannot be parsed to a TIME value because it does not match to the datetime format '{pattern}'."
-                            ),
-                        },
+            let parse_with = |value: &str,
+                              pattern: &str,
+                              fmt: Option<&DateTimeFormat>|
+             -> Result<Option<i64>> {
+                match fmt {
+                    Some(format) => match format.parse_wide(value) {
+                        Ok(parsed) => Ok(Some(parsed.to_time_nanos().div_euclid(NANOS_PER_MICRO))),
+                        Err(_) if is_try => Ok(None),
+                        Err(_) => exec_err!(
+                            "[CANNOT_PARSE_TIME] The input string '{value}' cannot be parsed to a TIME value because it does not match to the datetime format '{pattern}'."
+                        ),
+                    },
+                    None => Ok(None),
+                }
+            };
+
+            if let Some(scalar_pat) = fmt_acc.as_scalar_str() {
+                let Some(pat) = scalar_pat else {
+                    return wrap_columnar_output(
+                        arrow::array::new_null_array(&out_dt, val_acc.len()),
+                        all_scalars,
+                    );
+                };
+                let compiled_opt = match DateTimeFormat::for_parsing_cached(pat) {
+                    Ok(f) => Some(f),
+                    Err(_) if is_try => None,
+                    Err(e) => return Err(e),
+                };
+                (0..val_acc.len())
+                    .map(|i| match val_acc.value_at(i) {
                         None => Ok(None),
-                    }
-                })
-                .collect::<Result<_>>()?
+                        Some(value) => parse_with(value, pat, compiled_opt.as_deref()),
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                let mut fmt_memo = StrMemo::<Option<Arc<DateTimeFormat>>>::new();
+                (0..val_acc.len())
+                    .map(|i| {
+                        let (Some(value), Some(pattern)) =
+                            (val_acc.value_at(i), fmt_acc.value_at(i))
+                        else {
+                            return Ok(None);
+                        };
+                        let compiled_opt = fmt_memo.get_or_try_insert_ref(pattern, |pat| {
+                            match DateTimeFormat::for_parsing_cached(pat) {
+                                Ok(f) => Ok(Some(f)),
+                                Err(_) if is_try => Ok(None),
+                                Err(e) => Err(e),
+                            }
+                        })?;
+                        parse_with(value, pattern, compiled_opt.as_deref())
+                    })
+                    .collect::<Result<_>>()?
+            }
         } else {
             (0..val_acc.len())
                 .map(|i| match val_acc.value_at(i) {
                     None => Ok(None),
                     Some(s) => match parse_time_nanoseconds(s) {
                         Some(ns) => Ok(Some(ns.div_euclid(NANOS_PER_MICRO))),
-                        None if self.is_try => Ok(None),
+                        None if is_try => Ok(None),
                         None => exec_err!(
                             "[CANNOT_PARSE_TIME] The input string '{s}' cannot be parsed to a TIME value because it does not match to the datetime format '{DEFAULT_TIME_PATTERN}'."
                         ),
@@ -357,13 +329,153 @@ impl Time {
     }
 }
 
-impl ScalarUDFImpl for Time {
+// ---------------------------------------------------------------------------
+// `TimeAddInterval` (`TIME + INTERVAL DAY TO SECOND` / `TIME - INTERVAL DAY TO SECOND`)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn is_time_type(dt: &DataType) -> bool {
+    matches!(dt, DataType::Time32(_) | DataType::Time64(_))
+}
+
+#[inline]
+fn is_day_time_interval(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime)
+    )
+}
+
+/// Computes Spark's output `TIME(p)` precision for `TIME ± INTERVAL DAY TO SECOND`.
+pub fn compute_time_add_precision(time_field: &Field, interval_field: &Field) -> Result<u8> {
+    let time_p = field_time_precision(time_field).unwrap_or(6);
+    let iv_meta = field_spark_interval_metadata(interval_field)?;
+    let end_lt_sec = matches!(
+        iv_meta,
+        Some(SparkIntervalMetadata::DayTime {
+            end_field: DayTimeIntervalField::Day
+                | DayTimeIntervalField::Hour
+                | DayTimeIntervalField::Minute,
+            ..
+        })
+    );
+    let iv_p = match interval_field.data_type() {
+        DataType::Duration(TimeUnit::Nanosecond) => 9,
+        DataType::Duration(TimeUnit::Second) => 0,
+        DataType::Duration(TimeUnit::Millisecond) | DataType::Interval(IntervalUnit::DayTime) => {
+            if end_lt_sec {
+                0
+            } else {
+                3
+            }
+        }
+        _ => {
+            if end_lt_sec {
+                0
+            } else {
+                6
+            }
+        }
+    };
+    Ok(time_p.max(iv_p).min(9))
+}
+
+fn day_time_nanos_and_neg_ovf(array: &ArrayRef, idx: usize) -> Result<Option<(i128, bool)>> {
+    if array.is_null(idx) {
+        return Ok(None);
+    }
+    match array.data_type() {
+        DataType::Null => Ok(None),
+        DataType::Duration(TimeUnit::Second) => {
+            let a = array
+                .as_primitive_opt::<DurationSecondType>()
+                .ok_or_else(|| exec_datafusion_err!("expected Duration(Second) array"))?;
+            let v = a.value(idx);
+            Ok(Some((
+                i128::from(v) * i128::from(NANOS_PER_SECOND),
+                v == i64::MIN,
+            )))
+        }
+        DataType::Duration(TimeUnit::Millisecond) => {
+            let a = array
+                .as_primitive_opt::<DurationMillisecondType>()
+                .ok_or_else(|| exec_datafusion_err!("expected Duration(Millisecond) array"))?;
+            let v = a.value(idx);
+            Ok(Some((
+                i128::from(v) * i128::from(NANOS_PER_MILLI),
+                v == i64::MIN,
+            )))
+        }
+        DataType::Duration(TimeUnit::Microsecond) => {
+            let a = array
+                .as_primitive_opt::<DurationMicrosecondType>()
+                .ok_or_else(|| exec_datafusion_err!("expected Duration(Microsecond) array"))?;
+            let v = a.value(idx);
+            Ok(Some((
+                i128::from(v) * i128::from(NANOS_PER_MICRO),
+                v == i64::MIN,
+            )))
+        }
+        DataType::Duration(TimeUnit::Nanosecond) => {
+            let a = array
+                .as_primitive_opt::<DurationNanosecondType>()
+                .ok_or_else(|| exec_datafusion_err!("expected Duration(Nanosecond) array"))?;
+            let v = a.value(idx);
+            Ok(Some((i128::from(v), v == i64::MIN)))
+        }
+        DataType::Interval(IntervalUnit::DayTime) => {
+            let a = array
+                .as_primitive_opt::<IntervalDayTimeType>()
+                .ok_or_else(|| exec_datafusion_err!("expected Interval(DayTime) array"))?;
+            let v = a.value(idx);
+            let ns = i128::from(v.days) * i128::from(NANOS_PER_DAY)
+                + i128::from(v.milliseconds) * i128::from(NANOS_PER_MILLI);
+            Ok(Some((ns, v.days == i32::MIN || v.milliseconds == i32::MIN)))
+        }
+        other => exec_err!("expected DAY-TIME interval array, got {other}"),
+    }
+}
+
+/// Spark `TIME + INTERVAL DAY TO SECOND` / `TIME - INTERVAL DAY TO SECOND` with pre-computed
+/// output `target_precision` (`0..=9`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TimeAddInterval {
+    is_subtract: bool,
+    is_try: bool,
+    target_precision: u8,
+    signature: Signature,
+}
+
+impl TimeAddInterval {
+    pub fn new(is_subtract: bool, is_try: bool, target_precision: u8) -> Self {
+        Self {
+            is_subtract,
+            is_try,
+            target_precision: target_precision.min(9),
+            signature: Signature::user_defined(Volatility::Immutable),
+        }
+    }
+
+    pub fn is_subtract(&self) -> bool {
+        self.is_subtract
+    }
+
+    pub fn is_try(&self) -> bool {
+        self.is_try
+    }
+
+    pub fn target_precision(&self) -> u8 {
+        self.target_precision
+    }
+}
+
+impl ScalarUDFImpl for TimeAddInterval {
     fn name(&self) -> &str {
-        match (self.is_cast, self.is_try) {
-            (true, true) => "spark_try_cast_time",
-            (true, false) => "spark_cast_time",
-            (false, true) => "try_to_time",
-            (false, false) => "to_time",
+        match (self.is_subtract, self.is_try) {
+            (false, false) => "spark_time_add_interval",
+            (false, true) => "spark_try_time_add_interval",
+            (true, false) => "spark_time_sub_interval",
+            (true, true) => "spark_try_time_sub_interval",
         }
     }
 
@@ -378,108 +490,89 @@ impl ScalarUDFImpl for Time {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let target_dt = self.target_data_type();
-        let nullable = if self.is_cast {
-            match args.arg_fields {
-                [arg] => {
-                    let leaf = unwrap_dictionary_and_ree(arg.data_type());
-                    let arg_null = arg.is_nullable()
-                        || leaf.is_null()
-                        || unpacked_values_nullable(arg.data_type());
-                    if !self.is_try {
-                        arg_null || leaf.is_string()
-                    } else {
-                        match leaf {
-                            DataType::Null => arg_null,
-                            dt if dt == &target_dt
-                                && field_time_precision(arg) == Some(self.precision) =>
-                            {
-                                arg_null
-                            }
-                            _ => true,
-                        }
-                    }
-                }
-                _ => true,
-            }
-        } else {
-            true
-        };
-        let field = Field::new(self.name(), target_dt, nullable);
-        let field = if self.is_cast {
-            field_with_time_precision(field, self.precision)
-        } else {
-            field
-        };
+        let [_, _] = take_function_args(self.name(), args.arg_fields)?;
+        let out_dt = time_data_type_for_precision(self.target_precision);
+        let field =
+            field_with_time_precision(Field::new(self.name(), out_dt, true), self.target_precision);
         Ok(Arc::new(field))
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        let max_args = if self.is_cast { 1 } else { 2 };
-        let range = (1_i32, max_args as i32);
-        if !(1..=max_args).contains(&arg_types.len()) {
-            return Err(invalid_arg_count_exec_err(
-                self.name(),
-                range,
-                arg_types.len(),
-            ));
-        }
-        let Some(first) = arg_types.first() else {
-            return Err(invalid_arg_count_exec_err(self.name(), range, 0));
-        };
-        let first_coerced = if self.is_cast {
-            match unwrap_dictionary_and_ree(first) {
-                DataType::Utf8
-                | DataType::LargeUtf8
-                | DataType::Utf8View
-                | DataType::Time32(_)
-                | DataType::Time64(_)
-                | DataType::Timestamp(_, _)
-                | DataType::Null => first.clone(),
-                other => {
-                    return Err(unsupported_data_type_exec_err(
-                        self.name(),
-                        "STRING, TIME, TIMESTAMP or NULL",
-                        other,
-                    ));
-                }
+        let [l, r] = take_function_args(self.name(), arg_types)?;
+        let iv_or_null = |dt: &DataType| {
+            if dt.is_null() {
+                DataType::Duration(TimeUnit::Microsecond)
+            } else {
+                dt.clone()
             }
+        };
+        if is_time_type(l) && (is_day_time_interval(r) || r.is_null()) {
+            Ok(vec![l.clone(), iv_or_null(r)])
+        } else if !self.is_subtract && is_time_type(r) && (is_day_time_interval(l) || l.is_null()) {
+            Ok(vec![iv_or_null(l), r.clone()])
         } else {
-            match unwrap_dictionary_and_ree(first) {
-                dt if dt.is_string() => first.clone(),
-                DataType::Null => DataType::Utf8,
-                other => {
-                    return exec_err!(
-                        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{}` due to data type mismatch: The first parameter requires the \"STRING\" type, however got \"{other}\".",
-                        self.name()
-                    );
-                }
-            }
-        };
-        let mut coerced = vec![first_coerced];
-        if let Some(format) = arg_types.get(1) {
-            match unwrap_dictionary_and_ree(format) {
-                dt if dt.is_string() => coerced.push(format.clone()),
-                DataType::Null => coerced.push(DataType::Utf8),
-                other => {
-                    return exec_err!(
-                        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{}` due to data type mismatch: The second parameter requires the \"STRING\" type, however got \"{other}\".",
-                        self.name()
-                    );
-                }
-            }
+            Err(unsupported_data_types_exec_err(
+                self.name(),
+                "(TIME, INTERVAL DAY TO SECOND)",
+                arg_types,
+            ))
         }
-        Ok(coerced)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        if self.is_cast {
-            let Some(first) = args.args.first() else {
-                return Err(invalid_arg_count_exec_err(self.name(), (1, 1), 0));
-            };
-            self.invoke_cast(first, &args.config_options, args.number_rows)
-        } else {
-            self.invoke_parse_function(args)
+        let [left, right] = take_function_args(self.name(), &args.args)?;
+        let out_dt = time_data_type_for_precision(self.target_precision);
+        if let Some(short) = short_circuit_empty_or_null(&args.args, args.number_rows, &out_dt)? {
+            return Ok(short);
         }
+        let (l_arr, r_arr, all_scalars) = expand_binary_arrays(left, right, args.number_rows)?;
+        let (t_arr, iv_arr) = if is_time_type(l_arr.data_type()) {
+            (&l_arr, &r_arr)
+        } else if !self.is_subtract && is_time_type(r_arr.data_type()) {
+            (&r_arr, &l_arr)
+        } else {
+            return Err(unsupported_data_types_exec_err(
+                self.name(),
+                "(TIME, INTERVAL DAY TO SECOND)",
+                &[l_arr.data_type().clone(), r_arr.data_type().clone()],
+            ));
+        };
+
+        let len = t_arr.len();
+        let time_col = TimeCol::from_array(t_arr, self.name())?;
+        let day_ns = i128::from(NANOS_PER_DAY);
+        let mut results = Vec::with_capacity(len);
+        for i in 0..len {
+            let (Some(t_ns), Some((iv_ns, neg_ovf))) = (
+                time_col.nanos_at(i)?,
+                day_time_nanos_and_neg_ovf(iv_arr, i)?,
+            ) else {
+                results.push(None);
+                continue;
+            };
+            if self.is_subtract && neg_ovf {
+                if self.is_try {
+                    results.push(None);
+                    continue;
+                }
+                return exec_err!(
+                    "[INTERVAL_ARITHMETIC_OVERFLOW] Arithmetic overflow in interval negation"
+                );
+            }
+            let sum = i128::from(t_ns) + if self.is_subtract { -iv_ns } else { iv_ns };
+            if !(0..day_ns).contains(&sum) {
+                if self.is_try {
+                    results.push(None);
+                    continue;
+                }
+                return exec_err!(
+                    "[DATETIME_OVERFLOW] Time overflow: result is outside [00:00:00, 24:00:00)"
+                );
+            }
+            results.push(Some(sum as i64));
+        }
+
+        let out = finish_time_array_from_nanos(results, self.target_precision)?;
+        wrap_columnar_output(out, all_scalars)
     }
 }

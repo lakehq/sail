@@ -32,13 +32,26 @@ use crate::listing::partition::{
     BasePathOptions, cast_partition_value_with_null_name, resolve_partition_read_options,
 };
 
-// SPDX-SnippetBegin
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog-listing/src/helpers.rs#L215-L499
 fn execution_props_with_config(ctx: &dyn Session) -> ExecutionProps {
     let mut props = ctx.execution_props().clone();
     props.config_options = Some(Arc::clone(ctx.config().options()));
     props
+}
+
+fn compile_partition_filter_with_props(
+    filters: &[Expr],
+    df_schema: &DFSchema,
+    execution_props: &ExecutionProps,
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    let Some(filter) = utils::conjunction(filters.iter().cloned()) else {
+        return Ok(None);
+    };
+    Ok(Some(create_physical_expr(
+        &filter,
+        df_schema,
+        execution_props,
+        &PhysicalPlanningContext::default(),
+    )?))
 }
 
 pub fn compile_partition_filter(
@@ -46,18 +59,13 @@ pub fn compile_partition_filter(
     filters: &[Expr],
     df_schema: &DFSchema,
 ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    let Some(filter) = utils::conjunction(filters.iter().cloned()) else {
-        return Ok(None);
-    };
     let props = execution_props_with_config(ctx);
-    Ok(Some(create_physical_expr(
-        &filter,
-        df_schema,
-        &props,
-        &PhysicalPlanningContext::default(),
-    )?))
+    compile_partition_filter_with_props(filters, df_schema, &props)
 }
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog-listing/src/helpers.rs#L215-L499
 pub fn filter_partitioned_file(
     pf: PartitionedFile,
     filter: Option<&dyn PhysicalExpr>,
@@ -443,16 +451,7 @@ impl GlobPartitionMatcher {
             .clone();
         let execution_props = execution_props_with_config(ctx);
         let equalities = leading_equalities(&fields, filters, &execution_props)?;
-        let predicate = utils::conjunction(filters.iter().cloned())
-            .map(|expr| {
-                create_physical_expr(
-                    &expr,
-                    &schema,
-                    &execution_props,
-                    &PhysicalPlanningContext::default(),
-                )
-            })
-            .transpose()?;
+        let predicate = compile_partition_filter_with_props(filters, &schema, &execution_props)?;
         Ok(Self {
             fields,
             schema,
@@ -636,16 +635,7 @@ async fn pruned_partition_list_inner<'a>(
     } else {
         vec![]
     };
-    let predicate = utils::conjunction(filters.iter().cloned())
-        .map(|expr| {
-            create_physical_expr(
-                &expr,
-                &schema,
-                &execution_props,
-                &PhysicalPlanningContext::default(),
-            )
-        })
-        .transpose()?;
+    let predicate = compile_partition_filter_with_props(filters, &schema, &execution_props)?;
     let matching_values = move |file: &Path| -> Result<Option<Vec<ScalarValue>>> {
         let Some(values) = partition_values_for_file(
             file,

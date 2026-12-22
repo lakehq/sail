@@ -2,21 +2,19 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayData, ArrayRef};
+use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::logical_expr::{Accumulator, Signature, Volatility};
 use datafusion_common::{Result, internal_err};
 use datafusion_expr::AggregateUDFImpl;
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use pyo3::{Py, PyAny, Python};
-use sail_common_datafusion::schema::PySparkWireOptions;
 
 use crate::accumulator::{BatchAggregateAccumulator, BatchAggregator};
 use crate::array::{build_singleton_list_array, get_list_field};
 use crate::cereal::pyspark_udf::PySparkUdfPayload;
 use crate::config::PySparkUdfConfig;
-use crate::conversion::{TryFromPy, TryToPy, cast_py_output_array};
-use crate::error::PyUdfResult;
+use crate::conversion::{TryToPy, call_py_array_udf};
 use crate::lazy::LazyPyObject;
 use crate::python::spark::PySpark;
 use crate::python::with_blocking_python;
@@ -161,7 +159,7 @@ impl AggregateUDFImpl for PySparkGroupMapUDF {
         let aggregator = Box::new(PySparkGroupMapper {
             udf,
             field,
-            wire_options: self.config.wire_options(),
+            large_var_types: self.config.arrow_use_large_var_types,
         });
         Ok(Box::new(BatchAggregateAccumulator::new(
             self.input_types.clone(),
@@ -179,18 +177,15 @@ impl AggregateUDFImpl for PySparkGroupMapUDF {
 struct PySparkGroupMapper {
     udf: Py<PyAny>,
     field: FieldRef,
-    wire_options: PySparkWireOptions,
+    large_var_types: bool,
 }
 
 impl BatchAggregator for PySparkGroupMapper {
     fn call(&self, args: &[ArrayRef]) -> Result<ArrayRef> {
-        let data = with_blocking_python(|py| -> PyUdfResult<_> {
-            let output = self
-                .udf
-                .call1(py, (args.try_to_py_with_options(py, &self.wire_options)?,))?;
-            Ok(ArrayData::try_from_py(py, &output)?)
+        let array = call_py_array_udf(self.field.data_type(), |py| {
+            self.udf
+                .call1(py, (args.try_to_py(py, self.large_var_types)?,))
         })?;
-        let array = cast_py_output_array(data, self.field.data_type())?;
         Ok(build_singleton_list_array(array))
     }
 }

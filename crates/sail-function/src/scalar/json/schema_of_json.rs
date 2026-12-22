@@ -16,11 +16,11 @@ use datafusion_expr::{
 };
 use datafusion_expr_common::signature::Volatility;
 use datafusion_functions::utils::make_scalar_function;
-use sail_common::datetime::timezone::SparkTimeZone;
 
 use crate::scalar::datetime::utils::common::{StringArgAccessor, unpack_array_if_encoded};
-use crate::scalar::utils::structured_temporal::{
-    StructuredOptionsMap, StructuredTemporalOptions, parse_structured_timestamp,
+use crate::scalar::datetime::utils::structured::{
+    NullEntryPolicy, PinnedTimeZone, StructuredOptionsMap, StructuredTemporalOptions,
+    parse_structured_timestamp,
 };
 use crate::utils::schema_inference::{
     InferredType, TypeMerger, merge_decimals, type_coercion, validation,
@@ -115,7 +115,7 @@ fn schema_of_json_inner(
             .ok_or_else(|| exec_datafusion_err!("expected MapArray for schema_of_json options"))?;
         SchemaOfJsonOptions::from_map(map_array, timestamp_ntz, config)?
     } else {
-        SchemaOfJsonOptions::default_with_config(timestamp_ntz, config)
+        SchemaOfJsonOptions::default_with_config(timestamp_ntz, config)?
     };
     let type_ddl = if rows.is_empty() {
         return Err(DataFusionError::Execution(
@@ -547,8 +547,9 @@ struct SchemaOfJsonOptions {
 }
 
 impl SchemaOfJsonOptions {
-    fn default_with_config(timestamp_ntz: bool, config: &ConfigOptions) -> Self {
-        SchemaOfJsonOptions {
+    fn default_with_config(timestamp_ntz: bool, config: &ConfigOptions) -> Result<Self> {
+        let utc = PinnedTimeZone::new("UTC");
+        Ok(SchemaOfJsonOptions {
             mode: ModeOptions::default(),
             allow_unquoted_field_names: false,
             allow_single_quotes: true,
@@ -558,83 +559,78 @@ impl SchemaOfJsonOptions {
             primitives_as_string: false,
             infer_timestamp: false,
             timestamp_ntz,
-            temporal: StructuredTemporalOptions::new(
-                Arc::from("UTC"),
-                SparkTimeZone::FixedOffset(0),
-                config,
-            ),
-        }
+            temporal: StructuredTemporalOptions::new(&utc, config)?,
+        })
     }
 
     fn from_map(map_array: &MapArray, timestamp_ntz: bool, config: &ConfigOptions) -> Result<Self> {
         if map_array.is_empty() || map_array.is_null(0) {
             return plan_err!("schema_of_json options must not be null");
         }
-        let opts_map = StructuredOptionsMap::parse_map(map_array, true, false)?;
-        let mut self_opts = Self::default_with_config(timestamp_ntz, config);
-        for (lower_key, value_opt) in opts_map.entries() {
+        let opts_map = StructuredOptionsMap::parse_map(
+            map_array,
+            NullEntryPolicy::RejectAnyNullPlan,
+            SchemaOfJson::SCHEMA_OF_JSON_NAME,
+        )?;
+        let mut self_opts = Self::default_with_config(timestamp_ntz, config)?;
+        for (lower_key, (orig_key, value_opt)) in opts_map.entries() {
             let Some(value) = value_opt.as_deref() else {
-                return Err(DataFusionError::Plan(
-                    "Unexpected null options key or value in `schema_of_json`".to_string(),
-                ));
+                return plan_err!(
+                    "Unexpected null options key or value in `{}`",
+                    SchemaOfJson::SCHEMA_OF_JSON_NAME
+                );
             };
             match lower_key.as_str() {
                 "mode" => self_opts.mode = ModeOptions::from_str(value),
                 "allowunquotedfieldnames" => {
-                    self_opts.allow_unquoted_field_names =
-                        Self::parse_boolean_option(lower_key, value)?;
+                    self_opts.allow_unquoted_field_names = opts_map.get_bool(lower_key, false)?;
                 }
                 "allowsinglequotes" => {
-                    self_opts.allow_single_quotes = Self::parse_boolean_option(lower_key, value)?;
+                    self_opts.allow_single_quotes = opts_map.get_bool(lower_key, true)?;
                 }
                 "allownonnumericnumbers" => {
-                    self_opts.allow_non_numeric_numbers =
-                        Self::parse_boolean_option(lower_key, value)?;
+                    self_opts.allow_non_numeric_numbers = opts_map.get_bool(lower_key, true)?;
                 }
                 "prefersdecimal" => {
-                    self_opts.prefers_decimal = Self::parse_boolean_option(lower_key, value)?;
+                    self_opts.prefers_decimal = opts_map.get_bool(lower_key, false)?;
                 }
                 "allownumericleadingzeros" => {
-                    self_opts.allow_numeric_leading_zeros =
-                        Self::parse_boolean_option(lower_key, value)?;
+                    self_opts.allow_numeric_leading_zeros = opts_map.get_bool(lower_key, false)?;
                 }
                 "primitivesasstring" => {
-                    self_opts.primitives_as_string = Self::parse_boolean_option(lower_key, value)?;
+                    self_opts.primitives_as_string = opts_map.get_bool(lower_key, false)?;
                 }
                 "infertimestamp" => {
-                    self_opts.infer_timestamp = Self::parse_boolean_option(lower_key, value)?;
+                    self_opts.infer_timestamp = opts_map.get_bool(lower_key, false)?;
                 }
+                // TODO: support the remaining Spark JSON options below
+                //
+                // These options change the inferred schema or the set of
+                // accepted inputs when enabled, so fail instead of silently
+                // producing a result that diverges from Spark. They all
+                // default to false in Spark, so an explicit false is a no-op
+                // and falls through to the ignored-options arm below.
                 "allowcomments"
                 | "allowbackslashescapinganycharacter"
                 | "allowunquotedcontrolchars"
                 | "dropfieldifallnull"
-                    if Self::parse_boolean_option(lower_key, value)? =>
+                    if opts_map.get_bool(lower_key, false)? =>
                 {
                     return Err(DataFusionError::NotImplemented(format!(
-                        "`{}` does not support the option `{lower_key}`",
+                        "`{}` does not support the option `{orig_key}`",
                         SchemaOfJson::SCHEMA_OF_JSON_NAME,
                     )));
                 }
-                _ => {}
+                _ => {
+                    // Unknown options are silently ignored, matching Spark:
+                    // `JSONOptions` only does `parameters.get(...)` lookups on
+                    // the keys it knows and never validates the rest.
+                }
             }
         }
-        self_opts.temporal = StructuredTemporalOptions::from_options_map(
-            &Arc::from("UTC"),
-            config,
-            &opts_map,
-            false,
-        )?;
+        let utc = PinnedTimeZone::new("UTC");
+        self_opts.temporal =
+            StructuredTemporalOptions::from_options_map(&utc, config, &opts_map, false)?;
         Ok(self_opts)
-    }
-
-    fn parse_boolean_option(key: &str, value: &str) -> Result<bool> {
-        match value.to_lowercase().as_str() {
-            "true" => Ok(true),
-            "false" => Ok(false),
-            _ => plan_err!(
-                "Invalid boolean value `{value}` for option `{key}` in `{}`",
-                SchemaOfJson::SCHEMA_OF_JSON_NAME
-            ),
-        }
     }
 }

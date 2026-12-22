@@ -14,6 +14,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::delimited::newline_delimited_stream;
 use object_store::{Error as ObjectStoreError, ObjectStoreExt};
+use sail_common_datafusion::session::time_zone::{effective_query_start, session_time_zone};
 use sail_common_datafusion::type_coercion::binary_type_coercion::type_union_coercion;
 
 use super::decoder::{CsvInputDecoder, decode_csv_input_stream};
@@ -176,7 +177,15 @@ impl ReadFormat for CsvReadFormat {
         options.has_header = Some(has_header);
         options.newlines_in_values = Some(newlines_in_values);
 
-        let source = CsvSource::new(input.schema).with_csv_options(options.clone());
+        let session_tz = session_time_zone(ctx.config_options()).map(Arc::<str>::from);
+        let query_start = Some(effective_query_start(
+            ctx.config_options(),
+            Some(ctx.execution_props()),
+        ));
+        let source = CsvSource::new(input.schema)
+            .with_csv_options(options.clone())
+            .with_session_timezone(session_tz)
+            .with_query_start(query_start);
 
         let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))
             .with_file_groups(input.file_groups)
@@ -193,10 +202,6 @@ impl ReadFormat for CsvReadFormat {
         Ok(config)
     }
     // SPDX-SnippetEnd
-
-    fn uses_text_session_timezone(&self) -> bool {
-        true
-    }
 
     fn path_glob_filter(&self) -> Option<&str> {
         self.options.path_glob_filter.as_deref()

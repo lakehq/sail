@@ -17,7 +17,6 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::Result;
-use sail_common_datafusion::data_type::ree_has_non_default_field_attrs;
 
 /// Views of strings at most this long hold them inline rather than in a data buffer.
 const MAX_INLINE_VIEW_LEN: u32 = 12;
@@ -35,9 +34,7 @@ pub(super) fn copy(array: &ArrayRef) -> Result<ArrayRef> {
 
 /// Copies the rows in each of `ranges`, in order, into one array.
 fn copy_ranges(array: &ArrayRef, ranges: &[(usize, usize)]) -> Result<ArrayRef> {
-    let copy = if contains_list_view(array.data_type())
-        && !has_untrimmable_ree_values(array.data_type())
-    {
+    let copy = if contains_list_view(array.data_type()) {
         // `MutableArrayData` copies the values of each list view on its own, so values
         // that several lists share would be copied once for each of them.
         let indices: UInt64Array = ranges
@@ -254,9 +251,6 @@ fn trim_views<T: ByteViewType + ?Sized>(
 /// Drops the dictionary values no key uses, and copies the rest if they hold more
 /// memory than they need.
 fn trim_dictionary(array: &ArrayRef, detach: bool) -> Result<ArrayRef> {
-    if has_untrimmable_ree_values(array.as_any_dictionary().values().data_type()) {
-        return Ok(Arc::clone(array));
-    }
     let collected = garbage_collect_any_dictionary(array.as_any_dictionary())?;
     let dictionary = collected.as_any_dictionary();
     let values = dictionary.values();
@@ -517,18 +511,6 @@ pub(super) fn contains_list_view(data_type: &DataType) -> bool {
 /// Returns whether a type has dictionaries, which can hold values no key uses.
 pub(super) fn contains_dictionary(data_type: &DataType) -> bool {
     contains(data_type, &|t| matches!(t, DataType::Dictionary(_, _)))
-}
-
-/// Returns whether a type contains a `RunEndEncoded` layer whose non-default field attributes
-/// or non-nullable `values` field would be altered by Arrow's `take` kernel.
-fn has_untrimmable_ree_values(data_type: &DataType) -> bool {
-    contains(data_type, &|dt| {
-        matches!(
-            dt,
-            DataType::RunEndEncoded(_, values)
-                if !values.is_nullable() || ree_has_non_default_field_attrs(dt)
-        )
-    })
 }
 
 /// Returns the types of an array's children, in the order of its child data.

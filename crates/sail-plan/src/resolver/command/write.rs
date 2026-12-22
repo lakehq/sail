@@ -45,6 +45,9 @@ use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceCreateTableColumn, apply_lake_source_metadata_to_table_status,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::metadata::{
+    cast_expr_to_field, field_with_type_metadata, fields_have_same_logical_type,
+};
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::schema::nullable_query_field;
@@ -2725,7 +2728,6 @@ impl PlanResolver<'_> {
         field: &datafusion::arrow::datatypes::Field,
         schema: &DFSchema,
     ) -> PlanResult<Expr> {
-        let data_type = field.data_type();
         let expr = if sail_common_datafusion::uuid::contains_uuid(field) {
             datafusion_expr::ScalarUDF::from(sail_common_datafusion::uuid::UuidCast::new(
                 Arc::new(field.clone()),
@@ -2735,7 +2737,16 @@ impl PlanResolver<'_> {
         } else {
             expr
         };
-        Ok(expr.cast_to(data_type, schema)?)
+        let (_, source_field) = expr.to_field(schema)?;
+        if self.config.store_assignment_policy != StoreAssignmentPolicy::Legacy {
+            super::merge::validate_temporal_store_assignment_narrowing(
+                source_field.as_ref(),
+                field,
+                field.name(),
+                self.config.case_sensitive,
+            )?;
+        }
+        Ok(cast_expr_to_field(expr, source_field.as_ref(), field))
     }
 
     fn delta_write_widening(
@@ -2879,19 +2890,20 @@ impl PlanResolver<'_> {
             let mut value = expr.clone();
             let mut current_type = field.data_type().clone();
             let mut col_changed = false;
-            if &assigned != field.data_type() {
-                let assigned_field = if is_variant_storage_field(&target_field)
-                    && is_variant_storage_field(field.as_ref())
-                {
-                    field.as_ref().clone().with_data_type(assigned)
-                } else if is_variant_storage_field(&target_field) {
-                    target_field
-                        .clone()
-                        .with_name(field.name())
-                        .with_data_type(assigned)
-                } else {
-                    Field::new(field.name(), assigned, field.is_nullable())
-                };
+            let assigned_field = if is_variant_storage_field(&target_field)
+                && is_variant_storage_field(field.as_ref())
+            {
+                field.as_ref().clone().with_data_type(assigned)
+            } else if is_variant_storage_field(&target_field) {
+                target_field
+                    .clone()
+                    .with_name(field.name())
+                    .with_data_type(assigned)
+            } else {
+                field_with_type_metadata(field.name(), &target_field, field.is_nullable())
+                    .with_data_type(assigned)
+            };
+            if !fields_have_same_logical_type(field.as_ref(), &assigned_field) {
                 // Legacy casts can introduce nulls even for non-null input children.
                 let assigned_field = if self.config.store_assignment_policy
                     == StoreAssignmentPolicy::Legacy
@@ -3143,7 +3155,9 @@ impl PlanResolver<'_> {
             let Ok((index, column)) = matches.one() else {
                 return false;
             };
-            if !supplied.insert(index) || field.data_type() != column.field().data_type() {
+            if !supplied.insert(index)
+                || !fields_have_same_logical_type(field.as_ref(), &column.field())
+            {
                 return false;
             }
         }

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion::arrow::array::{
@@ -141,30 +141,30 @@ fn merge_inner_ree_type_metadata(outer: &mut Field, data_type: &DataType) {
     }
 }
 
+fn utc_tz() -> Arc<str> {
+    static UTC: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(UTC.get_or_init(|| Arc::from("UTC")))
+}
+
 /// Options controlling outbound PySpark Arrow IPC / PyArrow wire normalization.
-#[derive(Clone, Debug)]
+///
+/// All outbound `TIMESTAMP_LTZ` values use canonical `"UTC"` timezone labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PySparkWireOptions {
-    pub tz: Arc<str>,
     pub utf8_and_binary_to_large: bool,
     pub large_to_utf8_and_binary: bool,
 }
 
 impl PySparkWireOptions {
-    pub fn connect(tz: Arc<str>) -> Self {
+    pub const fn connect_utc() -> Self {
         Self {
-            tz,
             utf8_and_binary_to_large: false,
             large_to_utf8_and_binary: false,
         }
     }
 
-    pub fn connect_utc() -> Self {
-        Self::connect(Arc::from("UTC"))
-    }
-
-    pub fn python_udf(tz: Arc<str>, large_var_types: bool) -> Self {
+    pub const fn python_udf(large_var_types: bool) -> Self {
         Self {
-            tz,
             utf8_and_binary_to_large: large_var_types,
             large_to_utf8_and_binary: !large_var_types,
         }
@@ -197,7 +197,7 @@ pub fn data_type_matches_pyspark_wire(data_type: &DataType, options: &PySparkWir
         DataType::Binary | DataType::Utf8 if options.utf8_and_binary_to_large => false,
         DataType::LargeBinary | DataType::LargeUtf8 if options.large_to_utf8_and_binary => false,
         DataType::Time64(TimeUnit::Nanosecond) => true,
-        DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) => tz.as_ref() == options.tz.as_ref(),
+        DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) => tz.as_ref() == "UTC",
         DataType::Timestamp(TimeUnit::Microsecond, None) => true,
         DataType::Timestamp(_, _) => false,
         DataType::Duration(TimeUnit::Microsecond) => true,
@@ -263,7 +263,7 @@ pub fn pyspark_wire_data_type(data_type: &DataType, options: &PySparkWireOptions
             DataType::Time64(TimeUnit::Nanosecond)
         }
         DataType::Timestamp(_, Some(_)) => {
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(&options.tz)))
+            DataType::Timestamp(TimeUnit::Microsecond, Some(utc_tz()))
         }
         DataType::Timestamp(_, None) => DataType::Timestamp(TimeUnit::Microsecond, None),
         DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime) => {
@@ -616,7 +616,7 @@ mod tests {
             )?);
             for array in [array.clone(), array.slice(1, 3), array.slice(4, 0)] {
                 let input_data = array.to_data();
-                let wire_opts = PySparkWireOptions::python_udf(Arc::from("UTC"), false);
+                let wire_opts = PySparkWireOptions::python_udf(false);
                 let converted = pyspark_wire_array(&array, &wire_opts)?;
                 converted.to_data().validate_full()?;
                 assert_eq!(

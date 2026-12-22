@@ -40,16 +40,69 @@ pub struct FunctionContextInput<'a> {
 
 impl FunctionContextInput<'_> {
     pub(crate) fn evaluate_constant(&self, expr: expr::Expr) -> PlanResult<ScalarValue> {
-        PlanResolver::new(self.session_context, Arc::clone(self.plan_config))
-            .evaluate_constant_expr(expr, self.schema)
+        if let expr::Expr::Literal(scalar, _) = expr {
+            return Ok(scalar);
+        }
+        let options = Arc::new(crate::build_query_config_options(
+            self.session_context,
+            self.plan_config,
+        )?);
+        Ok(PlanResolver::evaluate_constant_expr_with_options(
+            &options,
+            self.schema,
+            expr,
+        )?)
     }
 
     pub(crate) fn fold_literal_arg(&self, arg: &mut expr::Expr) {
         if !matches!(arg, expr::Expr::Literal(..))
+            && !arg.any_column_refs()
+            && !arg.is_volatile()
             && let Ok(scalar) = self.evaluate_constant(arg.clone())
         {
             *arg = expr::Expr::Literal(scalar, None);
         }
+    }
+}
+
+/// Returns `true` if `expr` contains any raw `Expr::Cast` node whose Spark-semantic
+/// nullability is not yet known before `TypeCoercion` lowers Class B casts to `SparkCast`.
+pub(crate) fn expr_contains_cast(expr: &expr::Expr) -> datafusion_common::Result<bool> {
+    expr.exists(|e| Ok(matches!(e, expr::Expr::Cast(_))))
+}
+
+/// Unpacks outer/nested `Dictionary` and `RunEndEncoded` wrappers from `data_type` before
+/// invoking pre-`TypeCoercion` coercion helpers (`comparison_coercion`, `case_result_type`,
+/// `try_type_union_resolution`), keeping `TypeCoercion` as the single owner of encoded coercion.
+pub(crate) fn normalize_pre_coercion_type(data_type: &DataType) -> DataType {
+    sail_common_datafusion::data_type::normalize_coercion_encoding(data_type, false)
+}
+
+/// Returns `true` if `data_type` is or recursively contains a temporal or interval type.
+pub(crate) fn contains_temporal_or_interval_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Duration(_)
+        | DataType::Interval(_) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _)
+        | DataType::RunEndEncoded(_, f) => contains_temporal_or_interval_type(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| contains_temporal_or_interval_type(f.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| contains_temporal_or_interval_type(f.data_type())),
+        DataType::Dictionary(_, v) => contains_temporal_or_interval_type(v),
+        _ => false,
     }
 }
 

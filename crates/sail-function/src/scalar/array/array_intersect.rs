@@ -19,9 +19,7 @@ use datafusion_common::{DataFusionError, HashSet, Result, exec_err, internal_err
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common_datafusion::array::transform::equals_datatype_aligned;
-use sail_common_datafusion::metadata::{coerced_type_field, overlay_type_metadata};
-use sail_common_datafusion::type_coercion::binary_type_coercion::tightest_common_type;
+use sail_common_datafusion::metadata::coerced_type_field;
 
 use crate::scalar::utils::make_scalar_function;
 
@@ -131,45 +129,14 @@ impl ScalarUDFImpl for ArrayIntersect {
             .collect::<Result<Vec<_>>>()?;
 
         match arg_types.as_slice() {
-            [
-                DataType::List(f1) | DataType::LargeList(f1),
-                DataType::List(f2) | DataType::LargeList(f2),
-            ] => {
-                let is_large = matches!(arg_types.first(), Some(DataType::LargeList(_)))
-                    || matches!(arg_types.get(1), Some(DataType::LargeList(_)));
-                let (c1, c2) = if f1.data_type().is_null()
-                    || f2.data_type().is_null()
-                    || equals_datatype_aligned(f1.data_type(), f2.data_type())
-                {
-                    (Arc::clone(f1), Arc::clone(f2))
-                } else {
-                    let common =
-                        tightest_common_type(f1.data_type(), f2.data_type()).ok_or_else(|| {
-                            DataFusionError::Execution(format!(
-                                "Spark `array_intersect` does not support element types '{:?}' and '{:?}'",
-                                f1.data_type(),
-                                f2.data_type()
-                            ))
-                        })?;
-                    let typed = coerced_type_field(
-                        &Field::new(f1.name(), common, f1.is_nullable()),
-                        &[f1.as_ref(), f2.as_ref()],
-                    )?;
-                    let c1 = overlay_type_metadata(f1.as_ref(), &typed);
-                    let c2 = overlay_type_metadata(
-                        f2.as_ref(),
-                        &typed
-                            .with_name(f2.name().clone())
-                            .with_nullable(f2.is_nullable()),
-                    );
-                    (Arc::new(c1), Arc::new(c2))
-                };
-                if is_large {
-                    Ok(vec![DataType::LargeList(c1), DataType::LargeList(c2)])
-                } else {
-                    Ok(vec![DataType::List(c1), DataType::List(c2)])
-                }
-            }
+            [DataType::List(field), DataType::LargeList(_)] => Ok(vec![
+                DataType::LargeList(field.clone()),
+                arg_types[1].clone(),
+            ]),
+            [DataType::LargeList(_), DataType::List(field)] => Ok(vec![
+                arg_types[0].clone(),
+                DataType::LargeList(field.clone()),
+            ]),
             _ => Ok(arg_types),
         }
     }
@@ -178,14 +145,8 @@ impl ScalarUDFImpl for ArrayIntersect {
 fn intersect_element_field(field1: &FieldRef, field2: &FieldRef) -> Result<Field> {
     let (name, data_type) = if field1.data_type().is_null() {
         (field2.name(), field2.data_type().clone())
-    } else if field2.data_type().is_null()
-        || equals_datatype_aligned(field1.data_type(), field2.data_type())
-    {
-        (field1.name(), field1.data_type().clone())
     } else {
-        let common = tightest_common_type(field1.data_type(), field2.data_type())
-            .unwrap_or_else(|| field1.data_type().clone());
-        (field1.name(), common)
+        (field1.name(), field1.data_type().clone())
     };
     let contains_null = field1.is_nullable() && field2.is_nullable();
     let target = Field::new(name, data_type, contains_null);
@@ -250,7 +211,7 @@ fn generic_set_lists<OffsetSize: OffsetSizeTrait>(
         return null_element_intersection::<OffsetSize>(l, r, field);
     }
 
-    if !equals_datatype_aligned(&l.value_type(), &r.value_type()) {
+    if !l.value_type().equals_datatype(&r.value_type()) {
         return internal_err!("array_intersect is not implemented for '{l:?}' and '{r:?}'");
     }
 

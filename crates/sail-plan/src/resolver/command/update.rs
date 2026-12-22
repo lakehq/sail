@@ -205,15 +205,18 @@ impl PlanResolver<'_> {
                     lit(ScalarValue::try_from(target_field.data_type())?)
                 };
             }
-            let write_type = value.get_type(&input_schema)?;
-            self.validate_store_assignment_type(&write_type, target_field.data_type(), &column)?;
+            let (_, write_field) = value.to_field(&input_schema)?;
+            self.validate_store_assignment_type(
+                write_field.as_ref(),
+                target_field.as_ref(),
+                &column,
+            )?;
             value = align_row_level_value(
                 value,
-                &write_type,
-                target_field.data_type(),
+                write_field.as_ref(),
+                target_field.as_ref(),
                 self.config.case_sensitive,
                 StructFieldAlignment::Exact,
-                &self.config.session_timezone,
             )?;
             resolved_assignments.push(UpdateAssignment { column, value });
         }
@@ -251,7 +254,7 @@ impl PlanResolver<'_> {
         registry
             .get_lake_source(&target_format)?
             .plan_row_level_operation(
-                &self.ctx.state(),
+                self.session_state()?.as_ref(),
                 RowLevelOperation::Update(Box::new(UpdateInfo {
                     target_plan: Arc::new(target_plan),
                     target,

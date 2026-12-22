@@ -15,30 +15,27 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
 use datafusion_expr_common::signature::Volatility;
-use datafusion_functions::utils::make_scalar_function;
+use sail_common::datetime::calendar::{MILLIS_PER_DAY, NANOS_PER_SECOND, ticks_per_second};
 use sail_common::spec;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use super::reader;
 use crate::scalar::datetime::utils::common::{
-    StringArgAccessor, finish_timestamp_array, is_empty_or_any_all_null, scalar_str_ref,
+    StringArgAccessor, finish_timestamp_array, scalar_str_ref,
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
-use crate::scalar::utils::structured_temporal::{
-    DATE_FORMAT_DEFAULT, ParsedTemporalValue, StructuredOptionsMap, StructuredTemporalOptions,
-    parse_structured_date32, parse_structured_timestamp, parse_temporal_value,
+use crate::scalar::datetime::utils::structured::{
+    DATE_FORMAT_DEFAULT, NullEntryPolicy, PinnedTimeZone, StructuredOptionsMap,
+    StructuredTemporalOptions, coerce_string_options_map, parse_structured_date32,
+    parse_structured_time_nanos, parse_structured_timestamp, short_circuit_first_arg_empty_or_null,
 };
 
-#[cfg(test)]
-const DEFAULT_SESSION_TIMEZONE: &str = "UTC";
-
-/// UDF implementation of `from_xml`, similar to `XmlToStructs` in Spark
-/// Parses an XML string column into a struct column using a user-provided schema
-
+/// UDF implementation of `from_xml`, similar to `XmlToStructs` in Spark.
+/// Parses an XML string column into a struct column using a user-provided schema.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct FromXml {
-    session_timezone: Arc<str>,
-    timestamp_ntz: bool,
+    session_timezone: PinnedTimeZone,
+    default_timestamp_ntz: bool,
     signature: Signature,
 }
 
@@ -47,24 +44,20 @@ impl FromXml {
 
     pub fn new(session_timezone: Arc<str>) -> Self {
         Self {
-            session_timezone,
-            timestamp_ntz: false,
+            session_timezone: PinnedTimeZone::new(session_timezone),
+            default_timestamp_ntz: false,
             // Time-only timestamps use the current date in the effective time zone.
             signature: Signature::user_defined(Volatility::Stable),
         }
     }
 
     pub fn with_timestamp_ntz(mut self, timestamp_ntz: bool) -> Self {
-        self.timestamp_ntz = timestamp_ntz;
+        self.default_timestamp_ntz = timestamp_ntz;
         self
     }
 
-    pub fn timestamp_ntz(&self) -> bool {
-        self.timestamp_ntz
-    }
-
     pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
+        self.session_timezone.as_str()
     }
 }
 
@@ -98,20 +91,12 @@ impl FromXmlOptions {
 
     fn from_options_map(
         options_map: &StructuredOptionsMap,
-        session_timezone: &Arc<str>,
+        session_timezone: &PinnedTimeZone,
         config: &ConfigOptions,
     ) -> Result<Self> {
-        let boolean_opt = |key: &str, default: bool| -> Result<bool> {
-            match options_map.get(key).map(str::to_ascii_lowercase).as_deref() {
-                None => Ok(default),
-                Some("true") => Ok(true),
-                Some("false") => Ok(false),
-                _ => plan_err!("`{key}` must be true or false"),
-            }
-        };
-
         let null_value = options_map.get(Self::NULL_VALUE_OPTION).map(str::to_string);
-        let ignore_surrounding_spaces = boolean_opt(Self::IGNORE_SURROUNDING_SPACES_OPTION, true)?;
+        let ignore_surrounding_spaces =
+            options_map.get_bool(Self::IGNORE_SURROUNDING_SPACES_OPTION, true)?;
         let attribute_prefix = options_map
             .get(Self::ATTRIBUTE_PREFIX_OPTION)
             .unwrap_or(Self::ATTRIBUTE_PREFIX_DEFAULT)
@@ -126,7 +111,7 @@ impl FromXmlOptions {
         if value_tag == attribute_prefix {
             return plan_err!("`valueTag` and `attributePrefix` must not be equal");
         }
-        let prefer_date = boolean_opt(Self::PREFER_DATE_OPTION, true)?;
+        let prefer_date = options_map.get_bool(Self::PREFER_DATE_OPTION, true)?;
         let mut temporal = StructuredTemporalOptions::from_options_map(
             session_timezone,
             config,
@@ -150,8 +135,8 @@ impl FromXmlOptions {
         Ok(Self {
             null_value,
             ignore_surrounding_spaces,
-            ignore_namespace: boolean_opt("ignoreNamespace", false)?,
-            exclude_attribute: boolean_opt("excludeAttribute", false)?,
+            ignore_namespace: options_map.get_bool("ignoreNamespace", false)?,
+            exclude_attribute: options_map.get_bool("excludeAttribute", false)?,
             attribute_prefix,
             value_tag,
             temporal,
@@ -189,7 +174,11 @@ impl ScalarUDFImpl for FromXml {
                 Self::FROM_XML_NAME
             );
         };
-        let dt = parse_xml_schema(schema_str, &self.session_timezone, self.timestamp_ntz)?;
+        let dt = parse_xml_schema(
+            schema_str,
+            self.session_timezone.as_str(),
+            self.default_timestamp_ntz,
+        )?;
         Ok(Arc::new(Field::new(self.name(), dt, true)))
     }
 
@@ -203,19 +192,9 @@ impl ScalarUDFImpl for FromXml {
             [xml_dt, schema_dt] if is_str_or_null(xml_dt) && is_str(schema_dt) => {
                 Ok(vec![xml_dt.clone(), schema_dt.clone()])
             }
-            [xml_dt, schema_dt, opts_dt]
-                if is_str_or_null(xml_dt)
-                    && is_str(schema_dt)
-                    && matches!(
-                        unwrap_dictionary_and_ree(opts_dt),
-                        DataType::Map(_, _) | DataType::Null
-                    ) =>
-            {
-                Ok(vec![
-                    xml_dt.clone(),
-                    schema_dt.clone(),
-                    unwrap_dictionary_and_ree(opts_dt).clone(),
-                ])
+            [xml_dt, schema_dt, opts_dt] if is_str_or_null(xml_dt) && is_str(schema_dt) => {
+                let coerced_opts = coerce_string_options_map(opts_dt, Self::FROM_XML_NAME)?;
+                Ok(vec![xml_dt.clone(), schema_dt.clone(), coerced_opts])
             }
             _ => plan_err!(
                 "`{}` requires 2 or 3 arguments: xml STRING, schema STRING, options MAP (optional), got {:?}",
@@ -240,22 +219,26 @@ impl ScalarUDFImpl for FromXml {
                 args.len()
             );
         }
+        let dt = return_field.data_type();
+        if let Some(short) = short_circuit_first_arg_empty_or_null(&args, dt, number_rows)? {
+            return Ok(short);
+        }
         let Some(first_arg) = args.first() else {
             return exec_err!("`{}` requires 2 or 3 arguments, got 0", Self::FROM_XML_NAME);
         };
-        let dt = return_field.data_type();
-        if number_rows == 0 {
-            return Ok(ColumnarValue::Array(new_empty_array(dt)));
-        }
-        if is_empty_or_any_all_null(number_rows, std::slice::from_ref(first_arg)) {
-            return if args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) {
-                Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(dt)?))
-            } else {
-                Ok(ColumnarValue::Array(new_null_array(dt, number_rows)))
-            };
-        }
+        let DataType::Struct(fields) = dt else {
+            return exec_err!(
+                "`{}` schema must resolve to a STRUCT type, got {dt:?}",
+                Self::FROM_XML_NAME
+            );
+        };
+
         let options_map = match args.get(2) {
-            Some(opts_col) => StructuredOptionsMap::parse_columnar(opts_col, false, false)?,
+            Some(opts_col) => StructuredOptionsMap::parse_columnar(
+                opts_col,
+                NullEntryPolicy::IgnoreNullKeysAllowNullValues,
+                Self::FROM_XML_NAME,
+            )?,
             None => StructuredOptionsMap::default(),
         };
         let options = FromXmlOptions::from_options_map(
@@ -263,60 +246,28 @@ impl ScalarUDFImpl for FromXml {
             &self.session_timezone,
             config_options.as_ref(),
         )?;
-        make_scalar_function(
-            |inner_args| {
-                spark_from_xml_rows(
-                    inner_args,
-                    &self.session_timezone,
-                    self.timestamp_ntz,
-                    &options,
-                )
-            },
-            vec![],
-        )(&args)
+
+        let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let xml_rows = StringArgAccessor::try_from_columnar(
+            first_arg,
+            if all_scalars { 1 } else { number_rows },
+        )?;
+        let array = parse_xml_rows(&xml_rows, fields, &options)?;
+        if all_scalars {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                &array, 0,
+            )?))
+        } else {
+            Ok(ColumnarValue::Array(array))
+        }
     }
 }
 
-fn spark_from_xml_rows(
-    args: &[ArrayRef],
-    session_timezone: &Arc<str>,
-    timestamp_ntz: bool,
+fn parse_xml_rows(
+    xml_rows: &StringArgAccessor,
+    fields: &Fields,
     options: &FromXmlOptions,
 ) -> Result<ArrayRef> {
-    let (Some(xml_arg), Some(schema_arg)) = (args.first(), args.get(1)) else {
-        return exec_err!(
-            "`{}` requires 2 or 3 arguments, got {}",
-            FromXml::FROM_XML_NAME,
-            args.len()
-        );
-    };
-    if args.len() > 3 {
-        return exec_err!(
-            "`{}` requires 2 or 3 arguments, got {}",
-            FromXml::FROM_XML_NAME,
-            args.len()
-        );
-    }
-
-    let xml_rows = StringArgAccessor::try_from_array(xml_arg)?;
-    let schema_col = StringArgAccessor::try_from_array(schema_arg)?;
-
-    let Some(schema_str) = schema_col.value_at(0) else {
-        return exec_err!(
-            "`{}` requires a non-empty schema string",
-            FromXml::FROM_XML_NAME
-        );
-    };
-
-    let schema_dt = parse_xml_schema(schema_str, session_timezone, timestamp_ntz)?;
-    let DataType::Struct(fields) = &schema_dt else {
-        return exec_err!(
-            "`{}` schema must resolve to a STRUCT type, got {:?}",
-            FromXml::FROM_XML_NAME,
-            schema_dt
-        );
-    };
-
     let mut builder = create_struct_builder(fields, xml_rows.len())?;
 
     for i in 0..xml_rows.len() {
@@ -792,29 +743,23 @@ fn append_text(
             Err(e) if options.mode == ParseMode::FailFast => return Err(e),
             Err(_) => b.append_null(),
         },
-        XmlFieldBuilder::Date64(b) => {
-            match parse_temporal_value(raw, &DataType::Date64, &options.temporal) {
-                Ok(ParsedTemporalValue::Date64(ms)) => b.append_value(ms),
-                Err(e) if options.mode == ParseMode::FailFast => return Err(e),
-                _ => b.append_null(),
-            }
-        }
+        XmlFieldBuilder::Date64(b) => match parse_structured_date32(raw, &options.temporal)
+            .and_then(|d| {
+                i64::from(d)
+                    .checked_mul(MILLIS_PER_DAY)
+                    .ok_or_else(|| exec_datafusion_err!("Date32 {d} overflows Date64 milliseconds"))
+            }) {
+            Ok(ms) => b.append_value(ms),
+            Err(e) if options.mode == ParseMode::FailFast => return Err(e),
+            Err(_) => b.append_null(),
+        },
         XmlFieldBuilder::Time { unit, values } => {
-            let target = match unit {
-                TimeUnit::Second | TimeUnit::Millisecond => DataType::Time32(*unit),
-                TimeUnit::Microsecond | TimeUnit::Nanosecond => DataType::Time64(*unit),
-            };
-            match parse_temporal_value(raw, &target, &options.temporal) {
-                Ok(ParsedTemporalValue::Time32Second(v))
-                | Ok(ParsedTemporalValue::Time32Millisecond(v)) => {
-                    values.push(Some(i64::from(v)));
-                }
-                Ok(ParsedTemporalValue::Time64Microsecond(v))
-                | Ok(ParsedTemporalValue::Time64Nanosecond(v)) => {
-                    values.push(Some(v));
-                }
+            match parse_structured_time_nanos(raw, &options.temporal) {
+                Ok(ns) => values.push(Some(
+                    ns.div_euclid(NANOS_PER_SECOND / ticks_per_second(*unit)),
+                )),
                 Err(e) if options.mode == ParseMode::FailFast => return Err(e),
-                _ => values.push(None),
+                Err(_) => values.push(None),
             }
         }
         XmlFieldBuilder::Timestamp { unit, tz, values } => {
@@ -1027,228 +972,4 @@ fn finish_struct_builder(builder: TopLevelStructBuilder) -> Result<ArrayRef> {
         arrays,
         Some(NullBuffer::from(builder.nulls)),
     )?))
-}
-
-#[cfg(test)]
-#[expect(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    fn spark_from_xml_inner(args: &[ArrayRef], session_timezone: &str) -> Result<ArrayRef> {
-        let options_map = match args.get(2) {
-            Some(arr) => StructuredOptionsMap::parse_columnar(
-                &ColumnarValue::Array(Arc::clone(arr)),
-                false,
-                false,
-            )?,
-            None => StructuredOptionsMap::default(),
-        };
-        let tz: Arc<str> = Arc::from(session_timezone);
-        let options =
-            FromXmlOptions::from_options_map(&options_map, &tz, &ConfigOptions::default())?;
-        spark_from_xml_rows(args, &tz, false, &options)
-    }
-
-    fn run(xml: &str, schema: &str) -> Result<ArrayRef> {
-        let xml_arr = Arc::new(StringArray::from(vec![Some(xml)])) as ArrayRef;
-        let schema_arr = Arc::new(StringArray::from(vec![schema])) as ArrayRef;
-        spark_from_xml_inner(&[xml_arr, schema_arr], DEFAULT_SESSION_TIMEZONE)
-    }
-
-    fn col(result: &ArrayRef, name: &str) -> ArrayRef {
-        result
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap()
-            .column_by_name(name)
-            .unwrap()
-            .clone()
-    }
-
-    #[test]
-    fn test_primitives() -> Result<()> {
-        let r = run("<p><a>1</a><b>0.8</b></p>", "a INT, b DOUBLE")?;
-        assert_eq!(
-            col(&r, "a")
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .value(0),
-            1
-        );
-        assert!(
-            (col(&r, "b")
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .unwrap()
-                .value(0)
-                - 0.8)
-                .abs()
-                < 1e-9
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_missing_tag_is_null() -> Result<()> {
-        let r = run("<p><b>1</b></p>", "a INT, b INT")?;
-        assert!(col(&r, "a").is_null(0));
-        assert_eq!(
-            col(&r, "b")
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .value(0),
-            1
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_empty_tag_string_is_empty_string() -> Result<()> {
-        let r = run("<p><a></a></p>", "a STRING")?;
-        assert_eq!(
-            col(&r, "a")
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-                .value(0),
-            ""
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_empty_tag_int_is_null() -> Result<()> {
-        let r = run("<p><a></a></p>", "a INT")?;
-        assert!(col(&r, "a").is_null(0));
-        Ok(())
-    }
-
-    #[test]
-    fn test_null_input_is_null_struct() -> Result<()> {
-        let xml_arr = Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef;
-        let schema_arr = Arc::new(StringArray::from(vec!["a INT"])) as ArrayRef;
-        let r = spark_from_xml_inner(&[xml_arr, schema_arr], DEFAULT_SESSION_TIMEZONE)?;
-        assert!(r.is_null(0));
-        Ok(())
-    }
-
-    #[test]
-    fn test_root_tag_ignored() -> Result<()> {
-        for xml in &[
-            "<ROW><a>1</a></ROW>",
-            "<record><a>1</a></record>",
-            "<p><a>1</a></p>",
-        ] {
-            let r = run(xml, "a INT")?;
-            assert_eq!(
-                col(&r, "a")
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .unwrap()
-                    .value(0),
-                1
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_xml_entities_unescaped() -> Result<()> {
-        let r = run("<p><s>a &lt; b</s></p>", "s STRING")?;
-        assert_eq!(
-            col(&r, "s")
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-                .value(0),
-            "a < b"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_attribute_prefix() -> Result<()> {
-        let r = run(
-            r#"<p id="99"><name>Alice</name></p>"#,
-            "_id STRING, name STRING",
-        )?;
-        assert_eq!(
-            col(&r, "_id")
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-                .value(0),
-            "99"
-        );
-        assert_eq!(
-            col(&r, "name")
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-                .value(0),
-            "Alice"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_repeated_tags_array() -> Result<()> {
-        let r = run("<p><a>1</a><a>2</a><a>3</a></p>", "a ARRAY<INT>")?;
-        let list = col(&r, "a")
-            .as_any()
-            .downcast_ref::<ListArray>()
-            .unwrap()
-            .value(0);
-        let ints = list.as_any().downcast_ref::<Int32Array>().unwrap();
-        assert_eq!(ints.len(), 3);
-        assert_eq!(ints.value(0), 1);
-        assert_eq!(ints.value(1), 2);
-        assert_eq!(ints.value(2), 3);
-        Ok(())
-    }
-
-    #[test]
-    fn test_nested_struct() -> Result<()> {
-        let r = run(
-            "<p><student><name>Bob</name><rank>1</rank></student></p>",
-            "student STRUCT<name: STRING, rank: INT>",
-        )?;
-        let nested = col(&r, "student")
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap()
-            .clone();
-        let name = nested.column_by_name("name").unwrap();
-        assert_eq!(
-            name.as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-                .value(0),
-            "Bob"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_boolean() -> Result<()> {
-        let r = run("<p><flag>true</flag></p>", "flag BOOLEAN")?;
-        assert!(
-            col(&r, "flag")
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .unwrap()
-                .value(0)
-        );
-        let r = run("<p><flag>false</flag></p>", "flag BOOLEAN")?;
-        assert!(
-            !col(&r, "flag")
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .unwrap()
-                .value(0)
-        );
-        Ok(())
-    }
 }

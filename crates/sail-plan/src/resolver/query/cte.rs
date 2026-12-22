@@ -377,8 +377,10 @@ impl PlanResolver<'_> {
         // the ordinary planning path used when there are no shared references.
         Box::pin(async move {
             let plan = inline_deterministic_references(plan)?;
+            let session_state = Arc::clone(self.session_state()?);
             if !contains_reference(&plan)? {
-                return Ok(self.ctx.execute_logical_plan(plan).await?.collect().await?);
+                let physical = session_state.create_physical_plan(&plan).await?;
+                return Ok(collect(physical, session_state.task_ctx()).await?);
             }
             // The plan refers to copies of the definitions, so that planning it leaves the
             // definitions as they are for the query.
@@ -391,7 +393,6 @@ impl PlanResolver<'_> {
                 },
                 &mut |_| {},
             )?;
-            let session_state = self.ctx.state();
             let (_, plan) = plan_with_shared_ctes(&session_state, plan).await?;
             Ok(collect(plan, session_state.task_ctx()).await?)
         })

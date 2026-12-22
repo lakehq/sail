@@ -6,13 +6,13 @@ use arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use datafusion_common::{DFSchema, Result, ScalarValue};
-use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, Volatility};
+use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator};
 use sail_common::spec;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
-use sail_python_udf::udf::expr_contains_python_udf;
 
 use crate::error::PlanResult;
+use crate::function::common::expr_contains_cast;
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::tree::PlanRewriter;
@@ -36,7 +36,7 @@ impl PlanResolver<'_> {
         let (input, predicate) = self.rewrite_partition_expressions(input, predicate, state)?;
         let predicate = predicate.one()?;
         let predicate = if contains_in_subquery(&predicate)? {
-            let options = Arc::new(self.effective_config_options()?);
+            let options = self.query_config_options()?;
             simplify_in_predicate(predicate, input.schema(), &options)?
         } else {
             predicate
@@ -57,35 +57,20 @@ fn fold_constant(
     if let Expr::Literal(value, _) = expr {
         return Ok(Some(value.clone()));
     }
-    // Spark also folds null checks when the input schema proves the result.
+    // Spark also folds null checks when the input schema proves the result,
+    // except when the child contains a raw `Expr::Cast` whose Spark-semantic
+    // nullability is only established once `TypeCoercion` lowers Class B casts
+    // to `SparkCast`.
     if let Expr::IsNotNull(child) | Expr::IsNull(child) = expr
         && !child.nullable(schema)?
+        && !expr_contains_cast(child)?
     {
         return Ok(Some(ScalarValue::Boolean(Some(matches!(
             expr,
             Expr::IsNotNull(_)
         )))));
     }
-    // Only evaluate constants that are independent of the input and execution start time.
-    if expr.exists(|node| {
-        Ok(match node {
-            Expr::ScalarFunction(f) => f.func.signature().volatility != Volatility::Immutable,
-            Expr::HigherOrderFunction(f) => f.func.signature().volatility != Volatility::Immutable,
-            Expr::Column(_)
-            | Expr::OuterReferenceColumn(..)
-            | Expr::ScalarVariable(..)
-            | Expr::InSubquery(_)
-            | Expr::ScalarSubquery(_)
-            | Expr::Exists(_)
-            | Expr::SetComparison(_)
-            | Expr::Placeholder(_) => true,
-            _ => false,
-        })
-    })? || expr_contains_python_udf(expr)?
-    {
-        return Ok(None);
-    }
-    Ok(PlanResolver::evaluate_constant_expr_with_options(options, schema, expr.clone()).ok())
+    PlanResolver::try_fold_constant_expr(expr, schema, options, false)
 }
 
 /// Spark simplifies Boolean identities before lowering predicate subqueries.

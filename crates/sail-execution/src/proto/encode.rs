@@ -22,7 +22,7 @@ use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::array::array_zip_with::ArrayZipWith;
 use sail_function::scalar::array::sequence::SequenceLazy;
 use sail_function::scalar::conditional::coalesce_lazy::CoalesceLazy;
-use sail_function::scalar::datetime::convert_tz::{ConvertTzLazy, ConvertTzMode};
+use sail_function::scalar::datetime::convert_tz::ConvertTzLazy;
 use sail_function::scalar::map::map_filter::MapFilter;
 use sail_function::scalar::map::map_zip_with::MapZipWith;
 use sail_function::scalar::map::transform_keys::TransformKeys;
@@ -203,17 +203,8 @@ pub(super) fn try_encode_higher_order_udf(
             .unwrap_or_default();
         HigherOrderUdfKind::CoalesceLazy(r#gen::CoalesceLazyUdf { return_metadata })
     } else if let Some(convert_tz) = udf_inner.downcast_ref::<ConvertTzLazy>() {
-        let inner = convert_tz.inner();
-        let mode = match inner.mode() {
-            ConvertTzMode::Function => r#gen::ConvertTzMode::Function,
-            ConvertTzMode::Cast => r#gen::ConvertTzMode::Cast,
-            ConvertTzMode::TryCast => r#gen::ConvertTzMode::TryCast,
-        } as i32;
-        HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzUdf {
-            mode,
-            output_ltz: inner.output_ltz(),
-            fixed_source_tz: inner.fixed_source_tz().map(str::to_owned),
-            fixed_target_tz: inner.fixed_target_tz().map(str::to_owned),
+        HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzLazyUdf {
+            output_ltz: convert_tz.inner().output_ltz(),
         })
     } else if let Some(regexp_instr) = udf_inner.downcast_ref::<RegexpInstr>() {
         HigherOrderUdfKind::RegexpInstr(r#gen::SparkRegexpInstrUdf {

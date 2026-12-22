@@ -5,11 +5,9 @@ use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
-use sail_common_datafusion::data_type::{unwrap_dictionary_and_ree, widen_ree_values_nullable};
-use sail_common_datafusion::metadata::type_metadata;
-use sail_common_datafusion::type_coercion::binary_type_coercion::sanitize_coerced_type;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::metadata::{cast_with_type_metadata, type_metadata};
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_function::scalar::conditional::SparkNullIf;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 
@@ -104,37 +102,23 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let (left, right) = arguments.two()?;
+    if left.is_volatile() {
+        return Ok(expr_fn::nullif(left, right));
+    }
     let schema = function_context.schema;
     let (_, left_field) = left.to_field(schema)?;
     let left_type = left_field.data_type().clone();
-    // The CASE lowering below evaluates the first argument twice, so a volatile first argument
-    // delegates to `SparkNullIf` (which preserves the first argument's type across all inputs
-    // while comparing arguments in their common type, handling structs, nested containers, and
-    // encoded inputs, and delegating identical already-sanitized inputs to DataFusion's
-    // `NullIfFunc`). Types requiring sanitization (stacked encodings, unpackable dictionaries,
-    // non-default `RunEndEncoded` attributes, or non-nullable `RunEndEncoded` `values` at any
-    // depth) also delegate to `SparkNullIf` so `ScalarValue::try_from` / `CastExpr` cannot drop
-    // attributes or leave unsanitized nested encodings. Struct comparison alignment (swapped,
-    // disjoint, and duplicate field names) is applied uniformly to both paths by
-    // `coerce_comparison_predicate`.
-    if left.is_volatile() {
-        return Ok(ScalarUDF::from(SparkNullIf::new()).call(vec![left, right]));
-    }
     let right_type = right.get_type(schema)?;
-    if right_type == left_type
-        || right_type.is_null()
-        || sanitize_coerced_type(&left_type) != left_type
-        || widen_ree_values_nullable(&left_type) != left_type
-    {
-        return Ok(ScalarUDF::from(SparkNullIf::new()).call(vec![left, right]));
+    if right_type == left_type || right_type.is_null() {
+        return Ok(expr_fn::nullif(left, right));
     }
     let left_type_meta = type_metadata(&FieldMetadata::from(left_field.metadata().clone()));
     let null_metadata = (!left_type_meta.is_empty()).then_some(left_type_meta);
-    Ok(when(
-        left.clone().eq(right),
-        expr::Expr::Literal(ScalarValue::try_from(&left_type)?, null_metadata),
-    )
-    .otherwise(left)?)
+    let null_expr = match ScalarValue::try_from(&left_type) {
+        Ok(null_scalar) => expr::Expr::Literal(null_scalar, null_metadata),
+        Err(_) => cast_with_type_metadata(lit(ScalarValue::Null), left_field.as_ref()),
+    };
+    Ok(when(left.clone().eq(right), null_expr).otherwise(left)?)
 }
 
 /// Spark defines `nvl` (and its alias `ifnull`) as `coalesce` with two arguments.
@@ -186,7 +170,11 @@ fn is_string_type(data_type: &DataType) -> bool {
 fn is_temporal_type(data_type: &DataType) -> bool {
     matches!(
         unwrap_dictionary_and_ree(data_type),
-        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+        DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Timestamp(_, _)
     )
 }
 

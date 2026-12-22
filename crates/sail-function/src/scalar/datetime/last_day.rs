@@ -14,10 +14,9 @@ use datafusion_expr_common::interval_arithmetic::Interval;
 use sail_common::datetime::calendar::{
     MILLIS_PER_DAY, civil_from_days, date32_from_civil, days_in_month,
 };
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
-use crate::scalar::datetime::utils::common::unpack_array_if_encoded;
+use crate::scalar::datetime::utils::common::{unpack_array_if_encoded, wrap_columnar_output};
 
 /// Spark-compatible `last_day` expression backed by wide proleptic Gregorian `calendar.rs` (`±5.88M` years).
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -62,9 +61,7 @@ impl ScalarUDFImpl for LastDay {
                 args.arg_fields.len(),
             ));
         };
-        let nullable = arg.is_nullable()
-            || arg.data_type().is_null()
-            || unpacked_values_nullable(arg.data_type());
+        let nullable = arg.is_nullable() || arg.data_type().is_null();
         Ok(Arc::new(Field::new(
             self.name(),
             DataType::Date32,
@@ -117,14 +114,7 @@ impl ScalarUDFImpl for LastDay {
             }
             other => return Err(unsupported_data_type_exec_err("last_day", "DATE", other)),
         };
-        if is_scalar {
-            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-                result.as_ref(),
-                0,
-            )?))
-        } else {
-            Ok(ColumnarValue::Array(result))
-        }
+        wrap_columnar_output(result, is_scalar)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
@@ -135,7 +125,7 @@ impl ScalarUDFImpl for LastDay {
                 arg_types.len(),
             ));
         };
-        match unwrap_dictionary_and_ree(dt) {
+        match dt {
             DataType::Date32 | DataType::Date64 => Ok(vec![dt.clone()]),
             DataType::Null | DataType::Timestamp(_, _) => Ok(vec![DataType::Date32]),
             t if t.is_string() => Ok(vec![DataType::Date32]),

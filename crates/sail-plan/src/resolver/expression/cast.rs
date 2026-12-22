@@ -1,33 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::ops::{Div, Mul};
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit, UnionFields};
-use datafusion_common::{DFSchemaRef, ScalarValue};
+use arrow::datatypes::{DataType, Field, Fields, IntervalUnit, UnionFields};
+use datafusion_common::DFSchemaRef;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
-use sail_common::datetime::calendar::time_unit_to_multiplier;
 use sail_common::spec;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::metadata::{
-    SAIL_TIME_PRECISION_METADATA_KEY, field_spark_interval_metadata_raw, field_time_precision,
-    field_with_time_precision,
+    cast_with_type_metadata, field_has_type_metadata, field_spark_interval_metadata_raw,
+    field_with_type_metadata,
 };
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
-use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
-use sail_function::scalar::datetime::date::Date;
-use sail_function::scalar::datetime::interval::YearMonthIntervalMonths;
-use sail_function::scalar::datetime::lower_cast::{
-    day_time_end_field_multiplier, lower_legacy_boolean_temporal_cast,
-};
-use sail_function::scalar::datetime::timestamp::{NumericTimestampMode, Timestamp};
-use sail_function::scalar::datetime::timestamp_cast::ContainerTemporalCast;
-use sail_function::scalar::datetime::timestamp_numeric::{TimeToNumeric, TimestampToNumeric};
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::scalar::variant::variant_get::VariantGet;
@@ -214,90 +203,6 @@ fn validate_explicit_cast_types(
     Ok(())
 }
 
-/// Returns `true` for SQL-only temporal leaf casts intentionally skipped by
-/// `lower_cast::rewrite_session_timestamp_node` (so internal raw physical tick casts stay intact).
-fn leaf_requires_sql_only_temporal_cast(src: &DataType, tgt: &DataType) -> bool {
-    if src == tgt || matches!(src, DataType::Null) {
-        return false;
-    }
-    match (src, tgt) {
-        (s, DataType::Timestamp(_, Some(_))) if s.is_numeric() => true,
-        (DataType::Timestamp(_, Some(_)), t) if t.is_numeric() => true,
-        (DataType::Time32(_) | DataType::Time64(_), DataType::Timestamp(_, _)) => true,
-        (DataType::Time32(_) | DataType::Time64(_), t) if t.is_integer() || t.is_decimal() => true,
-        (s, DataType::Duration(_)) if s.is_numeric() => true,
-        (DataType::Duration(_), t) if t.is_numeric() => true,
-        (s, DataType::Interval(IntervalUnit::YearMonth)) if s.is_integer() => true,
-        (DataType::Interval(IntervalUnit::YearMonth), t) if t.is_integer() => true,
-        _ => false,
-    }
-}
-
-fn container_requires_sql_only_temporal_cast(src: &DataType, tgt: &DataType) -> bool {
-    if src == tgt || matches!(src, DataType::Null) {
-        return false;
-    }
-    if let DataType::Dictionary(_, inner_src) = src {
-        return container_requires_sql_only_temporal_cast(inner_src, tgt);
-    }
-    if let DataType::RunEndEncoded(_, inner_src) = src {
-        return container_requires_sql_only_temporal_cast(inner_src.data_type(), tgt);
-    }
-    if let DataType::Dictionary(_, inner_tgt) = tgt {
-        return container_requires_sql_only_temporal_cast(src, inner_tgt);
-    }
-    if let DataType::RunEndEncoded(_, inner_tgt) = tgt {
-        return container_requires_sql_only_temporal_cast(src, inner_tgt.data_type());
-    }
-    if !is_structural_container(src) && !is_structural_container(tgt) {
-        return leaf_requires_sql_only_temporal_cast(src, tgt);
-    }
-    match (src, tgt) {
-        (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => sf
-            .iter()
-            .zip(tf.iter())
-            .any(|(s, t)| container_requires_sql_only_temporal_cast(s.data_type(), t.data_type())),
-        (
-            DataType::List(s)
-            | DataType::LargeList(s)
-            | DataType::FixedSizeList(s, _)
-            | DataType::ListView(s)
-            | DataType::LargeListView(s),
-            DataType::List(t)
-            | DataType::LargeList(t)
-            | DataType::FixedSizeList(t, _)
-            | DataType::ListView(t)
-            | DataType::LargeListView(t),
-        ) => container_requires_sql_only_temporal_cast(s.data_type(), t.data_type()),
-        (DataType::Map(se, _), DataType::Map(te, _)) => {
-            container_requires_sql_only_temporal_cast(se.data_type(), te.data_type())
-        }
-        (DataType::Union(sf, sm), DataType::Union(tf, tm)) if sm == tm && sf.len() == tf.len() => {
-            sf.iter().zip(tf.iter()).any(|((_, s), (_, t))| {
-                container_requires_sql_only_temporal_cast(s.data_type(), t.data_type())
-            })
-        }
-        _ => false,
-    }
-}
-
-fn wrap_encoded_target(
-    out_expr: expr::Expr,
-    raw_to: &DataType,
-    cast_to_type: &DataType,
-    is_try: bool,
-) -> expr::Expr {
-    if raw_to != cast_to_type {
-        if is_try {
-            try_cast(out_expr, cast_to_type.clone())
-        } else {
-            cast(out_expr, cast_to_type.clone())
-        }
-    } else {
-        out_expr
-    }
-}
-
 impl PlanResolver<'_> {
     pub(super) async fn resolve_expression_cast(
         &self,
@@ -469,12 +374,20 @@ impl PlanResolver<'_> {
     pub(crate) fn resolve_resolved_cast(
         &self,
         expr: expr::Expr,
-        target_field: Field,
-        day_time_interval_field: Option<spec::IntervalFieldType>,
+        mut target_field: Field,
+        _day_time_interval_field: Option<spec::IntervalFieldType>,
         spark_interval_metadata: Option<spec::SparkIntervalMetadata>,
         is_try: bool,
         schema: &DFSchemaRef,
     ) -> PlanResult<expr::Expr> {
+        if let Some(metadata) = spark_interval_metadata {
+            let mut field_metadata = target_field.metadata().clone();
+            field_metadata.insert(
+                spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                metadata.to_json()?,
+            );
+            target_field = target_field.with_metadata(field_metadata);
+        }
         let cast_to_type = target_field.data_type().clone();
         let expr_field = expr.to_field(schema)?.1;
         let expr_type = expr_field.data_type().clone();
@@ -486,21 +399,30 @@ impl PlanResolver<'_> {
 
         let raw_from = unwrap_dictionary_and_ree(&expr_type).clone();
         let raw_to = unwrap_dictionary_and_ree(&cast_to_type).clone();
-        // Plain `Date|Time|Timestamp -> String` defers to `lower_cast`; intervals need their
-        // SQL qualifier metadata argument and structural containers need Spark's `ToUtf8`.
-        let override_string_cast = matches!(
-            &raw_from,
-            DataType::Duration(_)
-                | DataType::Interval(_)
-                | DataType::List(_)
-                | DataType::LargeList(_)
-                | DataType::FixedSizeList(_, _)
-                | DataType::ListView(_)
-                | DataType::LargeListView(_)
-                | DataType::Struct(_)
-                | DataType::Map(_, _)
-                | DataType::Union(_, _)
-        );
+
+        // Preserve SQL interval qualifier metadata that intermediate arithmetic (`BinaryExpr`)
+        // dropped from `expr_field`, so downstream `SparkCast` sees the exact interval qualifier
+        // when formatting to string or extracting numeric units.
+        let expr = if !expr_is_variant
+            && matches!(
+                &raw_from,
+                DataType::Duration(_) | DataType::Interval(IntervalUnit::YearMonth)
+            )
+            && (raw_to.is_string() || raw_to.is_numeric())
+            && field_spark_interval_metadata_raw(expr_field.as_ref()).is_none()
+            && let Some(meta) = spark_interval_metadata_for_expression(&expr, schema)?
+        {
+            let mut metadata = expr_field.metadata().clone();
+            metadata.insert(
+                spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                meta.to_json()?,
+            );
+            let annotated = Field::new("cast", expr_type.clone(), expr_field.is_nullable())
+                .with_metadata(metadata);
+            cast_with_type_metadata(expr, &annotated)
+        } else {
+            expr
+        };
 
         let expr = match (&raw_from, &raw_to, is_try) {
             (_, _, is_try) if expr_is_variant => {
@@ -514,234 +436,17 @@ impl PlanResolver<'_> {
                 ))
                 .call(vec![expr, lit("$"), lit(data_type_string)])
             }
-            (_, DataType::Utf8, _) if override_string_cast => wrap_encoded_target(
-                ScalarUDF::new_from_impl(
-                    ToUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
-                )
-                .call(spark_string_cast_arguments(expr, schema)?),
-                &raw_to,
-                &cast_to_type,
-                is_try,
-            ),
-            (_, DataType::LargeUtf8, _) if override_string_cast => wrap_encoded_target(
-                ScalarUDF::new_from_impl(
-                    ToLargeUtf8::new()
-                        .with_timezone(Some(Arc::clone(&self.config.session_timezone))),
-                )
-                .call(spark_string_cast_arguments(expr, schema)?),
-                &raw_to,
-                &cast_to_type,
-                is_try,
-            ),
-            (_, DataType::Utf8View, _) if override_string_cast => wrap_encoded_target(
-                ScalarUDF::new_from_impl(
-                    ToUtf8View::new()
-                        .with_timezone(Some(Arc::clone(&self.config.session_timezone))),
-                )
-                .call(spark_string_cast_arguments(expr, schema)?),
-                &raw_to,
-                &cast_to_type,
-                is_try,
-            ),
-            (_, _, is_try)
-                if (is_structural_container(&raw_from) || is_structural_container(&raw_to))
-                    && !raw_to.is_string()
-                    && container_requires_sql_only_temporal_cast(&expr_type, &cast_to_type) =>
-            {
-                // Explicit SQL CAST matches struct fields positionally per Spark semantics,
-                // whereas `ContainerTemporalCast` matches exact reordered name sets by name
-                // for coercion (`ARRAY`/`MAP`/`VALUES`/`array_intersect`). Apply the ordinary
-                // positional rename first whenever struct field names differ.
-                let expr = if needs_struct_field_rename(&expr_type, &cast_to_type) {
-                    let renamed_type = build_rename_target_type(&expr_type, &cast_to_type);
-                    if renamed_type != expr_type {
-                        ScalarUDF::new_from_impl(StructRename::new(renamed_type)).call(vec![expr])
-                    } else {
-                        expr
-                    }
-                } else {
-                    expr
-                };
-                ScalarUDF::from(ContainerTemporalCast::new(
-                    Arc::new(target_field),
-                    Some(Arc::clone(&self.config.session_timezone)),
-                    self.config.ansi_mode,
-                    is_try,
-                ))
-                .call(vec![expr])
-            }
-            (DataType::Boolean, DataType::Timestamp(_, Some(_)), false)
-            | (DataType::Timestamp(_, Some(_)), DataType::Boolean, false)
-            | (DataType::Date32 | DataType::Date64, DataType::Boolean, false)
-                if !self.config.ansi_mode =>
-            {
-                lower_legacy_boolean_temporal_cast(expr, &expr_type, &cast_to_type)?
-                    .ok_or_else(|| cast_mismatch_err(&raw_from, &raw_to))?
-            }
-            (from, DataType::Timestamp(to_unit, Some(_)), is_try) if from.is_numeric() => {
-                let numeric_mode = if is_try {
-                    NumericTimestampMode::TryCast
-                } else if self.config.ansi_mode {
-                    NumericTimestampMode::Ansi
-                } else {
-                    NumericTimestampMode::Legacy
-                };
-                let converted = ScalarUDF::from(
-                    Timestamp::try_new(
-                        Some(Arc::clone(&self.config.session_timezone)),
-                        self.config.ansi_mode,
-                        is_try,
-                    )?
-                    .with_is_ltz(true)
-                    .with_target_unit(*to_unit)
-                    .with_numeric_mode(numeric_mode)
-                    .with_null_on_overflow(is_try),
-                )
-                .call(vec![expr]);
-                wrap_encoded_target(converted, &raw_to, &cast_to_type, is_try)
-            }
-            (DataType::Timestamp(_, Some(_)), to, is_try) if to.is_numeric() => {
-                let converted = ScalarUDF::from(TimestampToNumeric::new(
-                    to.clone(),
-                    self.config.ansi_mode,
-                    is_try,
-                ))
-                .call(vec![expr]);
-                wrap_encoded_target(converted, &raw_to, &cast_to_type, is_try)
-            }
-            (
-                DataType::Time32(_) | DataType::Time64(_),
-                DataType::Timestamp(to_unit, tz),
-                is_try,
-            ) => {
-                let converted = ScalarUDF::from(
-                    Timestamp::try_new(
-                        Some(Arc::clone(&self.config.session_timezone)),
-                        self.config.ansi_mode,
-                        is_try,
-                    )?
-                    .with_is_ltz(tz.is_some())
-                    .with_target_unit(*to_unit),
-                )
-                .call(vec![expr]);
-                wrap_encoded_target(converted, &raw_to, &cast_to_type, is_try)
-            }
-            (DataType::Time32(_) | DataType::Time64(_), to, is_try)
-                if to.is_integer() || to.is_decimal() =>
-            {
-                let converted = ScalarUDF::from(TimeToNumeric::new(
-                    to.clone(),
-                    self.config.ansi_mode,
-                    is_try,
-                ))
-                .call(vec![expr]);
-                wrap_encoded_target(converted, &raw_to, &cast_to_type, is_try)
-            }
-            (from, DataType::Date32, is_try) if from.is_string() => {
-                let converted = ScalarUDF::from(Date::from_parts(
-                    is_try,
-                    Some(Arc::clone(&self.config.session_timezone)),
-                    self.config.ansi_mode,
-                    false,
-                    is_try,
-                ))
-                .call(vec![expr]);
-                wrap_encoded_target(converted, &raw_to, &cast_to_type, is_try)
-            }
             (from, DataType::Int32, false) if from.is_string() && !self.config.ansi_mode => {
                 let str_expr = if raw_from != expr_type {
                     cast(expr, DataType::Utf8)
                 } else {
                     expr
                 };
-                wrap_encoded_target(
-                    ScalarUDF::new_from_impl(CastStringToInt32::new()).call(vec![str_expr]),
-                    &raw_to,
-                    &cast_to_type,
-                    false,
-                )
-            }
-            (from, DataType::Duration(time_unit), is_try) if from.is_numeric() => {
-                let multiplier = match day_time_interval_field {
-                    Some(field) => day_time_field_to_microseconds(field),
-                    None => time_unit_to_multiplier(time_unit),
-                };
-                let scaled = expr.mul(lit(multiplier));
-                if is_try {
-                    try_cast(scaled, cast_to_type.clone())
+                let out = ScalarUDF::new_from_impl(CastStringToInt32::new()).call(vec![str_expr]);
+                if raw_to != cast_to_type {
+                    cast(out, cast_to_type.clone())
                 } else {
-                    cast(scaled, cast_to_type.clone())
-                }
-            }
-            (DataType::Duration(time_unit), to, is_try) if to.is_numeric() => {
-                let mut duration_field = expr_field.as_ref().clone();
-                if field_spark_interval_metadata_raw(&duration_field).is_none()
-                    && let Some(meta) = spark_interval_metadata_for_expression(&expr, schema)?
-                {
-                    let mut metadata = duration_field.metadata().clone();
-                    metadata.insert(
-                        spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
-                        meta.to_json()?,
-                    );
-                    duration_field = duration_field.with_metadata(metadata);
-                }
-                let base = time_unit_to_multiplier(time_unit);
-                let mul = day_time_end_field_multiplier(&duration_field);
-                let unpacked = if raw_from == expr_type {
-                    expr
-                } else {
-                    cast(expr, raw_from.clone())
-                };
-                let raw_ticks = cast(unpacked, DataType::Int64);
-                let value = if to.is_integer() {
-                    if mul == 1 {
-                        raw_ticks
-                    } else {
-                        raw_ticks.div(lit(mul))
-                    }
-                } else if to.is_decimal() {
-                    if mul > base {
-                        raw_ticks.div(lit(mul))
-                    } else {
-                        match time_unit {
-                            TimeUnit::Second => raw_ticks,
-                            TimeUnit::Millisecond => cast(raw_ticks, DataType::Decimal128(20, 0))
-                                .mul(lit(ScalarValue::Decimal128(Some(1), 4, 3))),
-                            TimeUnit::Microsecond => cast(raw_ticks, DataType::Decimal128(20, 0))
-                                .mul(lit(ScalarValue::Decimal128(Some(1), 7, 6))),
-                            TimeUnit::Nanosecond => cast(raw_ticks, DataType::Decimal128(20, 0))
-                                .mul(lit(ScalarValue::Decimal128(Some(1), 10, 9))),
-                        }
-                    }
-                } else {
-                    cast(raw_ticks, DataType::Float64).div(lit(mul as f64))
-                };
-                if is_try {
-                    try_cast(value, cast_to_type.clone())
-                } else {
-                    cast(value, cast_to_type.clone())
-                }
-            }
-            (DataType::Interval(IntervalUnit::YearMonth), to, is_try) if to.is_integer() => {
-                let interval_metadata = field_spark_interval_metadata_raw(expr_field.as_ref())
-                    .map(spec::SparkIntervalMetadata::from_json)
-                    .transpose()?;
-                let months = ScalarUDF::from(YearMonthIntervalMonths::new()).call(vec![expr]);
-                let value = if matches!(
-                    interval_metadata,
-                    Some(spec::SparkIntervalMetadata::YearMonth {
-                        end_field: spec::YearMonthIntervalField::Year,
-                        ..
-                    })
-                ) {
-                    months / lit(12_i32)
-                } else {
-                    months
-                };
-                if is_try {
-                    try_cast(value, cast_to_type.clone())
-                } else {
-                    cast(value, cast_to_type.clone())
+                    out
                 }
             }
             (_, _, is_try)
@@ -775,42 +480,15 @@ impl PlanResolver<'_> {
                 DataType::Decimal128(..) | DataType::Decimal256(..),
                 _,
             ) if !self.config.ansi_mode => try_cast(expr, cast_to_type.clone()),
-            (_, DataType::Time32(_) | DataType::Time64(_), is_try) => {
-                let mut explicit_field = Field::new(
-                    "cast",
-                    cast_to_type.clone(),
-                    is_try || expr_field.is_nullable(),
-                );
-                if let Some(precision) = field_time_precision(&target_field) {
-                    explicit_field = field_with_time_precision(explicit_field, precision);
-                }
-                let explicit_field = Arc::new(explicit_field);
-                if is_try {
-                    expr::Expr::TryCast(expr::TryCast::new_from_field(
-                        Box::new(expr),
-                        explicit_field,
-                    ))
-                } else {
-                    expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), explicit_field))
-                }
-            }
             (_, _, is_try)
-                if expr_field
-                    .metadata()
-                    .contains_key(SAIL_TIME_PRECISION_METADATA_KEY) =>
+                if field_has_type_metadata(expr_field.as_ref())
+                    || field_has_type_metadata(&target_field) =>
             {
-                let mut metadata = expr_field.metadata().clone();
-                metadata.remove(SAIL_TIME_PRECISION_METADATA_KEY);
-                metadata.remove(arrow_schema::extension::EXTENSION_TYPE_NAME_KEY);
-                metadata.remove(arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY);
-                let explicit_field = Arc::new(
-                    Field::new(
-                        "cast",
-                        cast_to_type.clone(),
-                        is_try || expr_field.is_nullable(),
-                    )
-                    .with_metadata(metadata),
-                );
+                let explicit_field = Arc::new(field_with_type_metadata(
+                    "cast",
+                    &target_field,
+                    is_try || expr_field.is_nullable(),
+                ));
                 if is_try {
                     expr::Expr::TryCast(expr::TryCast::new_from_field(
                         Box::new(expr),
@@ -824,27 +502,7 @@ impl PlanResolver<'_> {
             (_, _, false) => cast(expr, cast_to_type.clone()),
         };
 
-        Ok(match spark_interval_metadata {
-            Some(metadata) => {
-                let metadata = metadata.to_json()?;
-                // Nested expressions consume the Expr without its NamedExpr metadata.
-                // Keep the target qualifier on the cast field as well as the projection.
-                let field = expr.to_field(schema)?.1;
-                let mut field_metadata = field.metadata().clone();
-                field_metadata.insert(spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), metadata);
-                let field = Arc::new(field.as_ref().clone().with_metadata(field_metadata));
-                match expr {
-                    expr::Expr::Cast(cast) => {
-                        expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field))
-                    }
-                    expr::Expr::TryCast(cast) => {
-                        expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
-                    }
-                    expr => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), field)),
-                }
-            }
-            None => expr,
-        })
+        Ok(expr)
     }
 }
 
@@ -955,19 +613,6 @@ fn decimal_cast_can_overflow(from: &DataType, precision: u8, scale: i8) -> bool 
         DataType::Int64 | DataType::UInt64 => scale < 0 || integer_digits < 20,
         _ => true,
     }
-}
-
-fn spark_string_cast_arguments(
-    expr: expr::Expr,
-    schema: &DFSchemaRef,
-) -> PlanResult<Vec<expr::Expr>> {
-    let interval = spark_interval_metadata_for_expression(&expr, schema)?;
-    let mut arguments = vec![expr];
-    if let Some(interval) = interval {
-        // Physical expression serialization does not preserve intermediate field metadata.
-        arguments.push(lit(interval.to_json()?));
-    }
-    Ok(arguments)
 }
 
 fn list_item_field(dt: &DataType) -> Option<&Arc<Field>> {
@@ -1120,29 +765,11 @@ pub(super) fn build_rename_target_type(from: &DataType, to: &DataType) -> DataTy
     }
 }
 
-fn day_time_field_to_microseconds(field: spec::IntervalFieldType) -> i64 {
-    match field {
-        spec::IntervalFieldType::Day => 86_400_000_000,
-        spec::IntervalFieldType::Hour => 3_600_000_000,
-        spec::IntervalFieldType::Minute => 60_000_000,
-        // Second, or Year/Month (shouldn't appear for DayTime intervals)
-        _ => 1_000_000,
-    }
-}
-
 fn is_cast_wrapper_udf(function: &expr::ScalarFunction) -> bool {
     let inner = function.func.inner();
     inner.is::<FloatToDecimal>()
         || inner.is::<CastStringToInt32>()
         || inner.is::<CastToVariant>()
-        || inner.is::<ToUtf8>()
-        || inner.is::<ToLargeUtf8>()
-        || inner.is::<ToUtf8View>()
-        || (inner.is::<Date>() && function.args.len() == 1)
-        || inner.is::<Timestamp>()
-        || inner.is::<TimestampToNumeric>()
-        || inner.is::<TimeToNumeric>()
-        || inner.is::<ContainerTemporalCast>()
         || inner.is::<StructRename>()
 }
 

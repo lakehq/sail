@@ -5,20 +5,31 @@ use std::fmt::{self, Write};
 use arrow::datatypes::TimeUnit;
 use datafusion_common::{Result, exec_datafusion_err, internal_err};
 use sail_common::datetime::calendar::{
-    WideCivilDateTime, day_of_year, days_from_civil_i128, iso_weekday_zero_monday,
+    MICROS_PER_MILLI, MICROS_PER_SECOND, NANOS_PER_MICRO, WideCivilDateTime, day_of_year,
+    days_from_civil_i128, iso_weekday_zero_monday, write_iso_offset,
 };
-use sail_common::datetime::format_iso::write_iso_offset;
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 
 use super::locale::LocaleData;
 use super::pattern::{
-    DateTimeField, DateTimeFieldSpec, DateTimeFormat, DateTimeItem, FractionField, FractionSpec,
+    DateTimeField, DateTimeFieldSpec, DateTimeFormat, DateTimeItem, FractionSpec, LocaleSpec,
     ZoneField, ZoneSpec, ZoneStyle,
 };
-use super::zone_names::format_zone_name;
+use super::zone_names::{ZoneRule, format_zone_name, resolve_zone_rule};
 
-/// Wide timezone display metadata preserving both the pre-parsed [`SparkTimeZone`] and `raw_id`
-/// so `'z'`, `'zzzz'`, and `'VV'` match OpenJDK 17 (`java.time.format.DateTimeFormatter`, `Locale.US`).
+#[inline]
+fn ticks_to_micros_i64(ticks: i64, unit: TimeUnit) -> Option<i64> {
+    match unit {
+        TimeUnit::Second => ticks.checked_mul(MICROS_PER_SECOND),
+        TimeUnit::Millisecond => ticks.checked_mul(MICROS_PER_MILLI),
+        TimeUnit::Microsecond => Some(ticks),
+        TimeUnit::Nanosecond => Some(ticks.div_euclid(NANOS_PER_MICRO)),
+    }
+}
+
+/// Wide timezone display metadata preserving the pre-parsed [`SparkTimeZone`], `raw_id`,
+/// pre-resolved CLDR [`ZoneRule`], and `UtcSpan.is_dst` so `'z'`, `'zzzz'`, and `'VV'` match
+/// OpenJDK 17 (`java.time.format.DateTimeFormatter`, `Locale.US`) without per-row lookups.
 #[derive(Debug, Clone, Copy)]
 pub struct WideTimeZoneDisplay<'a> {
     pub zone: SparkTimeZone,
@@ -26,16 +37,41 @@ pub struct WideTimeZoneDisplay<'a> {
     pub offset_secs: i32,
     pub utc_ticks: i64,
     pub unit: TimeUnit,
+    pub is_dst: bool,
+    pub zone_rule: Option<&'static ZoneRule>,
 }
 
 impl<'a> WideTimeZoneDisplay<'a> {
     #[inline]
-    pub const fn from_utc_ticks(
+    pub fn from_utc_ticks(
         zone: SparkTimeZone,
         raw_id: &'a str,
         utc_ticks: i64,
         unit: TimeUnit,
         offset_secs: i32,
+    ) -> Self {
+        let zone_rule = resolve_zone_rule(zone, raw_id);
+        let is_dst = zone_rule.is_some() && zone.is_daylight_savings_at_utc_ticks(utc_ticks, unit);
+        Self {
+            zone,
+            raw_id,
+            offset_secs,
+            utc_ticks,
+            unit,
+            is_dst,
+            zone_rule,
+        }
+    }
+
+    #[inline]
+    pub const fn from_parts(
+        zone: SparkTimeZone,
+        raw_id: &'a str,
+        utc_ticks: i64,
+        unit: TimeUnit,
+        offset_secs: i32,
+        is_dst: bool,
+        zone_rule: Option<&'static ZoneRule>,
     ) -> Self {
         Self {
             zone,
@@ -43,6 +79,8 @@ impl<'a> WideTimeZoneDisplay<'a> {
             offset_secs,
             utc_ticks,
             unit,
+            is_dst,
+            zone_rule,
         }
     }
 }
@@ -84,17 +122,42 @@ impl<'a> WideDateTimeFormatInput<'a> {
         raw_id: &'a str,
         cached_span: &mut Option<UtcSpan>,
     ) -> Result<Self> {
+        let zone_rule = resolve_zone_rule(zone, raw_id);
+        Self::from_utc_ticks_with_span_and_rule(ticks, unit, zone, raw_id, zone_rule, cached_span)
+    }
+
+    /// Batch-amortized variant reusing both `cached_span` and a pre-resolved [`ZoneRule`].
+    #[inline]
+    pub fn from_utc_ticks_with_span_and_rule(
+        ticks: i64,
+        unit: TimeUnit,
+        zone: SparkTimeZone,
+        raw_id: &'a str,
+        zone_rule: Option<&'static ZoneRule>,
+        cached_span: &mut Option<UtcSpan>,
+    ) -> Result<Self> {
         let (datetime, offset_secs) = zone
             .utc_to_local_civil_and_offset_with_span(ticks, unit, cached_span)
             .map_err(|e| exec_datafusion_err!("{e}"))?;
+        let is_dst = if zone.fixed_offset_secs().is_some() {
+            false
+        } else if let Some(span) = *cached_span
+            && ticks_to_micros_i64(ticks, unit).is_some_and(|us| span.contains(us))
+        {
+            span.is_dst
+        } else {
+            zone.is_daylight_savings_at_utc_ticks(ticks, unit)
+        };
         Ok(Self {
             datetime,
-            kind: FormatKind::Zoned(WideTimeZoneDisplay::from_utc_ticks(
+            kind: FormatKind::Zoned(WideTimeZoneDisplay::from_parts(
                 zone,
                 raw_id,
                 ticks,
                 unit,
                 offset_secs,
+                is_dst,
+                zone_rule,
             )),
         })
     }
@@ -168,7 +231,7 @@ impl DateTimeFormat {
         input: WideDateTimeFormatInput<'_>,
         output: &mut (impl Write + ?Sized),
     ) -> Result<()> {
-        format_items(&self.items, input, self.locale.data(), output)
+        format_items(&self.items, input, LocaleSpec::Default.data(), output)
     }
 
     /// Formats `input` into a newly allocated [`String`].
@@ -247,6 +310,29 @@ fn write_fmt(output: &mut (impl Write + ?Sized), args: fmt::Arguments<'_>) -> Re
 }
 
 #[inline]
+fn write_2digits(val: u32, output: &mut (impl Write + ?Sized)) -> Result<()> {
+    let buf = [b'0' + ((val / 10) % 10) as u8, b'0' + (val % 10) as u8];
+    let Ok(s) = std::str::from_utf8(&buf) else {
+        return internal_err!("2-digit ASCII buffer is valid UTF-8");
+    };
+    write_str(output, s)
+}
+
+#[inline]
+fn write_4digits(val: u32, output: &mut (impl Write + ?Sized)) -> Result<()> {
+    let buf = [
+        b'0' + ((val / 1_000) % 10) as u8,
+        b'0' + ((val / 100) % 10) as u8,
+        b'0' + ((val / 10) % 10) as u8,
+        b'0' + (val % 10) as u8,
+    ];
+    let Ok(s) = std::str::from_utf8(&buf) else {
+        return internal_err!("4-digit ASCII buffer is valid UTF-8");
+    };
+    write_str(output, s)
+}
+
+#[inline]
 fn format_year(
     abs: u64,
     is_negative: bool,
@@ -254,7 +340,10 @@ fn format_year(
     output: &mut (impl Write + ?Sized),
 ) -> Result<()> {
     if count == 2 {
-        return write_fmt(output, format_args!("{:02}", abs % 100));
+        return write_2digits((abs % 100) as u32, output);
+    }
+    if !is_negative && count == 4 && abs < 10_000 {
+        return write_4digits(abs as u32, output);
     }
     if is_negative {
         return write_fmt(output, format_args!("-{abs:0count$}"));
@@ -273,7 +362,8 @@ fn format_month(
 ) -> Result<()> {
     let idx = usize::from(month.saturating_sub(1));
     match count {
-        1 | 2 => write_fmt(output, format_args!("{month:0count$}")),
+        1 => push_unsigned_padded(u64::from(month), 1, output),
+        2 => write_2digits(u32::from(month), output),
         3 => write_str(output, locale.months_short.get(idx).copied().unwrap_or("")),
         _ => write_str(output, locale.months_full.get(idx).copied().unwrap_or("")),
     }
@@ -301,7 +391,7 @@ fn format_quarter(
 ) -> Result<()> {
     let idx = usize::from(quarter.saturating_sub(1));
     match count {
-        1 | 2 => write_fmt(output, format_args!("{quarter:0count$}")),
+        1 | 2 => push_unsigned_padded(u64::from(quarter), count, output),
         3 => write_str(
             output,
             locale.quarters_short.get(idx).copied().unwrap_or(""),
@@ -386,19 +476,23 @@ fn format_localized_offset(
     let minutes = (abs % 3_600) / 60;
     let secs = abs % 60;
     if count == 1 {
-        // Short localized offset ('O'): `GMT+8`, `GMT+5:30`, `GMT+5:30:45`.
         write_fmt(output, format_args!("{sign}{hours}"))?;
         if minutes != 0 || secs != 0 {
-            write_fmt(output, format_args!(":{minutes:02}"))?;
+            write_char(output, ':')?;
+            write_2digits(minutes, output)?;
         }
         if secs != 0 {
-            write_fmt(output, format_args!(":{secs:02}"))?;
+            write_char(output, ':')?;
+            write_2digits(secs, output)?;
         }
     } else {
-        // Full localized offset ('OOOO' / 'ZZZZ'): `GMT+08:00`, `GMT+05:30:45`.
-        write_fmt(output, format_args!("{sign}{hours:02}:{minutes:02}"))?;
+        write_char(output, sign)?;
+        write_2digits(hours, output)?;
+        write_char(output, ':')?;
+        write_2digits(minutes, output)?;
         if secs != 0 {
-            write_fmt(output, format_args!(":{secs:02}"))?;
+            write_char(output, ':')?;
+            write_2digits(secs, output)?;
         }
     }
     Ok(())
@@ -411,23 +505,31 @@ fn push_offset(
     include_seconds: bool,
     output: &mut (impl Write + ?Sized),
 ) -> Result<()> {
-    let sign = if seconds < 0 { '-' } else { '+' };
     let abs = seconds.unsigned_abs();
+    // OpenJDK 17 `OffsetIdPrinterParser`: when seconds are truncated to 0 (`!include_seconds && abs < 60`),
+    // the displayed offset is zero so the sign must be '+' (`+00`, `+0000`, `+00:00`), never '-'.
+    let effective_zero = if include_seconds { abs == 0 } else { abs < 60 };
+    let sign = if seconds < 0 && !effective_zero {
+        '-'
+    } else {
+        '+'
+    };
     let hours = abs / 3_600;
     let minutes = (abs % 3_600) / 60;
     let secs = abs % 60;
-    write_fmt(output, format_args!("{sign}{hours:02}"))?;
+    write_char(output, sign)?;
+    write_2digits(hours, output)?;
     if include_minutes {
         if colon {
             write_char(output, ':')?;
         }
-        write_fmt(output, format_args!("{minutes:02}"))?;
+        write_2digits(minutes, output)?;
     }
     if include_seconds {
         if colon {
             write_char(output, ':')?;
         }
-        write_fmt(output, format_args!("{secs:02}"))?;
+        write_2digits(secs, output)?;
     }
     Ok(())
 }
@@ -438,6 +540,12 @@ fn push_unsigned_padded(
     width: usize,
     output: &mut (impl Write + ?Sized),
 ) -> Result<()> {
+    if width == 2 && value < 100 {
+        return write_2digits(value as u32, output);
+    }
+    if width == 1 && value < 10 {
+        return write_char(output, (b'0' + value as u8) as char);
+    }
     write_fmt(output, format_args!("{value:0width$}"))
 }
 
@@ -519,7 +627,6 @@ fn format_field_spec(
         DateTimeField::SecondOfMinute => {
             push_unsigned_padded(u64::from(dt.second), spec.width, output)
         }
-        other => internal_err!("unsupported datetime format field: {other:?}"),
     }
 }
 
@@ -533,11 +640,7 @@ fn format_fraction_spec(
             "[INVALID_PARAMETER_VALUE.PATTERN] Unsupported fractional seconds field for DATE value"
         ));
     }
-    match spec.field {
-        FractionField::NanoOfSecond => {
-            format_fraction(input.datetime.nanosecond, spec.min_width, output)
-        }
-    }
+    format_fraction(input.datetime.nanosecond, spec.min_width, output)
 }
 
 fn format_zone_spec(
@@ -567,27 +670,27 @@ fn write_openjdk_zone_id(
     if tz.raw_id.starts_with("SystemV/") {
         return write_str(output, tz.raw_id);
     }
-    match tz.zone {
-        SparkTimeZone::Iana(iana) => write_str(output, iana.name()),
-        SparkTimeZone::SystemV(_) => write_str(output, tz.raw_id),
-        SparkTimeZone::FixedOffset(secs) => {
-            for prefix in ["UTC", "GMT", "UT"] {
-                if let Some(rest) = tz.raw_id.strip_prefix(prefix)
-                    && (rest.is_empty() || rest.starts_with(['+', '-']))
-                {
-                    write_str(output, prefix)?;
-                    return if secs == 0 {
-                        Ok(())
-                    } else {
-                        write_iso_offset(output, secs, false)
-                            .map_err(|e| exec_datafusion_err!("datetime format write failed: {e}"))
-                    };
-                }
-            }
-            write_iso_offset(output, secs, true)
-                .map_err(|e| exec_datafusion_err!("datetime format write failed: {e}"))
-        }
+    if let Some(name) = tz.zone.iana_name() {
+        return write_str(output, name);
     }
+    if let Some(secs) = tz.zone.fixed_offset_secs() {
+        for prefix in ["UTC", "GMT", "UT"] {
+            if let Some(rest) = tz.raw_id.strip_prefix(prefix)
+                && (rest.is_empty() || rest.starts_with(['+', '-']))
+            {
+                write_str(output, prefix)?;
+                return if secs == 0 {
+                    Ok(())
+                } else {
+                    write_iso_offset(output, secs, false)
+                        .map_err(|e| exec_datafusion_err!("datetime format write failed: {e}"))
+                };
+            }
+        }
+        return write_iso_offset(output, secs, true)
+            .map_err(|e| exec_datafusion_err!("datetime format write failed: {e}"));
+    }
+    write_str(output, tz.raw_id)
 }
 
 /// Emits OpenJDK 17 `'z'` (`ZoneStyle::Short`) and `'zzzz'` (`ZoneStyle::Full`) in `Locale.US`.
@@ -599,13 +702,14 @@ fn write_openjdk_zone_name(
     if let Some(text) = format_zone_name(
         tz.zone,
         tz.raw_id,
-        tz.offset_secs,
+        tz.zone_rule,
+        tz.is_dst,
         tz.utc_ticks,
         tz.unit,
         style,
     ) {
         write_str(output, &text)
-    } else if matches!(tz.zone, SparkTimeZone::Iana(_)) {
+    } else if tz.zone.iana_name().is_some() {
         format_localized_offset(tz.offset_secs, 4, output)
     } else {
         write_openjdk_zone_id(tz, output)

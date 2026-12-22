@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, ArrowPrimitiveType, AsArray};
+use datafusion::arrow::array::{Array, ArrayRef, ArrowPrimitiveType, AsArray, new_null_array};
 use datafusion::arrow::datatypes::{
     DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
     DurationSecondType, FieldRef, TimeUnit,
@@ -13,7 +13,6 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{
     field_spark_interval_metadata_raw, field_with_type_metadata,
 };
@@ -83,7 +82,7 @@ impl ScalarUDFImpl for NegateDuration {
                 arg_types.len(),
             ));
         };
-        match unwrap_dictionary_and_ree(arg) {
+        match arg {
             dt @ DataType::Duration(_) => Ok(vec![dt.clone()]),
             DataType::Null => Ok(vec![DataType::Duration(TimeUnit::Microsecond)]),
             other => Err(unsupported_data_type_exec_err(
@@ -96,9 +95,8 @@ impl ScalarUDFImpl for NegateDuration {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let [arg] = take_function_args(self.name(), args.arg_fields)?;
-        let raw_dt = unwrap_dictionary_and_ree(arg.data_type());
-        let nullable =
-            arg.is_nullable() || unpacked_values_nullable(arg.data_type()) || raw_dt.is_null();
+        let raw_dt = arg.data_type();
+        let nullable = arg.is_nullable() || raw_dt.is_null();
         let mut field = field_with_type_metadata(self.name(), arg.as_ref(), nullable);
         if !field
             .metadata()
@@ -110,13 +108,8 @@ impl ScalarUDFImpl for NegateDuration {
                 meta.to_string(),
             );
         }
-        let target_dt = if raw_dt.is_null() {
-            DataType::Duration(TimeUnit::Microsecond)
-        } else {
-            raw_dt.clone()
-        };
-        if field.data_type() != &target_dt {
-            field = field.with_data_type(target_dt);
+        if raw_dt.is_null() {
+            field = field.with_data_type(DataType::Duration(TimeUnit::Microsecond));
         }
         Ok(Arc::new(field))
     }
@@ -129,28 +122,42 @@ impl ScalarUDFImpl for NegateDuration {
             );
         };
         match arg {
-            ColumnarValue::Scalar(ScalarValue::DurationSecond(val)) => Ok(ColumnarValue::Scalar(
-                ScalarValue::DurationSecond((*val).map(checked_neg_duration).transpose()?),
-            )),
-            ColumnarValue::Scalar(ScalarValue::DurationMillisecond(val)) => {
-                Ok(ColumnarValue::Scalar(ScalarValue::DurationMillisecond(
-                    (*val).map(checked_neg_duration).transpose()?,
-                )))
+            ColumnarValue::Scalar(scalar) => {
+                let negated = match scalar {
+                    ScalarValue::DurationSecond(v) => {
+                        ScalarValue::DurationSecond(v.map(checked_neg_duration).transpose()?)
+                    }
+                    ScalarValue::DurationMillisecond(v) => {
+                        ScalarValue::DurationMillisecond(v.map(checked_neg_duration).transpose()?)
+                    }
+                    ScalarValue::DurationMicrosecond(v) => {
+                        ScalarValue::DurationMicrosecond(v.map(checked_neg_duration).transpose()?)
+                    }
+                    ScalarValue::DurationNanosecond(v) => {
+                        ScalarValue::DurationNanosecond(v.map(checked_neg_duration).transpose()?)
+                    }
+                    ScalarValue::Null => ScalarValue::DurationMicrosecond(None),
+                    other => {
+                        return exec_err!(
+                            "Unsupported scalar {other:?} for function negate_duration"
+                        );
+                    }
+                };
+                Ok(ColumnarValue::Scalar(negated))
             }
-            ColumnarValue::Scalar(ScalarValue::DurationMicrosecond(val)) => {
-                Ok(ColumnarValue::Scalar(ScalarValue::DurationMicrosecond(
-                    (*val).map(checked_neg_duration).transpose()?,
-                )))
-            }
-            ColumnarValue::Scalar(ScalarValue::DurationNanosecond(val)) => {
-                Ok(ColumnarValue::Scalar(ScalarValue::DurationNanosecond(
-                    (*val).map(checked_neg_duration).transpose()?,
-                )))
-            }
-            ColumnarValue::Scalar(ScalarValue::Null) => Ok(ColumnarValue::Scalar(
-                ScalarValue::DurationMicrosecond(None),
-            )),
             ColumnarValue::Array(array) => {
+                if *array.data_type() == DataType::Null {
+                    return Ok(ColumnarValue::Array(new_null_array(
+                        &DataType::Duration(TimeUnit::Microsecond),
+                        array.len(),
+                    )));
+                }
+                if !matches!(array.data_type(), DataType::Duration(_)) {
+                    return exec_err!(
+                        "Unsupported data type {:?} for function negate_duration",
+                        array.data_type()
+                    );
+                }
                 if array.null_count() == array.len() {
                     return Ok(ColumnarValue::Array(Arc::clone(array)));
                 }
@@ -175,7 +182,6 @@ impl ScalarUDFImpl for NegateDuration {
                 };
                 Ok(ColumnarValue::Array(result))
             }
-            other => exec_err!("Unsupported arg {other:?} for function negate_duration"),
         }
     }
 }

@@ -7,16 +7,16 @@ use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::logical_plan::Values;
-use datafusion_expr::{
-    Cast, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast,
-};
+use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast};
 use sail_common::spec;
-use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
+use sail_common_datafusion::metadata::{
+    cast_expr_to_field, coerce_nested_type, coerced_type_field, fields_have_same_logical_type,
+};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
-use sail_function::scalar::datetime::lower_cast::contains_temporal_or_interval_type;
 use sail_logical_optimizer::type_coercion::cast_nested_value;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::common::contains_temporal_or_interval_type;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::{NamedExpr, spark_interval_metadata_for_expression};
 use crate::resolver::state::PlanResolverState;
@@ -304,7 +304,7 @@ fn apply_values_column_coercion(
         let Some(cell) = row.get_mut(col_idx) else {
             continue;
         };
-        if src_field.data_type() == target_dt && src_field.metadata() == target_meta {
+        if fields_have_same_logical_type(src_field.as_ref(), unified_field) {
             continue;
         }
         let prev = std::mem::take(cell);
@@ -315,17 +315,7 @@ fn apply_values_column_coercion(
             Expr::Literal(sv, _) if src_field.data_type() == target_dt => {
                 Expr::Literal(sv, meta_opt.clone())
             }
-            other => {
-                if target_meta.is_empty() && src_field.metadata().is_empty() {
-                    cast(other, target_dt.clone())
-                } else {
-                    let cast_field = Arc::new(
-                        Field::new("cast", target_dt.clone(), src_field.is_nullable())
-                            .with_metadata(target_meta.clone()),
-                    );
-                    Expr::Cast(Cast::new_from_field(Box::new(other), cast_field))
-                }
-            }
+            other => cast_expr_to_field(other, src_field.as_ref(), unified_field),
         };
     }
 }

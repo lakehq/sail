@@ -3,9 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{
-    DataType, Field as ArrowField, Fields, Schema as ArrowSchema, SchemaRef,
-};
+use datafusion::arrow::datatypes::{Field as ArrowField, Schema as ArrowSchema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result, not_impl_err, plan_err};
 use datafusion::logical_expr::{LogicalPlan, TableSource};
@@ -932,256 +930,105 @@ fn describe_sort_order(order: &SortOrder, schema: &Schema) -> Result<String> {
         .map(|fields| fields.join(", "))
 }
 
-/// Relabels timezone-aware Arrow `Timestamp(_, Some(_))` columns (including nested fields)
-/// to canonical `"UTC"` while preserving their stored UTC epoch instants.
-fn relabel_timestamps_as_utc(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-    use datafusion::physical_expr::PhysicalExpr;
-    use datafusion::physical_expr::expressions::{CastExpr, Column};
-    use datafusion::physical_plan::projection::ProjectionExec;
-    use sail_common_datafusion::array::record_batch::normalize_field_timestamps_to_utc;
-
-    let schema = input.schema();
-    let relabeled = schema
-        .fields()
-        .iter()
-        .map(normalize_field_timestamps_to_utc)
-        .collect::<Vec<_>>();
-    if schema
-        .fields()
-        .iter()
-        .zip(&relabeled)
-        .all(|(field, relabeled)| field.data_type() == relabeled.data_type())
-    {
-        return Ok(input);
-    }
-    let expressions = schema
-        .fields()
-        .iter()
-        .zip(relabeled)
-        .enumerate()
-        .map(|(index, (field, relabeled))| {
-            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-            let expression: Arc<dyn PhysicalExpr> = if field.data_type() == relabeled.data_type() {
-                column
-            } else {
-                Arc::new(CastExpr::new(column, relabeled.data_type().clone(), None))
-            };
-            (expression, field.name().clone())
-        })
-        .collect::<Vec<_>>();
-    Ok(Arc::new(ProjectionExec::try_new(expressions, input)?))
-}
-
-/// Computes the Spark store-assignment target type (`Cast.canANSIStoreAssign`, SPARK-57303)
-/// when `input` and `target` differ only in equal-or-widening `TIMESTAMP <-> TIMESTAMP_NTZ`
-/// leaves (top-level or nested). Returns `None` when no timestamp timezone coercion is needed.
-fn coerced_timestamp_write_type(input: &DataType, target: &DataType) -> Option<DataType> {
-    use sail_common::datetime::calendar::unit_rank;
-
-    let map_child = |i: &Arc<ArrowField>, t: &Arc<ArrowField>| {
-        coerced_timestamp_write_type(i.data_type(), t.data_type())
-            .map(|dt| Arc::new(i.as_ref().clone().with_data_type(dt)))
-    };
-    match (input, target) {
-        (DataType::Timestamp(from_unit, from_tz), DataType::Timestamp(to_unit, to_tz))
-            if from_tz.is_some() != to_tz.is_some()
-                && unit_rank(*from_unit) <= unit_rank(*to_unit) =>
-        {
-            Some(DataType::Timestamp(*to_unit, to_tz.clone()))
-        }
-        (DataType::Dictionary(_, value), DataType::Timestamp(_, _)) => {
-            coerced_timestamp_write_type(value, target)
-        }
-        (DataType::RunEndEncoded(_, values), DataType::Timestamp(_, _)) => {
-            coerced_timestamp_write_type(values.data_type(), target)
-        }
-        (DataType::Struct(input_fields), DataType::Struct(target_fields)) => {
-            let mut changed = false;
-            let fields = input_fields
-                .iter()
-                .map(|input_field| {
-                    target_fields
-                        .find(input_field.name())
-                        .and_then(|(_, target_field)| map_child(input_field, target_field))
-                        .inspect(|_| {
-                            changed = true;
-                        })
-                        .unwrap_or_else(|| Arc::clone(input_field))
-                })
-                .collect::<Fields>();
-            changed.then_some(DataType::Struct(fields))
-        }
-        (
-            DataType::List(i),
-            DataType::List(t)
-            | DataType::LargeList(t)
-            | DataType::ListView(t)
-            | DataType::LargeListView(t),
-        ) => map_child(i, t).map(DataType::List),
-        (
-            DataType::LargeList(i),
-            DataType::List(t)
-            | DataType::LargeList(t)
-            | DataType::ListView(t)
-            | DataType::LargeListView(t),
-        ) => map_child(i, t).map(DataType::LargeList),
-        (
-            DataType::ListView(i),
-            DataType::List(t)
-            | DataType::LargeList(t)
-            | DataType::ListView(t)
-            | DataType::LargeListView(t),
-        ) => map_child(i, t).map(DataType::ListView),
-        (
-            DataType::LargeListView(i),
-            DataType::List(t)
-            | DataType::LargeList(t)
-            | DataType::ListView(t)
-            | DataType::LargeListView(t),
-        ) => map_child(i, t).map(DataType::LargeListView),
-        (DataType::FixedSizeList(i, n), DataType::FixedSizeList(t, m)) if n == m => {
-            map_child(i, t).map(|f| DataType::FixedSizeList(f, *n))
-        }
-        (DataType::Map(ie, sorted), DataType::Map(te, _)) => {
-            let (DataType::Struct(ifs), DataType::Struct(tfs)) = (ie.data_type(), te.data_type())
-            else {
-                return None;
-            };
-            let (ifs, tfs): (&[_], &[_]) = (ifs, tfs);
-            let ([ik, iv], [tk, tv]) = (ifs, tfs) else {
-                return None;
-            };
-            let (nk, nv) = (map_child(ik, tk), map_child(iv, tv));
-            (nk.is_some() || nv.is_some()).then(|| {
-                let entries = Fields::from(vec![
-                    nk.unwrap_or_else(|| Arc::clone(ik)),
-                    nv.unwrap_or_else(|| Arc::clone(iv)),
-                ]);
-                DataType::Map(
-                    Arc::new(
-                        ie.as_ref()
-                            .clone()
-                            .with_data_type(DataType::Struct(entries)),
-                    ),
-                    *sorted,
-                )
-            })
-        }
-        _ => None,
-    }
-}
-
-/// Coerces equal-or-widening `TIMESTAMP <-> TIMESTAMP_NTZ` columns (including nested fields)
-/// to match the target Iceberg table schema using the active Spark session time zone,
-/// matching Apache Spark `Cast.canANSIStoreAssign`.
-fn coerce_timestamp_write_input(
+/// Adapts write input columns in a single `ProjectionExec` pass:
+/// 1. Applies equal-or-widening Spark store-assignment `TIMESTAMP <-> TIMESTAMP_NTZ` coercion
+///    (`Cast.canANSIStoreAssign`, SPARK-57303) against `table` and relabels remaining
+///    timezone-aware `Timestamp(_, Some(_))` columns (including nested containers/encodings) to
+///    canonical `"UTC"` via unified `SparkCast`.
+/// 2. Validates and converts UUID leaves before schema validation, distribution, and partition
+///    transforms.
+fn adapt_write_input(
     ctx: &dyn Session,
     input: Arc<dyn ExecutionPlan>,
     table: Option<&ArrowSchema>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion_common::ToDFSchema;
-    use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-    use sail_common_datafusion::session::time_zone::session_time_zone;
-    use sail_function::scalar::datetime::lower_cast::cast_timestamp_tz_and_unit;
-    use sail_function::scalar::datetime::timestamp_cast::ContainerTemporalCast;
-
-    let Some(table) = table else {
-        return Ok(input);
-    };
-    let schema = input.schema();
-    let targets = schema
-        .fields()
-        .iter()
-        .map(|field| {
-            table.field_with_name(field.name()).ok().and_then(|target| {
-                coerced_timestamp_write_type(field.data_type(), target.data_type())
-            })
-        })
-        .collect::<Vec<_>>();
-    if targets.iter().all(Option::is_none) {
-        return Ok(input);
-    }
-
-    let df_schema = schema.as_ref().clone().to_dfschema()?;
-    let session_tz: Arc<str> = Arc::from(session_time_zone(ctx.config_options()).unwrap_or("UTC"));
-    let ansi_mode = ctx.config_options().execution.enable_ansi_mode;
-    let expressions = schema
-        .fields()
-        .iter()
-        .zip(targets)
-        .enumerate()
-        .map(|(index, (field, target_dt))| {
-            let expression: Arc<dyn PhysicalExpr> = if let Some(target_dt) = target_dt {
-                let col_expr = Expr::Column(datafusion_common::Column::from_name(field.name()));
-                let logical_expr = if matches!(
-                    unwrap_dictionary_and_ree(field.data_type()),
-                    DataType::Timestamp(_, _)
-                ) && matches!(target_dt, DataType::Timestamp(_, _))
-                {
-                    cast_timestamp_tz_and_unit(col_expr, field.data_type(), &target_dt, &session_tz)
-                } else {
-                    let target_field = Arc::new(field.as_ref().clone().with_data_type(target_dt));
-                    datafusion_expr::ScalarUDF::from(ContainerTemporalCast::new(
-                        target_field,
-                        Some(Arc::clone(&session_tz)),
-                        ansi_mode,
-                        false,
-                    ))
-                    .call(vec![col_expr])
-                };
-                ctx.create_physical_expr(logical_expr, &df_schema)?
-            } else {
-                Arc::new(Column::new(field.name(), index))
-            };
-            Ok((expression, field.name().clone()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Arc::new(ProjectionExec::try_new(expressions, input)?))
-}
-
-/// Validate and convert UUID leaves before schema validation, distribution and partition transforms.
-fn convert_uuid_write_input(
-    input: Arc<dyn ExecutionPlan>,
-    table: Option<&ArrowSchema>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    use datafusion::physical_expr::expressions::Column;
-    use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
-    use datafusion::physical_plan::projection::ProjectionExec;
-    use datafusion_common::ToDFSchema;
+    use sail_common_datafusion::array::record_batch::normalize_field_timestamps_to_utc;
+    use sail_common_datafusion::session::config::SessionConfigService;
     use sail_common_datafusion::uuid::{UuidCast, contains_uuid};
-
-    let Some(table) = table else {
-        return Ok(input);
+    use sail_function::scalar::datetime::timestamp_cast::{
+        build_store_assignment_timestamp_physical_expr, store_assignment_timestamp_target_type,
     };
+
+    let case_sensitive = ctx
+        .config()
+        .get_extension::<SessionConfigService>()
+        .map(|service| service.get_option("spark.sql.caseSensitive"))
+        .transpose()?
+        .flatten()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+
     let schema = input.schema();
-    if !table.fields().iter().any(|field| contains_uuid(field)) {
+    let mut needs_projection = false;
+    let mut column_plans = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let target = table.and_then(|table| table.field_with_name(field.name()).ok());
+        let ts_coerced = target
+            .map(|target| {
+                store_assignment_timestamp_target_type(
+                    field.data_type(),
+                    target.data_type(),
+                    false,
+                    case_sensitive,
+                )
+            })
+            .transpose()?
+            .flatten();
+        let ts_target_dt = match ts_coerced {
+            Some(coerced_dt) => {
+                let utc_field = normalize_field_timestamps_to_utc(&Arc::new(
+                    field.as_ref().clone().with_data_type(coerced_dt),
+                ));
+                Some(utc_field.data_type().clone())
+            }
+            None => {
+                let relabeled = normalize_field_timestamps_to_utc(field);
+                (relabeled.data_type() != field.data_type()).then(|| relabeled.data_type().clone())
+            }
+        };
+        let uuid_target = target.filter(|target| contains_uuid(target));
+        if ts_target_dt.is_some() || uuid_target.is_some() {
+            needs_projection = true;
+        }
+        column_plans.push((ts_target_dt, uuid_target));
+    }
+
+    if !needs_projection {
         return Ok(input);
     }
+
     let df_schema = schema.as_ref().clone().to_dfschema()?;
     let expressions = schema
         .fields()
         .iter()
+        .zip(column_plans)
         .enumerate()
-        .map(|(index, field)| {
-            let target = table
-                .field_with_name(field.name())
-                .ok()
-                .filter(|field| contains_uuid(field));
-            let expression: Arc<dyn PhysicalExpr> = if let Some(target) = target {
-                let expr = datafusion_expr::ScalarUDF::from(UuidCast::new(
-                    Arc::new(target.clone()),
-                    false,
-                ))
-                .call(vec![datafusion_expr::Expr::Column(
-                    datafusion_common::Column::from_name(field.name()),
-                )]);
-                create_physical_expr(&expr, &df_schema, &Default::default(), &Default::default())?
+        .map(|(index, (field, (ts_target_dt, uuid_target)))| {
+            let mut expression: Arc<dyn PhysicalExpr> = if let Some(target_dt) = ts_target_dt {
+                build_store_assignment_timestamp_physical_expr(
+                    ctx,
+                    &df_schema,
+                    field.name(),
+                    field,
+                    &target_dt,
+                )?
             } else {
                 Arc::new(Column::new(field.name(), index))
             };
+            if let Some(target) = uuid_target {
+                expression = Arc::new(ScalarFunctionExpr::try_new(
+                    Arc::new(datafusion_expr::ScalarUDF::from(UuidCast::new(
+                        Arc::new(target.clone()),
+                        false,
+                    ))),
+                    vec![expression],
+                    schema.as_ref(),
+                    Arc::clone(ctx.config().options()),
+                )?);
+            }
             Ok((expression, field.name().clone()))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1518,9 +1365,7 @@ pub(crate) async fn plan_iceberg_write(
         .and_then(|table| table.metadata().current_schema())
         .map(iceberg_schema_to_arrow)
         .transpose()?;
-    let physical_input = relabel_timestamps_as_utc(physical_input)?;
-    let physical_input = coerce_timestamp_write_input(ctx, physical_input, table_schema.as_ref())?;
-    let physical_input = convert_uuid_write_input(physical_input, table_schema.as_ref())?;
+    let physical_input = adapt_write_input(ctx, physical_input, table_schema.as_ref())?;
     let logical_input_schema = Arc::new(logical_input.schema().as_arrow().clone());
     let writer_input_schema =
         input_schema_with_logical_metadata(physical_input.schema(), Some(&logical_input_schema));

@@ -23,7 +23,6 @@ use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_functions::utils::make_scalar_function;
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 
@@ -68,10 +67,7 @@ impl ScalarUDFImpl for ConcatWs {
     /// Set here (not in the deprecated `is_nullable`, which DataFusion no longer
     /// consults to derive the output field).
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let nullable = args
-            .arg_fields
-            .first()
-            .is_none_or(|sep| sep.is_nullable() || unpacked_values_nullable(sep.data_type()));
+        let nullable = args.arg_fields.first().is_none_or(|sep| sep.is_nullable());
         Ok(Arc::new(Field::new(self.name(), DataType::Utf8, nullable)))
     }
 
@@ -135,7 +131,7 @@ impl ScalarUDFImpl for ConcatWs {
         }
         arg_types
             .iter()
-            .map(|arg_type| match unwrap_dictionary_and_ree(arg_type) {
+            .map(|arg_type| match arg_type {
                 DataType::Null => Ok(DataType::Null),
                 DataType::Utf8 | DataType::Utf8View => Ok(DataType::Utf8),
                 DataType::LargeUtf8 => Ok(DataType::LargeUtf8),
@@ -161,16 +157,18 @@ impl ScalarUDFImpl for ConcatWs {
 }
 
 fn coerce_list_element_field(field: &FieldRef) -> FieldRef {
-    let elem_leaf = unwrap_dictionary_and_ree(field.data_type());
-    let target_elem_dt = match elem_leaf {
+    let target_elem_dt = match field.data_type() {
         DataType::Null => DataType::Null,
         DataType::Utf8 | DataType::Utf8View => DataType::Utf8,
         DataType::LargeUtf8 => DataType::LargeUtf8,
         other if other.is_nested() => other.clone(),
         _ => DataType::Utf8,
     };
-    let nullable = field.is_nullable() || unpacked_values_nullable(field.data_type());
-    Arc::new(Field::new(field.name(), target_elem_dt, nullable))
+    Arc::new(Field::new(
+        field.name(),
+        target_elem_dt,
+        field.is_nullable(),
+    ))
 }
 
 /// Join each row's parts with the separator. `args[0]` is the separator; the rest

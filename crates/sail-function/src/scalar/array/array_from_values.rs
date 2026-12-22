@@ -17,7 +17,6 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
 };
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
@@ -44,65 +43,6 @@ impl ArrayFromValues {
             aliases: vec![String::from("spark_make_array")],
         }
     }
-
-    fn resolve_element_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let first_type = arg_types.first().ok_or_else(|| {
-            plan_datafusion_err!("Spark array function requires at least one argument")
-        })?;
-        // Spark non-ANSI semantics: when mixing strings with other (non-null) types,
-        // coerce everything to string. DataFusion's `comparison_coercion` prefers
-        // numeric types, which would break Spark's string-wins behavior and cause
-        // runtime cast failures for values like `array('a', 1)`.
-        let is_string_like = |dt: &DataType| {
-            matches!(
-                dt,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-            )
-        };
-        let has_string = arg_types.iter().any(is_string_like);
-        let has_non_string_non_null = arg_types
-            .iter()
-            .any(|dt| !is_string_like(dt) && !dt.is_null());
-        if has_string && has_non_string_non_null {
-            let string_type = if arg_types.iter().any(|dt| matches!(dt, DataType::LargeUtf8)) {
-                DataType::LargeUtf8
-            } else if arg_types.iter().any(|dt| matches!(dt, DataType::Utf8View)) {
-                DataType::Utf8View
-            } else {
-                DataType::Utf8
-            };
-            return Ok(string_type);
-        }
-        let new_type = arg_types
-            .iter()
-            .skip(1)
-            .try_fold(first_type.clone(), |acc, x| {
-                // The coerced types found by `comparison_coercion` are not guaranteed to be
-                // coercible for the arguments. `comparison_coercion` returns more loose
-                // types that can be coerced to both `acc` and `x` for comparison purpose.
-                // See `maybe_data_types` for the actual coercion.
-                let coerced_type = comparison_coercion(&acc, x);
-                if let Some(coerced_type) = coerced_type {
-                    Ok(coerced_type)
-                } else {
-                    plan_err!("Coercion from {acc:?} to {x:?} failed.")
-                }
-            })?;
-        // When any input is a floating-point type (Double/Float), keep it as Double
-        // instead of promoting to Decimal128. Floats support NaN/Infinity which
-        // Decimal128 cannot represent, causing runtime overflow errors.
-        let new_type = if matches!(new_type, DataType::Decimal128(_, _))
-            && arg_types.iter().any(|dt| dt.is_floating())
-        {
-            DataType::Float64
-        } else {
-            new_type
-        };
-        // Resolve nested nullability and logical-type qualifiers before analyzer casts
-        // replace the source fields.
-        let sources = arg_types.iter().collect::<Vec<_>>();
-        coerce_nested_type(new_type, &sources)
-    }
 }
 
 impl ScalarUDFImpl for ArrayFromValues {
@@ -127,14 +67,15 @@ impl ScalarUDFImpl for ArrayFromValues {
             .map(|f| f.data_type())
             .cloned()
             .collect::<Vec<_>>();
+        let contains_null = args.arg_fields.iter().any(|f| f.is_nullable());
         let return_type = if data_types.is_empty() {
             empty_array_type()
         } else {
-            let data_type = self.resolve_element_type(&data_types)?;
-            let contains_null = args.arg_fields.iter().any(|f| {
-                f.is_nullable()
-                    || (f.data_type() != &data_type && unpacked_values_nullable(f.data_type()))
-            });
+            let types = self.coerce_types(&data_types)?;
+            let data_type = types
+                .into_iter()
+                .find(|t| !t.is_null())
+                .unwrap_or(DataType::Null);
             let field = Field::new_list_field(data_type, contains_null);
             let sources = args
                 .arg_fields
@@ -170,23 +111,68 @@ impl ScalarUDFImpl for ArrayFromValues {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        let new_type = self.resolve_element_type(arg_types)?;
-        let is_time_target = matches!(new_type, DataType::Time32(_) | DataType::Time64(_));
-        // Keep untyped NULL (and mixed-unit TIME inputs when the target is TIME) neutral for
-        // logical type consensus. The array builder already accepts NullArray and casts
-        // mismatched TIME units to the resolved list element type.
+        let first_type = arg_types.first().ok_or_else(|| {
+            plan_datafusion_err!("Spark array function requires at least one argument")
+        })?;
+        // Spark non-ANSI semantics: when mixing strings with other (non-null) types,
+        // coerce everything to string. DataFusion's `comparison_coercion` prefers
+        // numeric types, which would break Spark's string-wins behavior and cause
+        // runtime cast failures for values like `array('a', 1)`.
+        let is_string_like = |dt: &DataType| {
+            matches!(
+                dt,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            )
+        };
+        let has_string = arg_types.iter().any(is_string_like);
+        let has_non_string_non_null = arg_types
+            .iter()
+            .any(|dt| !is_string_like(dt) && !dt.is_null());
+        if has_string && has_non_string_non_null {
+            let string_type = if arg_types.iter().any(|dt| matches!(dt, DataType::LargeUtf8)) {
+                DataType::LargeUtf8
+            } else if arg_types.iter().any(|dt| matches!(dt, DataType::Utf8View)) {
+                DataType::Utf8View
+            } else {
+                DataType::Utf8
+            };
+            return Ok(vec![string_type; arg_types.len()]);
+        }
+        let new_type = arg_types
+            .iter()
+            .skip(1)
+            .try_fold(first_type.clone(), |acc, x| {
+                // The coerced types found by `comparison_coercion` are not guaranteed to be
+                // coercible for the arguments. `comparison_coercion` returns more loose
+                // types that can be coerced to both `acc` and `x` for comparison purpose.
+                // See `maybe_data_types` for the actual coercion.
+                let coerced_type = comparison_coercion(&acc, x);
+                if let Some(coerced_type) = coerced_type {
+                    Ok(coerced_type)
+                } else {
+                    plan_err!("Coercion from {acc:?} to {x:?} failed.")
+                }
+            })?;
+        // When any input is a floating-point type (Double/Float), keep it as Double
+        // instead of promoting to Decimal128. Floats support NaN/Infinity which
+        // Decimal128 cannot represent, causing runtime overflow errors.
+        let new_type = if matches!(new_type, DataType::Decimal128(_, _))
+            && arg_types.iter().any(|dt| dt.is_floating())
+        {
+            DataType::Float64
+        } else {
+            new_type
+        };
+        // Resolve nested nullability and logical-type qualifiers before analyzer casts
+        // replace the source fields.
+        let sources = arg_types.iter().collect::<Vec<_>>();
+        let new_type = coerce_nested_type(new_type, &sources)?;
+        // Keep untyped NULL neutral for logical type consensus. The array builder
+        // already accepts NullArray.
         Ok(arg_types
             .iter()
             .map(|source| {
-                if is_time_target
-                    && (source.is_null()
-                        || matches!(
-                            unwrap_dictionary_and_ree(source),
-                            DataType::Time32(_) | DataType::Time64(_)
-                        ))
-                {
-                    source.clone()
-                } else if source.is_null()
+                if source.is_null()
                     && matches!(
                         new_type,
                         DataType::FixedSizeBinary(16)

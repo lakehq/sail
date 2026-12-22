@@ -269,19 +269,6 @@ pub fn effective_query_start(
         .unwrap_or_else(QueryStartTimestamp::now)
 }
 
-/// Record the query execution start instant (UTC epoch microseconds) on `options`.
-/// Wave 1 compat shim forwarding to [`set_query_start`].
-pub fn set_query_start_utc_micros(options: &mut ConfigOptions, utc_micros: i64) {
-    set_query_start(options, QueryStartTimestamp::from_utc_micros(utc_micros));
-}
-
-/// Read the propagated query execution start instant (UTC epoch microseconds) if present.
-/// Wave 1 compat shim forwarding to [`query_start`].
-#[inline]
-pub fn query_start_utc_micros(options: &ConfigOptions) -> Option<i64> {
-    query_start(options).map(|ts| ts.utc_micros())
-}
-
 /// Read the effective query execution start instant (UTC epoch microseconds), preferring the
 /// propagated [`QueryStartTimestamp`] extension, then `props.query_execution_start_time`, and
 /// finally the current wall clock.

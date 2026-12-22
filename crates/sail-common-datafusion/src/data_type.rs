@@ -135,19 +135,97 @@ pub fn unwrap_encoded_field(field: &adt::Field) -> adt::Field {
     adt::Field::new(field.name(), current_dt.clone(), field.is_nullable()).with_metadata(metadata)
 }
 
+fn ree_values_nullable(data_type: &adt::DataType) -> bool {
+    match data_type {
+        adt::DataType::Null | adt::DataType::Dictionary(_, _) => true,
+        adt::DataType::RunEndEncoded(_, values) => {
+            values.is_nullable() || ree_values_nullable(values.data_type())
+        }
+        adt::DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| field.is_nullable() || ree_values_nullable(field.data_type())),
+        _ => false,
+    }
+}
+
 /// Returns `true` when unpacking `Dictionary` or `RunEndEncoded` can expose inner `NULL` values
 /// even if the outer `Field` is declared non-nullable (`DictionaryArray::nulls()` inspects only
 /// `keys`, allowing `NULL` entries in `values()`, and `RunEndEncoded` carries no top-level null
-/// bitmap so inner nullable or `Null`-typed `values` arrays produce `NULL`s when unpacked).
+/// bitmap so inner nullable, `Null`-typed, or nullable-child `Union` `values` arrays produce
+/// `NULL`s when unpacked).
 pub fn unpacked_values_nullable(data_type: &adt::DataType) -> bool {
+    match data_type {
+        adt::DataType::Dictionary(_, _) => true,
+        adt::DataType::RunEndEncoded(_, values) => {
+            values.is_nullable() || ree_values_nullable(values.data_type())
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when values of `data_type` can logically evaluate to `NULL` even when the outer
+/// `Field` is declared non-nullable: covers [`unpacked_values_nullable`] (`Dictionary` and
+/// `RunEndEncoded`) plus `Union` types with any nullable, `Null`-typed, or recursively
+/// logical-nullable child.
+pub fn logical_values_nullable(data_type: &adt::DataType) -> bool {
     match data_type {
         adt::DataType::Dictionary(_, _) => true,
         adt::DataType::RunEndEncoded(_, values) => {
             values.is_nullable()
                 || values.data_type().is_null()
-                || unpacked_values_nullable(values.data_type())
+                || logical_values_nullable(values.data_type())
         }
+        adt::DataType::Union(fields, _) => fields.iter().any(|(_, field)| {
+            field.is_nullable()
+                || field.data_type().is_null()
+                || logical_values_nullable(field.data_type())
+        }),
         _ => false,
+    }
+}
+
+fn field_can_represent_take_null(field: &adt::FieldRef) -> bool {
+    field.is_nullable() && can_take_null_indices(field.data_type())
+}
+
+/// Returns whether Arrow `take` can take nullable indices from an array of type `dt` without
+/// failing (mirroring `arrow-select` `take.rs` null-index propagation across `RunEndEncoded`,
+/// `Union`, `Struct`, and non-zero `FixedSizeList`).
+pub fn can_take_null_indices(dt: &adt::DataType) -> bool {
+    use adt::DataType;
+    match dt {
+        DataType::RunEndEncoded(_, values) => field_can_represent_take_null(values),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, child)| field_can_represent_take_null(child)),
+        DataType::Struct(fields) => fields
+            .iter()
+            .all(|field| can_take_null_indices(field.data_type())),
+        DataType::FixedSizeList(field, len) => {
+            *len == 0 || can_take_null_indices(field.data_type())
+        }
+        _ => true,
+    }
+}
+
+/// Returns `true` iff `dt` contains no `Dictionary` or `RunEndEncoded` wrapper at any depth.
+pub fn is_recursively_unencoded(dt: &adt::DataType) -> bool {
+    use adt::DataType;
+    match dt {
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _) => false,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => is_recursively_unencoded(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .all(|f| is_recursively_unencoded(f.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .all(|(_, f)| is_recursively_unencoded(f.data_type())),
+        _ => true,
     }
 }
 
@@ -193,22 +271,88 @@ pub fn is_simple_flat_dictionary(dt: &adt::DataType) -> bool {
     )
 }
 
-/// Unpacks any `RunEndEncoded` or non-trivial `Dictionary` (and recursively any encoded types
-/// nested inside containers) to their logical value `DataType` at the `TypeCoercion` boundary.
-///
-/// Only a top-level `is_simple_flat_dictionary(dt)` is preserved when `preserve_simple_flat_dict`
-/// is `true` (preserving merge-base `coalesce(d, d)`). `Union` types (and encodings wrapping
-/// `Union`) are left intact because Arrow cannot cast `Union -> Union`.
-pub fn normalize_coercion_encoding(
-    dt: &adt::DataType,
-    preserve_simple_flat_dict: bool,
-) -> adt::DataType {
+/// Returns `true` iff `dt` can safely be used directly as a grouping, distinct, or sort key in
+/// DataFusion / Arrow (`is_recursively_unencoded` or top-level `is_simple_flat_dictionary`).
+pub fn supports_group_or_sort_encoding(dt: &adt::DataType) -> bool {
+    is_recursively_unencoded(dt) || is_simple_flat_dictionary(dt)
+}
+
+fn widen_field_for_take_null(field: &adt::FieldRef) -> adt::FieldRef {
+    let dt = widen_data_type_for_take_null(field.data_type());
+    if field.is_nullable() && &dt == field.data_type() {
+        Arc::clone(field)
+    } else {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(dt)
+                .with_nullable(true),
+        )
+    }
+}
+
+fn widen_data_type_for_take_null(dt: &adt::DataType) -> adt::DataType {
     use adt::DataType;
-    if matches!(unwrap_dictionary_and_ree(dt), DataType::Union(_, _)) {
+    if can_take_null_indices(dt) {
         return dt.clone();
     }
-    let normalize_field = |field: &adt::FieldRef, allow_widen_nullable: bool| -> adt::FieldRef {
-        let normalized = normalize_coercion_encoding(field.data_type(), false);
+    match dt {
+        DataType::Union(fields, mode) => {
+            let mut widened = false;
+            let new_fields: adt::UnionFields = fields
+                .iter()
+                .map(|(id, field)| {
+                    if !widened {
+                        widened = true;
+                        (id, widen_field_for_take_null(field))
+                    } else {
+                        (id, Arc::clone(field))
+                    }
+                })
+                .collect();
+            DataType::Union(new_fields, *mode)
+        }
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| {
+                    let dt = widen_data_type_for_take_null(f.data_type());
+                    if &dt == f.data_type() {
+                        Arc::clone(f)
+                    } else {
+                        Arc::new(f.as_ref().clone().with_data_type(dt))
+                    }
+                })
+                .collect(),
+        ),
+        DataType::FixedSizeList(field, len) if *len > 0 => {
+            let dt = widen_data_type_for_take_null(field.data_type());
+            if &dt == field.data_type() {
+                DataType::FixedSizeList(Arc::clone(field), *len)
+            } else {
+                DataType::FixedSizeList(Arc::new(field.as_ref().clone().with_data_type(dt)), *len)
+            }
+        }
+        DataType::RunEndEncoded(re, values) => {
+            DataType::RunEndEncoded(Arc::clone(re), widen_field_for_take_null(values))
+        }
+        _ => dt.clone(),
+    }
+}
+
+fn normalize_coercion_encoding_inner(
+    dt: &adt::DataType,
+    preserve_simple_flat_dict: bool,
+    needs_take_null: bool,
+) -> adt::DataType {
+    use adt::DataType;
+    let normalize_field = |field: &adt::FieldRef,
+                           allow_widen_nullable: bool,
+                           child_needs_take_null: bool|
+     -> adt::FieldRef {
+        let normalized =
+            normalize_coercion_encoding_inner(field.data_type(), false, child_needs_take_null);
         if &normalized == field.data_type() {
             return Arc::clone(field);
         }
@@ -232,24 +376,29 @@ pub fn normalize_coercion_encoding(
         {
             dt.clone()
         }
-        DataType::Dictionary(_, v) => normalize_coercion_encoding(v, false),
+        DataType::Dictionary(_, v) => normalize_coercion_encoding_inner(v, false, true),
         DataType::RunEndEncoded(_, values) => {
-            normalize_coercion_encoding(values.data_type(), false)
+            normalize_coercion_encoding_inner(values.data_type(), false, needs_take_null)
         }
-        DataType::List(f) => DataType::List(normalize_field(f, true)),
-        DataType::LargeList(f) => DataType::LargeList(normalize_field(f, true)),
-        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(normalize_field(f, true), *n),
-        DataType::ListView(f) => DataType::ListView(normalize_field(f, true)),
-        DataType::LargeListView(f) => DataType::LargeListView(normalize_field(f, true)),
-        DataType::Struct(fields) => {
-            DataType::Struct(fields.iter().map(|f| normalize_field(f, true)).collect())
+        DataType::List(f) => DataType::List(normalize_field(f, true, false)),
+        DataType::LargeList(f) => DataType::LargeList(normalize_field(f, true, false)),
+        DataType::FixedSizeList(f, n) => {
+            DataType::FixedSizeList(normalize_field(f, true, needs_take_null && *n > 0), *n)
         }
+        DataType::ListView(f) => DataType::ListView(normalize_field(f, true, false)),
+        DataType::LargeListView(f) => DataType::LargeListView(normalize_field(f, true, false)),
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| normalize_field(f, true, needs_take_null))
+                .collect(),
+        ),
         DataType::Map(entries, sorted) => match entries.data_type() {
             DataType::Struct(kv) => {
                 let fields: adt::Fields = kv
                     .iter()
                     .enumerate()
-                    .map(|(idx, f)| normalize_field(f, idx != 0))
+                    .map(|(idx, f)| normalize_field(f, idx != 0, false))
                     .collect();
                 DataType::Map(
                     Arc::new(
@@ -261,79 +410,37 @@ pub fn normalize_coercion_encoding(
                     *sorted,
                 )
             }
-            _ => DataType::Map(normalize_field(entries, false), *sorted),
+            _ => DataType::Map(normalize_field(entries, false, false), *sorted),
         },
+        DataType::Union(fields, mode) => {
+            let normalized_fields: adt::UnionFields = fields
+                .iter()
+                .map(|(id, f)| (id, normalize_field(f, true, false)))
+                .collect();
+            let normalized = DataType::Union(normalized_fields, *mode);
+            if needs_take_null && !can_take_null_indices(&normalized) {
+                widen_data_type_for_take_null(&normalized)
+            } else {
+                normalized
+            }
+        }
         _ => dt.clone(),
     }
 }
 
-// Wave 1 compat shims for Wave 2/3 crates (removed once Wave 2/3 callers are cleaned up).
-
-pub fn widen_ree_values_nullable(data_type: &adt::DataType) -> adt::DataType {
-    match data_type {
-        adt::DataType::RunEndEncoded(run_ends, values) => {
-            let inner = widen_ree_values_nullable(values.data_type());
-            if values.is_nullable() && &inner == values.data_type() {
-                data_type.clone()
-            } else {
-                adt::DataType::RunEndEncoded(
-                    Arc::clone(run_ends),
-                    Arc::new(
-                        values
-                            .as_ref()
-                            .clone()
-                            .with_data_type(inner)
-                            .with_nullable(true),
-                    ),
-                )
-            }
-        }
-        adt::DataType::Dictionary(key, values) => {
-            let inner = widen_ree_values_nullable(values);
-            if &inner == values.as_ref() {
-                data_type.clone()
-            } else {
-                adt::DataType::Dictionary(key.clone(), Box::new(inner))
-            }
-        }
-        other => other.clone(),
-    }
-}
-
-pub fn ree_has_non_default_field_attrs(data_type: &adt::DataType) -> bool {
-    match data_type {
-        adt::DataType::RunEndEncoded(run_ends, values) => {
-            run_ends.name() != adt::Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME
-                || !run_ends.metadata().is_empty()
-                || values.name() != adt::Field::REE_VALUES_FIELD_DEFAULT_NAME
-                || !values.metadata().is_empty()
-                || ree_has_non_default_field_attrs(values.data_type())
-        }
-        adt::DataType::Dictionary(_, values) => ree_has_non_default_field_attrs(values),
-        _ => false,
-    }
-}
-
-pub fn has_stacked_encoding(data_type: &adt::DataType) -> bool {
-    let after_ree = match data_type {
-        adt::DataType::RunEndEncoded(_, values) => values.data_type(),
-        other => other,
-    };
-    let after_dict = match after_ree {
-        adt::DataType::Dictionary(_, values) => values.as_ref(),
-        other => other,
-    };
-    matches!(
-        after_dict,
-        adt::DataType::RunEndEncoded(_, _) | adt::DataType::Dictionary(_, _)
-    )
-}
-
-pub fn is_unpackable_dict_value(data_type: &adt::DataType) -> bool {
-    !is_simple_flat_dictionary(&adt::DataType::Dictionary(
-        Box::new(adt::DataType::Int32),
-        Box::new(data_type.clone()),
-    ))
+/// Unpacks any `RunEndEncoded` or non-trivial `Dictionary` (and recursively any encoded types
+/// nested inside containers including `Union`) to their logical value `DataType` at the
+/// `TypeCoercion` boundary.
+///
+/// Only a top-level `is_simple_flat_dictionary(dt)` is preserved when `preserve_simple_flat_dict`
+/// is `true` (preserving merge-base `coalesce(d, d)`). When stripping a `Dictionary` that can
+/// carry NULL keys over a `Union`, `Struct`, or non-zero `FixedSizeList` containing a non-nullable
+/// `Union`, widens a child to `nullable = true` so Arrow `take` succeeds without error.
+pub fn normalize_coercion_encoding(
+    dt: &adt::DataType,
+    preserve_simple_flat_dict: bool,
+) -> adt::DataType {
+    normalize_coercion_encoding_inner(dt, preserve_simple_flat_dict, false)
 }
 
 /// Returns the data type with the type of the values in place of each

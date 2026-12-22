@@ -29,6 +29,7 @@ use datafusion_common::{DataFusionError, Result};
 use sail_common::datetime::calendar::{MILLIS_PER_DAY, ticks_per_second, unit_rank};
 use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone, UtcSpan};
 
+use crate::data_type::can_take_null_indices;
 use crate::metadata::TYPE_METADATA_KEYS;
 use crate::uuid::UUID_EXTENSION_NAME;
 
@@ -889,6 +890,112 @@ fn build_run_array_for_end_type(
     })
 }
 
+fn make_take_null_safe(array: &ArrayRef) -> Result<ArrayRef> {
+    if can_take_null_indices(array.data_type()) {
+        return Ok(Arc::clone(array));
+    }
+    match array.data_type() {
+        DataType::RunEndEncoded(src_re, _) => {
+            let unpacked = dispatch_run_end!(src_re.data_type(), |K| {
+                unpack_run_array_typed::<K>(array)
+            })?;
+            make_take_null_safe(&unpacked)
+        }
+        DataType::Struct(fields) => {
+            let s = array.as_struct_opt().ok_or_else(|| {
+                DataFusionError::Internal("Failed to downcast StructArray".to_string())
+            })?;
+            let mut new_fields = Vec::with_capacity(fields.len());
+            let mut new_cols = Vec::with_capacity(fields.len());
+            for (i, f) in fields.iter().enumerate() {
+                let c = s.columns().get(i).ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "Struct column index {i} out of bounds for {} columns",
+                        s.num_columns()
+                    ))
+                })?;
+                let safe_c = make_take_null_safe(c)?;
+                let nf = if safe_c.data_type() == f.data_type() {
+                    Arc::clone(f)
+                } else {
+                    Arc::new(
+                        f.as_ref()
+                            .clone()
+                            .with_data_type(safe_c.data_type().clone()),
+                    )
+                };
+                new_fields.push(nf);
+                new_cols.push(safe_c);
+            }
+            Ok(Arc::new(StructArray::try_new_with_length(
+                new_fields.into(),
+                new_cols,
+                s.nulls().cloned(),
+                s.len(),
+            )?))
+        }
+        DataType::FixedSizeList(field, len) if *len > 0 => {
+            let fsl = array
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("Failed to downcast FixedSizeListArray".to_string())
+                })?;
+            let safe_vals = make_take_null_safe(fsl.values())?;
+            let nf = if safe_vals.data_type() == field.data_type() {
+                Arc::clone(field)
+            } else {
+                Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(safe_vals.data_type().clone()),
+                )
+            };
+            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+                nf,
+                *len,
+                safe_vals,
+                fsl.nulls().cloned(),
+                fsl.len(),
+            )?))
+        }
+        DataType::Union(fields, _mode) => {
+            let u = array.as_any().downcast_ref::<UnionArray>().ok_or_else(|| {
+                DataFusionError::Internal("Failed to downcast UnionArray".to_string())
+            })?;
+            let mut widened = false;
+            let mut new_fields = Vec::with_capacity(fields.len());
+            let mut new_children = Vec::with_capacity(fields.len());
+            for (type_id, f) in fields.iter() {
+                let child = u.child(type_id);
+                if !widened {
+                    widened = true;
+                    let safe_child = make_take_null_safe(child)?;
+                    let nf = Arc::new(
+                        f.as_ref()
+                            .clone()
+                            .with_data_type(safe_child.data_type().clone())
+                            .with_nullable(true),
+                    );
+                    new_fields.push((type_id, nf));
+                    new_children.push(safe_child);
+                } else {
+                    new_fields.push((type_id, Arc::clone(f)));
+                    new_children.push(Arc::clone(child));
+                }
+            }
+            Ok(Arc::new(UnionArray::try_new(
+                new_fields.into_iter().collect(),
+                u.type_ids().clone(),
+                u.offsets().cloned(),
+                new_children,
+            )?))
+        }
+        _ => Ok(Arc::clone(array)),
+    }
+}
+
 /// Casts `src` to `target_type` using `cast_options`, substituting Euclidean floor division for
 /// `Timestamp` downscaling and `Date64 -> Date32`, and handling Arrow 60.2 `Dictionary` and
 /// `RunEndEncoded` boundary casts without panics.
@@ -929,11 +1036,19 @@ pub fn cast_with_options_euclid(
         (DataType::Dictionary(_, sv), dst) => {
             downcast_dictionary_array! {
                 src => {
+                    let needs_take_null_fix =
+                        src.keys().null_count() > 0 && !can_take_null_indices(sv);
                     if matches!(sv.as_ref(), DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _))
                         || matches!(dst, DataType::RunEndEncoded(_, _))
+                        || needs_take_null_fix
                         || (needs_euclid_downscale(sv, dst) && matches!(sv.as_ref(), DataType::Date64))
                     {
-                        let unpacked = take(src.values().as_ref(), src.keys(), None)?;
+                        let safe_values = if needs_take_null_fix {
+                            make_take_null_safe(src.values())?
+                        } else {
+                            Arc::clone(src.values())
+                        };
+                        let unpacked = take(safe_values.as_ref(), src.keys(), None)?;
                         cast_with_options_euclid(&unpacked, dst, cast_options)
                     } else if needs_euclid_downscale(sv, dst) {
                         let vals = cast_with_options_euclid(src.values(), dst, cast_options)?;
@@ -1462,7 +1577,10 @@ where
                     };
                     let val_source = Field::new("value", val_dt.clone(), source_field.is_nullable())
                         .with_metadata(source_field.metadata().clone());
-                    if array.values().len() < array.len() {
+                    let needs_values_first = array.values().len() < array.len()
+                        || (array.keys().null_count() > 0
+                            && !can_take_null_indices(array.values().data_type()));
+                    if needs_values_first {
                         let dict_mask = cfg
                             .mask_inactive
                             .then(|| active_dictionary_mask(array, active_mask))

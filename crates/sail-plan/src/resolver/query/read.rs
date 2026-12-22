@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_recursion::async_recursion;
-use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit};
 use datafusion::catalog::TableFunctionArgs;
 use datafusion::datasource::{TableProvider, provider_as_source, source_as_provider};
 use datafusion_common::{DFSchema, ScalarValue, TableReference};
@@ -18,6 +18,9 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
+use sail_common::datetime::calendar::write_iso_timestamp_utc;
+use sail_common::datetime::parse::{TimestampParseOptions, parse_iso_timestamp_ticks};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec;
 use sail_common_datafusion::catalog::{
     LakehouseOperation, TableColumnStatus, TableKind, TableStatus,
@@ -566,6 +569,13 @@ impl PlanResolver<'_> {
                 resolved.initial_credentials.clone(),
             )
             .await?;
+        let mut option_items = options.to_vec();
+        if format.eq_ignore_ascii_case("iceberg") || format.eq_ignore_ascii_case("delta") {
+            normalize_lakehouse_timestamp_as_of_options(
+                &mut option_items,
+                &self.config.spark_timezone,
+            );
+        }
         let info = SourceInfo {
             paths: location.clone().map(|x| vec![x]).unwrap_or_default(),
             lakehouse_table: Some(lakehouse_table),
@@ -583,7 +593,7 @@ impl PlanResolver<'_> {
                     items: properties.clone(),
                 },
                 OptionLayer::OptionList {
-                    items: options.to_vec(),
+                    items: option_items,
                 },
                 OptionLayer::OptionList {
                     items: temporal_options.to_vec(),
@@ -601,7 +611,7 @@ impl PlanResolver<'_> {
         let sources = match lake_relation {
             Some((relation_provider, relation)) => vec![
                 relation_provider
-                    .create_relation(&self.ctx.state(), info, relation)
+                    .create_relation(self.session_state()?.as_ref(), info, relation)
                     .await?,
             ],
             None => {
@@ -879,22 +889,15 @@ impl PlanResolver<'_> {
             } else {
                 let schema = Arc::new(DFSchema::empty());
                 let raw_arguments = self.resolve_expressions(arguments, &schema, state).await?;
-                let mut options = None;
+                let options = self.query_config_options()?;
                 let mut arguments = Vec::with_capacity(raw_arguments.len());
                 for arg in raw_arguments {
-                    if matches!(arg, Expr::Literal(..)) || arg.is_volatile() {
-                        arguments.push(arg);
-                    } else {
-                        let opts = match &options {
-                            Some(opts) => opts,
-                            None => options.insert(Arc::new(self.effective_config_options()?)),
-                        };
-                        let folded =
-                            Self::evaluate_constant_expr_with_options(opts, &schema, arg.clone())
-                                .map(|scalar| Expr::Literal(scalar, None))
-                                .unwrap_or(arg);
-                        arguments.push(folded);
-                    }
+                    let folded = match Self::try_fold_constant_expr(&arg, &schema, &options, true)?
+                    {
+                        Some(scalar) => Expr::Literal(scalar, None),
+                        None => arg,
+                    };
+                    arguments.push(folded);
                 }
                 let table_function = match self.ctx.table_function(&canonical_function_name) {
                     Ok(f) => f,
@@ -907,9 +910,9 @@ impl PlanResolver<'_> {
                         }
                     },
                 };
-                let session_state = self.ctx.state();
+                let session_state = self.session_state()?;
                 let table_provider = table_function.create_table_provider_with_args(
-                    TableFunctionArgs::new(&arguments, &session_state),
+                    TableFunctionArgs::new(&arguments, session_state.as_ref()),
                 )?;
                 self.resolve_table_provider_with_rename(
                     table_provider,
@@ -1072,6 +1075,15 @@ impl PlanResolver<'_> {
         {
             return Ok(source);
         }
+        let mut option_items = origin.options.clone();
+        if origin.format.eq_ignore_ascii_case("iceberg")
+            || origin.format.eq_ignore_ascii_case("delta")
+        {
+            normalize_lakehouse_timestamp_as_of_options(
+                &mut option_items,
+                &self.config.spark_timezone,
+            );
+        }
         let info = SourceInfo {
             paths: origin.paths.clone(),
             lakehouse_table: None,
@@ -1082,14 +1094,14 @@ impl PlanResolver<'_> {
             sort_order: vec![],
             // TODO: detect duplicated keys in the set of options
             options: vec![OptionLayer::OptionList {
-                items: origin.options.clone(),
+                items: option_items,
             }],
             read_case_sensitive: origin.read_case_sensitive,
             snapshot_pins: pins_snapshot.then(|| state.lake_snapshot_pins()),
         };
         let source = registry
             .get_data_source(&origin.format)?
-            .create_source(&self.ctx.state(), info)
+            .create_source(self.session_state()?.as_ref(), info)
             .await?;
         if let Some(key) = source_key
             && is_reusable_source(&source)
@@ -1233,5 +1245,42 @@ fn lake_relation_access_purpose(access: LakeRelationAccess) -> TableAccessPurpos
     match access {
         LakeRelationAccess::MetadataRead => TableAccessPurpose::MetadataRead,
         LakeRelationAccess::DataRead => TableAccessPurpose::DataRead,
+    }
+}
+
+/// Canonicalizes `timestampAsOf` / `timestamp_as_of` DataFrameReader options for Delta and
+/// Iceberg using the active Spark session timezone, emitting RFC3339 UTC `...Z`.
+/// Empty or invalid strings are left untouched so downstream format validators emit their
+/// exact expected errors.
+fn normalize_lakehouse_timestamp_as_of_options(
+    items: &mut [(String, String)],
+    spark_timezone: &SparkTimeZone,
+) {
+    for (key, value) in items.iter_mut() {
+        if !(key.eq_ignore_ascii_case("timestampasof")
+            || key.eq_ignore_ascii_case("timestamp_as_of"))
+        {
+            continue;
+        }
+        if value.trim().is_empty() {
+            continue;
+        }
+        if let Ok(micros) = parse_iso_timestamp_ticks(
+            value,
+            TimeUnit::Microsecond,
+            true,
+            spark_timezone,
+            TimestampParseOptions {
+                allow_tz_for_ntz: true,
+                allow_just_time: false,
+                ..Default::default()
+            },
+        ) {
+            let mut iso = String::with_capacity(32);
+            if write_iso_timestamp_utc(&mut iso, micros, TimeUnit::Microsecond, 'T').is_ok() {
+                iso.push('Z');
+                *value = iso;
+            }
+        }
     }
 }

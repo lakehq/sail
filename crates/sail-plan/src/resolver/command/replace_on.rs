@@ -10,6 +10,7 @@ use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder};
 use sail_common::spec;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::metadata::fields_have_same_logical_type;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 
 use super::write::{ReplaceOn, TableInfo, WriteColumnMatch, WriteMode};
@@ -101,8 +102,10 @@ impl PlanResolver<'_> {
                 None => state.register_field(field),
             };
             // Match on original values, even when assignment truncates a
-            // decimal, parses a string or renames nested fields by position.
-            let name = if assigned.is_some_and(|col| &col.data_type != field.data_type()) {
+            // decimal, parses a string, narrows time precision, or renames nested fields by position.
+            let name = if assigned
+                .is_some_and(|col| !fields_have_same_logical_type(&col.field(), field.as_ref()))
+            {
                 let mut name = format!("__sail_replace_source_{index}");
                 while source.has_column_with_unqualified_name(&name)
                     || target

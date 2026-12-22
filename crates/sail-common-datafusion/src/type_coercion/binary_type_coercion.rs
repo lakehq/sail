@@ -91,11 +91,6 @@ impl<'a> BinaryTypeCoercer<'a> {
         }
     }
 
-    /// Wave 1 compat shim (removed once Wave 2 callers drop session time zone plumbing).
-    pub fn with_session_time_zone(self, _session_time_zone: Option<&'a str>) -> Self {
-        self
-    }
-
     /// Sets the spans information for the left side of the binary expression,
     /// so better diagnostics can be provided in case of errors.
     pub fn set_lhs_spans(&mut self, spans: Spans) {
@@ -977,19 +972,32 @@ fn tightest_temporal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Optio
 /// Spark set operations unify numeric/string pairs numerically in ANSI mode and
 /// keep timestamps in microseconds, including inside arrays and structs. LTZ/NTZ
 /// inputs must first be aligned using the session's timestamp cast semantics.
+///
+/// Encoded inputs (`Dictionary` / `RunEndEncoded`) are normalized up front via
+/// [`crate::data_type::normalize_coercion_encoding`] so all Sail callers (`set_op`, `values`,
+/// `lambda`, `map_zip_with`) unify logical value types without introducing transient casts to
+/// encoded target types.
 pub fn set_operation_coercion(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    ansi_mode: bool,
+) -> Option<DataType> {
+    let lhs_norm = crate::data_type::normalize_coercion_encoding(lhs_type, false);
+    let rhs_norm = crate::data_type::normalize_coercion_encoding(rhs_type, false);
+    set_operation_coercion_normalized(&lhs_norm, &rhs_norm, ansi_mode)
+}
+
+fn set_operation_coercion_normalized(
     lhs_type: &DataType,
     rhs_type: &DataType,
     ansi_mode: bool,
 ) -> Option<DataType> {
     use DataType::*;
 
-    let lhs_unwrapped = crate::data_type::unwrap_dictionary_and_ree(lhs_type);
-    let rhs_unwrapped = crate::data_type::unwrap_dictionary_and_ree(rhs_type);
-    let string_other = if lhs_unwrapped.is_string() && !rhs_unwrapped.is_string() {
-        Some((lhs_unwrapped, rhs_unwrapped))
-    } else if rhs_unwrapped.is_string() && !lhs_unwrapped.is_string() {
-        Some((rhs_unwrapped, lhs_unwrapped))
+    let string_other = if lhs_type.is_string() && !rhs_type.is_string() {
+        Some((lhs_type, rhs_type))
+    } else if rhs_type.is_string() && !lhs_type.is_string() {
+        Some((rhs_type, lhs_type))
     } else {
         None
     };
@@ -1009,14 +1017,14 @@ pub fn set_operation_coercion(
             _ => {}
         }
     }
-    match (lhs_unwrapped, rhs_unwrapped) {
+    match (lhs_type, rhs_type) {
         (Date32 | Date64, Timestamp(unit, timezone))
         | (Timestamp(unit, timezone), Date32 | Date64) => Some(Timestamp(
             timeunit_coercion(&Microsecond, unit),
             timezone.as_ref().map(|_| Arc::from("UTC")),
         )),
         _ => type_union_coercion_inner(lhs_type, rhs_type, |left, right| {
-            set_operation_coercion(left, right, ansi_mode)
+            set_operation_coercion_normalized(left, right, ansi_mode)
         }),
     }
 }
@@ -1045,19 +1053,6 @@ where
         .or_else(|| struct_coercion(lhs_type, rhs_type, coerce_fn))
         .or_else(|| map_coercion(lhs_type, rhs_type, coerce_fn))
         .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
-}
-
-/// Wave 1 compat shim forwarding to [`crate::data_type::normalize_coercion_encoding`].
-pub fn sanitize_coerced_type(data_type: &DataType) -> DataType {
-    crate::data_type::normalize_coercion_encoding(
-        data_type,
-        crate::data_type::is_simple_flat_dictionary(data_type),
-    )
-}
-
-/// Wave 1 compat shim forwarding to [`crate::data_type::normalize_coercion_encoding`].
-pub fn strip_coerced_encodings(data_type: &DataType) -> DataType {
-    crate::data_type::normalize_coercion_encoding(data_type, false)
 }
 
 /// Retain physical coercion while resolving nested logical identity for two physically aligned
@@ -1135,15 +1130,6 @@ where
         .or_else(|| map_coercion(lhs_type, rhs_type, coerce_fn))
         .or_else(|| union_coercion(lhs_type, rhs_type))
         .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
-}
-
-/// Wave 1 compat shim forwarding to [`comparison_coercion`].
-pub fn comparison_coercion_with_session_timezone(
-    lhs_type: &DataType,
-    rhs_type: &DataType,
-    _session_time_zone: Option<&str>,
-) -> Option<DataType> {
-    comparison_coercion(lhs_type, rhs_type)
 }
 
 /// Coerce a numeric/string pair to the numeric type.

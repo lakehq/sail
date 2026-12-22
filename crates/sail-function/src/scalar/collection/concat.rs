@@ -17,8 +17,6 @@ use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_functions_nested::concat::ArrayConcat;
-use sail_common_datafusion::array::transform::equals_datatype_aligned;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
@@ -84,7 +82,12 @@ impl ScalarUDFImpl for Concat {
             .collect::<Vec<_>>();
         let return_type = concat_return_type(&data_types)?;
         let nullable = args.arg_fields.iter().any(|field| field.is_nullable());
-        Ok(Arc::new(Field::new(self.name(), return_type, nullable)))
+        let target = Field::new(self.name(), return_type, nullable);
+        if matches!(target.data_type(), DataType::List(_)) {
+            let sources: Vec<&Field> = args.arg_fields.iter().map(AsRef::as_ref).collect();
+            return Ok(Arc::new(coerced_type_field(&target, &sources)?));
+        }
+        Ok(Arc::new(target))
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
@@ -115,7 +118,7 @@ impl ScalarUDFImpl for Concat {
         Ok(arg_types
             .iter()
             .map(|dt| {
-                if is_atomic_temporal_or_interval(unwrap_dictionary_and_ree(dt)) {
+                if is_atomic_temporal_or_interval(dt) {
                     return_type.clone()
                 } else {
                     dt.clone()
@@ -521,7 +524,7 @@ fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType
             Ok(Some(DataType::List(Arc::new(merged))))
         }
         (DataType::Null, other) | (other, DataType::Null) => Ok(Some(other.clone())),
-        _ if equals_datatype_aligned(left, right) => {
+        _ if left.equals_datatype(right) => {
             Ok(Some(coerce_nested_type(left.clone(), &[left, right])?))
         }
         _ => match try_type_union_resolution(&[left.clone(), right.clone()]) {

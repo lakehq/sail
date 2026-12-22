@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use arrow::array::new_null_array;
 use arrow_schema::{DataType, Field, FieldRef};
 use datafusion::common::{exec_datafusion_err, exec_err, internal_err};
 use datafusion::error::Result;
@@ -12,10 +13,12 @@ use datafusion::logical_expr::{
 use datafusion::scalar::ScalarValue;
 use parquet_variant_compute::VariantArray;
 use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common_datafusion::display::write_spark_variant_json;
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_encoded_field};
+use sail_common_datafusion::variant::write_spark_variant_json;
 
 use crate::error::invalid_arg_count_exec_err;
-use crate::scalar::datetime::utils::common::is_valid_spark_timezone_const;
+use crate::scalar::datetime::utils::common::unpack_if_encoded;
+use crate::scalar::datetime::utils::structured::PinnedTimeZone;
 use crate::scalar::variant::utils::helper::try_field_as_variant_array;
 
 /// Converts a variant ColumnarValue to a Utf8View JSON string representation.
@@ -24,7 +27,8 @@ pub fn variant_to_json_columnar(
     arg: &ColumnarValue,
     timezone: &SparkTimeZone,
 ) -> Result<ColumnarValue> {
-    match arg {
+    let unpacked = unpack_if_encoded(arg.clone())?;
+    match &unpacked {
         ColumnarValue::Scalar(scalar) => match scalar {
             ScalarValue::Null => Ok(ColumnarValue::Scalar(ScalarValue::Utf8View(None))),
             ScalarValue::Struct(variant_array) => {
@@ -48,6 +52,10 @@ pub fn variant_to_json_columnar(
             _ => exec_err!("Unsupported data type: {}", scalar.data_type()),
         },
         ColumnarValue::Array(arr) => match arr.data_type() {
+            DataType::Null => Ok(ColumnarValue::Array(new_null_array(
+                &DataType::Utf8View,
+                arr.len(),
+            ))),
             DataType::Struct(_) => {
                 let variant_array = VariantArray::try_new(arr.as_ref())?;
                 let mut builder =
@@ -80,21 +88,18 @@ pub fn variant_to_json_columnar(
 /// - options: an optional MAP (not yet implemented — currently rejected at runtime)
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct VariantToJsonUdf {
-    timezone: Arc<str>,
-    parsed_timezone: Option<SparkTimeZone>,
+    timezone: PinnedTimeZone,
     signature: Signature,
 }
 
 impl VariantToJsonUdf {
     pub fn timezone(&self) -> &str {
-        &self.timezone
+        self.timezone.as_str()
     }
 
     pub fn new(timezone: Arc<str>) -> Self {
-        let parsed_timezone = SparkTimeZone::parse(&timezone).ok();
         Self {
-            timezone,
-            parsed_timezone,
+            timezone: PinnedTimeZone::new(timezone),
             signature: Signature::user_defined(Volatility::Immutable),
         }
     }
@@ -135,7 +140,9 @@ impl ScalarUDFImpl for VariantToJsonUdf {
         Ok(Arc::new(Field::new(
             self.name(),
             DataType::Utf8View,
-            arg.is_nullable() || arg.data_type().is_null(),
+            arg.is_nullable()
+                || arg.data_type().is_null()
+                || unpacked_values_nullable(arg.data_type()),
         )))
     }
 
@@ -147,13 +154,12 @@ impl ScalarUDFImpl for VariantToJsonUdf {
             .arg_fields
             .first()
             .ok_or_else(|| exec_datafusion_err!("missing argument field metadata"))?;
+        let unwrapped = unwrap_encoded_field(field.as_ref());
+        if !unwrapped.data_type().is_null() {
+            try_field_as_variant_array(&unwrapped)?;
+        }
 
-        try_field_as_variant_array(field.as_ref())?;
-
-        let tz = match self.parsed_timezone {
-            Some(tz) => tz,
-            None => is_valid_spark_timezone_const(&self.timezone)?,
-        };
+        let tz = self.timezone.resolve()?;
         let first = args
             .args
             .first()

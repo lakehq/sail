@@ -57,10 +57,7 @@ use crate::listing::helpers::{
 use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
-use crate::listing::source::{
-    ListingScanInput, ListingSinkInput, project_sink_with_session_timezone,
-    scan_exec_with_session_timezone,
-};
+use crate::listing::source::{ListingScanInput, ListingSinkInput};
 use crate::listing::staged_commit::{
     StagedFileWriteCommitExec, StagedFileWriteExec, staging_directory_path,
 };
@@ -207,25 +204,28 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
             )))));
         };
 
-        let read_format = &source.config().read_format;
-        let scan_input = ListingScanInput {
-            object_store_url,
-            file_groups,
-            constraints: source.config().constraints.clone(),
-            projection,
-            limit,
-            preserve_order: false,
-            output_ordering,
-            statistics,
-            output_partitioning: partitioning,
-            schema: source.config().schema.clone(),
-            compression: source.config().compression,
-        };
-        let plan: Arc<dyn ExecutionPlan> = if read_format.uses_text_session_timezone() {
-            scan_exec_with_session_timezone(read_format.as_ref(), session, scan_input).await?
-        } else {
-            DataSourceExec::from_data_source(read_format.scan(session, scan_input).await?)
-        };
+        let config = source
+            .config()
+            .read_format
+            .scan(
+                session,
+                ListingScanInput {
+                    object_store_url,
+                    file_groups,
+                    constraints: source.config().constraints.clone(),
+                    projection,
+                    limit,
+                    preserve_order: false,
+                    output_ordering,
+                    statistics,
+                    output_partitioning: partitioning,
+                    schema: source.config().schema.clone(),
+                    compression: source.config().compression,
+                },
+            )
+            .await?;
+
+        let plan = DataSourceExec::from_data_source(config);
         let names = scan.projected_schema.fields();
         if prepared.is_some()
             && !plan
@@ -379,20 +379,21 @@ async fn plan_file_write(
     // Without a bucket sort, the DataFusion file sink keeps the order of its input in each file.
     let sort_order = create_sort_order(session, sort_by.clone(), logical_input.schema())?
         .or_else(|| input_ordering.map(Into::into));
-    let mut sink_input = ListingSinkInput {
-        input: physical_input,
-        sink: conf,
-        partition_time_zone: partition_time_zone.clone(),
-        partition_ansi_mode: ansi,
-        sort_order,
-        write_id,
-        overwrite: overwrite.clone(),
-        catalog_commit: catalog_commit.clone(),
-    };
-    if format.uses_text_session_timezone() {
-        project_sink_with_session_timezone(session, &mut sink_input)?;
-    }
-    let plan = format.sink(session, sink_input).await?;
+    let plan = format
+        .sink(
+            session,
+            ListingSinkInput {
+                input: physical_input,
+                sink: conf,
+                partition_time_zone: partition_time_zone.clone(),
+                partition_ansi_mode: ansi,
+                sort_order,
+                write_id,
+                overwrite: overwrite.clone(),
+                catalog_commit: catalog_commit.clone(),
+            },
+        )
+        .await?;
     let plan: Arc<dyn ExecutionPlan> = if partition_by.is_empty() || writes_table_directory {
         plan
     } else {

@@ -216,16 +216,22 @@ async fn build_overwrite_if_plan(
         single_stream_cdf,
     )?;
     let target_schema = write_context.final_schema_ref()?;
-    let session_timezone = sail_common_datafusion::session::time_zone::session_time_zone(
-        ctx.session().config_options(),
-    );
+    let case_sensitive = ctx
+        .session()
+        .config()
+        .get_extension::<sail_common_datafusion::session::config::SessionConfigService>()
+        .map(|service| service.get_option("spark.sql.caseSensitive"))
+        .transpose()?
+        .flatten()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
 
     writer_options.materialized_row_tracking_columns = tracking.clone();
     let (aligned_new, aligned_old) = align_schemas_for_union(
+        ctx.session(),
         with_new_row_defaults(Arc::clone(&input), &tracking)?,
         old_data_plan,
         target_schema.as_ref(),
-        session_timezone,
+        case_sensitive,
     )?;
     let union_plan = if single_stream_cdf {
         use sail_common_datafusion::datasource::RowLevelOperationType;
@@ -244,10 +250,11 @@ async fn build_overwrite_if_plan(
         )
         .await?;
         let (_, deleted) = align_schemas_for_union(
+            ctx.session(),
             aligned_new.clone(),
             with_new_row_defaults(deleted, &tracking)?,
             target_schema.as_ref(),
-            session_timezone,
+            case_sensitive,
         )?;
         UnionExec::try_new(vec![
             tag_row_operation(aligned_new, RowLevelOperationType::Insert)?,
@@ -274,8 +281,13 @@ async fn build_overwrite_if_plan(
         let deleted = super::change_data::tag_change_rows(deleted, &table_schema, "delete")?;
         let inserted = datafusion::physical_plan::execution_plan::reset_plan_states(input.clone())?;
         let inserted = super::change_data::tag_change_rows(inserted, &input_schema, "insert")?;
-        let (inserted, deleted) =
-            align_schemas_for_union(inserted, deleted, target_schema.as_ref(), session_timezone)?;
+        let (inserted, deleted) = align_schemas_for_union(
+            ctx.session(),
+            inserted,
+            deleted,
+            target_schema.as_ref(),
+            case_sensitive,
+        )?;
         let changes = UnionExec::try_new(vec![inserted, deleted])?;
         Some(super::change_data::build_change_data_writer(
             ctx,

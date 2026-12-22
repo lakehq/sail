@@ -2,12 +2,11 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, NullArray, UInt64Array, new_empty_array};
+use datafusion::arrow::array::{Array, ArrayRef, NullArray, UInt64Array};
 use datafusion::arrow::compute::take_arrays;
-use datafusion::arrow::datatypes::DataType;
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, plan_err};
-use datafusion_expr::{ColumnarValue, LambdaArgument, ValueOrLambda};
+use datafusion_common::{Result, exec_datafusion_err, plan_err};
+use datafusion_expr::{LambdaArgument, ValueOrLambda};
 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
@@ -29,42 +28,13 @@ pub(crate) fn value_lambda_pair<'a, V: std::fmt::Debug, L: std::fmt::Debug>(
 }
 // SPDX-SnippetEnd
 
-fn run_ends_overflows(run_ends_dt: &DataType, num_rows: usize) -> bool {
-    match run_ends_dt {
-        DataType::Int16 => i16::try_from(num_rows).is_err(),
-        DataType::Int32 => i32::try_from(num_rows).is_err(),
-        DataType::Int64 => i64::try_from(num_rows).is_err(),
-        _ => false,
-    }
-}
-
-/// Materializes a lambda evaluation result to an array of `num_rows`, peeling any outer
-/// `RunEndEncoded` scalar wrapper whose run-ends index type cannot represent `num_rows`
-/// (e.g. `Int16` run ends when `num_rows > i16::MAX`).
-fn materialize_lambda_value(value: ColumnarValue, num_rows: usize) -> Result<ArrayRef> {
-    match value {
-        ColumnarValue::Array(array) => Ok(array),
-        ColumnarValue::Scalar(scalar) => {
-            if num_rows == 0 {
-                return Ok(new_empty_array(&scalar.data_type()));
-            }
-            let mut current = &scalar;
-            while let ScalarValue::RunEndEncoded(run_ends, _, inner) = current
-                && run_ends_overflows(run_ends.data_type(), num_rows)
-            {
-                current = inner.as_ref();
-            }
-            current.to_array_of_size(num_rows)
-        }
-    }
-}
-
 pub(crate) fn evaluate_lambda_rows(lambda: &LambdaArgument, rows: &[u64]) -> Result<ArrayRef> {
     let indices = UInt64Array::from(rows.to_vec());
     let dummy = || Ok(Arc::new(NullArray::new(rows.len())) as ArrayRef);
 
-    let value = lambda.evaluate(&[&dummy], |arrays| Ok(take_arrays(arrays, &indices, None)?))?;
-    materialize_lambda_value(value, rows.len())
+    lambda
+        .evaluate(&[&dummy], |arrays| Ok(take_arrays(arrays, &indices, None)?))?
+        .into_array(rows.len())
 }
 
 /// Like [`evaluate_lambda_rows`] for every row, without gathering the captures.
@@ -73,8 +43,9 @@ pub(crate) fn evaluate_lambda_all_rows(
     number_rows: usize,
 ) -> Result<ArrayRef> {
     let dummy = || Ok(Arc::new(NullArray::new(number_rows)) as ArrayRef);
-    let value = lambda.evaluate(&[&dummy], |arrays| Ok(arrays.to_vec()))?;
-    materialize_lambda_value(value, number_rows)
+    lambda
+        .evaluate(&[&dummy], |arrays| Ok(arrays.to_vec()))?
+        .into_array(number_rows)
 }
 
 pub(crate) fn evaluate_lambdas_until_null(

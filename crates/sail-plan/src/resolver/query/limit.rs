@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use datafusion_common::ScalarValue;
-use datafusion_common::tree_node::TreeNode;
-use datafusion_expr::{EmptyRelation, Expr, Extension, Limit, LogicalPlan, Volatility};
+use datafusion_common::{DFSchema, ScalarValue};
+use datafusion_expr::{EmptyRelation, Expr, Extension, Limit, LogicalPlan};
 use sail_common::spec;
 use sail_logical_plan::tail::TailNode;
 
@@ -24,28 +23,12 @@ impl PlanResolver<'_> {
             .resolve_query_plan_with_hidden_fields(input, state)
             .await?;
         let in_view = state.view_definition_mut().is_some();
+        let empty_schema = DFSchema::empty();
+        let options = self.query_config_options()?;
         let fold_bound = |expr: Expr| -> PlanResult<Expr> {
-            if matches!(expr, Expr::Literal(..)) || expr.is_volatile() {
-                return Ok(expr);
-            }
-            if in_view
-                && expr.exists(|node| {
-                    Ok(match node {
-                        Expr::ScalarFunction(f) => {
-                            f.func.signature().volatility != Volatility::Immutable
-                        }
-                        Expr::HigherOrderFunction(f) => {
-                            f.func.signature().volatility != Volatility::Immutable
-                        }
-                        _ => false,
-                    })
-                })?
-            {
-                return Ok(expr);
-            }
-            match self.evaluate_constant_expr(expr.clone(), input.schema()) {
-                Ok(scalar) => Ok(Expr::Literal(scalar, None)),
-                Err(_) => Ok(expr),
+            match PlanResolver::try_fold_constant_expr(&expr, &empty_schema, &options, !in_view)? {
+                Some(scalar) => Ok(Expr::Literal(scalar, None)),
+                None => Ok(expr),
             }
         };
         let skip = if let Some(skip) = skip {

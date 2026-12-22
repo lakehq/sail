@@ -11,13 +11,13 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use sail_common::datetime::calendar::{MILLIS_PER_DAY, iso_weekday_zero_monday};
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use crate::error::invalid_arg_count_exec_err;
 use crate::scalar::datetime::utils::common::{
-    DateCol, StrMemo, StringArgAccessor, scalar_str_ref, short_circuit_empty_or_null,
+    DateCol, StringArgAccessor, scalar_str_ref, short_circuit_empty_or_null,
     unpack_array_if_encoded, wrap_columnar_output,
 };
+use crate::scalar::string::utils::memo::StrMemo;
 
 /// Spark-compatible `next_day` expression across the full `±5.88M`-year `Date32` / `Date64` range.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -138,7 +138,7 @@ impl ScalarUDFImpl for NextDay {
                 continue;
             };
             let target_opt =
-                *dow_memo.get_or_try_insert(raw, |s| match parse_day_of_week_mon0(s) {
+                *dow_memo.get_or_try_insert_ref(raw, |s| match parse_day_of_week_mon0(s) {
                     Some(w) => Ok(Some(w)),
                     None if ansi_mode => illegal_day_of_week_err(s),
                     None => Ok(None),
@@ -159,7 +159,7 @@ impl ScalarUDFImpl for NextDay {
                 arg_types.len(),
             ));
         };
-        let date_coerced = match unwrap_dictionary_and_ree(date_dt) {
+        let date_coerced = match date_dt {
             DataType::Date32 | DataType::Date64 => date_dt.clone(),
             DataType::Null | DataType::Timestamp(_, _) => DataType::Date32,
             t if t.is_string() => DataType::Date32,
@@ -169,7 +169,7 @@ impl ScalarUDFImpl for NextDay {
                 );
             }
         };
-        let dow_coerced = match unwrap_dictionary_and_ree(dow_dt) {
+        let dow_coerced = match dow_dt {
             DataType::Null => DataType::Utf8,
             t if t.is_string() => dow_dt.clone(),
             _ => {

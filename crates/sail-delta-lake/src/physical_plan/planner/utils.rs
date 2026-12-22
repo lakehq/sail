@@ -3,14 +3,14 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
-use datafusion::common::config::ConfigOptions;
+use datafusion::catalog::Session;
 use datafusion::common::{
-    Column as LogicalColumn, DataFusionError, Result, ScalarValue, ToDFSchema,
+    Column as LogicalColumn, DFSchema, DataFusionError, Result, ScalarValue, ToDFSchema,
 };
 use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction};
 use datafusion::logical_expr::{Expr, ScalarUDF};
 use datafusion::physical_expr::expressions::{CastExpr, Column};
-use datafusion::physical_expr::{LexRequirement, PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -19,12 +19,12 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion_functions_nested::extract::array_element_udf;
 use datafusion_functions_nested::map_extract::map_extract_udf;
-use sail_common::datetime::calendar::unit_rank;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
-use sail_function::scalar::datetime::convert_tz::ConvertTz;
-use sail_function::scalar::datetime::timestamp_cast::TimestampUnitDownscale;
+use sail_function::scalar::datetime::timestamp_cast::{
+    build_store_assignment_timestamp_physical_expr, store_assignment_timestamp_target_type,
+};
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use url::Url;
 
@@ -356,102 +356,45 @@ pub fn build_standard_write_layers(
 }
 
 pub(super) fn cast_expr_for_union(
+    session: &dyn Session,
+    df_schema: &DFSchema,
     expr: Arc<dyn PhysicalExpr>,
-    from_type: &DataType,
+    from_field: &Field,
     to_type: &DataType,
-    input_schema: &Schema,
-    session_timezone: Option<&str>,
-    config_options: &Arc<ConfigOptions>,
+    case_sensitive: bool,
 ) -> Result<Arc<dyn PhysicalExpr>> {
-    if from_type == to_type {
+    if from_field.data_type() == to_type {
         return Ok(expr);
     }
 
-    match (from_type, to_type) {
-        (DataType::Timestamp(unit_from, None), DataType::Timestamp(unit_to, Some(target_tz))) => {
-            let tz: Arc<str> = Arc::from(session_timezone.unwrap_or("UTC"));
-            let mut out: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
-                Arc::new(ScalarUDF::from(ConvertTz::cast_ntz_to_ltz(tz, false))),
-                vec![expr],
-                input_schema,
-                Arc::clone(config_options),
-            )?);
-            let mut out_type = DataType::Timestamp(*unit_from, Some(Arc::from("UTC")));
-            if unit_rank(*unit_from) > unit_rank(*unit_to) {
-                out = Arc::new(ScalarFunctionExpr::try_new(
-                    Arc::new(ScalarUDF::from(TimestampUnitDownscale::new(*unit_to, true))),
-                    vec![out],
-                    input_schema,
-                    Arc::clone(config_options),
-                )?);
-                out_type = DataType::Timestamp(*unit_to, Some(Arc::from("UTC")));
-            } else if unit_rank(*unit_from) < unit_rank(*unit_to) {
-                out_type = DataType::Timestamp(*unit_to, Some(Arc::clone(target_tz)));
-                out = Arc::new(CastExpr::new(out, out_type.clone(), None));
-            }
-            if out_type != *to_type {
-                out = Arc::new(CastExpr::new(out, to_type.clone(), None));
-            }
-            Ok(out)
+    if let Some(target_dt) = store_assignment_timestamp_target_type(
+        from_field.data_type(),
+        to_type,
+        true,
+        case_sensitive,
+    )? {
+        let mut out = build_store_assignment_timestamp_physical_expr(
+            session,
+            df_schema,
+            from_field.name(),
+            from_field,
+            &target_dt,
+        )?;
+        if target_dt != *to_type {
+            out = Arc::new(CastExpr::new(out, to_type.clone(), None));
         }
-        (DataType::Timestamp(unit_from, Some(_)), DataType::Timestamp(unit_to, None)) => {
-            let tz: Arc<str> = Arc::from(session_timezone.unwrap_or("UTC"));
-            let mut out: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
-                Arc::new(ScalarUDF::from(ConvertTz::cast_ltz_to_ntz(tz, false))),
-                vec![expr],
-                input_schema,
-                Arc::clone(config_options),
-            )?);
-            if unit_rank(*unit_from) > unit_rank(*unit_to) {
-                out = Arc::new(ScalarFunctionExpr::try_new(
-                    Arc::new(ScalarUDF::from(TimestampUnitDownscale::new(
-                        *unit_to, false,
-                    ))),
-                    vec![out],
-                    input_schema,
-                    Arc::clone(config_options),
-                )?);
-            } else if unit_rank(*unit_from) < unit_rank(*unit_to) {
-                out = Arc::new(CastExpr::new(out, to_type.clone(), None));
-            }
-            Ok(out)
-        }
-        (
-            DataType::Timestamp(unit_from, Some(_)),
-            DataType::Timestamp(unit_to, Some(target_tz)),
-        ) if unit_rank(*unit_from) > unit_rank(*unit_to) => {
-            let mut out: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
-                Arc::new(ScalarUDF::from(TimestampUnitDownscale::new(*unit_to, true))),
-                vec![expr],
-                input_schema,
-                Arc::clone(config_options),
-            )?);
-            if target_tz.as_ref() != "UTC" {
-                out = Arc::new(CastExpr::new(out, to_type.clone(), None));
-            }
-            Ok(out)
-        }
-        (DataType::Timestamp(unit_from, None), DataType::Timestamp(unit_to, None))
-            if unit_rank(*unit_from) > unit_rank(*unit_to) =>
-        {
-            Ok(Arc::new(ScalarFunctionExpr::try_new(
-                Arc::new(ScalarUDF::from(TimestampUnitDownscale::new(
-                    *unit_to, false,
-                ))),
-                vec![expr],
-                input_schema,
-                Arc::clone(config_options),
-            )?))
-        }
-        _ => Ok(Arc::new(CastExpr::new(expr, to_type.clone(), None))),
+        return Ok(out);
     }
+
+    Ok(Arc::new(CastExpr::new(expr, to_type.clone(), None)))
 }
 
 pub fn align_schemas_for_union(
+    session: &dyn Session,
     new_data_plan: Arc<dyn ExecutionPlan>,
     old_data_plan: Arc<dyn ExecutionPlan>,
     target_schema: &Schema,
-    session_timezone: Option<&str>,
+    case_sensitive: bool,
 ) -> Result<(Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> {
     let new_schema = new_data_plan.schema();
     let old_schema = old_data_plan.schema();
@@ -463,7 +406,8 @@ pub fn align_schemas_for_union(
         ));
     }
 
-    let config_options = Arc::new(ConfigOptions::default());
+    let new_df_schema = new_schema.as_ref().clone().to_dfschema()?;
+    let old_df_schema = old_schema.as_ref().clone().to_dfschema()?;
     let mut new_projections = Vec::with_capacity(new_schema.fields().len());
     let mut old_projections = Vec::with_capacity(new_schema.fields().len());
 
@@ -487,23 +431,23 @@ pub fn align_schemas_for_union(
 
         let new_col = Arc::new(Column::new(field.name(), i)) as Arc<dyn PhysicalExpr>;
         let new_expr = cast_expr_for_union(
+            session,
+            &new_df_schema,
             new_col,
-            field.data_type(),
+            field,
             target_type,
-            new_schema.as_ref(),
-            session_timezone,
-            &config_options,
+            case_sensitive,
         )?;
         new_projections.push((new_expr, field.name().clone()));
 
         let old_col = Arc::new(Column::new(field.name(), old_idx)) as Arc<dyn PhysicalExpr>;
         let old_expr = cast_expr_for_union(
+            session,
+            &old_df_schema,
             old_col,
-            old_field.data_type(),
+            old_field,
             target_type,
-            old_schema.as_ref(),
-            session_timezone,
-            &config_options,
+            case_sensitive,
         )?;
         old_projections.push((old_expr, field.name().clone()));
     }
@@ -1269,8 +1213,11 @@ mod tests {
             MemorySourceConfig::try_new_exec(&[vec![old_batch.clone()]], old_batch.schema(), None)
                 .unwrap();
 
+        let session = datafusion::prelude::SessionContext::new();
+        let state = session.state();
         let (aligned_new, aligned_old) =
-            align_schemas_for_union(new_plan, old_plan, target_schema.as_ref(), None).unwrap();
+            align_schemas_for_union(&state, new_plan, old_plan, target_schema.as_ref(), false)
+                .unwrap();
         let union_plan: Arc<dyn ExecutionPlan> =
             UnionExec::try_new(vec![aligned_new, aligned_old]).unwrap();
 
@@ -1337,13 +1284,17 @@ mod tests {
             MemorySourceConfig::try_new_exec(&[vec![old_batch]], target_schema.clone(), None)
                 .unwrap();
 
-        let (aligned_new, aligned_old) = align_schemas_for_union(
-            new_plan,
-            old_plan,
-            target_schema.as_ref(),
-            Some("America/Los_Angeles"),
+        let mut config = datafusion::prelude::SessionConfig::new();
+        sail_common_datafusion::session::time_zone::set_spark_session_time_zone(
+            config.options_mut(),
+            "America/Los_Angeles",
         )
         .unwrap();
+        let session = datafusion::prelude::SessionContext::new_with_config(config);
+        let state = session.state();
+        let (aligned_new, aligned_old) =
+            align_schemas_for_union(&state, new_plan, old_plan, target_schema.as_ref(), false)
+                .unwrap();
         let union_plan: Arc<dyn ExecutionPlan> =
             UnionExec::try_new(vec![aligned_new, aligned_old]).unwrap();
 

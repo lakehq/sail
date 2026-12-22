@@ -3,25 +3,28 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::optimizer::simplify_expressions::SimplifyExpressions as DataFusionSimplifyExpressions;
+use datafusion::optimizer::simplify_expressions::{
+    ExprSimplifier, SimplifyExpressions as DataFusionSimplifyExpressions,
+};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, Result, ScalarValue};
 use datafusion_expr::expr::{Alias, Cast};
 use datafusion_expr::expr_rewriter::NamePreserver;
-use datafusion_expr::logical_plan::Projection;
+use datafusion_expr::logical_plan::{Extension, Projection};
+use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     AggregateUDF, BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, WindowFunctionDefinition,
     WriteOp, lit,
 };
-use sail_common_datafusion::array::transform::{can_relabel_zero_copy, relabel_array};
+use sail_common_datafusion::array::record_batch::{can_relabel_zero_copy, relabel_array};
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::hll_sketch::HllSketchAgg;
+use sail_logical_plan::row_level::RowLevelWriteNode;
 
 use crate::nested_cast::rewrite_plan_casts;
-use crate::type_coercion::{is_explicit_cast_target, sync_explicit_cast_field};
 
 /// Extend the existing simplification pass with exact numeric widening comparisons.
 #[derive(Debug, Default)]
@@ -47,7 +50,7 @@ impl OptimizerRule for SimplifyExpressions {
                 let orig_nested_fields = capture_projection_nested_fields(&plan);
                 self.0
                     .rewrite(plan, config)?
-                    .transform_data(sync_explicit_cast_nullability)?
+                    .transform_data(|plan| simplify_row_level_commit_predicates(plan, config))?
                     .transform_data(|plan| {
                         restore_projection_nested_types(plan, orig_nested_fields)
                     })
@@ -113,12 +116,118 @@ pub(crate) fn plan_expr_schema(plan: &LogicalPlan) -> Result<DFSchema> {
     }
 }
 
+/// Returns whether `field` represents an explicit target field on `Expr::Cast` rather than
+/// DataFusion's type-only cast sentinel (`name.is_empty() && is_nullable() && metadata.is_empty()`).
+pub(crate) fn is_explicit_cast_target(field: &Field) -> bool {
+    !(field.name().is_empty() && field.is_nullable() && field.metadata().is_empty())
+}
+
+/// Synchronizes an explicit-target `Expr::Cast` field's nullability with DataFusion's logical
+/// `Expr::Cast::to_field` nullability (`inner.nullable(schema)`), so physical
+/// `CastExpr::resolved_target_field` (which uses `field.is_nullable()` verbatim) cannot diverge
+/// from the logical schema.
+pub(crate) fn sync_explicit_cast_field(
+    field: FieldRef,
+    inner: &Expr,
+    schema: &DFSchema,
+) -> (FieldRef, bool) {
+    if is_explicit_cast_target(&field)
+        && let Ok(inner_nullable) = inner.nullable(schema)
+        && inner_nullable != field.is_nullable()
+    {
+        let mut synced = field.as_ref().clone().with_nullable(inner_nullable);
+        if !is_explicit_cast_target(&synced) {
+            synced = synced.with_name("cast");
+        }
+        return (Arc::new(synced), true);
+    }
+    (field, false)
+}
+
+/// Synchronizes every explicit-target `Expr::Cast` field's nullability inside `expr` against
+/// `schema`.
+pub fn sync_explicit_cast_fields_in_expr(
+    expr: Expr,
+    schema: &DFSchema,
+) -> Result<Transformed<Expr>> {
+    expr.transform_up(|expr| match expr {
+        Expr::Cast(Cast { expr: inner, field }) => {
+            let (field, changed) = sync_explicit_cast_field(field, &inner, schema);
+            Ok(Transformed::new_transformed(
+                Expr::Cast(Cast::new_from_field(inner, field)),
+                changed,
+            ))
+        }
+        other => Ok(Transformed::no(other)),
+    })
+}
+
+/// Final optimizer rule synchronizing every surviving explicit-target `Expr::Cast` field's
+/// nullability (`field.is_nullable() = inner.nullable(schema)`) across both normal plan
+/// expressions and `RowLevelWriteNode` commit predicates.
+#[derive(Debug, Default)]
+pub struct SyncExplicitCastFields;
+
+impl OptimizerRule for SyncExplicitCastFields {
+    fn name(&self) -> &str {
+        "sync_explicit_cast_fields"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        if let LogicalPlan::Extension(ref ext) = plan
+            && let Some(node) = ext.node.as_any().downcast_ref::<RowLevelWriteNode>()
+        {
+            let res = node.map_commit_predicates(|expr, schema| {
+                Ok(sync_explicit_cast_fields_in_expr(expr, schema)?.data)
+            })?;
+            if res.transformed {
+                return Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+                    node: Arc::new(res.data),
+                })));
+            }
+            return Ok(Transformed::no(plan));
+        }
+        sync_explicit_cast_nullability(plan)
+    }
+}
+
+fn simplify_row_level_commit_predicates(
+    plan: LogicalPlan,
+    config: &dyn OptimizerConfig,
+) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::Extension(ext) = &plan else {
+        return Ok(Transformed::no(plan));
+    };
+    let Some(node) = ext.node.as_any().downcast_ref::<RowLevelWriteNode>() else {
+        return Ok(Transformed::no(plan));
+    };
+    let res = node.map_commit_predicates(|expr, schema| {
+        let info = SimplifyContext::builder()
+            .with_schema(Arc::clone(schema))
+            .with_config_options(config.options())
+            .with_query_execution_start_time(config.query_execution_start_time())
+            .build();
+        ExprSimplifier::new(info).simplify(expr)
+    })?;
+    if !res.transformed {
+        return Ok(Transformed::no(plan));
+    }
+    Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+        node: Arc::new(res.data),
+    })))
+}
+
 /// Keeps every explicit-target `Expr::Cast` field's nullability aligned with DataFusion's logical
 /// `Expr::Cast::to_field` nullability (`inner.nullable(schema)`) after expression simplification
-/// narrows or changes sub-expression nullability (e.g. folding `CASE WHEN 1 = 1 THEN col END` to
-/// non-null `col`). Without this sync, physical `CastExpr::resolved_target_field` continues to
-/// emit the stale `field.is_nullable()` while logical typing and `ResolveLambdaVariables` derive
-/// the narrowed nullability from `inner`.
+/// or outer-join elimination narrows or changes sub-expression nullability.
 fn sync_explicit_cast_nullability(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     let mut has_explicit_cast = false;
     plan.apply_expressions(|expr| {
@@ -139,34 +248,10 @@ fn sync_explicit_cast_nullability(plan: LogicalPlan) -> Result<Transformed<Logic
     }
     let schema = plan_expr_schema(&plan)?;
     let names = NamePreserver::new(&plan);
-    let sync_casts = |expr: Expr| -> Result<Transformed<Expr>> {
-        expr.transform_up(|expr| match expr {
-            Expr::Cast(Cast { expr: inner, field }) => {
-                let (field, changed) = sync_explicit_cast_field(field, &inner, &schema);
-                Ok(Transformed::new_transformed(
-                    Expr::Cast(Cast::new_from_field(inner, field)),
-                    changed,
-                ))
-            }
-            other => Ok(Transformed::no(other)),
-        })
-    };
     let rewrite = |expr: Expr| {
         let name = names.save(&expr);
-        let mut result = sync_casts(expr)?;
-        if result
-            .data
-            .exists(|e| Ok(matches!(e, Expr::HigherOrderFunction(_))))?
-        {
-            let resolved = result.data.resolve_lambda_variables(&schema)?;
-            if resolved.transformed {
-                let synced = sync_casts(resolved.data)?;
-                result = Transformed::yes(synced.data);
-            } else {
-                result.data = resolved.data;
-            }
-        }
-        Ok(result.update_data(|expr| name.restore(expr)))
+        sync_explicit_cast_fields_in_expr(expr, &schema)
+            .map(|result| result.update_data(|expr| name.restore(expr)))
     };
     plan.map_expressions(|expr| {
         if matches!(expr, Expr::GroupingSet(_)) {

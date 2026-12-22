@@ -18,11 +18,7 @@ use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use num::Float;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::metadata::coerced_type_field;
-use sail_common_datafusion::type_coercion::binary_type_coercion::{
-    cast_forces_nullable, comparison_coercion,
-};
+use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 
 #[derive(Debug, Hash, Eq, PartialEq)]
 pub struct ArrayPosition {
@@ -71,36 +67,33 @@ impl ScalarUDFImpl for ArrayPosition {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> DataFusionResult<Vec<DataType>> {
-        let [array_arg, element_arg] = arg_types else {
+        if arg_types.len() != 2 {
             return exec_err!("array_position function takes exactly two arguments");
-        };
+        }
 
-        let coerce_list_item = |field: &FieldRef| -> DataFusionResult<(FieldRef, DataType)> {
-            let element_type = coerced_element_type(field.data_type(), element_arg)?;
-            let nullable =
-                field.is_nullable() || cast_forces_nullable(field.data_type(), &element_type);
-            let target = Field::new_list_field(element_type.clone(), nullable);
-            let item_field = if unwrap_dictionary_and_ree(&element_type).is_nested()
-                && unwrap_dictionary_and_ree(element_arg).is_nested()
-            {
-                let rhs_field = Field::new("", element_arg.clone(), true);
-                coerced_type_field(&target, &[field.as_ref(), &rhs_field])?
-            } else {
-                coerced_type_field(&target, &[field.as_ref()])?
-            };
-            Ok((Arc::new(item_field), element_type))
-        };
-
-        let (array_type, element_type) = match array_arg {
+        let element_type = &arg_types[1];
+        let (array_type, element_type) = match &arg_types[0] {
             DataType::List(field)
             | DataType::ListView(field)
             | DataType::FixedSizeList(field, _) => {
-                let (item_field, element_type) = coerce_list_item(field)?;
-                (DataType::List(item_field), element_type)
+                let element_type = coerced_element_type(field.data_type(), element_type)?;
+                (
+                    DataType::List(Arc::new(Field::new_list_field(
+                        element_type.clone(),
+                        field.is_nullable(),
+                    ))),
+                    element_type,
+                )
             }
             DataType::LargeList(field) | DataType::LargeListView(field) => {
-                let (item_field, element_type) = coerce_list_item(field)?;
-                (DataType::LargeList(item_field), element_type)
+                let element_type = coerced_element_type(field.data_type(), element_type)?;
+                (
+                    DataType::LargeList(Arc::new(Field::new_list_field(
+                        element_type.clone(),
+                        field.is_nullable(),
+                    ))),
+                    element_type,
+                )
             }
             array_type => {
                 return exec_err!("array_position does not support type '{array_type:?}'");

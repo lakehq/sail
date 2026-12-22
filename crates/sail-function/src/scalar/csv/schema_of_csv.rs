@@ -12,18 +12,15 @@ use datafusion_expr::{
 };
 use datafusion_expr_common::signature::Volatility;
 use datafusion_functions::utils::make_scalar_function;
-use sail_common::datetime::timezone::SparkTimeZone;
 
 use crate::scalar::csv::options::{
     CsvFunction, find_option, find_option_with_alias, parse_bool_option, reject_null_entries,
     validate_options,
 };
-use crate::scalar::datetime::utils::common::{
-    StringArgAccessor, is_valid_spark_timezone_const, unpack_array_if_encoded,
-};
+use crate::scalar::datetime::utils::common::{StringArgAccessor, unpack_array_if_encoded};
 use crate::scalar::datetime::utils::format::DateTimeFormat;
-use crate::scalar::utils::structured_temporal::{
-    DATE_FORMAT_DEFAULT, StructuredTemporalOptions, parse_structured_date32,
+use crate::scalar::datetime::utils::structured::{
+    DATE_FORMAT_DEFAULT, PinnedTimeZone, StructuredTemporalOptions, parse_structured_date32,
     parse_structured_timestamp,
 };
 use crate::utils::schema_inference::{type_coercion, validation};
@@ -108,8 +105,8 @@ struct SchemaOfCsvOptions {
 
 impl SchemaOfCsvOptions {
     fn try_default(timestamp_ntz: bool, config: &ConfigOptions) -> Result<Self> {
-        let mut temporal =
-            StructuredTemporalOptions::new(Arc::from("UTC"), SparkTimeZone::FixedOffset(0), config);
+        let utc = PinnedTimeZone::new("UTC");
+        let mut temporal = StructuredTemporalOptions::new(&utc, config)?;
         temporal.date_format = Some(DateTimeFormat::for_parsing_cached(DATE_FORMAT_DEFAULT)?);
         Ok(Self {
             sep: ",".to_string(),
@@ -128,22 +125,13 @@ impl SchemaOfCsvOptions {
             .to_string();
         let prefer_date =
             parse_bool_option(find_option(map_array, "preferDate"), "preferDate", true)?;
-        let tz_id: Arc<str> = find_option(map_array, "timeZone")
-            .map(Arc::from)
-            .unwrap_or_else(|| Arc::from("UTC"));
-        let tz = is_valid_spark_timezone_const(&tz_id)?;
-        let mut temporal = StructuredTemporalOptions::new(tz_id, tz, config);
-        temporal.timestamp_format = find_option(map_array, "timestampFormat")
-            .map(DateTimeFormat::for_parsing_cached)
-            .transpose()?;
-        temporal.timestamp_ntz_format = find_option(map_array, "timestampNTZFormat")
-            .map(DateTimeFormat::for_parsing_cached)
-            .transpose()?;
-        temporal.date_format = match find_option(map_array, "dateFormat") {
-            Some(fmt) => Some(DateTimeFormat::for_parsing_cached(fmt)?),
-            None if prefer_date => Some(DateTimeFormat::for_parsing_cached(DATE_FORMAT_DEFAULT)?),
-            None => None,
-        };
+        let utc = PinnedTimeZone::new("UTC");
+        let mut temporal = StructuredTemporalOptions::from_lookup(&utc, config, false, |k| {
+            find_option(map_array, k)
+        })?;
+        if prefer_date && temporal.date_format.is_none() {
+            temporal.date_format = Some(DateTimeFormat::for_parsing_cached(DATE_FORMAT_DEFAULT)?);
+        }
 
         Ok(Self {
             sep,

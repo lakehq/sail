@@ -9,35 +9,20 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef}
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::FileSinkConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::{
-    Extension, LogicalPlan, LogicalPlanBuilder, ScalarUDF, TableSource,
-};
-use datafusion::physical_expr::expressions::{Column, Literal, cast};
-use datafusion::physical_expr::utils::collect_columns;
-use datafusion::physical_expr::{
-    LexRequirement, OrderingRequirements, Partitioning, PhysicalExpr, ScalarFunctionExpr,
-};
+use datafusion::logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, TableSource};
+use datafusion::physical_expr::{LexRequirement, Partitioning};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
-use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
-use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::{Distribution, ExecutionPlan};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::stats::Precision;
-use datafusion_common::{
-    Result, ScalarValue, Statistics, not_impl_err, plan_datafusion_err, plan_err,
-};
+use datafusion_common::{Result, Statistics, not_impl_err, plan_datafusion_err, plan_err};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
-use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
 use futures::TryStreamExt;
 use object_store::{ObjectMeta, ObjectStore};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::hive_partition::escape_path_name;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
-use sail_common_datafusion::array::transform::{
-    relabel_data_type_timestamps, relabel_field_timestamps,
-};
 use sail_common_datafusion::datasource::{
     CatalogFileCommit, DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode,
     SourceInfo, find_path_in_options, get_partition_columns_and_file_schema,
@@ -45,9 +30,6 @@ use sail_common_datafusion::datasource::{
 use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
-use sail_common_datafusion::session::time_zone::session_time_zone;
-use sail_function::scalar::datetime::date_format::DateFormat;
-use sail_function::scalar::datetime::timestamp::Timestamp;
 use url::Url;
 use uuid::Uuid;
 
@@ -145,11 +127,6 @@ pub trait ReadFormat: Debug + Send + Sync + 'static {
     /// Build a scan configuration for listing reads.
     async fn scan(&self, ctx: &dyn Session, input: ListingScanInput) -> Result<FileScanConfig>;
 
-    /// Whether this text format parses timezone-aware timestamps in the session timezone.
-    fn uses_text_session_timezone(&self) -> bool {
-        false
-    }
-
     /// File-name glob restricting which listed files compose the dataset.
     fn path_glob_filter(&self) -> Option<&str> {
         None
@@ -216,11 +193,6 @@ pub trait WriteFormat: Debug + Send + Sync + 'static {
     /// DataFusion's file sink return `false`, so the planner formats partition
     /// values as strings beforehand and deletes existing files before the sink runs.
     fn writes_table_directory(&self) -> bool {
-        false
-    }
-
-    /// Whether this text format formats timezone-aware timestamps in the session timezone.
-    fn uses_text_session_timezone(&self) -> bool {
         false
     }
 
@@ -799,257 +771,6 @@ pub(super) fn nullable_listing_table_schema(
     TableSchema::builder(file_schema)
         .with_table_partition_cols(partition_fields)
         .build()
-}
-
-const SPARK_DEFAULT_TIMESTAMP_LTZ_FORMAT: &str = "yyyy-MM-dd'T'HH:mm:ss[.SSS][XXXXX]";
-
-fn data_type_contains_timestamp_ltz(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Timestamp(_, Some(_)) => true,
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::ListView(f)
-        | DataType::LargeListView(f)
-        | DataType::Map(f, _)
-        | DataType::RunEndEncoded(_, f) => data_type_contains_timestamp_ltz(f.data_type()),
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|f| data_type_contains_timestamp_ltz(f.data_type())),
-        DataType::Dictionary(_, v) => data_type_contains_timestamp_ltz(v),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, f)| data_type_contains_timestamp_ltz(f.data_type())),
-        _ => false,
-    }
-}
-
-/// Preserves session-timezone parsing for CSV/JSON reads under canonical `Some("UTC")`
-/// timestamps: Arrow-recognized zones relabel zero-copy around the native reader, while
-/// Spark-only zones (sub-minute offsets, `SystemV/*DT`) read top-level timestamps as UTF-8
-/// and parse them with the Spark `Timestamp` UDF (rejecting nested LTZ columns rather than
-/// silently parsing them in UTC).
-pub(super) async fn scan_exec_with_session_timezone(
-    read_format: &dyn ReadFormat,
-    ctx: &dyn Session,
-    mut input: ListingScanInput,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let session_tz_id = session_time_zone(ctx.config_options()).unwrap_or("UTC");
-    let spark_tz = SparkTimeZone::parse(session_tz_id).map_err(|e| plan_datafusion_err!("{e}"))?;
-    if spark_tz.is_fixed_zero_offset() {
-        return Ok(DataSourceExec::from_data_source(
-            read_format.scan(ctx, input).await?,
-        ));
-    }
-
-    let file_schema = input.schema.file_schema();
-    let num_file_cols = file_schema.fields().len();
-    let is_projected = |idx: usize| {
-        input
-            .projection
-            .as_ref()
-            .is_none_or(|proj| proj.contains(&idx))
-    };
-    let arrow_tz = spark_tz
-        .pyarrow_tz_label(session_tz_id)
-        .map(|label| Arc::<str>::from(label.as_ref()));
-
-    let mut target_types: Vec<Option<DataType>> = vec![None; num_file_cols];
-    let mut any_changed = false;
-    let mut new_fields = Vec::with_capacity(num_file_cols);
-
-    for (idx, field) in file_schema.fields().iter().enumerate() {
-        if !is_projected(idx) {
-            new_fields.push(Arc::clone(field));
-            continue;
-        }
-        match (&arrow_tz, field.data_type()) {
-            (Some(tz), _) => {
-                let relabelled = relabel_field_timestamps(field, tz);
-                if !Arc::ptr_eq(&relabelled, field) {
-                    any_changed = true;
-                    if let Some(slot) = target_types.get_mut(idx) {
-                        *slot = Some(field.data_type().clone());
-                    }
-                }
-                new_fields.push(relabelled);
-            }
-            (None, DataType::Timestamp(_, Some(_))) => {
-                any_changed = true;
-                if let Some(slot) = target_types.get_mut(idx) {
-                    *slot = Some(field.data_type().clone());
-                }
-                new_fields.push(Arc::new(
-                    field.as_ref().clone().with_data_type(DataType::Utf8),
-                ));
-            }
-            (None, dt) if data_type_contains_timestamp_ltz(dt) => {
-                return not_impl_err!(
-                    "Reading nested TIMESTAMP column '{}' in CSV/JSON with Spark-only session time zone '{session_tz_id}' is not supported",
-                    field.name()
-                );
-            }
-            (None, _) => new_fields.push(Arc::clone(field)),
-        }
-    }
-
-    if !any_changed {
-        return Ok(DataSourceExec::from_data_source(
-            read_format.scan(ctx, input).await?,
-        ));
-    }
-
-    let physical_file_schema = Arc::new(Schema::new_with_metadata(
-        new_fields,
-        file_schema.metadata().clone(),
-    ));
-    input.schema = TableSchema::builder(physical_file_schema)
-        .with_table_partition_cols(input.schema.table_partition_cols().clone())
-        .with_virtual_columns(input.schema.virtual_columns().clone())
-        .build();
-    if arrow_tz.is_none() {
-        for (idx, target) in target_types.iter().enumerate() {
-            if target.is_some()
-                && let Some(stat) = input.statistics.column_statistics.get_mut(idx)
-            {
-                stat.min_value = Precision::Absent;
-                stat.max_value = Precision::Absent;
-                stat.sum_value = Precision::Absent;
-            }
-        }
-        input.output_ordering.clear();
-    }
-
-    let projected_indices: Vec<usize> = input
-        .projection
-        .clone()
-        .unwrap_or_else(|| (0..input.schema.table_schema().fields().len()).collect());
-    let exec = DataSourceExec::from_data_source(read_format.scan(ctx, input).await?);
-    let exec_schema = exec.schema();
-    let tz_arc: Arc<str> = Arc::from(session_tz_id);
-    let mut proj_exprs = Vec::with_capacity(exec_schema.fields().len());
-
-    for (out_idx, field) in exec_schema.fields().iter().enumerate() {
-        let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), out_idx));
-        let target_dt = projected_indices
-            .get(out_idx)
-            .and_then(|&table_idx| target_types.get(table_idx))
-            .and_then(Option::as_ref);
-        let expr = match (target_dt, field.data_type()) {
-            (Some(DataType::Timestamp(unit, Some(_))), DataType::Utf8) => {
-                let udf = Timestamp::try_new(Some(Arc::clone(&tz_arc)), true, false)?
-                    .with_target_unit(*unit);
-                Arc::new(ScalarFunctionExpr::try_new(
-                    Arc::new(ScalarUDF::from(udf)),
-                    vec![col_expr],
-                    exec_schema.as_ref(),
-                    Arc::clone(ctx.config().options()),
-                )?) as Arc<dyn PhysicalExpr>
-            }
-            (Some(dt), _) => cast(col_expr, exec_schema.as_ref(), dt.clone())?,
-            (None, _) => col_expr,
-        };
-        proj_exprs.push((expr, field.name().clone()));
-    }
-
-    Ok(Arc::new(ProjectionExec::try_new(proj_exprs, exec)?))
-}
-
-/// Preserves session-timezone formatting for CSV/JSON writes under canonical `Some("UTC")`
-/// timestamps.
-pub(super) fn project_sink_with_session_timezone(
-    ctx: &dyn Session,
-    input: &mut ListingSinkInput,
-) -> Result<()> {
-    let session_tz_id = session_time_zone(ctx.config_options()).unwrap_or("UTC");
-    let spark_tz = SparkTimeZone::parse(session_tz_id).map_err(|e| plan_datafusion_err!("{e}"))?;
-    if spark_tz.is_fixed_zero_offset() {
-        return Ok(());
-    }
-
-    let arrow_tz = spark_tz
-        .pyarrow_tz_label(session_tz_id)
-        .map(|label| Arc::<str>::from(label.as_ref()));
-    let input_schema = input.input.schema();
-    let tz_arc: Arc<str> = Arc::from(session_tz_id);
-    let mut proj_exprs = Vec::with_capacity(input_schema.fields().len());
-    let mut any_changed = false;
-    let mut stringified_cols = Vec::new();
-
-    for (idx, field) in input_schema.fields().iter().enumerate() {
-        let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), idx));
-        let is_partition_col = input
-            .sink
-            .table_partition_cols
-            .iter()
-            .any(|(name, _)| name == field.name());
-        let expr = if is_partition_col {
-            col_expr
-        } else {
-            match (&arrow_tz, field.data_type()) {
-                (Some(tz), dt) => {
-                    let target_dt = relabel_data_type_timestamps(dt, tz);
-                    if &target_dt != dt {
-                        any_changed = true;
-                        cast(col_expr, input_schema.as_ref(), target_dt)?
-                    } else {
-                        col_expr
-                    }
-                }
-                (None, DataType::Timestamp(_, Some(_))) => {
-                    any_changed = true;
-                    stringified_cols.push(idx);
-                    let fmt_lit: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Utf8(
-                        Some(SPARK_DEFAULT_TIMESTAMP_LTZ_FORMAT.to_owned()),
-                    )));
-                    Arc::new(ScalarFunctionExpr::try_new(
-                        Arc::new(ScalarUDF::from(DateFormat::new(Arc::clone(&tz_arc)))),
-                        vec![col_expr, fmt_lit],
-                        input_schema.as_ref(),
-                        Arc::clone(ctx.config().options()),
-                    )?) as Arc<dyn PhysicalExpr>
-                }
-                (None, dt) if data_type_contains_timestamp_ltz(dt) => {
-                    return not_impl_err!(
-                        "Writing nested TIMESTAMP column '{}' in CSV/JSON with Spark-only session time zone '{session_tz_id}' is not supported",
-                        field.name()
-                    );
-                }
-                (None, _) => col_expr,
-            }
-        };
-        proj_exprs.push((expr, field.name().clone()));
-    }
-
-    if any_changed {
-        let sort_references_stringified = !stringified_cols.is_empty()
-            && input.sort_order.as_ref().is_some_and(|order| {
-                order.iter().any(|req| {
-                    collect_columns(&req.expr)
-                        .iter()
-                        .any(|c| stringified_cols.contains(&c.index()))
-                })
-            });
-        let pre_proj_input = if sort_references_stringified {
-            if let Some(sort_order) = input.sort_order.take() {
-                Arc::new(OutputRequirementExec::new(
-                    Arc::clone(&input.input),
-                    Some(OrderingRequirements::from(sort_order)),
-                    Distribution::UnspecifiedDistribution,
-                    None,
-                )) as Arc<dyn ExecutionPlan>
-            } else {
-                Arc::clone(&input.input)
-            }
-        } else {
-            Arc::clone(&input.input)
-        };
-        let projected: Arc<dyn ExecutionPlan> =
-            Arc::new(ProjectionExec::try_new(proj_exprs, pre_proj_input)?);
-        input.sink.output_schema = projected.schema();
-        input.input = projected;
-    }
-    Ok(())
 }
 
 // Reconciles a user-specified schema's field names with the physical file schema

@@ -19,7 +19,7 @@ use icu_properties::CodePointMapData;
 use icu_properties::props::GeneralCategory;
 use object_store::path::Path;
 use regex::Regex;
-use sail_common::datetime::parse::{parse_date_string, parse_time_nanoseconds};
+use sail_common::datetime::parse::{TimestampParser, parse_date_string, parse_time_nanoseconds};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec;
 use sail_common::utils::hive_partition::{DEFAULT_PARTITION_NAME, unescape_path_name};
@@ -29,7 +29,6 @@ use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::session::time_zone::session_time_zone;
 use sail_function::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
 use sail_function::scalar::datetime::date::Date;
-use sail_function::scalar::datetime::timestamp::TimestampParser;
 use sail_sql_analyzer::literal::interval::{IntervalValue, parse_interval_with_qualifier};
 
 use crate::url::{ListingReadPath, resolve_base_directory_url};
@@ -49,10 +48,11 @@ pub(super) struct BasePathOptions {
 
 impl BasePathOptions {
     fn timestamp_parser(&self, ty: &DataType) -> &TimestampParser {
+        static NTZ: TimestampParser = TimestampParser::ntz();
         if matches!(ty, DataType::Timestamp(_, Some(_))) {
             &self.local_timestamp_parser
         } else {
-            &TimestampParser::Ntz
+            &NTZ
         }
     }
 }
@@ -145,7 +145,7 @@ pub(super) fn resolve_base_path(
     let session_zone = session_time_zone(ctx.config_options());
     let has_explicit_session_zone = explicit_time_zone.is_some() || session_zone.is_some();
     let timezone = explicit_time_zone.or(session_zone).unwrap_or("UTC");
-    SparkTimeZone::parse(timezone).map_err(|e| plan_datafusion_err!("{e}"))?;
+    let spark_tz = SparkTimeZone::parse(timezone).map_err(|e| plan_datafusion_err!("{e}"))?;
     let timestamp_type =
         DataType::Timestamp(TimeUnit::Microsecond, (!ntz).then(|| Arc::from("UTC")));
     Ok(BasePathOptions {
@@ -158,9 +158,7 @@ pub(super) fn resolve_base_path(
         validate: boolean("spark.sql.sources.validatePartitionColumns")?,
         ansi: boolean("spark.sql.ansi.enabled")?,
         value_time_zone: has_explicit_session_zone.then(|| timezone.to_owned()),
-        local_timestamp_parser: TimestampParser::Ltz {
-            default_timezone: timezone.to_owned(),
-        },
+        local_timestamp_parser: TimestampParser::ltz(spark_tz),
         ignore_invalid_paths,
     })
 }
@@ -612,14 +610,16 @@ pub fn cast_catalog_partition_value(
         DataType::Date32 => Date::string_to_date32(&value, !ansi).map(ScalarValue::Date32),
         DataType::Timestamp(_, tz) => {
             let parser = match tz {
-                Some(_) => TimestampParser::Ltz {
-                    default_timezone: session_timezone.to_string(),
-                },
-                None => TimestampParser::Ntz,
+                Some(_) => TimestampParser::try_ltz(session_timezone)
+                    .map_err(|e| plan_datafusion_err!("{e}"))?,
+                None => TimestampParser::ntz(),
             };
-            parser.parse_unformatted(&value).and_then(|micros| {
-                ScalarValue::TimestampMicrosecond(Some(micros), tz.clone()).cast_to(ty)
-            })
+            parser
+                .parse_unformatted(&value)
+                .map_err(|e| plan_datafusion_err!("{e}"))
+                .and_then(|micros| {
+                    ScalarValue::TimestampMicrosecond(Some(micros), tz.clone()).cast_to(ty)
+                })
         }
         DataType::Time32(_) | DataType::Time64(_) => parse_time_nanoseconds(&value)
             .ok_or_else(|| plan_datafusion_err!("invalid time partition value: {value}"))
@@ -953,12 +953,13 @@ fn parse_text_partition_value(
         }
         DataType::Timestamp(unit, zone) => {
             let parser = match zone {
-                Some(zone) => TimestampParser::Ltz {
-                    default_timezone: time_zone.unwrap_or(zone).to_owned(),
-                },
-                None => TimestampParser::Ntz,
+                Some(zone) => TimestampParser::try_ltz(time_zone.unwrap_or(zone))
+                    .map_err(|e| plan_datafusion_err!("{e}"))?,
+                None => TimestampParser::ntz(),
             };
-            let micros = parser.parse_unformatted(value)?;
+            let micros = parser
+                .parse_unformatted(value)
+                .map_err(|e| plan_datafusion_err!("{e}"))?;
             if *unit == TimeUnit::Nanosecond {
                 let nanos = i128::from(micros) * 1_000 + i128::from(sub_microsecond_nanos(value));
                 let nanos = i64::try_from(nanos).map_err(|_| {

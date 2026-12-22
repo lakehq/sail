@@ -3,26 +3,22 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, RecordBatch, new_empty_array};
 use datafusion::arrow::datatypes::Schema;
 use datafusion::catalog::MemTable;
 use datafusion_common::{DFSchema, DFSchemaRef, ParamValues, ScalarValue};
-use datafusion_expr::{
-    ColumnarValue, EmptyRelation, Expr, Extension, LogicalPlan, ScalarFunctionArgs, ScalarUDFImpl,
-    UNNAMED_TABLE,
-};
+use datafusion_expr::{EmptyRelation, Expr, Extension, LogicalPlan, UNNAMED_TABLE};
 use log::warn;
 use sail_common::spec;
 use sail_common_datafusion::array::record_batch::{
     cast_record_batch_positionally, normalize_record_batch_timestamps_to_utc, read_record_batches,
 };
 use sail_common_datafusion::variant::is_variant_storage_field;
-use sail_function::scalar::datetime::lower_cast::contains_temporal_or_interval_type;
-use sail_function::scalar::datetime::timestamp_cast::ContainerTemporalCast;
+use sail_function::scalar::datetime::timestamp_cast::cast_record_batch_positionally_spark;
 use sail_logical_plan::range::RangeNode;
 use sail_logical_plan::repartition::{ExplicitRepartitionKind, ExplicitRepartitionNode};
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::common::contains_temporal_or_interval_type;
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
@@ -137,101 +133,87 @@ impl PlanResolver<'_> {
             let batches = if batches.is_empty() {
                 vec![]
             } else {
-                let mut options_opt = None;
+                let is_special_column = |src: &datafusion::arrow::datatypes::Field,
+                                         dst: &datafusion::arrow::datatypes::Field,
+                                         sf: &spec::Field| {
+                    is_variant_storage_field(src)
+                        || is_variant_storage_field(dst)
+                        || matches!(
+                            sf.data_type,
+                            spec::DataType::UserDefined { .. }
+                                | spec::DataType::Variant
+                                | spec::DataType::Geometry { .. }
+                                | spec::DataType::Geography { .. }
+                        )
+                };
                 batches
                     .into_iter()
                     .map(|batch| {
                         let source_schema = batch.schema();
-                        let num_rows = batch.num_rows();
-                        let mut cols = Vec::with_capacity(batch.num_columns());
-                        let mut fields = Vec::with_capacity(batch.num_columns());
-                        for (col_idx, (src_field, col_arr)) in source_schema
+                        let needs_spark_cast = batch.num_rows() > 0
+                            && source_schema.fields().len() == target_schema.fields().len()
+                            && source_schema
+                                .fields()
+                                .iter()
+                                .zip(target_schema.fields().iter())
+                                .zip(spec_fields.iter())
+                                .any(|((src, dst), sf)| {
+                                    src.data_type() != dst.data_type()
+                                        && !is_special_column(src, dst, sf)
+                                        && (contains_temporal_or_interval_type(src.data_type())
+                                            || contains_temporal_or_interval_type(dst.data_type()))
+                                });
+                        if !needs_spark_cast {
+                            return Ok(cast_record_batch_positionally(
+                                batch,
+                                Arc::clone(&target_schema),
+                            )?);
+                        }
+                        let options = self.session_state()?.config_options();
+                        let has_special_column = source_schema
                             .fields()
                             .iter()
-                            .zip(batch.columns())
-                            .enumerate()
-                        {
-                            let dst_field = target_schema.fields().get(col_idx);
-                            let spec_field = spec_fields.get(col_idx);
-                            let needs_temporal_cast = match (dst_field, spec_field) {
-                                (Some(dst), Some(sf)) => {
-                                    src_field.data_type() != dst.data_type()
-                                        && !is_variant_storage_field(src_field)
-                                        && !is_variant_storage_field(dst)
-                                        && !matches!(
-                                            sf.data_type,
-                                            spec::DataType::UserDefined { .. }
-                                                | spec::DataType::Variant
-                                                | spec::DataType::Geometry { .. }
-                                                | spec::DataType::Geography { .. }
-                                        )
-                                        && (contains_temporal_or_interval_type(
-                                            src_field.data_type(),
-                                        ) || contains_temporal_or_interval_type(
-                                            dst.data_type(),
-                                        ))
-                                }
-                                _ => false,
-                            };
-                            if let (true, Some(dst)) = (needs_temporal_cast, dst_field) {
-                                let converted = if num_rows == 0 {
-                                    new_empty_array(dst.data_type())
-                                } else {
-                                    let options = match &options_opt {
-                                        Some(opts) => opts,
-                                        None => options_opt
-                                            .insert(Arc::new(self.effective_config_options()?)),
-                                    };
-                                    let target_field =
-                                        Arc::new(dst.as_ref().clone().with_nullable(
-                                            src_field.is_nullable() || dst.is_nullable(),
-                                        ));
-                                    let udf = ContainerTemporalCast::new(
-                                        Arc::clone(&target_field),
-                                        Some(Arc::clone(&self.config.session_timezone)),
-                                        self.config.ansi_mode,
-                                        false,
-                                    );
-                                    udf.invoke_with_args(ScalarFunctionArgs {
-                                        args: vec![ColumnarValue::Array(Arc::clone(col_arr))],
-                                        arg_fields: vec![Arc::clone(src_field)],
-                                        number_rows: num_rows,
-                                        return_field: target_field,
-                                        config_options: Arc::clone(options),
-                                    })?
-                                    .into_array(num_rows)?
-                                };
-                                fields.push(Arc::new(
-                                    src_field
-                                        .as_ref()
-                                        .clone()
-                                        .with_data_type(converted.data_type().clone())
-                                        .with_nullable(
-                                            src_field.is_nullable() || converted.null_count() > 0,
-                                        ),
-                                ));
-                                cols.push(converted);
-                            } else {
-                                fields.push(Arc::clone(src_field));
-                                cols.push(Arc::clone(col_arr));
-                            }
+                            .zip(target_schema.fields().iter())
+                            .zip(spec_fields.iter())
+                            .any(|((src, dst), sf)| is_special_column(src, dst, sf));
+                        if !has_special_column {
+                            return Ok(cast_record_batch_positionally_spark(
+                                &batch,
+                                &target_schema,
+                                Some(Arc::clone(&self.config.session_timezone)),
+                                self.config.ansi_mode,
+                                options,
+                            )?);
                         }
-                        let interim_schema = Arc::new(Schema::new_with_metadata(
-                            fields,
-                            source_schema.metadata().clone(),
+                        let spark_fields: Vec<_> = source_schema
+                            .fields()
+                            .iter()
+                            .zip(target_schema.fields().iter())
+                            .enumerate()
+                            .map(|(idx, (src, dst))| {
+                                if spec_fields
+                                    .get(idx)
+                                    .is_some_and(|sf| is_special_column(src, dst, sf))
+                                {
+                                    Arc::clone(src)
+                                } else {
+                                    Arc::clone(dst)
+                                }
+                            })
+                            .collect();
+                        let spark_target_schema = Arc::new(Schema::new_with_metadata(
+                            spark_fields,
+                            target_schema.metadata().clone(),
                         ));
-                        let interim = if cols.is_empty() {
-                            RecordBatch::try_new_with_options(
-                                interim_schema,
-                                cols,
-                                &datafusion::arrow::record_batch::RecordBatchOptions::new()
-                                    .with_row_count(Some(num_rows)),
-                            )?
-                        } else {
-                            RecordBatch::try_new(interim_schema, cols)?
-                        };
+                        let casted = cast_record_batch_positionally_spark(
+                            &batch,
+                            &spark_target_schema,
+                            Some(Arc::clone(&self.config.session_timezone)),
+                            self.config.ansi_mode,
+                            options,
+                        )?;
                         Ok(cast_record_batch_positionally(
-                            interim,
+                            casted,
                             Arc::clone(&target_schema),
                         )?)
                     })

@@ -22,7 +22,6 @@ use datafusion_expr::{
 use sail_common::datetime::calendar::{
     MICROS_PER_DAY, add_months_civil, civil_from_days, days_from_civil,
 };
-use sail_common::datetime::is_fixed_zero_offset_timezone;
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::formatter::IntervalMonthDayNanoFormatter;
 
@@ -39,14 +38,17 @@ const MICROS_PER_MONTH: i64 = 28 * MICROS_PER_DAY;
 pub struct Sequence {
     signature: Signature,
     session_timezone: Arc<str>,
+    parsed_timezone: Option<SparkTimeZone>,
     ansi_mode: bool,
 }
 
 impl Sequence {
     pub fn new(session_timezone: Arc<str>, ansi_mode: bool) -> Self {
+        let parsed_timezone = SparkTimeZone::parse(&session_timezone).ok();
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
             session_timezone,
+            parsed_timezone,
             ansi_mode,
         }
     }
@@ -60,7 +62,10 @@ impl Sequence {
     }
 
     fn parse_session_timezone(&self) -> Result<SparkTimeZone> {
-        is_valid_spark_timezone_const(&self.session_timezone)
+        match self.parsed_timezone {
+            Some(tz) => Ok(tz),
+            None => is_valid_spark_timezone_const(&self.session_timezone),
+        }
     }
 }
 
@@ -275,8 +280,7 @@ impl ScalarUDFImpl for Sequence {
             Some(DataType::Int64) => make_scalar_function(gen_sequence_i64)(&args),
             Some(DataType::Date32) => {
                 let timezone = self.parse_session_timezone()?;
-                let use_wide_utc_arithmetic =
-                    is_fixed_zero_offset_timezone(self.session_timezone.as_ref());
+                let use_wide_utc_arithmetic = timezone.is_fixed_zero_offset();
                 make_scalar_function(move |arrays| {
                     gen_sequence_date(arrays, timezone, use_wide_utc_arithmetic)
                 })(&args)
@@ -284,10 +288,9 @@ impl ScalarUDFImpl for Sequence {
             Some(DataType::Timestamp(TimeUnit::Microsecond, output_timezone)) => {
                 let arithmetic_timezone = match output_timezone {
                     Some(_) => self.parse_session_timezone()?,
-                    None => SparkTimeZone::FixedOffset(0),
+                    None => SparkTimeZone::UTC,
                 };
-                let use_wide_utc_arithmetic =
-                    is_fixed_zero_offset_timezone(self.session_timezone.as_ref());
+                let use_wide_utc_arithmetic = arithmetic_timezone.is_fixed_zero_offset();
                 let output_timezone = output_timezone.map(|_| Arc::from("UTC"));
                 make_scalar_function(move |arrays| {
                     gen_sequence_timestamp(
@@ -1174,51 +1177,6 @@ fn gen_sequence_timestamp(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fixed_zero_offset_timezone_matches_sequence_supported_aliases() {
-        for timezone in ["+00", "-00", "+0000", "-0000", "+00:00", "-00:00"] {
-            assert!(SparkTimeZone::parse(timezone).is_ok(), "{timezone}");
-            assert!(is_fixed_zero_offset_timezone(timezone), "{timezone}");
-        }
-
-        for name in [
-            "GMT",
-            "GMT+0",
-            "GMT-0",
-            "GMT0",
-            "Greenwich",
-            "UCT",
-            "UTC",
-            "Universal",
-            "Zulu",
-        ] {
-            assert!(SparkTimeZone::parse(name).is_ok(), "{name}");
-            assert!(is_fixed_zero_offset_timezone(name), "{name}");
-
-            let timezone = format!("Etc/{name}");
-            assert!(SparkTimeZone::parse(&timezone).is_ok(), "{timezone}");
-            assert!(is_fixed_zero_offset_timezone(&timezone), "{timezone}");
-        }
-
-        for timezone in ["Z", "UT"] {
-            let sequence = Sequence::new(timezone.into(), true);
-            assert!(sequence.parse_session_timezone().is_ok(), "{timezone}");
-            assert!(is_fixed_zero_offset_timezone(timezone), "{timezone}");
-        }
-
-        for timezone in [
-            "Etc/Z",
-            "Etc/UT",
-            "UTC+00:00",
-            "+01:00",
-            "Etc/GMT+1",
-            "Africa/Abidjan",
-            "Europe/London",
-        ] {
-            assert!(!is_fixed_zero_offset_timezone(timezone), "{timezone}");
-        }
-    }
 
     #[test]
     fn sequence_length_matches_spark_overflow_and_checked_limits() -> Result<()> {

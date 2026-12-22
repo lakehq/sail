@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema as ArrowSchema};
 use datafusion_common::{DataFusionError, Result};
+use sail_common::datetime::calendar::unit_rank;
 use sail_common_datafusion::variant::variant_storage_types_equivalent;
 
 use crate::spec::TableMetadata;
@@ -24,8 +25,6 @@ pub struct SchemaEvolutionOutcome {
     pub arrow_schema: Arc<ArrowSchema>,
     pub changed: bool,
 }
-
-const UTC_ALIASES: &[&str] = &["UTC", "+00:00", "Etc/UTC", "Z"];
 
 pub struct SchemaEvolver;
 
@@ -165,7 +164,7 @@ impl SchemaEvolver {
             (
                 DataType::Timestamp(table_unit, table_tz),
                 DataType::Timestamp(input_unit, input_tz)
-            ) if table_unit == input_unit
+            ) if unit_rank(*input_unit) <= unit_rank(*table_unit)
                 && Self::timestamp_timezone_compatible(table_tz, input_tz)
         ) || Self::nested_types_equivalent(table_type, input_type)
     }
@@ -255,7 +254,7 @@ impl SchemaEvolver {
             DataType::Timestamp(table_unit, table_tz),
             DataType::Timestamp(input_unit, input_tz),
         ) = (table_type, input_type)
-            && table_unit == input_unit
+            && unit_rank(*input_unit) <= unit_rank(*table_unit)
             && Self::timestamp_timezone_compatible(table_tz, input_tz)
         {
             return true;
@@ -311,19 +310,9 @@ impl SchemaEvolver {
     ) -> bool {
         match (table_tz.as_deref(), input_tz.as_deref()) {
             (None, None) => true,
-            (Some(a), Some(b)) => Self::tz_alias_eq(a, b),
-            (None, Some(tz)) | (Some(tz), None) => Self::is_utc_alias(tz),
+            (Some(a), Some(b)) => !a.trim().is_empty() && !b.trim().is_empty(),
+            (None, Some(_)) | (Some(_), None) => false,
         }
-    }
-
-    fn tz_alias_eq(lhs: &str, rhs: &str) -> bool {
-        lhs == rhs || (Self::is_utc_alias(lhs) && Self::is_utc_alias(rhs))
-    }
-
-    fn is_utc_alias(tz: &str) -> bool {
-        UTC_ALIASES
-            .iter()
-            .any(|alias| alias.eq_ignore_ascii_case(tz.trim()))
     }
 
     fn merge_schema(

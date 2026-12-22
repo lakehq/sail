@@ -2,16 +2,14 @@
 
 //! File selection shared by logical metadata evaluation and physical scans.
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
 
 use datafusion::catalog::Session;
-use datafusion::common::{DataFusionError, Result, ToDFSchema, plan_datafusion_err};
+use datafusion::common::{DataFusionError, Result, plan_datafusion_err};
 use datafusion::logical_expr::Expr;
 use futures::{StreamExt, TryStreamExt, stream};
 use url::Url;
 
 use super::IcebergScan;
-use crate::datasource::expressions::simplify_logical_expr;
 use crate::datasource::predicate::Predicate;
 use crate::datasource::pruning::prune_manifests_by_partition_summaries;
 use crate::io::{StoreContext, load_manifest_cached, load_snapshot_manifest_list};
@@ -148,23 +146,8 @@ impl IcebergScan {
         } else {
             self.load_manifest_list(&store_ctx).await?
         };
-        let candidate_file_predicate = match &self.candidate_file_predicate {
-            Some(predicate) => {
-                let df_schema = Arc::new(self.output_schema.as_ref().clone().to_dfschema()?);
-                Some(simplify_logical_expr(
-                    session,
-                    df_schema,
-                    predicate.clone(),
-                )?)
-            }
-            None => None,
-        };
         let (pruning_filters, _) = self.separate_filters(filters);
-        let data_manifests = self.prune_data_manifests(
-            &manifests,
-            &pruning_filters,
-            candidate_file_predicate.as_ref(),
-        );
+        let data_manifests = self.prune_data_manifests(&manifests, &pruning_filters);
         if data_manifests.is_empty() {
             return Ok(planned);
         }
@@ -193,7 +176,7 @@ impl IcebergScan {
                 .await?;
             (files, DeleteFileIndex::new())
         };
-        if let Some(predicate) = &candidate_file_predicate {
+        if let Some(predicate) = &self.candidate_file_predicate {
             files = crate::datasource::copy_on_write::select_copy_on_write_files(
                 predicate,
                 &self.schema,
@@ -259,19 +242,19 @@ impl IcebergScan {
         load_snapshot_manifest_list(store_ctx, snapshot).await
     }
 
-    pub(super) fn prune_data_manifests(
+    fn prune_data_manifests(
         &self,
         manifest_list: &ManifestList,
         filters: &[Expr],
-        candidate_file_predicate: Option<&Expr>,
     ) -> Vec<crate::spec::ManifestFile> {
         let spec_map: HashMap<i32, PartitionSpec> = self
             .partition_specs
             .iter()
             .map(|s| (s.spec_id(), s.clone()))
             .collect();
-        let candidate_filters = candidate_file_predicate
-            .or(self.candidate_file_predicate.as_ref())
+        let candidate_filters = self
+            .candidate_file_predicate
+            .as_ref()
             .map(|predicate| vec![predicate.clone()]);
         prune_manifests_by_partition_summaries(
             manifest_list,
@@ -294,12 +277,12 @@ impl IcebergScan {
         manifest_list: &ManifestList,
         concurrency: usize,
     ) -> Result<Vec<ManifestDataFile>> {
-        let data_manifests = self.prune_data_manifests(manifest_list, filters, None);
+        let data_manifests = self.prune_data_manifests(manifest_list, filters);
         self.load_data_files_from_manifests(filters, store_ctx, data_manifests, concurrency)
             .await
     }
 
-    pub(super) async fn load_data_files_from_manifests(
+    async fn load_data_files_from_manifests(
         &self,
         filters: &[Expr],
         store_ctx: &StoreContext,

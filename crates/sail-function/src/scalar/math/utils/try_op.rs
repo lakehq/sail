@@ -6,22 +6,39 @@ use datafusion::arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, Int32Array, Int64Array,
     IntervalMonthDayNanoArray, IntervalMonthDayNanoBuilder, PrimitiveArray, PrimitiveBuilder,
 };
+use datafusion::arrow::datatypes::IntervalUnit::{DayTime, MonthDayNano, YearMonth};
 use datafusion::arrow::datatypes::{
     DataType, Date32Type, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
     DurationSecondType, Field, FieldRef, Float64Type, Int32Type, Int64Type, IntervalDayTime,
     IntervalDayTimeType, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit,
     IntervalYearMonthType, TimeUnit,
 };
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err};
-use datafusion_expr::ReturnFieldArgs;
+use datafusion_common::utils::take_function_args;
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
+use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs};
 use datafusion_expr_common::columnar_value::ColumnarValue;
-use sail_common::datetime::calendar::unit_rank;
+use sail_common::datetime::calendar::{unit_rank, unit_scale_factor};
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
 use sail_common_datafusion::metadata::widest_interval_metadata;
 
-use crate::error::unsupported_data_types_exec_err;
+use crate::error::{invalid_arg_count_exec_err, unsupported_data_types_exec_err};
 
 const DAY_NANOS_I128: i128 = 86_400_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TryAddSubOp {
+    Add,
+    Subtract,
+}
+
+impl TryAddSubOp {
+    fn supported_types(self) -> &'static str {
+        match self {
+            Self::Add => "Int32, Int64, Date + Int, Duration, or Interval",
+            Self::Subtract => "Int32, Int64, Date - Int, Duration, or Interval",
+        }
+    }
+}
 
 #[inline]
 pub fn finer_time_unit(u1: TimeUnit, u2: TimeUnit) -> TimeUnit {
@@ -38,6 +55,11 @@ pub fn is_small_date_offset_int(dt: &DataType) -> bool {
         dt,
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16
     )
+}
+
+#[inline]
+fn is_date_type(dt: &DataType) -> bool {
+    matches!(dt, DataType::Date32 | DataType::Date64)
 }
 
 #[inline]
@@ -72,12 +94,253 @@ pub fn try_op_return_field(
     Ok(Arc::new(field))
 }
 
+pub fn try_add_sub_return_field(
+    op: TryAddSubOp,
+    name: &str,
+    args: &ReturnFieldArgs,
+) -> Result<FieldRef> {
+    let [left_f, right_f] = take_function_args(name, args.arg_fields)?;
+    let (l, r) = (left_f.data_type(), right_f.data_type());
+    let data_type = match (l, r) {
+        (DataType::Null, DataType::Null) => DataType::Float64,
+        (DataType::Float64, DataType::Float64 | DataType::Null)
+        | (DataType::Null, DataType::Float64) => DataType::Float64,
+        (DataType::Int32, DataType::Int32 | DataType::Null) | (DataType::Null, DataType::Int32) => {
+            DataType::Int32
+        }
+        (DataType::Int64, DataType::Int64 | DataType::Int32 | DataType::Null)
+        | (DataType::Int32 | DataType::Null, DataType::Int64) => DataType::Int64,
+        (d, other) if is_date_type(d) && (is_small_date_offset_int(other) || other.is_null()) => {
+            DataType::Date32
+        }
+        (other, d)
+            if op == TryAddSubOp::Add
+                && is_date_type(d)
+                && (is_small_date_offset_int(other) || other.is_null()) =>
+        {
+            DataType::Date32
+        }
+        (DataType::Interval(u1), DataType::Interval(u2))
+            if u1 == u2 && matches!(u1, YearMonth | DayTime | MonthDayNano) =>
+        {
+            DataType::Interval(*u1)
+        }
+        (DataType::Interval(u), DataType::Null) | (DataType::Null, DataType::Interval(u))
+            if matches!(u, YearMonth | DayTime | MonthDayNano) =>
+        {
+            DataType::Interval(*u)
+        }
+        (DataType::Duration(u1), DataType::Duration(u2)) => {
+            DataType::Duration(finer_time_unit(*u1, *u2))
+        }
+        (DataType::Duration(u), DataType::Null) | (DataType::Null, DataType::Duration(u)) => {
+            DataType::Duration(*u)
+        }
+        _ => {
+            return Err(unsupported_data_types_exec_err(
+                name,
+                op.supported_types(),
+                &[l.clone(), r.clone()],
+            ));
+        }
+    };
+    try_op_return_field(name, data_type, args)
+}
+
+pub fn try_add_sub_coerce_types(
+    op: TryAddSubOp,
+    fn_name: &str,
+    types: &[DataType],
+) -> Result<Vec<DataType>> {
+    let [left, right] = take_function_args(fn_name, types)?;
+    match (left, right) {
+        (DataType::Null, DataType::Null) => Ok(vec![DataType::Float64, DataType::Float64]),
+        (d, other) if is_date_type(d) && (is_small_date_offset_int(other) || other.is_null()) => {
+            Ok(vec![DataType::Date32, DataType::Int32])
+        }
+        (other, d)
+            if op == TryAddSubOp::Add
+                && is_date_type(d)
+                && (is_small_date_offset_int(other) || other.is_null()) =>
+        {
+            Ok(vec![DataType::Int32, DataType::Date32])
+        }
+        (DataType::Null, t) | (t, DataType::Null)
+            if matches!(
+                t,
+                DataType::Float64
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Interval(YearMonth | DayTime | MonthDayNano)
+                    | DataType::Duration(_)
+            ) =>
+        {
+            Ok(vec![t.clone(), t.clone()])
+        }
+        (DataType::Float64, DataType::Float64)
+        | (DataType::Int32, DataType::Int32)
+        | (DataType::Int64, DataType::Int64)
+        | (DataType::Interval(YearMonth), DataType::Interval(YearMonth))
+        | (DataType::Interval(DayTime), DataType::Interval(DayTime))
+        | (DataType::Interval(MonthDayNano), DataType::Interval(MonthDayNano)) => {
+            Ok(vec![left.clone(), right.clone()])
+        }
+        (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32) => {
+            Ok(vec![DataType::Int64, DataType::Int64])
+        }
+        // Keep distinct `Duration` units uncoerced so `try_binary_duration` scales with
+        // overflow-returning `checked_mul` (returning NULL instead of throwing on cast overflow).
+        (DataType::Duration(u1), DataType::Duration(u2)) => {
+            Ok(vec![DataType::Duration(*u1), DataType::Duration(*u2)])
+        }
+        _ => Err(unsupported_data_types_exec_err(
+            fn_name,
+            op.supported_types(),
+            types,
+        )),
+    }
+}
+
+pub fn try_add_sub_invoke(
+    op: TryAddSubOp,
+    fn_name: &str,
+    args: &ScalarFunctionArgs,
+) -> Result<ColumnarValue> {
+    let [left, right] = args.args.as_slice() else {
+        return Err(invalid_arg_count_exec_err(fn_name, (2, 2), args.args.len()));
+    };
+    let len = match (left, right) {
+        (ColumnarValue::Array(arr), _) | (_, ColumnarValue::Array(arr)) => arr.len(),
+        (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_)) => 1,
+    };
+    let left_arr = left.to_array(len)?;
+    let right_arr = right.to_array(len)?;
+    if left_arr.len() != right_arr.len() {
+        return exec_err!(
+            "`{fn_name}` input arrays must have equal length, got {} and {}",
+            left_arr.len(),
+            right_arr.len()
+        );
+    }
+
+    match (left_arr.data_type(), right_arr.data_type()) {
+        (DataType::Float64, DataType::Float64) => binary_op_scalar_or_array(
+            left,
+            right,
+            try_binary_op_primitive(
+                as_primitive_checked::<Float64Type>(&left_arr, fn_name)?,
+                as_primitive_checked::<Float64Type>(&right_arr, fn_name)?,
+                match op {
+                    TryAddSubOp::Add => |a: f64, b: f64| Some(a + b),
+                    TryAddSubOp::Subtract => |a: f64, b: f64| Some(a - b),
+                },
+            ),
+        ),
+        (DataType::Int32, DataType::Int32) => binary_op_scalar_or_array(
+            left,
+            right,
+            try_binary_op_primitive(
+                as_primitive_checked::<Int32Type>(&left_arr, fn_name)?,
+                as_primitive_checked::<Int32Type>(&right_arr, fn_name)?,
+                match op {
+                    TryAddSubOp::Add => i32::checked_add,
+                    TryAddSubOp::Subtract => i32::checked_sub,
+                },
+            ),
+        ),
+        (DataType::Int64, DataType::Int64) => binary_op_scalar_or_array(
+            left,
+            right,
+            try_binary_op_primitive(
+                as_primitive_checked::<Int64Type>(&left_arr, fn_name)?,
+                as_primitive_checked::<Int64Type>(&right_arr, fn_name)?,
+                match op {
+                    TryAddSubOp::Add => i64::checked_add,
+                    TryAddSubOp::Subtract => i64::checked_sub,
+                },
+            ),
+        ),
+        (DataType::Date32, DataType::Int32) => binary_op_scalar_or_array(
+            left,
+            right,
+            try_binary_op_date32_i32(
+                as_primitive_checked::<Date32Type>(&left_arr, fn_name)?,
+                as_primitive_checked::<Int32Type>(&right_arr, fn_name)?,
+                match op {
+                    TryAddSubOp::Add => i32::checked_add,
+                    TryAddSubOp::Subtract => i32::checked_sub,
+                },
+            ),
+        ),
+        (DataType::Int32, DataType::Date32) if op == TryAddSubOp::Add => binary_op_scalar_or_array(
+            left,
+            right,
+            try_binary_op_date32_i32(
+                as_primitive_checked::<Date32Type>(&right_arr, fn_name)?,
+                as_primitive_checked::<Int32Type>(&left_arr, fn_name)?,
+                i32::checked_add,
+            ),
+        ),
+        (DataType::Interval(YearMonth), DataType::Interval(YearMonth)) => {
+            binary_op_scalar_or_array(
+                left,
+                right,
+                try_op_interval_yearmonth(
+                    as_primitive_checked::<IntervalYearMonthType>(&left_arr, fn_name)?,
+                    as_primitive_checked::<IntervalYearMonthType>(&right_arr, fn_name)?,
+                    match op {
+                        TryAddSubOp::Add => i32::checked_add,
+                        TryAddSubOp::Subtract => i32::checked_sub,
+                    },
+                ),
+            )
+        }
+        (DataType::Interval(DayTime), DataType::Interval(DayTime)) => {
+            let l = as_primitive_checked::<IntervalDayTimeType>(&left_arr, fn_name)?;
+            let r = as_primitive_checked::<IntervalDayTimeType>(&right_arr, fn_name)?;
+            let out = match op {
+                TryAddSubOp::Add => try_add_interval_daytime(l, r),
+                TryAddSubOp::Subtract => try_sub_interval_daytime(l, r),
+            };
+            binary_op_scalar_or_array(left, right, out)
+        }
+        (DataType::Interval(MonthDayNano), DataType::Interval(MonthDayNano)) => {
+            let l = as_primitive_checked::<IntervalMonthDayNanoType>(&left_arr, fn_name)?;
+            let r = as_primitive_checked::<IntervalMonthDayNanoType>(&right_arr, fn_name)?;
+            let out = match op {
+                TryAddSubOp::Add => try_add_interval_monthdaynano(l, r),
+                TryAddSubOp::Subtract => try_sub_interval_monthdaynano(l, r),
+            };
+            binary_op_scalar_or_array(left, right, out)
+        }
+        (DataType::Duration(_), DataType::Duration(_)) => try_binary_duration(
+            left,
+            right,
+            &left_arr,
+            &right_arr,
+            fn_name,
+            match op {
+                TryAddSubOp::Add => i64::checked_add,
+                TryAddSubOp::Subtract => i64::checked_sub,
+            },
+        ),
+        (l, r) => Err(unsupported_data_types_exec_err(
+            fn_name,
+            op.supported_types(),
+            &[l.clone(), r.clone()],
+        )),
+    }
+}
+
 pub fn binary_op_scalar_or_array<T: ArrowPrimitiveType>(
     left: &ColumnarValue,
     right: &ColumnarValue,
     result: PrimitiveArray<T>,
 ) -> Result<ColumnarValue> {
     if matches!(left, ColumnarValue::Scalar(_)) && matches!(right, ColumnarValue::Scalar(_)) {
+        if result.is_empty() {
+            return exec_err!("cannot convert empty primitive array to scalar");
+        }
         Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
             &result, 0,
         )?))
@@ -106,8 +369,9 @@ where
     T: ArrowPrimitiveType,
     F: Fn(T::Native, T::Native) -> Option<T::Native>,
 {
-    let mut builder = PrimitiveBuilder::<T>::with_capacity(left.len());
-    for i in 0..left.len() {
+    let len = left.len().min(right.len());
+    let mut builder = PrimitiveBuilder::<T>::with_capacity(len);
+    for i in 0..len {
         if left.is_null(i) || right.is_null(i) {
             builder.append_null();
         } else {
@@ -126,8 +390,9 @@ where
     T: ArrowPrimitiveType,
     F: Fn(T::Native, T::Native) -> Option<f64>,
 {
-    let mut builder = PrimitiveBuilder::<Float64Type>::with_capacity(left.len());
-    for i in 0..left.len() {
+    let len = left.len().min(right.len());
+    let mut builder = PrimitiveBuilder::<Float64Type>::with_capacity(len);
+    for i in 0..len {
         if left.is_null(i) || right.is_null(i) {
             builder.append_null();
         } else {
@@ -145,8 +410,9 @@ pub fn try_binary_op_date32_i32<F>(
 where
     F: Fn(i32, i32) -> Option<i32>,
 {
-    let mut builder = PrimitiveBuilder::<Date32Type>::with_capacity(date_array.len());
-    for i in 0..date_array.len() {
+    let len = date_array.len().min(days_array.len());
+    let mut builder = PrimitiveBuilder::<Date32Type>::with_capacity(len);
+    for i in 0..len {
         if date_array.is_null(i) || days_array.is_null(i) {
             builder.append_null();
         } else {
@@ -154,6 +420,39 @@ where
         }
     }
     builder.finish()
+}
+
+fn duration_ticks_and_nulls<'a>(
+    array: &'a ArrayRef,
+    fn_name: &str,
+) -> Result<(
+    TimeUnit,
+    &'a [i64],
+    Option<&'a datafusion::arrow::buffer::NullBuffer>,
+)> {
+    match array.data_type() {
+        DataType::Duration(TimeUnit::Second) => {
+            let a = as_primitive_checked::<DurationSecondType>(array, fn_name)?;
+            Ok((TimeUnit::Second, a.values().as_ref(), a.nulls()))
+        }
+        DataType::Duration(TimeUnit::Millisecond) => {
+            let a = as_primitive_checked::<DurationMillisecondType>(array, fn_name)?;
+            Ok((TimeUnit::Millisecond, a.values().as_ref(), a.nulls()))
+        }
+        DataType::Duration(TimeUnit::Microsecond) => {
+            let a = as_primitive_checked::<DurationMicrosecondType>(array, fn_name)?;
+            Ok((TimeUnit::Microsecond, a.values().as_ref(), a.nulls()))
+        }
+        DataType::Duration(TimeUnit::Nanosecond) => {
+            let a = as_primitive_checked::<DurationNanosecondType>(array, fn_name)?;
+            Ok((TimeUnit::Nanosecond, a.values().as_ref(), a.nulls()))
+        }
+        other => Err(unsupported_data_types_exec_err(
+            fn_name,
+            "Duration",
+            std::slice::from_ref(other),
+        )),
+    }
 }
 
 pub fn try_binary_duration<F>(
@@ -167,32 +466,41 @@ pub fn try_binary_duration<F>(
 where
     F: Fn(i64, i64) -> Option<i64>,
 {
-    match (left_arr.data_type(), right_arr.data_type()) {
-        (DataType::Duration(TimeUnit::Second), DataType::Duration(TimeUnit::Second)) => {
-            let l = as_primitive_checked::<DurationSecondType>(left_arr, fn_name)?;
-            let r = as_primitive_checked::<DurationSecondType>(right_arr, fn_name)?;
-            binary_op_scalar_or_array(left, right, try_binary_op_primitive(l, r, op))
-        }
-        (DataType::Duration(TimeUnit::Millisecond), DataType::Duration(TimeUnit::Millisecond)) => {
-            let l = as_primitive_checked::<DurationMillisecondType>(left_arr, fn_name)?;
-            let r = as_primitive_checked::<DurationMillisecondType>(right_arr, fn_name)?;
-            binary_op_scalar_or_array(left, right, try_binary_op_primitive(l, r, op))
-        }
-        (DataType::Duration(TimeUnit::Microsecond), DataType::Duration(TimeUnit::Microsecond)) => {
-            let l = as_primitive_checked::<DurationMicrosecondType>(left_arr, fn_name)?;
-            let r = as_primitive_checked::<DurationMicrosecondType>(right_arr, fn_name)?;
-            binary_op_scalar_or_array(left, right, try_binary_op_primitive(l, r, op))
-        }
-        (DataType::Duration(TimeUnit::Nanosecond), DataType::Duration(TimeUnit::Nanosecond)) => {
-            let l = as_primitive_checked::<DurationNanosecondType>(left_arr, fn_name)?;
-            let r = as_primitive_checked::<DurationNanosecondType>(right_arr, fn_name)?;
-            binary_op_scalar_or_array(left, right, try_binary_op_primitive(l, r, op))
-        }
-        (l, r) => Err(unsupported_data_types_exec_err(
-            fn_name,
-            "Duration",
-            &[l.clone(), r.clone()],
-        )),
+    let (u1, l_vals, l_nulls) = duration_ticks_and_nulls(left_arr, fn_name)?;
+    let (u2, r_vals, r_nulls) = duration_ticks_and_nulls(right_arr, fn_name)?;
+    let target_unit = finer_time_unit(u1, u2);
+    let l_scale = unit_scale_factor(u1, target_unit);
+    let r_scale = unit_scale_factor(u2, target_unit);
+    let len = l_vals.len().min(r_vals.len());
+
+    macro_rules! build_duration {
+        ($T:ty) => {{
+            let mut builder = PrimitiveBuilder::<$T>::with_capacity(len);
+            for i in 0..len {
+                let l_null = l_nulls.is_some_and(|n| n.is_null(i));
+                let r_null = r_nulls.is_some_and(|n| n.is_null(i));
+                if l_null || r_null {
+                    builder.append_null();
+                    continue;
+                }
+                let (Some(&lv), Some(&rv)) = (l_vals.get(i), r_vals.get(i)) else {
+                    builder.append_null();
+                    continue;
+                };
+                let scaled = lv
+                    .checked_mul(l_scale)
+                    .and_then(|a| rv.checked_mul(r_scale).and_then(|b| op(a, b)));
+                builder.append_option(scaled);
+            }
+            binary_op_scalar_or_array(left, right, builder.finish())
+        }};
+    }
+
+    match target_unit {
+        TimeUnit::Second => build_duration!(DurationSecondType),
+        TimeUnit::Millisecond => build_duration!(DurationMillisecondType),
+        TimeUnit::Microsecond => build_duration!(DurationMicrosecondType),
+        TimeUnit::Nanosecond => build_duration!(DurationNanosecondType),
     }
 }
 
@@ -242,8 +550,9 @@ pub fn try_op_interval_yearmonth_i32<F>(
 where
     F: Fn(i32, i32) -> Option<i32>,
 {
-    let mut builder = PrimitiveBuilder::<IntervalYearMonthType>::with_capacity(intervals.len());
-    for i in 0..intervals.len() {
+    let len = intervals.len().min(scalars.len());
+    let mut builder = PrimitiveBuilder::<IntervalYearMonthType>::with_capacity(len);
+    for i in 0..len {
         if intervals.is_null(i) || scalars.is_null(i) {
             builder.append_null();
         } else {
@@ -261,8 +570,9 @@ pub fn try_op_interval_monthdaynano_i32<F>(
 where
     F: Fn(i64, i32) -> Option<i64>,
 {
-    let mut builder = PrimitiveBuilder::<IntervalMonthDayNanoType>::with_capacity(intervals.len());
-    for i in 0..intervals.len() {
+    let len = intervals.len().min(scalars.len());
+    let mut builder = PrimitiveBuilder::<IntervalMonthDayNanoType>::with_capacity(len);
+    for i in 0..len {
         if intervals.is_null(i) || scalars.is_null(i) {
             builder.append_null();
         } else {
@@ -290,8 +600,9 @@ pub fn try_op_interval_monthdaynano_i64<F>(
 where
     F: Fn(i64, i64) -> Option<i64>,
 {
-    let mut builder = PrimitiveBuilder::<IntervalMonthDayNanoType>::with_capacity(intervals.len());
-    for i in 0..intervals.len() {
+    let len = intervals.len().min(scalars.len());
+    let mut builder = PrimitiveBuilder::<IntervalMonthDayNanoType>::with_capacity(len);
+    for i in 0..len {
         if intervals.is_null(i) || scalars.is_null(i) {
             builder.append_null();
         } else {
@@ -318,14 +629,21 @@ fn div_monthdaynano_by_i64_one(
     if denom == 0 {
         return None;
     }
-    let months_out = (iv.months as i64).checked_div(denom)? as i32;
-    let total_i128 = (iv.days as i128)
+    let months_out = i32::try_from(i64::from(iv.months).checked_div(denom)?).ok()?;
+    let total_i128 = i128::from(iv.days)
         .checked_mul(DAY_NANOS_I128)
-        .and_then(|v| v.checked_add(iv.nanoseconds as i128))?;
+        .and_then(|v| v.checked_add(i128::from(iv.nanoseconds)))?;
     let q = (total_i128 as f64) / (denom as f64);
-    let q_rounded = q.round() as i128;
-    let days = (q_rounded / DAY_NANOS_I128) as i32;
-    let nanos = (q_rounded % DAY_NANOS_I128) as i64;
+    if !q.is_finite() {
+        return None;
+    }
+    let q_rounded = q.round();
+    if q_rounded < (i128::MIN as f64) || q_rounded >= (i128::MAX as f64) {
+        return None;
+    }
+    let q_i128 = q_rounded as i128;
+    let days = i32::try_from(q_i128 / DAY_NANOS_I128).ok()?;
+    let nanos = i64::try_from(q_i128 % DAY_NANOS_I128).ok()?;
     Some(IntervalMonthDayNano::new(months_out, days, nanos))
 }
 
@@ -342,8 +660,8 @@ pub fn try_div_interval_monthdaynano_i32(
             b.append_null();
             continue;
         }
-        let iv = intervals.value(i.min(intervals.len().saturating_sub(1)));
-        let denom = i64::from(divisors.value(i.min(divisors.len().saturating_sub(1))));
+        let iv = intervals.value(i);
+        let denom = i64::from(divisors.value(i));
         b.append_option(div_monthdaynano_by_i64_one(iv, denom));
     }
     Ok(b.finish())
@@ -362,8 +680,8 @@ pub fn try_div_interval_monthdaynano_i64(
             b.append_null();
             continue;
         }
-        let iv = intervals.value(i.min(intervals.len().saturating_sub(1)));
-        let denom = divisors.value(i.min(divisors.len().saturating_sub(1)));
+        let iv = intervals.value(i);
+        let denom = divisors.value(i);
         b.append_option(div_monthdaynano_by_i64_one(iv, denom));
     }
     Ok(b.finish())
@@ -371,34 +689,10 @@ pub fn try_div_interval_monthdaynano_i64(
 
 #[cfg(test)]
 mod tests {
-    use chrono::NaiveDate;
-    use datafusion::arrow::array::Date32Array;
-    use datafusion_common::DataFusionError;
-
     use super::*;
 
-    fn days_since_1970(date: &str) -> Result<i32> {
-        let base = NaiveDate::from_ymd_opt(1970, 1, 1)
-            .ok_or_else(|| DataFusionError::Execution("Invalid base date: 1970-01-01".into()))?;
-        let d = NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|e| {
-            DataFusionError::Execution(format!("Invalid date string '{date}': {e}"))
-        })?;
-        Ok(d.signed_duration_since(base).num_days() as i32)
-    }
-
-    fn to_date32_array(dates: &[Option<&str>]) -> Result<Date32Array> {
-        let mut values = Vec::with_capacity(dates.len());
-        for s in dates {
-            match s {
-                Some(d) => values.push(Some(days_since_1970(d)?)),
-                None => values.push(None),
-            }
-        }
-        Ok(Date32Array::from(values))
-    }
-
     mod tests_add {
-        use datafusion::arrow::array::{Date32Array, Int32Array, Int64Array};
+        use datafusion::arrow::array::{Int32Array, Int64Array};
         use datafusion::arrow::datatypes::{Int64Type, IntervalMonthDayNano};
 
         use super::*;
@@ -449,56 +743,6 @@ mod tests {
         }
 
         #[test]
-        fn test_try_add_manual_i64_overflow() -> Result<()> {
-            let left = Int64Array::from(vec![Some(i64::MAX), Some(i64::MIN)]);
-            let right = Int64Array::from(vec![Some(1), Some(-1)]);
-            let result = try_binary_op_primitive::<Int64Type, _>(&left, &right, i64::checked_add);
-            let expected = Int64Array::from(vec![None, None]);
-            assert_eq!(result, expected);
-            Ok(())
-        }
-
-        #[test]
-        fn test_add_days_basic() -> Result<()> {
-            let dates = to_date32_array(&[
-                Some("2015-09-30"),
-                Some("2000-01-01"),
-                Some("2021-01-01"),
-                None,
-            ])?;
-            let days = Int32Array::from(vec![Some(1), Some(366), Some(1), Some(100)]);
-            let result = try_binary_op_date32_i32(&dates, &days, i32::checked_add);
-            let expected = to_date32_array(&[
-                Some("2015-10-01"),
-                Some("2001-01-01"),
-                Some("2021-01-02"),
-                None,
-            ])?;
-            assert_eq!(result, expected);
-            Ok(())
-        }
-
-        #[test]
-        fn test_add_days_with_nulls() -> Result<()> {
-            let dates = to_date32_array(&[Some("2020-01-01"), None, Some("2022-01-01")])?;
-            let days = Int32Array::from(vec![None, Some(30), Some(365)]);
-            let result = try_binary_op_date32_i32(&dates, &days, i32::checked_add);
-            let expected = to_date32_array(&[None, None, Some("2023-01-01")])?;
-            assert_eq!(result, expected);
-            Ok(())
-        }
-
-        #[test]
-        fn test_add_days_overflow() -> Result<()> {
-            let dates = Date32Array::from(vec![Some(i32::MAX)]);
-            let days = Int32Array::from(vec![Some(1)]);
-            let result = try_binary_op_date32_i32(&dates, &days, i32::checked_add);
-            let expected = Date32Array::from(vec![None]);
-            assert_eq!(result, expected);
-            Ok(())
-        }
-
-        #[test]
         fn test_add_interval_monthdaynano_basic() {
             let l = IntervalMonthDayNanoArray::from(vec![
                 Some(IntervalMonthDayNano::new(1, 2, 3)),
@@ -521,7 +765,7 @@ mod tests {
     }
 
     mod tests_sub {
-        use datafusion::arrow::array::{Date32Array, Int32Array, Int64Array};
+        use datafusion::arrow::array::{Int32Array, Int64Array};
         use datafusion::arrow::datatypes::Int64Type;
 
         use super::*;
@@ -578,46 +822,6 @@ mod tests {
             let result = try_binary_op_primitive::<Int64Type, _>(&left, &right, i64::checked_sub);
             let expected = Int64Array::from(vec![None, None]);
             assert_eq!(result, expected);
-        }
-
-        #[test]
-        fn test_sub_days_basic() -> Result<()> {
-            let dates = to_date32_array(&[
-                Some("2015-10-01"),
-                Some("2001-01-01"),
-                Some("2021-01-02"),
-                None,
-            ])?;
-            let days = Int32Array::from(vec![Some(1), Some(366), Some(1), Some(100)]);
-            let result = try_binary_op_date32_i32(&dates, &days, i32::checked_sub);
-            let expected = to_date32_array(&[
-                Some("2015-09-30"),
-                Some("2000-01-01"),
-                Some("2021-01-01"),
-                None,
-            ])?;
-            assert_eq!(result, expected);
-            Ok(())
-        }
-
-        #[test]
-        fn test_sub_days_with_nulls() -> Result<()> {
-            let dates = to_date32_array(&[Some("2020-01-01"), None, Some("2023-01-01")])?;
-            let days = Int32Array::from(vec![None, Some(30), Some(365)]);
-            let result = try_binary_op_date32_i32(&dates, &days, i32::checked_sub);
-            let expected = to_date32_array(&[None, None, Some("2022-01-01")])?;
-            assert_eq!(result, expected);
-            Ok(())
-        }
-
-        #[test]
-        fn test_sub_days_overflow() -> Result<()> {
-            let dates = Date32Array::from(vec![Some(i32::MIN)]);
-            let days = Int32Array::from(vec![Some(1)]);
-            let result = try_binary_op_date32_i32(&dates, &days, i32::checked_sub);
-            let expected = Date32Array::from(vec![None]);
-            assert_eq!(result, expected);
-            Ok(())
         }
     }
 

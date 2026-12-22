@@ -8,7 +8,7 @@ use datafusion::common::{Result, exec_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::{Stream, stream};
 use tokio_util::sync::CancellationToken;
 
@@ -17,7 +17,6 @@ pub use crate::session::access_cleanup::{
     AccessCleanupExec, AccessCleanupNode, AccessCleanupStream, extract_access_cleanups,
     strip_access_cleanup_nodes,
 };
-use crate::session::time_zone::QueryStartTimestamp;
 
 #[tonic::async_trait]
 pub trait JobRunner: Send + Sync + 'static {
@@ -28,12 +27,12 @@ pub trait JobRunner: Send + Sync + 'static {
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<SendableRecordBatchStream>;
 
-    /// Executes a plan using a pre-captured [`QueryStartTimestamp`].
-    async fn execute_with_query_start(
+    /// Executes a plan using a pre-captured per-query [`SessionConfig`].
+    async fn execute_with_config(
         &self,
         ctx: &SessionContext,
         plan: Arc<dyn ExecutionPlan>,
-        _query_start: Option<QueryStartTimestamp>,
+        _session_config: Option<SessionConfig>,
     ) -> Result<SendableRecordBatchStream> {
         self.execute(ctx, plan).await
     }

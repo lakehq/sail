@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
-use pyo3::pyclass;
+use pyo3::{pyclass, pymethods};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::error::CommonResult;
-use sail_common_datafusion::schema::PySparkWireOptions;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
 #[pyclass(frozen, from_py_object)]
@@ -54,24 +52,17 @@ impl Default for PySparkUdfConfig {
 }
 
 impl PySparkUdfConfig {
-    pub fn with_session_timezone(mut self, raw_id: &str) -> CommonResult<Self> {
+    pub fn with_session_timezone(self, raw_id: &str) -> CommonResult<Self> {
         let spark_tz = SparkTimeZone::parse(raw_id)?;
+        Ok(self.with_parsed_session_timezone(raw_id, spark_tz))
+    }
+
+    pub fn with_parsed_session_timezone(mut self, raw_id: &str, spark_tz: SparkTimeZone) -> Self {
         self.session_timezone = spark_tz
             .pyarrow_tz_label(raw_id)
             .unwrap_or(Cow::Borrowed(raw_id))
             .into_owned();
-        Ok(self)
-    }
-
-    pub fn wire_options(&self) -> PySparkWireOptions {
-        PySparkWireOptions::python_udf(
-            Arc::from(self.session_timezone.as_str()),
-            self.arrow_use_large_var_types,
-        )
-    }
-
-    pub fn utc_wire_options(&self) -> PySparkWireOptions {
-        PySparkWireOptions::python_udf(Arc::from("UTC"), self.arrow_use_large_var_types)
+        self
     }
 
     pub fn with_pandas_window_bound_types(mut self, value: Option<String>) -> Self {
@@ -130,5 +121,20 @@ impl PySparkUdfConfig {
             self.binary_as_bytes.to_string(),
         ));
         out
+    }
+}
+
+#[pymethods]
+impl PySparkUdfConfig {
+    /// Returns the PyArrow-compatible timezone label for `session_timezone`, or `None` for
+    /// Spark-only zones that PyArrow/zoneinfo/pytz cannot represent (e.g. sub-minute fixed
+    /// offsets like `+05:30:45` and `SystemV/*DT`).
+    pub fn pyarrow_tz_label(&self) -> Option<String> {
+        SparkTimeZone::parse(&self.session_timezone)
+            .ok()
+            .and_then(|tz| {
+                tz.pyarrow_tz_label(&self.session_timezone)
+                    .map(Cow::into_owned)
+            })
     }
 }

@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::utils::datetime::get_system_timezone;
 use sail_plan::config::{
     DefaultTimestampType, MapKeyDedupPolicy, PlanConfig, StoreAssignmentPolicy,
 };
@@ -43,6 +45,7 @@ pub(crate) struct SparkRuntimeConfig {
     entries:
         &'static phf::Map<&'static str, &'static crate::spark::config::SparkConfigEntry<'static>>,
     config: HashMap<String, String>,
+    default_session_timezone: String,
 }
 
 impl SparkRuntimeConfig {
@@ -71,9 +74,11 @@ impl SparkRuntimeConfig {
                 &SPARK_CONFIG_V3_5
             }
         };
+        let default_session_timezone = get_system_timezone()?;
         Ok(Self {
             entries,
             config: HashMap::new(),
+            default_session_timezone,
         })
     }
 
@@ -112,6 +117,9 @@ impl SparkRuntimeConfig {
         if let Some(fallback) = entry.and_then(|x| x.fallback) {
             return self.get(fallback);
         }
+        if key == SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE {
+            return Ok(Some(self.default_session_timezone.as_str()));
+        }
         if let Some(entry) = entry {
             return Ok(entry.default_value);
         }
@@ -127,6 +135,9 @@ impl SparkRuntimeConfig {
         let entry = self.entries.get(key);
         if let Some(fallback) = entry.and_then(|x| x.fallback) {
             return self.get_option(fallback);
+        }
+        if key == SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE {
+            return Some(self.default_session_timezone.as_str());
         }
         entry.and_then(|x| x.default_value)
     }
@@ -182,6 +193,15 @@ impl SparkRuntimeConfig {
             return Err(SparkError::invalid(format!(
                 "[INVALID_CONF_VALUE.TYPE_MISMATCH] The value '{value}' in the config \"{key}\" \
                 is invalid. It should be a/an 'boolean' value. SQLSTATE: 22022"
+            )));
+        }
+        // Spark rejects an unresolvable timezone before storing it so both the session
+        // configuration and the mirrored DataFusion option stay unchanged on failure.
+        if key == SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE
+            && SparkTimeZone::parse(&value).is_err()
+        {
+            return Err(SparkError::invalid(format!(
+                "[INVALID_CONF_VALUE.TIME_ZONE] The value '{value}' in the config \"{key}\" is invalid. Cannot resolve the given timezone. SQLSTATE: 22022"
             )));
         }
         self.config.insert(key, value);
@@ -492,107 +512,116 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             output.json_generator_ignore_null_fields = value;
         }
 
-        output.pyspark_udf_config = Arc::new(PySparkUdfConfig::try_from(config)?);
+        let parsed_tz = Some((output.session_timezone.as_ref(), output.spark_timezone));
+        output.pyspark_udf_config = Arc::new(build_pyspark_udf_config(config, parsed_tz)?);
 
         Ok(output)
     }
+}
+
+fn build_pyspark_udf_config(
+    config: &SparkRuntimeConfig,
+    parsed_tz: Option<(&str, SparkTimeZone)>,
+) -> SparkResult<PySparkUdfConfig> {
+    let mut output = PySparkUdfConfig::default();
+
+    if let Some((raw_id, spark_tz)) = parsed_tz {
+        output = output.with_parsed_session_timezone(raw_id, spark_tz);
+    } else if let Some(value) = config.get_option(SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE) {
+        output = output.with_session_timezone(value)?;
+    }
+
+    if let Some(value) = config
+        .get_option(
+            SparkConfigKey::SPARK_SQL_LEGACY_EXECUTION_PANDAS_GROUPED_MAP_ASSIGN_COLUMNS_BY_NAME,
+        )
+        .map(|x| x.trim().to_lowercase().parse::<bool>())
+        .transpose()?
+    {
+        output.pandas_grouped_map_assign_columns_by_name = value;
+    }
+
+    if let Some(value) = config
+        .get_option(SparkConfigKey::SPARK_SQL_EXECUTION_PANDAS_CONVERT_TO_ARROW_ARRAY_SAFELY)
+        .map(|x| x.trim().to_lowercase().parse::<bool>())
+        .transpose()?
+    {
+        output.pandas_convert_to_arrow_array_safely = value;
+    }
+
+    if let Some(value) = config
+        .get_option(SparkConfigKey::SPARK_SQL_EXECUTION_ARROW_MAX_RECORDS_PER_BATCH)
+        .map(|x| x.trim().parse::<i128>())
+        .transpose()?
+    {
+        output.arrow_max_records_per_batch = if value <= 0 || value > usize::MAX as i128 {
+            usize::MAX
+        } else {
+            value as usize
+        };
+    }
+
+    if let Some(value) = config
+        .get_option(SparkConfigKey::SPARK_SQL_EXECUTION_ARROW_USE_LARGE_VAR_TYPES)
+        .map(|x| x.trim().to_lowercase().parse::<bool>())
+        .transpose()?
+    {
+        output.arrow_use_large_var_types = value;
+    }
+
+    if let Some(value) = config
+        .get_option(SparkConfigKey::SPARK_SQL_LEGACY_EXECUTION_PYTHON_UDF_PANDAS_CONVERSION_ENABLED)
+        .map(|x| x.trim().to_lowercase().parse::<bool>())
+        .transpose()?
+    {
+        output.python_udf_pandas_conversion_enabled = value;
+    }
+
+    if let Some(value) = config
+        .get_option(
+            SparkConfigKey::SPARK_SQL_LEGACY_EXECUTION_PYTHON_UDTF_PANDAS_CONVERSION_ENABLED,
+        )
+        .map(|x| x.trim().to_lowercase().parse::<bool>())
+        .transpose()?
+    {
+        output.python_udtf_pandas_conversion_enabled = value;
+    }
+
+    if let Some(value) = config
+        .get_option(
+            SparkConfigKey::SPARK_SQL_EXECUTION_PYTHON_UDF_PANDAS_INT_TO_DECIMAL_COERCION_ENABLED,
+        )
+        .map(|x| x.trim().to_lowercase().parse::<bool>())
+        .transpose()?
+    {
+        output.python_udf_pandas_int_to_decimal_coercion_enabled = value;
+    }
+
+    if let Some(value) = config
+        .get_option(
+            SparkConfigKey::SPARK_SQL_EXECUTION_PYTHON_UDF_PANDAS_PREFER_INT_EXTENSION_DTYPE,
+        )
+        .map(|x| x.trim().to_lowercase().parse::<bool>())
+        .transpose()?
+    {
+        output.python_udf_pandas_prefer_int_extension_dtype = value;
+    }
+
+    if let Some(value) = config
+        .get_option(SparkConfigKey::SPARK_SQL_EXECUTION_PYSPARK_BINARY_AS_BYTES)
+        .map(|x| x.trim().to_lowercase().parse::<bool>())
+        .transpose()?
+    {
+        output.binary_as_bytes = value;
+    }
+
+    Ok(output)
 }
 
 impl TryFrom<&SparkRuntimeConfig> for PySparkUdfConfig {
     type Error = SparkError;
 
     fn try_from(config: &SparkRuntimeConfig) -> SparkResult<Self> {
-        let mut output = PySparkUdfConfig::default();
-
-        if let Some(value) = config
-            .get_option(SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE)
-            .map(|x| x.to_string())
-        {
-            output = output.with_session_timezone(&value)?;
-        }
-
-        if let Some(value) = config
-            .get_option(SparkConfigKey::SPARK_SQL_LEGACY_EXECUTION_PANDAS_GROUPED_MAP_ASSIGN_COLUMNS_BY_NAME)
-            .map(|x| x.trim().to_lowercase().parse::<bool>())
-            .transpose()?
-        {
-            output.pandas_grouped_map_assign_columns_by_name = value;
-        }
-
-        if let Some(value) = config
-            .get_option(SparkConfigKey::SPARK_SQL_EXECUTION_PANDAS_CONVERT_TO_ARROW_ARRAY_SAFELY)
-            .map(|x| x.trim().to_lowercase().parse::<bool>())
-            .transpose()?
-        {
-            output.pandas_convert_to_arrow_array_safely = value;
-        }
-
-        if let Some(value) = config
-            .get_option(SparkConfigKey::SPARK_SQL_EXECUTION_ARROW_MAX_RECORDS_PER_BATCH)
-            .map(|x| x.trim().parse::<i128>())
-            .transpose()?
-        {
-            output.arrow_max_records_per_batch = if value <= 0 || value > usize::MAX as i128 {
-                usize::MAX
-            } else {
-                value as usize
-            };
-        }
-
-        if let Some(value) = config
-            .get_option(SparkConfigKey::SPARK_SQL_EXECUTION_ARROW_USE_LARGE_VAR_TYPES)
-            .map(|x| x.trim().to_lowercase().parse::<bool>())
-            .transpose()?
-        {
-            output.arrow_use_large_var_types = value;
-        }
-
-        if let Some(value) = config
-            .get_option(
-                SparkConfigKey::SPARK_SQL_LEGACY_EXECUTION_PYTHON_UDF_PANDAS_CONVERSION_ENABLED,
-            )
-            .map(|x| x.trim().to_lowercase().parse::<bool>())
-            .transpose()?
-        {
-            output.python_udf_pandas_conversion_enabled = value;
-        }
-
-        if let Some(value) = config
-            .get_option(
-                SparkConfigKey::SPARK_SQL_LEGACY_EXECUTION_PYTHON_UDTF_PANDAS_CONVERSION_ENABLED,
-            )
-            .map(|x| x.trim().to_lowercase().parse::<bool>())
-            .transpose()?
-        {
-            output.python_udtf_pandas_conversion_enabled = value;
-        }
-
-        if let Some(value) = config
-            .get_option(SparkConfigKey::SPARK_SQL_EXECUTION_PYTHON_UDF_PANDAS_INT_TO_DECIMAL_COERCION_ENABLED)
-            .map(|x| x.trim().to_lowercase().parse::<bool>())
-            .transpose()?
-        {
-            output.python_udf_pandas_int_to_decimal_coercion_enabled = value;
-        }
-
-        if let Some(value) = config
-            .get_option(
-                SparkConfigKey::SPARK_SQL_EXECUTION_PYTHON_UDF_PANDAS_PREFER_INT_EXTENSION_DTYPE,
-            )
-            .map(|x| x.trim().to_lowercase().parse::<bool>())
-            .transpose()?
-        {
-            output.python_udf_pandas_prefer_int_extension_dtype = value;
-        }
-
-        if let Some(value) = config
-            .get_option(SparkConfigKey::SPARK_SQL_EXECUTION_PYSPARK_BINARY_AS_BYTES)
-            .map(|x| x.trim().to_lowercase().parse::<bool>())
-            .transpose()?
-        {
-            output.binary_as_bytes = value;
-        }
-
-        Ok(output)
+        build_pyspark_udf_config(config, None)
     }
 }

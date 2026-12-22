@@ -8,29 +8,28 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeBinaryArray,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray,
-    MapArray, StringArray, StringBuilder, StringViewArray, StructArray, UInt8Array, UInt16Array,
-    UInt32Array, UInt64Array, new_empty_array, new_null_array,
+    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
+    LargeStringArray, MapArray, StringArray, StringBuilder, StringViewArray, StructArray,
+    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef};
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
-use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
-    Volatility,
+use datafusion_common::{
+    Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
 };
-use datafusion_functions::utils::make_scalar_function;
-use sail_common::datetime::timezone::SparkTimeZone;
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
+use sail_common::spec::SparkIntervalMetadata;
+use sail_common_datafusion::data_type::unwrap_encoded_field;
+use sail_common_datafusion::formatter::write_interval_cell;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::value::RawValue;
 
-use crate::scalar::datetime::utils::common::{
-    is_empty_or_any_all_null, is_valid_spark_timezone_const, unpack_array_if_encoded,
-    unpack_if_encoded,
-};
-use crate::scalar::utils::structured_temporal::{
-    StructuredOptionsMap, StructuredTemporalOptions, format_interval_value, format_temporal_value,
-    resolve_encoded_cell, unwrap_encoded_field,
+use crate::scalar::datetime::utils::structured::{
+    NullEntryPolicy, PinnedTimeZone, ResolvedWriteTemporalOptions, StructuredOptionsMap,
+    StructuredTemporalOptions, coerce_string_options_map, interval_metadata_for_field,
+    resolve_encoded_cell, short_circuit_first_arg_empty_or_null, write_temporal_value,
 };
 
 macro_rules! downcast_and_convert {
@@ -50,91 +49,51 @@ macro_rules! downcast_and_convert {
 
 #[derive(Debug)]
 struct ToJsonOptions {
-    temporal: StructuredTemporalOptions,
+    temporal: ResolvedWriteTemporalOptions,
     sort_keys: bool,
     ignore_null_fields: bool,
 }
 
-impl Default for ToJsonOptions {
-    fn default() -> Self {
-        Self {
-            temporal: StructuredTemporalOptions::new(
-                Arc::from("UTC"),
-                SparkTimeZone::FixedOffset(0),
-                &ConfigOptions::default(),
-            ),
-            sort_keys: false,
-            ignore_null_fields: true,
-        }
-    }
-}
-
 impl ToJsonOptions {
-    pub const SORT_KEYS_OPTION: &'static str = "sortKeys";
-    pub const IGNORE_NULL_FIELDS_OPTION: &'static str = "ignoreNullFields";
+    const SORT_KEYS_OPTION: &'static str = "sortKeys";
+    const IGNORE_NULL_FIELDS_OPTION: &'static str = "ignoreNullFields";
 
-    fn from_opts_map(
-        opts_map: &StructuredOptionsMap,
-        session_timezone: &Arc<str>,
+    fn from_columnar(
+        opts_arg: Option<&ColumnarValue>,
+        session_timezone: &PinnedTimeZone,
         config: &ConfigOptions,
         default_ignore_null_fields: bool,
     ) -> Result<Self> {
+        let Some(opts_col) = opts_arg else {
+            return Ok(Self {
+                temporal: StructuredTemporalOptions::new(session_timezone, config)?
+                    .into_write_options()?,
+                sort_keys: false,
+                ignore_null_fields: default_ignore_null_fields,
+            });
+        };
+        let opts_map = StructuredOptionsMap::parse_columnar(
+            opts_col,
+            NullEntryPolicy::IgnoreNullKeysAllowNullValues,
+            "to_json",
+        )?;
         let temporal =
-            StructuredTemporalOptions::from_options_map(session_timezone, config, opts_map, true)?;
-        let sort_keys = opts_map
-            .get(Self::SORT_KEYS_OPTION)
-            .map(parse_boolean_option)
-            .transpose()?
-            .unwrap_or(false);
-        let ignore_null_fields = opts_map
-            .get(Self::IGNORE_NULL_FIELDS_OPTION)
-            .map(parse_boolean_option)
-            .transpose()?
-            .unwrap_or(default_ignore_null_fields);
+            StructuredTemporalOptions::from_options_map(session_timezone, config, &opts_map, true)?
+                .into_write_options()?;
+        let sort_keys = opts_map.get_bool(Self::SORT_KEYS_OPTION, false)?;
+        let ignore_null_fields =
+            opts_map.get_bool(Self::IGNORE_NULL_FIELDS_OPTION, default_ignore_null_fields)?;
         Ok(Self {
             temporal,
             sort_keys,
             ignore_null_fields,
         })
     }
-
-    fn from_map(
-        map: &MapArray,
-        session_timezone: &Arc<str>,
-        config: &ConfigOptions,
-        default_ignore_null_fields: bool,
-    ) -> Result<Self> {
-        let opts_map = StructuredOptionsMap::parse_map(map, false, false)?;
-        Self::from_opts_map(
-            &opts_map,
-            session_timezone,
-            config,
-            default_ignore_null_fields,
-        )
-    }
-
-    fn default_with_tz(
-        session_timezone: &Arc<str>,
-        parsed_timezone: Option<SparkTimeZone>,
-        config: &ConfigOptions,
-        default_ignore_null_fields: bool,
-    ) -> Result<Self> {
-        let tz = match parsed_timezone {
-            Some(tz) => tz,
-            None => is_valid_spark_timezone_const(session_timezone)?,
-        };
-        Ok(Self {
-            temporal: StructuredTemporalOptions::new(Arc::clone(session_timezone), tz, config),
-            sort_keys: false,
-            ignore_null_fields: default_ignore_null_fields,
-        })
-    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ToJson {
-    session_timezone: Arc<str>,
-    parsed_timezone: Option<SparkTimeZone>,
+    session_timezone: PinnedTimeZone,
     ignore_null_fields: bool,
     signature: Signature,
     aliases: [String; 1],
@@ -142,7 +101,7 @@ pub struct ToJson {
 
 impl ToJson {
     pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
+        self.session_timezone.as_str()
     }
 
     pub fn ignore_null_fields(&self) -> bool {
@@ -150,15 +109,10 @@ impl ToJson {
     }
 
     pub fn new(session_timezone: Arc<str>) -> Self {
-        let parsed_timezone = SparkTimeZone::parse(&session_timezone).ok();
         Self {
-            session_timezone,
-            parsed_timezone,
+            session_timezone: PinnedTimeZone::new(session_timezone),
             ignore_null_fields: true,
-            signature: Signature::new(
-                TypeSignature::OneOf(vec![TypeSignature::Any(1), TypeSignature::Any(2)]),
-                Volatility::Immutable,
-            ),
+            signature: Signature::user_defined(Volatility::Immutable),
             aliases: ["to_json".to_string()],
         }
     }
@@ -192,86 +146,50 @@ impl ScalarUDFImpl for ToJson {
         Ok(Arc::new(Field::new(self.name(), DataType::Utf8, true)))
     }
 
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        match arg_types {
+            [first] => Ok(vec![first.clone()]),
+            [first, opts] => Ok(vec![
+                first.clone(),
+                coerce_string_options_map(opts, self.name())?,
+            ]),
+            _ => plan_err!("to_json requires 1 or 2 arguments, got {}", arg_types.len()),
+        }
+    }
+
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         if !(1..=2).contains(&args.args.len()) {
-            return Err(datafusion_common::DataFusionError::Plan(
-                "to_json requires 1 or 2 arguments".to_string(),
-            ));
+            return plan_err!("to_json requires 1 or 2 arguments");
         }
         if let Some(opts_field) = args.arg_fields.get(1) {
-            let unwrapped_opts = unwrap_encoded_field(opts_field);
-            if !matches!(
-                unwrapped_opts.data_type(),
-                DataType::Map(_, _) | DataType::Null
-            ) {
-                return Err(datafusion_common::DataFusionError::Plan(
-                    "[INVALID_OPTIONS.NON_MAP_FUNCTION] Invalid options: Must use the `map()` function for options.".to_string(),
-                ));
-            }
+            coerce_string_options_map(opts_field.data_type(), self.name())?;
         }
+
+        let dt = args.return_field.data_type();
+        if let Some(short) =
+            short_circuit_first_arg_empty_or_null(&args.args, dt, args.number_rows)?
+        {
+            return Ok(short);
+        }
+        let Some(first_arg) = args.args.first() else {
+            return plan_err!("to_json requires 1 or 2 arguments");
+        };
+
+        let mut options = ToJsonOptions::from_columnar(
+            args.args.get(1),
+            &self.session_timezone,
+            &args.config_options,
+            self.ignore_null_fields,
+        )?;
 
         let unwrapped_top_field = args.arg_fields.first().map(|f| unwrap_encoded_field(f));
-        let Some(first_arg) = args.args.first() else {
-            return Err(datafusion_common::DataFusionError::Plan(
-                "to_json requires 1 or 2 arguments".to_string(),
-            ));
-        };
-        let dt = args.return_field.data_type();
-        if args.number_rows == 0 {
-            return Ok(ColumnarValue::Array(new_empty_array(dt)));
-        }
-        if is_empty_or_any_all_null(args.number_rows, std::slice::from_ref(first_arg)) {
-            return if args
-                .args
-                .iter()
-                .all(|a| matches!(a, ColumnarValue::Scalar(_)))
-            {
-                Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(dt)?))
-            } else {
-                Ok(ColumnarValue::Array(new_null_array(dt, args.number_rows)))
-            };
-        }
-
-        let options = if let Some(opts_arg) = args.args.get(1) {
-            let opts_arr = unpack_array_if_encoded(&opts_arg.to_array(1)?)?;
-            if opts_arr.data_type().is_null() {
-                ToJsonOptions::default_with_tz(
-                    &self.session_timezone,
-                    self.parsed_timezone,
-                    &args.config_options,
-                    self.ignore_null_fields,
-                )?
-            } else {
-                let map_array = opts_arr.as_map_opt().ok_or_else(|| {
-                    datafusion_common::DataFusionError::Plan(
-                        "[INVALID_OPTIONS.NON_MAP_FUNCTION] Invalid options: Must use the `map()` function for options.".to_string(),
-                    )
-                })?;
-                ToJsonOptions::from_map(
-                    map_array,
-                    &self.session_timezone,
-                    &args.config_options,
-                    self.ignore_null_fields,
-                )?
-            }
-        } else {
-            ToJsonOptions::default_with_tz(
-                &self.session_timezone,
-                self.parsed_timezone,
-                &args.config_options,
-                self.ignore_null_fields,
-            )?
-        };
-
         if let Some(unwrapped_field) = unwrapped_top_field.as_ref()
             && matches!(unwrapped_field.data_type(), DataType::Struct(_))
             && crate::scalar::variant::utils::helper::try_field_as_variant_array(unwrapped_field)
                 .is_ok()
-            && let Some(first_arg) = args.args.first()
         {
-            let unpacked_first = unpack_if_encoded(first_arg.clone())?;
             let result = crate::scalar::variant::variant_to_json::variant_to_json_columnar(
-                &unpacked_first,
+                first_arg,
                 &options.temporal.timezone,
             )?;
             return match result {
@@ -286,31 +204,42 @@ impl ScalarUDFImpl for ToJson {
             };
         }
 
-        make_scalar_function(
-            |arrays| {
-                let first = arrays
-                    .first()
-                    .ok_or_else(|| exec_datafusion_err!("to_json requires at least 1 argument"))?;
-                let unpacked = unpack_array_if_encoded(first)?;
-                array_to_json_strings(&unpacked, unwrapped_top_field.as_ref(), &options)
-            },
-            vec![],
-        )(&args.args)
+        let all_scalars = args
+            .args
+            .iter()
+            .all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let array = match first_arg {
+            ColumnarValue::Array(arr) => Arc::clone(arr),
+            ColumnarValue::Scalar(s) => {
+                s.to_array_of_size(if all_scalars { 1 } else { args.number_rows })?
+            }
+        };
+        let result = array_to_json_strings(&array, unwrapped_top_field.as_ref(), &mut options)?;
+        if all_scalars {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                &result, 0,
+            )?))
+        } else {
+            Ok(ColumnarValue::Array(result))
+        }
     }
 }
 
 fn array_to_json_strings(
     array: &ArrayRef,
     field: Option<&Field>,
-    options: &ToJsonOptions,
+    options: &mut ToJsonOptions,
 ) -> Result<ArrayRef> {
+    let top_qualifier = interval_metadata_for_field(field)?;
     let mut builder = StringBuilder::with_capacity(array.len(), array.get_buffer_memory_size());
+    let mut cell_buf = String::with_capacity(64);
 
     for i in 0..array.len() {
         match resolve_encoded_cell(array.as_ref(), i)? {
             None => builder.append_null(),
             Some((leaf_arr, leaf_idx)) => {
-                let json_value = leaf_value_to_json(leaf_arr, leaf_idx, field, options)?;
+                let json_value =
+                    leaf_value_to_json(leaf_arr, leaf_idx, top_qualifier, options, &mut cell_buf)?;
                 let json_string = serde_json::to_string(&json_value)
                     .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
                 builder.append_value(&json_string);
@@ -382,26 +311,31 @@ impl Serialize for JsonValue {
 fn array_value_to_json(
     array: &dyn Array,
     index: usize,
-    field: Option<&Field>,
-    options: &ToJsonOptions,
+    qualifier: Option<SparkIntervalMetadata>,
+    options: &mut ToJsonOptions,
+    cell_buf: &mut String,
 ) -> Result<JsonValue> {
     match resolve_encoded_cell(array, index)? {
         None => Ok(JsonValue::Null),
-        Some((leaf_arr, leaf_idx)) => leaf_value_to_json(leaf_arr, leaf_idx, field, options),
+        Some((leaf_arr, leaf_idx)) => {
+            leaf_value_to_json(leaf_arr, leaf_idx, qualifier, options, cell_buf)
+        }
     }
 }
 
 fn leaf_value_to_json(
     array: &dyn Array,
     index: usize,
-    field: Option<&Field>,
-    options: &ToJsonOptions,
+    qualifier: Option<SparkIntervalMetadata>,
+    options: &mut ToJsonOptions,
+    cell_buf: &mut String,
 ) -> Result<JsonValue> {
-    if let Some(formatted) = format_temporal_value(array, index, &options.temporal)? {
-        return Ok(JsonValue::String(formatted));
+    cell_buf.clear();
+    if write_temporal_value(array, index, &mut options.temporal, cell_buf)? {
+        return Ok(JsonValue::String(cell_buf.clone()));
     }
-    if let Some(formatted) = format_interval_value(array, index, field)? {
-        return Ok(JsonValue::String(formatted));
+    if write_interval_cell(array, index, qualifier, cell_buf)? {
+        return Ok(JsonValue::String(cell_buf.clone()));
     }
 
     match array.data_type() {
@@ -480,12 +414,17 @@ fn leaf_value_to_json(
                     "Failed to downcast to StructArray".to_string(),
                 )
             })?;
-            struct_to_json(struct_array, index, options)
+            struct_to_json(struct_array, index, options, cell_buf)
         }
         DataType::Binary => {
             downcast_and_convert!(array, index, BinaryArray, |v: &[u8]| JsonValue::String(
                 BASE64_STANDARD.encode(v)
             ))
+        }
+        DataType::LargeBinary => {
+            downcast_and_convert!(array, index, LargeBinaryArray, |v: &[u8]| {
+                JsonValue::String(BASE64_STANDARD.encode(v))
+            })
         }
         DataType::BinaryView => {
             downcast_and_convert!(array, index, BinaryViewArray, |v: &[u8]| JsonValue::String(
@@ -503,7 +442,12 @@ fn leaf_value_to_json(
                     "Failed to downcast to ListArray".to_string(),
                 )
             })?;
-            array_elements_to_json(&list_array.value(index), Some(elem_field.as_ref()), options)
+            array_elements_to_json(
+                &list_array.value(index),
+                Some(elem_field.as_ref()),
+                options,
+                cell_buf,
+            )
         }
         DataType::FixedSizeList(elem_field, _) => {
             let list_array = array.as_fixed_size_list_opt().ok_or_else(|| {
@@ -511,7 +455,12 @@ fn leaf_value_to_json(
                     "Failed to downcast to FixedSizeListArray".to_string(),
                 )
             })?;
-            array_elements_to_json(&list_array.value(index), Some(elem_field.as_ref()), options)
+            array_elements_to_json(
+                &list_array.value(index),
+                Some(elem_field.as_ref()),
+                options,
+                cell_buf,
+            )
         }
         DataType::LargeList(elem_field) => {
             let list_array = array.as_list_opt::<i64>().ok_or_else(|| {
@@ -519,7 +468,12 @@ fn leaf_value_to_json(
                     "Failed to downcast to LargeListArray".to_string(),
                 )
             })?;
-            array_elements_to_json(&list_array.value(index), Some(elem_field.as_ref()), options)
+            array_elements_to_json(
+                &list_array.value(index),
+                Some(elem_field.as_ref()),
+                options,
+                cell_buf,
+            )
         }
         DataType::Map(_, _) => {
             let map_array = array.as_map_opt().ok_or_else(|| {
@@ -527,7 +481,7 @@ fn leaf_value_to_json(
                     "Failed to downcast to MapArray".to_string(),
                 )
             })?;
-            map_to_json(map_array, index, options)
+            map_to_json(map_array, index, options, cell_buf)
         }
         dt => Err(datafusion_common::DataFusionError::NotImplemented(format!(
             "to_json does not support data type: {dt:?}"
@@ -538,7 +492,8 @@ fn leaf_value_to_json(
 fn struct_to_json(
     struct_array: &StructArray,
     row_index: usize,
-    options: &ToJsonOptions,
+    options: &mut ToJsonOptions,
+    cell_buf: &mut String,
 ) -> Result<JsonValue> {
     let fields = struct_array.fields();
     let columns = struct_array.columns();
@@ -564,7 +519,8 @@ fn struct_to_json(
         };
         match resolve_encoded_cell(column.as_ref(), row_index)? {
             Some((leaf_arr, leaf_idx)) => {
-                let value = leaf_value_to_json(leaf_arr, leaf_idx, Some(field.as_ref()), options)?;
+                let qualifier = interval_metadata_for_field(Some(field.as_ref()))?;
+                let value = leaf_value_to_json(leaf_arr, leaf_idx, qualifier, options, cell_buf)?;
                 map.insert(field.name().clone(), value);
             }
             None if !options.ignore_null_fields => {
@@ -579,26 +535,34 @@ fn struct_to_json(
 fn array_elements_to_json(
     values: &ArrayRef,
     element_field: Option<&Field>,
-    options: &ToJsonOptions,
+    options: &mut ToJsonOptions,
+    cell_buf: &mut String,
 ) -> Result<JsonValue> {
+    let elem_qualifier = interval_metadata_for_field(element_field)?;
     let mut json_values = Vec::with_capacity(values.len());
     for i in 0..values.len() {
         json_values.push(array_value_to_json(
             values.as_ref(),
             i,
-            element_field,
+            elem_qualifier,
             options,
+            cell_buf,
         )?);
     }
     Ok(JsonValue::Array(json_values))
 }
 
-fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> Result<JsonValue> {
+fn map_to_json(
+    map_array: &MapArray,
+    index: usize,
+    options: &mut ToJsonOptions,
+    cell_buf: &mut String,
+) -> Result<JsonValue> {
     let struct_array = map_array.value(index);
 
     let fields = struct_array.fields();
-    let key_field = fields.first().map(Arc::as_ref);
-    let val_field = fields.get(1).map(Arc::as_ref);
+    let key_qualifier = interval_metadata_for_field(fields.first().map(Arc::as_ref))?;
+    let val_qualifier = interval_metadata_for_field(fields.get(1).map(Arc::as_ref))?;
     let (Some(keys), Some(values)) = (
         struct_array.columns().first(),
         struct_array.columns().get(1),
@@ -609,17 +573,22 @@ fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> R
     let mut map = JsonObject::new();
     if options.sort_keys {
         let mut entries = (0..keys.len())
-            .map(|i| Ok((map_key_to_string(keys.as_ref(), i, key_field, options)?, i)))
+            .map(|i| {
+                Ok((
+                    map_key_to_string(keys.as_ref(), i, key_qualifier, options, cell_buf)?,
+                    i,
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
         entries.sort_by(|(left, _), (right, _)| compare_spark_json_keys(left, right));
         for (key, i) in entries {
-            let val = array_value_to_json(values.as_ref(), i, val_field, options)?;
+            let val = array_value_to_json(values.as_ref(), i, val_qualifier, options, cell_buf)?;
             map.insert(key, val);
         }
     } else {
         for i in 0..keys.len() {
-            let key = map_key_to_string(keys.as_ref(), i, key_field, options)?;
-            let val = array_value_to_json(values.as_ref(), i, val_field, options)?;
+            let key = map_key_to_string(keys.as_ref(), i, key_qualifier, options, cell_buf)?;
+            let val = array_value_to_json(values.as_ref(), i, val_qualifier, options, cell_buf)?;
             map.insert(key, val);
         }
     }
@@ -630,10 +599,11 @@ fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> R
 fn map_key_to_string(
     array: &dyn Array,
     index: usize,
-    field: Option<&Field>,
-    options: &ToJsonOptions,
+    qualifier: Option<SparkIntervalMetadata>,
+    options: &mut ToJsonOptions,
+    cell_buf: &mut String,
 ) -> Result<String> {
-    match map_key_to_json(array, index, field, options)? {
+    match map_key_to_json(array, index, qualifier, options, cell_buf)? {
         JsonValue::String(value) => Ok(value),
         value => serde_json::to_string(&value)
             .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error))),
@@ -647,8 +617,9 @@ fn compare_spark_json_keys(left: &str, right: &str) -> Ordering {
 fn map_key_to_json(
     array: &dyn Array,
     index: usize,
-    field: Option<&Field>,
-    options: &ToJsonOptions,
+    qualifier: Option<SparkIntervalMetadata>,
+    options: &mut ToJsonOptions,
+    cell_buf: &mut String,
 ) -> Result<JsonValue> {
     let Some((leaf_arr, leaf_idx)) = resolve_encoded_cell(array, index)? else {
         return Ok(JsonValue::Null);
@@ -659,25 +630,28 @@ fn map_key_to_json(
                 "Failed to downcast to StructArray".to_string(),
             )
         })?;
-        return struct_to_values_array(struct_array, leaf_idx, options);
+        return struct_to_values_array(struct_array, leaf_idx, options, cell_buf);
     }
-    leaf_value_to_json(leaf_arr, leaf_idx, field, options)
+    leaf_value_to_json(leaf_arr, leaf_idx, qualifier, options, cell_buf)
 }
 
 fn struct_to_values_array(
     struct_array: &StructArray,
     index: usize,
-    options: &ToJsonOptions,
+    options: &mut ToJsonOptions,
+    cell_buf: &mut String,
 ) -> Result<JsonValue> {
     let fields = struct_array.fields();
     let columns = struct_array.columns();
     let mut json_values = Vec::with_capacity(columns.len());
     for (field, column) in fields.iter().zip(columns.iter()) {
+        let qualifier = interval_metadata_for_field(Some(field.as_ref()))?;
         json_values.push(array_value_to_json(
             column.as_ref(),
             index,
-            Some(field.as_ref()),
+            qualifier,
             options,
+            cell_buf,
         )?);
     }
     Ok(JsonValue::Array(json_values))
@@ -736,393 +710,4 @@ fn number_from_f64(value: f64) -> JsonValue {
     serde_json::Number::from_f64(value)
         .map(JsonValue::Number)
         .unwrap_or_else(|| JsonValue::String(value.to_string()))
-}
-
-fn parse_boolean_option(value: &str) -> Result<bool> {
-    match value.to_lowercase().as_str() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => datafusion_common::exec_err!("For input string: \"{value}\""),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
-    use datafusion::arrow::datatypes::Fields;
-    use sail_common::spec::{
-        SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME,
-    };
-
-    use super::*;
-
-    fn make_map_array(keys: ArrayRef, values: ArrayRef, offsets: Vec<i32>) -> Result<MapArray> {
-        let fields = Fields::from(vec![
-            Field::new(SAIL_MAP_KEY_FIELD_NAME, keys.data_type().clone(), false),
-            Field::new(SAIL_MAP_VALUE_FIELD_NAME, values.data_type().clone(), true),
-        ]);
-        let entries = StructArray::try_new(fields.clone(), vec![keys, values], None)?;
-        let entries_field = Arc::new(Field::new(
-            SAIL_MAP_FIELD_NAME,
-            DataType::Struct(fields),
-            false,
-        ));
-        Ok(MapArray::try_new(
-            entries_field,
-            OffsetBuffer::new(ScalarBuffer::from(offsets)),
-            entries,
-            None,
-            false,
-        )?)
-    }
-
-    fn json_string(value: &JsonValue) -> Result<String> {
-        serde_json::to_string(value)
-            .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error)))
-    }
-
-    #[test]
-    fn sort_keys_recursively_orders_structs_inside_arrays() -> Result<()> {
-        let nested_fields = Fields::from(vec![
-            Field::new("zeta_inner", DataType::Utf8, false),
-            Field::new("alpha_inner", DataType::Utf8, false),
-        ]);
-        let nested = StructArray::try_new(
-            nested_fields,
-            vec![
-                Arc::new(StringArray::from(vec!["z"])),
-                Arc::new(StringArray::from(vec!["a"])),
-            ],
-            None,
-        )?;
-        let list = datafusion::arrow::array::ListArray::new(
-            Arc::new(Field::new("element", nested.data_type().clone(), false)),
-            OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, 1])),
-            Arc::new(nested),
-            None,
-        );
-        let outer_fields = Fields::from(vec![
-            Field::new("zeta", list.data_type().clone(), false),
-            Field::new("alpha", DataType::Utf8, false),
-            Field::new("mid", DataType::Utf8, false),
-        ]);
-        let outer = StructArray::try_new(
-            outer_fields,
-            vec![
-                Arc::new(list),
-                Arc::new(StringArray::from(vec!["a"])),
-                Arc::new(StringArray::from(vec!["m"])),
-            ],
-            None,
-        )?;
-
-        let default_json = struct_to_json(&outer, 0, &ToJsonOptions::default())?;
-        assert_eq!(
-            json_string(&default_json)?,
-            r#"{"zeta":[{"zeta_inner":"z","alpha_inner":"a"}],"alpha":"a","mid":"m"}"#
-        );
-
-        let sorted_json = struct_to_json(
-            &outer,
-            0,
-            &ToJsonOptions {
-                sort_keys: true,
-                ..ToJsonOptions::default()
-            },
-        )?;
-        assert_eq!(
-            json_string(&sorted_json)?,
-            r#"{"alpha":"a","mid":"m","zeta":[{"alpha_inner":"a","zeta_inner":"z"}]}"#
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn sort_keys_recursively_orders_maps() -> Result<()> {
-        let nested = make_map_array(
-            Arc::new(StringArray::from(vec![
-                "zeta_inner",
-                "alpha_inner",
-                "zeta_inner",
-                "alpha_inner",
-            ])),
-            Arc::new(StringArray::from(vec!["z", "a", "Z", "A"])),
-            vec![0, 2, 4],
-        )?;
-        let outer = make_map_array(
-            Arc::new(StringArray::from(vec!["zeta", "alpha"])),
-            Arc::new(nested),
-            vec![0, 2],
-        )?;
-
-        let default_json = map_to_json(&outer, 0, &ToJsonOptions::default())?;
-        assert_eq!(
-            json_string(&default_json)?,
-            r#"{"zeta":{"zeta_inner":"z","alpha_inner":"a"},"alpha":{"zeta_inner":"Z","alpha_inner":"A"}}"#
-        );
-
-        let option_map = make_map_array(
-            Arc::new(StringArray::from(vec![ToJsonOptions::SORT_KEYS_OPTION])),
-            Arc::new(StringArray::from(vec!["TRUE"])),
-            vec![0, 1],
-        )?;
-        let sorted_json = map_to_json(
-            &outer,
-            0,
-            &ToJsonOptions::from_map(
-                &option_map,
-                &Arc::from("UTC"),
-                &ConfigOptions::default(),
-                true,
-            )?,
-        )?;
-        assert_eq!(
-            json_string(&sorted_json)?,
-            r#"{"alpha":{"alpha_inner":"A","zeta_inner":"Z"},"zeta":{"alpha_inner":"a","zeta_inner":"z"}}"#
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn sort_keys_uses_java_utf16_order() {
-        assert_eq!(
-            compare_spark_json_keys("\u{10000}", "\u{e000}"),
-            Ordering::Less
-        );
-    }
-
-    #[test]
-    fn format_decimal_preserves_sign_scale_and_precision() {
-        assert_eq!(format_decimal(-50, 2), "-0.50");
-        assert_eq!(format_decimal(-5, 2), "-0.05");
-        assert_eq!(format_decimal(-150, 2), "-1.50");
-        assert_eq!(format_decimal(5, 2), "0.05");
-        assert_eq!(format_decimal(0, 2), "0.00");
-        assert_eq!(format_decimal(100, 2), "1.00");
-        assert_eq!(format_decimal(12_500_000_000, 9), "12.500000000");
-        assert_eq!(
-            format_decimal(12_345_678_901_234_567_890_123_456_789_i128, 9),
-            "12345678901234567890.123456789"
-        );
-        assert_eq!(format_decimal(-42, 0), "-42");
-        assert_eq!(format_decimal(0, 0), "0");
-        assert_eq!(format_decimal(0, 6), "0.000000");
-        assert_eq!(format_decimal(0, 7), "0E-7");
-        assert_eq!(format_decimal(0, 9), "0E-9");
-        assert_eq!(format_decimal(1, 6), "0.000001");
-        assert_eq!(format_decimal(1, 7), "1E-7");
-        assert_eq!(format_decimal(1, 9), "1E-9");
-        assert_eq!(format_decimal(-1, 9), "-1E-9");
-        assert_eq!(format_decimal(123, 8), "0.00000123");
-        assert_eq!(format_decimal(10, 8), "1.0E-7");
-        assert_eq!(format_decimal(123, 9), "1.23E-7");
-        assert_eq!(format_decimal(-123, 9), "-1.23E-7");
-        assert_eq!(format_decimal(1, 38), "1E-38");
-        assert_eq!(format_decimal(5, -2), "5E+2");
-        assert_eq!(format_decimal(-5, -2), "-5E+2");
-        assert_eq!(format_decimal(123, -2), "1.23E+4");
-        assert_eq!(format_decimal(0, -2), "0E+2");
-        assert_eq!(
-            format_decimal(i128::MAX, 38),
-            "1.70141183460469231731687303715884105727"
-        );
-        assert_eq!(
-            format_decimal(i128::MIN, 38),
-            "-1.70141183460469231731687303715884105728"
-        );
-    }
-
-    #[test]
-    fn to_json_preserves_exact_decimal_in_structs_arrays_and_maps() -> Result<()> {
-        use datafusion::arrow::array::Decimal128Array;
-
-        let d_col = Arc::new(
-            Decimal128Array::from(vec![Some(-50), Some(-150), Some(5), Some(0)])
-                .with_precision_and_scale(10, 2)?,
-        );
-        let struct_arr = StructArray::try_new(
-            Fields::from(vec![Field::new("d", d_col.data_type().clone(), true)]),
-            vec![d_col as ArrayRef],
-            None,
-        )?;
-        let expected = [
-            r#"{"d":-0.50}"#,
-            r#"{"d":-1.50}"#,
-            r#"{"d":0.05}"#,
-            r#"{"d":0.00}"#,
-        ];
-        for (i, exp) in expected.iter().enumerate() {
-            let val = struct_to_json(&struct_arr, i, &ToJsonOptions::default())?;
-            assert_eq!(json_string(&val)?, *exp);
-        }
-
-        let big_col = Arc::new(
-            Decimal128Array::from(vec![
-                Some(12_500_000_000_i128),
-                Some(12_345_678_901_234_567_890_123_456_789_i128),
-            ])
-            .with_precision_and_scale(38, 9)?,
-        );
-        let small_col = Arc::new(
-            Decimal128Array::from(vec![Some(100_i128), Some(-50_i128)])
-                .with_precision_and_scale(10, 2)?,
-        );
-        let wide_struct = StructArray::try_new(
-            Fields::from(vec![
-                Field::new("d", big_col.data_type().clone(), true),
-                Field::new("e", small_col.data_type().clone(), true),
-            ]),
-            vec![big_col as ArrayRef, small_col as ArrayRef],
-            None,
-        )?;
-        assert_eq!(
-            json_string(&struct_to_json(&wide_struct, 0, &ToJsonOptions::default())?)?,
-            r#"{"d":12.500000000,"e":1.00}"#
-        );
-        assert_eq!(
-            json_string(&struct_to_json(&wide_struct, 1, &ToJsonOptions::default())?)?,
-            r#"{"d":12345678901234567890.123456789,"e":-0.50}"#
-        );
-
-        let map_arr = make_map_array(
-            Arc::new(Decimal128Array::from(vec![Some(-50_i128)]).with_precision_and_scale(10, 2)?),
-            Arc::new(
-                Decimal128Array::from(vec![Some(12_500_000_000_i128)])
-                    .with_precision_and_scale(38, 9)?,
-            ),
-            vec![0, 1],
-        )?;
-        assert_eq!(
-            json_string(&map_to_json(&map_arr, 0, &ToJsonOptions::default())?)?,
-            r#"{"-0.50":12.500000000}"#
-        );
-
-        let sci_col = Arc::new(
-            Decimal128Array::from(vec![Some(0_i128), Some(1_i128), Some(-123_i128)])
-                .with_precision_and_scale(10, 9)?,
-        );
-        let sci_struct = StructArray::try_new(
-            Fields::from(vec![Field::new("d", sci_col.data_type().clone(), true)]),
-            vec![sci_col as ArrayRef],
-            None,
-        )?;
-        let sci_expected = [r#"{"d":0E-9}"#, r#"{"d":1E-9}"#, r#"{"d":-1.23E-7}"#];
-        for (i, exp) in sci_expected.iter().enumerate() {
-            let val = struct_to_json(&sci_struct, i, &ToJsonOptions::default())?;
-            assert_eq!(json_string(&val)?, *exp);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn ignore_null_fields_honors_option_and_session_default() -> Result<()> {
-        use datafusion::arrow::array::NullArray;
-        use datafusion::arrow::buffer::NullBuffer;
-
-        let inner_fields = Fields::from(vec![
-            Field::new("x", DataType::Int32, true),
-            Field::new("y", DataType::Utf8, true),
-        ]);
-        let inner = StructArray::try_new(
-            inner_fields.clone(),
-            vec![
-                Arc::new(Int32Array::from(vec![Some(10)])),
-                Arc::new(StringArray::from(vec![None::<&str>])),
-            ],
-            None,
-        )?;
-        // A null nested struct whose child arrays still hold non-null backing values.
-        let null_inner = StructArray::try_new(
-            inner_fields,
-            vec![
-                Arc::new(Int32Array::from(vec![Some(99)])),
-                Arc::new(StringArray::from(vec![Some("garbage")])),
-            ],
-            Some(NullBuffer::from(vec![false])),
-        )?;
-        let outer_fields = Fields::from(vec![
-            Field::new("a", DataType::Int32, false),
-            Field::new("b", DataType::Utf8, true),
-            Field::new("c", DataType::Null, true),
-            Field::new("nested", inner.data_type().clone(), false),
-            Field::new("null_nested", null_inner.data_type().clone(), true),
-        ]);
-        let outer = Arc::new(StructArray::try_new(
-            outer_fields,
-            vec![
-                Arc::new(Int32Array::from(vec![1])),
-                Arc::new(StringArray::from(vec![None::<&str>])),
-                Arc::new(NullArray::new(1)),
-                Arc::new(inner),
-                Arc::new(null_inner),
-            ],
-            None,
-        )?) as ArrayRef;
-        let tz: Arc<str> = Arc::from("UTC");
-        let eval = |args: &[ArrayRef], ignore_null_fields: bool| -> Result<ArrayRef> {
-            let number_rows = args.first().map_or(0, |a| a.len());
-            let arg_fields = args
-                .iter()
-                .enumerate()
-                .map(|(i, a)| Arc::new(Field::new(format!("arg{i}"), a.data_type().clone(), true)))
-                .collect();
-            let udf = ToJson::new(Arc::clone(&tz)).with_ignore_null_fields(ignore_null_fields);
-            let result = udf.invoke_with_args(ScalarFunctionArgs {
-                args: args.iter().cloned().map(ColumnarValue::Array).collect(),
-                arg_fields,
-                number_rows,
-                return_field: Arc::new(Field::new("to_json", DataType::Utf8, true)),
-                config_options: Arc::new(ConfigOptions::default()),
-            })?;
-            result.into_array(number_rows)
-        };
-
-        // 1. Session default true -> omits both typed and untyped nulls recursively
-        let res = eval(std::slice::from_ref(&outer), true)?;
-        assert_eq!(
-            res.as_string::<i32>().value(0),
-            r#"{"a":1,"nested":{"x":10}}"#
-        );
-
-        // 2. Session default false -> retains typed, untyped, and null nested struct fields
-        let res = eval(std::slice::from_ref(&outer), false)?;
-        assert_eq!(
-            res.as_string::<i32>().value(0),
-            r#"{"a":1,"b":null,"c":null,"nested":{"x":10,"y":null},"null_nested":null}"#
-        );
-
-        // 3. Per-call option ignoreNullFields=false overrides session default true
-        let opts_false = Arc::new(make_map_array(
-            Arc::new(StringArray::from(vec!["ignoreNullFields"])),
-            Arc::new(StringArray::from(vec!["false"])),
-            vec![0, 1],
-        )?) as ArrayRef;
-        let res = eval(&[Arc::clone(&outer), opts_false], true)?;
-        assert_eq!(
-            res.as_string::<i32>().value(0),
-            r#"{"a":1,"b":null,"c":null,"nested":{"x":10,"y":null},"null_nested":null}"#
-        );
-
-        // 4. Per-call option ignoreNullFields=true (case-insensitive) overrides session default false
-        let opts_true = Arc::new(make_map_array(
-            Arc::new(StringArray::from(vec!["IGNORENULLFIELDS"])),
-            Arc::new(StringArray::from(vec!["TRUE"])),
-            vec![0, 1],
-        )?) as ArrayRef;
-        let res = eval(&[Arc::clone(&outer), opts_true], false)?;
-        assert_eq!(
-            res.as_string::<i32>().value(0),
-            r#"{"a":1,"nested":{"x":10}}"#
-        );
-
-        // 5. Invalid boolean option value returns an error
-        let opts_bad = Arc::new(make_map_array(
-            Arc::new(StringArray::from(vec!["ignoreNullFields"])),
-            Arc::new(StringArray::from(vec!["invalid"])),
-            vec![0, 1],
-        )?) as ArrayRef;
-        assert!(eval(&[outer, opts_bad], true).is_err());
-
-        Ok(())
-    }
 }

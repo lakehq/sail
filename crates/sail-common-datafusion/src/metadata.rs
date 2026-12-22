@@ -319,8 +319,42 @@ pub fn field_with_type_metadata(name: impl Into<String>, source: &Field, nullabl
     }
 }
 
-/// Wraps `expr` in an explicit metadata-carrying `Expr::Cast` whose target `Field`
-/// preserves only [`TYPE_METADATA_KEYS`] from `target_field`.
+/// Returns `true` iff `a` and `b` have identical physical Arrow `DataType` (including nested
+/// field names, nullability, and nested metadata) and identical top-level [`TYPE_METADATA_KEYS`].
+pub fn fields_have_same_logical_type(a: &Field, b: &Field) -> bool {
+    a.data_type() == b.data_type()
+        && TYPE_METADATA_KEYS
+            .iter()
+            .all(|&key| a.metadata().get(key) == b.metadata().get(key))
+}
+
+fn data_type_has_type_metadata(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _)
+        | DataType::RunEndEncoded(_, f) => field_has_type_metadata(f),
+        DataType::Struct(fields) => fields.iter().any(|f| field_has_type_metadata(f)),
+        DataType::Union(fields, _) => fields.iter().any(|(_, f)| field_has_type_metadata(f)),
+        DataType::Dictionary(_, v) => data_type_has_type_metadata(v),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `field` or any nested descendant field carries any key in
+/// [`TYPE_METADATA_KEYS`].
+pub fn field_has_type_metadata(field: &Field) -> bool {
+    TYPE_METADATA_KEYS
+        .iter()
+        .any(|&key| field.metadata().contains_key(key))
+        || data_type_has_type_metadata(field.data_type())
+}
+
+/// Wraps `expr` in an explicit-target `Expr::Cast` (`name = "cast"`, `is_type_only == false`)
+/// whose target `Field` preserves only [`TYPE_METADATA_KEYS`] from `target_field`.
 pub fn cast_with_type_metadata(expr: Expr, target_field: &Field) -> Expr {
     let field = Arc::new(field_with_type_metadata(
         "cast",
@@ -328,6 +362,26 @@ pub fn cast_with_type_metadata(expr: Expr, target_field: &Field) -> Expr {
         target_field.is_nullable(),
     ));
     Expr::Cast(Cast::new_from_field(Box::new(expr), field))
+}
+
+/// Casts `expr` (whose current field is `src_field`) to `target_field`, emitting an
+/// explicit-target `Expr::Cast` (`name = "cast"`, `is_type_only == false`) carrying only
+/// [`TYPE_METADATA_KEYS`] from `target_field` whenever either side carries logical-type metadata
+/// (top-level or nested).
+pub fn cast_expr_to_field(expr: Expr, src_field: &Field, target_field: &Field) -> Expr {
+    if fields_have_same_logical_type(src_field, target_field) {
+        return expr;
+    }
+    if field_has_type_metadata(src_field) || field_has_type_metadata(target_field) {
+        let field = Arc::new(field_with_type_metadata(
+            "cast",
+            target_field,
+            src_field.is_nullable(),
+        ));
+        Expr::Cast(Cast::new_from_field(Box::new(expr), field))
+    } else {
+        Expr::Cast(Cast::new(Box::new(expr), target_field.data_type().clone()))
+    }
 }
 
 fn has_aligned_field_names(target_fields: &[FieldRef], source_fields: &[FieldRef]) -> bool {
@@ -631,14 +685,6 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         Some(precision) => field_with_time_precision(field, precision),
         None => field,
     })
-}
-
-/// Thin Wave 1 compatibility wrapper; Wave 2 callers migrate directly to [`coerced_type_field`].
-pub fn coerce_type_field_preserving_nested_metadata(
-    target: &Field,
-    sources: &[&Field],
-) -> Result<Field, DataFusionError> {
-    coerced_type_field(target, sources)
 }
 
 fn overlay_type_metadata_data_type(base_dt: &DataType, typed_dt: &DataType) -> DataType {

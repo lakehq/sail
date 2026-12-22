@@ -39,7 +39,7 @@ use sail_common_datafusion::display::{
 use sail_common_datafusion::formatter::{
     SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter,
 };
-use sail_common_datafusion::session::time_zone::spark_session_time_zone;
+use sail_common_datafusion::session::time_zone::session_time_zone;
 
 /// Returns whether `data_type` has a valid Arrow array layout that will not
 /// panic when constructing or formatting arrays from untrusted IPC schemas.
@@ -667,7 +667,7 @@ impl ScalarUDFImpl for HivePartitionValue {
             rest => (rest, true),
         };
         let session_tz = match extra {
-            [] => spark_session_time_zone(&args.config_options),
+            [] => session_time_zone(&args.config_options),
             [ColumnarValue::Scalar(ScalarValue::Utf8(Some(tz)))] => Some(tz.as_str()),
             _ => return internal_err!("expected a literal partition time zone"),
         };

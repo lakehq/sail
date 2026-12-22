@@ -5,6 +5,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common_datafusion::session::time_zone::QueryStartTimestamp;
 use sail_python_udf::config::PySparkUdfConfig;
 
 use crate::error::PlanResult;
@@ -29,12 +30,14 @@ pub enum MapKeyDedupPolicy {
     LastWin,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanConfig {
     /// The raw Spark session time zone string. Set it with [`PlanConfig::with_session_timezone`].
     pub session_timezone: Arc<str>,
     /// The validated [`SparkTimeZone`] parsed from [`PlanConfig::session_timezone`].
     pub spark_timezone: SparkTimeZone,
+    /// Optional driver-captured query execution start instant.
+    pub query_start: Option<QueryStartTimestamp>,
     /// Format-specific runtime settings forwarded to lakehouse procedure planning.
     pub lakehouse_options: Vec<(String, String)>,
     /// The locale of the session.
@@ -109,6 +112,15 @@ impl PlanConfig {
         Ok(self)
     }
 
+    pub fn with_query_start(mut self, query_start: QueryStartTimestamp) -> Self {
+        self.query_start = Some(query_start);
+        self
+    }
+
+    pub fn session_timezone_label(&self) -> Arc<str> {
+        Arc::clone(&self.session_timezone)
+    }
+
     pub fn is_timestamp_ntz(&self) -> bool {
         matches!(
             self.default_timestamp_type,
@@ -122,6 +134,7 @@ impl Default for PlanConfig {
         Self {
             session_timezone: Arc::from("UTC"),
             spark_timezone: SparkTimeZone::FixedOffset(0),
+            query_start: None,
             lakehouse_options: vec![],
             session_locale: Arc::from("en-US"),
             default_timestamp_type: DefaultTimestampType::TimestampLtz,

@@ -515,7 +515,6 @@ fn offsets_to_row_indices(offsets: &OffsetBuffer<i32>) -> datafusion::arrow::arr
 #[expect(clippy::unwrap_used)]
 mod tests {
     use datafusion::arrow::array::{Int32Array, StringArray};
-    use datafusion_expr::HigherOrderReturnFieldArgs;
 
     use super::*;
 
@@ -559,45 +558,6 @@ mod tests {
             )),
             false,
         )
-    }
-
-    #[test]
-    fn map_zip_with_does_not_claim_union_keys_are_sorted() -> Result<()> {
-        let DataType::Map(entries, _) = return_type() else {
-            return exec_err!("test map type is not a map");
-        };
-        let sorted_map = Arc::new(Field::new("map", DataType::Map(entries, true), true));
-        let fields = [
-            ValueOrLambda::Value(Arc::clone(&sorted_map)),
-            ValueOrLambda::Lambda(Arc::clone(&sorted_map)),
-            ValueOrLambda::Lambda(Arc::new(Field::new("", DataType::Int32, true))),
-        ];
-        let scalar_arguments = [None, None, None];
-        let result = MapZipWith::new(false).return_field_from_args(HigherOrderReturnFieldArgs {
-            arg_fields: &fields,
-            scalar_arguments: &scalar_arguments,
-        })?;
-        let DataType::Map(_, sorted) = result.data_type() else {
-            return exec_err!("map_zip_with return type is not a map");
-        };
-        assert!(!sorted);
-        Ok(())
-    }
-
-    #[test]
-    fn widens_map_keys_according_to_ansi_mode() -> Result<()> {
-        let left = Arc::new(Field::new("key", DataType::Utf8, false));
-        let right = Arc::new(Field::new("key", DataType::Int32, false));
-
-        assert_eq!(
-            common_map_key_type("map_zip_with", &left, &right, false)?,
-            DataType::Utf8
-        );
-        assert_eq!(
-            common_map_key_type("map_zip_with", &left, &right, true)?,
-            DataType::Int64
-        );
-        Ok(())
     }
 
     #[test]

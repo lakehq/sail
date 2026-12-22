@@ -18,11 +18,12 @@ use datafusion_functions::utils::make_scalar_function;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
+use super::reader::{XmlResult, attribute_value, local_name, reference_value, validate_name};
 use crate::scalar::datetime::utils::common::{StringArgAccessor, unpack_array_if_encoded};
 use crate::scalar::datetime::utils::format::DateTimeFormat;
-use crate::scalar::utils::structured_temporal::{
-    DATE_FORMAT_DEFAULT, StructuredOptionsMap, StructuredTemporalOptions, parse_structured_date32,
-    parse_structured_timestamp,
+use crate::scalar::datetime::utils::structured::{
+    DATE_FORMAT_DEFAULT, NullEntryPolicy, PinnedTimeZone, StructuredOptionsMap,
+    StructuredTemporalOptions, parse_structured_date32, parse_structured_timestamp,
 };
 use crate::utils::schema_inference::{
     InferredType, TypeMerger, merge_decimals, type_coercion, validation,
@@ -141,8 +142,6 @@ struct XmlInferenceOptions {
     temporal: StructuredTemporalOptions,
 }
 
-use super::reader::{XmlResult, attribute_value, local_name, reference_value, validate_name};
-
 impl XmlInferenceOptions {
     fn new(
         arg: Option<&ArrayRef>,
@@ -161,46 +160,45 @@ impl XmlInferenceOptions {
             if map.is_empty() || map.is_null(0) {
                 return plan_err!("schema_of_xml options must not be null");
             }
-            StructuredOptionsMap::parse_map(map, true, false)?
+            StructuredOptionsMap::parse_map(
+                map,
+                NullEntryPolicy::RejectNullKeysNullValueAsStr,
+                "schema_of_xml",
+            )?
         } else {
             StructuredOptionsMap::default()
         };
-        let opt = |key: &str| {
-            raw_options
-                .entries()
-                .get(key)
-                .map(|v| v.as_deref().unwrap_or("null"))
-        };
-        let boolean = |key: &str, default: bool| -> Result<bool> {
-            match opt(key).map(str::to_ascii_lowercase).as_deref() {
-                None => Ok(default),
-                Some("true") => Ok(true),
-                Some("false") => Ok(false),
-                _ => plan_err!("Invalid boolean value for option `{key}` in `schema_of_xml`"),
-            }
-        };
-        let attribute_prefix = opt("attributeprefix").unwrap_or("_").to_string();
-        let value_tag = opt("valuetag").unwrap_or("_VALUE").to_string();
+        let attribute_prefix = raw_options
+            .get("attributePrefix")
+            .unwrap_or("_")
+            .to_string();
+        let value_tag = raw_options.get("valueTag").unwrap_or("_VALUE").to_string();
         if value_tag.is_empty() || value_tag == attribute_prefix {
             return plan_err!(
                 "schema_of_xml valueTag must be non-empty and different from attributePrefix"
             );
         }
-        let mode = opt("mode").map(str::to_ascii_uppercase).unwrap_or_default();
+        let mode = raw_options
+            .get("mode")
+            .map(str::to_ascii_uppercase)
+            .unwrap_or_default();
         if mode == "DROPMALFORMED" {
             return plan_err!("schema_of_xml does not support DROPMALFORMED mode");
         }
         for key in ["rowvalidationxsdpath", "locale"] {
-            if opt(key).is_some_and(|v| key != "locale" || !v.eq_ignore_ascii_case("en-US")) {
+            if raw_options
+                .get(key)
+                .is_some_and(|v| key != "locale" || !v.eq_ignore_ascii_case("en-US"))
+            {
                 return Err(DataFusionError::NotImplemented(format!(
                     "schema_of_xml does not support option `{key}`"
                 )));
             }
         }
-        let prefer_date = boolean("preferdate", true)?;
-        let default_tz: Arc<str> = Arc::from("UTC");
+        let prefer_date = raw_options.get_bool("preferDate", true)?;
+        let utc = PinnedTimeZone::new("UTC");
         let mut temporal =
-            StructuredTemporalOptions::from_options_map(&default_tz, config, &raw_options, false)?;
+            StructuredTemporalOptions::from_options_map(&utc, config, &raw_options, false)?;
         if prefer_date && temporal.date_format.is_none() {
             temporal.date_format = Some(DateTimeFormat::for_parsing_cached(DATE_FORMAT_DEFAULT)?);
         }
@@ -208,15 +206,16 @@ impl XmlInferenceOptions {
             case_sensitive,
             timestamp_ntz,
             prefer_date,
-            exclude_attribute: boolean("excludeattribute", false)?,
-            ignore_namespace: boolean("ignorenamespace", false)?,
-            ignore_spaces: boolean("ignoresurroundingspaces", true)?,
-            infer_schema: boolean("inferschema", true)?,
-            prefers_decimal: boolean("prefersdecimal", false)?,
-            null_value: opt("nullvalue").map(str::to_string),
+            exclude_attribute: raw_options.get_bool("excludeAttribute", false)?,
+            ignore_namespace: raw_options.get_bool("ignoreNamespace", false)?,
+            ignore_spaces: raw_options.get_bool("ignoreSurroundingSpaces", true)?,
+            infer_schema: raw_options.get_bool("inferSchema", true)?,
+            prefers_decimal: raw_options.get_bool("prefersDecimal", false)?,
+            null_value: raw_options.get("nullValue").map(str::to_string),
             attribute_prefix,
             value_tag,
-            corrupt_record: opt("columnnameofcorruptrecord")
+            corrupt_record: raw_options
+                .get("columnNameOfCorruptRecord")
                 .unwrap_or("_corrupt_record")
                 .to_string(),
             fail_fast: mode == "FAILFAST",

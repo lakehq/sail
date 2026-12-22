@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cell::Cell;
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -8,23 +9,19 @@ use arrow::datatypes::{DataType, Date32Type, Date64Type, Field, FieldRef, TimeUn
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_err,
 };
-use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
-    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common::datetime::calendar::{MICROS_PER_SECOND, MILLIS_PER_DAY, ticks_per_second};
-use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::utils::items::ItemTaker;
+use sail_common::datetime::calendar::{MICROS_PER_SECOND, MILLIS_PER_DAY, NANOS_PER_MICRO};
+use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone};
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::utils::common::{
-    StrMemo, StringArgAccessor, resolve_required_spark_tz, scalar_str_ref,
-    short_circuit_empty_or_null, unpack_array_if_encoded, with_timestamp_array,
-    wrap_columnar_output,
+    StringArgAccessor, resolve_required_spark_tz, scalar_str_ref, short_circuit_empty_or_null,
+    unpack_array_if_encoded, with_timestamp_array, wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
+use crate::scalar::string::utils::memo::StrMemo;
 
 const DEFAULT_PATTERN: &str = "yyyy-MM-dd HH:mm:ss";
 
@@ -34,22 +31,16 @@ pub struct UnixTimestamp {
     session_timezone: Arc<str>,
     parsed_timezone: Option<SparkTimeZone>,
     ansi_mode: bool,
-    force_nullable: bool,
 }
 
 impl UnixTimestamp {
     pub fn new(session_timezone: Arc<str>, ansi_mode: bool) -> Self {
-        Self::from_parts(session_timezone, ansi_mode, false)
-    }
-
-    pub fn from_parts(session_timezone: Arc<str>, ansi_mode: bool, force_nullable: bool) -> Self {
         let parsed_timezone = SparkTimeZone::parse(&session_timezone).ok();
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
             session_timezone,
             parsed_timezone,
             ansi_mode,
-            force_nullable,
         }
     }
 
@@ -60,21 +51,20 @@ impl UnixTimestamp {
     pub fn ansi_mode(&self) -> bool {
         self.ansi_mode
     }
-
-    pub fn force_nullable(&self) -> bool {
-        self.force_nullable
-    }
 }
 
 #[inline]
-fn date32_to_epoch_secs(days: i32, spark_tz: &SparkTimeZone) -> Result<i64> {
-    spark_tz
-        .days_to_utc_ticks(days, TimeUnit::Second)
-        .ok_or_else(|| {
-            exec_datafusion_err!(
-                "[DATETIME_OVERFLOW] Date32 {days} overflows unix_timestamp seconds"
-            )
-        })
+fn date32_to_epoch_secs(
+    days: i32,
+    spark_tz: &SparkTimeZone,
+    local_span: &Cell<Option<LocalSafeSpan>>,
+) -> Result<i64> {
+    let mut s = local_span.get();
+    let res = spark_tz.days_to_utc_ticks_with_span(days, TimeUnit::Second, &mut s);
+    local_span.set(s);
+    res.ok_or_else(|| {
+        exec_datafusion_err!("[DATETIME_OVERFLOW] Date32 {days} overflows unix_timestamp seconds")
+    })
 }
 
 impl ScalarUDFImpl for UnixTimestamp {
@@ -103,7 +93,7 @@ impl ScalarUDFImpl for UnixTimestamp {
         let Some(first) = arg_types.first() else {
             return Err(invalid_arg_count_exec_err(self.name(), (1, 2), 0));
         };
-        let first_coerced = match unwrap_dictionary_and_ree(first) {
+        let first_coerced = match first {
             DataType::Utf8
             | DataType::LargeUtf8
             | DataType::Utf8View
@@ -122,7 +112,7 @@ impl ScalarUDFImpl for UnixTimestamp {
 
         let mut coerced = vec![first_coerced];
         if let Some(format) = arg_types.get(1) {
-            match unwrap_dictionary_and_ree(format) {
+            match format {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                     coerced.push(format.clone());
                 }
@@ -136,40 +126,12 @@ impl ScalarUDFImpl for UnixTimestamp {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let nullable = self.force_nullable
-            || !self.ansi_mode
-            || args.arg_fields.iter().any(|field| {
-                field.is_nullable()
-                    || unwrap_dictionary_and_ree(field.data_type()).is_null()
-                    || unpacked_values_nullable(field.data_type())
-            });
+        let nullable = !self.ansi_mode
+            || args
+                .arg_fields
+                .iter()
+                .any(|field| field.is_nullable() || field.data_type().is_null());
         Ok(Arc::new(Field::new(self.name(), DataType::Int64, nullable)))
-    }
-
-    fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
-        if args.len() == 2 {
-            let (arg1, fmt) = args.two()?;
-            let arg1_dt = info.get_data_type(&arg1)?;
-            if matches!(
-                unwrap_dictionary_and_ree(&arg1_dt),
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
-            ) {
-                let fmt_dt = info.get_data_type(&fmt)?;
-                let fmt_nullable = info.nullable(&fmt)?
-                    || unwrap_dictionary_and_ree(&fmt_dt).is_null()
-                    || unpacked_values_nullable(&fmt_dt);
-                let pruned = UnixTimestamp::from_parts(
-                    Arc::clone(&self.session_timezone),
-                    self.ansi_mode,
-                    self.force_nullable || !self.ansi_mode || fmt_nullable,
-                );
-                return Ok(ExprSimplifyResult::Simplified(
-                    ScalarUDF::from(pruned).call(vec![arg1]),
-                ));
-            }
-            return Ok(ExprSimplifyResult::Original(vec![arg1, fmt]));
-        }
-        Ok(ExprSimplifyResult::Original(args))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -182,12 +144,12 @@ impl ScalarUDFImpl for UnixTimestamp {
         if args.len() > 2 {
             return Err(invalid_arg_count_exec_err(self.name(), (1, 2), args.len()));
         }
-        let first_leaf = unwrap_dictionary_and_ree(&first.data_type()).clone();
+        let first_dt = first.data_type();
 
         // Typed `DATE` and `TIMESTAMP*` ignore any second `format` argument.
-        match &first_leaf {
+        match &first_dt {
             DataType::Date32 | DataType::Date64 => {
-                return self.invoke_with_date(first, &first_leaf, number_rows);
+                return self.invoke_with_date(first, &first_dt, number_rows);
             }
             DataType::Timestamp(_, _) => {
                 return invoke_with_timestamp(first, number_rows);
@@ -241,7 +203,7 @@ impl ScalarUDFImpl for UnixTimestamp {
                     match (val_acc.value_at(i), fmt_acc.value_at(i)) {
                         (Some(v), Some(pat)) => {
                             let format = fmt_memo
-                                .get_or_try_insert(pat, DateTimeFormat::for_parsing_cached)?;
+                                .get_or_try_insert_ref(pat, DateTimeFormat::for_parsing_cached)?;
                             b.append_option(self.formatted_string_to_seconds(
                                 v,
                                 format.as_ref(),
@@ -264,9 +226,17 @@ fn invoke_with_timestamp(first: &ColumnarValue, number_rows: usize) -> Result<Co
     let rows = if is_scalar { 1 } else { number_rows };
     let arr = unpack_array_if_encoded(&first.to_array(rows)?)?;
     let out_arr: ArrayRef = with_timestamp_array!(&arr, |T, typed| {
-        let divisor = ticks_per_second(<T as arrow::datatypes::ArrowTimestampType>::UNIT);
-        // Spark `unix_timestamp` truncates toward zero (`micros / 1_000_000`).
-        let out: Int64Array = typed.unary(|v| v / divisor);
+        // Spark `ToTimestamp.eval` (`datetimeExpressions.scala:2161-2163`):
+        // `Timestamp(us)` truncates toward zero (`micros / 1_000_000`), and `Timestamp(ns)`
+        // floors to `epochMicros = floorDiv(nanos, 1_000)` before truncating toward zero to seconds.
+        let out: Int64Array = match <T as arrow::datatypes::ArrowTimestampType>::UNIT {
+            TimeUnit::Second => typed.unary(|v| v),
+            TimeUnit::Millisecond => typed.unary(|v| v / 1_000),
+            TimeUnit::Microsecond => typed.unary(|v| v / MICROS_PER_SECOND),
+            TimeUnit::Nanosecond => {
+                typed.unary(|v| v.div_euclid(NANOS_PER_MICRO) / MICROS_PER_SECOND)
+            }
+        };
         Ok(Arc::new(out) as ArrayRef)
     })?;
     wrap_columnar_output(out_arr, is_scalar)
@@ -314,12 +284,14 @@ impl UnixTimestamp {
         let is_scalar = matches!(first, ColumnarValue::Scalar(_));
         let rows = if is_scalar { 1 } else { number_rows };
         let arr = unpack_array_if_encoded(&first.to_array(rows)?)?;
+        let local_span = Cell::new(None::<LocalSafeSpan>);
         let out: ArrayRef = match leaf_dt {
             DataType::Date32 => {
                 let a = arr
                     .as_primitive_opt::<Date32Type>()
                     .ok_or_else(|| exec_datafusion_err!("expected Date32"))?;
-                let res: Int64Array = a.try_unary(|d| date32_to_epoch_secs(d, &spark_tz))?;
+                let res: Int64Array =
+                    a.try_unary(|d| date32_to_epoch_secs(d, &spark_tz, &local_span))?;
                 Arc::new(res)
             }
             DataType::Date64 => {
@@ -332,7 +304,7 @@ impl UnixTimestamp {
                             "[DATETIME_OVERFLOW] Date64 value {ms} out of Date32 range"
                         )
                     })?;
-                    date32_to_epoch_secs(days, &spark_tz)
+                    date32_to_epoch_secs(days, &spark_tz, &local_span)
                 })?;
                 Arc::new(res)
             }

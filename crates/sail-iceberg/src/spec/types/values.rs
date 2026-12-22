@@ -557,7 +557,7 @@ impl Literal {
             }
             Err(last_err.unwrap_or_else(|| "Invalid time".to_string()))
         }
-        fn parse_timestamp_value(s: &str, nanoseconds: bool) -> Result<i64, String> {
+        fn parse_timestamp_value(s: &str, nanoseconds: bool, is_ntz: bool) -> Result<i64, String> {
             // Accept naive timestamp like 2020-01-01T12:34:56[.ffffff]
             let fmt_candidates = [
                 "%Y-%m-%dT%H:%M:%S",
@@ -585,6 +585,9 @@ impl Literal {
                     }
                     Err(e) => last_err = Some(e.to_string()),
                 }
+            }
+            if is_ntz {
+                return Err(last_err.unwrap_or_else(|| "Invalid timestamp".to_string()));
             }
             // Try with timezone (treated as UTC)
             match chrono::DateTime::parse_from_rfc3339(s)
@@ -696,18 +699,26 @@ impl Literal {
             (Type::Primitive(PrimitiveType::Time), JsonValue::String(s)) => Some(
                 Literal::Primitive(PrimitiveLiteral::Long(parse_time_to_micros(&s)?)),
             ),
-            (Type::Primitive(PrimitiveType::Timestamp), JsonValue::String(s)) => Some(
-                Literal::Primitive(PrimitiveLiteral::Long(parse_timestamp_value(&s, false)?)),
-            ),
-            (Type::Primitive(PrimitiveType::Timestamptz), JsonValue::String(s)) => Some(
-                Literal::Primitive(PrimitiveLiteral::Long(parse_timestamp_value(&s, false)?)),
-            ),
-            (Type::Primitive(PrimitiveType::TimestampNs), JsonValue::String(s)) => Some(
-                Literal::Primitive(PrimitiveLiteral::Long(parse_timestamp_value(&s, true)?)),
-            ),
-            (Type::Primitive(PrimitiveType::TimestamptzNs), JsonValue::String(s)) => Some(
-                Literal::Primitive(PrimitiveLiteral::Long(parse_timestamp_value(&s, true)?)),
-            ),
+            (Type::Primitive(PrimitiveType::Timestamp), JsonValue::String(s)) => {
+                Some(Literal::Primitive(PrimitiveLiteral::Long(
+                    parse_timestamp_value(&s, false, true)?,
+                )))
+            }
+            (Type::Primitive(PrimitiveType::Timestamptz), JsonValue::String(s)) => {
+                Some(Literal::Primitive(PrimitiveLiteral::Long(
+                    parse_timestamp_value(&s, false, false)?,
+                )))
+            }
+            (Type::Primitive(PrimitiveType::TimestampNs), JsonValue::String(s)) => {
+                Some(Literal::Primitive(PrimitiveLiteral::Long(
+                    parse_timestamp_value(&s, true, true)?,
+                )))
+            }
+            (Type::Primitive(PrimitiveType::TimestamptzNs), JsonValue::String(s)) => {
+                Some(Literal::Primitive(PrimitiveLiteral::Long(
+                    parse_timestamp_value(&s, true, false)?,
+                )))
+            }
             (Type::Primitive(PrimitiveType::String), JsonValue::String(s)) => {
                 Some(Literal::Primitive(PrimitiveLiteral::String(s)))
             }

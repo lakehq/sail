@@ -211,15 +211,11 @@ impl StreamUDF for PySparkUDTF {
             };
             Ok(udtf.unbind())
         })?;
-        let wire_opts = match self.kind {
-            PySparkUdtfKind::Table => self.config.utc_wire_options(),
-            PySparkUdtfKind::ArrowTable => self.config.wire_options(),
-        };
         Ok(Box::pin(PyMapStream::new(
             input,
             function,
             self.output_schema.clone(),
-            wire_opts,
+            self.config.arrow_use_large_var_types,
         )))
     }
 }

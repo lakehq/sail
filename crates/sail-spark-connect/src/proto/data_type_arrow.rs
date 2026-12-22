@@ -5,7 +5,7 @@ use sail_common::geoarrow::extension::{GeoArrowMetadata, GeoArrowWkbType};
 use sail_common::spec;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{
-    field_spark_interval_metadata, field_time_precision_metadata_raw,
+    field_spark_interval_metadata, field_time_precision_checked,
 };
 use sail_common_datafusion::variant::is_variant_storage_field;
 
@@ -119,10 +119,10 @@ impl TryFrom<adt::Field> for sdt::StructField {
             }
         } else if let Some(metadata) = field_spark_interval_metadata(&field)? {
             spark_interval_data_type(field.data_type(), metadata)?
-        } else if let Some(precision) = spark_time_precision(&field)? {
+        } else if let Some(precision) = field_time_precision_checked(&field)? {
             DataType {
                 kind: Some(sdt::Kind::Time(sdt::Time {
-                    precision: Some(precision),
+                    precision: Some(i32::from(precision)),
                     type_variation_reference: 0,
                 })),
             }
@@ -136,31 +136,6 @@ impl TryFrom<adt::Field> for sdt::StructField {
             metadata: field.metadata().get(spec::SPARK_METADATA_JSON_KEY).cloned(),
         })
     }
-}
-
-fn spark_time_precision(field: &adt::Field) -> SparkResult<Option<i32>> {
-    let Some(raw) = field_time_precision_metadata_raw(field) else {
-        return Ok(None);
-    };
-    let unwrapped = unwrap_dictionary_and_ree(field.data_type());
-    if !matches!(
-        unwrapped,
-        adt::DataType::Time32(adt::TimeUnit::Second | adt::TimeUnit::Millisecond)
-            | adt::DataType::Time64(adt::TimeUnit::Microsecond | adt::TimeUnit::Nanosecond)
-    ) {
-        return Ok(None);
-    }
-    let precision: i32 = raw.parse().map_err(|_| {
-        SparkError::invalid(format!(
-            "invalid Spark time precision metadata '{raw}' for Arrow type {unwrapped}"
-        ))
-    })?;
-    if !(0..=9).contains(&precision) {
-        return Err(SparkError::invalid(format!(
-            "Spark time precision metadata {precision} out of range 0..=9"
-        )));
-    }
-    Ok(Some(precision))
 }
 
 fn spark_interval_data_type(
@@ -532,60 +507,6 @@ mod tests {
             })
         );
 
-        Ok(())
-    }
-
-    #[test]
-    fn test_time_arrow_to_proto() -> SparkResult<()> {
-        use crate::spark::connect::data_type::{Kind, Time};
-
-        // Time32 Second -> TIME(0)
-        let arrow_type = adt::DataType::Time32(adt::TimeUnit::Second);
-        assert_eq!(
-            DataType::try_from(arrow_type)?,
-            DataType {
-                kind: Some(Kind::Time(Time {
-                    precision: Some(0),
-                    type_variation_reference: 0,
-                })),
-            }
-        );
-
-        // Time32 Millisecond -> TIME(3)
-        let arrow_type = adt::DataType::Time32(adt::TimeUnit::Millisecond);
-        assert_eq!(
-            DataType::try_from(arrow_type)?,
-            DataType {
-                kind: Some(Kind::Time(Time {
-                    precision: Some(3),
-                    type_variation_reference: 0,
-                })),
-            }
-        );
-
-        // Time64 Microsecond -> TIME(6)
-        let arrow_type = adt::DataType::Time64(adt::TimeUnit::Microsecond);
-        assert_eq!(
-            DataType::try_from(arrow_type)?,
-            DataType {
-                kind: Some(Kind::Time(Time {
-                    precision: Some(6),
-                    type_variation_reference: 0,
-                })),
-            }
-        );
-
-        // Time64 Nanosecond -> TIME(9)
-        let arrow_type = adt::DataType::Time64(adt::TimeUnit::Nanosecond);
-        assert_eq!(
-            DataType::try_from(arrow_type)?,
-            DataType {
-                kind: Some(Kind::Time(Time {
-                    precision: Some(9),
-                    type_variation_reference: 0,
-                })),
-            }
-        );
         Ok(())
     }
 

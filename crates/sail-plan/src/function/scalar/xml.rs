@@ -46,14 +46,6 @@ fn from_xml(
     let config = &function_context.plan_config;
     if let Some(schema_arg) = arguments.get_mut(1) {
         function_context.fold_literal_arg(schema_arg);
-        if let expr::Expr::Literal(
-            datafusion_common::ScalarValue::Utf8View(v)
-            | datafusion_common::ScalarValue::LargeUtf8(v),
-            _,
-        ) = schema_arg
-        {
-            *schema_arg = expr::Expr::Literal(datafusion_common::ScalarValue::Utf8(v.take()), None);
-        }
     }
     let udf = ScalarUDF::from(
         FromXml::new(config.session_timezone.clone()).with_timestamp_ntz(config.is_timestamp_ntz()),

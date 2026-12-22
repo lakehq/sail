@@ -3,20 +3,17 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
 use datafusion::functions::expr_fn::{coalesce, get_field, named_struct};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, Result};
+use datafusion_common::{Column, Result};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator};
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_function::scalar::datetime::lower_cast::cast_udf_info;
+use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
-use crate::decorrelate_cast_keys::{is_injective_restorable_cast, is_injective_scalar_cast};
-use crate::scalar_subquery_keys::{is_encoded_unpack_try_cast, normalize_user_window_keys};
+use crate::scalar_subquery_keys::normalize_user_window_keys;
 
 /// Evaluate non-equality scalar aggregates over the distinct outer values.
 /// Native decorrelation can then pull up equality on those values without
@@ -70,47 +67,11 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                     return Ok(Transformed::yes(Expr::ScalarSubquery(query)));
                 }
                 let mut unsupported = false;
-                let mut needs_domain_if_liftable = false;
-                let mut needs_domain_if_not_liftable = false;
+                let mut needs_domain = false;
                 let mut aggregates = 0;
                 let mut filters = 0;
-                let mut liftable_by_keys = true;
                 let mut volatile_correlation = false;
                 query.subquery.apply(|node| {
-                    if (aggregates == 0
-                        && !matches!(
-                            node,
-                            LogicalPlan::Projection(_)
-                                | LogicalPlan::Filter(_)
-                                | LogicalPlan::Aggregate(_)
-                        ))
-                        || (matches!(node, LogicalPlan::Sort(_) | LogicalPlan::Extension(_))
-                            && !node.all_out_ref_exprs().is_empty())
-                    {
-                        liftable_by_keys = false;
-                    }
-                    if liftable_by_keys {
-                        let mut has_nested_subquery = false;
-                        node.apply_expressions(|expr| {
-                            has_nested_subquery = expr.exists(|part| {
-                                Ok(matches!(
-                                    part,
-                                    Expr::ScalarSubquery(_)
-                                        | Expr::Exists(_)
-                                        | Expr::InSubquery(_)
-                                        | Expr::SetComparison(_)
-                                ))
-                            })?;
-                            Ok(if has_nested_subquery {
-                                TreeNodeRecursion::Stop
-                            } else {
-                                TreeNodeRecursion::Continue
-                            })
-                        })?;
-                        if has_nested_subquery {
-                            liftable_by_keys = false;
-                        }
-                    }
                     match node {
                         LogicalPlan::Aggregate(aggregate) => {
                             aggregates += 1;
@@ -128,34 +89,12 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                             volatile_correlation |= split_conjunction(&filter.predicate)
                                 .iter()
                                 .any(|expr| expr.contains_outer() && expr.is_volatile());
-                            let input_schema = filter.input.schema();
-                            for expr in split_conjunction(&filter.predicate)
-                                .into_iter()
-                                .filter(|expr| expr.contains_outer())
-                            {
-                                if !needs_domain_if_liftable
-                                    && correlated_equality_key_with_schema(
-                                        expr,
-                                        true,
-                                        Some(input_schema),
-                                    )
-                                    .is_none()
-                                {
-                                    needs_domain_if_liftable = true;
-                                }
-                                if !needs_domain_if_not_liftable
-                                    && !is_injective_correlated_equality(expr, input_schema)
-                                {
-                                    needs_domain_if_not_liftable = true;
-                                }
-                            }
-                        }
-                        LogicalPlan::Extension(extension)
-                            if extension.node.as_any().is::<SeededRandomNode>() =>
-                        {
-                            liftable_by_keys = false;
-                            if !unsupported {
-                                unsupported = node.contains_outer_reference();
+                            if !needs_domain {
+                                needs_domain =
+                                    split_conjunction(&filter.predicate).iter().any(|expr| {
+                                        expr.contains_outer()
+                                            && correlated_equality_key(expr, true).is_none()
+                                    });
                             }
                         }
                         // The domain joins the input of the correlated filter, so a join below
@@ -186,11 +125,6 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                         TreeNodeRecursion::Continue
                     })
                 })?;
-                let needs_domain = if liftable_by_keys {
-                    needs_domain_if_liftable
-                } else {
-                    needs_domain_if_not_liftable
-                };
                 // Rewriting a volatile window predicate needs one evaluation per outer
                 // row. Only build a value domain when its exact bindings are distinct.
                 if unsupported
@@ -643,110 +577,47 @@ fn scalar_aggregate_value(plan: &LogicalPlan, empty: bool) -> Result<Expr> {
 /// `cast` is true, and an outer expression without inner columns, which DataFusion decorrelates
 /// by pulling it up as a join key.
 pub(crate) fn correlated_equality_key(expr: &Expr, cast: bool) -> Option<&Column> {
-    correlated_equality_key_with_schema(expr, cast, None)
-}
-
-/// Like [`correlated_equality_key`], also recognizing non-try single-column cast chains
-/// (`Expr::Cast`, lossless encoded-column `TRY_CAST` unpacks from
-/// `widen_encoded_cast_nullability` when `schema` is provided, and 1-argument non-try Sail cast
-/// UDFs) via [`cast_column_with_schema`].
-pub(crate) fn correlated_equality_key_with_schema<'a>(
-    expr: &'a Expr,
-    cast: bool,
-    schema: Option<&DFSchema>,
-) -> Option<&'a Column> {
     let Expr::BinaryExpr(binary) = expr else {
         return None;
     };
     if binary.op != Operator::Eq {
         return None;
     }
-    let key = |expr: &'a Expr| match expr {
-        Expr::Column(column) => Some(column),
-        _ if cast => cast_column_with_schema(expr, schema),
-        _ => None,
-    };
+    fn key(expr: &Expr, cast: bool) -> Option<&Column> {
+        match expr {
+            Expr::Column(column) => Some(column),
+            _ if cast => cast_column(expr),
+            _ => None,
+        }
+    }
     let outer = |expr: &Expr| expr.contains_outer() && !expr.any_column_refs();
-    match (key(&binary.left), key(&binary.right)) {
+    match (key(&binary.left, cast), key(&binary.right, cast)) {
         (Some(column), _) if outer(&binary.right) => Some(column),
         (_, Some(column)) if outer(&binary.left) => Some(column),
         _ => None,
     }
 }
 
-/// Returns `true` when `expr` is a correlated equality whose inner side can be safely pulled above
-/// an ungrouped aggregate by native `ScalarSubqueryToJoin` or `DecorrelateWithCastRestore` without
-/// `NormalizeScalarSubqueryKeys` (i.e. bare column, strictly injective `Expr::Cast(Column)`, or an
-/// injective restorable cast rewrite handled by `DecorrelateWithCastRestore`).
-fn is_injective_correlated_equality(expr: &Expr, schema: &DFSchema) -> bool {
-    let Expr::BinaryExpr(binary) = expr else {
-        return false;
+/// The column that a key casts. Sail plans a strict FLOAT or DOUBLE to DECIMAL cast
+/// as a function that rounds like Spark, so key it like the cast it replaces; its
+/// null-on-overflow form, like TRY_CAST, is not a key.
+pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
+    let input = match expression {
+        Expr::Cast(cast) => cast.expr.as_ref(),
+        Expr::ScalarFunction(function)
+            if function
+                .func
+                .inner()
+                .downcast_ref::<FloatToDecimal>()
+                .is_some_and(|function| !function.null_on_overflow()) =>
+        {
+            function.args.first()?
+        }
+        _ => return None,
     };
-    if binary.op != Operator::Eq {
-        return false;
-    }
-    let outer = |e: &Expr| e.contains_outer() && !e.any_column_refs();
-    (outer(&binary.right) && is_injective_native_or_restorable_key(&binary.left, schema))
-        || (outer(&binary.left) && is_injective_native_or_restorable_key(&binary.right, schema))
-}
-
-fn is_injective_native_or_restorable_key(expr: &Expr, schema: &DFSchema) -> bool {
-    match expr {
-        Expr::Column(_) => true,
-        Expr::Cast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)) => {
-            let Expr::Column(column) = cast.expr.as_ref() else {
-                return false;
-            };
-            schema
-                .qualified_field_from_column(column)
-                .is_ok_and(|(_, field)| {
-                    let from = unwrap_dictionary_and_ree(field.data_type());
-                    !matches!(from, DataType::Union(_, _))
-                        && is_injective_scalar_cast(from, cast.field.data_type())
-                })
-        }
-        _ => is_injective_restorable_cast(expr, schema),
-    }
-}
-
-/// Returns the single leaf [`Column`] if `expression` is a non-empty chain of non-try
-/// single-column casts (`Expr::Cast`, lossless non-`Union` encoded-column `TRY_CAST` unpacks
-/// from `widen_encoded_cast_nullability` when `schema` is provided, and 1-argument non-try Sail
-/// cast UDFs such as strict `FloatToDecimal`, `Timestamp`, `Date`, `ConvertTz`,
-/// `TimestampUnitDownscale`, `ToUtf8`, or `ContainerTemporalCast`) that
-/// `NormalizeScalarSubqueryKeys` lifts into a computed grouping key.
-fn cast_column_with_schema<'a>(
-    expression: &'a Expr,
-    schema: Option<&DFSchema>,
-) -> Option<&'a Column> {
-    let mut current = expression;
-    let mut depth = 0usize;
-    loop {
-        match current {
-            Expr::Cast(cast) => {
-                current = cast.expr.as_ref();
-                depth += 1;
-            }
-            Expr::TryCast(try_cast)
-                if schema.is_some_and(|s| is_encoded_unpack_try_cast(try_cast, s)) =>
-            {
-                current = try_cast.expr.as_ref();
-                depth += 1;
-            }
-            Expr::ScalarFunction(function)
-                if function.args.len() == 1
-                    && cast_udf_info(function.func.inner().as_ref())
-                        .is_some_and(|info| !info.is_try) =>
-            {
-                let [arg] = function.args.as_slice() else {
-                    return None;
-                };
-                current = arg;
-                depth += 1;
-            }
-            Expr::Column(column) if depth > 0 => return Some(column),
-            _ => return None,
-        }
+    match input {
+        Expr::Column(column) => Some(column),
+        _ => None,
     }
 }
 
@@ -786,7 +657,6 @@ mod tests {
     use datafusion::functions_aggregate::expr_fn::sum;
     use datafusion::optimizer::OptimizerContext;
     use datafusion_expr::{JoinType, ScalarUDF, binary_expr, col, out_ref_col, scalar_subquery};
-    use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 
     use super::*;
 

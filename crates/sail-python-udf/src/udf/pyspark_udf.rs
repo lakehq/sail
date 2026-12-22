@@ -3,7 +3,7 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayData, ArrayRef};
+use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{Result, internal_err};
 use datafusion_expr::{
@@ -13,8 +13,8 @@ use pyo3::{Py, PyAny, Python};
 
 use crate::cereal::pyspark_udf::PySparkUdfPayload;
 use crate::config::PySparkUdfConfig;
-use crate::conversion::{TryFromPy, TryToPy, cast_py_output_array};
-use crate::error::{PyUdfError, PyUdfResult};
+use crate::conversion::{TryToPy, call_py_array_udf};
+use crate::error::PyUdfError;
 use crate::lazy::LazyPyObject;
 use crate::python::spark::PySpark;
 use crate::python::with_blocking_python;
@@ -161,18 +161,10 @@ impl ScalarUDFImpl for PySparkUDF {
         } = args;
         let args: Vec<ArrayRef> = ColumnarValue::values_to_arrays(&args)?;
         let udf = with_blocking_python(|py| self.udf(py))?;
-        let wire_opts = match self.kind {
-            PySparkUdfKind::Batch => self.config.utc_wire_options(),
-            _ => self.config.wire_options(),
-        };
-        let data = with_blocking_python(|py| -> PyUdfResult<_> {
-            let output = udf.call1(
-                py,
-                (args.try_to_py_with_options(py, &wire_opts)?, number_rows),
-            )?;
-            Ok(ArrayData::try_from_py(py, &output)?)
+        let large_var_types = self.config.arrow_use_large_var_types;
+        let array = call_py_array_udf(&self.output_type, |py| {
+            udf.call1(py, (args.try_to_py(py, large_var_types)?, number_rows))
         })?;
-        let array = cast_py_output_array(data, &self.output_type)?;
         Ok(ColumnarValue::Array(array))
     }
 }

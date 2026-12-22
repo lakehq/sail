@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use datafusion::arrow::datatypes::DataType;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
 use datafusion_functions::math::expr_fn::abs;
 use datafusion_functions_nested::expr_fn;
-use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::collection::element::{array_element, map_element};
@@ -56,26 +53,17 @@ fn element_at(input: ScalarFunctionInput, is_try: bool) -> PlanResult<expr::Expr
     };
 
     Ok(match collection.get_type(input.function_context.schema)? {
-        DataType::List(field)
-        | DataType::ListView(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::LargeList(field)
-        | DataType::LargeListView(field) => {
-            let case_expr = when(element.clone().eq(lit(0)), ScalarUDF::from(RaiseError::new()).call(
+        DataType::List(_)
+        | DataType::ListView(_)
+        | DataType::FixedSizeList(..)
+        | DataType::LargeList(_)
+        | DataType::LargeListView(_) => {
+            when(element.clone().eq(lit(0)), ScalarUDF::from(RaiseError::new()).call(
             vec![lit(format!("{name}: the index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1)"))]
                 )).when( abs(element.clone()).not_between(lit(1), expr_fn::array_length(collection.clone())),
                 null_or_out_of_bounds
                 )
-                .when(lit(true), array_element(collection, element)).end()?;
-            let target_field = Arc::new(field_with_type_metadata("cast", field.as_ref(), true));
-            if target_field.metadata().is_empty() {
-                case_expr
-            } else {
-                expr::Expr::Cast(expr::Cast::new_from_field(
-                    Box::new(case_expr),
-                    target_field,
-                ))
-            }
+                .when(lit(true), array_element(collection, element)).end()?
         }
         DataType::Map(..) => map_element(collection, element),
         wrong_type => ScalarUDF::from(RaiseError::new()).call(vec![lit(format!(
