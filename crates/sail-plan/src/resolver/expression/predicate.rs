@@ -7,7 +7,7 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::binary::try_type_union_resolution;
 use datafusion_expr::expr::{BinaryExpr, HigherOrderFunction, InList, Lambda, LambdaVariable};
-use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit};
+use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit, try_cast};
 use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use sail_common::spec;
@@ -386,6 +386,34 @@ pub(super) fn coerce_comparison_predicate(
             let mut data_types = Vec::with_capacity(list_types.len() + 1);
             data_types.push(expr_type.clone());
             data_types.extend(list_types.iter().cloned());
+
+            // Without ANSI mode, Spark rejects `IN` with boolean and string values.
+            if config.ansi_mode
+                && data_types.contains(&DataType::Boolean)
+                && data_types.iter().any(is_string_type)
+                && data_types
+                    .iter()
+                    .all(|x| x.is_null() || x == &DataType::Boolean || is_string_type(x))
+            {
+                let coerce = |value: expr::Expr, data_type: &DataType| {
+                    if is_string_type(data_type) {
+                        coerce_string_to_boolean(value, config.ansi_mode)
+                    } else {
+                        value
+                    }
+                };
+                let expr = coerce(*expr, &expr_type);
+                let list = list
+                    .into_iter()
+                    .zip(&list_types)
+                    .map(|(value, data_type)| coerce(value, data_type))
+                    .collect();
+                return Ok(expr::Expr::InList(InList::new(
+                    Box::new(expr),
+                    list,
+                    negated,
+                )));
+            }
 
             let mut widened = false;
             let column = matches!(expr.as_ref(), expr::Expr::Column(_));
@@ -918,7 +946,22 @@ fn coerce_comparison_pair(
         let left = coerce_string_to_timestamp(left, timezone, config.ansi_mode)?;
         return Ok((left, right));
     }
+    if left_type == DataType::Boolean && is_string_type(&right_type) {
+        return Ok((left, coerce_string_to_boolean(right, config.ansi_mode)));
+    }
+    if is_string_type(&left_type) && right_type == DataType::Boolean {
+        return Ok((coerce_string_to_boolean(left, config.ansi_mode), right));
+    }
     Ok((left, right))
+}
+
+/// An invalid string is an error in ANSI mode and NULL otherwise.
+fn coerce_string_to_boolean(expression: expr::Expr, ansi_mode: bool) -> expr::Expr {
+    if ansi_mode {
+        cast(expression, DataType::Boolean)
+    } else {
+        try_cast(expression, DataType::Boolean)
+    }
 }
 
 fn coerce_string_to_timestamp(
