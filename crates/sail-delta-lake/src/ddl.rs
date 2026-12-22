@@ -1505,23 +1505,51 @@ impl DeltaMetadataHistory for MetadataHistory {
         (snapshot.version() == version).then(|| delta_commit_actions_from_actions(&snapshot, &[]))
     }
 
-    async fn commit_timestamp(&self, version: i64) -> Option<i64> {
-        let bytes = self.0.read_commit_entry(version).await.ok()??;
-        crate::delta_log::get_actions(version, &bytes)
-            .ok()?
-            .into_iter()
-            .find_map(|action| match action {
-                crate::spec::Action::CommitInfo(info) => {
-                    info.in_commit_timestamp.or(info.timestamp)
+    async fn latest_metadata_commit(&self, start: i64, end: i64) -> Result<Option<(i64, i64)>> {
+        use crate::spec::Action;
+
+        // A failed DDL can be followed by data writes. Their versions and timestamps
+        // do not identify the last metadata update. Only inspect the unpublished range.
+        for version in (start..=end).rev() {
+            let Some(bytes) = self.0.read_commit_entry(version).await? else {
+                return plan_err!(
+                    "Delta log version {version} is unavailable for catalog metadata recovery"
+                );
+            };
+            let actions = crate::delta_log::get_actions(version, &bytes)?;
+            if !actions.iter().any(|action| match action {
+                Action::Metadata(_) | Action::Protocol(_) => true,
+                // A data append may advance only the row ID high-water mark.
+                Action::DomainMetadata(domain) => {
+                    domain.removed || domain.domain == crate::spec::CLUSTERING_DOMAIN_NAME
                 }
+                _ => false,
+            }) {
+                continue;
+            }
+            let timestamp = actions.iter().find_map(|action| match action {
+                Action::CommitInfo(info) => info.in_commit_timestamp.or(info.timestamp),
                 _ => None,
-            })
+            });
+            let timestamp = if let Some(timestamp) = timestamp {
+                timestamp
+            } else {
+                use object_store::ObjectStoreExt;
+                self.0
+                    .object_store(None)
+                    .head(&crate::spec::commit_path(version))
+                    .await?
+                    .last_modified
+                    .timestamp_millis()
+            };
+            return Ok(Some((version, timestamp)));
+        }
+        Ok(None)
     }
 }
 
 /// An identical retry can follow a committed DDL whose catalog update failed.
-/// Offer the current definition to the provider without committing or invoking
-/// the generic ALTER fallback, even when the provider declines synchronization.
+/// Preserve the provider's fallback decision for filesystem-committed tables.
 pub(crate) async fn sync_unchanged_table(
     ctx: &TaskContext,
     lakehouse: Option<&LakehouseExecutionContext>,
@@ -1530,7 +1558,7 @@ pub(crate) async fn sync_unchanged_table(
     let snapshot = table
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    if !lakehouse.is_some_and(is_external) || snapshot.protocol().is_catalog_managed() {
+    if snapshot.protocol().is_catalog_managed() {
         return Ok(true);
     }
     let version = snapshot.version();
@@ -1546,8 +1574,7 @@ pub(crate) async fn sync_unchanged_table(
         timestamp,
         delta_commit_actions_from_actions(snapshot, &[]),
     )
-    .await?;
-    Ok(true)
+    .await
 }
 
 fn is_external(context: &LakehouseExecutionContext) -> bool {
@@ -1758,7 +1785,8 @@ mod tests {
 
         let catalog_updated =
             alter_clustering(&task_ctx, url.as_str(), None, vec![], false).await?;
-        assert!(catalog_updated);
+        // A storage no-op alone cannot establish that the catalog is up to date.
+        assert!(!catalog_updated);
 
         let log_store = create_logstore_with_object_store(store, url, Default::default())?;
         let snapshot = DeltaSnapshot::try_new(

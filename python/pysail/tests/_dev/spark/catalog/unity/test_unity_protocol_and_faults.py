@@ -612,6 +612,8 @@ def test_external_delta_sync_recovers_missed_updates(
         unity_fault_proxy.reset()
         default = "ALTER COLUMN id SET DEFAULT 9"
         deny_update(default)
+        # The intervening data-only version must not become the metadata version.
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'data')")
         before = _tree(unity_storage_root / database / "ext_retry")
         spark.sql(f"ALTER TABLE {table} {default}")
         assert _tree(unity_storage_root / database / "ext_retry") == before

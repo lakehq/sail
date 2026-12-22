@@ -236,12 +236,16 @@ impl UnityCatalogProvider {
             // Only data changed since the catalog's last metadata update.
             return Ok(true);
         }
-        let timestamp = match sync.history {
-            Some(history) if unchanged => history
-                .commit_timestamp(version)
-                .await
-                .unwrap_or(sync.timestamp),
-            _ => sync.timestamp,
+        let (version, timestamp) = if unchanged && let Some(history) = sync.history {
+            let start = metadata
+                .last_commit_version
+                .map_or(0, |v| v.saturating_add(1).max(0));
+            let Some(commit) = history.latest_metadata_commit(start, version).await? else {
+                return Ok(true);
+            };
+            commit
+        } else {
+            (version, sync.timestamp)
         };
         let Some(mut request) = delta_external_metadata_sync_request(
             table_id,

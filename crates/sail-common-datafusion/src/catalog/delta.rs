@@ -90,8 +90,12 @@ pub trait DeltaMetadataHistory: Send + Sync {
     /// An old definition may no longer be available after log cleanup.
     async fn definition(&self, version: i64) -> Option<DeltaCommitActions>;
 
-    /// Original commit timestamp for a retry that did not create a new version.
-    async fn commit_timestamp(&self, version: i64) -> Option<i64>;
+    /// Last definition-changing version and its original timestamp in the inclusive range.
+    async fn latest_metadata_commit(
+        &self,
+        start: i64,
+        end: i64,
+    ) -> datafusion_common::Result<Option<(i64, i64)>>;
 }
 
 /// Driver-local synchronization of filesystem-committed Delta metadata.
