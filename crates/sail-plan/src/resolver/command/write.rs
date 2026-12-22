@@ -3169,7 +3169,7 @@ impl PlanResolver<'_> {
             super::delta::validate_no_duplicate_delta_fields(input.schema().as_arrow().fields())?;
         }
         if !sql_insert && matches!(column_match, WriteColumnMatch::ByName) {
-            self.validate_delta_writer_schema(input.schema(), info, merge_schema)?;
+            self.validate_delta_writer_schema(input.schema(), info, mode, merge_schema)?;
         }
         Ok(())
     }
@@ -3180,6 +3180,7 @@ impl PlanResolver<'_> {
         &self,
         input: &DFSchema,
         info: &TableInfo,
+        mode: &WriteMode,
         merge_schema: bool,
     ) -> PlanResult<()> {
         let supplied = input
@@ -3187,8 +3188,17 @@ impl PlanResolver<'_> {
             .iter()
             .filter(|f| !f.data_type().is_null())
             .collect::<Vec<_>>();
+        // V1 computes missing values only for omitted columns. An explicit
+        // NullType field suppresses that computation even though Delta drops it.
+        let dropped_nulls =
+            matches!(mode, WriteMode::Replace { .. }) && supplied.len() != input.fields().len();
         let generated = |c: &TableColumnStatus| {
-            c.generated_always_as.is_some() || c.identity.is_some() || info.has_column_default(c)
+            (c.generated_always_as.is_some() || c.identity.is_some() || info.has_column_default(c))
+                && (!dropped_nulls
+                    || !input
+                        .fields()
+                        .iter()
+                        .any(|field| spark_case_insensitive_name_eq(field.name(), &c.name)))
         };
         let mut partitions = info.columns.iter().filter(|c| c.is_partition);
         if let Some(column) = partitions.find(|c| {
@@ -3216,9 +3226,14 @@ impl PlanResolver<'_> {
             })
             && !info.columns.iter().any(|c| !c.is_partition && generated(c))
         {
-            return Err(PlanError::analysis(
-                "[DELTA_NON_PARTITION_COLUMN_ABSENT.ALL_PARTITION_COLUMNS] Data written into Delta needs to contain at least one non-partitioned column",
-            ));
+            let reason = if dropped_nulls {
+                "NULL_TYPE_COLUMNS_DROPPED"
+            } else {
+                "ALL_PARTITION_COLUMNS"
+            };
+            return Err(PlanError::analysis(format!(
+                "[DELTA_NON_PARTITION_COLUMN_ABSENT.{reason}] Data written into Delta needs to contain at least one non-partitioned column",
+            )));
         }
         let widening = self.delta_write_widening(info, merge_schema)?;
         for field in input.fields() {

@@ -640,7 +640,7 @@ impl PlanResolver<'_> {
                 .await;
         }
         if is_full_overwrite {
-            self.validate_delta_writer_schema(input.schema(), &table_info, merge_schema)?;
+            self.validate_delta_writer_schema(input.schema(), &table_info, mode, merge_schema)?;
         }
         // Without schema evolution the projection casts to the stored struct type.
         // Resolve nested names first so case differences cannot turn values into NULL.

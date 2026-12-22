@@ -1125,3 +1125,62 @@ def test_memory_delta_overwrite_merge_schema_unicode_name(spark: SparkSession, t
         assert [tuple(row) for row in spark.table(table).collect()] == [("abc", 7, 42)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("definition", "query", "partitioned", "error", "expected"),
+    [
+        ("k INT, p INT DEFAULT 7", "3 AS k, NULL AS p", True, "DELTA_PARTITION_COLUMN_NOT_FOUND", None),
+        (
+            "k INT, p INT GENERATED ALWAYS AS (k)",
+            "3 AS k, NULL AS p",
+            True,
+            "DELTA_PARTITION_COLUMN_NOT_FOUND",
+            None,
+        ),
+        (
+            "k INT DEFAULT 7, p INT",
+            "NULL AS k, 3 AS p",
+            True,
+            "DELTA_NON_PARTITION_COLUMN_ABSENT.NULL_TYPE_COLUMNS_DROPPED",
+            None,
+        ),
+        ("k INT DEFAULT 7, p INT", "NULL AS k, NULL AS p", False, "Cannot write a schema with an empty group", None),
+        ("k INT, p INT DEFAULT 7", "3 AS k, CAST(NULL AS INT) AS p", True, None, (3, None)),
+        ("k INT DEFAULT 7, p INT", "CAST(NULL AS INT) AS k, 3 AS p", True, None, (None, 3)),
+        ("k INT DEFAULT 7, p INT", "3 AS p", True, None, (7, 3)),
+    ],
+)
+def test_memory_delta_overwrite_distinguishes_null_type_from_omission(
+    spark: SparkSession,
+    tmp_path: Path,
+    *,
+    definition: str,
+    query: str,
+    partitioned: bool,
+    error: str | None,
+    expected: tuple[int | None, int | None] | None,
+) -> None:
+    table = "default.delta_overwrite_null_type"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    partitioning = "PARTITIONED BY (p)" if partitioned else ""
+    properties = "TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')" if "DEFAULT" in definition else ""
+    try:
+        spark.sql(f"CREATE TABLE {table} ({definition}) USING delta {partitioning} LOCATION '{location}' {properties}")
+        spark.sql(f"INSERT INTO {table} VALUES (1, 1), (2, 2)")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        writer = spark.sql(f"SELECT {query}").write.format("delta").mode("overwrite").option("path", str(table_dir))
+        if error:
+            with pytest.raises(PySparkException, match=error):
+                writer.saveAsTable(table)
+            assert not spark.catalog.tableExists(table)
+            assert _delta_log_commits(table_dir) == commits
+            rows = spark.read.format("delta").load(str(table_dir)).orderBy("k").collect()
+            assert [(r.k, r.p) for r in rows] == [(1, 1), (2, 2)]
+        else:
+            writer.saveAsTable(table)
+            assert [(r.k, r.p) for r in spark.table(table).collect()] == [expected]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
