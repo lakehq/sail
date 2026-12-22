@@ -3565,7 +3565,31 @@ impl PlanResolver<'_> {
             } else {
                 &intermediate_schema
             };
-            let resolved = self.resolve_expression(spec_expr, schema, state).await?;
+            let mut resolved = self.resolve_expression(spec_expr, schema, state).await?;
+            if state.config().omitted_struct_fields.is_some() && col.data_type.is_nested() {
+                // Compare the incoming shapes before casting. A by-name cast
+                // can silently drop children or insert NULLs, making a supplied
+                // value appear equal to a different generated struct.
+                let generated = resolved.get_type(schema)?;
+                if let Some(check_id) = &gen_check_field_ids[idx] {
+                    let supplied = schema.field_with_unqualified_name(check_id)?.data_type();
+                    if !nested_struct_fields_subset(&generated, supplied)
+                        || !nested_struct_fields_subset(supplied, &generated)
+                    {
+                        return Err(PlanError::analysis(format!(
+                            "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot compare generated column `{}` of type {supplied} with expression `{gen_expr_str}` of type {generated}",
+                            col.name
+                        )));
+                    }
+                } else if !nested_struct_fields_subset(&generated, &col.data_type) {
+                    return Err(PlanError::analysis(format!(
+                        "[DELTA_GENERATED_COLUMNS_EXPR_TYPE_MISMATCH] Expression `{gen_expr_str}` adds fields outside generated column `{}`",
+                        col.name
+                    )));
+                } else if needs_delta_nested_cast(&generated, &col.field()) {
+                    resolved = datafusion_expr::cast(resolved, col.data_type.clone());
+                }
+            }
             gen_exprs.insert(col.name.clone(), resolved);
         }
 

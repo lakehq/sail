@@ -1856,3 +1856,78 @@ def test_memory_delta_overwrite_drops_untyped_fields_after_generation_before_che
             assert spark.table(table).collect() == [expected]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("source", "supplied", "merge_schema", "register"),
+    [
+        ("'x', 1, 'y', 2", "'x', 1", False, False),
+        ("'x', 1, 'y', 2", "'x', 1", False, True),
+        ("'x', 1, 'y', 2", "'y', 2", True, True),
+        ("'x', 1", "'x', 1, 'y', CAST(NULL AS INT)", False, True),
+        ("'x', 1, 'y', 2", "'x', 1, 'y', 2, 'z', 3", True, True),
+        ("'x', 1, 'y', 2, 'z', 3", None, True, True),
+        ("'x', 1, 'y', 2", "'y', 1, 'x', 2", False, True),
+    ],
+)
+def test_memory_delta_overwrite_rejects_lossy_generated_struct(
+    spark: SparkSession, tmp_path: Path, *, source: str, supplied: str | None, merge_schema: bool, register: bool
+) -> None:
+    table = "default.delta_overwrite_generated_struct"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (a STRUCT<x:INT,y:INT>, b STRUCT<x:INT,y:INT> GENERATED ALWAYS AS (a)) "
+            f"USING delta LOCATION '{location}'"
+        )
+        spark.sql(f"INSERT INTO {table} SELECT named_struct('x', 7, 'y', 8) a, named_struct('x', 7, 'y', 8) b")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        suffix = f", named_struct({supplied}) b" if supplied else ""
+        writer = (
+            spark.sql(f"SELECT named_struct({source}) a{suffix}")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("mergeSchema", merge_schema)
+        )
+        error = "BINARY_OP_DIFF_TYPES|DELTA_GENERATED_COLUMNS_EXPR_TYPE_MISMATCH|DELTA_GENERATED_COLUMNS_VALUE_MISMATCH"
+        with pytest.raises(PySparkException, match=error):
+            if register:
+                writer.option("path", str(table_dir)).saveAsTable(table)
+            else:
+                writer.save(str(table_dir))
+        assert not spark.catalog.tableExists(table)
+        assert _delta_log_commits(table_dir) == commits
+        assert spark.read.format("delta").load(str(table_dir)).collect() == [((7, 8), (7, 8))]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("data_type", "query", "expected"),
+    [
+        ("STRUCT<x:INT,y:INT>", "named_struct('x', 1) a, named_struct('x', 1) b", (1, None)),
+        ("STRUCT<x:INT,y:INT>", "named_struct('x', 1) a", (1, None)),
+        ("STRUCT<x:INT,y:INT>", "named_struct('x', 1, 'y', 2) a, named_struct('Y', 2, 'X', 1) b", (1, 2)),
+        ("ARRAY<STRUCT<x:INT,y:INT>>", "array(named_struct('x', 1)) a", [(1, None)]),
+    ],
+)
+def test_memory_delta_overwrite_preserves_matching_generated_structs(
+    spark: SparkSession, tmp_path: Path, data_type: str, query: str, expected: tuple | list
+) -> None:
+    table = "default.delta_overwrite_matching_struct"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (a {data_type}, b {data_type} GENERATED ALWAYS AS (a)) "
+            f"USING delta LOCATION '{location}'"
+        )
+        spark.sql(f"DROP TABLE {table}")
+        spark.sql(f"SELECT {query}").write.format("delta").mode("overwrite").option("path", str(table_dir)).saveAsTable(
+            table
+        )
+        assert spark.table(table).collect() == [(expected, expected)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
