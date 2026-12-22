@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use moka::future::Cache;
+use moka::ops::compute::Op;
 use moka::policy::EvictionPolicy;
 use sail_common::config::CatalogCacheConfig;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
@@ -642,9 +643,22 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             if let Some(v) = c.get(&key).await {
                 return Ok(v);
             }
-            let v = self.inner.list_tables(database).await?;
-            c.insert(key, v.clone()).await;
-            Ok(v)
+            // Serialize cache fills with rename invalidation for this namespace. An
+            // in-flight listing must not repopulate the cache after the rename returns.
+            c.entry(key)
+                .and_try_compute_with(|entry| async move {
+                    if entry.is_some() {
+                        Ok(Op::Nop)
+                    } else {
+                        self.inner.list_tables(database).await.map(Op::Put)
+                    }
+                })
+                .await?
+                .into_entry()
+                .map(|entry| entry.into_value())
+                .ok_or_else(|| {
+                    CatalogError::Internal("missing table listing after cache fill".into())
+                })
         } else {
             self.inner.list_tables(database).await
         }
@@ -689,12 +703,19 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             let result = inner
                 .rename_table(&database, &table, &destination_database, &destination_table)
                 .await;
-            if matches!(result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
-                && let Some(cache) = cache
+            // A multi-step rename can temporarily expose both names even if the
+            // provider subsequently rolls back and returns a definitive error.
+            if !matches!(
+                result,
+                Err(CatalogError::AlreadyExists(..) | CatalogError::NotSupported(_))
+            ) && let Some(cache) = cache
             {
-                cache.invalidate(&source_key).await;
-                if destination_key != source_key {
-                    cache.invalidate(&destination_key).await;
+                let destination = (destination_key != source_key).then_some(destination_key);
+                for key in std::iter::once(source_key).chain(destination) {
+                    cache
+                        .entry(key)
+                        .and_compute_with(|_| async { Op::Remove })
+                        .await;
                 }
             }
             result
@@ -811,6 +832,7 @@ mod tests {
         LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
         MetadataPointerAuthority, ScanAuthority, TableKind, TableLifecycle, TableStatus,
     };
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::lakehouse::TableAccessPurpose;
@@ -827,6 +849,7 @@ mod tests {
         last_commit_format: Mutex<Option<String>>,
         create_with_creds_error: Mutex<Option<CatalogError>>,
         rename_error: Mutex<Option<CatalogError>>,
+        listing_race: Option<(Notify, Notify)>,
         vended_credentials: bool,
         case_insensitive: bool,
         default_catalog_prefix: Option<String>,
@@ -845,6 +868,7 @@ mod tests {
                 last_commit_format: Mutex::new(None),
                 create_with_creds_error: Mutex::new(None),
                 rename_error: Mutex::new(None),
+                listing_race: None,
                 vended_credentials: false,
                 case_insensitive: false,
                 default_catalog_prefix: None,
@@ -1058,7 +1082,12 @@ mod tests {
         }
 
         async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
-            self.table_calls.fetch_add(1, Ordering::SeqCst);
+            if self.table_calls.fetch_add(1, Ordering::SeqCst) == 0
+                && let Some((listing_started, renamed)) = &self.listing_race
+            {
+                listing_started.notify_one();
+                renamed.notified().await;
+            }
             Ok(vec![TableStatus {
                 catalog: Some("cat".to_string()),
                 database: database.clone().into(),
@@ -1095,6 +1124,9 @@ mod tests {
             _destination_database: &Namespace,
             _destination_table: &str,
         ) -> CatalogResult<()> {
+            if let Some((_, renamed)) = &self.listing_race {
+                renamed.notify_one();
+            }
             if let Some(err) = self.rename_error.lock().unwrap().take() {
                 return Err(err);
             }
@@ -1558,7 +1590,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rename_table_invalidates_canonical_case_insensitive_cache_on_ok_or_unknown() {
+    async fn rename_waits_for_in_flight_listing_before_invalidating() {
+        let mock = Arc::new(MockProvider {
+            listing_race: Some((Notify::new(), Notify::new())),
+            ..MockProvider::new()
+        });
+        let config = CatalogCacheConfig {
+            table_cache_type: sail_common::config::CacheType::Session,
+            ..Default::default()
+        };
+        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        let ns = Namespace::try_from(vec!["db"]).unwrap();
+
+        let (listing, rename) = tokio::join!(provider.list_tables(&ns), async {
+            let (listing_started, _) = mock.listing_race.as_ref().unwrap();
+            listing_started.notified().await;
+            provider.rename_table(&ns, "t1", &ns, "t2").await
+        });
+        listing.unwrap();
+        rename.unwrap();
+        provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_rename_table_invalidates_canonical_case_insensitive_cache() {
         let mock = Arc::new(MockProvider {
             case_insensitive: true,
             default_catalog_prefix: Some("main".to_string()),
@@ -1605,12 +1661,24 @@ mod tests {
         let _ = provider.list_tables(&short_ns).await.unwrap();
         assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
 
+        // A listing populated during a failed multi-step rename can contain
+        // the destination that the provider subsequently rolls back.
+        *mock.rename_error.lock().unwrap() =
+            Some(CatalogError::Forbidden("source deletion denied".into()));
+        let err = provider
+            .rename_table(&canonical_upper_ns, "t1", &canonical_upper_ns, "t2")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::Forbidden(_)));
+        let _ = provider.list_tables(&short_ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 3);
+
         // Success invalidates cache across aliases.
         provider
             .rename_table(&canonical_upper_ns, "t1", &canonical_upper_ns, "t2")
             .await
             .unwrap();
         let _ = provider.list_tables(&short_ns).await.unwrap();
-        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 4);
     }
 }

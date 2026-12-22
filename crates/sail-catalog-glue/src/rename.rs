@@ -11,13 +11,12 @@
 //! - On an indeterminate `CreateTable` failure, readback verifies whether the destination
 //!   was created with matching table identity and rolls it back when safe so the source
 //!   remains intact and retryable.
-//! - On a `DeleteTable` failure, readback confirms whether the source was already deleted
-//!   before attempting rollback of the destination; the destination is never deleted
-//!   unless the source is confirmed still present or the delete was definitively rejected.
+//! - Before deleting either registration, verify both sides. Glue does not support
+//!   conditional deletion, so writers must still coordinate with renames.
 
 use aws_sdk_glue::Client;
 use aws_sdk_glue::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
-use aws_sdk_glue::types::Table;
+use aws_sdk_glue::types::{Table, TableInput};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::provider::Namespace;
 
@@ -73,8 +72,7 @@ pub(crate) async fn rename_glue_table(
     let client = provider.get_client().await?;
     let catalog_id = provider.catalog_id();
 
-    // Fail fast if the destination already exists (including as a view), and establish
-    // that any destination observed on post-failure readback was created during this rename.
+    // Fail fast if the destination already exists, including as a view.
     match client
         .get_table()
         .set_catalog_id(catalog_id.clone())
@@ -113,241 +111,225 @@ pub(crate) async fn rename_glue_table(
     // section inside a completion-preserving task so caller cancellation (e.g. in default
     // no-cache sessions) cannot abandon the rename mid-flight with duplicate catalog entries.
     let client = client.clone();
-    let destination_table = destination_table.to_string();
     tokio::spawn(async move {
-        if let Err(create_err) = client
-            .create_table()
-            .set_catalog_id(catalog_id.clone())
-            .database_name(&dest_db)
-            .table_input(table_input)
-            .customize()
-            .config_override(no_retry_config())
-            .send()
-            .await
-        {
-            if let Some(definitive) = classify_definitive_mutation_error(
-                &create_err,
-                CatalogObject::Database,
-                &dest_db,
-                &destination_table,
-                &format!("Failed to create destination Glue table '{dest_db}.{destination_table}'"),
-            ) {
-                return Err(definitive);
-            }
-
-            // Indeterminate create failure: verify whether Glue created the destination table.
-            let create_detail = DisplayErrorContext(&create_err).to_string();
-            match client
-                .get_table()
-                .set_catalog_id(catalog_id.clone())
-                .database_name(&dest_db)
-                .name(&destination_table)
-                .send()
-                .await
-            {
-                Err(rb_err)
-                    if rb_err
-                        .as_service_error()
-                        .is_some_and(|e| e.is_entity_not_found_exception()) =>
-                {
-                    return Err(CatalogError::CommitStateUnknown(
-                        format!(
-                            "Could not confirm Glue rename creation of '{dest_db}.{destination_table}': {create_detail}"
-                        )
-                        .into(),
-                    ));
-                }
-                Ok(output)
-                    if output.table().is_some_and(|dest_tbl| {
-                        dest_tbl.table_type() != Some("VIRTUAL_VIEW")
-                            && same_glue_table_identity(&source_table, dest_tbl)
-                    }) =>
-                {
-                    match rollback_destination_table(
-                        &client,
-                        catalog_id.clone(),
-                        &dest_db,
-                        &destination_table,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            return Err(CatalogError::External(format!(
-                                "Glue rename creation of '{dest_db}.{destination_table}' failed after \
-                                 creating the destination and was rolled back cleanly: {create_detail}"
-                            )));
-                        }
-                        Err(rollback_err) => {
-                            return Err(CatalogError::CommitStateUnknown(
-                                format!(
-                                    "Glue rename creation of '{dest_db}.{destination_table}' failed \
-                                     ({create_detail}) and rollback failed ({rollback_err})"
-                                )
-                                .into(),
-                            ));
-                        }
-                    }
-                }
-                _ => {
-                    return Err(CatalogError::CommitStateUnknown(
-                        format!(
-                            "Could not confirm Glue rename creation of '{dest_db}.{destination_table}': {create_detail}"
-                        )
-                        .into(),
-                    ));
-                }
-            }
-        }
-
-        if let Err(delete_err) = client
-            .delete_table()
-            .set_catalog_id(catalog_id.clone())
-            .database_name(&source_db)
-            .name(&canonical_source_name)
-            .customize()
-            .config_override(no_retry_config())
-            .send()
-            .await
-        {
-            let delete_detail = DisplayErrorContext(&delete_err).to_string();
-            if let Some(definitive) = classify_definitive_mutation_error(
-                &delete_err,
-                CatalogObject::Table,
-                &source_db,
-                &canonical_source_name,
-                &format!("Failed to delete source Glue table '{source_db}.{canonical_source_name}'"),
-            ) {
-                return match rollback_destination_table(
-                    &client,
-                    catalog_id.clone(),
-                    &dest_db,
-                    &destination_table,
-                )
-                .await
-                {
-                    Ok(()) => Err(definitive),
-                    Err(rollback_err) => Err(CatalogError::CommitStateUnknown(
-                        format!(
-                            "Failed to delete source Glue table '{source_db}.{canonical_source_name}' \
-                             ({definitive}) and failed to roll back destination \
-                             '{dest_db}.{destination_table}' ({rollback_err})"
-                        )
-                        .into(),
-                    )),
-                };
-            }
-
-            // Indeterminate delete failure: confirm whether the original source table is still
-            // alive before deciding whether to complete or roll back. Never delete the destination
-            // if the original source may already be gone or replaced by another object, and never
-            // report success if the original source is still live (even after an in-place update).
-            match client
-                .get_table()
-                .set_catalog_id(catalog_id.clone())
-                .database_name(&source_db)
-                .name(&canonical_source_name)
-                .send()
-                .await
-            {
-                Err(rb_err)
-                    if rb_err
-                        .as_service_error()
-                        .is_some_and(|e| e.is_entity_not_found_exception()) =>
-                {
-                    // Delete took effect on Glue before the error; destination already holds the table.
-                    return Ok(());
-                }
-                Ok(output)
-                    if output.table().is_some_and(|src_tbl| {
-                        is_same_live_glue_source_table(&source_table, src_tbl)
-                    }) =>
-                {
-                    // Original source is still alive (possibly updated in-place by a concurrent
-                    // writer); roll back the newly created destination so we never leave duplicate
-                    // or stale catalog entries.
-                    return match rollback_destination_table(
-                        &client,
-                        catalog_id.clone(),
-                        &dest_db,
-                        &destination_table,
-                    )
-                    .await
-                    {
-                        Ok(()) => Err(CatalogError::External(format!(
-                            "Failed to delete source Glue table '{source_db}.{canonical_source_name}' \
-                             during rename (rolled back destination '{dest_db}.{destination_table}'): \
-                             {delete_detail}"
-                        ))),
-                        Err(rollback_err) => Err(CatalogError::CommitStateUnknown(
-                            format!(
-                                "Failed to delete source Glue table '{source_db}.{canonical_source_name}' \
-                                 ({delete_detail}) and failed to roll back destination \
-                                 '{dest_db}.{destination_table}' ({rollback_err})"
-                            )
-                            .into(),
-                        )),
-                    };
-                }
-                Ok(output) if output.table().is_some() => {
-                    // Original source was deleted and replaced by a different table or view;
-                    // preserve the destination and confirm rename success.
-                    return Ok(());
-                }
-                Ok(_) => {
-                    return Err(CatalogError::CommitStateUnknown(
-                        format!(
-                            "Could not confirm deletion of source Glue table \
-                             '{source_db}.{canonical_source_name}' during rename ({delete_detail}); \
-                             readback returned no table metadata; destination \
-                             '{dest_db}.{destination_table}' was preserved to prevent data loss"
-                        )
-                        .into(),
-                    ));
-                }
-                Err(rb_err) => {
-                    return Err(CatalogError::CommitStateUnknown(
-                        format!(
-                            "Could not confirm deletion of source Glue table \
-                             '{source_db}.{canonical_source_name}' during rename ({delete_detail}); \
-                             readback failed ({}); destination '{dest_db}.{destination_table}' was \
-                             preserved to prevent data loss",
-                            DisplayErrorContext(&rb_err)
-                        )
-                        .into(),
-                    ));
-                }
-            }
-        }
-
-        Ok(())
+        let rename = GlueRename {
+            client: &client,
+            catalog_id,
+            source_db: &source_db,
+            source: &source_table,
+            dest_db: &dest_db,
+            destination: table_input,
+        };
+        rename.execute().await
     })
     .await
     .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
 }
 
-async fn rollback_destination_table(
-    client: &Client,
+struct GlueRename<'a> {
+    client: &'a Client,
     catalog_id: Option<String>,
-    dest_db: &str,
-    destination_table: &str,
-) -> Result<(), String> {
-    match client
-        .delete_table()
-        .set_catalog_id(catalog_id)
-        .database_name(dest_db)
-        .name(destination_table)
-        .send()
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(sdk_err)
-            if sdk_err
-                .as_service_error()
-                .is_some_and(|e| e.is_entity_not_found_exception()) =>
+    source_db: &'a str,
+    source: &'a Table,
+    dest_db: &'a str,
+    destination: TableInput,
+}
+
+impl GlueRename<'_> {
+    fn unknown(&self, detail: impl std::fmt::Display) -> CatalogError {
+        CatalogError::CommitStateUnknown(
+            format!(
+                "Could not confirm Glue rename of '{}.{}' to '{}.{}': {detail}",
+                self.source_db,
+                self.source.name(),
+                self.dest_db,
+                self.destination.name()
+            )
+            .into(),
+        )
+    }
+
+    async fn read_table(&self, db: &str, name: &str) -> CatalogResult<Option<Table>> {
+        match self
+            .client
+            .get_table()
+            .set_catalog_id(self.catalog_id.clone())
+            .database_name(db)
+            .name(name)
+            .send()
+            .await
         {
-            Ok(())
+            Ok(output) => output.table.map(Some).ok_or_else(|| {
+                self.unknown(format!(
+                    "readback of '{db}.{name}' returned no table metadata"
+                ))
+            }),
+            Err(err)
+                if err
+                    .as_service_error()
+                    .is_some_and(|e| e.is_entity_not_found_exception()) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(self.unknown(format!(
+                "readback of '{db}.{name}' failed: {}",
+                DisplayErrorContext(&err)
+            ))),
         }
-        Err(sdk_err) => Err(DisplayErrorContext(&sdk_err).to_string()),
+    }
+
+    // Glue can fold table names to lower case. Compare the full copied descriptor, including
+    // columns and parameters, without service-generated fields such as timestamps and version.
+    async fn verify_destination(&self) -> CatalogResult<()> {
+        let Some(dest) = self
+            .read_table(self.dest_db, self.destination.name())
+            .await?
+        else {
+            return Err(self.unknown("destination is missing"));
+        };
+        let mut actual = GlueCatalogProvider::table_input(&dest).map_err(|e| self.unknown(e))?;
+        if actual.name.eq_ignore_ascii_case(self.destination.name()) {
+            actual.name.clone_from(&self.destination.name);
+        }
+        if actual != self.destination {
+            return Err(self.unknown("destination has changed"));
+        }
+        Ok(())
+    }
+
+    async fn execute(&self) -> CatalogResult<()> {
+        let source_name = self.source.name();
+        if let Err(err) = self
+            .client
+            .create_table()
+            .set_catalog_id(self.catalog_id.clone())
+            .database_name(self.dest_db)
+            .table_input(self.destination.clone())
+            .customize()
+            .config_override(no_retry_config())
+            .send()
+            .await
+        {
+            if let Some(definitive) = classify_definitive_mutation_error(
+                &err,
+                CatalogObject::Database,
+                self.dest_db,
+                self.destination.name(),
+                &format!(
+                    "Failed to create destination Glue table '{}.{}'",
+                    self.dest_db,
+                    self.destination.name()
+                ),
+            ) {
+                return Err(definitive);
+            }
+
+            let source = self.read_table(self.source_db, source_name).await?;
+            if !source
+                .as_ref()
+                .is_some_and(|current| is_same_live_glue_source_table(self.source, current))
+            {
+                return Err(self.unknown(DisplayErrorContext(&err)));
+            }
+            return self
+                .rollback(CatalogError::External(format!(
+                    "Failed to create destination Glue table '{}.{}' (rolled back): {}",
+                    self.dest_db,
+                    self.destination.name(),
+                    DisplayErrorContext(&err)
+                )))
+                .await;
+        }
+
+        // DeleteTable has no version precondition. Check both registrations as close as
+        // possible to deletion to avoid discarding a concurrent commit or replacement.
+        self.verify_destination().await?;
+        let Some(current) = self.read_table(self.source_db, source_name).await? else {
+            return Err(self.unknown("source disappeared before deletion"));
+        };
+        if self.source.version_id() != current.version_id()
+            || self.source.create_time() != current.create_time()
+            || GlueCatalogProvider::table_input(self.source).map_err(|e| self.unknown(e))?
+                != GlueCatalogProvider::table_input(&current).map_err(|e| self.unknown(e))?
+        {
+            if !is_same_live_glue_source_table(self.source, &current) {
+                return Err(self.unknown("source was replaced before deletion"));
+            }
+            return self
+                .rollback(CatalogError::Conflict(format!(
+                    "Glue table '{}.{source_name}' changed during rename",
+                    self.source_db
+                )))
+                .await;
+        }
+
+        if let Err(err) = self
+            .client
+            .delete_table()
+            .set_catalog_id(self.catalog_id.clone())
+            .database_name(self.source_db)
+            .name(source_name)
+            .customize()
+            .config_override(no_retry_config())
+            .send()
+            .await
+        {
+            let definitive = classify_definitive_mutation_error(
+                &err,
+                CatalogObject::Table,
+                self.source_db,
+                source_name,
+                &format!(
+                    "Failed to delete source Glue table '{}.{source_name}'",
+                    self.source_db
+                ),
+            );
+            // Even a definitive rejection does not guarantee another writer left the
+            // original source in place. Never remove the last known copy.
+            let source = self.read_table(self.source_db, source_name).await?;
+            if source
+                .as_ref()
+                .is_some_and(|current| is_same_live_glue_source_table(self.source, current))
+            {
+                let failure = definitive.unwrap_or_else(|| CatalogError::External(format!(
+                    "Failed to delete source Glue table '{}.{source_name}' during rename (rolled back destination): {}",
+                    self.source_db, DisplayErrorContext(&err)
+                )));
+                return self.rollback(failure).await;
+            }
+            if definitive.is_some() {
+                return Err(self.unknown(DisplayErrorContext(&err)));
+            }
+            self.verify_destination().await?;
+        }
+        Ok(())
+    }
+
+    async fn rollback(&self, failure: CatalogError) -> CatalogResult<()> {
+        self.verify_destination().await?;
+        match self
+            .client
+            .delete_table()
+            .set_catalog_id(self.catalog_id.clone())
+            .database_name(self.dest_db)
+            .name(self.destination.name())
+            .customize()
+            .config_override(no_retry_config())
+            .send()
+            .await
+        {
+            Ok(_) => Err(failure),
+            Err(err)
+                if err
+                    .as_service_error()
+                    .is_some_and(|e| e.is_entity_not_found_exception()) =>
+            {
+                Err(failure)
+            }
+            Err(err) => {
+                Err(self.unknown(format!("rollback failed: {}", DisplayErrorContext(&err))))
+            }
+        }
     }
 }
 
@@ -879,6 +861,97 @@ mod tests {
                 .tables
                 .contains_key(&("db2".into(), "ice_dst".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn rename_preserves_source_advanced_during_destination_creation() {
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        let v2 = "s3://warehouse/db1/src/metadata/v2.metadata.json";
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_iceberg_table(
+                "db1",
+                "src",
+                "s3://warehouse/db1/src",
+                "s3://warehouse/db1/src/metadata/v1.metadata.json",
+            );
+            let key = ("db1".to_string(), "src".to_string());
+            let mut updated = guard.tables[&key].clone();
+            updated["Parameters"]["metadata_location"] = json!(v2);
+            guard.faults.push_back(Fault {
+                action: "CreateTable",
+                status: 200,
+                body: "{}".to_string(),
+                apply_mutation_before_fault: true,
+                post_mutation_insert: Some((key, updated)),
+            });
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db = Namespace::try_from(vec!["db1"]).unwrap();
+        let result = provider.rename_table(&db, "src", &db, "dst").await;
+
+        let guard = state.lock().unwrap();
+        assert!(
+            matches!(result, Err(CatalogError::Conflict(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            guard.tables[&("db1".into(), "src".into())]["Parameters"]["metadata_location"],
+            v2
+        );
+        assert!(!guard.tables.contains_key(&("db1".into(), "dst".into())));
+    }
+
+    #[tokio::test]
+    async fn rename_never_deletes_replaced_destination_or_retries_rollback() {
+        for replace_on_rollback in [false, true] {
+            let state = Arc::new(Mutex::new(MockGlueState::new()));
+            let key = ("db1".to_string(), "dst".to_string());
+            let replacement = json!({"Name": "dst", "TableType": "VIRTUAL_VIEW"});
+            {
+                let mut guard = state.lock().unwrap();
+                guard.insert_delta_table("db1", "src", "s3://warehouse/db1/src");
+                guard.faults.push_back(Fault {
+                    action: "DeleteTable",
+                    status: 400,
+                    body: json!({"__type": "AccessDeniedException", "Message": "denied"})
+                        .to_string(),
+                    apply_mutation_before_fault: false,
+                    post_mutation_insert: (!replace_on_rollback)
+                        .then(|| (key.clone(), replacement.clone())),
+                });
+                if replace_on_rollback {
+                    guard.faults.push_back(Fault {
+                        action: "DeleteTable",
+                        status: 500,
+                        body:
+                            json!({"__type": "InternalServiceException", "Message": "lost reply"})
+                                .to_string(),
+                        apply_mutation_before_fault: true,
+                        post_mutation_insert: Some((key.clone(), replacement.clone())),
+                    });
+                }
+            }
+            let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+            let db = Namespace::try_from(vec!["db1"]).unwrap();
+            let result = provider.rename_table(&db, "src", &db, "dst").await;
+
+            let guard = state.lock().unwrap();
+            assert!(
+                matches!(result, Err(CatalogError::CommitStateUnknown(_))),
+                "{result:?}"
+            );
+            assert!(guard.tables.contains_key(&("db1".into(), "src".into())));
+            assert_eq!(guard.tables[&key], replacement);
+            assert_eq!(
+                guard
+                    .calls
+                    .iter()
+                    .filter(|(action, body)| action == "DeleteTable" && body["Name"] == "dst")
+                    .count(),
+                usize::from(replace_on_rollback)
+            );
+        }
     }
 
     #[tokio::test]

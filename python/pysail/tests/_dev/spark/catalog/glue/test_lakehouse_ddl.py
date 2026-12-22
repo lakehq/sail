@@ -7,6 +7,7 @@ import pytest
 from pyiceberg.table import StaticTable
 
 from pysail.testing._dev.spark.ddl import exercise_lakehouse_alter
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.catalog.glue.test_iceberg_commit import _glue_client
 
 
@@ -140,3 +141,36 @@ def test_glue_iceberg_partition_evolution(spark, tmp_path, moto_endpoint):
         assert sorted(reference.scan().to_arrow()["id"].to_pylist()) == [1, 3, 4]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_glue_rename_preserves_table_and_files(spark, tmp_path, moto_endpoint, fmt):
+    client = _glue_client(moto_endpoint)
+    source, target = f"rename_src_{fmt}", f"rename_dst_{fmt}"
+
+    def files():
+        return {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    try:
+        spark.sql(
+            f"CREATE TABLE test_db.{source} (id INT) USING {fmt} LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+        )
+        spark.sql(f"INSERT INTO test_db.{source} VALUES (1)")
+        assert spark.table(f"test_db.{source}").first().id == 1
+        before = client.get_table(DatabaseName="test_db", Name=source)["Table"]
+        original_files = files()
+        assert original_files
+
+        spark.sql(f"ALTER TABLE test_db.{source} RENAME TO {target}")
+        with pytest.raises(client.exceptions.EntityNotFoundException):
+            client.get_table(DatabaseName="test_db", Name=source)
+        after = client.get_table(DatabaseName="test_db", Name=target)["Table"]
+        assert after["StorageDescriptor"] == before["StorageDescriptor"]
+        assert after["Parameters"] == before["Parameters"]
+        assert files() == original_files
+
+        spark.sql(f"INSERT INTO test_db.{target} VALUES (2)")
+        assert [row.id for row in spark.table(f"test_db.{target}").orderBy("id").collect()] == [1, 2]
+    finally:
+        for name in (source, target):
+            spark.sql(f"DROP TABLE IF EXISTS test_db.{name}")
