@@ -3680,7 +3680,9 @@ fn columns_to_nested_fields(
                         ))
                     })?)
             } else {
-                None
+                return Err(CatalogError::InvalidArgument(
+                    "Iceberg column defaults require format-version=3".to_string(),
+                ));
             }
         } else {
             None
@@ -3722,38 +3724,42 @@ fn build_partition_spec(
 ) -> CatalogResult<crate::r#gen::PartitionSpec> {
     let mut partition_spec_builder = sail_iceberg::PartitionSpec::builder();
     for field in partition_by {
-        if let Some(&source_id) = name_to_id.get(&field.column) {
-            let (transform, name) = match &field.transform {
-                None | Some(PartitionTransform::Identity) => {
-                    (sail_iceberg::Transform::Identity, field.column.clone())
-                }
-                Some(PartitionTransform::Year) => (
-                    sail_iceberg::Transform::Year,
-                    format!("{}_year", field.column),
-                ),
-                Some(PartitionTransform::Month) => (
-                    sail_iceberg::Transform::Month,
-                    format!("{}_month", field.column),
-                ),
-                Some(PartitionTransform::Day) => (
-                    sail_iceberg::Transform::Day,
-                    format!("{}_day", field.column),
-                ),
-                Some(PartitionTransform::Hour) => (
-                    sail_iceberg::Transform::Hour,
-                    format!("{}_hour", field.column),
-                ),
-                Some(PartitionTransform::Bucket(n)) => (
-                    sail_iceberg::Transform::Bucket(*n),
-                    format!("{}_bucket", field.column),
-                ),
-                Some(PartitionTransform::Truncate(w)) => (
-                    sail_iceberg::Transform::Truncate(*w),
-                    format!("{}_trunc", field.column),
-                ),
-            };
-            partition_spec_builder = partition_spec_builder.add_field(source_id, &name, transform);
-        }
+        let &source_id = name_to_id.get(&field.column).ok_or_else(|| {
+            CatalogError::InvalidArgument(format!(
+                "Partition column '{}' not found in table schema",
+                field.column
+            ))
+        })?;
+        let (transform, name) = match &field.transform {
+            None | Some(PartitionTransform::Identity) => {
+                (sail_iceberg::Transform::Identity, field.column.clone())
+            }
+            Some(PartitionTransform::Year) => (
+                sail_iceberg::Transform::Year,
+                format!("{}_year", field.column),
+            ),
+            Some(PartitionTransform::Month) => (
+                sail_iceberg::Transform::Month,
+                format!("{}_month", field.column),
+            ),
+            Some(PartitionTransform::Day) => (
+                sail_iceberg::Transform::Day,
+                format!("{}_day", field.column),
+            ),
+            Some(PartitionTransform::Hour) => (
+                sail_iceberg::Transform::Hour,
+                format!("{}_hour", field.column),
+            ),
+            Some(PartitionTransform::Bucket(n)) => (
+                sail_iceberg::Transform::Bucket(*n),
+                format!("{}_bucket", field.column),
+            ),
+            Some(PartitionTransform::Truncate(w)) => (
+                sail_iceberg::Transform::Truncate(*w),
+                format!("{}_trunc", field.column),
+            ),
+        };
+        partition_spec_builder = partition_spec_builder.add_field(source_id, &name, transform);
     }
     if let Some(bucket_by) = bucket_by {
         let num_buckets = u32::try_from(bucket_by.num_buckets).map_err(|e| {
@@ -3765,13 +3771,16 @@ fn build_partition_spec(
             ));
         }
         for column in &bucket_by.columns {
-            if let Some(&source_id) = name_to_id.get(column) {
-                partition_spec_builder = partition_spec_builder.add_field(
-                    source_id,
-                    format!("{column}_bucket"),
-                    sail_iceberg::Transform::Bucket(num_buckets),
-                );
-            }
+            let &source_id = name_to_id.get(column).ok_or_else(|| {
+                CatalogError::InvalidArgument(format!(
+                    "Bucket column '{column}' not found in table schema"
+                ))
+            })?;
+            partition_spec_builder = partition_spec_builder.add_field(
+                source_id,
+                format!("{column}_bucket"),
+                sail_iceberg::Transform::Bucket(num_buckets),
+            );
         }
     }
     let spec = partition_spec_builder.build();
@@ -3801,19 +3810,22 @@ fn build_sort_order(
     let mut sort_fields = Vec::new();
     for sort in sort_by {
         let (column, transform) = parse_sort_column(&sort.column)?;
-        if let Some(&source_id) = name_to_id.get(&column) {
-            sort_fields.push(sail_iceberg::spec::sort::SortField {
-                source_id,
-                source_ids: vec![],
-                transform,
-                direction: if sort.ascending {
-                    sail_iceberg::spec::sort::SortDirection::Ascending
-                } else {
-                    sail_iceberg::spec::sort::SortDirection::Descending
-                },
-                null_order: sail_iceberg::spec::sort::NullOrder::Last, // TODO: Use specified null order when supported by `resolve_catalog_table_sort` in @crates/sail-plan/src/resolver/command/catalog/table.rs
-            });
-        }
+        let &source_id = name_to_id.get(&column).ok_or_else(|| {
+            CatalogError::InvalidArgument(format!(
+                "Sort column '{column}' not found in table schema"
+            ))
+        })?;
+        sort_fields.push(sail_iceberg::spec::sort::SortField {
+            source_id,
+            source_ids: vec![],
+            transform,
+            direction: if sort.ascending {
+                sail_iceberg::spec::sort::SortDirection::Ascending
+            } else {
+                sail_iceberg::spec::sort::SortDirection::Descending
+            },
+            null_order: sail_iceberg::spec::sort::NullOrder::Last, // TODO: Use specified null order when supported by `resolve_catalog_table_sort` in @crates/sail-plan/src/resolver/command/catalog/table.rs
+        });
     }
 
     if sort_fields.is_empty() {
@@ -9054,5 +9066,113 @@ mod tests {
         assert!(matches!(outcome, LakehouseCommitOutcome::Committed { .. }));
         assert_eq!(commit_saw_content_length.load(Ordering::SeqCst), 1);
         assert_eq!(commit_saw_chunked.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn build_partition_spec_rejects_unknown_partition_and_bucket_columns() {
+        let name_to_id = HashMap::from([("id".to_string(), 1), ("s".to_string(), 2)]);
+
+        let err = build_partition_spec(
+            &[CatalogPartitionField {
+                column: "ID".to_string(),
+                transform: None,
+            }],
+            None,
+            &name_to_id,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Partition column 'ID' not found"));
+
+        let err = build_partition_spec(
+            &[],
+            Some(&CatalogTableBucketBy {
+                columns: vec!["nope".to_string()],
+                num_buckets: 4,
+            }),
+            &name_to_id,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Bucket column 'nope' not found"));
+
+        let spec = build_partition_spec(
+            &[CatalogPartitionField {
+                column: "id".to_string(),
+                transform: Some(PartitionTransform::Identity),
+            }],
+            None,
+            &name_to_id,
+        )
+        .unwrap();
+        assert_eq!(spec.fields.len(), 1);
+        assert_eq!(spec.fields[0].source_id, 1);
+        assert_eq!(spec.fields[0].name, "id");
+    }
+
+    #[test]
+    fn build_sort_order_rejects_unknown_sort_column() {
+        let name_to_id = HashMap::from([("id".to_string(), 1), ("s".to_string(), 2)]);
+
+        let err = build_sort_order(
+            &[CatalogTableSort {
+                column: "nope".to_string(),
+                ascending: true,
+            }],
+            &name_to_id,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Sort column 'nope' not found"));
+
+        let err = build_sort_order(
+            &[CatalogTableSort {
+                column: "bucket(4, ID)".to_string(),
+                ascending: true,
+            }],
+            &name_to_id,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Sort column 'ID' not found"));
+
+        let order = build_sort_order(
+            &[CatalogTableSort {
+                column: "bucket(4, id)".to_string(),
+                ascending: true,
+            }],
+            &name_to_id,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(order.fields.len(), 1);
+        assert_eq!(order.fields[0].source_id, 1);
+    }
+
+    #[test]
+    fn columns_to_nested_fields_rejects_default_below_v3() {
+        let cols = vec![CreateTableColumnOptions {
+            metadata: Default::default(),
+            name: "c".to_string(),
+            data_type: arrow::datatypes::DataType::Int32,
+            nullable: true,
+            comment: None,
+            default: Some("5".to_string()),
+            generated_always_as: None,
+            identity: None,
+        }];
+
+        let err = columns_to_nested_fields(&cols, FormatVersion::V2).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Iceberg column defaults require format-version=3")
+        );
+
+        let err = columns_to_nested_fields(&cols, FormatVersion::V1).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Iceberg column defaults require format-version=3")
+        );
+
+        let fields = columns_to_nested_fields(&cols, FormatVersion::V3).unwrap();
+        assert_eq!(fields.len(), 1);
+        assert!(fields[0].initial_default.is_some());
+        assert!(fields[0].write_default.is_some());
     }
 }
