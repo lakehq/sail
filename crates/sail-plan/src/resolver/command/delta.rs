@@ -608,7 +608,13 @@ impl PlanResolver<'_> {
         // Delta resolves supplied names against the stored spelling even in a
         // case-sensitive session. Keep the original field set during expression
         // validation so missing dependencies and subscripts remain detectable.
-        let check_input = is_full_overwrite && !constraints.is_empty();
+        let original_schema = Arc::clone(input.schema());
+        let check_input = is_full_overwrite
+            && (!constraints.is_empty()
+                || table_info
+                    .columns
+                    .iter()
+                    .any(|c| c.generated_always_as.is_some()));
         let input = if is_full_overwrite && (has_column_expressions || !constraints.is_empty()) {
             Self::align_delta_columns(
                 input,
@@ -622,6 +628,7 @@ impl PlanResolver<'_> {
         if is_full_overwrite {
             Self::validate_delta_writer_columns(input.schema(), &table_info, mode)?;
             self.validate_delta_overwrite_input(
+                &original_schema,
                 input.schema(),
                 &table_info.columns,
                 &constraints,
@@ -716,8 +723,21 @@ impl PlanResolver<'_> {
             ))
             .await?
         } else {
-            Box::pin(self.rewrite_write_input(input, WriteColumnMatch::ByName, &table_info, state))
-                .await?
+            // Explicitly supplied generated values are checked against the
+            // stored expression. Only dotted references may use omitted fields.
+            // Omitted generated values already resolved against raw input above.
+            let mut scope = state.enter_config_scope();
+            if check_input {
+                scope.state().config_mut().omitted_struct_fields =
+                    Some(metadata.schema.fields().clone());
+            }
+            Box::pin(self.rewrite_write_input(
+                input,
+                WriteColumnMatch::ByName,
+                &table_info,
+                scope.state(),
+            ))
+            .await?
         };
         self.apply_delta_check_constraints_with_table_columns(
             input,
@@ -734,23 +754,27 @@ impl PlanResolver<'_> {
     // fields and defaults, before padding missing nullable fields with NULL.
     async fn validate_delta_overwrite_input(
         &self,
+        original: &DFSchema,
         input: &DFSchema,
         columns: &[TableColumnStatus],
         constraints: &[DeltaCheckConstraint],
         state: &mut PlanResolverState,
     ) -> PlanResult<()> {
         let mut supplied = HashMap::new();
-        for field in input.fields() {
+        // Alignment renames fields in place without changing their order.
+        for (source, field) in original.fields().iter().zip(input.fields()) {
             supplied.insert(
                 spark_case_insensitive_name_key(field.name()),
-                (field.as_ref(), delta_overwrite_field(field)?),
+                (source.as_ref(), delta_overwrite_field(field)?),
             );
         }
-        // Even compatible changes such as SMALLINT to INT are disallowed
-        // for fields referenced by a CHECK or generation expression.
+        // Delta's SchemaMergingUtils.transformColumns compares original names
+        // exactly at every level when detecting dependency type changes. The
+        // write must still satisfy ordinary type compatibility and CHECKs.
         let mut changed = Vec::new();
         for column in columns {
             if let Some((source, _)) = supplied.get(&spark_case_insensitive_name_key(&column.name))
+                && source.name() == &column.name
             {
                 delta_changed_field_paths(
                     &column.data_type,
@@ -2180,10 +2204,7 @@ fn delta_changed_field_paths(
     match (stored, supplied) {
         (DataType::Struct(left), DataType::Struct(right)) => {
             for field in left {
-                if let Some(other) = right
-                    .iter()
-                    .find(|f| spark_case_insensitive_name_eq(f.name(), field.name()))
-                {
+                if let Some(other) = right.iter().find(|f| f.name() == field.name()) {
                     descend(field.name(), field, other);
                 }
             }

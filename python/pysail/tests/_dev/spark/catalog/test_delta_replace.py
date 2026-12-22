@@ -1701,3 +1701,116 @@ def test_memory_delta_overwrite_binds_nested_generation_in_strict_session(
     finally:
         spark.conf.set("spark.sql.caseSensitive", previous)
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("with_check", [False, True])
+def test_memory_delta_overwrite_supplied_generation_with_omitted_struct_field(
+    spark: SparkSession, tmp_path: Path, *, with_check: bool
+) -> None:
+    table = "default.delta_overwrite_supplied_generation"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+
+    def overwrite(value: str) -> None:
+        (
+            spark.sql(f"SELECT named_struct('y', 1) a, {value} b, 5 c")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("mergeSchema", not with_check)
+            .saveAsTable(table)
+        )
+
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (a STRUCT<x:INT,y:INT>, b INT GENERATED ALWAYS AS (a.x + 1), c INT) "
+            f"USING delta LOCATION '{location}'"
+        )
+        if with_check:
+            spark.sql(f"ALTER TABLE {table} ADD CONSTRAINT pos CHECK (c > 0)")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        with pytest.raises(PySparkException, match="DELTA_GENERATED_COLUMNS_VALUE_MISMATCH"):
+            overwrite("4")
+        assert not spark.catalog.tableExists(table)
+        assert _delta_log_commits(table_dir) == commits
+        overwrite("CAST(NULL AS INT)")
+        assert spark.table(table).collect() == [((None, 1), None, 5)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("generated", [True, False])
+def test_memory_delta_overwrite_compares_original_dependency_field_names(
+    spark: SparkSession, tmp_path: Path, *, generated: bool
+) -> None:
+    table = "default.delta_overwrite_original_dependency_names"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    definition = "K STRUCT<X:INT>, b INT GENERATED ALWAYS AS (K.X + 1)" if generated else "K INT, b INT"
+
+    def overwrite(name: str, expression: str) -> None:
+        query = f"named_struct('{name}', {expression}) K" if generated else f"{expression} {name}, 2 b"
+        spark.sql(f"SELECT {query}").write.format("delta").mode("overwrite").option("path", str(table_dir)).saveAsTable(
+            table
+        )
+
+    try:
+        spark.sql(f"CREATE TABLE {table} ({definition}) USING delta LOCATION '{location}'")
+        if not generated:
+            spark.sql(f"ALTER TABLE {table} ADD CONSTRAINT pos CHECK (K > 0)")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        name = "X" if generated else "K"
+        with pytest.raises(PySparkException, match="DATA_TYPE_MISMATCH"):
+            overwrite(name, "CAST(1 AS SMALLINT)")
+        with pytest.raises(PySparkException):
+            overwrite(name.lower(), "CAST(1.6 AS DOUBLE)")
+        if not generated:
+            with pytest.raises(PySparkException, match="DELTA_VIOLATE_CONSTRAINT"):
+                overwrite("k", "CAST(-1 AS SMALLINT)")
+        assert not spark.catalog.tableExists(table)
+        assert _delta_log_commits(table_dir) == commits
+        overwrite(name.lower(), "CAST(1 AS SMALLINT)")
+        assert spark.table(table).collect() == [((1,), 2) if generated else (1, 2)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("data_type", "access", "wrap"),
+    [
+        ("STRUCT<x:INT,y:INT>", "a['x']", "{}"),
+        ("ARRAY<STRUCT<x:INT,y:INT>>", "a[0].x", "array({})"),
+    ],
+)
+def test_memory_delta_overwrite_rejects_missing_subscript_in_supplied_generation(
+    spark: SparkSession, tmp_path: Path, data_type: str, access: str, wrap: str
+) -> None:
+    table = "default.delta_overwrite_supplied_subscript"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (a {data_type}, b INT GENERATED ALWAYS AS ({access} + 1), c INT) "
+            f"USING delta LOCATION '{location}'"
+        )
+        seed = wrap.format("named_struct('x', 2, 'y', 3)")
+        spark.sql(f"INSERT INTO {table} VALUES ({seed}, 3, 4)")
+        original = spark.table(table).collect()
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        value = wrap.format("named_struct('y', 1)")
+        with pytest.raises(PySparkException, match="missing or ambiguous field: x"):
+            (
+                spark.sql(f"SELECT {value} a, CAST(NULL AS INT) b, 5 c")
+                .write.format("delta")
+                .mode("overwrite")
+                .option("path", str(table_dir))
+                .saveAsTable(table)
+            )
+        assert not spark.catalog.tableExists(table)
+        assert _delta_log_commits(table_dir) == commits
+        assert spark.read.format("delta").load(str(table_dir)).collect() == original
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
