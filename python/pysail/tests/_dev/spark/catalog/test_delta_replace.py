@@ -1590,6 +1590,7 @@ def test_memory_delta_overwrite_retry_after_definition_change(
         ("named_struct('Y', 1, 'Z', 13) a", "a.x IS NULL", True, "DEFAULT 9", ((None, 1, 13), 9)),
         ("named_struct('y', 1) a, 5 b", "a.x IS NOT NULL", True, "", "DELTA_VIOLATE_CONSTRAINT"),
         ("named_struct('y', 1) a, 5 b", "a['x'] IS NULL", True, "", "DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES"),
+        ("named_struct('y', 1) a", "a['x'] IS NULL", False, "DEFAULT 9", "DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES"),
     ],
 )
 def test_memory_delta_overwrite_check_missing_struct_field(
@@ -1626,4 +1627,45 @@ def test_memory_delta_overwrite_check_missing_struct_field(
             writer.saveAsTable(table)
             assert spark.table(table).collect() == [expected]
     finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(("stored", "supplied", "strict"), [("É", "é", False), ("K", "k", True)])
+@pytest.mark.parametrize("nested", [False, True])
+def test_memory_delta_overwrite_binds_check_to_supplied_case_variant(
+    spark: SparkSession, tmp_path: Path, *, stored: str, supplied: str, strict: bool, nested: bool
+) -> None:
+    table = "default.delta_overwrite_check_case"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    definition = f"a STRUCT<`{stored}`:INT,y:INT>" if nested else f"`{stored}` INT"
+    reference = f"a.`{stored}`" if nested else f"`{stored}`"
+    previous = spark.conf.get("spark.sql.caseSensitive")
+
+    def overwrite(value: int, *, merge: bool) -> None:
+        projection = f"named_struct('{supplied}', {value}) a" if nested else f"{value} `{supplied}`"
+        (
+            spark.sql(f"SELECT {projection}, 5 b")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("mergeSchema", merge)
+            .saveAsTable(table)
+        )
+
+    try:
+        spark.conf.set("spark.sql.caseSensitive", strict)
+        spark.sql(f"CREATE TABLE {table} ({definition}, b INT) USING delta LOCATION '{location}'")
+        spark.sql(f"ALTER TABLE {table} ADD CONSTRAINT pos CHECK ({reference} IS NULL OR {reference} > 0)")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        for merge in (False, True):
+            with pytest.raises(PySparkException, match="DELTA_VIOLATE_CONSTRAINT"):
+                overwrite(-1, merge=merge)
+            assert not spark.catalog.tableExists(table)
+            assert _delta_log_commits(table_dir) == commits
+        overwrite(1, merge=False)
+        assert spark.table(table).collect() == [((1, None), 5) if nested else (1, 5)]
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", previous)
         spark.sql(f"DROP TABLE IF EXISTS {table}")

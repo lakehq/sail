@@ -2169,8 +2169,12 @@ impl PlanResolver<'_> {
             (false, false)
         };
         if is_delta && Self::is_delta_layout_write(&sink_info.options) && !delta_overwrite_schema {
-            input =
-                Self::align_delta_layout_columns(input, &existing.schema(), &column_match, false)?;
+            input = Self::align_delta_columns(
+                input,
+                &existing.schema(),
+                &column_match,
+                super::delta::DeltaColumnAlignment::Layout,
+            )?;
         }
         self.validate_replace_matching(
             mode,
@@ -2223,8 +2227,12 @@ impl PlanResolver<'_> {
         if !lake_source_merge_schema || evolve_replace {
             let evolved;
             let existing = if evolve_replace {
-                evolved =
-                    self.extend_replace_matching_schema(existing, input.schema(), &column_match)?;
+                evolved = self.extend_replace_matching_schema(
+                    existing,
+                    input.schema(),
+                    &column_match,
+                    delta_merge_schema,
+                )?;
                 &evolved
             } else {
                 existing
@@ -2905,9 +2913,10 @@ impl PlanResolver<'_> {
         info: &TableInfo,
         input: &DFSchema,
         column_match: &WriteColumnMatch,
+        merge_schema: bool,
     ) -> PlanResult<TableInfo> {
         let mut extended = info.clone();
-        let widening = self.delta_write_widening(info, true)?;
+        let widening = self.delta_write_widening(info, merge_schema)?;
         for (index, field) in input.fields().iter().enumerate() {
             let column = match column_match {
                 WriteColumnMatch::ByName => extended
@@ -2917,9 +2926,11 @@ impl PlanResolver<'_> {
                 _ => extended.columns.get_mut(index),
             };
             let Some(column) = column else {
-                extended
-                    .columns
-                    .push(Self::table_column_from_format_field(field));
+                if merge_schema {
+                    extended
+                        .columns
+                        .push(Self::table_column_from_format_field(field));
+                }
                 continue;
             };
             // Nested fields have already been aligned, including additions.

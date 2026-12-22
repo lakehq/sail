@@ -65,6 +65,13 @@ use crate::resolver::state::PlanResolverState;
 
 mod checks;
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum DeltaColumnAlignment {
+    Layout,
+    Assignment,
+    Check,
+}
+
 const DELTA_FORMAT: &str = "delta";
 const DELTA_CHECK_CONSTRAINT_PREFIX: &str = "delta.constraints.";
 const DELTA_INVARIANTS_METADATA_KEY: &str = "delta.invariants";
@@ -355,11 +362,11 @@ impl PlanResolver<'_> {
 
     /// Resolve names before assignment casts and the retained-row union. DataFusion
     /// struct casts match exact names and can otherwise replace a child with null.
-    pub(super) fn align_delta_layout_columns(
+    pub(super) fn align_delta_columns(
         input: LogicalPlan,
         target: &Schema,
         column_match: &WriteColumnMatch,
-        fill_missing: bool,
+        alignment: DeltaColumnAlignment,
     ) -> PlanResult<LogicalPlan> {
         let by_name = matches!(column_match, WriteColumnMatch::ByName);
         let stored = target
@@ -385,11 +392,11 @@ impl PlanResolver<'_> {
                 target.fields().get(i)
             };
             if let Some(target) = target {
-                let normalized = layout_nested_type(field, target, by_name)?;
+                let normalized = layout_nested_type(field, target, by_name, alignment)?;
                 let name = if by_name { target.name() } else { field.name() };
                 let rename = &normalized != field.data_type();
-                let align =
-                    fill_missing && super::write::needs_delta_nested_cast(&normalized, target);
+                let align = alignment == DeltaColumnAlignment::Assignment
+                    && super::write::needs_delta_nested_cast(&normalized, target);
                 if rename {
                     value = ScalarUDF::from(StructRename::new(normalized)).call(vec![value]);
                 }
@@ -529,11 +536,11 @@ impl PlanResolver<'_> {
         }
 
         let input = if Self::is_delta_layout_write(&info.options) {
-            Self::align_delta_layout_columns(
+            Self::align_delta_columns(
                 input,
                 &metadata.schema,
                 &WriteColumnMatch::ByName,
-                false,
+                DeltaColumnAlignment::Layout,
             )?
         } else {
             input
@@ -638,6 +645,20 @@ impl PlanResolver<'_> {
             info.sql_insert,
             merge_schema,
         )?;
+        // Delta binds CHECK references to stored names regardless of the session
+        // resolver. Keep the supplied nested fields until after the check so an
+        // omitted child cannot be read through a subscript as a padded NULL.
+        let check_input = is_full_overwrite && !constraints.is_empty();
+        let input = if check_input {
+            Self::align_delta_columns(
+                input,
+                &metadata.schema,
+                &WriteColumnMatch::ByName,
+                DeltaColumnAlignment::Check,
+            )?
+        } else {
+            input
+        };
         if (merge_schema || is_full_overwrite)
             && !has_column_expressions
             && !Self::plan_has_default_column_value(&input)?
@@ -655,27 +676,29 @@ impl PlanResolver<'_> {
         }
         // Without schema evolution the projection casts to the stored struct type.
         // Resolve nested names first so case differences cannot turn values into NULL.
-        let input = if is_full_overwrite && !merge_schema {
-            Self::align_delta_layout_columns(
+        let input = if is_full_overwrite && !merge_schema && !check_input {
+            Self::align_delta_columns(
                 input,
                 &metadata.schema,
                 &WriteColumnMatch::ByName,
-                true,
+                DeltaColumnAlignment::Assignment,
             )?
         } else {
             input
         };
         // Full V1 overwrites can also evolve the schema while evaluating existing
         // generated, identity and default columns. Keep new input fields in the projection.
-        let table_info = if merge_schema && (mode.is_replace_matching() || is_full_overwrite) {
-            self.extend_replace_matching_schema(
-                &table_info,
-                input.schema(),
-                &WriteColumnMatch::ByName,
-            )?
-        } else {
-            table_info
-        };
+        let table_info =
+            if check_input || (merge_schema && (mode.is_replace_matching() || is_full_overwrite)) {
+                self.extend_replace_matching_schema(
+                    &table_info,
+                    input.schema(),
+                    &WriteColumnMatch::ByName,
+                    merge_schema,
+                )?
+            } else {
+                table_info
+            };
         info.identity_columns_to_track
             .extend(Self::omitted_identity_columns(
                 &input,
@@ -1928,14 +1951,19 @@ fn can_cast_to_variant(field: &Field, in_list: bool) -> bool {
 
 // Preserve input order, types and nullability. Only field names change before
 // the normal write path validates types and reorders by name.
-fn layout_nested_type(source: &Field, target: &Field, by_name: bool) -> PlanResult<DataType> {
+fn layout_nested_type(
+    source: &Field,
+    target: &Field,
+    by_name: bool,
+    alignment: DeltaColumnAlignment,
+) -> PlanResult<DataType> {
     let from = source.data_type();
     let to = target.data_type();
     if from == to || is_variant_storage_field(source) || is_variant_storage_field(target) {
         return Ok(from.clone());
     }
     let child = |s: &Field, t: &Field| -> PlanResult<Arc<Field>> {
-        let data_type = layout_nested_type(s, t, by_name)?;
+        let data_type = layout_nested_type(s, t, by_name, alignment)?;
         Ok(Arc::new(
             s.clone().with_name(t.name()).with_data_type(data_type),
         ))
@@ -1951,12 +1979,21 @@ fn layout_nested_type(source: &Field, target: &Field, by_name: bool) -> PlanResu
             let mut fields = Vec::with_capacity(src.len());
             for (i, s) in src.iter().enumerate() {
                 let t = if by_name {
-                    dst.iter().find(|t| spark_case_insensitive_name_eq(s.name(), t.name()))
+                    dst.iter()
+                        .find(|t| spark_case_insensitive_name_eq(s.name(), t.name()))
                 } else {
                     dst.get(i)
-                }.ok_or_else(|| PlanError::invalid(format!(
-                    "[DELTA_DATA_CHANGE_FALSE] Cannot add nested field `{}` with dataChange=false", s.name()
-                )))?;
+                };
+                let Some(t) = t else {
+                    if alignment == DeltaColumnAlignment::Check {
+                        fields.push(Arc::clone(s));
+                        continue;
+                    }
+                    return Err(PlanError::invalid(format!(
+                        "[DELTA_DATA_CHANGE_FALSE] Cannot add nested field `{}` with dataChange=false",
+                        s.name()
+                    )));
+                };
                 if !names.insert(t.name()) {
                     return Err(PlanError::invalid(format!(
                         "[DELTA_DUPLICATE_COLUMNS_FOUND] Duplicate nested field `{}`",
