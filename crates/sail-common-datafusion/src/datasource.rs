@@ -207,6 +207,8 @@ pub enum SinkMode {
         replacement: Box<crate::catalog::TableReplacement>,
         /// Preserve the requested write semantics while staging the initial snapshot.
         mode: sail_common::spec::SaveMode,
+        /// V1 saveAsTable(overwrite) can stage a missing name without redefining existing storage.
+        replace_metadata: bool,
     },
     /// Creates a catalog-staged table with the first commit of the write and registers
     /// it in the catalog after the commit succeeds.

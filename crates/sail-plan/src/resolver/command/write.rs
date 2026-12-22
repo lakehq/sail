@@ -1771,6 +1771,7 @@ impl PlanResolver<'_> {
                 sink_info.mode = if let Some(replacement) = table_replacement {
                     SinkMode::ReplaceTable {
                         replacement: Box::new(replacement),
+                        replace_metadata: is_table_replace,
                         mode: match mode {
                             WriteMode::Append { .. } => spec::SaveMode::Append,
                             WriteMode::ErrorIfExists => spec::SaveMode::ErrorIfExists,

@@ -546,3 +546,107 @@ def test_memory_delta_empty_replace_accepts_equivalent_locations(spark: SparkSes
         assert [v for v, _ in _delta_log_commits(table_dir)] == [0, 1, 2, 3]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("statement", ["REPLACE", "CREATE OR REPLACE"])
+def test_memory_delta_replace_requires_existing_log(spark: SparkSession, tmp_path: Path, statement: str) -> None:
+    table = "default.delta_replace_missing_log"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}'")
+        spark.sql(f"INSERT INTO {table} VALUES (42)")
+        backup = table_dir.rename(tmp_path / "backup")
+        with pytest.raises(PySparkException, match="DELTA_METADATA_ABSENT_EXISTING_CATALOG_TABLE"):
+            spark.sql(f"{statement} TABLE {table} (label STRING) USING delta LOCATION '{location}'").collect()
+        assert not table_dir.exists()
+        backup.rename(table_dir)
+        assert spark.table(table).columns == ["id"]
+        assert [row.id for row in spark.table(table).collect()] == [42]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_memory_delta_create_or_replace_requires_empty_or_delta_location(spark: SparkSession, tmp_path: Path) -> None:
+    table = "default.delta_replace_occupied"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    table_dir.mkdir()
+    original = table_dir / "data.txt"
+    original.write_text("original", encoding="utf-8")
+    try:
+        with pytest.raises(PySparkException, match="DELTA_CREATE_TABLE_WITH_NON_EMPTY_LOCATION"):
+            spark.sql(f"CREATE OR REPLACE TABLE {table} (id INT) USING delta LOCATION '{location}'").collect()
+        assert not spark.catalog.tableExists(table)
+        assert list(table_dir.iterdir()) == [original]
+        assert original.read_text(encoding="utf-8") == "original"
+
+        original.unlink()
+        spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}'")
+        spark.sql(f"INSERT INTO {table} VALUES (42)")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        spark.sql(f"CREATE OR REPLACE TABLE {table} (id INT) USING delta LOCATION '{location}'")
+        assert _delta_log_commits(table_dir) == commits
+        assert [row.id for row in spark.table(table).collect()] == [42]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_memory_delta_save_as_table_overwrite_unregistered_location(spark: SparkSession, tmp_path: Path) -> None:
+    table = "default.delta_overwrite_existing_storage"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}' TBLPROPERTIES ('custom.keep'='yes')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        spark.sql(f"DROP TABLE {table}")
+        before = _delta_log_commits(table_dir)
+        metadata = _latest_metadata(table_dir)
+
+        writer = spark.sql("SELECT 2 AS other").write.format("delta").mode("overwrite").option("path", str(table_dir))
+        with pytest.raises(PySparkException, match="not found in table schema"):
+            writer.saveAsTable(table)
+        assert not spark.catalog.tableExists(table)
+        assert _delta_log_commits(table_dir) == before
+        assert [row.id for row in spark.read.format("delta").load(str(table_dir)).collect()] == [1]
+
+        (
+            spark.sql("SELECT 3 AS id")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("overwriteSchema", "false")
+            .saveAsTable(table)
+        )
+        assert [row.id for row in spark.table(table).collect()] == [3]
+        assert _latest_metadata(table_dir) == metadata
+        props = {row.key: row.value for row in spark.sql(f"SHOW TBLPROPERTIES {table}").collect()}
+        assert props["custom.keep"] == "yes"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("api", ["sql", "v2"])
+def test_memory_delta_staged_replace_rejects_ignored_predicate(spark: SparkSession, tmp_path: Path, api: str) -> None:
+    table = "default.delta_replace_where"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}'")
+        spark.sql(f"INSERT INTO {table} VALUES (1), (2)")
+        before = _delta_log_commits(table_dir)
+        if api == "sql":
+            sql = f"REPLACE TABLE {table} USING delta OPTIONS (replaceWhere='id = 1') AS SELECT 1 AS id"
+            with pytest.raises(PySparkException, match="replaceWhere"):
+                spark.sql(sql).collect()
+        else:
+            writer = spark.sql("SELECT 1 AS id").writeTo(table).using("delta").option("replaceWhere", "id = 1")
+            with pytest.raises(PySparkException, match="replaceWhere"):
+                writer.replace()
+        assert _delta_log_commits(table_dir) == before
+        assert [row.id for row in spark.table(table).orderBy("id").collect()] == [1, 2]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

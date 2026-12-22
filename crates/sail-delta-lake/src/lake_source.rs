@@ -207,7 +207,11 @@ impl DataSource for DeltaLakeSource {
             return not_impl_err!("partition transforms for Delta format");
         }
         match &mode {
-            SinkMode::ReplaceTable { replacement, .. } => {
+            SinkMode::ReplaceTable {
+                replacement,
+                replace_metadata,
+                ..
+            } => {
                 if replacement
                     .partition_by
                     .iter()
@@ -217,9 +221,16 @@ impl DataSource for DeltaLakeSource {
                 }
                 let (clean_options, _, _) = split_delta_write_option_layers(options.clone(), None)?;
                 let delta_options = DeltaWriteOptions::resolve(ctx, clean_options)?;
-                reject_overwrite_schema_false_on_replace(delta_options.overwrite_schema)?;
-                if delta_options.overwrite_schema.is_none() {
-                    validate_replace_overwrite_schema_properties(&replacement.property_updates)?;
+                if delta_options.replace_where.is_some() {
+                    return not_impl_err!("replaceWhere with staged Delta table replacement");
+                }
+                if *replace_metadata {
+                    reject_overwrite_schema_false_on_replace(delta_options.overwrite_schema)?;
+                    if delta_options.overwrite_schema.is_none() {
+                        validate_replace_overwrite_schema_properties(
+                            &replacement.property_updates,
+                        )?;
+                    }
                 }
             }
             SinkMode::ReplaceTableDefinition(replace) => {
@@ -968,7 +979,11 @@ pub(crate) async fn plan_delta_write(
             }
         }
         SinkMode::OverwritePartitions => PhysicalSinkMode::OverwritePartitions,
-        SinkMode::ReplaceTable { replacement, .. } => {
+        SinkMode::ReplaceTable {
+            replacement,
+            replace_metadata,
+            ..
+        } => {
             if replacement
                 .partition_by
                 .iter()
@@ -976,18 +991,16 @@ pub(crate) async fn plan_delta_write(
             {
                 return not_impl_err!("partition transforms for Delta format");
             }
-            let columns = unpack_replacement_to_create_columns(&replacement.columns);
-            let comment = replacement.comment.clone();
-            let properties = replacement.property_updates.clone();
-            let partition_by = replacement.partition_by.clone();
-            table_definition_replace = Some(TableDefinitionReplace {
-                columns,
-                comment,
-                properties,
-                partition_by,
-                replace_metadata: true,
-                existing_catalog_schema: None,
-            });
+            if replace_metadata {
+                table_definition_replace = Some(TableDefinitionReplace {
+                    columns: unpack_replacement_to_create_columns(&replacement.columns),
+                    comment: replacement.comment.clone(),
+                    properties: replacement.property_updates.clone(),
+                    partition_by: replacement.partition_by.clone(),
+                    replace_metadata,
+                    existing_catalog_schema: None,
+                });
+            }
             table_replacement = Some(*replacement);
             PhysicalSinkMode::Overwrite
         }
@@ -2295,16 +2308,13 @@ impl DeltaLakeSource {
             .object_store_registry
             .get_store(&table_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let log_store = create_logstore_with_object_store(
-            object_store.clone(),
-            table_url.clone(),
-            StorageConfig,
-        )
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let log_store =
+            create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let existing_table = try_open_catalog_table(
             ctx,
             None,
-            log_store,
+            log_store.clone(),
             DeltaSnapshotConfig {
                 require_files: replacement.existing,
                 ..Default::default()
@@ -2316,6 +2326,24 @@ impl DeltaLakeSource {
         let declared_schema = delta_create_table_arrow_schema(&columns)?;
         if declared_schema.fields().is_empty() {
             return plan_err!("schema is not provided");
+        }
+
+        if existing_table.is_none() {
+            let name = replacement.catalog_table.join(".");
+            if replacement.existing {
+                return plan_err!(
+                    "[DELTA_METADATA_ABSENT_EXISTING_CATALOG_TABLE] Table {name} exists in the catalog but no Delta metadata was found at {table_url}"
+                );
+            }
+            let contents = log_store
+                .object_store(None)
+                .list_with_delimiter(None)
+                .await?;
+            if !contents.objects.is_empty() || !contents.common_prefixes.is_empty() {
+                return plan_err!(
+                    "[DELTA_CREATE_TABLE_WITH_NON_EMPTY_LOCATION] Cannot create table {name} at {table_url} because the location is not empty and is not a Delta table"
+                );
+            }
         }
 
         let manager = ctx.extension::<sail_catalog::manager::CatalogManager>()?;
@@ -2423,18 +2451,6 @@ impl DeltaLakeSource {
 
         populate_replacement_from_delta_metadata(&mut replacement, &built.metadata)?;
 
-        let log_store = if let Some(table) = existing_table.as_ref() {
-            table.log_store()
-        } else {
-            create_delta_table_with_object_store(
-                table_url.clone(),
-                object_store,
-                Default::default(),
-            )
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .log_store()
-        };
         let operation = DeltaOperation::Create {
             mode: if replacement.existing {
                 SaveMode::Overwrite
