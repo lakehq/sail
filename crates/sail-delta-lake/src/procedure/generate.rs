@@ -3,7 +3,8 @@
 // SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/scala/org/apache/spark/sql/delta/commands/DeltaGenerateCommand.scala
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Weak};
 
 use bytes::Bytes;
 use datafusion::arrow::array::RecordBatch;
@@ -17,6 +18,7 @@ use sail_common::runtime::HandleExt;
 use sail_common::utils::hive_partition::{escape_path_name, get_partition_value_string};
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
 use sail_data_source::listing::utils::is_hidden_path_name;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use url::Url;
 
 use super::optional_string;
@@ -41,11 +43,50 @@ pub(super) fn validate_mode(invocation: &LakeProcedureInvocation) -> Result<()> 
     Ok(())
 }
 
+// Serialize local generation across sessions in this process. A cancelled
+// request may still own blocking filesystem work when the next request starts.
+pub(super) struct LocalGeneration {
+    dir: PathBuf,
+    _guard: OwnedMutexGuard<()>,
+}
+
+pub(super) async fn lock_local_table(table_url: &Url) -> Result<Option<Arc<LocalGeneration>>> {
+    if table_url.scheme() != "file" || table_url.host_str().is_some() {
+        return Ok(None);
+    }
+    let dir = table_url.to_file_path().map_err(|()| {
+        internal_datafusion_err!("invalid local table URL for manifest generation")
+    })?;
+    // The table might not exist. Leave missing-table diagnostics to snapshot loading.
+    let key = match tokio::fs::canonicalize(&dir).await {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => dir.clone(),
+        Err(err) => return Err(err.into()),
+    };
+    type Locks = HashMap<PathBuf, Weak<Mutex<()>>>;
+    static LOCKS: LazyLock<Mutex<Locks>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let lock = {
+        let mut locks = LOCKS.lock().await;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let entry = locks.entry(key).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(Mutex::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
+    };
+    Ok(Some(Arc::new(LocalGeneration {
+        dir,
+        _guard: lock.lock_owned().await,
+    })))
+}
+
 pub(super) async fn execute(
     session: &SessionState,
     snapshot: Arc<DeltaSnapshot>,
     log_store: LogStoreRef,
     invocation: &LakeProcedureInvocation,
+    local: Option<Arc<LocalGeneration>>,
 ) -> Result<RecordBatch> {
     validate_mode(invocation)?;
     assert_table_is_dv_free(&snapshot)?;
@@ -61,19 +102,12 @@ pub(super) async fn execute(
         .max(1);
     let schema = invocation.procedure.schema();
 
-    let table_url = snapshot.table_url();
-    let local_dir = if table_url.scheme() == "file" && table_url.host_str().is_none() {
-        Some(table_url.to_file_path().map_err(|()| {
-            internal_datafusion_err!("invalid local table URL for manifest generation")
-        })?)
-    } else {
-        None
-    };
+    let local_dir = local.as_ref().map(|generation| generation.dir.as_path());
     let (stale, mut empty_dirs) = list_stale_manifests(
         &store,
         &desired,
         snapshot.metadata().partition_columns(),
-        local_dir.as_deref(),
+        local_dir,
     )
     .await?;
     // Hadoop validates any existing checksum on read. Invalidate it before replacing
@@ -84,12 +118,12 @@ pub(super) async fn execute(
                 .parent()
                 .is_some_and(|parent| desired.contains_key(&parent.join(MANIFEST_FILE_NAME)))
     });
-    delete_stale_manifests(&store, checksums, concurrency).await?;
-    write_manifests(&store, &desired, concurrency, local_dir.as_deref()).await?;
-    let deleted = delete_stale_manifests(&store, stale, concurrency).await?;
+    delete_stale_manifests(&store, checksums, concurrency, local.as_ref()).await?;
+    write_manifests(&store, &desired, concurrency, local.as_ref()).await?;
+    let deleted = delete_stale_manifests(&store, stale, concurrency, local.as_ref()).await?;
     if let Some(table_dir) = local_dir {
         empty_dirs.extend(deleted.iter().filter_map(Path::parent));
-        cleanup_empty_local_dirs(&table_dir, &empty_dirs)?;
+        cleanup_empty_local_dirs(table_dir, &empty_dirs)?;
     }
 
     Ok(RecordBatch::new_empty(schema))
@@ -243,7 +277,8 @@ async fn run_manifest_operations<T>(
 // A local PUT may finish on a blocking thread after the command is cancelled.
 // Keep the staged file owned until publication, including inside the task's result.
 struct StagedManifest {
-    path: std::path::PathBuf,
+    generation: Arc<LocalGeneration>,
+    path: PathBuf,
     published: bool,
 }
 
@@ -257,7 +292,7 @@ impl Drop for StagedManifest {
 
 async fn write_local_manifest(
     store: Arc<dyn ObjectStore>,
-    table_dir: &std::path::Path,
+    generation: Arc<LocalGeneration>,
     path: Path,
     payload: PutPayload,
 ) -> Result<()> {
@@ -267,7 +302,8 @@ async fn write_local_manifest(
     // LocalFileSystem stages PUTs as <name>#<number>. Keep both names hidden.
     let upload = parent.join(format!(".manifest-{}", uuid::Uuid::new_v4()));
     let staged = StagedManifest {
-        path: table_dir.join(upload.as_ref()),
+        path: generation.dir.join(upload.as_ref()),
+        generation,
         published: false,
     };
     let mut staged = tokio::runtime::Handle::current()
@@ -280,7 +316,7 @@ async fn write_local_manifest(
 
     // Only the live caller publishes. A detached async rename could otherwise
     // replace a newer manifest after cancellation and retry.
-    std::fs::rename(&staged.path, table_dir.join(path.as_ref()))?;
+    std::fs::rename(&staged.path, staged.generation.dir.join(path.as_ref()))?;
     staged.published = true;
     Ok(())
 }
@@ -289,7 +325,7 @@ async fn write_manifests(
     store: &Arc<dyn ObjectStore>,
     desired: &BTreeMap<Path, Vec<String>>,
     concurrency: usize,
-    local_dir: Option<&std::path::Path>,
+    local: Option<&Arc<LocalGeneration>>,
 ) -> Result<()> {
     let writes: Vec<(Path, PutPayload)> = desired
         .iter()
@@ -307,8 +343,8 @@ async fn write_manifests(
     let operations = writes.into_iter().map(|(path, payload)| {
         let store = Arc::clone(store);
         async move {
-            if let Some(table_dir) = local_dir {
-                write_local_manifest(store, table_dir, path, payload).await?;
+            if let Some(generation) = local {
+                write_local_manifest(store, Arc::clone(generation), path, payload).await?;
             } else {
                 store.put(&path, payload).await?;
             }
@@ -453,11 +489,27 @@ async fn delete_stale_manifests(
     store: &Arc<dyn ObjectStore>,
     stale: Vec<Path>,
     concurrency: usize,
+    local: Option<&Arc<LocalGeneration>>,
 ) -> Result<Vec<Path>> {
     let operations = stale.into_iter().map(|path| {
         let store = Arc::clone(store);
         async move {
-            match store.delete(&path).await {
+            let result = if let Some(generation) = local {
+                // LocalFileSystem deletes on a blocking thread. Keep the table
+                // locked until unlink completes even if the caller is dropped.
+                let generation = Arc::clone(generation);
+                let target = path.clone();
+                tokio::runtime::Handle::current()
+                    .spawn_detached(async move {
+                        let _generation = generation;
+                        store.delete(&target).await
+                    })
+                    .await
+                    .map_err(|err| DataFusionError::External(Box::new(err)))?
+            } else {
+                store.delete(&path).await
+            };
+            match result {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(path),
                 Err(err) => Err(DataFusionError::ObjectStore(Box::new(err))),
             }
@@ -538,7 +590,9 @@ mod tests {
         let store = Arc::new(LocalFileSystem::new_with_prefix(&table)?);
         let mut write = Box::pin(write_local_manifest(
             store.clone(),
-            &table,
+            lock_local_table(&Url::from_directory_path(&table).unwrap())
+                .await?
+                .unwrap(),
             Path::from(MANIFEST_LOCATION).join(MANIFEST_FILE_NAME),
             PutPayload::from_bytes(Bytes::from_static(b"cancelled")),
         ));
@@ -558,6 +612,40 @@ mod tests {
         .map_err(|err| DataFusionError::External(Box::new(err)))?;
         assert_eq!(std::fs::read(&target)?, b"newer");
         assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        std::fs::remove_dir_all(table)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_local_delete_holds_table_until_unlink_finishes() -> Result<()> {
+        let table = std::env::temp_dir().join(format!("sail-unlink-{}", Uuid::new_v4()));
+        let url = Url::from_directory_path(&table).unwrap();
+        let path = Path::from(MANIFEST_LOCATION)
+            .join("p=old")
+            .join(MANIFEST_FILE_NAME);
+        let target = table.join(path.as_ref());
+        std::fs::create_dir_all(target.parent().unwrap())?;
+        std::fs::write(&target, b"old")?;
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&table)?);
+        let generation = lock_local_table(&url).await?.unwrap();
+        let pending = Arc::downgrade(&generation);
+
+        // Cancel after scheduling the delete but before its first poll on the
+        // current-thread runtime. Only the in-flight task still owns the lock.
+        let mut delete = Box::pin(delete_stale_manifests(
+            &store,
+            vec![path],
+            1,
+            Some(&generation),
+        ));
+        assert!(futures::poll!(&mut delete).is_pending());
+        drop(delete);
+        drop(generation);
+        assert!(pending.upgrade().is_some());
+
+        let _retry = lock_local_table(&url).await?.unwrap();
+        assert!(pending.upgrade().is_none());
+        assert!(!target.exists());
         std::fs::remove_dir_all(table)?;
         Ok(())
     }
@@ -737,7 +825,14 @@ mod tests {
             )
             .await?,
         );
-        let batch = execute(&session, snapshot, log_store.clone(), &inv).await?;
+        let batch = execute(
+            &session,
+            snapshot,
+            log_store.clone(),
+            &inv,
+            lock_local_table(&url).await?,
+        )
+        .await?;
         assert_eq!(batch.num_rows(), 0);
         assert_eq!(batch.num_columns(), 0);
 
@@ -800,7 +895,14 @@ mod tests {
             )
             .await?,
         );
-        execute(&session, snapshot_v1, log_store.clone(), &inv).await?;
+        execute(
+            &session,
+            snapshot_v1,
+            log_store.clone(),
+            &inv,
+            lock_local_table(&url).await?,
+        )
+        .await?;
         assert!(!m1.exists());
         assert!(!mroot.join("p1=yes space").exists());
         assert!(m2.exists());
@@ -882,6 +984,7 @@ mod tests {
             Arc::clone(&snapshot),
             log_store.clone(),
             &generate_invocation("unknown_mode"),
+            None,
         )
         .await
         .unwrap_err();
@@ -892,6 +995,7 @@ mod tests {
             snapshot,
             log_store,
             &generate_invocation("symlink_format_manifest"),
+            None,
         )
         .await
         .unwrap_err();
@@ -959,6 +1063,7 @@ mod tests {
             cm_snapshot,
             cm_log_store,
             &generate_invocation("symlink_format_manifest"),
+            None,
         )
         .await
         .unwrap_err();

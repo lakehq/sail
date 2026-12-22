@@ -303,6 +303,13 @@ async fn execute(
     {
         return plan_err!("OPTIMIZE table location changed after planning");
     }
+    // The snapshot for a retry must be loaded after any cancelled local
+    // manifest publication or cleanup has finished.
+    let generation = if call.invocation.procedure.name == "generate" {
+        generate::lock_local_table(&table_url).await?
+    } else {
+        None
+    };
     let (snapshot, log_store) = load_maintenance_snapshot(
         &session,
         table_url,
@@ -370,7 +377,9 @@ async fn execute(
             )
             .await
         }
-        "generate" => generate::execute(&session, snapshot, log_store, &call.invocation).await,
+        "generate" => {
+            generate::execute(&session, snapshot, log_store, &call.invocation, generation).await
+        }
         _ => internal_err!("Unknown Delta maintenance operation"),
     }
 }
