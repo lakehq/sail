@@ -83,17 +83,27 @@ pub struct DeltaCatalogCommit {
     pub delta_log: DeltaCommitActions,
 }
 
-/// Post-commit metadata synchronization for a filesystem-committed (non-catalog-managed)
-/// Delta table (such as an external Delta table in Unity Catalog).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Serialize, Deserialize)]
+/// Log access for external catalog reconciliation. The catalog can lazily inspect
+/// the definition at its last published version, which may precede the DDL's base.
+#[async_trait::async_trait]
+pub trait DeltaMetadataHistory: Send + Sync {
+    /// An old definition may no longer be available after log cleanup.
+    async fn definition(&self, version: i64) -> Option<DeltaCommitActions>;
+
+    /// Original commit timestamp for a retry that did not create a new version.
+    async fn commit_timestamp(&self, version: i64) -> Option<i64>;
+}
+
+/// Driver-local synchronization of filesystem-committed Delta metadata.
+#[derive(Clone, Default)]
 pub struct DeltaCatalogMetadataSync {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_id: Option<String>,
     pub is_external: bool,
     pub version: i64,
     pub timestamp: i64,
-    #[serde(default)]
+    /// A no-op retry supplies only the base snapshot, without new actions.
     pub delta_log: DeltaCommitActions,
+    pub history: Option<Arc<dyn DeltaMetadataHistory>>,
 }
 
 /// The staged commit file of a Delta commit.

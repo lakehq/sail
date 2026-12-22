@@ -185,10 +185,10 @@ impl UnityCatalogProvider {
             return Ok(true);
         };
         let version = sync.version;
-        if sync.delta_log.metadata.is_none()
+        let unchanged = sync.delta_log.metadata.is_none()
             && sync.delta_log.protocol.is_none()
-            && sync.delta_log.domain_metadata.is_empty()
-        {
+            && sync.delta_log.domain_metadata.is_empty();
+        if unchanged && sync.delta_log.base_metadata.is_none() {
             return Ok(true);
         }
         let table_id = sync.table_id.filter(|id| !id.is_empty()).ok_or_else(|| {
@@ -212,12 +212,45 @@ impl UnityCatalogProvider {
                 quote_names_if_needed(&[&catalog_name, &schema_name, table]),
             )));
         }
+        if unchanged && metadata.last_commit_version == Some(version) {
+            return Ok(true);
+        }
+        // A retry with no new commit still has to repair the entire definition,
+        // even when only the immediately preceding publication was missed.
+        let gap = unchanged || metadata.last_commit_version.is_none_or(|v| v < version - 1);
+        let base = sync.delta_log.base_metadata.as_ref();
+        let needs_history = gap
+            && metadata.properties.as_ref().is_some_and(|properties| {
+                properties.keys().any(|key| {
+                    !is_delta_derived_property(key)
+                        && base.is_none_or(|base| !base.configuration.contains_key(key))
+                })
+            });
+        let published = match (&sync.history, metadata.last_commit_version) {
+            (Some(history), Some(v)) if v >= 0 && (unchanged || needs_history) => {
+                history.definition(v).await
+            }
+            _ => None,
+        };
+        if unchanged && published.as_ref() == Some(&sync.delta_log) {
+            // Only data changed since the catalog's last metadata update.
+            return Ok(true);
+        }
+        let timestamp = match sync.history {
+            Some(history) if unchanged => history
+                .commit_timestamp(version)
+                .await
+                .unwrap_or(sync.timestamp),
+            _ => sync.timestamp,
+        };
         let Some(mut request) = delta_external_metadata_sync_request(
             table_id,
             version,
-            sync.timestamp,
+            timestamp,
             sync.delta_log,
             &metadata,
+            gap,
+            published.as_ref().and_then(|p| p.base_metadata.as_ref()),
         )?
         else {
             return Ok(true);
@@ -753,7 +786,7 @@ fn delta_update_table_request(
     match (metadata, base_metadata) {
         (Some(metadata), Some(base)) if metadata == base => {}
         (Some(metadata), Some(base)) => {
-            delta_metadata_updates(&base, &metadata, None, &mut updates)?
+            delta_metadata_updates(&base, &metadata, None, None, &mut updates)?
         }
         (Some(_), None) => {
             return Err(CatalogError::InvalidArgument(
@@ -790,6 +823,8 @@ fn delta_external_metadata_sync_request(
     timestamp: i64,
     delta_log: DeltaCommitActions,
     catalog: &delta_gen::DeltaLoadTableMetadata,
+    gap: bool,
+    published: Option<&DeltaMetadataInfo>,
 ) -> CatalogResult<Option<delta_gen::DeltaUpdateTableRequest>> {
     let mut updates = Vec::new();
     let DeltaCommitActions {
@@ -802,10 +837,10 @@ fn delta_external_metadata_sync_request(
     } = delta_log;
     // The catalog may have missed earlier metadata commits, including the one being
     // retried. Compare the committed definition with the catalog, not just the prior log.
-    let gap = catalog.last_commit_version.is_none_or(|v| v < version - 1);
     if let Some(base) = base_metadata.as_ref() {
         let current = metadata.as_ref().unwrap_or(base);
-        delta_metadata_updates(base, current, Some(catalog), &mut updates)?;
+        let published = if gap { published } else { Some(base) };
+        delta_metadata_updates(base, current, Some(catalog), published, &mut updates)?;
         // The v1 response can omit the table comment. Recover a missed clear even if
         // this commit and its predecessor both have no description.
         if gap
@@ -824,11 +859,12 @@ fn delta_external_metadata_sync_request(
     }
     // A gap can also hide a previous protocol or domain change. The catalog exposes
     // only their property projections, so publish the effective actions together.
-    if let Some(protocol) = if gap {
+    let protocol = if gap {
         protocol.or(base_protocol)
     } else {
         protocol.filter(|protocol| base_protocol.as_ref() != Some(protocol))
-    } {
+    };
+    if let Some(protocol) = protocol {
         updates.push(delta_gen::DeltaTableUpdate::SetProtocol {
             protocol: Box::new(delta_protocol(protocol)),
         });
@@ -931,6 +967,7 @@ fn delta_metadata_updates(
     base: &DeltaMetadataInfo,
     metadata: &DeltaMetadataInfo,
     catalog: Option<&delta_gen::DeltaLoadTableMetadata>,
+    published: Option<&DeltaMetadataInfo>,
     updates: &mut Vec<delta_gen::DeltaTableUpdate>,
 ) -> CatalogResult<()> {
     let new_schema = DeltaStructSchema::parse(&metadata.schema_string)?;
@@ -976,9 +1013,15 @@ fn delta_metadata_updates(
             .iter()
             .filter_map(|(key, value)| {
                 let value = value.as_str()?;
-                if is_delta_derived_property(key)
-                    || (!base.configuration.contains_key(key) && is_catalog_property(key))
-                {
+                // A prior failed UNSET can remove a key from the base log, even
+                // if its name overlaps a service property. Consult the definition
+                // that was actually published before classifying ambiguous keys.
+                let catalog_only = !base.configuration.contains_key(key)
+                    && published.map_or_else(
+                        || is_catalog_property(key),
+                        |previous| !previous.configuration.contains_key(key),
+                    );
+                if is_delta_derived_property(key) || catalog_only {
                     return None;
                 }
                 Some((key.clone(), value.to_string()))

@@ -232,6 +232,7 @@ fn sample_external_metadata_sync(is_external: bool) -> DeltaCatalogMetadataSync 
     DeltaCatalogMetadataSync {
         table_id: Some(DELTA_TABLE_ID.to_string()),
         is_external,
+        history: None,
         version: 4,
         timestamp: 1_700_000_004_000,
         delta_log: DeltaCommitActions {
@@ -421,6 +422,7 @@ async fn test_external_delta_sync_noop_metadata_skips_update_request() {
     let sync = DeltaCatalogMetadataSync {
         table_id: Some(DELTA_TABLE_ID.to_string()),
         is_external: true,
+        history: None,
         version: 2,
         timestamp: 1_700_000_002_000,
         delta_log: DeltaCommitActions {
@@ -534,6 +536,7 @@ async fn test_external_delta_sync_missing_table_id_handling() {
         let noop = DeltaCatalogMetadataSync {
             table_id: None,
             is_external: true,
+            history: None,
             version: 2,
             timestamp: 1_700_000_002_000,
             delta_log: DeltaCommitActions::default(),

@@ -586,23 +586,45 @@ def test_external_delta_sync_recovers_missed_updates(
 
     unity_fault_proxy.reset()
     try:
-        prop = "SET TBLPROPERTIES ('missing' = 'yes')"
+        prop = "SET TBLPROPERTIES ('missing' = 'yes', 'option.fixture' = 'created', 'owner' = 'before')"
         deny_update(prop)
         spark.sql(f"ALTER TABLE {table} {prop}")
-        assert _delta_api_table(unity_rest_url, table)["metadata"]["properties"]["missing"] == "yes"
+        properties = _delta_api_table(unity_rest_url, table)["metadata"]["properties"]
+        assert properties["missing"] == "yes"
+        assert properties["option.fixture"] == "created"
+        assert properties["owner"] == "before"
         spark.sql(f"COMMENT ON TABLE {table} IS 'clear me'")
         deny_update("UNSET TBLPROPERTIES ('comment')")
-        deny_update("UNSET TBLPROPERTIES ('missing')")
+        deny_update("UNSET TBLPROPERTIES ('missing', 'option.fixture', 'owner')")
         deny_update("ADD COLUMNS (extra STRING)")
         spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('unrelated' = 'yes')")
         metadata = _delta_api_table(unity_rest_url, table)["metadata"]
         assert _unity_table_info(unity_rest_url, table).get("comment") in (None, "")
-        assert "missing" not in metadata["properties"]
+        assert {"missing", "option.fixture", "owner"}.isdisjoint(metadata["properties"])
         assert metadata["properties"]["unrelated"] == "yes"
         assert [c["name"] for c in metadata["columns"]["fields"]] == ["id", "extra"]
         assert metadata["last-commit-version"] == max(
             r.version for r in spark.sql(f"DESCRIBE HISTORY {table}").collect()
         )
+
+        # A retry of a column default is a storage no-op. It must publish the
+        # previously failed commit with its original version and timestamp.
+        unity_fault_proxy.reset()
+        default = "ALTER COLUMN id SET DEFAULT 9"
+        deny_update(default)
+        before = _tree(unity_storage_root / database / "ext_retry")
+        spark.sql(f"ALTER TABLE {table} {default}")
+        assert _tree(unity_storage_root / database / "ext_retry") == before
+        failed, retry = [
+            {u["action"]: u for u in json.loads(r.body)["updates"]}
+            for r in unity_fault_proxy.records("main")
+            if r.method == "POST" and urlsplit(r.rel_path).path == post_path
+        ]
+        for action in ("set-columns", "set-protocol", "update-metadata-snapshot-version"):
+            assert retry[action] == failed[action]
+        metadata = _delta_api_table(unity_rest_url, table)["metadata"]
+        assert metadata["last-commit-version"] == failed["update-metadata-snapshot-version"]["last-commit-version"]
+        assert metadata["columns"]["fields"][0]["metadata"]["CURRENT_DEFAULT"] == "9"
     finally:
         unity_fault_proxy.reset()
 

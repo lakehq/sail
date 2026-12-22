@@ -8,7 +8,7 @@ use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_catalog::manager::CatalogManager;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::delta::{
-    DeltaCatalogMetadataSync, DeltaCommitActions, DeltaDomainMetadataInfo,
+    DeltaCatalogMetadataSync, DeltaCommitActions, DeltaDomainMetadataInfo, DeltaMetadataHistory,
 };
 use sail_common_datafusion::catalog::{
     LakehouseAuthority, LakehouseExecutionContext, TableLifecycle,
@@ -487,8 +487,7 @@ pub(crate) async fn alter_clustering(
     .map_err(|e| DataFusionError::Plan(e.to_string()))?;
 
     if columns.is_empty() && !crate::clustering::is_liquid_clustered(&snapshot) {
-        // True no-op: no Delta commit or catalog fallback update is needed.
-        return Ok(true);
+        return sync_unchanged_table(ctx, lakehouse, &table).await;
     }
 
     if !physical_cols.is_empty() {
@@ -1394,26 +1393,40 @@ where
     let Some(managed_lakehouse) = resolved_delta_catalog_context(lakehouse)
         .filter(|_| is_catalog_managed_commit(Some(snapshot.as_ref()), &actions))
     else {
-        let base_snapshot = Arc::clone(&snapshot);
-        let fallback_actions = delta_commit_actions_from_actions(&base_snapshot, &actions);
-        let has_metadata_change = actions
-            .iter()
-            .any(|action| matches!(action, CommitAction::Metadata(_)));
-        let has_protocol_change = actions
-            .iter()
-            .any(|action| matches!(action, CommitAction::Protocol(_)));
+        let mut delta_log = delta_commit_actions_from_actions(&snapshot, &actions);
         let finalized = CommitBuilder::from(commit_properties)
             .with_actions(actions)
-            .build(Some(snapshot), log_store, operation)
+            .build(Some(snapshot), Arc::clone(&log_store), operation)
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        if let Some(post_snapshot) = finalized.snapshot.as_ref() {
+            if delta_log.metadata.is_some() {
+                delta_log.metadata = Some(crate::lake_source::delta_metadata_info(
+                    post_snapshot.metadata(),
+                ));
+            }
+            if delta_log.protocol.is_some() {
+                delta_log.protocol = Some(crate::lake_source::delta_protocol_info(
+                    post_snapshot.protocol(),
+                ));
+            }
+        }
+        let timestamp = finalized
+            .commit_timestamp
+            .or_else(|| {
+                finalized
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.version_timestamp(finalized.version))
+            })
+            .unwrap_or_else(|| Utc::now().timestamp_millis());
         return sync_filesystem_delta_metadata(
             ctx,
             lakehouse,
-            &finalized,
-            fallback_actions,
-            has_metadata_change,
-            has_protocol_change,
+            log_store,
+            finalized.version,
+            timestamp,
+            delta_log,
         )
         .await;
     };
@@ -1459,38 +1472,104 @@ fn delta_commit_actions_from_actions(
             _ => None,
         })
         .collect();
-    let changes_definition =
-        metadata.is_some() || protocol.is_some() || !domain_metadata.is_empty();
+    let base_domain_metadata = [
+        crate::spec::CLUSTERING_DOMAIN_NAME,
+        crate::spec::ROW_TRACKING_DOMAIN_NAME,
+    ]
+    .iter()
+    .filter_map(|name| base.domain_metadata().get(*name))
+    .map(domain_info)
+    .collect();
     DeltaCommitActions {
         metadata,
-        base_metadata: changes_definition
-            .then(|| crate::lake_source::delta_metadata_info(base.metadata())),
+        base_metadata: Some(crate::lake_source::delta_metadata_info(base.metadata())),
         protocol,
-        base_protocol: changes_definition
-            .then(|| crate::lake_source::delta_protocol_info(base.protocol())),
+        base_protocol: Some(crate::lake_source::delta_protocol_info(base.protocol())),
         domain_metadata,
-        base_domain_metadata: if changes_definition {
-            [
-                crate::spec::CLUSTERING_DOMAIN_NAME,
-                crate::spec::ROW_TRACKING_DOMAIN_NAME,
-            ]
-            .iter()
-            .filter_map(|name| base.domain_metadata().get(*name))
-            .map(domain_info)
-            .collect()
-        } else {
-            vec![]
-        },
+        base_domain_metadata,
     }
+}
+
+struct MetadataHistory(LogStoreRef);
+
+#[async_trait::async_trait]
+impl DeltaMetadataHistory for MetadataHistory {
+    async fn definition(&self, version: i64) -> Option<DeltaCommitActions> {
+        let config = DeltaSnapshotConfig {
+            require_files: false,
+            ..Default::default()
+        };
+        let snapshot = DeltaSnapshot::try_new(self.0.as_ref(), config, Some(version), None)
+            .await
+            .ok()?;
+        (snapshot.version() == version).then(|| delta_commit_actions_from_actions(&snapshot, &[]))
+    }
+
+    async fn commit_timestamp(&self, version: i64) -> Option<i64> {
+        let bytes = self.0.read_commit_entry(version).await.ok()??;
+        crate::delta_log::get_actions(version, &bytes)
+            .ok()?
+            .into_iter()
+            .find_map(|action| match action {
+                crate::spec::Action::CommitInfo(info) => {
+                    info.in_commit_timestamp.or(info.timestamp)
+                }
+                _ => None,
+            })
+    }
+}
+
+/// An identical retry can follow a committed DDL whose catalog update failed.
+/// Offer the current definition to the provider without committing or invoking
+/// the generic ALTER fallback, even when the provider declines synchronization.
+pub(crate) async fn sync_unchanged_table(
+    ctx: &TaskContext,
+    lakehouse: Option<&LakehouseExecutionContext>,
+    table: &DeltaTable,
+) -> Result<bool> {
+    let snapshot = table
+        .snapshot()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    if !lakehouse.is_some_and(is_external) || snapshot.protocol().is_catalog_managed() {
+        return Ok(true);
+    }
+    let version = snapshot.version();
+    let log_store = table.log_store();
+    let timestamp = snapshot
+        .version_timestamp(version)
+        .unwrap_or_else(|| Utc::now().timestamp_millis());
+    sync_filesystem_delta_metadata(
+        ctx,
+        lakehouse,
+        log_store,
+        version,
+        timestamp,
+        delta_commit_actions_from_actions(snapshot, &[]),
+    )
+    .await?;
+    Ok(true)
+}
+
+fn is_external(context: &LakehouseExecutionContext) -> bool {
+    matches!(
+        context.authority,
+        LakehouseAuthority::CatalogRegistered {
+            lifecycle: TableLifecycle::External,
+            ..
+        } | LakehouseAuthority::CatalogAuthoritative {
+            lifecycle: TableLifecycle::External,
+            ..
+        }
+    )
 }
 
 async fn sync_filesystem_delta_metadata<C>(
     ctx: &C,
     lakehouse: Option<&LakehouseExecutionContext>,
-    finalized: &crate::transaction::FinalizedCommit,
-    mut delta_log: DeltaCommitActions,
-    has_metadata_change: bool,
-    has_protocol_change: bool,
+    log_store: LogStoreRef,
+    version: i64,
+    timestamp: i64,
+    delta_log: DeltaCommitActions,
 ) -> Result<bool>
 where
     C: SessionExtensionAccessor + ?Sized,
@@ -1510,43 +1589,13 @@ where
     let Ok(manager) = ctx.extension::<CatalogManager>() else {
         return Ok(false);
     };
-    if let Some(post_snapshot) = finalized.snapshot.as_ref() {
-        if has_metadata_change {
-            delta_log.metadata = Some(crate::lake_source::delta_metadata_info(
-                post_snapshot.metadata(),
-            ));
-        }
-        if has_protocol_change {
-            delta_log.protocol = Some(crate::lake_source::delta_protocol_info(
-                post_snapshot.protocol(),
-            ));
-        }
-    }
-    let is_external = matches!(
-        context.authority,
-        LakehouseAuthority::CatalogRegistered {
-            lifecycle: TableLifecycle::External,
-            ..
-        } | LakehouseAuthority::CatalogAuthoritative {
-            lifecycle: TableLifecycle::External,
-            ..
-        }
-    );
-    let timestamp = finalized
-        .commit_timestamp
-        .or_else(|| {
-            finalized
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.version_timestamp(finalized.version))
-        })
-        .unwrap_or_else(|| Utc::now().timestamp_millis());
     let sync = DeltaCatalogMetadataSync {
         table_id,
-        is_external,
-        version: finalized.version,
+        is_external: is_external(context),
+        version,
         timestamp,
         delta_log,
+        history: Some(Arc::new(MetadataHistory(log_store))),
     };
     manager
         .sync_delta_table_metadata(context.catalog_table(), sync)
