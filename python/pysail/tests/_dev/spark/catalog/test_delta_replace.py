@@ -1892,10 +1892,11 @@ def test_memory_delta_overwrite_rejects_lossy_generated_struct(
             .option("mergeSchema", merge_schema)
         )
         error = "BINARY_OP_DIFF_TYPES|DELTA_GENERATED_COLUMNS_EXPR_TYPE_MISMATCH|DELTA_GENERATED_COLUMNS_VALUE_MISMATCH"
-        with pytest.raises(PySparkException, match=error):
-            if register:
+        if register:
+            with pytest.raises(PySparkException, match=error):
                 writer.option("path", str(table_dir)).saveAsTable(table)
-            else:
+        else:
+            with pytest.raises(PySparkException, match=error):
                 writer.save(str(table_dir))
         assert not spark.catalog.tableExists(table)
         assert _delta_log_commits(table_dir) == commits
