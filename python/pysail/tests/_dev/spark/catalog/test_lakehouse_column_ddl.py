@@ -620,3 +620,24 @@ def test_delta_nested_type_change_checks_subscript_dependencies(
         assert spark.table(table).count() == 2
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_delta_nested_dependency_distinguishes_case_sensitive_fields(spark, tmp_path):
+    table = "delta_case_sensitive_check"
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.conf.set(key, "true")
+        spark.sql(
+            f"CREATE TABLE {table} (s STRUCT<i: INT, `\u0131`: INT>) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+        )
+        spark.sql(f"ALTER TABLE {table} ADD CONSTRAINT ck CHECK (hash(s.i) = 1765031574)")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.`\u0131` TYPE BIGINT")
+        with pytest.raises(Exception, match="DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE"):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.i TYPE BIGINT")
+        assert spark.table(table).schema["s"].dataType.simpleString() == "struct<i:int,\u0131:bigint>"
+    finally:
+        spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

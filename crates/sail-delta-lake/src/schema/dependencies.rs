@@ -163,7 +163,11 @@ fn references_access(mut expr: &Expr, schema: &StructType, path: &[String]) -> b
             Access::Subscript(Expr::Literal(Literal::Utf8 { value: Some(name) })) => name,
             Access::Subscript(_) => return true,
         };
-        if !spark_case_insensitive_name_eq(segment, name) {
+        // A stored expression can predate the current case-sensitivity setting.
+        // Respect exact sibling names first, then allow a folded reference.
+        if segment != name
+            && (fields.field(name).is_some() || !spark_case_insensitive_name_eq(segment, name))
+        {
             return false;
         }
         current = fields.field(segment).map(|field| field.data_type());
