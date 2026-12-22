@@ -3,7 +3,7 @@
 //! Delta ratified commit ratification, ratified commit discovery, and Delta REST API
 //! update/metadata/domain-metadata translation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{
@@ -15,7 +15,7 @@ use sail_catalog::provider::{CatalogProvider, Namespace};
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogCommit, DeltaCatalogMetadataSync, DeltaCommitActions, DeltaDomainMetadataInfo,
-    DeltaMetadataInfo, DeltaProtocolInfo,
+    DeltaMetadataHistory, DeltaMetadataInfo, DeltaProtocolInfo,
 };
 
 use super::delta_api::{
@@ -230,25 +230,32 @@ impl UnityCatalogProvider {
             (Some(history), Some(v)) if v >= 0 && (unchanged || needs_history) => {
                 history.definition(v).await?
             }
-            // An external registration may include the initial user configuration
-            // before the service records its first synchronization.
-            (Some(history), None) if needs_history => history.definition(0).await?,
             _ => None,
         };
         if unchanged && published.as_ref() == Some(&sync.delta_log) {
             // Only data changed since the catalog's last metadata update.
             return Ok(true);
         }
-        let (version, timestamp) = if unchanged && let Some(history) = sync.history {
-            let start = metadata
-                .last_commit_version
-                .map_or(0, |v| v.saturating_add(1).max(0));
+        let (version, timestamp) = if unchanged && let Some(history) = &sync.history {
+            let start = metadata.last_commit_version.map_or_else(
+                || (version - REGISTRATION_HISTORY_LIMIT + 1).max(0),
+                |v| v.saturating_add(1).max(0),
+            );
             let Some(commit) = history.latest_metadata_commit(start, version).await? else {
                 return Ok(true);
             };
             commit
         } else {
             (version, sync.timestamp)
+        };
+        let prior_properties = match (&sync.history, metadata.last_commit_version) {
+            (Some(history), None) if needs_history => {
+                let end = if unchanged { version } else { version - 1 };
+                Some(registration_properties(history.as_ref(), &metadata, base, end).await?)
+            }
+            _ => published
+                .and_then(|p| p.base_metadata)
+                .map(|m| m.configuration),
         };
         let Some(mut request) = delta_external_metadata_sync_request(
             table_id,
@@ -257,7 +264,7 @@ impl UnityCatalogProvider {
             sync.delta_log,
             &metadata,
             gap,
-            published.as_ref().and_then(|p| p.base_metadata.as_ref()),
+            prior_properties.as_ref(),
         )?
         else {
             return Ok(true);
@@ -821,6 +828,56 @@ fn delta_update_table_request(
     })
 }
 
+// An unstamped external registration has no version from which to replay changes.
+// Bound the recovery work even for a long-lived table with service-only properties.
+const REGISTRATION_HISTORY_LIMIT: i64 = 64;
+
+/// Recover evidence for user keys whose names overlap service-owned properties.
+/// The table may have been registered after creation. Check the state just before
+/// each recent definition change, stopping as soon as every candidate is accounted for.
+async fn registration_properties(
+    history: &dyn DeltaMetadataHistory,
+    catalog: &delta_gen::DeltaLoadTableMetadata,
+    base: Option<&DeltaMetadataInfo>,
+    mut end: i64,
+) -> CatalogResult<BTreeMap<String, String>> {
+    let mut candidates = catalog
+        .properties
+        .iter()
+        .flatten()
+        .filter(|(key, _)| {
+            is_catalog_property(key)
+                && !is_delta_derived_property(key)
+                && base.is_none_or(|base| !base.configuration.contains_key(*key))
+        })
+        .filter_map(|(key, value)| Some((key.as_str(), value.as_str()?)))
+        .collect::<Vec<_>>();
+    let mut found = BTreeMap::new();
+    let start = (end - REGISTRATION_HISTORY_LIMIT + 1).max(1);
+    while end >= start && !candidates.is_empty() {
+        let Some((changed, _)) = history.latest_metadata_commit(start, end).await? else {
+            break;
+        };
+        end = changed - 1;
+        let Some(previous) = history.definition(end).await?.and_then(|p| p.base_metadata) else {
+            break;
+        };
+        candidates.retain(|&(key, value)| {
+            if previous
+                .configuration
+                .get(key)
+                .is_some_and(|old| old == value)
+            {
+                found.insert(key.to_string(), value.to_string());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    Ok(found)
+}
+
 /// Converts a post-commit metadata sync of an external Delta table into a
 /// `/delta/v1` `updateTable` request. Returns `Ok(None)` when no catalog-visible metadata,
 /// protocol, or domain metadata changed.
@@ -831,7 +888,7 @@ fn delta_external_metadata_sync_request(
     delta_log: DeltaCommitActions,
     catalog: &delta_gen::DeltaLoadTableMetadata,
     gap: bool,
-    published: Option<&DeltaMetadataInfo>,
+    prior_properties: Option<&BTreeMap<String, String>>,
 ) -> CatalogResult<Option<delta_gen::DeltaUpdateTableRequest>> {
     let mut updates = Vec::new();
     let DeltaCommitActions {
@@ -846,8 +903,12 @@ fn delta_external_metadata_sync_request(
     // retried. Compare the committed definition with the catalog, not just the prior log.
     if let Some(base) = base_metadata.as_ref() {
         let current = metadata.as_ref().unwrap_or(base);
-        let published = if gap { published } else { Some(base) };
-        delta_metadata_updates(base, current, Some(catalog), published, &mut updates)?;
+        let prior_properties = if gap {
+            prior_properties
+        } else {
+            Some(&base.configuration)
+        };
+        delta_metadata_updates(base, current, Some(catalog), prior_properties, &mut updates)?;
         // The v1 response can omit the table comment. Recover a missed clear even if
         // this commit and its predecessor both have no description.
         if gap
@@ -974,7 +1035,7 @@ fn delta_metadata_updates(
     base: &DeltaMetadataInfo,
     metadata: &DeltaMetadataInfo,
     catalog: Option<&delta_gen::DeltaLoadTableMetadata>,
-    published: Option<&DeltaMetadataInfo>,
+    prior_properties: Option<&BTreeMap<String, String>>,
     updates: &mut Vec<delta_gen::DeltaTableUpdate>,
 ) -> CatalogResult<()> {
     let new_schema = DeltaStructSchema::parse(&metadata.schema_string)?;
@@ -1024,11 +1085,10 @@ fn delta_metadata_updates(
                 // if its name overlaps a service property. Consult the definition
                 // that was actually published before classifying ambiguous keys.
                 let catalog_only = !base.configuration.contains_key(key)
-                    && published.is_none_or(|previous| !previous.configuration.contains_key(key))
-                    // Without a published version, v0 only disambiguates reserved
-                    // names. Registration may have occurred after the table evolved.
+                    && prior_properties.is_none_or(|previous| !previous.contains_key(key))
                     && (is_catalog_property(key)
-                        || (published.is_some() && catalog.is_some_and(|c| c.last_commit_version.is_some())));
+                        || (prior_properties.is_some()
+                            && catalog.is_some_and(|c| c.last_commit_version.is_some())));
                 if is_delta_derived_property(key) || catalog_only {
                     return None;
                 }
