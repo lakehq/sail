@@ -932,3 +932,36 @@ def test_memory_delta_overwrite_check_constraint_with_omitted_column(spark: Spar
         assert [(row.k, row.p) for row in spark.table(table).collect()] == [(9, None)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("definition", "query", "expected"),
+    [
+        ("DEFAULT 7", "named_struct('B', 13, 'a', 11)", 7),
+        ("GENERATED ALWAYS AS (k.b + 2)", "named_struct('A', 11, 'B', 13)", 15),
+    ],
+)
+def test_memory_delta_overwrite_normalizes_nested_names_before_column_expressions(
+    spark: SparkSession, tmp_path: Path, definition: str, query: str, expected: int
+) -> None:
+    table = "default.delta_overwrite_nested"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    properties = "TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')" if "DEFAULT" in definition else ""
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (k STRUCT<a:INT,b:INT>, v INT {definition}) USING delta "
+            f"LOCATION '{location}' {properties}"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (named_struct('a', 2, 'b', 4), 6)")
+        spark.sql(f"DROP TABLE {table}")
+        (
+            spark.sql(f"SELECT {query} AS k")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .saveAsTable(table)
+        )
+        assert [(row.k.a, row.k.b, row.v) for row in spark.table(table).collect()] == [(11, 13, expected)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

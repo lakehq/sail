@@ -522,7 +522,8 @@ impl PlanResolver<'_> {
                 .await;
         }
 
-        let input = if Self::is_delta_layout_write(&info.options) {
+        let layout_write = Self::is_delta_layout_write(&info.options);
+        let input = if layout_write {
             Self::align_delta_layout_columns(input, &metadata.schema, &WriteColumnMatch::ByName)?
         } else {
             input
@@ -633,6 +634,13 @@ impl PlanResolver<'_> {
         if is_full_overwrite {
             self.validate_delta_write_types(input.schema(), &table_info, merge_schema)?;
         }
+        // Without schema evolution the projection casts to the stored struct type.
+        // Resolve nested names first so case differences cannot turn values into NULL.
+        let input = if is_full_overwrite && !merge_schema && !layout_write {
+            Self::align_delta_layout_columns(input, &metadata.schema, &WriteColumnMatch::ByName)?
+        } else {
+            input
+        };
         // Full V1 overwrites can also evolve the schema while evaluating existing
         // generated, identity and default columns. Keep new input fields in the projection.
         let table_info = if merge_schema && (mode.is_replace_matching() || is_full_overwrite) {
