@@ -19,7 +19,7 @@ use crate::data_type::{
     is_infallible_arrow_cast, is_positive_finite_scalar, is_safe_divisor_scalar, is_zero_scalar,
     unwrap_dictionary_and_ree,
 };
-use crate::short_circuit::ShortCircuitBinaryExpr;
+use crate::short_circuit::{ShortCircuitBinaryExpr, ShortCircuitCaseExpr};
 
 /// Call-site metadata passed to concrete-UDF fallibility overrides.
 pub struct ScalarUdfCall<'a> {
@@ -496,7 +496,10 @@ impl<'a, 's> FallibilityExpr<'a, &'s Schema> for &'a dyn PhysicalExpr {
     }
 
     fn case_else_if_all_unreachable(self, guard: &CaseGuard<Self>) -> Option<Self> {
-        let case = self.downcast_ref::<CaseExpr>()?;
+        let case = self.downcast_ref::<CaseExpr>().or_else(|| {
+            self.downcast_ref::<ShortCircuitCaseExpr>()
+                .map(|c| c.inner().as_ref())
+        })?;
         let else_expr = case.else_expr()?.as_ref();
         let all_unreachable = case
             .when_then_expr()
@@ -517,7 +520,10 @@ impl<'a, 's> FallibilityExpr<'a, &'s Schema> for &'a dyn PhysicalExpr {
     where
         P: FnMut(Self, &mut CaseGuard<Self>) -> bool,
     {
-        let case = self.downcast_ref::<CaseExpr>()?;
+        let case = self.downcast_ref::<CaseExpr>().or_else(|| {
+            self.downcast_ref::<ShortCircuitCaseExpr>()
+                .map(|c| c.inner().as_ref())
+        })?;
         Some(
             guard.eval_case(
                 case.expr().map(Arc::as_ref),

@@ -180,3 +180,34 @@ Feature: Short-circuit evaluation in window functions and filtered aggregates
         | 2  | true   | true   | true |
         | 3  | true   | true   | true |
         | 4  | false  | true   | NULL |
+
+  Rule: CASE WHEN and IF with short-circuit predicates preserve schema nullability
+
+    Scenario Outline: CASE WHEN and IF with guarded fallible and volatile predicates under ANSI <ansi>
+      Given config spark.sql.ansi.enabled = <ansi>
+      When query
+        """
+        SELECT
+          id,
+          CASE WHEN ok AND CAST(s AS INT) > 0 THEN CAST(s AS INT) ELSE -1 END AS r_cast,
+          IF(ok AND y IS NOT NULL AND 1 / x > 0, y, -1) AS r_if,
+          CASE WHEN ok AND y IS NOT NULL AND rand() >= 0.0 THEN y ELSE -1 END AS r_rand
+        FROM VALUES
+          (1, true, '10', 2, 10),
+          (2, false, 'bad', 0, CAST(NULL AS INT)),
+          (3, true, '0', 2, 20),
+          (4, false, '20', 0, 30)
+        AS t(id, ok, s, x, y)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | r_cast | r_if | r_rand |
+        | 1  | 10     | 10   | 10     |
+        | 2  | -1     | -1   | -1     |
+        | 3  | -1     | 20   | 20     |
+        | 4  | -1     | -1   | -1     |
+
+      Examples:
+        | ansi  |
+        | true  |
+        | false |

@@ -440,8 +440,10 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
         if let Some(column) = parquet_struct_access(expr, &mut path) {
             return self.project_parquet_path(column, &path, expr, requested);
         }
-        if let Some(case) = expr.downcast_ref::<expressions::CaseExpr>()
-            && case.expr().is_none()
+        if let Some(case) = expr.downcast_ref::<expressions::CaseExpr>().or_else(|| {
+            expr.downcast_ref::<crate::short_circuit::ShortCircuitCaseExpr>()
+                .map(|c| c.inner().as_ref())
+        }) && case.expr().is_none()
             && let [(condition, error)] = case.when_then_expr()
             && let Some(element) = case
                 .else_expr()

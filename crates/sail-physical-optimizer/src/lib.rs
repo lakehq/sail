@@ -53,6 +53,7 @@ mod mixed_numeric;
 mod offset;
 mod partition_sensitive;
 mod projection_pushdown;
+mod projection_pushdown_rule;
 mod scan_partitions;
 mod select_semi_join_build_side;
 mod short_circuit;

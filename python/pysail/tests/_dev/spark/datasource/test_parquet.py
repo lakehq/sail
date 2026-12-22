@@ -2429,3 +2429,129 @@ def test_parquet_short_circuit_projection_exprs(spark, tmp_path):
     finally:
         spark.conf.set("spark.sql.ansi.enabled", old_ansi)
         spark.catalog.dropTempView("pq_short_circuit_proj")
+
+
+@pytest.mark.parametrize("ansi", ["true", "false"])
+def test_parquet_short_circuit_case_stacked_projection_and_nlj(spark, tmp_path, ansi):
+    """Short-circuit predicates in CASE/IF, stacked subquery projections, and nested-loop
+    join filters over Parquet preserve non-nullability and guard fallible RHS expressions."""
+    pq_path = tmp_path / f"sc_cases_{ansi}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1, 2, 3, 4], type=pa.int32()),
+                "ok": pa.array([True, False, True, False], type=pa.bool_()),
+                "s": pa.array(["10", "bad", "0", "bad"], type=pa.string()),
+                "x": pa.array([2, 0, 2, 0], type=pa.int32()),
+                "y": pa.array([10, None, 20, 30], type=pa.int32()),
+                "big_s": pa.array([100, 9223372036854775807, 200, 9223372036854775807], type=pa.int64()),
+            },
+            schema=pa.schema(
+                [
+                    pa.field("id", pa.int32(), nullable=False),
+                    pa.field("ok", pa.bool_(), nullable=False),
+                    pa.field("s", pa.string(), nullable=False),
+                    pa.field("x", pa.int32(), nullable=False),
+                    pa.field("y", pa.int32(), nullable=True),
+                    pa.field("big_s", pa.int64(), nullable=False),
+                ]
+            ),
+        ),
+        pq_path,
+    )
+    left_path = tmp_path / f"sc_nlj_l_{ansi}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1, 2], type=pa.int32()),
+                "all_false": pa.array([False, False], type=pa.bool_()),
+            }
+        ),
+        left_path,
+    )
+
+    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    old_tz = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.ansi.enabled", ansi)
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    spark.read.parquet(str(pq_path)).createOrReplaceTempView("pq_sc_full")
+    spark.read.parquet(str(left_path)).createOrReplaceTempView("pq_sc_left")
+    try:
+        # CASE WHEN / IF with nullable THEN proven non-null by short-circuit WHEN + non-null ELSE.
+        case_df = spark.sql(
+            "SELECT id, "
+            "CASE WHEN ok AND CAST(s AS INT) > 0 THEN CAST(s AS INT) ELSE -1 END AS r_cast, "
+            "IF(ok AND y IS NOT NULL AND 1 / x > 0, y, -1) AS r_if "
+            "FROM pq_sc_full ORDER BY id"
+        )
+        assert [tuple(r) for r in case_df.collect()] == [
+            (1, 10, 10),
+            (2, -1, -1),
+            (3, -1, 20),
+            (4, -1, -1),
+        ]
+        if not is_jvm_spark():
+            assert case_df.schema["r_cast"].nullable is False
+            assert case_df.schema["r_if"].nullable is False
+
+        # Stacked ProjectionExec merging across a filter into DataSourceExec.
+        stacked_ts = spark.sql(
+            "SELECT id, ok AND (ts > TIMESTAMP '1970-01-01 00:00:00') AS res "
+            "FROM (SELECT id, ok, timestamp_seconds(big_s) AS ts FROM pq_sc_full) sub "
+            "WHERE id >= 1 ORDER BY id"
+        )
+        assert [tuple(r) for r in stacked_ts.collect()] == [
+            (1, True),
+            (2, False),
+            (3, True),
+            (4, False),
+        ]
+        stacked_cast = spark.sql(
+            "SELECT id, ok AND (c > 0) AS res "
+            "FROM (SELECT id, ok, CAST(s AS INT) AS c FROM pq_sc_full) sub "
+            "WHERE id >= 1 ORDER BY id"
+        )
+        assert [tuple(r) for r in stacked_cast.collect()] == [
+            (1, True),
+            (2, False),
+            (3, False),
+            (4, False),
+        ]
+
+        # NestedLoopJoinExec guarded fallible predicates must not be hoisted onto Parquet scans.
+        nlj_or = spark.sql(
+            "SELECT l.id AS lid, r.id AS rid "
+            "FROM VALUES (1), (2) AS l(id) "
+            "JOIN pq_sc_full r ON l.id = 999 OR (r.ok AND CAST(r.s AS INT) > 0) "
+            "WHERE l.id = 1 ORDER BY rid"
+        )
+        assert [(r.lid, r.rid) for r in nlj_or.collect()] == [(1, 1)]
+
+        nlj_case = spark.sql(
+            "SELECT l.id AS lid, r.id AS rid "
+            "FROM pq_sc_left l JOIN pq_sc_full r "
+            "ON CASE WHEN l.all_false THEN CAST(r.s AS INT) > 0 ELSE false END"
+        )
+        assert nlj_case.collect() == []
+
+        neg_l = (
+            "-(CASE WHEN l.id = 1 THEN INTERVAL '-1' SECOND "
+            "WHEN l.id = 3 THEN INTERVAL '1' SECOND "
+            "ELSE INTERVAL '-106751991 04:00:54.775808' DAY TO SECOND END) > INTERVAL '0' SECOND"
+        )
+        neg_r = (
+            "-(CASE WHEN r.id = 1 THEN INTERVAL '-1' SECOND "
+            "WHEN r.id = 3 THEN INTERVAL '1' SECOND "
+            "ELSE INTERVAL '-106751991 04:00:54.775808' DAY TO SECOND END) > INTERVAL '0' SECOND"
+        )
+        nlj_neg = spark.sql(
+            f"SELECT l.id AS lid, r.id AS rid FROM pq_sc_full l JOIN pq_sc_full r "  # noqa: S608
+            f"ON (l.ok AND ({neg_l})) < (r.ok AND ({neg_r})) "
+            "ORDER BY lid, rid"
+        )
+        assert [(r.lid, r.rid) for r in nlj_neg.collect()] == [(2, 1), (3, 1), (4, 1)]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
+        spark.conf.set("spark.sql.session.timeZone", old_tz)
+        spark.catalog.dropTempView("pq_sc_full")
+        spark.catalog.dropTempView("pq_sc_left")

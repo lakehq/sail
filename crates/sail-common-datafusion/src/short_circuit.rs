@@ -19,10 +19,14 @@ use arrow::compute::{filter, filter_record_batch};
 use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{Result, ScalarValue, internal_err};
+use datafusion_expr::interval_arithmetic::Interval;
+use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{ColumnarValue, Operator};
+use datafusion_expr_common::placement::ExpressionPlacement;
 use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::BinaryExpr;
+use datafusion_physical_expr::expressions::{BinaryExpr, CaseExpr};
 
 /// Physical boolean `AND`/`OR` expression that unconditionally short-circuits decided rows
 /// before evaluating `right`.
@@ -417,5 +421,254 @@ impl PhysicalExpr for ShortCircuitBinaryExpr {
             right,
             self.null_as_false,
         )?))
+    }
+
+    fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {
+        let [left, right] = children else {
+            return internal_err!(
+                "ShortCircuitBinaryExpr evaluate_bounds expects 2 children, got {}",
+                children.len()
+            );
+        };
+        if !self.null_as_false {
+            return BinaryExpr::new(Arc::clone(&self.left), self.op, Arc::clone(&self.right))
+                .evaluate_bounds(children);
+        }
+        // With `null_as_false` (always `AND`), a `NULL` left-hand side produces non-null
+        // `false`, so non-null bounds can only be proved `FALSE` when an operand is `FALSE`.
+        if *left == &Interval::FALSE || *right == &Interval::FALSE {
+            Ok(Interval::FALSE)
+        } else {
+            Ok(Interval::TRUE_OR_FALSE)
+        }
+    }
+
+    fn propagate_constraints(
+        &self,
+        interval: &Interval,
+        children: &[&Interval],
+    ) -> Result<Option<Vec<Interval>>> {
+        let [left, right] = children else {
+            return internal_err!(
+                "ShortCircuitBinaryExpr propagate_constraints expects 2 children, got {}",
+                children.len()
+            );
+        };
+        if !self.null_as_false {
+            return BinaryExpr::new(Arc::clone(&self.left), self.op, Arc::clone(&self.right))
+                .propagate_constraints(interval, children);
+        }
+        if interval.eq(&Interval::TRUE) {
+            Ok((*left != &Interval::FALSE && *right != &Interval::FALSE)
+                .then(|| vec![Interval::TRUE, Interval::TRUE]))
+        } else {
+            Ok(Some(vec![]))
+        }
+    }
+
+    fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
+        let [left, right] = children else {
+            return internal_err!(
+                "ShortCircuitBinaryExpr get_properties expects 2 children, got {}",
+                children.len()
+            );
+        };
+        if !self.null_as_false {
+            return BinaryExpr::new(Arc::clone(&self.left), self.op, Arc::clone(&self.right))
+                .get_properties(children);
+        }
+        Ok(ExprProperties {
+            sort_properties: SortProperties::Unordered,
+            range: self.evaluate_bounds(&[&left.range, &right.range])?,
+            preserves_lex_ordering: false,
+            strictly_order_preserving: false,
+        })
+    }
+}
+
+/// Wrapper around DataFusion's [`CaseExpr`] whose `WHEN` predicates contain
+/// [`ShortCircuitBinaryExpr`].
+///
+/// Upstream DataFusion's `CaseExpr::nullable` inspects `WHEN` conditions by downcasting
+/// `BinaryExpr(And | Or)` directly, missing [`ShortCircuitBinaryExpr`] and widening
+/// non-nullable `CASE` fields to nullable. Wrapping those `CaseExpr` nodes preserves
+/// exact nullability across schema checks, scan projections, and distributed workers.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct ShortCircuitCaseExpr {
+    inner: Arc<CaseExpr>,
+}
+
+impl ShortCircuitCaseExpr {
+    pub fn try_new(
+        expr: Option<Arc<dyn PhysicalExpr>>,
+        when_then_expr: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)>,
+        else_expr: Option<Arc<dyn PhysicalExpr>>,
+    ) -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(CaseExpr::try_new(expr, when_then_expr, else_expr)?),
+        })
+    }
+
+    pub fn try_new_from_children(
+        has_expr: bool,
+        has_else: bool,
+        mut children: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Result<Self> {
+        let else_expr = if has_else {
+            Some(children.pop().ok_or_else(|| {
+                datafusion_common::internal_datafusion_err!(
+                    "ShortCircuitCaseExpr missing else expression"
+                )
+            })?)
+        } else {
+            None
+        };
+        let mut iter = children.into_iter();
+        let expr = if has_expr {
+            Some(iter.next().ok_or_else(|| {
+                datafusion_common::internal_datafusion_err!(
+                    "ShortCircuitCaseExpr missing base expression"
+                )
+            })?)
+        } else {
+            None
+        };
+        let mut when_then = Vec::new();
+        while let Some(when) = iter.next() {
+            let Some(then) = iter.next() else {
+                return internal_err!("ShortCircuitCaseExpr has odd number of when/then children");
+            };
+            when_then.push((when, then));
+        }
+        Self::try_new(expr, when_then, else_expr)
+    }
+
+    pub fn inner(&self) -> &Arc<CaseExpr> {
+        &self.inner
+    }
+}
+
+impl Display for ShortCircuitCaseExpr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self.inner.as_ref(), f)
+    }
+}
+
+fn restore_binary_for_nullability(expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+    expr.transform_up(|node| {
+        if let Some(sc) = node.downcast_ref::<ShortCircuitBinaryExpr>() {
+            return Ok(Transformed::yes(Arc::new(BinaryExpr::new(
+                Arc::clone(sc.left()),
+                sc.op(),
+                Arc::clone(sc.right()),
+            )) as Arc<dyn PhysicalExpr>));
+        }
+        if let Some(sc_case) = node.downcast_ref::<ShortCircuitCaseExpr>() {
+            return Ok(Transformed::yes(
+                Arc::clone(sc_case.inner()) as Arc<dyn PhysicalExpr>
+            ));
+        }
+        Ok(Transformed::no(node))
+    })
+    .data()
+}
+
+impl PhysicalExpr for ShortCircuitCaseExpr {
+    fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
+        self.inner.data_type(input_schema)
+    }
+
+    fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+        let expr = self
+            .inner
+            .expr()
+            .cloned()
+            .map(restore_binary_for_nullability)
+            .transpose()?;
+        let when_then = self
+            .inner
+            .when_then_expr()
+            .iter()
+            .map(|(w, t)| {
+                Ok((
+                    restore_binary_for_nullability(Arc::clone(w))?,
+                    restore_binary_for_nullability(Arc::clone(t))?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let else_expr = self
+            .inner
+            .else_expr()
+            .cloned()
+            .map(restore_binary_for_nullability)
+            .transpose()?;
+        CaseExpr::try_new(expr, when_then, else_expr)?.nullable(input_schema)
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        self.inner.evaluate(batch)
+    }
+
+    fn evaluate_selection(
+        &self,
+        batch: &RecordBatch,
+        selection: &BooleanArray,
+    ) -> Result<ColumnarValue> {
+        self.inner.evaluate_selection(batch, selection)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        self.inner.children()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        Ok(Arc::new(Self::try_new_from_children(
+            self.inner.expr().is_some(),
+            self.inner.else_expr().is_some(),
+            children,
+        )?))
+    }
+
+    fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {
+        self.inner.evaluate_bounds(children)
+    }
+
+    fn propagate_constraints(
+        &self,
+        interval: &Interval,
+        children: &[&Interval],
+    ) -> Result<Option<Vec<Interval>>> {
+        self.inner.propagate_constraints(interval, children)
+    }
+
+    fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
+        self.inner.get_properties(children)
+    }
+
+    fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt_sql(f)
+    }
+
+    fn snapshot(&self) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        self.inner.snapshot()
+    }
+
+    fn snapshot_generation(&self) -> u64 {
+        self.inner.snapshot_generation()
+    }
+
+    fn is_volatile_node(&self) -> bool {
+        self.inner.is_volatile_node()
+    }
+
+    fn placement(&self) -> ExpressionPlacement {
+        self.inner.placement()
+    }
+
+    fn expression_id(&self) -> Option<u64> {
+        self.inner.expression_id()
     }
 }

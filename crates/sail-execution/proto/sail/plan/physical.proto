@@ -170,12 +170,18 @@ message ExtendedPhysicalExprNode {
     ZOrderKeyExprNode zorder_key = 10;
     IcebergZOrderExprNode iceberg_zorder = 11;
     ShortCircuitBinaryExprNode short_circuit_binary = 12;
+    ShortCircuitCaseExprNode short_circuit_case = 13;
   }
 }
 
 message ShortCircuitBinaryExprNode {
   bool is_or = 1;
   bool null_as_false = 2;
+}
+
+message ShortCircuitCaseExprNode {
+  bool has_expr = 1;
+  bool has_else = 2;
 }
 
 message ScalarUdfMetadataExprNode {

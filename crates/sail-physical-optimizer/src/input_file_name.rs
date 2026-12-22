@@ -505,9 +505,10 @@ impl PhysicalOptimizerRule for PushDownStreamedJoinInputFileMetadata {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_down(push_streamed_join_metadata)
+        let ansi_mode = config.execution.enable_ansi_mode;
+        plan.transform_down(|node| push_streamed_join_metadata(node, ansi_mode))
             .map(|result| result.data)
     }
 
@@ -522,6 +523,7 @@ impl PhysicalOptimizerRule for PushDownStreamedJoinInputFileMetadata {
 
 fn push_streamed_join_metadata(
     plan: Arc<dyn ExecutionPlan>,
+    ansi_mode: bool,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
         return Ok(Transformed::no(plan));
@@ -556,7 +558,7 @@ fn push_streamed_join_metadata(
             join.left().schema().fields().len() + join.right().schema().fields().len(),
         )
     } else {
-        return push_late_metadata_through_file_context(plan);
+        return push_late_metadata_through_file_context(plan, ansi_mode);
     };
 
     let right_schema = right.schema();
@@ -638,6 +640,7 @@ fn push_streamed_join_metadata(
 
 fn push_late_metadata_through_file_context(
     plan: Arc<dyn ExecutionPlan>,
+    ansi_mode: bool,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
         return Ok(Transformed::no(plan));
@@ -687,7 +690,11 @@ fn push_late_metadata_through_file_context(
         if extracted.transformed {
             return Ok(extracted);
         }
-        if let Some(source) = input.try_swapping_with_projection(projection)? {
+        if let Some(source) = crate::short_circuit::try_push_projection_into_source(
+            input.as_ref(),
+            projection,
+            ansi_mode,
+        )? {
             return Ok(Transformed::yes(source));
         }
     }

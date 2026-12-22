@@ -128,7 +128,7 @@ use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
 };
 use sail_common_datafusion::session::time_zone::{query_start, session_time_zone};
-use sail_common_datafusion::short_circuit::ShortCircuitBinaryExpr;
+use sail_common_datafusion::short_circuit::{ShortCircuitBinaryExpr, ShortCircuitCaseExpr};
 use sail_common_datafusion::udf::StreamUDF;
 use sail_data_source::formats::arrow::{ArrowSink, ArrowSource};
 use sail_data_source::formats::avro::{AvroSink, AvroSource};
@@ -6805,6 +6805,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     node.null_as_false,
                 )?))
             }
+            ExprKind::ShortCircuitCase(node) => {
+                Ok(Arc::new(ShortCircuitCaseExpr::try_new_from_children(
+                    node.has_expr,
+                    node.has_else,
+                    inputs.to_vec(),
+                )?))
+            }
             other => plan_err!("Unsupported physical expr node: {other:?}"),
         }
     }
@@ -6887,6 +6894,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             ExprKind::ShortCircuitBinary(r#gen::ShortCircuitBinaryExprNode {
                 is_or: matches!(sc.op(), Operator::Or),
                 null_as_false: sc.null_as_false(),
+            })
+        } else if let Some(sc_case) = node.downcast_ref::<ShortCircuitCaseExpr>() {
+            ExprKind::ShortCircuitCase(r#gen::ShortCircuitCaseExprNode {
+                has_expr: sc_case.inner().expr().is_some(),
+                has_else: sc_case.inner().else_expr().is_some(),
             })
         } else {
             return plan_err!("unsupported physical expr extension: {node}");

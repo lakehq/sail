@@ -9,7 +9,6 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::LambdaVariable;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown;
 use datafusion::physical_plan::joins::NestedLoopJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -19,6 +18,9 @@ use datafusion::physical_plan::{
 };
 use sail_common_datafusion::input_file::projection_references_input_file_metadata;
 
+use crate::projection_pushdown_rule::ProjectionPushdown;
+use crate::short_circuit::{is_projection_pushdown_source, try_push_projection_into_source};
+
 /// Runs projection pushdown without crossing lambda schemas or file-context boundaries.
 #[derive(Debug, Default)]
 pub struct ContextSafeProjectionPushdown {
@@ -27,7 +29,9 @@ pub struct ContextSafeProjectionPushdown {
 
 impl ContextSafeProjectionPushdown {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            datafusion_projection_pushdown: ProjectionPushdown::new(),
+        }
     }
 }
 
@@ -37,12 +41,9 @@ impl PhysicalOptimizerRule for ContextSafeProjectionPushdown {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // Lower fallible/volatile boolean `AND`/`OR` expressions inside `ProjectionExec`
-        // before `ProjectionPushdown` absorbs them into `DataSourceExec` (`FileSource`
-        // projections), so scan-level projections preserve strict short-circuit semantics.
-        let plan = crate::short_circuit::rewrite_projection_short_circuit_predicates(plan, config)?;
+        let ansi_mode = config.execution.enable_ansi_mode;
         let plan = plan
-            .transform_up(install_optimizer_boundary)
+            .transform_up(|node| install_optimizer_boundary(node, ansi_mode))
             .map(|result| result.data)?;
         let plan = self.datafusion_projection_pushdown.optimize(plan, config)?;
         plan.transform_up(remove_optimizer_boundary)
@@ -60,7 +61,14 @@ impl PhysicalOptimizerRule for ContextSafeProjectionPushdown {
 
 fn install_optimizer_boundary(
     plan: Arc<dyn ExecutionPlan>,
+    ansi_mode: bool,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    if is_projection_pushdown_source(plan.as_ref()) {
+        return Ok(Transformed::yes(Arc::new(ProjectionBoundaryExec::new(
+            plan,
+            ProjectionBoundary::Source { ansi_mode },
+        ))));
+    }
     // A projection can reach this sort through other projections or filters during
     // pushdown, so guard the sort itself rather than only its original parent.
     if plan.is::<SortExec>() {
@@ -199,6 +207,7 @@ impl ExecutionPlan for LambdaJoinFilterBoundaryExec {
 enum ProjectionBoundary {
     Lambda,
     InputFileMetadata,
+    Source { ansi_mode: bool },
 }
 
 /// A transient boundary protecting positional lambda variables or source metadata.
@@ -292,15 +301,26 @@ impl ExecutionPlan for ProjectionBoundaryExec {
         &self,
         projection: &ProjectionExec,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        if matches!(self.boundary, ProjectionBoundary::Lambda)
-            || projection_references_input_file_metadata(projection.projection_expr())
-        {
-            return Ok(None);
+        match self.boundary {
+            ProjectionBoundary::Lambda => Ok(None),
+            ProjectionBoundary::InputFileMetadata => {
+                if projection_references_input_file_metadata(projection.projection_expr()) {
+                    return Ok(None);
+                }
+                Ok(self
+                    .input
+                    .try_swapping_with_projection(projection)?
+                    .map(|input| {
+                        Arc::new(Self::new(input, self.boundary)) as Arc<dyn ExecutionPlan>
+                    }))
+            }
+            ProjectionBoundary::Source { ansi_mode } => Ok(try_push_projection_into_source(
+                self.input.as_ref(),
+                projection,
+                ansi_mode,
+            )?
+            .map(|input| Arc::new(Self::new(input, self.boundary)) as Arc<dyn ExecutionPlan>)),
         }
-        Ok(self
-            .input
-            .try_swapping_with_projection(projection)?
-            .map(|input| Arc::new(Self::new(input, self.boundary)) as Arc<dyn ExecutionPlan>))
     }
 }
 
