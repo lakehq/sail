@@ -344,6 +344,42 @@ def test_generate_manifest_cleanup_only_removes_manifests_and_checksums(spark, t
     assert spark.read.text(str(root)).collect() == [Row(value=expected[0], p="current")]
 
 
+@pytest.mark.parametrize(("column", "residue"), [(".p", "manifest._COPYING_"), ("p", "interrupted/.file")])
+def test_generate_manifest_checks_stale_hive_leaves_even_after_delete_all(spark, tmp_path, column, residue):
+    path = tmp_path / "table"
+    target = f"delta.`{path}`"
+    spark.sql(f"CREATE TABLE {target} (id INT, `{column}` STRING) USING delta PARTITIONED BY (`{column}`)").collect()
+    spark.sql(f"INSERT INTO {target} VALUES (1, 'old')").collect()  # noqa: S608
+    generate = f"GENERATE symlink_format_manifest FOR TABLE {target}"
+    spark.sql(generate).collect()
+    root = path / _MANIFEST_DIR
+    old = root / f"{column}=old"
+    original = (old / "manifest").read_bytes()
+    spark.sql(f"DELETE FROM {target}").collect()  # noqa: S608
+
+    conflict = old / residue
+    conflict.parent.mkdir(exist_ok=True)
+    conflict.write_bytes(original)
+    unrelated = root / ".other=old" / "manifest._COPYING_"
+    unrelated.parent.mkdir()
+    unrelated.write_bytes(b"keep")
+    before = _tree(path)
+    with pytest.raises(Exception, match="unexpected file"):
+        spark.sql(generate).collect()
+    assert _tree(path) == before
+
+    conflict.unlink()
+    if conflict.parent != old:
+        # Hive opens the directory itself even when it contains no files.
+        with pytest.raises(Exception, match="unexpected directory"):
+            spark.sql(generate).collect()
+        assert (old / "manifest").read_bytes() == original
+        conflict.parent.rmdir()
+    spark.sql(generate).collect()
+    assert not old.exists()
+    assert unrelated.read_bytes() == b"keep"
+
+
 def test_generate_manifest_rejects_visible_directories_in_manifest_leaf(spark, tmp_path):
     path = tmp_path / "table"
     target = f"delta.`{path}`"

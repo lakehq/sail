@@ -69,8 +69,13 @@ pub(super) async fn execute(
     } else {
         None
     };
-    let (stale, mut empty_dirs) =
-        list_stale_manifests(&store, &desired, local_dir.as_deref()).await?;
+    let (stale, mut empty_dirs) = list_stale_manifests(
+        &store,
+        &desired,
+        snapshot.metadata().partition_columns(),
+        local_dir.as_deref(),
+    )
+    .await?;
     // Hadoop validates any existing checksum on read. Invalidate it before replacing
     // a manifest so a later write failure cannot leave a mismatched pair.
     let (checksums, stale) = stale.into_iter().partition(|path| {
@@ -332,26 +337,33 @@ fn is_manifest_dir(path: &Path) -> bool {
 // Hive SymlinkTextInputFormat opens every non-hidden child of a manifest
 // directory, including ._COPYING_ suffixes and directories left behind by
 // obsolete partitions. A hidden file inside such a directory keeps it alive.
-fn visible_to_hive(path: &Path, desired: &BTreeMap<Path, Vec<String>>) -> bool {
-    let mut child = path.clone();
-    while let Some(parent) = child.parent() {
-        if child
-            .filename()
-            .is_some_and(|name| !name.starts_with(['.', '_']))
-            && desired.contains_key(&parent.clone().join(MANIFEST_FILE_NAME))
-        {
-            return true;
-        }
-        child = parent;
-    }
-    false
+fn visible_to_hive(path: &Path, partition_prefixes: &[String]) -> bool {
+    // A registered Hive partition may still point at a leaf after all of its
+    // rows were removed, including when the partition column starts with '.'.
+    let mut parts = path.parts();
+    parts
+        .next()
+        .is_some_and(|root| root.as_ref() == MANIFEST_LOCATION)
+        && partition_prefixes.iter().all(|prefix| {
+            parts
+                .next()
+                .is_some_and(|part| part.as_ref().starts_with(prefix))
+        })
+        && parts
+            .next()
+            .is_some_and(|child| !child.as_ref().starts_with(['.', '_']))
 }
 
 async fn list_stale_manifests(
     store: &Arc<dyn ObjectStore>,
     desired: &BTreeMap<Path, Vec<String>>,
+    partition_columns: &[String],
     local_dir: Option<&std::path::Path>,
 ) -> Result<(Vec<Path>, Vec<Path>)> {
+    let partition_prefixes: Vec<_> = partition_columns
+        .iter()
+        .map(|column| format!("{}=", escape_path_name(column)))
+        .collect();
     let mut empty_dirs = Vec::new();
     let manifest_root = Path::from(MANIFEST_LOCATION);
     let mut stale = Vec::new();
@@ -361,10 +373,9 @@ async fn list_stale_manifests(
         }
         if is_manifest_file(&path) {
             stale.push(path);
-        } else if visible_to_hive(&path, desired)
+        } else if visible_to_hive(&path, &partition_prefixes)
             || path.prefix_match(&manifest_root).is_some_and(|mut parts| {
-                // Previously registered Hive partitions can still point at a stale
-                // leaf. Only ignore names that both Spark and Hive hide.
+                // Also guard recursive readers outside the current partition layout.
                 parts.all(|part| {
                     let name = part.as_ref();
                     !is_hidden_path_name(name) || !name.starts_with(['.', '_'])
@@ -420,7 +431,7 @@ async fn list_stale_manifests(
                 if is_manifest_dir(&dir) {
                     // A failed cleanup can leave a partition with no file to list on retry.
                     empty_dirs.push(dir);
-                } else if visible_to_hive(&dir, desired) {
+                } else if visible_to_hive(&dir, &partition_prefixes) {
                     return plan_err!("Cannot generate manifests with unexpected directory: {dir}");
                 }
             }
