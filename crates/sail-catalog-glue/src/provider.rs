@@ -1742,7 +1742,7 @@ impl CatalogProvider for GlueCatalogProvider {
                                 && normalized_requested_raw != normalized_existing_raw
                         }) {
                             return Err(CatalogError::NotSupported(
-                                "relocating a Delta table during replacement".into(),
+                                "relocating an existing table during replacement".into(),
                             ));
                         }
                         let expected_version = glue_table.version_id().map(ToString::to_string);

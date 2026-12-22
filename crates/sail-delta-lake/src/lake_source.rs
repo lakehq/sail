@@ -1259,6 +1259,48 @@ pub(crate) async fn plan_delta_write(
         .transaction_version(app_id)?
         .is_some_and(|recorded| recorded >= version)
     {
+        // An idempotent retry skips rewriting `_delta_log`, but still registers a missing
+        // catalog table against the existing Delta snapshot at execution time.
+        if let Some(mut replacement) = table_replacement
+            && !replacement.existing
+        {
+            ensure_not_catalog_managed_delta(
+                snapshot,
+                "CREATE OR REPLACE TABLE without the catalog",
+            )?;
+            populate_replacement_from_delta_metadata(&mut replacement, snapshot.metadata())?;
+            replacement.cluster_by = if crate::clustering::is_liquid_clustered(snapshot) {
+                Some(crate::clustering::extract_logical_clustering_columns(
+                    snapshot,
+                )?)
+            } else {
+                None
+            };
+            let partition_columns = replacement
+                .partition_by
+                .iter()
+                .map(|field| field.column.clone())
+                .collect();
+            let empty_input: Arc<dyn ExecutionPlan> =
+                Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+                    crate::physical_plan::delta_action_schema()?,
+                ));
+            return Ok(Arc::new(
+                crate::physical_plan::DeltaCommitExec::new(
+                    empty_input,
+                    table_url,
+                    partition_columns,
+                    true,
+                    Arc::new(snapshot.schema().clone()),
+                    mode,
+                    None,
+                    crate::physical_plan::DeltaCommitContext::default(),
+                    lakehouse_table,
+                )
+                .with_output(output)
+                .with_table_replacement(Some(replacement)),
+            ));
+        }
         return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
             output.schema(),
         )));
@@ -2477,14 +2519,18 @@ pub(crate) fn populate_replacement_from_delta_metadata(
     replacement.partition_by =
         sail_common_datafusion::catalog::identity_partition_fields(metadata.partition_columns());
     replacement.comment = metadata.description().map(str::to_owned);
-    let mut properties: Vec<(String, String)> = metadata
-        .configuration()
+    let mut properties: BTreeMap<String, String> = replacement
+        .property_updates
         .iter()
-        .filter(|(k, _)| !k.eq_ignore_ascii_case("comment"))
+        .filter(|(k, _)| k.starts_with("option."))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    properties.sort();
-    replacement.properties = properties;
+    for (k, v) in metadata.configuration() {
+        if !k.eq_ignore_ascii_case("comment") {
+            properties.insert(k.clone(), v.clone());
+        }
+    }
+    replacement.properties = properties.into_iter().collect();
     Ok(())
 }
 
@@ -5573,5 +5619,61 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn populate_replacement_from_delta_metadata_preserves_catalog_option_properties() -> Result<()>
+    {
+        let schema = StructType::try_new([StructField::nullable("id", DeltaDataType::LONG)])
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let metadata = Metadata::try_new(
+            None,
+            Some("desc".to_string()),
+            schema,
+            vec![],
+            0,
+            HashMap::from([
+                ("custom.keep".to_string(), "yes".to_string()),
+                ("comment".to_string(), "ignored_in_props".to_string()),
+            ]),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let mut replacement = sail_common_datafusion::catalog::TableReplacement {
+            migration_backup: None,
+            catalog_table: vec!["memory".into(), "default".into(), "t".into()],
+            authority: sail_common_datafusion::catalog::ReplacementAuthority::Path {
+                catalog_generation: 1,
+                database_generation: 1,
+                table_generation: 0,
+            },
+            require_existing: false,
+            existing: false,
+            columns: vec![],
+            comment: None,
+            location: "file:///tmp/t".into(),
+            format: "delta".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            cluster_by: None,
+            properties: vec![("stale.prop".into(), "old".into())],
+            property_updates: vec![
+                ("option.label".into(), "10".into()),
+                ("option.empty_tag".into(), "".into()),
+                ("custom.dropped".into(), "no".into()),
+            ],
+            is_external: true,
+        };
+
+        populate_replacement_from_delta_metadata(&mut replacement, &metadata)?;
+        assert_eq!(replacement.comment.as_deref(), Some("desc"));
+        assert_eq!(
+            replacement.properties,
+            vec![
+                ("custom.keep".into(), "yes".into()),
+                ("option.empty_tag".into(), "".into()),
+                ("option.label".into(), "10".into()),
+            ]
+        );
+        Ok(())
     }
 }

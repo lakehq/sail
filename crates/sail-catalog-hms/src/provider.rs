@@ -1318,7 +1318,7 @@ impl CatalogProvider for HmsCatalogProvider {
                                 != normalize_location_for_comparison(&existing_location)
                         }) {
                             return Err(CatalogError::NotSupported(
-                                "relocating a Delta table during replacement".into(),
+                                "relocating an existing table during replacement".into(),
                             ));
                         }
                         let status = table_to_status(&self.name, database, &hms_table)?;

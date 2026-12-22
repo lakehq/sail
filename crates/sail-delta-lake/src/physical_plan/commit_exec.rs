@@ -698,6 +698,23 @@ impl ExecutionPlan for DeltaCommitExec {
             }
 
             if !has_data && commit_context.transaction.is_none() {
+                if let Some(replacement) = table_replacement
+                    && !replacement.existing
+                {
+                    let manager = context.extension::<CatalogManager>()?;
+                    manager
+                        .publish_table_replacement(replacement, Box::pin(async { Ok(()) }))
+                        .await
+                        .map_err(|err| {
+                            let is_unknown = matches!(&err, CatalogError::CommitStateUnknown(_));
+                            let df_err = DataFusionError::External(Box::new(err));
+                            if is_unknown {
+                                NonRetryableError::wrap(df_err)
+                            } else {
+                                df_err
+                            }
+                        })?;
+                }
                 return output.empty_batch();
             }
             // A missing count from any removal partition must not become a partial total.

@@ -79,12 +79,12 @@ impl MemoryCatalogProvider {
                 } if format.eq_ignore_ascii_case(&options.format) => {
                     let Some(old_location) = old_location.as_deref() else {
                         return Err(CatalogError::NotSupported(
-                            "relocating a lakehouse table during replacement".into(),
+                            "relocating an existing table during replacement".into(),
                         ));
                     };
                     if !same_replacement_location(old_location, &location) {
                         return Err(CatalogError::NotSupported(
-                            "relocating a lakehouse table during replacement".into(),
+                            "relocating an existing table during replacement".into(),
                         ));
                     }
                     location = old_location.to_string();
