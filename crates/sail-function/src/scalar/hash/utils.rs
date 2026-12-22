@@ -4,10 +4,11 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::*;
-use datafusion::arrow::compute::take;
+use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{
-    ArrowDictionaryKeyType, ArrowNativeType, ArrowNativeTypeOp, DataType, Int8Type, Int16Type,
-    Int32Type, Int64Type, TimeUnit, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowDictionaryKeyType, ArrowNativeType, ArrowNativeTypeOp, DECIMAL64_MAX_PRECISION, DataType,
+    Int8Type, Int16Type, Int32Type, Int64Type, IntervalUnit, TimeUnit, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
 use datafusion::error::{DataFusionError, Result};
 
@@ -165,22 +166,75 @@ macro_rules! hash_array_primitive_float {
     };
 }
 
+/// Spark hashes the unscaled value of a decimal as a long if the precision fits in one,
+/// and as the big-endian bytes of `BigInteger.toByteArray` otherwise.
 macro_rules! hash_array_decimal {
-    ($array_type:ident, $column: ident, $hashes: ident, $hash_method: ident) => {
+    ($array_type:ident, $column: ident, $precision: expr, $hashes: ident, $hash_method: ident) => {
         let array = $column.as_any().downcast_ref::<$array_type>().unwrap();
+        let is_long = $precision <= DECIMAL64_MAX_PRECISION;
 
-        if array.null_count() == 0 {
-            for (i, hash) in $hashes.iter_mut().enumerate() {
-                *hash = $hash_method(array.value(i).to_le_bytes(), *hash);
-            }
-        } else {
-            for (i, hash) in $hashes.iter_mut().enumerate() {
-                if !array.is_null(i) {
-                    *hash = $hash_method(array.value(i).to_le_bytes(), *hash);
-                }
+        for (i, hash) in $hashes.iter_mut().enumerate() {
+            if !array.is_null(i) {
+                let value = array.value(i);
+                *hash = if is_long {
+                    $hash_method((value as i64).to_le_bytes(), *hash)
+                } else {
+                    $hash_method(minimal_be_bytes(&value.to_be_bytes()), *hash)
+                };
             }
         }
     };
+}
+
+/// Drop the leading bytes that only repeat the sign of a big-endian two's complement integer.
+fn minimal_be_bytes(bytes: &[u8]) -> &[u8] {
+    let redundant = bytes
+        .windows(2)
+        .take_while(|x| matches!((x[0], x[1] >> 7), (0x00, 0) | (0xff, 1)))
+        .count();
+    &bytes[redundant..]
+}
+
+fn hash_nested_values(values: &ArrayRef, hashes: &mut [u32]) -> Result<()> {
+    // The hash of a dictionary in the first column starts from the initial seed,
+    // but nested values continue from the hash of their row.
+    let values = match values.data_type() {
+        DataType::Dictionary(_, value_type) => cast(values, value_type)?,
+        _ => Arc::clone(values),
+    };
+    create_murmur3_hashes(&[values], hashes)?;
+    Ok(())
+}
+
+/// Hash each element of a list into the hash of its row. An empty or null list keeps the hash.
+fn hash_list_array<O: OffsetSizeTrait>(array: &ArrayRef, hashes: &mut [u32]) -> Result<()> {
+    let array = array.as_list::<O>();
+    for (i, hash) in hashes.iter_mut().enumerate() {
+        if !array.is_null(i) {
+            let values = array.value(i);
+            for j in 0..values.len() {
+                hash_nested_values(&values.slice(j, 1), std::slice::from_mut(hash))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Hash each field of a struct into the hash of its row. A null struct keeps the hash.
+fn hash_struct_array(array: &ArrayRef, hashes: &mut [u32]) -> Result<()> {
+    let array = array.as_struct();
+    let initial = array.nulls().map(|_| hashes.to_vec());
+    for column in array.columns() {
+        hash_nested_values(column, hashes)?;
+    }
+    if let Some(initial) = initial {
+        for (i, (hash, initial)) in hashes.iter_mut().zip(initial).enumerate() {
+            if array.is_null(i) {
+                *hash = initial;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Hash the values in a dictionary array
@@ -239,6 +293,8 @@ macro_rules! create_hashes_internal {
         for (i, col) in $arrays.iter().enumerate() {
             let first_col = i == 0;
             match col.data_type() {
+                // A null value keeps the hash.
+                DataType::Null => {}
                 DataType::Boolean => {
                     hash_array_boolean!(BooleanArray, col, i32, $hashes_buffer, $hash_method);
                 }
@@ -331,9 +387,36 @@ macro_rules! create_hashes_internal {
                 DataType::FixedSizeBinary(_) => {
                     hash_array!(FixedSizeBinaryArray, col, $hashes_buffer, $hash_method);
                 }
-                DataType::Decimal128(_, _) => {
-                    hash_array_decimal!(Decimal128Array, col, $hashes_buffer, $hash_method);
+                DataType::Decimal128(precision, _) => {
+                    hash_array_decimal!(
+                        Decimal128Array,
+                        col,
+                        *precision,
+                        $hashes_buffer,
+                        $hash_method
+                    );
                 }
+                DataType::Duration(TimeUnit::Microsecond) => {
+                    hash_array_primitive!(
+                        DurationMicrosecondArray,
+                        col,
+                        i64,
+                        $hashes_buffer,
+                        $hash_method
+                    );
+                }
+                DataType::Interval(IntervalUnit::YearMonth) => {
+                    hash_array_primitive!(
+                        IntervalYearMonthArray,
+                        col,
+                        i32,
+                        $hashes_buffer,
+                        $hash_method
+                    );
+                }
+                DataType::List(_) => hash_list_array::<i32>(col, $hashes_buffer)?,
+                DataType::LargeList(_) => hash_list_array::<i64>(col, $hashes_buffer)?,
+                DataType::Struct(_) => hash_struct_array(col, $hashes_buffer)?,
                 DataType::Dictionary(index_type, _) => match **index_type {
                     DataType::Int8 => {
                         $create_dictionary_hash_method::<Int8Type>(col, $hashes_buffer, first_col)?;
