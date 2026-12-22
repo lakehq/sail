@@ -895,7 +895,10 @@ def test_memory_delta_overwrite_rejects_incompatible_column_types(
         spark.sql(f"DROP TABLE {table}")
         commits = _delta_log_commits(table_dir)
         writer = spark.sql(f"SELECT {query}").write.format("delta").mode("overwrite").option("path", str(table_dir))
-        with pytest.raises(PySparkException, match="DELTA_FAILED_TO_MERGE_FIELDS"):
+        error = (
+            "DELTA_GENERATED_COLUMNS_DATA_TYPE_MISMATCH" if "AS (k" in definition else "DELTA_FAILED_TO_MERGE_FIELDS"
+        )
+        with pytest.raises(PySparkException, match=error):
             writer.option("mergeSchema", merge_schema).saveAsTable(table)
         assert not spark.catalog.tableExists(table)
         assert _delta_log_commits(table_dir) == commits
@@ -922,7 +925,7 @@ def test_memory_delta_overwrite_check_constraint_with_omitted_column(spark: Spar
             .mode("overwrite")
             .option("path", str(table_dir))
         )
-        with pytest.raises(PySparkException, match="Schema mismatch"):
+        with pytest.raises(PySparkException, match="DELTA_CONSTRAINT_DATA_TYPE_MISMATCH"):
             writer.saveAsTable(table)
         assert not spark.catalog.tableExists(table)
         assert _delta_log_commits(table_dir) == commits
@@ -1409,5 +1412,80 @@ def test_memory_delta_overwrite_type_changes_on_check_dependencies(
         assert spark.read.format("delta").load(str(table_dir)).collect() == original
         overwrite("3", "CAST(4 AS SMALLINT)")
         assert [(row.k.a, row.k.b) for row in spark.table(table).collect()] == [(3, 4)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("data_type", "access", "value"),
+    [
+        ("STRUCT<x:INT,y:INT>", "a['x']", "{}"),
+        ("ARRAY<STRUCT<x:INT,y:INT>>", "a[0].x", "array({})"),
+        ("MAP<STRING,STRUCT<x:INT,y:INT>>", "a['foo'].x", "map('foo',{})"),
+        ("MAP<STRING,STRUCT<x:INT,y:INT>>", "a.foo.x", "map('foo',{})"),
+    ],
+)
+def test_memory_delta_overwrite_type_changes_on_extracted_fields(
+    spark: SparkSession, tmp_path: Path, data_type: str, access: str, value: str
+) -> None:
+    table = "default.delta_overwrite_extracted_dependency"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (a {data_type}) USING delta LOCATION '{location}' "
+            f'TBLPROPERTIES ("delta.constraints.positive"="{access} > 0")'
+        )
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+
+        def overwrite(x: str, y: str) -> None:
+            expr = value.format(f"named_struct('x',{x},'y',{y})")
+            (
+                spark.sql(f"SELECT {expr} AS a")
+                .write.format("delta")
+                .mode("overwrite")
+                .option("path", str(table_dir))
+                .saveAsTable(table)
+            )
+
+        with pytest.raises(PySparkException, match="DELTA_CONSTRAINT_DATA_TYPE_MISMATCH"):
+            overwrite("CAST(3 AS SMALLINT)", "4")
+        assert not spark.catalog.tableExists(table)
+        assert _delta_log_commits(table_dir) == commits
+        overwrite("3", "CAST(4 AS SMALLINT)")
+        assert spark.table(table).count() == 1
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(("expression", "captured"), [("x -> x < k", True), ("k -> k > 0", False)])
+def test_memory_delta_overwrite_lambda_dependency(
+    spark: SparkSession, tmp_path: Path, *, expression: str, captured: bool
+) -> None:
+    table = "default.delta_overwrite_lambda_dependency"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (k INT, arr ARRAY<INT>) USING delta LOCATION '{location}' "
+            f"TBLPROPERTIES ('delta.constraints.good'='forall(arr, {expression})')"
+        )
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        writer = (
+            spark.sql("SELECT CAST(4 AS SMALLINT) AS k, ARRAY(1,2) AS arr")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+        )
+        if captured:
+            with pytest.raises(PySparkException, match="DELTA_CONSTRAINT_DATA_TYPE_MISMATCH"):
+                writer.saveAsTable(table)
+            assert not spark.catalog.tableExists(table)
+            assert _delta_log_commits(table_dir) == commits
+        else:
+            writer.saveAsTable(table)
+            assert [(r.k, r.arr) for r in spark.table(table).collect()] == [(4, [1, 2])]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

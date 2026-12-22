@@ -600,9 +600,6 @@ impl PlanResolver<'_> {
         };
         if is_full_overwrite {
             Self::validate_delta_writer_columns(input.schema(), &table_info, mode)?;
-            if has_column_expressions || !constraints.is_empty() {
-                self.validate_delta_write_types(input.schema(), &table_info, merge_schema)?;
-            }
             self.validate_delta_overwrite_input(
                 input.schema(),
                 &table_info.columns,
@@ -610,6 +607,9 @@ impl PlanResolver<'_> {
                 state,
             )
             .await?;
+            if has_column_expressions {
+                self.validate_delta_write_types(input.schema(), &table_info, merge_schema)?;
+            }
         }
         if !mode.is_replace_matching()
             && !has_column_expressions
@@ -741,6 +741,7 @@ impl PlanResolver<'_> {
                     validate_delta_dependent_expression(
                         &constraint.expression,
                         &changed,
+                        columns,
                         "DELTA_CONSTRAINT_DATA_TYPE_MISMATCH",
                     )?;
                 }
@@ -750,6 +751,7 @@ impl PlanResolver<'_> {
                     validate_delta_dependent_expression(
                         expression,
                         &changed,
+                        columns,
                         "DELTA_GENERATED_COLUMNS_DATA_TYPE_MISMATCH",
                     )?;
                 }
@@ -2156,36 +2158,123 @@ fn delta_changed_field_paths(
 fn validate_delta_dependent_expression(
     expression: &str,
     changes: &[Vec<String>],
+    columns: &[TableColumnStatus],
     error: &str,
 ) -> PlanResult<()> {
     let expr = parse_delta_generation_expr(expression)?;
-    let mut dependency = None;
-    crate::resolver::query::visit_expression_with_lambda_scope(
-        &expr,
-        false,
-        &mut |node, in_lambda| {
-            if let spec::Expr::UnresolvedAttribute { name, .. } = node
-                && !in_lambda
-                && dependency.is_none()
-            {
-                // Either path may be a prefix of the other. A reference to a.b
-                // depends on the type of a, but not on the type of a.c.
-                dependency = changes.iter().find(|path| {
-                    name.parts()
-                        .iter()
-                        .zip(path.iter())
-                        .all(|(a, b)| spark_case_insensitive_name_eq(a.as_ref(), b))
-                });
-            }
-        },
-    );
-    if let Some(path) = dependency {
-        return Err(PlanError::analysis(format!(
-            "[{error}] Cannot change the type of column `{}` referenced by expression `{expression}`",
-            path.join(".")
-        )));
+    for path in changes {
+        if let Some((root, _)) = path.split_first()
+            && let Some(column) = columns.iter().find(|column| &column.name == root)
+            && delta_expression_uses_path(&expr, &column.data_type, path)
+        {
+            return Err(PlanError::analysis(format!(
+                "[{error}] Cannot change the type of column `{}` referenced by expression `{expression}`",
+                path.join(".")
+            )));
+        }
     }
     Ok(())
+}
+
+// Follow a complete access before comparing paths. Inspecting the root of
+// a[0].x separately would incorrectly treat a.element.y as a dependency.
+fn delta_expression_uses_path(expr: &spec::Expr, root_type: &DataType, path: &[String]) -> bool {
+    let Some((root, mut remaining)) = path.split_first() else {
+        return false;
+    };
+    let references = |expr: &spec::Expr| delta_expression_uses_path(expr, root_type, path);
+    let mut indexes = Vec::new();
+    let mut current = expr;
+    while let spec::Expr::UnresolvedExtractValue { child, extraction } = current {
+        if references(extraction) {
+            return true;
+        }
+        let name = match extraction.as_ref() {
+            spec::Expr::Literal(spec::Literal::Utf8 { value }) => value.as_deref(),
+            _ => None,
+        };
+        indexes.push((name, true));
+        current = child;
+    }
+    let name = match current {
+        spec::Expr::UnresolvedAttribute { name, .. } => name,
+        spec::Expr::LambdaFunction {
+            arguments,
+            function,
+        } => {
+            let shadowed = arguments.iter().any(|arg| {
+                arg.name
+                    .parts()
+                    .first()
+                    .is_some_and(|id| spark_case_insensitive_name_eq(id.as_ref(), root))
+            });
+            return !shadowed && references(function);
+        }
+        _ => {
+            let mut found = false;
+            crate::resolver::query::visit_expression_children_in_scope(current, |child| {
+                found = found || references(child);
+            });
+            return found;
+        }
+    };
+    let Some((attribute, rest)) = name.parts().split_first() else {
+        return false;
+    };
+    if !spark_case_insensitive_name_eq(attribute.as_ref(), root) {
+        return false;
+    }
+    let mut data_type = root_type;
+    let mut projected_arrays = 0;
+    let fields = rest.iter().map(|id| (Some(id.as_ref()), false));
+    for (name, subscript) in fields.chain(indexes.into_iter().rev()) {
+        if subscript && projected_arrays > 0 {
+            projected_arrays -= 1;
+            continue;
+        }
+        // Array projection a.x[0] and indexing a[0].x reach the same field.
+        if !subscript {
+            while let DataType::List(field) | DataType::LargeList(field) = data_type {
+                let Some((_, tail)) = remaining.split_first() else {
+                    return true;
+                };
+                remaining = tail;
+                data_type = field.data_type();
+                projected_arrays += 1;
+            }
+        }
+        let Some((part, tail)) = remaining.split_first() else {
+            return true;
+        };
+        remaining = tail;
+        match data_type {
+            DataType::Struct(fields) => {
+                if name.is_some_and(|name| !spark_case_insensitive_name_eq(part, name)) {
+                    return false;
+                }
+                let Some(field) = fields.iter().find(|field| field.name() == part) else {
+                    return true;
+                };
+                data_type = field.data_type();
+            }
+            DataType::List(field) | DataType::LargeList(field) => data_type = field.data_type(),
+            DataType::Map(entries, _) => {
+                // A map lookup reads the key and projects from the value.
+                let DataType::Struct(fields) = entries.data_type() else {
+                    return true;
+                };
+                let Some(value) = fields.get(1) else {
+                    return true;
+                };
+                if value.name() != part {
+                    return true;
+                }
+                data_type = value.data_type();
+            }
+            _ => return true,
+        }
+    }
+    true
 }
 
 // Delta drops NullType fields recursively. A struct must still contain
