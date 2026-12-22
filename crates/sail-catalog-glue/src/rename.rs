@@ -104,6 +104,29 @@ pub(crate) async fn rename_glue_table(
         }
     }
 
+    // TableInput copies partition keys, but not partition registrations. DeleteTable
+    // discards those records, so reject the rename before creating the destination.
+    if !source_table.partition_keys().is_empty() {
+        let mut pages = client
+            .get_partitions()
+            .set_catalog_id(catalog_id.clone())
+            .database_name(&source_db)
+            .table_name(&canonical_source_name)
+            .exclude_column_schema(true)
+            .max_results(1)
+            .into_paginator()
+            .send();
+        while let Some(page) = pages.next().await {
+            let page =
+                page.map_err(|err| map_lookup_error(&err, "Failed to check Glue partitions"))?;
+            if !page.partitions().is_empty() {
+                return Err(CatalogError::NotSupported(format!(
+                    "Cannot rename Glue table '{source_db}.{table}' with registered partitions"
+                )));
+            }
+        }
+    }
+
     let mut table_input = GlueCatalogProvider::table_input(&source_table)?;
     table_input.name = destination_table.to_string();
 
@@ -682,6 +705,7 @@ mod tests {
         }
 
         let result = match action {
+            "GetPartitions" => (200, json!({"Partitions": []}).to_string()),
             "GetDatabase" => {
                 let name = body["Name"].as_str().unwrap_or_default();
                 if let Some(db) = guard.databases.get(name) {

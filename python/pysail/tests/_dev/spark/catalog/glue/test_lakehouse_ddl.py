@@ -174,3 +174,38 @@ def test_glue_rename_preserves_table_and_files(spark, tmp_path, moto_endpoint, f
     finally:
         for name in (source, target):
             spark.sql(f"DROP TABLE IF EXISTS test_db.{name}")
+
+
+def test_glue_rename_protects_registered_partitions(spark, tmp_path, moto_endpoint):
+    client = _glue_client(moto_endpoint)
+    source, target = "partitioned_delta_src", "partitioned_delta_dst"
+    try:
+        spark.sql(
+            f"CREATE TABLE test_db.{source} (id INT, p STRING) USING delta PARTITIONED BY (p) "
+            f"LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+        )
+        spark.sql(f"INSERT INTO test_db.{source} VALUES (1, 'west')")
+        before = client.get_table(DatabaseName="test_db", Name=source)["Table"]
+        assert [col["Name"] for col in before["PartitionKeys"]] == ["p"]
+        args = {"DatabaseName": "test_db", "TableName": source}
+        partition = {
+            "Values": ["west"],
+            "StorageDescriptor": {**before["StorageDescriptor"], "Location": (tmp_path / "p=west").as_uri()},
+            "Parameters": {"custom": "keep"},
+        }
+        client.create_partition(**args, PartitionInput=partition)
+        registered = client.get_partitions(**args)["Partitions"]
+        with pytest.raises(Exception, match="registered partitions"):
+            spark.sql(f"ALTER TABLE test_db.{source} RENAME TO {target}").collect()
+        assert client.get_partitions(**args)["Partitions"] == registered
+        with pytest.raises(client.exceptions.EntityNotFoundException):
+            client.get_table(DatabaseName="test_db", Name=target)
+
+        client.delete_partition(**args, PartitionValues=["west"])
+        spark.sql(f"ALTER TABLE test_db.{source} RENAME TO {target}")
+        after = client.get_table(DatabaseName="test_db", Name=target)["Table"]
+        assert after["PartitionKeys"] == before["PartitionKeys"]
+        assert [tuple(row) for row in spark.table(f"test_db.{target}").collect()] == [(1, "west")]
+    finally:
+        for name in (source, target):
+            spark.sql(f"DROP TABLE IF EXISTS test_db.{name}")
