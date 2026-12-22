@@ -135,7 +135,7 @@ def test_rename_shadowing_temp_view_preserves_permanent_view(spark):
         assert not spark.catalog.tableExists(f"default.{renamed}")
     finally:
         for view in (name, renamed):
-            spark.catalog.dropTempView(view)
+            spark.sql(f"DROP VIEW IF EXISTS {view}")
             spark.sql(f"DROP VIEW IF EXISTS default.{view}")
 
 
