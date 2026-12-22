@@ -1527,3 +1527,56 @@ def test_memory_delta_overwrite_retry_after_adding_check_constraint(spark: Spark
         assert _delta_log_commits(table_dir) == commits
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("definition", "query", "overwrite_schema", "columns"),
+    [
+        ("(k BIGINT GENERATED ALWAYS AS IDENTITY, v INT) USING delta", "1L k, 7 v", False, ["k", "v"]),
+        (
+            "(j INT DEFAULT 2, v INT) USING delta TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')",
+            "1 k, 7 v",
+            False,
+            ["j", "v"],
+        ),
+        ("(j INT, v INT GENERATED ALWAYS AS (j + 1), b INT) USING delta", "7 b", False, ["j", "v", "b"]),
+        ("(j INT, b INT) USING delta TBLPROPERTIES ('delta.constraints.pos'='j > 0')", "7 b", True, ["j", "b"]),
+    ],
+)
+def test_memory_delta_overwrite_retry_after_definition_change(
+    spark: SparkSession, tmp_path: Path, *, definition: str, query: str, overwrite_schema: bool, columns: list[str]
+) -> None:
+    table = "default.delta_overwrite_retry_definition"
+    table_dir = tmp_path / "target"
+
+    def overwrite(app: str | None, version: int) -> None:
+        writer = (
+            spark.sql(f"SELECT {query}")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("overwriteSchema", overwrite_schema)
+        )
+        if app is not None:
+            writer = writer.option("txnAppId", app).option("txnVersion", version)
+        writer.saveAsTable(table)
+
+    try:
+        overwrite("original", 1)
+        spark.sql(f"REPLACE TABLE {table} {definition}")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        errors = []
+        for app, version in [(None, 1), ("other", 1), ("original", 2)]:
+            with pytest.raises(PySparkException) as exc:
+                overwrite(app, version)
+            errors.append((type(exc.value), str(exc.value)))
+            assert not spark.catalog.tableExists(table)
+            assert _delta_log_commits(table_dir) == commits
+        assert errors[0] == errors[1] == errors[2]
+        overwrite("original", 1)
+        assert spark.table(table).columns == columns
+        assert spark.table(table).collect() == []
+        assert _delta_log_commits(table_dir) == commits
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

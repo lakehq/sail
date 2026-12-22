@@ -40,6 +40,7 @@ use sail_common_datafusion::datasource::{
     SinkMode, SourceInfo, TableDefinitionReplace, find_path_in_options, find_write_option,
     is_lakehouse_format,
 };
+use sail_common_datafusion::error::WriteValidationError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceCreateTableColumn, apply_lake_source_metadata_to_table_status,
@@ -588,7 +589,6 @@ impl PlanResolver<'_> {
                             &write_format,
                             &mut mode,
                             &mut sink_info,
-                            None,
                             state,
                         )
                         .await?;
@@ -1429,21 +1429,38 @@ impl PlanResolver<'_> {
                                     )],
                                 });
                             }
-                            let has_transaction = ["txnAppId", "txnVersion"].iter().all(|key| {
-                                Self::find_last_write_option(&sink_info.options, &[*key]).is_some()
-                            });
-                            // A V1 overwrite can register an existing Delta log under a new
-                            // name. Its column expressions and constraints still govern the data.
-                            input = self
+                            // A committed retry re-registers the current snapshot. The
+                            // original input may no longer satisfy its new definition.
+                            let retry = matches!(mode, WriteMode::Replace { .. })
+                                && ["txnAppId", "txnVersion"].iter().all(|key| {
+                                    Self::find_last_write_option(&sink_info.options, &[*key])
+                                        .is_some()
+                                });
+                            let original = retry.then(|| input.clone());
+                            let rewritten = self
                                 .rewrite_data_source_delta_table_features(
                                     input,
                                     &write_format,
                                     &mut mode,
                                     &mut sink_info,
-                                    has_transaction.then_some(&mut retry_validation_error),
                                     state,
                                 )
-                                .await?;
+                                .await;
+                            // Only defer schema and expression validation. Propagate
+                            // storage, execution and internal failures immediately.
+                            input = match (rewritten, original) {
+                                (Err(PlanError::AnalysisError(message)), Some(input)) => {
+                                    retry_validation_error =
+                                        Some(WriteValidationError::Analysis(message));
+                                    input
+                                }
+                                (Err(PlanError::InvalidArgument(message)), Some(input)) => {
+                                    retry_validation_error =
+                                        Some(WriteValidationError::InvalidArgument(message));
+                                    input
+                                }
+                                (result, _) => result?,
+                            };
                         }
                         table_replacement = Some(replacement);
                     } else if !in_place_delta_replace {

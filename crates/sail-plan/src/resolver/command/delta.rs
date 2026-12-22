@@ -418,7 +418,6 @@ impl PlanResolver<'_> {
         format: &str,
         mode: &mut WriteMode,
         info: &mut SinkInfo,
-        retry_validation_error: Option<&mut Option<String>>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         if !is_delta_format(format) {
@@ -600,29 +599,16 @@ impl PlanResolver<'_> {
             write_options: vec![],
         };
         if is_full_overwrite {
-            let validation = async {
-                Self::validate_delta_writer_columns(input.schema(), &table_info, mode)?;
-                self.validate_delta_overwrite_input(
-                    input.schema(),
-                    &table_info.columns,
-                    &constraints,
-                    state,
-                )
-                .await?;
-                if has_column_expressions {
-                    self.validate_delta_write_types(input.schema(), &table_info, merge_schema)?;
-                }
-                Ok(())
-            }
-            .await;
-            // Only the physical planner has the authoritative transaction
-            // history. A committed retry registers that snapshot without writing.
-            match (validation, retry_validation_error) {
-                (Err(PlanError::AnalysisError(message)), Some(deferred)) => {
-                    *deferred = Some(message);
-                    return Ok(input);
-                }
-                (result, _) => result?,
+            Self::validate_delta_writer_columns(input.schema(), &table_info, mode)?;
+            self.validate_delta_overwrite_input(
+                input.schema(),
+                &table_info.columns,
+                &constraints,
+                state,
+            )
+            .await?;
+            if has_column_expressions {
+                self.validate_delta_write_types(input.schema(), &table_info, merge_schema)?;
             }
         }
         if !mode.is_replace_matching()

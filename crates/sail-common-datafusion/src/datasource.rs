@@ -212,7 +212,7 @@ pub enum SinkMode {
         /// The session resolver governs matching against the prior table definition.
         case_sensitive: bool,
         /// A staged V1 retry must fail validation unless its transaction is already committed.
-        retry_validation_error: Option<String>,
+        retry_validation_error: Option<crate::error::WriteValidationError>,
     },
     /// Creates a catalog-staged table with the first commit of the write and registers
     /// it in the catalog after the commit succeeds.

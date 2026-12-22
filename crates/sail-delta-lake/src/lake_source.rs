@@ -1331,8 +1331,8 @@ pub(crate) async fn plan_delta_write(
             output.schema(),
         )));
     }
-    if let Some(message) = retry_validation_error {
-        return Err(DataFusionError::Plan(message));
+    if let Some(error) = retry_validation_error {
+        return Err(DataFusionError::External(Box::new(error)));
     }
     // The first commit of the write creates the table that the catalog staged, with the
     // protocol and the metadata of the table definition.
