@@ -926,7 +926,16 @@ where
         Some(lakehouse_table) => {
             try_open_resolved_table(ctx, lakehouse_table, log_store, config, version, false).await
         }
-        None => match load_table_snapshot(ctx, log_store, config, version, false, None, None).await
+        None => match load_table_snapshot(
+            ctx,
+            log_store,
+            config,
+            version,
+            false,
+            None,
+            lakehouse_table.map(snapshot_catalog_table),
+        )
+        .await
         {
             Ok(table) => Ok(Some(table)),
             Err(DeltaTableError::MissingDeltaLog | DeltaTableError::FileNotFound(_)) => Ok(None),
@@ -956,7 +965,16 @@ where
             try_open_resolved_table_inner(ctx, lakehouse_table, log_store, config, version, false)
                 .await
         }
-        None => match load_table_snapshot(ctx, log_store, config, version, false, None, None).await
+        None => match load_table_snapshot(
+            ctx,
+            log_store,
+            config,
+            version,
+            false,
+            None,
+            lakehouse_table.map(snapshot_catalog_table),
+        )
+        .await
         {
             Ok(table) => Ok(Some(table)),
             Err(
@@ -986,6 +1004,15 @@ where
     C: SessionExtensionAccessor + ?Sized,
 {
     open_catalog_table_inner(ctx, lakehouse_table, log_store, config, version, true).await
+}
+
+// Catalog names are needed for DDL invalidation even if the filesystem, rather
+// than the catalog, coordinates commits (for example, Glue Delta tables).
+fn snapshot_catalog_table(context: &LakehouseExecutionContext) -> (&str, &[String]) {
+    (
+        context.catalog_provider_id.0.as_str(),
+        context.catalog_table(),
+    )
 }
 
 async fn load_table_snapshot<C>(
@@ -1046,7 +1073,16 @@ where
             Err(error) => Err(DeltaTableError::from(error)),
         },
         None => {
-            load_table_snapshot(ctx, log_store, config, version, authoritative, None, None).await
+            load_table_snapshot(
+                ctx,
+                log_store,
+                config,
+                version,
+                authoritative,
+                None,
+                lakehouse_table.map(snapshot_catalog_table),
+            )
+            .await
         }
     }
 }
@@ -1140,10 +1176,7 @@ where
             ..Default::default()
         }
     };
-    let catalog_table_ref = Some((
-        lakehouse_table.catalog_provider_id.0.as_str(),
-        lakehouse_table.catalog_table(),
-    ));
+    let catalog_table_ref = Some(snapshot_catalog_table(lakehouse_table));
     match load_table_snapshot(
         ctx,
         log_store.clone(),
@@ -1286,10 +1319,7 @@ where
         ..config
     };
     let table_id = lakehouse_table.table_identity.table_id.as_deref();
-    let catalog_table_ref = Some((
-        lakehouse_table.catalog_provider_id.0.as_str(),
-        lakehouse_table.catalog_table(),
-    ));
+    let catalog_table_ref = Some(snapshot_catalog_table(lakehouse_table));
     match load_table_snapshot(
         ctx,
         log_store.clone(),

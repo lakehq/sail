@@ -107,6 +107,9 @@ struct CachedDeltaSnapshot {
 struct TableKeyIndex {
     entries: HashMap<(String, Vec<String>), HashSet<DeltaSnapshotCacheKey>>,
     total_keys: usize,
+    /// If many catalog aliases share live cache keys, invalidate all on the next
+    /// catalog change instead of keeping an unbounded set of names.
+    overflowed: bool,
 }
 
 #[derive(Debug)]
@@ -178,6 +181,9 @@ impl DeltaSnapshotCache {
                 .collect::<Vec<_>>(),
         );
         if let Ok(mut table_keys) = self.table_keys.write() {
+            if table_keys.overflowed {
+                return;
+            }
             let inserted = table_keys
                 .entries
                 .entry(index_key)
@@ -197,6 +203,12 @@ impl DeltaSnapshotCache {
                     !cached_keys.is_empty()
                 });
                 table_keys.total_keys = live_keys;
+                if live_keys > self.cache.entry_count() as usize + 64 {
+                    *table_keys = TableKeyIndex {
+                        overflowed: true,
+                        ..Default::default()
+                    };
+                }
             }
         }
     }
@@ -227,6 +239,11 @@ impl DeltaSnapshotCache {
 
         let mut keys_to_invalidate = Vec::new();
         if let Ok(mut table_keys) = self.table_keys.write() {
+            if table_keys.overflowed {
+                self.cache.invalidate_all();
+                *table_keys = TableKeyIndex::default();
+                return;
+            }
             let mut removed_keys = 0usize;
             table_keys
                 .entries
@@ -1831,6 +1848,87 @@ mod tests {
             index.total_keys <= max_entries as usize + 64,
             "expected indexed keys to stay bounded near max_entries ({max_entries}), got {}",
             index.total_keys
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn filesystem_commits_keep_catalog_aliases_for_invalidation() -> DeltaResult<()> {
+        use sail_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, CommitAuthority, LakehouseAuthority,
+            LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
+            MetadataPointerAuthority, ScanAuthority, TableLifecycle,
+        };
+        let cache = Arc::new(DeltaSnapshotCache::new(None, Some(4)));
+        let ctx = TestCtx {
+            config: SessionConfig::new().with_extension(Arc::clone(&cache)),
+            runtime: Arc::new(RuntimeEnv::default()),
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let url = Url::parse("s3://warehouse/db/shared/")
+            .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?;
+        let log_store =
+            default_logstore(Arc::clone(&store), Arc::clone(&store), &url, &StorageConfig);
+        store
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                commit_v0_json("shared").into(),
+            )
+            .await?;
+        for i in 0..140 {
+            let context = LakehouseExecutionContext::catalog_table_context(
+                CatalogProviderId("glue".into()),
+                vec!["glue".into(), "db".into(), format!("alias_{i}")],
+                CatalogTableIdentity {
+                    table_id: None,
+                    table_uri: Some(url.to_string()),
+                },
+                LakehouseOperation::Read,
+                LakehouseFormat::Delta,
+                LakehouseAuthority::CatalogRegistered {
+                    lifecycle: TableLifecycle::External,
+                    pointer: MetadataPointerAuthority::StorageDiscovery,
+                    commit: CommitAuthority::Filesystem,
+                },
+                ScanAuthority::ClientLakeSource,
+            );
+            crate::table::open_catalog_table(
+                &ctx,
+                Some(&context),
+                Arc::clone(&log_store),
+                DeltaSnapshotConfig::default(),
+                None,
+            )
+            .await?;
+            if i == 0 {
+                assert_eq!(
+                    cache
+                        .table_keys
+                        .read()
+                        .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?
+                        .total_keys,
+                    1
+                );
+                cache.invalidate_tables("glue", &[vec!["db".into(), "alias_0".into()]]);
+                assert_eq!(cache.cache.iter().count(), 0);
+            }
+        }
+        assert!(
+            cache
+                .table_keys
+                .read()
+                .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?
+                .overflowed
+        );
+        assert_eq!(cache.cache.iter().count(), 1);
+        cache.invalidate_tables("glue", &[vec!["db".into(), "alias_1".into()]]);
+        assert_eq!(cache.cache.iter().count(), 0);
+        assert!(
+            !cache
+                .table_keys
+                .read()
+                .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?
+                .overflowed
         );
         Ok(())
     }

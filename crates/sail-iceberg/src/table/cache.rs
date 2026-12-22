@@ -112,6 +112,9 @@ struct TableIndexEntry {
 struct TableKeyIndex {
     entries: HashMap<(String, Vec<String>), TableIndexEntry>,
     total_keys: usize,
+    /// If many catalog aliases share live cache keys, invalidate all on the next
+    /// catalog change instead of keeping an unbounded set of names.
+    overflowed: bool,
 }
 
 /// Bounded LRU cache for parsed Iceberg table metadata, manifest lists, and manifests.
@@ -200,6 +203,9 @@ impl IcebergMetadataCache {
                 .collect::<Vec<_>>(),
         );
         if let Ok(mut table_keys) = self.table_keys.write() {
+            if table_keys.overflowed {
+                return;
+            }
             let inserted = {
                 let entry = table_keys.entries.entry(index_key).or_default();
                 let inserted = entry.keys.insert(key.clone());
@@ -208,6 +214,15 @@ impl IcebergMetadataCache {
                     if !trimmed.is_empty() {
                         entry.locations.insert(trimmed.to_string(), key.clone());
                     }
+                }
+                // One catalog root and one metadata root per key are typical.
+                // Repeated hits through different roots can otherwise grow this map too.
+                if entry.locations.len() > entry.keys.len() * 2 + 64 {
+                    *table_keys = TableKeyIndex {
+                        overflowed: true,
+                        ..Default::default()
+                    };
+                    return;
                 }
                 inserted
             };
@@ -235,6 +250,12 @@ impl IcebergMetadataCache {
                     }
                 });
                 table_keys.total_keys = live_keys;
+                if live_keys > self.cache.entry_count() as usize + 64 {
+                    *table_keys = TableKeyIndex {
+                        overflowed: true,
+                        ..Default::default()
+                    };
+                }
             }
         }
     }
@@ -268,6 +289,11 @@ impl IcebergMetadataCache {
         let mut keys_to_invalidate = Vec::new();
         let mut locations_to_invalidate = HashSet::new();
         if let Ok(mut table_keys) = self.table_keys.write() {
+            if table_keys.overflowed {
+                self.cache.invalidate_all();
+                *table_keys = TableKeyIndex::default();
+                return;
+            }
             let mut removed_keys = 0usize;
             table_keys
                 .entries
@@ -1655,5 +1681,37 @@ mod tests {
             actual_locations <= max_entries as usize + 65,
             "expected indexed locations to stay bounded, got {actual_locations}"
         );
+    }
+
+    #[test]
+    fn many_aliases_of_one_metadata_file_fall_back_to_full_invalidation() {
+        let cache = Arc::new(IcebergMetadataCache::new(None, Some(4)));
+        let ctx = session_with_cache(Arc::clone(&cache));
+        let state = ctx.state();
+        let url = Url::parse("s3://warehouse/db/shared/").expect("url");
+        let file = format!("db/shared/metadata/00000-{}.metadata.json", Uuid::new_v4());
+        let loc = format!("s3://warehouse/{file}");
+        let path = ObjectPath::from(file);
+        let table_ctx = IcebergCacheContext::from_session(&state, &url).expect("ctx");
+        for i in 0..140 {
+            let name = vec!["db".to_string(), format!("alias_{i}")];
+            let alias = IcebergCacheContext::from_session(&state, &url)
+                .expect("ctx")
+                .with_catalog_table(Some(("glue", &name)));
+            match alias.lookup_table_metadata(&loc, &path, None) {
+                CacheLookup::Miss(guard) => {
+                    assert_eq!(i, 0);
+                    alias.store_table_metadata(guard, Arc::new(dummy_table_metadata(url.as_str())));
+                }
+                CacheLookup::Hit(_) => assert_ne!(i, 0),
+            }
+        }
+        assert!(cache.table_keys.read().expect("index").overflowed);
+        cache.invalidate_tables("glue", &[vec!["db".into(), "alias_0".into()]]);
+        assert!(!cache.table_keys.read().expect("index").overflowed);
+        assert!(matches!(
+            table_ctx.lookup_table_metadata(&loc, &path, None),
+            CacheLookup::Miss(_)
+        ));
     }
 }
