@@ -47,9 +47,12 @@ impl TableProvider for RangeTableProvider {
         let projection = projection
             .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..schema.fields().len()).collect());
+        // Keep default `None` at 1 partition until `CoalescePartitionsExec` / `collect()`
+        // preserves partition index order rather than merging in arrival order.
+        let num_partitions = self.node.num_partitions().unwrap_or(1);
         Ok(Arc::new(RangeExec::try_new(
             self.node.range().clone(),
-            self.node.num_partitions(),
+            num_partitions,
             schema,
             projection,
         )?))
@@ -80,24 +83,24 @@ impl TableFunctionImpl for RangeTableFunction {
             .map(|x| self.evaluator.evaluate(x))
             .collect::<Result<Vec<_>>>()?;
         let (start, end, step, num_partitions) = match args.len() {
-            1 => (0, LiteralValue(&args[0]).try_to_i64()?, 1, 1),
+            1 => (0, LiteralValue(&args[0]).try_to_i64()?, 1, None),
             2 => (
                 LiteralValue(&args[0]).try_to_i64()?,
                 LiteralValue(&args[1]).try_to_i64()?,
                 1,
-                1,
+                None,
             ),
             3 => (
                 LiteralValue(&args[0]).try_to_i64()?,
                 LiteralValue(&args[1]).try_to_i64()?,
                 LiteralValue(&args[2]).try_to_i64()?,
-                1,
+                None,
             ),
             4 => (
                 LiteralValue(&args[0]).try_to_i64()?,
                 LiteralValue(&args[1]).try_to_i64()?,
                 LiteralValue(&args[2]).try_to_i64()?,
-                LiteralValue(&args[3]).try_to_usize()?,
+                Some(LiteralValue(&args[3]).try_to_usize()?),
             ),
             _ => {
                 return exec_err!(

@@ -120,7 +120,13 @@ fn rewrite_empty_projection_limit(
     };
     // A range carries the cardinality without allocating a row per log record during planning.
     let rows = LogicalPlan::Extension(Extension {
-        node: Arc::new(RangeNode::try_new("__sail_delta_row".into(), 0, end, 1, 1)?),
+        node: Arc::new(RangeNode::try_new(
+            "__sail_delta_row".into(),
+            0,
+            end,
+            1,
+            Some(1),
+        )?),
     });
     Ok(Some(LogicalPlan::Projection(
         Projection::try_new_with_schema(vec![], Arc::new(rows), Arc::clone(limit.input.schema()))?,
