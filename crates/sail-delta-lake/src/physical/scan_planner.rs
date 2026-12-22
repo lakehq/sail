@@ -30,11 +30,10 @@ use crate::datasource::{
     DeltaMetadataAggregateConfig, DeltaScanConfig, RowTrackingScanColumns,
     predicate_uses_struct_value, rewrite_predicate_for_column_mapping, simplify_expr,
 };
-use crate::delta_log::LogStoreRef;
 use crate::logical::table_source::{DeltaMetadataAggregateSource, DeltaTableSource};
 use crate::options::r#gen::DeltaWriteOptions;
 use crate::physical_plan::planner::metadata_predicate::{
-    CheckpointPruningSpec, build_metadata_filter, build_metadata_stats_schema,
+    CheckpointPruningSpec, build_metadata_stats_schema, build_scan_metadata_filter,
     predicate_requires_stats,
 };
 use crate::physical_plan::planner::utils::LogReplayOptions;
@@ -44,7 +43,6 @@ use crate::physical_plan::{
 };
 use crate::schema::get_physical_schema;
 use crate::spec::{Action, Add, ColumnMappingMode, StructType};
-use crate::table::DeltaSnapshot;
 
 #[derive(Debug, Clone)]
 pub(crate) enum DeltaFileSource {
@@ -507,15 +505,8 @@ pub(crate) async fn plan_delta_scan(
                     }
                 });
             (
-                build_replayed_adds_input(
-                    session,
-                    snapshot,
-                    log_store,
-                    &config,
-                    pruning_expr,
-                    include_stats,
-                )
-                .await?,
+                build_replayed_adds_input(session, source, &config, pruning_expr, include_stats)
+                    .await?,
                 output_statistics,
             )
         }
@@ -583,8 +574,7 @@ pub(crate) async fn plan_delta_metadata_aggregate(
     });
     let find_files = build_replayed_adds_input(
         session,
-        snapshot,
-        table.log_store(),
+        table,
         &config,
         conjunction(source.filters.clone()),
         true,
@@ -607,13 +597,13 @@ pub(crate) async fn plan_delta_metadata_aggregate(
 
 async fn build_replayed_adds_input(
     session: &dyn Session,
-    snapshot: &DeltaSnapshot,
-    log_store: &LogStoreRef,
+    source: &DeltaTableSource,
     config: &DeltaScanConfig,
     pruning_expr: Option<Expr>,
     include_stats_json: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let table_url = log_store.config().location.clone();
+    let snapshot = source.snapshot();
+    let table_url = source.log_store().config().location.clone();
     let partition_columns = snapshot.metadata().partition_columns();
     let planner_options =
         DeltaWriteOptions::with_log_replay_strategy(config.delta_log_replay_strategy)?;
@@ -656,10 +646,10 @@ async fn build_replayed_adds_input(
     )
     .await?;
     let meta_scan = if let Some(predicate) = pruning_expr {
-        build_metadata_filter(
+        build_scan_metadata_filter(
             session,
             meta_scan,
-            snapshot,
+            source,
             config
                 .schema
                 .as_deref()

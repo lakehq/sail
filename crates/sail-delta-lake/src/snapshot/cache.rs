@@ -394,6 +394,52 @@ where
     })
 }
 
+// Limit batch reuse to filesystem snapshots in the same path-based cache
+// scope. Memory stores, catalog-specific keys and uncached snapshots bypass it.
+fn replay_header(
+    ctx: &impl SessionExtensionAccessor,
+    snapshot: &Arc<DeltaSnapshot>,
+) -> Option<(CacheScopeGuard, SegmentFingerprint)> {
+    let guard = compute_cache_scope(ctx, snapshot.table_url(), false, None, false)?;
+    let cache = ctx.session_config().get_extension::<DeltaSnapshotCache>()?;
+    let cached = cache.cache.get(&guard.key)?;
+    let SnapshotValidator::Filesystem { fingerprint, .. } = cached.validator else {
+        return None;
+    };
+    Arc::ptr_eq(snapshot, &cached.snapshot).then_some((guard, fingerprint))
+}
+
+pub(crate) fn can_cache_replay(
+    ctx: &impl SessionExtensionAccessor,
+    snapshot: &Arc<DeltaSnapshot>,
+) -> bool {
+    replay_header(ctx, snapshot).is_some()
+}
+
+/// Replay reads the commits after snapshot resolution. Recheck the segment
+/// before publishing its batches, just as for a newly materialized snapshot.
+pub(crate) async fn replay_matches_snapshot(
+    ctx: &impl SessionExtensionAccessor,
+    store: Arc<dyn ObjectStore>,
+    snapshot: &Arc<DeltaSnapshot>,
+) -> bool {
+    let url = snapshot.table_url();
+    let Some((guard, fingerprint)) = replay_header(ctx, snapshot) else {
+        return false;
+    };
+    let Some(summary) = list_bounded_log_summary(store, None).await else {
+        return false;
+    };
+    let (post_version, post_policy) =
+        vended_table_cache_scope_with_version(&ctx.session_config(), url);
+    can_cache_after_policy_check(
+        guard.pre_version,
+        &guard.pre_policy,
+        post_version,
+        &post_policy,
+    ) && summary.matches_cached(None, snapshot.version(), &fingerprint)
+}
+
 fn satisfies_requirements(
     cached: &CachedDeltaSnapshot,
     config: &DeltaSnapshotConfig,
@@ -1478,6 +1524,48 @@ mod tests {
             assert!(before.matches_cached(None, 1, &fp));
             assert!(!after.matches_cached(None, 1, &fp));
         }
+    }
+
+    #[tokio::test]
+    async fn replay_fill_rechecks_commit_identity_before_publication() -> DeltaResult<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let url = Url::parse("s3://snap-test-bucket/replay/")
+            .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?;
+        let log_store =
+            default_logstore(Arc::clone(&store), Arc::clone(&store), &url, &StorageConfig);
+        let commit = Path::from("_delta_log/00000000000000000000.json");
+        store
+            .put(&commit, commit_v0_json("original").into())
+            .await?;
+        let ctx = TestCtx {
+            config: SessionConfig::new()
+                .with_extension(Arc::new(DeltaSnapshotCache::new(Some(1800), Some(64)))),
+            runtime: Arc::new(RuntimeEnv::default()),
+        };
+        let config = DeltaSnapshotConfig {
+            require_files: false,
+            ..Default::default()
+        };
+        let header =
+            load_cached_delta_snapshot(&ctx, &log_store, &config, None, false, None).await?;
+        assert!(can_cache_replay(&ctx, &header));
+        let catalog_header = load_cached_delta_snapshot(
+            &ctx,
+            &log_store,
+            &config,
+            None,
+            false,
+            Some("catalog-table"),
+        )
+        .await?;
+        assert!(!can_cache_replay(&ctx, &catalog_header));
+        assert!(replay_matches_snapshot(&ctx, Arc::clone(&store), &header).await);
+        // Same path and version, different commit while the replay was running.
+        store
+            .put(&commit, commit_v0_json("replacement").into())
+            .await?;
+        assert!(!replay_matches_snapshot(&ctx, store, &header).await);
+        Ok(())
     }
 
     #[tokio::test]

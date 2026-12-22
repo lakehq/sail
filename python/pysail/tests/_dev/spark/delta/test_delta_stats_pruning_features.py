@@ -11,12 +11,10 @@ from pysail.testing.spark.utils.sql import escape_sql_identifier
 from pysail.tests._dev.spark.delta.utils import _commits, _settings
 
 _ALL_FILES = "spark.databricks.delta.allFilesInCrc.enabled"
-_AUTO_NUM_FILES = "SAIL_EXECUTION__DELTA_AUTO_REPLAY__NUM_FILES_THRESHOLD"
-_AUTO_TABLE_SIZE = "SAIL_EXECUTION__DELTA_AUTO_REPLAY__TABLE_SIZE_BYTES_THRESHOLD"
 
 
 @pytest.fixture
-def auto_replay_spark(request):
+def local_replay_spark(request):
     with spark_connect_server(envs=request.param) as server, spark_session_factory(server.remote) as sessions:
         yield sessions.create()
 
@@ -142,38 +140,32 @@ def test_non_partition_ndv_derived_from_add_stats(spark, tmp_path):
         spark.catalog.dropTempView("ndv_tbl")
 
 
-@pytest.mark.parametrize(
-    ("auto_replay_spark", "expected_replay"),
-    [
-        ({}, False),
-        ({_AUTO_NUM_FILES: "2", _AUTO_TABLE_SIZE: "0"}, True),
-        ({_AUTO_NUM_FILES: "3", _AUTO_TABLE_SIZE: "0"}, False),
-        ({_AUTO_NUM_FILES: "0", _AUTO_TABLE_SIZE: "1"}, True),
-        ({_AUTO_NUM_FILES: "0", _AUTO_TABLE_SIZE: "0"}, False),
-    ],
-    indirect=["auto_replay_spark"],
-    ids=["defaults", "file-count-boundary", "below-threshold", "table-size", "disabled"],
-)
-def test_crc_auto_routing(auto_replay_spark, tmp_path, expected_replay):
-    spark = auto_replay_spark
-    path = str(tmp_path / "auto_route")
+def test_replay_read_option(spark, tmp_path):
+    path = str(tmp_path / "replay_read_option")
     with _settings(spark, **{_ALL_FILES: "false"}):
         spark.range(0, 5, numPartitions=1).write.format("delta").save(path)
         spark.range(5, 10, numPartitions=1).write.format("delta").mode("append").save(path)
 
+    # A large size hint must not implicitly switch an ordinary read to Replay.
+    checksum = tmp_path / "replay_read_option" / "_delta_log" / f"{1:020}.crc"
+    crc = json.loads(checksum.read_text(encoding="utf-8"))
+    crc.pop("fileSizeHistogram", None)
+    crc["tableSizeBytes"] = 16 * 1024**3
+    checksum.write_text(json.dumps(crc), encoding="utf-8")
+
     for options, replay in [
-        ({}, expected_replay),
+        ({}, False),
         ({"metadataAsDataRead": "false"}, False),
         ({"metadataAsDataRead": "true"}, True),
     ]:
-        spark.read.format("delta").options(**options).load(path).createOrReplaceTempView("auto_route")
+        spark.read.format("delta").options(**options).load(path).createOrReplaceTempView("replay_read_option")
         try:
-            query = "SELECT id FROM auto_route"
+            query = "SELECT id FROM replay_read_option"
             plan = _physical_plan(spark, query)
             assert ("DeltaScanByAddsExec" in plan) == replay, plan
             assert sorted(spark.sql(query).collect()) == [(i,) for i in range(10)]
         finally:
-            spark.catalog.dropTempView("auto_route")
+            spark.catalog.dropTempView("replay_read_option")
 
 
 def test_crc_all_files_replay_short_circuit(spark, tmp_path):
@@ -457,10 +449,8 @@ def test_whole_struct_filter_with_partial_leaf_statistics(spark, tmp_path):
     assert frame.where("v = named_struct('a', 0, 'b', true)").select("id").collect() == [(0,)]
 
 
-@pytest.mark.parametrize("auto_replay_spark", [{_AUTO_NUM_FILES: "2"}], indirect=True)
 @pytest.mark.parametrize("partition", ["stats_parsed", "stats_json", "__sail_delta_stats_parsed"])
-def test_partition_names_that_match_replay_metadata(auto_replay_spark, tmp_path, partition):
-    spark = auto_replay_spark
+def test_partition_names_that_match_replay_metadata(spark, tmp_path, partition):
     path = tmp_path / "reserved_partition"
     with _settings(spark, **{_ALL_FILES: "false"}):
         for i in range(2):
@@ -481,3 +471,63 @@ def test_partition_names_that_match_replay_metadata(auto_replay_spark, tmp_path,
             assert frame.where(f"{partition} = '1' AND id = 2").collect() == [(2, "1")]
             assert sorted(frame.where(f"id = 0 OR {partition} = '1'").collect()) == [(0, "0"), (2, "1"), (3, "1")]
             assert sorted(frame.groupBy(partition).count().collect()) == [("0", 2), ("1", 2)]
+
+
+@pytest.mark.parametrize(
+    ("local_replay_spark", "reuse"),
+    [
+        ({"SAIL_MODE": "local"}, True),
+        ({"SAIL_MODE": "local", "SAIL_EXECUTION__DELTA_SNAPSHOT_CACHE__TYPE": "none"}, False),
+    ],
+    indirect=["local_replay_spark"],
+    ids=["enabled", "snapshot-cache-disabled"],
+)
+def test_replay_batch_reuse(local_replay_spark, tmp_path, reuse):
+    spark = local_replay_spark
+    path = str(tmp_path / "replay_batches")
+
+    def append(start):
+        with _settings(spark, **{_ALL_FILES: "false"}):
+            spark.range(start, start + 5, numPartitions=1).selectExpr("id", "id + 100 AS v").write.format("delta").mode(
+                "append"
+            ).save(path)
+
+    def query(predicate):
+        return f"SELECT id FROM replay_batches WHERE {predicate}"
+
+    append(0)
+    append(5)
+    spark.read.format("delta").option("metadataAsDataRead", "true").load(path).createOrReplaceTempView("replay_batches")
+    assert "DeltaLogReplayExec" in _physical_plan(spark, query("id = 1"))
+    assert spark.sql(query("id = 1")).collect() == [(1,)]
+    # The cached set must contain files excluded by the first predicate.
+    plan = _physical_plan(spark, query("id = 8"))
+    assert ("DeltaLogReplayExec" not in plan) == reuse, plan
+    assert spark.sql(query("id = 8")).collect() == [(8,)]
+    assert "DeltaLogReplayExec" in _physical_plan(spark, query("v = 108"))
+    assert spark.sql(query("v = 108")).collect() == [(8,)]
+    append(10)
+    assert "DeltaLogReplayExec" in _physical_plan(spark, query("id = 12"))
+    assert spark.sql(query("id = 12")).collect() == [(12,)]
+
+
+@pytest.mark.parametrize("local_replay_spark", [{"SAIL_MODE": "local"}], indirect=True)
+def test_pinned_replay_view_does_not_reuse_replaced_log(local_replay_spark, tmp_path):
+    spark = local_replay_spark
+    path = tmp_path / "original"
+    replacement = tmp_path / "replacement"
+    with _settings(spark, **{_ALL_FILES: "false"}):
+        for location, start in [(path, 1), (replacement, 8)]:
+            spark.range(start, start + 1, numPartitions=1).write.format("delta").save(str(location))
+
+    frame = spark.read.format("delta").option("metadataAsDataRead", "true").option("versionAsOf", 0).load(str(path))
+    frame.createOrReplaceTempView("pinned_replay")
+    try:
+        assert spark.sql("SELECT id FROM pinned_replay WHERE id = 1").collect() == [(1,)]
+        path.rename(tmp_path / "old")
+        replacement.rename(path)
+        query = "SELECT id FROM pinned_replay WHERE id = 8"
+        assert "DeltaLogReplayExec" in _physical_plan(spark, query)
+        assert spark.sql(query).collect() == [(8,)]
+    finally:
+        spark.catalog.dropTempView("pinned_replay")

@@ -129,13 +129,13 @@
 - key: metadata_as_data_read
   description: |
     Enable the metadata-as-data read path: avoid eagerly loading file metadata on the driver;
-    use log replay and discovery in the physical plan instead. When unset, Sail adaptively
-    selects Eager vs Replay using validated version checksum size/file-count thresholds.
+    use log replay and discovery in the physical plan instead. When false (default), use the
+    driver path with pre-loaded file list.
   default:
-    value: ""
-    parser: crate::options::parsers::parse_optional_bool
+    value: "false"
+    parser: crate::options::parsers::parse_bool
   supported: true
-  rust_type: "Option<bool>"
+  rust_type: bool
   scopes:
     - read
   origins:
@@ -143,7 +143,7 @@
       keys:
         - metadata_as_data_read
         - metadataAsDataRead
-      parser: crate::options::parsers::parse_explicit_bool
+      parser: crate::options::parsers::parse_bool
     # FIXME: We allow this option in table properties for testing purposes.
     #   We may remove this later since this is not tied to the table itself.
     #   We should eventually support read options via SQL hints.
@@ -151,7 +151,7 @@
       keys:
         - option.metadata_as_data_read
         - option.metadataAsDataRead
-      parser: crate::options::parsers::parse_explicit_bool
+      parser: crate::options::parsers::parse_bool
 
 - key: max_files_per_trigger
   description: |

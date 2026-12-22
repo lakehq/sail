@@ -23,7 +23,10 @@ use sail_function::scalar::variant::variant_get::{VariantGet, spark_type_to_arro
 use crate::conversion::scalar::{CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS};
 use crate::datasource::pruning::canonicalize_physical_predicate_floats;
 use crate::datasource::{predicate_uses_struct_value, simplify_expr};
-use crate::physical_plan::{DeltaMetadataStatsExec, DeltaVariantStatBound};
+use crate::logical::table_source::DeltaTableSource;
+use crate::physical_plan::{
+    DeltaLogReplayExec, DeltaMetadataStatsExec, DeltaReplayCache, DeltaVariantStatBound,
+};
 use crate::schema::{logical_to_physical_arrow_paths, make_physical_arrow_schema};
 use crate::spec::fields::{
     FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_STATS_PARSED, STATS_FIELD_MAX_VALUES,
@@ -46,6 +49,36 @@ pub(crate) fn build_metadata_filter(
     snapshot: &DeltaSnapshot,
     logical_schema: &ArrowSchema,
     predicate: Expr,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    build_filter(session, input, snapshot, logical_schema, predicate, None)
+}
+
+pub(crate) fn build_scan_metadata_filter(
+    session: &dyn Session,
+    input: Arc<dyn ExecutionPlan>,
+    source: &DeltaTableSource,
+    logical_schema: &ArrowSchema,
+    predicate: Expr,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    // A checkpoint scan may already exclude rows based on this query's predicate.
+    // Only share complete, unfiltered replay results from the read path.
+    let snapshot = source.snapshot();
+    let reuse = source.reuse_replay_batches
+        && snapshot.load_config().catalog_managed_commits.is_none()
+        && input
+            .downcast_ref::<DeltaLogReplayExec>()
+            .is_some_and(|replay| replay.checkpoint_files().is_empty());
+    let reuse = reuse.then_some(source);
+    build_filter(session, input, snapshot, logical_schema, predicate, reuse)
+}
+
+fn build_filter(
+    session: &dyn Session,
+    input: Arc<dyn ExecutionPlan>,
+    snapshot: &DeltaSnapshot,
+    logical_schema: &ArrowSchema,
+    predicate: Expr,
+    reuse: Option<&DeltaTableSource>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let partition_columns = snapshot.metadata().partition_columns().clone();
     let predicate = if snapshot.effective_column_mapping_mode() == ColumnMappingMode::None {
@@ -81,11 +114,16 @@ pub(crate) fn build_metadata_filter(
             .iter()
             .any(|column| column.name == FIELD_NAME_STATS_PARSED)
         {
-            (
-                Arc::new(DeltaMetadataStatsExec::new(input, stats_schema))
-                    as Arc<dyn ExecutionPlan>,
-                predicate,
-            )
+            let stats = DeltaMetadataStatsExec::new(input, stats_schema);
+            let input = if let Some(source) = reuse
+                && let Some(cache) = session.config().get_extension::<DeltaReplayCache>()
+                && crate::snapshot::cache::can_cache_replay(&session, source.snapshot())
+            {
+                cache.plan(source, stats)?
+            } else {
+                Arc::new(stats) as Arc<dyn ExecutionPlan>
+            };
+            (input, predicate)
         } else {
             (input, predicate)
         }

@@ -22,6 +22,7 @@ use sail_common_datafusion::session::parquet::ParquetWriteConfig;
 use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
 use sail_common_datafusion::session::shared_cte::SharedCteConfig;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
+use sail_delta_lake::physical_plan::DeltaReplayCache;
 use sail_delta_lake::session_extension::DeltaTableCache;
 use sail_execution::job_runner::apply_cluster_constraints;
 use sail_object_store::VendedObjectStores;
@@ -159,7 +160,6 @@ impl ServerSessionFactory {
                     .with_single_writer_task(!cluster),
             ))
             .with_extension(Arc::new(self.create_system_table_service(info)?))
-            .with_extension(Arc::new(self.config.execution.delta_auto_replay))
             .with_extension(Arc::new(DeltaTableCache::default()));
         self.apply_execution_config(&mut config)?;
         super::apply_parquet_config(
@@ -197,6 +197,11 @@ impl ServerSessionFactory {
             config.set_extension(cache);
         }
         if let Some(cache) = delta_snapshot_cache {
+            if matches!(self.config.mode, ExecutionMode::Local) {
+                config.set_extension(Arc::new(DeltaReplayCache::new(
+                    self.config.execution.delta_snapshot_cache.ttl,
+                )));
+            }
             config.set_extension(cache);
         }
         if let Some(cache) = iceberg_metadata_cache {

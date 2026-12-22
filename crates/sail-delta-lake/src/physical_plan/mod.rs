@@ -26,6 +26,8 @@ mod metadata_stats_exec;
 mod path_decode;
 mod path_key;
 mod remove_actions_exec;
+mod replay_cache;
+pub use replay_cache::DeltaReplayCache;
 mod scan_by_adds_exec;
 mod variant_stat;
 mod write_context;

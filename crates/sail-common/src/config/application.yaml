@@ -581,26 +581,6 @@
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
 
-- key: execution.delta_auto_replay.num_files_threshold
-  type: number
-  default: "10000"
-  description: |
-    Minimum active file count for automatically using Delta log replay.
-    When the version checksum omits the file list, either this threshold or the table size
-    threshold can trigger replay. An explicit metadataAsDataRead option takes precedence.
-    A nonpositive value disables the file count threshold.
-  experimental: true
-
-- key: execution.delta_auto_replay.table_size_bytes_threshold
-  type: number
-  default: "10737418240"
-  description: |
-    Minimum Delta table size in bytes for automatically using log replay.
-    When the version checksum omits the file list, either this threshold or the file count
-    threshold can trigger replay. An explicit metadataAsDataRead option takes precedence.
-    A nonpositive value disables the table size threshold.
-  experimental: true
-
 - key: execution.iceberg_metadata_cache.type
   type: string
   default: "global"

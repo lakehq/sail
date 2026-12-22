@@ -21,6 +21,7 @@ use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::TryStreamExt;
 
+use super::replay_cache::ReplayFill;
 use crate::datasource::pruning::widen_timestamp_max_stat;
 use crate::schema::type_widening::is_supported_type_change;
 use crate::spec::fields::{
@@ -37,6 +38,7 @@ pub struct DeltaMetadataStatsExec {
     stats_schema: SchemaRef,
     output_schema: SchemaRef,
     cache: Arc<PlanProperties>,
+    pub(super) fill: Option<Arc<ReplayFill>>,
 }
 
 impl DeltaMetadataStatsExec {
@@ -77,6 +79,7 @@ impl DeltaMetadataStatsExec {
             stats_schema,
             output_schema,
             cache,
+            fill: None,
         }
     }
 
@@ -436,10 +439,9 @@ impl ExecutionPlan for DeltaMetadataStatsExec {
                 "DeltaMetadataStatsExec requires exactly one child when used as a unary node"
             );
         }
-        Ok(Arc::new(Self::new(
-            Arc::clone(&children[0]),
-            Arc::clone(&self.stats_schema),
-        )))
+        let mut plan = Self::new(Arc::clone(&children[0]), Arc::clone(&self.stats_schema));
+        plan.fill = self.fill.as_ref().map(|fill| fill.fresh());
+        Ok(Arc::new(plan))
     }
 
     fn execute(
@@ -448,7 +450,7 @@ impl ExecutionPlan for DeltaMetadataStatsExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let schema = Arc::clone(&self.output_schema);
-        let input_stream = self.input.execute(partition, context)?;
+        let input_stream = self.input.execute(partition, Arc::clone(&context))?;
         let exec = self.clone();
         let stream_schema = Arc::clone(&schema);
 
@@ -483,7 +485,17 @@ impl ExecutionPlan for DeltaMetadataStatsExec {
             }
         });
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        let stream: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(schema, stream));
+        match &self.fill {
+            Some(fill) => Ok(fill.wrap(
+                context,
+                partition,
+                self.properties().output_partitioning().partition_count(),
+                stream,
+            )),
+            None => Ok(stream),
+        }
     }
 }
 
@@ -511,6 +523,7 @@ impl Clone for DeltaMetadataStatsExec {
             stats_schema: Arc::clone(&self.stats_schema),
             output_schema: Arc::clone(&self.output_schema),
             cache: self.cache.clone(),
+            fill: self.fill.clone(),
         }
     }
 }
