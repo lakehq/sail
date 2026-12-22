@@ -506,10 +506,11 @@ impl CatalogManager {
     pub fn validate_alter_table<T: AsRef<str>>(
         &self,
         table: &[T],
+        format: Option<&str>,
         options: &AlterTableOptions,
     ) -> CatalogResult<()> {
         let (provider, _, _) = self.resolve_object(table)?;
-        provider.validate_alter_table(options)
+        provider.validate_alter_table(format, options)
     }
 
     pub async fn alter_table<T: AsRef<str>>(

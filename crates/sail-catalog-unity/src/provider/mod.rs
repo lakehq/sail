@@ -1093,10 +1093,20 @@ impl CatalogProvider for UnityCatalogProvider {
         }
     }
 
-    fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
+    fn validate_alter_table(
+        &self,
+        format: Option<&str>,
+        options: &AlterTableOptions,
+    ) -> CatalogResult<()> {
         if matches!(options, AlterTableOptions::SetLocation { .. }) {
             return Err(CatalogError::NotSupported(
                 "Unity Catalog does not support ALTER TABLE SET LOCATION".to_string(),
+            ));
+        }
+        if !format.is_some_and(|format| format.eq_ignore_ascii_case("delta")) {
+            return Err(CatalogError::NotSupported(
+                "Unity Catalog does not support ALTER TABLE metadata updates for non-Delta tables"
+                    .to_string(),
             ));
         }
         Ok(())
@@ -1108,19 +1118,8 @@ impl CatalogProvider for UnityCatalogProvider {
         _table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        if matches!(options, AlterTableOptions::SetLocation { .. }) {
-            return Err(CatalogError::NotSupported(
-                "Unity Catalog does not support ALTER TABLE SET LOCATION".to_string(),
-            ));
-        }
-        // Delta tables synchronize metadata through `commit_delta_table` (managed catalog-managed)
-        // or `sync_delta_table_metadata` (external / filesystem-committed). Unity Catalog has no
-        // general-purpose schema/property update endpoint for non-Delta tables.
-        Err(CatalogError::NotSupported(
-            "Unity Catalog does not support ALTER TABLE metadata updates for non-Delta tables; \
-             only Delta tables are supported"
-                .to_string(),
-        ))
+        // Delta updates are handled by the dedicated commit and synchronization hooks.
+        self.validate_alter_table(None, &options)
     }
 
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {

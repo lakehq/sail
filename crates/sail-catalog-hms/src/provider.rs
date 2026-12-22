@@ -1644,7 +1644,11 @@ impl CatalogProvider for HmsCatalogProvider {
         }
     }
 
-    fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
+    fn validate_alter_table(
+        &self,
+        _format: Option<&str>,
+        options: &AlterTableOptions,
+    ) -> CatalogResult<()> {
         match options {
             AlterTableOptions::SetTableProperties { properties } => {
                 reject_spark_properties(properties)

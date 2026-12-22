@@ -458,7 +458,11 @@ pub trait CatalogProvider: Send + Sync {
     }
 
     /// Validates catalog restrictions before lakehouse storage metadata is changed.
-    fn validate_alter_table(&self, _options: &AlterTableOptions) -> CatalogResult<()> {
+    fn validate_alter_table(
+        &self,
+        _format: Option<&str>,
+        _options: &AlterTableOptions,
+    ) -> CatalogResult<()> {
         Ok(())
     }
 

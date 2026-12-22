@@ -324,6 +324,65 @@ async fn test_external_delta_sync_v1_sends_metadata_protocol_domain_and_snapshot
 }
 
 #[tokio::test]
+async fn test_external_delta_sync_preserves_catalog_properties_and_removes_unset_keys() {
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    mount_load_table(
+        &server,
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "metadata": {
+                "table-uuid": DELTA_TABLE_ID,
+                "table-type": "EXTERNAL",
+                "last-commit-version": 1,
+                "properties": {
+                    "missed.removal": "x",
+                    "option.unset": "y",
+                    "spark.sql.unset": "z",
+                    "io.unitycatalog.tableId": DELTA_TABLE_ID,
+                    "delta.minReaderVersion": "1",
+                    "delta.lastUpdateVersion": "1",
+                    "delta.feature.someFeature": "supported",
+                    "option.storage": "location",
+                    "spark.sql.sources.provider": "delta",
+                    "transient_lastDdlTime": "1",
+                    "provider": "delta",
+                }
+            }
+        })),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path(DELTA_TABLE_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let mut sync = sample_external_metadata_sync(true);
+    let base = sync.delta_log.base_metadata.as_mut().unwrap();
+    base.configuration.insert("option.unset".into(), "y".into());
+    base.configuration
+        .insert("spark.sql.unset".into(), "z".into());
+    provider
+        .sync_delta_table_metadata(&database, "events", sync)
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+    let removals = body["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|update| update["action"] == "remove-properties")
+        .unwrap();
+    assert_eq!(
+        removals["removals"],
+        serde_json::json!(["missed.removal", "option.unset", "spark.sql.unset"])
+    );
+}
+
+#[tokio::test]
 async fn test_external_delta_sync_non_external_skips_v1_updates() {
     let server = MockServer::start().await;
     let provider = mock_provider(&server, "main");
@@ -346,7 +405,7 @@ async fn test_external_delta_sync_non_external_skips_v1_updates() {
 #[tokio::test]
 async fn test_external_delta_sync_noop_metadata_skips_update_request() {
     let server = MockServer::start().await;
-    mount_external_table(&server, 3).await;
+    mount_external_table(&server, 1).await;
     let provider = mock_provider(&server, "main");
     let database = Namespace::try_from(vec!["default"]).unwrap();
     let unchanged = DeltaMetadataInfo {
@@ -378,7 +437,10 @@ async fn test_external_delta_sync_noop_metadata_skips_update_request() {
     );
     assert_eq!(
         received_targets(&server).await,
-        vec!["GET /delta/v1/config?catalog=main&protocol-versions=1.0"]
+        vec![
+            "GET /delta/v1/config?catalog=main&protocol-versions=1.0",
+            &format!("GET {DELTA_TABLE_PATH}")
+        ]
     );
 }
 
@@ -775,7 +837,9 @@ async fn test_validate_and_alter_table_rejects_set_location_and_non_delta() {
     let set_location = AlterTableOptions::SetLocation {
         location: "s3://bucket/new".to_string(),
     };
-    let err = provider.validate_alter_table(&set_location).unwrap_err();
+    let err = provider
+        .validate_alter_table(Some("delta"), &set_location)
+        .unwrap_err();
     assert!(
         matches!(&err, CatalogError::NotSupported(msg) if msg.contains("SET LOCATION")),
         "{err}"
@@ -793,7 +857,9 @@ async fn test_validate_and_alter_table_rejects_set_location_and_non_delta() {
         properties: vec![("k".to_string(), "v".to_string())],
     };
     // Validation allows Delta tables to proceed; direct alter_table (used by non-Delta tables) rejects.
-    provider.validate_alter_table(&set_props).unwrap();
+    provider
+        .validate_alter_table(Some("delta"), &set_props)
+        .unwrap();
     let err = provider
         .alter_table(&database, "t", set_props)
         .await

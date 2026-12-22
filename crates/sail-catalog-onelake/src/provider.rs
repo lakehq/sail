@@ -545,8 +545,12 @@ impl CatalogProvider for OneLakeCatalogProvider {
             .await
     }
 
-    fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
-        self.inner.validate_alter_table(options)
+    fn validate_alter_table(
+        &self,
+        format: Option<&str>,
+        options: &AlterTableOptions,
+    ) -> CatalogResult<()> {
+        self.inner.validate_alter_table(format, options)
     }
 
     async fn alter_table(
