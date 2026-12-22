@@ -217,3 +217,32 @@ def test_glue_delta_retry_synchronizes_primitive_types(spark, tmp_path, moto_end
         assert set((tmp_path / "_delta_log").glob("*.json")) == versions
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_glue_delta_nested_type_change_uses_resolved_field(spark, tmp_path, moto_endpoint):
+    table = "resolved_type"
+    name = f"test_db.{table}"
+    alias = "test_db.other_registration"
+    client = _glue_client(moto_endpoint)
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    try:
+        spark.conf.set(key, "true")
+        spark.sql(
+            f"CREATE TABLE {name} (s STRUCT<i: INT, `\u0131`: STRING>) USING delta LOCATION '{tmp_path.as_uri()}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true', 'delta.columnMapping.mode'='name')"
+        )
+        spark.sql(f"CREATE TABLE {alias} USING delta LOCATION '{tmp_path.as_uri()}'")
+        spark.sql(f"ALTER TABLE {alias} DROP COLUMN s.`\u0131`")
+        spark.conf.set(key, "false")
+        # The spelling in the SQL still exists in this registration's stale
+        # descriptor. Only i remains in the authoritative schema.
+        for _ in range(2):
+            spark.sql(f"ALTER TABLE {name} ALTER COLUMN s.`\u0131` TYPE BIGINT")
+            assert spark.table(name).schema["s"].dataType.simpleString() == "struct<i:bigint>"
+            stored = client.get_table(DatabaseName="test_db", Name=table)["Table"]
+            assert stored["StorageDescriptor"]["Columns"][0]["Type"] == "struct<i:bigint,\u0131:string>"
+    finally:
+        spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {alias}")
+        spark.sql(f"DROP TABLE IF EXISTS {name}")

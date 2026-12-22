@@ -2500,13 +2500,26 @@ impl DeltaLakeSource {
         let type_changes = collect_type_changes(&current_kernel, &candidate_kernel)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
-        if type_changes.is_empty() {
-            // A retry after a failed external catalog update must still sync the
-            // leaf. Replacing a whole container would discard nested metadata.
-            let catalog_updated = !is_primitive || snapshot.protocol().is_catalog_managed();
+        if type_changes.is_empty() && (!is_primitive || snapshot.protocol().is_catalog_managed()) {
+            // Replacing a whole container would discard nested metadata.
             return Ok(LakeSourceAlterTableResult {
-                catalog_updated,
-                schema: (!catalog_updated).then(|| Arc::new(snapshot.schema().clone())),
+                catalog_updated: true,
+                ..Default::default()
+            });
+        }
+        let mut resolved = Vec::with_capacity(column_path.len());
+        let field = resolve_operation_column_field(
+            &candidate_kernel,
+            &column_path,
+            &column_path,
+            &mut resolved,
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if type_changes.is_empty() {
+            // Retry a failed external catalog sync without writing a new version.
+            return Ok(LakeSourceAlterTableResult {
+                resolved_column_path: Some(resolved),
+                schema: Some(Arc::new(snapshot.schema().clone())),
                 ..Default::default()
             });
         }
@@ -2535,7 +2548,12 @@ impl DeltaLakeSource {
             }
         }
 
-        let operation_column = operation_column_json(&candidate_kernel, &column_path)
+        crate::schema::dependencies::check_type_change(
+            current_metadata.configuration(),
+            &current_kernel,
+            &resolved,
+        )?;
+        let operation_column = operation_column_json_for_field(&field, &resolved)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let candidate_kernel = add_type_widening_metadata(&current_kernel, &candidate_kernel)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -2563,6 +2581,7 @@ impl DeltaLakeSource {
         .await?;
         Ok(LakeSourceAlterTableResult {
             catalog_updated,
+            resolved_column_path: Some(resolved),
             schema: Some(schema),
             ..Default::default()
         })

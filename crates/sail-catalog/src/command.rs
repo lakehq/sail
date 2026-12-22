@@ -1325,6 +1325,12 @@ impl CatalogCommand {
                     // DESCRIBE/SHOW metadata.
                     if !result.catalog_updated {
                         let mut catalog_options = catalog_sync_alter_options(&format, &options)?;
+                        if let Some(path) = result.resolved_column_path
+                            && let AlterTableOptions::AlterColumnType { name, .. } =
+                                &mut catalog_options
+                        {
+                            *name = path;
+                        }
                         if let Some(schema) = result.schema {
                             if let AlterTableOptions::ReplaceColumns { fields, .. } =
                                 &mut catalog_options
