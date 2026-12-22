@@ -19,8 +19,7 @@ use datafusion::datasource::file_format::file_compression_type::FileCompressionT
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
-    FileScanConfig, FileScanConfigBuilder, FileSink, FileSinkConfig, FileSource, JsonSource,
-    ParquetSource,
+    FileScanConfig, FileScanConfigBuilder, FileSink, FileSinkConfig, FileSource, ParquetSource,
 };
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::{DataSource, DataSourceExec};
@@ -131,6 +130,7 @@ use sail_data_source::formats::avro::{AvroSink, AvroSource};
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
 use sail_data_source::formats::csv::CsvSource;
+use sail_data_source::formats::json::JsonSource as SailJsonSource;
 use sail_data_source::formats::noop::NoopSinkExec;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::formats::python::{
@@ -784,7 +784,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(JsonSource::new(table_schema)),
+                    Arc::new(SailJsonSource::new(table_schema)),
                 )?;
                 let source = FileScanConfigBuilder::from(source)
                     .with_file_compression_type(file_compression_type)
@@ -3392,7 +3392,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         file_validators,
                         immutable_files,
                     })
-                } else if file_source.is::<JsonSource>() {
+                } else if file_source.is::<SailJsonSource>()
+                    || file_source.is::<datafusion::datasource::physical_plan::JsonSource>()
+                {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
                         self,

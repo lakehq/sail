@@ -10,11 +10,14 @@ use crate::options::r#gen::{JsonReadOptions, JsonWriteOptions};
 
 // Some of the code in the `read` and `write` modules is adapted from the DataFusion `JsonFormat` implementation.
 
+mod coerce;
 mod options;
 mod read;
+mod source;
 mod write;
 
 pub use read::JsonReadFormat;
+pub use source::JsonSource;
 pub use write::JsonWriteFormat;
 
 pub type JsonDataSource = ListingDataSource<JsonFormatFactory>;
