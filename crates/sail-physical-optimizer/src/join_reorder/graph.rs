@@ -248,8 +248,15 @@ impl QueryGraph {
             .collect()
     }
 
-    /// Returns true when a candidate CSG-CMP pair can be emitted without crossing a
-    /// non-commutative join boundary.
+    /// Returns true when a candidate CSG-CMP pair can be emitted in the given `(left, right)`
+    /// orientation without violating non-inner join ordering or orientation constraints.
+    ///
+    /// For `Left` / `LeftSemi` / `LeftAnti` edges, the non-preserved side (`right_endpoint`) is
+    /// encapsulated as an atomic unit: it cannot participate in any other join before this edge
+    /// is applied, and when this edge is applied `right` must equal `right_endpoint` while `left`
+    /// may be any superset of `left_endpoint` (allowing preserved-side inner/semi/anti joins to
+    /// commute freely below or above this edge). `Right` / `RightSemi` / `RightAnti` are handled
+    /// symmetrically.
     pub fn is_join_pair_legal(
         &self,
         left: JoinSet,
@@ -258,41 +265,78 @@ impl QueryGraph {
     ) -> bool {
         let parent = left | right;
 
+        let mut has_non_inner = false;
+        for &edge_index in edge_indices {
+            let Some(edge) = self.edges.get(edge_index) else {
+                return false;
+            };
+            if !edge.join_set.is_subset(&parent) {
+                return false;
+            }
+            if edge.join_type != JoinType::Inner {
+                has_non_inner = true;
+            }
+        }
+        // Never mix a non-inner edge with another edge in one physical HashJoinExec.
+        if has_non_inner && edge_indices.len() != 1 {
+            return false;
+        }
+
         for (edge_index, edge) in self.edges.iter().enumerate() {
             if edge.join_type == JoinType::Inner {
                 continue;
             }
 
-            let barrier = edge.join_set;
-            let overlaps_barrier = !parent.is_disjoint(&barrier);
-            if !overlaps_barrier {
-                continue;
-            }
-
-            // Do not join a partial non-inner region with outside relations. The non-inner join
-            // must be materialized as its original semantic unit before outside joins can use it.
-            if !parent.is_subset(&barrier) && !barrier.is_subset(&parent) {
-                return false;
-            }
-
             let emits_this_edge = edge_indices.contains(&edge_index);
-            if parent == barrier {
-                // The plan for a non-inner join's full original region must be formed by that
-                // non-inner edge, not by an unrelated inner/cross edge over the same relation set.
-                if !emits_this_edge {
-                    return false;
+            match edge.join_type {
+                JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti => {
+                    let non_preserved = edge.right_endpoint;
+                    if emits_this_edge {
+                        if right != non_preserved || !edge.left_endpoint.is_subset(&left) {
+                            return false;
+                        }
+                    } else if !parent.is_disjoint(&non_preserved)
+                        && !edge.join_set.is_subset(&left)
+                        && !edge.join_set.is_subset(&right)
+                    {
+                        return false;
+                    }
                 }
-
-                // Preserve original left/right orientation for non-inner joins. Full joins are
-                // commutative in principle, but keeping the original orientation avoids output-map
-                // and null-supplying-side surprises in this conservative implementation.
-                if !(edge.left_endpoint.is_subset(&left) && edge.right_endpoint.is_subset(&right)) {
-                    return false;
+                JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => {
+                    let non_preserved = edge.left_endpoint;
+                    if emits_this_edge {
+                        if left != non_preserved || !edge.right_endpoint.is_subset(&right) {
+                            return false;
+                        }
+                    } else if !parent.is_disjoint(&non_preserved)
+                        && !edge.join_set.is_subset(&left)
+                        && !edge.join_set.is_subset(&right)
+                    {
+                        return false;
+                    }
                 }
-            } else if emits_this_edge {
-                // A non-inner edge must not be applied after outside relations have already been
-                // joined into either side.
-                return false;
+                JoinType::Full | JoinType::LeftMark | JoinType::RightMark => {
+                    let barrier = edge.join_set;
+                    if parent.is_disjoint(&barrier) {
+                        continue;
+                    }
+                    if !parent.is_subset(&barrier) && !barrier.is_subset(&parent) {
+                        return false;
+                    }
+                    if parent == barrier {
+                        if !emits_this_edge {
+                            return false;
+                        }
+                        if !(edge.left_endpoint.is_subset(&left)
+                            && edge.right_endpoint.is_subset(&right))
+                        {
+                            return false;
+                        }
+                    } else if emits_this_edge {
+                        return false;
+                    }
+                }
+                JoinType::Inner => unreachable!(),
             }
         }
 
@@ -305,6 +349,26 @@ impl QueryGraph {
             self.edges
                 .get(idx)
                 .is_some_and(|edge| edge.join_type == JoinType::Inner)
+        })
+    }
+
+    /// Returns true when downstream `JoinSelection` may flip the build and probe sides of this
+    /// join (converting e.g. `Left` <-> `Right`, `LeftSemi` <-> `RightSemi`, `LeftAnti` <->
+    /// `RightAnti`), so DP costing should use the cheaper of the two build/probe orientations.
+    pub fn can_swap_build_probe_cost(&self, edge_indices: &[usize]) -> bool {
+        edge_indices.iter().all(|&idx| {
+            self.edges.get(idx).is_some_and(|edge| {
+                matches!(
+                    edge.join_type,
+                    JoinType::Inner
+                        | JoinType::Left
+                        | JoinType::Right
+                        | JoinType::LeftSemi
+                        | JoinType::RightSemi
+                        | JoinType::LeftAnti
+                        | JoinType::RightAnti
+                )
+            })
         })
     }
 
@@ -636,5 +700,124 @@ mod tests {
             "a partial non-inner boundary cannot join with outside relations"
         );
         assert!(graph.is_join_pair_legal(ab, c, &[1]));
+    }
+
+    #[test]
+    fn test_preserved_side_inner_join_can_commute_across_left_outer_join() {
+        use datafusion::logical_expr::JoinType;
+        use datafusion::physical_expr::expressions::Column;
+
+        let mut graph = QueryGraph::new();
+        for relation_id in 0..3 {
+            graph.add_relation(create_test_relation(relation_id));
+        }
+
+        let dummy_filter =
+            Arc::new(Column::new("col1", 0)) as Arc<dyn datafusion::physical_expr::PhysicalExpr>;
+        // Edge 0: S (0) LEFT JOIN R (1)
+        graph
+            .add_edge(JoinEdge::new(
+                JoinSet::new_singleton(0).unwrap(),
+                JoinSet::new_singleton(1).unwrap(),
+                dummy_filter.clone(),
+                JoinType::Left,
+                vec![],
+            ))
+            .unwrap();
+        // Edge 1: S (0) INNER JOIN D (2) — only references preserved side S
+        graph
+            .add_edge(JoinEdge::new(
+                JoinSet::new_singleton(0).unwrap(),
+                JoinSet::new_singleton(2).unwrap(),
+                dummy_filter,
+                JoinType::Inner,
+                vec![],
+            ))
+            .unwrap();
+
+        let s = JoinSet::new_singleton(0).unwrap();
+        let r = JoinSet::new_singleton(1).unwrap();
+        let d = JoinSet::new_singleton(2).unwrap();
+        let sd = s | d;
+
+        // S INNER JOIN D first is legal
+        assert!(graph.is_join_pair_legal(s, d, &[1]));
+        // (S INNER JOIN D) LEFT JOIN R is legal
+        assert!(graph.is_join_pair_legal(sd, r, &[0]));
+        // Reversed orientation R LEFT JOIN (S INNER JOIN D) is illegal
+        assert!(!graph.is_join_pair_legal(r, sd, &[0]));
+        // Non-preserved leaf R cannot join D directly before LEFT JOIN
+        assert!(!graph.is_join_pair_legal(r, d, &[]));
+    }
+
+    #[test]
+    fn test_right_preserving_non_inner_join_legality() {
+        use datafusion::logical_expr::JoinType;
+        use datafusion::physical_expr::expressions::Column;
+
+        let dummy_filter =
+            Arc::new(Column::new("col1", 0)) as Arc<dyn datafusion::physical_expr::PhysicalExpr>;
+
+        for join_type in [JoinType::Right, JoinType::RightSemi, JoinType::RightAnti] {
+            let mut graph = QueryGraph::new();
+            for relation_id in 0..3 {
+                graph.add_relation(create_test_relation(relation_id));
+            }
+            // Edge 0: R (0, non-preserved) RIGHT/RIGHT_SEMI/RIGHT_ANTI JOIN S (1, preserved)
+            graph
+                .add_edge(JoinEdge::new(
+                    JoinSet::new_singleton(0).unwrap(),
+                    JoinSet::new_singleton(1).unwrap(),
+                    dummy_filter.clone(),
+                    join_type,
+                    vec![],
+                ))
+                .unwrap();
+            // Edge 1: S (1, preserved) INNER JOIN D (2)
+            graph
+                .add_edge(JoinEdge::new(
+                    JoinSet::new_singleton(1).unwrap(),
+                    JoinSet::new_singleton(2).unwrap(),
+                    dummy_filter.clone(),
+                    JoinType::Inner,
+                    vec![],
+                ))
+                .unwrap();
+
+            let r = JoinSet::new_singleton(0).unwrap();
+            let s = JoinSet::new_singleton(1).unwrap();
+            let d = JoinSet::new_singleton(2).unwrap();
+            let sd = s | d;
+
+            // Preserved-side inner join S INNER JOIN D first is legal
+            assert!(
+                graph.is_join_pair_legal(s, d, &[1]),
+                "{join_type:?}: S ⋈ D should be legal"
+            );
+            // R <join_type> (S ⋈ D) is legal
+            assert!(
+                graph.is_join_pair_legal(r, sd, &[0]),
+                "{join_type:?}: R join (S ⋈ D) should be legal"
+            );
+            // Reversed orientation (S ⋈ D) <join_type> R is illegal
+            assert!(
+                !graph.is_join_pair_legal(sd, r, &[0]),
+                "{join_type:?}: reversed orientation must be illegal"
+            );
+            // Premature join of non-preserved leaf R with D before edge 0 is illegal
+            assert!(
+                !graph.is_join_pair_legal(r, d, &[]),
+                "{join_type:?}: non-preserved leaf R cannot join D prematurely"
+            );
+            assert!(
+                !graph.is_join_pair_legal(d, r, &[]),
+                "{join_type:?}: non-preserved leaf R cannot join D prematurely (swapped)"
+            );
+            // Mixing non-inner edge 0 with inner edge 1 in a single join is illegal
+            assert!(
+                !graph.is_join_pair_legal(r, sd, &[0, 1]),
+                "{join_type:?}: mixing non-inner and inner edges must be illegal"
+            );
+        }
     }
 }

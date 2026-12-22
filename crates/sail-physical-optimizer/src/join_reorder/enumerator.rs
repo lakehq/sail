@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use datafusion::common::stats::Precision;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::JoinType;
 use log::{trace, warn};
 
 use crate::join_reorder::JoinReorderOptions;
@@ -551,50 +552,66 @@ impl PlanEnumerator {
     ) -> Result<f64> {
         let parent = left | right;
 
+        let (ordered_left, ordered_right) =
+            if self
+                .query_graph
+                .is_join_pair_legal(left, right, edge_indices)
+            {
+                (left, right)
+            } else if self
+                .query_graph
+                .is_join_pair_legal(right, left, edge_indices)
+            {
+                (right, left)
+            } else {
+                return Ok(f64::INFINITY);
+            };
+
         // Both subplans must exist in the DP table
-        let left_plan = match self.dp_table.get(&left) {
+        let left_plan = match self.dp_table.get(&ordered_left) {
             Some(p) => p.clone(),
             None => return Ok(f64::INFINITY),
         };
-        let right_plan = match self.dp_table.get(&right) {
+        let right_plan = match self.dp_table.get(&ordered_right) {
             Some(p) => p.clone(),
             None => return Ok(f64::INFINITY),
         };
 
-        if !self
-            .query_graph
-            .is_join_pair_legal(left, right, edge_indices)
-        {
-            return Ok(f64::INFINITY);
-        }
+        let join_type = self.query_graph.join_type_for_edges(edge_indices)?;
 
         // Estimate join cardinality and cost
-        let new_cardinality = self.cardinality_estimator.estimate_join_cardinality(
-            left,
-            right,
-            left_plan.cardinality,
-            right_plan.cardinality,
-        );
+        let new_cardinality = self
+            .cardinality_estimator
+            .estimate_join_cardinality_for_type(
+                ordered_left,
+                ordered_right,
+                left_plan.cardinality,
+                right_plan.cardinality,
+                join_type,
+            );
+        let forward_cost = self
+            .cost_model
+            .compute_cost(&left_plan, &right_plan, new_cardinality);
         let (physical_left, physical_right, mut new_cost) =
             if self.query_graph.can_swap_physical_order(edge_indices) {
-                let forward_cost =
-                    self.cost_model
-                        .compute_cost(&left_plan, &right_plan, new_cardinality);
                 let reverse_cost =
                     self.cost_model
                         .compute_cost(&right_plan, &left_plan, new_cardinality);
                 if reverse_cost < forward_cost {
-                    (right, left, reverse_cost)
+                    (ordered_right, ordered_left, reverse_cost)
                 } else {
-                    (left, right, forward_cost)
+                    (ordered_left, ordered_right, forward_cost)
                 }
-            } else {
-                (
-                    left,
-                    right,
+            } else if self.query_graph.can_swap_build_probe_cost(edge_indices) {
+                // Keep semantic left/right orientation for non-inner joins, but cost using the
+                // cheaper build/probe orientation since downstream `JoinSelection` can swap
+                // Left<->Right / LeftSemi<->RightSemi / LeftAnti<->RightAnti.
+                let reverse_cost =
                     self.cost_model
-                        .compute_cost(&left_plan, &right_plan, new_cardinality),
-                )
+                        .compute_cost(&right_plan, &left_plan, new_cardinality);
+                (ordered_left, ordered_right, forward_cost.min(reverse_cost))
+            } else {
+                (ordered_left, ordered_right, forward_cost)
             };
         if self.should_apply_fact_anchor_penalty(parent, edge_indices) {
             let mut penalty = new_cardinality * self.options.fact_anchor_penalty_multiplier;
@@ -675,14 +692,41 @@ impl PlanEnumerator {
                 .ok_or_else(|| DataFusionError::Internal("Single relation not found".to_string()));
         }
 
-        // Start from the largest base relation (typically fact table in star/snowflake schemas).
+        // Collect relations encapsulated as non-preserved leaves of non-inner edges.
+        // Starting greedy enumeration from a non-preserved leaf fails whenever its preserved
+        // endpoint spans multiple relations (no single-relation extension is legal).
+        let mut non_preserved_leaves = JoinSet::new();
+        for edge in &self.query_graph.edges {
+            match edge.join_type {
+                JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti => {
+                    non_preserved_leaves |= edge.right_endpoint;
+                }
+                JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => {
+                    non_preserved_leaves |= edge.left_endpoint;
+                }
+                _ => {}
+            }
+        }
+
+        // Start from the largest core (non-encapsulated) base relation (typically fact table in
+        // star/snowflake schemas), falling back to all relations if every relation is marked.
         let start_relation = self
             .query_graph
             .relations
             .iter()
+            .filter(|relation| {
+                JoinSet::new_singleton(relation.relation_id)
+                    .is_ok_and(|s| non_preserved_leaves.is_disjoint(&s))
+            })
             .max_by(|left, right| {
                 left.initial_cardinality
                     .total_cmp(&right.initial_cardinality)
+            })
+            .or_else(|| {
+                self.query_graph.relations.iter().max_by(|left, right| {
+                    left.initial_cardinality
+                        .total_cmp(&right.initial_cardinality)
+                })
             })
             .map(|relation| relation.relation_id)
             .ok_or_else(|| {
@@ -698,6 +742,7 @@ impl PlanEnumerator {
         // Grow the plan one relation at a time to preserve left-deep shape.
         while remaining.bits() != 0 {
             let mut best_next_rel: Option<usize> = None;
+            let mut best_swap_sides = false;
             let mut best_edges = Vec::new();
             let mut best_cardinality = f64::INFINITY;
             let mut best_cost = f64::INFINITY;
@@ -719,20 +764,45 @@ impl PlanEnumerator {
                     continue;
                 }
 
-                let new_cardinality = self.cardinality_estimator.estimate_join_cardinality(
-                    current_set,
-                    next_set,
-                    current_plan.cardinality,
-                    next_plan.cardinality,
-                );
-                let new_cost =
-                    self.cost_model
-                        .compute_cost(&current_plan, next_plan, new_cardinality);
+                let (ordered_left, ordered_right, swap_sides) = if self
+                    .query_graph
+                    .is_join_pair_legal(current_set, next_set, &edge_indices)
+                {
+                    (current_set, next_set, false)
+                } else if self
+                    .query_graph
+                    .is_join_pair_legal(next_set, current_set, &edge_indices)
+                {
+                    (next_set, current_set, true)
+                } else {
+                    continue;
+                };
+
+                let join_type = self.query_graph.join_type_for_edges(&edge_indices)?;
+                let (l_plan, r_plan) = if swap_sides {
+                    (next_plan, &current_plan)
+                } else {
+                    (&current_plan, next_plan)
+                };
+
+                let new_cardinality = self
+                    .cardinality_estimator
+                    .estimate_join_cardinality_for_type(
+                        ordered_left,
+                        ordered_right,
+                        l_plan.cardinality,
+                        r_plan.cardinality,
+                        join_type,
+                    );
+                let new_cost = self
+                    .cost_model
+                    .compute_cost(l_plan, r_plan, new_cardinality);
 
                 if new_cardinality < best_cardinality
                     || (new_cardinality == best_cardinality && new_cost < best_cost)
                 {
                     best_next_rel = Some(next_rel);
+                    best_swap_sides = swap_sides;
                     best_edges = edge_indices;
                     best_cardinality = new_cardinality;
                     best_cost = new_cost;
@@ -743,6 +813,12 @@ impl PlanEnumerator {
             if best_next_rel.is_none() {
                 for next_rel in remaining.iter() {
                     let next_set = JoinSet::new_singleton(next_rel)?;
+                    if !self
+                        .query_graph
+                        .is_join_pair_legal(current_set, next_set, &[])
+                    {
+                        continue;
+                    }
                     let next_plan = self.dp_table.get(&next_set).ok_or_else(|| {
                         DataFusionError::Internal(format!(
                             "Leaf plan for relation {} not found in DP table",
@@ -760,6 +836,7 @@ impl PlanEnumerator {
                         || (new_cardinality == best_cardinality && new_cost < best_cost)
                     {
                         best_next_rel = Some(next_rel);
+                        best_swap_sides = false;
                         best_edges = Vec::new();
                         best_cardinality = new_cardinality;
                         best_cost = new_cost;
@@ -775,9 +852,14 @@ impl PlanEnumerator {
 
             let next_set = JoinSet::new_singleton(next_rel)?;
             let next_join_set = current_set | next_set;
+            let (left_set, right_set) = if best_swap_sides {
+                (next_set, current_set)
+            } else {
+                (current_set, next_set)
+            };
             let new_plan = Arc::new(DPPlan::new_join(
-                current_set,
-                next_set,
+                left_set,
+                right_set,
                 best_edges,
                 best_cost,
                 best_cardinality,
@@ -1528,6 +1610,58 @@ mod tests {
                 "Q85 must filter web_sales by date_dim first ({ws_rows} rows)"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_solve_greedy_skips_non_preserved_leaf_as_start_relation() -> Result<()> {
+        // (A (10 rows) INNER JOIN B (10 rows)) LEFT JOIN C (10000 rows) ON {A, B} = {C}
+        // C is the largest relation, but starting greedy from non-preserved leaf C cannot
+        // legally extend by A or B individually. Greedy must start from a core relation instead.
+        let mut graph = QueryGraph::new();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        for (id, rows) in [(0usize, 10.0), (1, 10.0), (2, 10_000.0)] {
+            let plan = Arc::new(EmptyExec::new(schema.clone()));
+            graph.add_relation(RelationNode::new(
+                plan,
+                id,
+                rows,
+                rows,
+                Statistics::new_unknown(&schema),
+            ));
+        }
+
+        let dummy_filter =
+            Arc::new(Column::new("c", 0)) as Arc<dyn datafusion::physical_expr::PhysicalExpr>;
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            dummy_filter.clone(),
+            JoinType::Inner,
+            vec![],
+        ))?;
+        graph.add_edge(JoinEdge::new(
+            JoinSet::from_iter([0, 1])?,
+            JoinSet::new_singleton(2)?,
+            dummy_filter,
+            JoinType::Left,
+            vec![],
+        ))?;
+
+        let mut enumerator = PlanEnumerator::new(
+            graph,
+            JoinReorderOptions {
+                emit_threshold: 1,
+                ..JoinReorderOptions::default()
+            },
+        );
+        let solved = enumerator.solve_with_status()?;
+        assert!(
+            solved.plan.is_none(),
+            "forced emit_threshold=1 should trigger greedy fallback"
+        );
+        let plan = enumerator.solve_greedy()?;
+        assert_eq!(plan.join_set, JoinSet::from_iter([0, 1, 2])?);
         Ok(())
     }
 }
