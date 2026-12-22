@@ -3169,60 +3169,57 @@ impl PlanResolver<'_> {
             super::delta::validate_no_duplicate_delta_fields(input.schema().as_arrow().fields())?;
         }
         if !sql_insert && matches!(column_match, WriteColumnMatch::ByName) {
-            // Validate the writer's schema before omitted nullable columns
-            // are filled with NULLs for the replacement.
-            let supplied = input
-                .schema()
-                .fields()
-                .iter()
-                .filter(|f| !f.data_type().is_null())
-                .collect::<Vec<_>>();
-            let generated = |c: &TableColumnStatus| {
-                c.generated_always_as.is_some()
-                    || c.identity.is_some()
-                    || info.has_column_default(c)
-            };
-            let mut partitions = info.columns.iter().filter(|c| c.is_partition);
-            if let Some(column) = partitions.find(|c| {
-                !generated(c)
-                    && !supplied
-                        .iter()
-                        .any(|f| spark_case_insensitive_name_eq(f.name(), &c.name))
-            }) {
-                return Err(PlanError::analysis(format!(
-                    "[DELTA_PARTITION_COLUMN_NOT_FOUND] Partition column `{}` not found in schema",
-                    column.name
-                )));
-            }
-            // Delta drops untyped NULL columns before writing Parquet.
-            if supplied.is_empty() && !info.columns.iter().any(generated) {
-                return Err(PlanError::analysis(
-                    "Cannot write a schema with an empty group",
-                ));
-            }
-            if info.columns.iter().any(|c| c.is_partition)
-                && supplied.iter().all(|f| {
-                    info.columns.iter().any(|c| {
-                        c.is_partition && spark_case_insensitive_name_eq(f.name(), &c.name)
-                    })
-                })
-                && !info.columns.iter().any(|c| !c.is_partition && generated(c))
-            {
-                return Err(PlanError::analysis(
-                    "[DELTA_NON_PARTITION_COLUMN_ABSENT.ALL_PARTITION_COLUMNS] Data written into Delta needs to contain at least one non-partitioned column",
-                ));
-            }
-            self.validate_delta_write_types(input.schema(), info, merge_schema)?;
+            self.validate_delta_writer_schema(input.schema(), info, merge_schema)?;
         }
         Ok(())
     }
 
-    pub(super) fn validate_delta_write_types(
+    // Check the original writer schema before column expressions or implicit
+    // NULLs can hide missing partition columns and incompatible input types.
+    pub(super) fn validate_delta_writer_schema(
         &self,
         input: &DFSchema,
         info: &TableInfo,
         merge_schema: bool,
     ) -> PlanResult<()> {
+        let supplied = input
+            .fields()
+            .iter()
+            .filter(|f| !f.data_type().is_null())
+            .collect::<Vec<_>>();
+        let generated = |c: &TableColumnStatus| {
+            c.generated_always_as.is_some() || c.identity.is_some() || info.has_column_default(c)
+        };
+        let mut partitions = info.columns.iter().filter(|c| c.is_partition);
+        if let Some(column) = partitions.find(|c| {
+            !generated(c)
+                && !supplied
+                    .iter()
+                    .any(|f| spark_case_insensitive_name_eq(f.name(), &c.name))
+        }) {
+            return Err(PlanError::analysis(format!(
+                "[DELTA_PARTITION_COLUMN_NOT_FOUND] Partition column `{}` not found in schema",
+                column.name
+            )));
+        }
+        // Delta drops untyped NULL columns before writing Parquet.
+        if supplied.is_empty() && !info.columns.iter().any(generated) {
+            return Err(PlanError::analysis(
+                "Cannot write a schema with an empty group",
+            ));
+        }
+        if info.columns.iter().any(|c| c.is_partition)
+            && supplied.iter().all(|f| {
+                info.columns
+                    .iter()
+                    .any(|c| c.is_partition && spark_case_insensitive_name_eq(f.name(), &c.name))
+            })
+            && !info.columns.iter().any(|c| !c.is_partition && generated(c))
+        {
+            return Err(PlanError::analysis(
+                "[DELTA_NON_PARTITION_COLUMN_ABSENT.ALL_PARTITION_COLUMNS] Data written into Delta needs to contain at least one non-partitioned column",
+            ));
+        }
         let widening = self.delta_write_widening(info, merge_schema)?;
         for field in input.fields() {
             if super::delta::has_untyped_collection_element(field.data_type(), false) {
@@ -3638,11 +3635,17 @@ impl PlanResolver<'_> {
                 }
             }
             WriteColumnMatch::ByName => {
+                let names_match: fn(&str, &str) -> bool =
+                    if info.format.eq_ignore_ascii_case("delta") {
+                        spark_case_insensitive_name_eq
+                    } else {
+                        str::eq_ignore_ascii_case
+                    };
                 for field in input.schema().fields() {
                     if !info
                         .columns
                         .iter()
-                        .any(|column| column.name.eq_ignore_ascii_case(field.name()))
+                        .any(|column| names_match(&column.name, field.name()))
                     {
                         return Err(PlanError::invalid(format!(
                             "column not found in target table: {}",
@@ -3655,7 +3658,7 @@ impl PlanResolver<'_> {
                         .schema()
                         .fields()
                         .iter()
-                        .filter(|f| f.name().eq_ignore_ascii_case(&table_col.name));
+                        .filter(|f| names_match(f.name(), &table_col.name));
                     let first = matches.next();
                     if matches.next().is_some() {
                         return Err(PlanError::invalid(format!(

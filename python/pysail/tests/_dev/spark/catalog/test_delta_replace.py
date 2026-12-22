@@ -1040,3 +1040,88 @@ def test_memory_delta_overwrite_omitted_nested_fields_in_collections(
         assert [(row.k[key].a, row.k[key].b, row.v) for row in spark.table(table).collect()] == [(None, 13, 7)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(("mode", "merge_schema"), [("static", False), ("dynamic", True)])
+def test_memory_delta_overwrite_requires_partition_column_before_defaults(
+    spark: SparkSession, tmp_path: Path, *, mode: str, merge_schema: bool
+) -> None:
+    table = "default.delta_overwrite_partition_required"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (k INT, p INT, v INT DEFAULT 7) USING delta "
+            f"PARTITIONED BY (p) LOCATION '{location}' TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1, 1, 7), (2, 2, 7)")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        writer = (
+            spark.sql("SELECT 11 AS k")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("partitionOverwriteMode", mode)
+            .option("mergeSchema", merge_schema)
+        )
+        with pytest.raises(PySparkException, match="DELTA_PARTITION_COLUMN_NOT_FOUND"):
+            writer.saveAsTable(table)
+        assert not spark.catalog.tableExists(table)
+        assert _delta_log_commits(table_dir) == commits
+        rows = spark.read.format("delta").load(str(table_dir)).orderBy("k").collect()
+        assert [(r.k, r.p, r.v) for r in rows] == [(1, 1, 7), (2, 2, 7)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(("expression", "expected"), [("DEFAULT 42", 42), ("GENERATED ALWAYS AS (k + 1)", 12)])
+def test_memory_delta_overwrite_computes_partition_column(
+    spark: SparkSession, tmp_path: Path, expression: str, expected: int
+) -> None:
+    table = "default.delta_overwrite_partition_expression"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    properties = "TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')" if "DEFAULT" in expression else ""
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (k INT, p INT {expression}, v INT) USING delta "
+            f"PARTITIONED BY (p) LOCATION '{location}' {properties}"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1, 2, 7)")
+        spark.sql(f"DROP TABLE {table}")
+        (
+            spark.sql("SELECT 11 AS k, 14 AS v")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .saveAsTable(table)
+        )
+        assert [(r.k, r.p, r.v) for r in spark.table(table).collect()] == [(11, expected, 14)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_memory_delta_overwrite_merge_schema_unicode_name(spark: SparkSession, tmp_path: Path) -> None:
+    table = "default.delta_overwrite_unicode"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (`é` STRING, v INT DEFAULT 7) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES ('old', 4)")
+        spark.sql(f"DROP TABLE {table}")
+        (
+            spark.sql("SELECT 'abc' AS `É`, 42 AS temp")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("mergeSchema", "true")
+            .saveAsTable(table)
+        )
+        assert spark.table(table).columns == ["é", "v", "temp"]
+        assert [tuple(row) for row in spark.table(table).collect()] == [("abc", 7, 42)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
