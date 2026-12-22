@@ -67,6 +67,8 @@ pub enum InvalidHandle {
     SessionClosed,
     #[error("Session not found.")]
     SessionNotFound,
+    #[error("Operation not found.")]
+    OperationNotFound,
 }
 
 impl SparkError {
@@ -346,6 +348,7 @@ impl SparkErrorClass {
                 InvalidHandle::SessionChanged => "INVALID_HANDLE.SESSION_CHANGED",
                 InvalidHandle::SessionClosed => "INVALID_HANDLE.SESSION_CLOSED",
                 InvalidHandle::SessionNotFound => "INVALID_HANDLE.SESSION_NOT_FOUND",
+                InvalidHandle::OperationNotFound => "INVALID_HANDLE.OPERATION_NOT_FOUND",
             },
             message_parameters: HashMap::from([("handle", handle.to_string())]),
             sql_state: "HY000",

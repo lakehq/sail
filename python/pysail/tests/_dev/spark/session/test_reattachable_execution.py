@@ -153,6 +153,49 @@ def test_sql_query_recovers_when_completion_response_is_lost(spark, monkeypatch)
     assert len(dropped) == 1
 
 
+def test_reattach_to_unknown_operation(raw_execution):
+    stub, request, metadata = raw_execution
+    reattach = pb.ReattachExecuteRequest(
+        session_id=request.session_id,
+        user_context=request.user_context,
+        operation_id=request.operation_id,
+    )
+    with pytest.raises(grpc.RpcError, match=r"INVALID_HANDLE\.OPERATION_NOT_FOUND"):
+        list(stub.ReattachExecute(reattach, metadata=metadata))
+
+
+def test_sql_query_recovers_when_initial_request_is_lost(spark, monkeypatch):
+    class Unavailable(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.UNAVAILABLE
+
+        def details(self):
+            return "connection lost"
+
+        def trailing_metadata(self):
+            return ()
+
+    stub = spark.client._stub  # noqa: SLF001
+    execute_plan = stub.ExecutePlan
+    operation_ids = []
+
+    def lose_first_request(request, **kwargs):
+        operation_ids.append(request.operation_id)
+        if len(operation_ids) > 1:
+            return execute_plan(request, **kwargs)
+
+        def disconnected():
+            raise Unavailable
+            yield
+
+        return disconnected()
+
+    monkeypatch.setattr(stub, "ExecutePlan", lose_first_request)
+    # The server does not know the operation, so the client sends the plan again.
+    assert spark.range(3).count() == 3  # noqa: PLR2004
+    assert operation_ids[0] == operation_ids[1]
+
+
 def test_sql_query_without_reattachment_has_no_completion_response(raw_execution):
     stub, request, metadata = raw_execution
     request.request_options.clear()
