@@ -122,7 +122,7 @@ runs:
     # So we turn it off to speed up the build and reduce the cache size.
     # Leave incremental compilation unchanged for other event types.
     - name: Turn off incremental compilation
-      if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'schedule' }}
+      if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
       run: |
         echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       shell: bash

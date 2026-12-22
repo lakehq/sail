@@ -15,8 +15,8 @@ The `default` suite contains the remaining tests.
 
 ## Selecting Suites in CI
 
-The Build workflow enables all suites except `slow`, `tpch`, `tpcds`, and `integration-*` by default for pull requests and pushes to the `main` branch.
-Scheduled builds enable every suite.
+The Build workflow enables all suites except `slow`, `tpch`, `tpcds`, and `integration-*` by default for pull requests and regular pushes to the `main` branch.
+Scheduled builds, every fifth first-parent commit pushed to `main`, and manual `workflow_dispatch` runs with full Python tests enabled run every suite.
 For a pull request, maintainers can change the selection to include integration tests or focus on particular suites.
 
 Python test discovery and selection run only when the workflow builds a Python package.
@@ -94,7 +94,7 @@ Avoid assigning a resource to ubiquitous fixtures such as the default Spark sess
 
 The counts in the checklist describe the discovered tests.
 The number executed depends on suite selection and version requirements.
-Pull request builds and builds on the `main` branch report partial coverage, while scheduled builds provide a full-suite coverage baseline.
+Pull request builds and regular builds on the `main` branch report partial coverage, while full-suite builds (scheduled, every fifth first-parent commit on `main`, or manual full runs) provide a full-suite coverage baseline.
 These coverage results are tracked separately so that partial runs do not replace the full baseline.
 
 ## Running Suites Locally
