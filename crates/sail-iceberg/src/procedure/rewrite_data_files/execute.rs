@@ -9,7 +9,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_common::{Result, exec_err, internal_datafusion_err, internal_err};
-use futures::{TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::extension::{EagerShuffleRead, task_context_with_extension};
 use url::Url;
@@ -289,16 +289,23 @@ impl RewriteCommitter {
         // Match every live file on this branch, including files outside the rewrite predicate
         // and groups whose rewrites failed. Puffin siblings are distinct by blob range.
         let selection = EntrySelection::live_data();
-        for manifest in manifests
+        let data_manifests: Vec<_> = manifests
             .entries()
             .iter()
             .filter(|m| m.content == ManifestContentType::Data)
-        {
-            for entry in manifest_entries(&store, manifest)
-                .await?
-                .into_iter()
-                .filter(|e| selection.matches(e))
-            {
+            .cloned()
+            .collect();
+        let entry_futures: Vec<_> = data_manifests
+            .into_iter()
+            .map(|manifest| {
+                let store = &store;
+                async move { manifest_entries(store, &manifest).await }
+            })
+            .collect();
+        let mut entry_stream =
+            stream::iter(entry_futures).buffered(crate::io::DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+        while let Some(entries) = entry_stream.try_next().await? {
+            for entry in entries.into_iter().filter(|e| selection.matches(e)) {
                 let sequence = entry.sequence_number.ok_or_else(|| {
                     internal_datafusion_err!("Missing Iceberg data sequence number")
                 })?;

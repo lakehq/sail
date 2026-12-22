@@ -11,9 +11,7 @@ use url::Url;
 
 use super::IcebergScan;
 use crate::datasource::predicate::Predicate;
-use crate::datasource::pruning::{
-    prune_data_files_by_partition_values, prune_manifests_by_partition_summaries,
-};
+use crate::datasource::pruning::prune_manifests_by_partition_summaries;
 use crate::io::{StoreContext, load_manifest_cached, load_snapshot_manifest_list};
 use crate::spec::delete_index::{DeleteFileIndex, MatchedDeletes};
 use crate::spec::snapshots::Operation;
@@ -51,6 +49,15 @@ pub(crate) struct IcebergScanPlan {
 }
 
 impl IcebergScanPlan {
+    #[cfg(test)]
+    pub(crate) fn from_tasks(tasks: Vec<IcebergFileScanTask>) -> Self {
+        Self {
+            tasks,
+            filters: Vec::new(),
+            limit: None,
+        }
+    }
+
     pub fn matches(&self, filters: &[Expr], limit: Option<usize>) -> bool {
         self.filters == filters && self.limit == limit
     }
@@ -96,6 +103,7 @@ impl IcebergScan {
                 ))?;
         }
         self.append_snapshots = Some(appends.into());
+        self.constraints = datafusion::common::Constraints::default();
         Ok(self)
     }
 
@@ -204,9 +212,7 @@ impl IcebergScan {
                 let residual = filters
                     .iter()
                     .filter(|filter| {
-                        !Predicate::new(&self.schema, filter)
-                            .file(&data_file, spec)
-                            .all_match()
+                        !Predicate::new(&self.schema, filter).file_all_match(&data_file, spec)
                     })
                     .cloned()
                     .collect();
@@ -288,6 +294,8 @@ impl IcebergScan {
             .iter()
             .map(|s| (s.spec_id(), s.clone()))
             .collect();
+        let predicate =
+            (!filters.is_empty()).then(|| Predicate::conjunction(&self.schema, filters));
 
         let mut manifest_stream = stream::iter(data_manifests)
             .map(|manifest_file| async move {
@@ -344,46 +352,16 @@ impl IcebergScan {
                 });
             }
 
-            // Early prune at manifest entry level using DataFusion predicate over metrics.
-            if !filters.is_empty() && !live_files.is_empty() {
-                // Preserve pairing by keying on file_path before/after prune.
-                let mut files_only: Vec<DataFile> = live_files
-                    .iter()
-                    .map(|file| file.data_file.clone())
-                    .collect();
-                let ids_by_path: HashMap<String, (i64, i64)> = live_files
-                    .into_iter()
-                    .map(|file| {
-                        (
-                            file.data_file.file_path,
-                            (file.data_sequence_number, file.added_snapshot_id),
-                        )
-                    })
-                    .collect();
-                if let Some(spec) = spec_map.get(&partition_spec_id) {
-                    files_only = prune_data_files_by_partition_values(
-                        files_only,
-                        &self.schema,
-                        spec,
-                        filters,
-                    );
-                }
-                let (kept, _mask) = crate::datasource::pruning::prune_files(
-                    filters,
-                    None,
-                    files_only,
-                    &self.schema,
+            // Early prune at manifest entry level using combined partition + file metrics.
+            if let Some(predicate) = &predicate
+                && !live_files.is_empty()
+            {
+                let spec = spec_map.get(&partition_spec_id);
+                out.extend(
+                    live_files
+                        .into_iter()
+                        .filter(|file| predicate.file(&file.data_file, spec).may_match()),
                 );
-                for df in kept {
-                    let (data_sequence_number, added_snapshot_id) = *ids_by_path
-                        .get(&df.file_path)
-                        .unwrap_or(&(parent_seq, manifest_file.added_snapshot_id));
-                    out.push(ManifestDataFile {
-                        data_file: df,
-                        data_sequence_number,
-                        added_snapshot_id,
-                    });
-                }
             } else {
                 out.extend(live_files);
             }

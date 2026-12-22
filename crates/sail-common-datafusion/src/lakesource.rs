@@ -443,6 +443,11 @@ pub enum LakeSourceAlterTableOperation {
         columns: Vec<Vec<String>>,
         case_sensitive: bool,
     },
+    /// Synchronizes a Delta IDENTITY column's high-water mark with existing table data.
+    SyncIdentity {
+        column_path: Vec<String>,
+        case_sensitive: bool,
+    },
 }
 
 /// A lakehouse data source with table metadata, DML, and DDL semantics.
@@ -661,6 +666,11 @@ pub trait LakeSource: DataSource {
                 not_impl_err!(
                     "CLUSTER BY alteration not supported for lake source '{}'",
                     self.name()
+                )
+            }
+            LakeSourceAlterTableOperation::SyncIdentity { .. } => {
+                not_impl_err!(
+                    "[DELTA_IDENTITY_COLUMNS_ALTER_NON_DELTA_FORMAT] ALTER TABLE ALTER COLUMN SYNC IDENTITY is only supported by Delta."
                 )
             }
         }?;

@@ -2,10 +2,10 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use datafusion::arrow::array::{RecordBatch, UInt32Array};
+use datafusion::arrow::array::{Array, Int32Array, Int64Array, RecordBatch, UInt32Array};
 use datafusion::arrow::compute::{SortColumn, lexsort_to_indices, take, take_record_batch};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::{
@@ -13,6 +13,7 @@ use datafusion::common::{
     resources_datafusion_err, resources_err,
 };
 use datafusion_common::format::DEFAULT_CAST_OPTIONS;
+use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStoreExt;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -21,7 +22,7 @@ use sail_common_datafusion::schema_evolution::{
 };
 
 use crate::datasource::type_converter::iceberg_struct_to_arrow;
-use crate::io::StoreContext;
+use crate::io::{DEFAULT_MANIFEST_FETCH_CONCURRENCY, StoreContext};
 use crate::metadata_relation::files::{partition_value, unified_partition_type};
 use crate::spec::avro_utils::LimitedWriter;
 use crate::spec::{
@@ -75,12 +76,17 @@ pub(super) fn reserve_materialized(used: &mut usize, bytes: usize) -> Result<()>
     Ok(())
 }
 
-async fn read_input(result: object_store::GetResult, remaining: &mut u64) -> Result<Bytes> {
-    *remaining = remaining.checked_sub(result.meta.size).ok_or_else(|| {
-        resources_datafusion_err!(
-            "Iceberg partition statistics input byte limit ({MAX_INPUT_BYTES}) exceeded"
-        )
-    })?;
+async fn read_input(result: object_store::GetResult, remaining: &Mutex<u64>) -> Result<Bytes> {
+    {
+        let mut guard = remaining
+            .lock()
+            .map_err(|_| DataFusionError::Internal("Poisoned stats budget mutex".into()))?;
+        *guard = guard.checked_sub(result.meta.size).ok_or_else(|| {
+            resources_datafusion_err!(
+                "Iceberg partition statistics input byte limit ({MAX_INPUT_BYTES}) exceeded"
+            )
+        })?;
+    }
     Ok(result.bytes().await?)
 }
 
@@ -205,7 +211,7 @@ impl Counters {
     }
 }
 
-fn stats_schema(partition: StructType, v3: bool) -> StructType {
+pub(crate) fn stats_schema(partition: StructType, v3: bool) -> StructType {
     let int = Type::Primitive(PrimitiveType::Int);
     let long = Type::Primitive(PrimitiveType::Long);
     let mut fields = vec![
@@ -279,13 +285,13 @@ pub(super) async fn compute(
     let mut seen = HashSet::new();
     let mut ancestor = Some(snapshot);
     let mut prior = None;
-    let mut input_remaining = MAX_INPUT_BYTES;
+    let input_remaining = Mutex::new(MAX_INPUT_BYTES);
     while let Some(s) = ancestor {
         if !seen.insert(s.snapshot_id()) {
             return exec_err!("Cycle in snapshot ancestry");
         }
         if let Some(file) = files.get(&s.snapshot_id()) {
-            match read_stats(ctx, store, file, &fields, &schema, &mut input_remaining).await {
+            match read_stats(ctx, store, file, &fields, &schema, &input_remaining).await {
                 Ok(groups) => prior = Some(groups),
                 Err(error @ DataFusionError::ResourcesExhausted(_)) => return Err(error),
                 Err(error) => log::warn!(
@@ -306,9 +312,22 @@ pub(super) async fn compute(
     if !incremental {
         pending = vec![snapshot];
     }
-    for s in pending.into_iter().rev() {
-        let (source, path) = store.resolve(s.manifest_list())?;
-        let data = read_input(source.get(&path).await?, &mut input_remaining).await?;
+    let snapshot_list_futures: Vec<_> = pending
+        .into_iter()
+        .rev()
+        .map(|s| {
+            let input_remaining = &input_remaining;
+            async move {
+                let (source, path) = store.resolve(s.manifest_list())?;
+                let data = read_input(source.get(&path).await?, input_remaining).await?;
+                Ok::<_, DataFusionError>((s, data))
+            }
+        })
+        .collect();
+    let mut snapshot_lists =
+        stream::iter(snapshot_list_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+    let mut manifests_to_read: Vec<ManifestFile> = Vec::new();
+    while let Some((s, data)) = snapshot_lists.try_next().await? {
         let list =
             ManifestList::read_entries(&data, usize::MAX).map_err(DataFusionError::Execution)?;
         for manifest in list {
@@ -316,27 +335,42 @@ pub(super) async fn compute(
             if incremental && manifest.added_snapshot_id != s.snapshot_id() {
                 continue;
             }
+            manifests_to_read.push(manifest);
+        }
+    }
+
+    let manifest_futures = manifests_to_read.into_iter().map(|manifest| {
+        let input_remaining = &input_remaining;
+        async move {
             let (source, path) = store.resolve(&manifest.manifest_path)?;
-            let data = read_input(source.get(&path).await?, &mut input_remaining).await?;
-            for entry in partition_entries(&data, &manifest, metadata, &part)? {
-                let counters = groups.counters(entry.key, manifest.partition_spec_id)?;
-                let sign = match (entry.status, incremental) {
-                    (ManifestStatus::Deleted, true) => -1,
-                    (ManifestStatus::Existing, true) => continue,
-                    (ManifestStatus::Deleted, false) => 0,
-                    _ => 1,
-                };
-                if sign != 0 {
-                    counters.apply(&entry.file, sign)?;
-                }
-                if let Some(updated) = entry.snapshot_id.and_then(|id| snapshots.get(&id))
-                    && counters
-                        .last_updated
-                        .is_none_or(|time| time < updated.timestamp_ms())
-                {
-                    counters.last_updated = Some(updated.timestamp_ms());
-                    counters.last_snapshot = Some(updated.snapshot_id());
-                }
+            let data = read_input(source.get(&path).await?, input_remaining).await?;
+            Ok::<_, DataFusionError>((manifest, data))
+        }
+    });
+    let mut manifest_bytes =
+        stream::iter(manifest_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+
+    // Prefetch only the raw bytes. Each decoded manifest has its own materialization budget.
+    while let Some((manifest, data)) = manifest_bytes.try_next().await? {
+        let entries = partition_entries(&data, &manifest, metadata, &part)?;
+        for entry in entries {
+            let counters = groups.counters(entry.key, manifest.partition_spec_id)?;
+            let sign = match (entry.status, incremental) {
+                (ManifestStatus::Deleted, true) => -1,
+                (ManifestStatus::Existing, true) => continue,
+                (ManifestStatus::Deleted, false) => 0,
+                _ => 1,
+            };
+            if sign != 0 {
+                counters.apply(&entry.file, sign)?;
+            }
+            if let Some(updated) = entry.snapshot_id.and_then(|id| snapshots.get(&id))
+                && counters
+                    .last_updated
+                    .is_none_or(|time| time < updated.timestamp_ms())
+            {
+                counters.last_updated = Some(updated.timestamp_ms());
+                counters.last_snapshot = Some(updated.snapshot_id());
             }
         }
     }
@@ -392,7 +426,7 @@ async fn read_stats(
     file: &PartitionStatisticsFile,
     fields: &StructType,
     schema: &SchemaRef,
-    remaining: &mut u64,
+    remaining: &Mutex<u64>,
 ) -> Result<Groups> {
     let (store, path) = store.statistics_object(ctx, &file.statistics_path)?;
     let data = read_input(store.get(&path).await?, remaining).await?;
@@ -449,49 +483,72 @@ async fn read_stats(
             })
             .collect::<Result<HashMap<_, _>>>()?;
         let field = |id: i32| by_id.get(&id).map(|idx| batch.column(*idx));
+        let int_col = |id: i32| -> Result<Option<&Int32Array>> {
+            let Some(array) = field(id) else {
+                return Ok(None);
+            };
+            let arr = array
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| exec_datafusion_err!("Invalid integer statistic {id}"))?;
+            Ok(Some(arr))
+        };
+        let long_col = |id: i32| -> Result<Option<&Int64Array>> {
+            let Some(array) = field(id) else {
+                return Ok(None);
+            };
+            let arr = array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| exec_datafusion_err!("Invalid long statistic {id}"))?;
+            Ok(Some(arr))
+        };
         let keys = cast_array_with_schema_evolution(
             field(1).ok_or_else(|| exec_datafusion_err!("Missing partition"))?,
             schema.field(0),
             &DEFAULT_CAST_OPTIONS,
             StructFieldMatching::FieldId,
         )?;
+        let spec_col = int_col(2)?;
+        let data_records_col = long_col(3)?;
+        let data_files_col = int_col(4)?;
+        let data_bytes_col = long_col(5)?;
+        let position_records_col = long_col(6)?;
+        let position_files_col = int_col(7)?;
+        let equality_records_col = long_col(8)?;
+        let equality_files_col = int_col(9)?;
+        let total_records_col = long_col(10)?;
+        let last_updated_col = long_col(11)?;
+        let last_snapshot_col = long_col(12)?;
+        let dvs_col = int_col(13)?;
+
+        let int_val = |col: Option<&Int32Array>, row: usize| -> Option<i32> {
+            col.and_then(|a| (!a.is_null(row)).then(|| a.value(row)))
+        };
+        let long_val = |col: Option<&Int64Array>, row: usize| -> Option<i64> {
+            col.and_then(|a| (!a.is_null(row)).then(|| a.value(row)))
+        };
+
         for row in 0..batch.num_rows() {
-            let int = |id: i32| -> Result<Option<i32>> {
-                let Some(array) = field(id) else {
-                    return Ok(None);
-                };
-                match ScalarValue::try_from_array(array, row)? {
-                    ScalarValue::Int32(value) => Ok(value),
-                    _ => exec_err!("Invalid integer statistic {id}"),
-                }
-            };
-            let long = |id: i32| -> Result<Option<i64>> {
-                let Some(array) = field(id) else {
-                    return Ok(None);
-                };
-                match ScalarValue::try_from_array(array, row)? {
-                    ScalarValue::Int64(value) => Ok(value),
-                    _ => exec_err!("Invalid long statistic {id}"),
-                }
-            };
-            let spec = int(2)?.ok_or_else(|| exec_datafusion_err!("Missing spec_id"))?;
+            let spec =
+                int_val(spec_col, row).ok_or_else(|| exec_datafusion_err!("Missing spec_id"))?;
             // Own only this key when retaining it beyond the reader batch.
             let key = take(&keys, &UInt32Array::from(vec![row as u32]), None)?;
             *groups.counters(ScalarValue::try_from_array(&key, 0)?.compacted(), spec)? = Counters {
-                data_records: long(3)?
+                data_records: long_val(data_records_col, row)
                     .ok_or_else(|| exec_datafusion_err!("Missing data_record_count"))?,
-                data_files: int(4)?
+                data_files: int_val(data_files_col, row)
                     .ok_or_else(|| exec_datafusion_err!("Missing data_file_count"))?,
-                data_bytes: long(5)?
+                data_bytes: long_val(data_bytes_col, row)
                     .ok_or_else(|| exec_datafusion_err!("Missing total_data_file_size_in_bytes"))?,
-                position_records: long(6)?.unwrap_or_default(),
-                position_files: int(7)?.unwrap_or_default(),
-                equality_records: long(8)?.unwrap_or_default(),
-                equality_files: int(9)?.unwrap_or_default(),
-                total_records: long(10)?,
-                last_updated: long(11)?,
-                last_snapshot: long(12)?,
-                dvs: int(13)?.unwrap_or_default(),
+                position_records: long_val(position_records_col, row).unwrap_or_default(),
+                position_files: int_val(position_files_col, row).unwrap_or_default(),
+                equality_records: long_val(equality_records_col, row).unwrap_or_default(),
+                equality_files: int_val(equality_files_col, row).unwrap_or_default(),
+                total_records: long_val(total_records_col, row),
+                last_updated: long_val(last_updated_col, row),
+                last_snapshot: long_val(last_snapshot_col, row),
+                dvs: int_val(dvs_col, row).unwrap_or_default(),
             };
         }
     }

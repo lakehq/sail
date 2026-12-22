@@ -53,6 +53,7 @@ pub async fn create_row_level_write_physical_plan(
                 touched_file_plan: None,
                 deletion_vector_plan: None,
                 deletion_vector_operation_mode: None,
+                has_insert_actions: false,
                 with_schema_evolution: false,
                 operation: None,
             };
@@ -82,6 +83,9 @@ pub async fn create_row_level_write_physical_plan(
                 touched_file_plan: effects.touched_files,
                 deletion_vector_plan: effects.row_index_deletes,
                 deletion_vector_operation_mode: merge_deletion_vector_operation_mode(node),
+                has_insert_actions: node
+                    .merge_options()
+                    .is_some_and(|opts| !opts.not_matched_by_target_clauses.is_empty()),
                 with_schema_evolution: node.with_schema_evolution(),
                 operation: build_merge_operation(node),
             };
@@ -123,6 +127,7 @@ pub async fn create_row_level_write_physical_plan(
                 touched_file_plan: effects.touched_files,
                 deletion_vector_plan: effects.row_index_deletes,
                 deletion_vector_operation_mode: Some(DeletionVectorRowOperationMode::Update),
+                has_insert_actions: false,
                 with_schema_evolution: false,
                 operation: Some(DeltaOperation::Update {
                     predicate: node

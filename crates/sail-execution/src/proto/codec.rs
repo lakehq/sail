@@ -335,7 +335,8 @@ use sail_iceberg::physical_plan::{
     IcebergEqualityDeleteWriterExec, IcebergFileTasksExec, IcebergManifestScanExec,
     IcebergMergeMetadataExec, IcebergMetadataRelationExec, IcebergMetadataScanExec,
     IcebergPartitionTransformExpr, IcebergProcedureExec, IcebergRewriteExec,
-    IcebergScanByDataFilesExec, IcebergWriterExec, IcebergZOrderExpr,
+    IcebergScanByDataFilesExec, IcebergStatisticsExec, IcebergTableStatsExec, IcebergWriterExec,
+    IcebergZOrderExpr,
 };
 use sail_iceberg::spec::Transform as IcebergTransform;
 use sail_iceberg::{IcebergWriteContext, IcebergWriterExecOptions, SnapshotUpdateKind};
@@ -2176,6 +2177,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 operation_json,
                 partition_value_columns_json,
                 operation_mode,
+                random_prefix_length,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -2211,6 +2213,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         row_index_column,
                         operation_mode,
                         version,
+                        random_prefix_length,
                         partition_value_columns,
                         operation,
                     ),
@@ -2328,19 +2331,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let snapshot_update_kind =
                     Self::try_decode_iceberg_snapshot_update_kind(snapshot_update_kind)?;
                 let overwrite_filter = overwrite_filter
-                    .map(|filter| -> Result<_> {
-                        let probe_schema = Arc::new(try_decode_schema(&filter.probe_schema)?);
-                        let predicate = try_decode_physical_expr_with_converter(
-                            ctx,
-                            self,
-                            proto_converter,
-                            &filter.predicate,
-                            probe_schema.as_ref(),
-                        )?;
-                        Ok(sail_iceberg::operations::conflict::OverwriteFilter::new(
-                            predicate,
-                            probe_schema,
-                        ))
+                    .map(|filter| {
+                        sail_iceberg::operations::conflict::OverwriteFilter::from_json(
+                            &filter.predicate_json,
+                        )
                     })
                     .transpose()?;
                 let commit_target = if stage_only {
@@ -2569,6 +2563,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
                 Ok(Arc::new(IcebergMetadataScanExec::new(input)))
+            }
+            NodeKind::IcebergStatistics(r#gen::IcebergStatisticsExecNode { input }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                Ok(Arc::new(IcebergStatisticsExec::new(input, Vec::new())))
             }
             NodeKind::IcebergDeleteApply(r#gen::IcebergDeleteApplyExecNode {
                 input,
@@ -2887,6 +2886,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 input,
                 rewrite_data_files,
                 predicate,
+                table_stats,
             }) => {
                 let call: sail_common_datafusion::lakeprocedure::LakeProcedureCall =
                     serde_json::from_str(&call).map_err(|e| {
@@ -2906,11 +2906,19 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     call,
                     &planned_table,
                     &rewrite_data_files,
+                    &table_stats,
                     &predicate,
                     input,
                 )?;
                 procedure.validate()?;
                 Ok(Arc::new(procedure))
+            }
+            NodeKind::IcebergTableStats(r#gen::IcebergTableStatsExecNode { input, columns }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                Ok(Arc::new(IcebergTableStatsExec::try_new_from_serialized(
+                    input, &columns,
+                )?))
             }
             NodeKind::Barrier(r#gen::BarrierExecNode {
                 preconditions,
@@ -4065,6 +4073,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 path_column: dv_rows_writer_exec.path_column().to_string(),
                 row_index_column: dv_rows_writer_exec.row_index_column().to_string(),
                 version: dv_rows_writer_exec.version(),
+                random_prefix_length: dv_rows_writer_exec.random_prefix_length(),
                 operation_json,
                 partition_value_columns_json: dv_rows_writer_exec
                     .partition_value_columns()
@@ -4154,12 +4163,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .overwrite_filter()
                     .map(|filter| -> Result<_> {
                         Ok(r#gen::IcebergOverwriteFilter {
-                            predicate: try_encode_physical_expr_with_converter(
-                                self,
-                                proto_converter,
-                                &filter.predicate,
-                            )?,
-                            probe_schema: try_encode_schema(filter.probe_schema.as_ref())?,
+                            predicate_json: filter.to_json()?,
                         })
                     })
                     .transpose()?,
@@ -4279,6 +4283,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Arc::clone(metadata_scan.input()),
             )?;
             NodeKind::IcebergMetadataScan(r#gen::IcebergMetadataScanExecNode { input })
+        } else if let Some(statistics) = node.downcast_ref::<IcebergStatisticsExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                Arc::clone(statistics.input()),
+            )?;
+            NodeKind::IcebergStatistics(r#gen::IcebergStatisticsExecNode { input })
         } else if let Some(delete_apply) = node.downcast_ref::<IcebergDeleteApplyExec>() {
             let input = try_encode_physical_plan_with_converter(
                 self,
@@ -4522,6 +4533,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })?;
             let planned_table = procedure_exec.serialized_table()?;
             let rewrite_data_files = procedure_exec.serialized_rewrite_data_files()?;
+            let table_stats = procedure_exec.serialized_table_stats()?;
             let predicate = procedure_exec.serialized_predicate()?;
             let input = procedure_exec
                 .input()
@@ -4540,7 +4552,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 input,
                 rewrite_data_files,
                 predicate,
+                table_stats,
             })
+        } else if let Some(table_stats) = node.downcast_ref::<IcebergTableStatsExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                Arc::clone(table_stats.input()),
+            )?;
+            let columns = table_stats.serialized_columns()?;
+            NodeKind::IcebergTableStats(r#gen::IcebergTableStatsExecNode { input, columns })
         } else if let Some(write) = node.downcast_ref::<HivePartitionWriteExec>() {
             let input = try_encode_physical_plan_with_converter(
                 self,
@@ -4767,12 +4788,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = XpathTyped::new(kind);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
-            UdfKind::VariantToJson(r#gen::SparkToJsonUdf { session_timezone }) => {
+            UdfKind::VariantToJson(r#gen::SparkToJsonUdf {
+                session_timezone, ..
+            }) => {
                 let udf = VariantToJsonUdf::new(Arc::from(session_timezone));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
-            UdfKind::SparkToJson(r#gen::SparkToJsonUdf { session_timezone }) => {
-                let udf = ToJson::new(Arc::from(session_timezone));
+            UdfKind::SparkToJson(r#gen::SparkToJsonUdf {
+                session_timezone,
+                ignore_null_fields,
+            }) => {
+                let udf = ToJson::new(Arc::from(session_timezone))
+                    .with_ignore_null_fields(ignore_null_fields.unwrap_or(true));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkToXml(r#gen::SparkToXmlUdf { session_timezone }) => {
@@ -5477,10 +5504,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::XpathTyped(r#gen::XpathTypedUdf { name })
         } else if let Some(func) = node.inner().downcast_ref::<VariantToJsonUdf>() {
             let session_timezone = func.timezone().to_string();
-            UdfKind::VariantToJson(r#gen::SparkToJsonUdf { session_timezone })
+            UdfKind::VariantToJson(r#gen::SparkToJsonUdf {
+                session_timezone,
+                ignore_null_fields: None,
+            })
         } else if let Some(func) = node.inner().downcast_ref::<ToJson>() {
             let session_timezone = func.session_timezone().to_string();
-            UdfKind::SparkToJson(r#gen::SparkToJsonUdf { session_timezone })
+            UdfKind::SparkToJson(r#gen::SparkToJsonUdf {
+                session_timezone,
+                ignore_null_fields: Some(func.ignore_null_fields()),
+            })
         } else if let Some(func) = node.inner().downcast_ref::<ToXml>() {
             let session_timezone = func.session_timezone().to_string();
             UdfKind::SparkToXml(r#gen::SparkToXmlUdf { session_timezone })
@@ -8576,6 +8609,7 @@ mod tests {
                 call.clone(),
                 "",
                 "",
+                "",
                 r#"{"Constant":true}"#,
                 None,
             )?);
@@ -8623,6 +8657,100 @@ mod tests {
             Ok(_) => return plan_err!("mismatched procedure calls should not encode"),
         };
         assert!(error.contains("implementation call does not match its engine boundary"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_iceberg_table_stats_exec_and_procedure() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::physical_plan::empty::EmptyExec;
+        use sail_common_datafusion::lakeprocedure::{
+            LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureInvocation,
+            LakeProcedureInvocationId, LakeProcedureRootPlacement, LakeProcedureTarget,
+        };
+        use sail_iceberg::physical_plan::{
+            IcebergProcedureExec, IcebergTableStatsExec, TableStatsColumnSpec, TableStatsPlan,
+        };
+        use sail_iceberg::spec::PrimitiveType;
+
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let scan: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(input_schema));
+        let columns = vec![
+            TableStatsColumnSpec {
+                root_column: "id".to_string(),
+                nested_path: vec![],
+                field_id: 1,
+                primitive: PrimitiveType::Long,
+            },
+            TableStatsColumnSpec {
+                root_column: "name".to_string(),
+                nested_path: vec![],
+                field_id: 2,
+                primitive: PrimitiveType::String,
+            },
+        ];
+        let stats_exec: Arc<dyn ExecutionPlan> =
+            Arc::new(IcebergTableStatsExec::try_new(scan, columns.clone())?);
+
+        let procedure = LakeProcedure {
+            name: "compute_table_stats".to_string(),
+            parameters: vec![],
+            output: vec![],
+            access: LakeProcedureAccess::MetadataCommit,
+            target: LakeProcedureTarget::Catalog,
+        };
+        let call = LakeProcedureCall {
+            invocation_id: LakeProcedureInvocationId("stats-1".to_string()),
+            catalog: "test".to_string(),
+            namespace: vec!["system".to_string()],
+            lake_source: "iceberg".to_string(),
+            target: None,
+            invocation: LakeProcedureInvocation {
+                procedure,
+                arguments: vec![],
+            },
+        };
+        let table_stats_plan = TableStatsPlan {
+            snapshot_id: 42,
+            sequence_number: 7,
+            field_ids: vec![1, 2],
+        };
+        let table_stats_json = serde_json::to_string(&table_stats_plan)
+            .map_err(|e| plan_datafusion_err!("encode table stats plan: {e}"))?;
+        let implementation: Arc<dyn ExecutionPlan> =
+            Arc::new(IcebergProcedureExec::try_new_from_serialized(
+                call.clone(),
+                "",
+                "",
+                &table_stats_json,
+                "",
+                Some(stats_exec),
+            )?);
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(LakeProcedureExec::try_new(
+            call,
+            implementation,
+            LakeProcedureRootPlacement::Coordinator,
+        )?);
+
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<LakeProcedureExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not LakeProcedureExec"))?;
+        let decoded_proc = decoded
+            .input()
+            .downcast_ref::<IcebergProcedureExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded inner is not IcebergProcedureExec"))?;
+        assert_eq!(decoded_proc.serialized_table_stats()?, table_stats_json);
+        let decoded_stats = decoded_proc
+            .input()
+            .and_then(|input| input.downcast_ref::<IcebergTableStatsExec>())
+            .ok_or_else(|| plan_datafusion_err!("decoded input is not IcebergTableStatsExec"))?;
+        assert_eq!(decoded_stats.columns(), columns.as_slice());
         Ok(())
     }
 
@@ -9145,6 +9273,7 @@ mod tests {
                     "row_index",
                     operation_mode,
                     42,
+                    7,
                     None,
                     None,
                 ),
@@ -9158,6 +9287,7 @@ mod tests {
                     plan_datafusion_err!("decoded plan is not DeletionVectorRowsWriterExec")
                 })?;
             assert_eq!(writer.operation_mode(), operation_mode);
+            assert_eq!(writer.random_prefix_length(), 7);
         }
         Ok(())
     }
@@ -9738,20 +9868,9 @@ mod tests {
             }
         }
         // Also verify overwrite_filter round-trips cleanly.
-        let probe_schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, true),
-            Field::new("part", DataType::Utf8, true),
-        ]));
-        let predicate: Arc<dyn PhysicalExpr> =
-            Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
-                Arc::new(datafusion::physical_expr::expressions::Column::new(
-                    "part", 1,
-                )),
-                datafusion::logical_expr::Operator::Eq,
-                Arc::new(datafusion::physical_expr::expressions::Literal::new(
-                    datafusion::common::ScalarValue::Utf8(Some("p1".to_string())),
-                )),
-            ));
+        let overwrite_filter = sail_iceberg::operations::conflict::OverwriteFilter::from_json(
+            r#"{"predicate":{"Leaf":{"id":2,"primitive":"string","operation":{"Eq":{"String":"p1"}},"nested":false}}}"#,
+        )?;
         let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
         let plan: Arc<dyn ExecutionPlan> = Arc::new(
             IcebergCommitExec::new(
@@ -9762,12 +9881,7 @@ mod tests {
                 SnapshotUpdateKind::CopyOnWrite,
             )
             .with_expected_snapshot_id(Some(Some(7)))
-            .with_overwrite_filter(Some(
-                sail_iceberg::operations::conflict::OverwriteFilter::new(
-                    predicate.clone(),
-                    probe_schema.clone(),
-                ),
-            )),
+            .with_overwrite_filter(Some(overwrite_filter.clone())),
         );
         let codec = RemoteExecutionCodec;
         let bytes = try_encode_physical_plan(&codec, plan)?;
@@ -9778,8 +9892,7 @@ mod tests {
         let filter = commit
             .overwrite_filter()
             .ok_or_else(|| plan_datafusion_err!("decoded commit is missing overwrite_filter"))?;
-        assert_eq!(filter.probe_schema, probe_schema);
-        assert_eq!(filter.predicate.to_string(), predicate.to_string());
+        assert_eq!(filter, &overwrite_filter);
         Ok(())
     }
 
@@ -13437,6 +13550,14 @@ mod tests {
         let decoded = round_trip_udf(ScalarUDF::from(ToJson::new(timezone.into())))?;
         let decoded = downcast_udf::<ToJson>(&decoded, "ToJson")?;
         assert_eq!(decoded.session_timezone(), timezone);
+        assert!(decoded.ignore_null_fields());
+
+        let decoded = round_trip_udf(ScalarUDF::from(
+            ToJson::new(timezone.into()).with_ignore_null_fields(false),
+        ))?;
+        let decoded = downcast_udf::<ToJson>(&decoded, "ToJson")?;
+        assert_eq!(decoded.session_timezone(), timezone);
+        assert!(!decoded.ignore_null_fields());
 
         Ok(())
     }

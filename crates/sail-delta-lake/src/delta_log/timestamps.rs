@@ -270,10 +270,12 @@ pub(crate) async fn read_version_checksum(
             return Ok(None);
         }
     };
-    if checksum.num_metadata != 1 || checksum.num_protocol != 1 {
+    if !checksum.validate_invariants() {
         log::debug!(
             "ignoring invalid Delta version checksum at version {version}: \
-             num_metadata={}, num_protocol={}",
+             num_files={}, table_size_bytes={}, num_metadata={}, num_protocol={}",
+            checksum.num_files,
+            checksum.table_size_bytes,
             checksum.num_metadata,
             checksum.num_protocol
         );
@@ -486,6 +488,8 @@ mod tests {
             txn_id: None,
             table_size_bytes: 0,
             num_files: 0,
+            num_deleted_records_opt: None,
+            num_deletion_vectors_opt: None,
             num_metadata: 1,
             num_protocol: 1,
             in_commit_timestamp_opt,
@@ -494,6 +498,7 @@ mod tests {
             metadata: metadata.clone(),
             protocol: protocol.clone(),
             file_size_histogram: None,
+            deleted_record_counts_histogram_opt: None,
             all_files: None,
         };
         store
@@ -699,6 +704,8 @@ mod tests {
             txn_id: None,
             table_size_bytes: 0,
             num_files: 0,
+            num_deleted_records_opt: None,
+            num_deletion_vectors_opt: None,
             num_metadata: 0,
             num_protocol: 1,
             in_commit_timestamp_opt: Some(999),
@@ -707,6 +714,7 @@ mod tests {
             metadata: metadata.clone(),
             protocol: protocol.clone(),
             file_size_histogram: None,
+            deleted_record_counts_histogram_opt: None,
             all_files: None,
         };
         store

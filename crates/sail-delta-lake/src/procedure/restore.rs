@@ -10,10 +10,12 @@ use datafusion::common::{Result, exec_err, plan_err};
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
+use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
 use url::Url;
 
-use super::{optional_i64, optional_timestamp_micros};
+use super::{managed, optional_i64, optional_timestamp_micros};
+use crate::catalog::coordinator::DeltaCatalogCommitCoordinator;
 use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::delta_log::LogStoreRef;
 use crate::physical_plan::merge_identity_high_water_marks;
@@ -23,11 +25,12 @@ use crate::spec::{
     Add, CLUSTERING_DOMAIN_NAME, ClusteringDomain, ColumnMappingMode, CommitAction, DeltaError,
     DeltaOperation, LogicalFileKey, RemoveOptions, TransactionError, logical_file_key,
 };
-use crate::table::{DeltaTable, find_commit_for_timestamp};
+use crate::table::{DeltaTable, find_commit_for_timestamp, resolved_delta_catalog_context};
 use crate::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 
 pub(super) async fn execute(
     session: &dyn Session,
+    lakehouse: Option<&LakehouseExecutionContext>,
     current_snapshot: Arc<DeltaSnapshot>,
     log_store: LogStoreRef,
     invocation: &LakeProcedureInvocation,
@@ -41,7 +44,7 @@ pub(super) async fn execute(
         config: current_snapshot.load_config().clone(),
         log_store: log_store.clone(),
     };
-    let (target_version, operation) = match (version, timestamp_micros) {
+    let (target_version, timestamp) = match (version, timestamp_micros) {
         (Some(_), Some(_)) => {
             return plan_err!("RESTORE cannot specify both VERSION and TIMESTAMP");
         }
@@ -58,13 +61,7 @@ pub(super) async fn execute(
                     "Cannot restore table to version {v}: latest version is {latest}"
                 );
             }
-            (
-                v,
-                DeltaOperation::Restore {
-                    version: Some(v),
-                    timestamp: None,
-                },
-            )
+            (v, None)
         }
         (None, Some(micros)) => {
             let datetime = Utc.timestamp_micros(micros).single().ok_or_else(|| {
@@ -92,13 +89,7 @@ pub(super) async fn execute(
                     "[DELTA_CANNOT_RESTORE_TIMESTAMP_GREATER] Cannot restore table to timestamp {timestamp_str} because it is after the latest version ({resolved_version})"
                 );
             }
-            (
-                resolved_version,
-                DeltaOperation::Restore {
-                    version: None,
-                    timestamp: Some(timestamp_str),
-                },
-            )
+            (resolved_version, Some(timestamp_str))
         }
     };
 
@@ -107,6 +98,7 @@ pub(super) async fn execute(
         return Ok(RecordBatch::new_empty(invocation.procedure.schema()));
     }
 
+    managed::verify_commit_sizes(&current_snapshot, &log_store).await?;
     table.load_version(target_version)
         .await
         .map_err(|err| {
@@ -122,6 +114,17 @@ pub(super) async fn execute(
         .check_time_travel_retention(session.config(), &current_snapshot)
         .await?;
     let target_snapshot = table.snapshot()?;
+    let catalog_target = if current_snapshot.protocol().is_catalog_managed() {
+        let Some(lakehouse) = resolved_delta_catalog_context(lakehouse) else {
+            return plan_err!(
+                "catalog-managed Delta writes require a managed catalog table reference"
+            );
+        };
+        let table = managed::validate_catalog_identity(target_snapshot, lakehouse, "RESTORE")?;
+        Some((lakehouse, table))
+    } else {
+        None
+    };
 
     // [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L106-L139
     let current_cm_mode = current_snapshot.effective_column_mapping_mode();
@@ -134,11 +137,30 @@ pub(super) async fn execute(
         );
     }
 
+    let tracked_target = target_snapshot
+        .protocol()
+        .supports_writer_feature(&crate::spec::TableFeature::RowTracking)
+        && !crate::spec::row_tracking_suspended(target_snapshot.metadata().configuration());
+    let operation = DeltaOperation::Restore {
+        version,
+        timestamp,
+        row_id_high_water_mark: if tracked_target {
+            target_snapshot.row_tracking_high_water_mark()?
+        } else {
+            None
+        },
+    };
+
     // Diff active logical files by (normalized path, deletion vector).
-    let current_keys: HashSet<LogicalFileKey> = current_snapshot
+    let current_files: HashMap<LogicalFileKey, &Add> = current_snapshot
         .adds()
         .iter()
-        .map(|add| logical_file_key(&add.path, add.deletion_vector.as_ref()))
+        .map(|add| {
+            (
+                logical_file_key(&add.path, add.deletion_vector.as_ref()),
+                add,
+            )
+        })
         .collect();
     let target_keys: HashSet<LogicalFileKey> = target_snapshot
         .adds()
@@ -153,13 +175,38 @@ pub(super) async fn execute(
             !target_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
         })
         .collect();
-    let files_to_add: Vec<&Add> = target_snapshot
-        .adds()
-        .iter()
-        .filter(|add| {
-            !current_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
-        })
-        .collect();
+    let mut files_to_add = vec![];
+    let mut tracking_updates = vec![];
+    for target in target_snapshot.adds() {
+        let key = logical_file_key(&target.path, target.deletion_vector.as_ref());
+        if let Some(&current) = current_files.get(&key) {
+            // DROP FEATURE rowTracking clears tracking fields without changing file
+            // identity. Recommit shared files to recover their original row IDs.
+            if tracked_target
+                && target.base_row_id.is_some()
+                && (current.base_row_id != target.base_row_id
+                    || current.default_row_commit_version != target.default_row_commit_version)
+            {
+                tracking_updates.push(target);
+            }
+        } else {
+            files_to_add.push(target);
+        }
+    }
+
+    let data_change = !files_to_remove.is_empty() || !files_to_add.is_empty();
+    // Delta requires one dataChange flag for every file action in a commit.
+    // When other files change, a recommitted Add would make CDF readers
+    // report unchanged rows as inserts. RESTORE does not write explicit CDC files.
+    if data_change
+        && !tracking_updates.is_empty()
+        && (crate::change_data_feed::enabled(current_snapshot.metadata())
+            || crate::change_data_feed::enabled(target_snapshot.metadata()))
+    {
+        return plan_err!(
+            "Cannot RESTORE row tracking on shared files while changing data with Change Data Feed enabled"
+        );
+    }
 
     let ignore_missing_files = options
         .get("spark.sql.files.ignoreMissingFiles")
@@ -220,6 +267,8 @@ pub(super) async fn execute(
         );
         restored_metadata = restored_metadata.with_configuration(configuration);
     }
+    restored_metadata =
+        restored_metadata.with_checkpoint_protection_from(Some(current_snapshot.metadata()));
     if &restored_metadata != current_snapshot.metadata() {
         actions.push(CommitAction::Metadata(restored_metadata));
     }
@@ -251,6 +300,13 @@ pub(super) async fn execute(
     }
 
     let deletion_timestamp = Utc::now().timestamp_millis();
+    // Delta forbids a Remove and an Add with the same (path, DV) in one
+    // log entry. A single Add replaces the metadata of a shared file.
+    for target in tracking_updates {
+        let mut add = target.clone();
+        add.data_change = data_change;
+        actions.push(CommitAction::Add(add));
+    }
     for add in &files_to_remove {
         actions.push(CommitAction::Remove(
             (*add).clone().into_remove_with_options(
@@ -290,24 +346,36 @@ pub(super) async fn execute(
     .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
     .collect();
 
-    let commit = CommitBuilder::from(
-        CommitProperties::from_session_config(session.config())?
-            .with_operation_metrics(commit_metrics),
-    )
     // The file diff is valid only for the exact snapshot it was computed against.
-    .with_max_retries(0)
-    .with_actions(actions)
-    .build(Some(current_snapshot), log_store, operation)
-    .await;
-    if matches!(
-        commit,
-        Err(DeltaError::Transaction(
-            TransactionError::MaxCommitAttempts(_)
-        ))
-    ) {
-        return exec_err!("Cannot RESTORE because the table changed concurrently");
+    let properties = CommitProperties::from_session_config(session.config())?
+        .with_operation_metrics(commit_metrics)
+        .with_max_retries(0);
+    if let Some((lakehouse, table)) = catalog_target {
+        DeltaCatalogCommitCoordinator::new(&session, lakehouse)
+            .commit_actions(
+                &table,
+                &log_store,
+                current_snapshot,
+                &actions,
+                &operation,
+                properties,
+            )
+            .await?;
+    } else {
+        let commit = CommitBuilder::from(properties)
+            .with_actions(actions)
+            .build(Some(current_snapshot), log_store, operation)
+            .await;
+        if matches!(
+            commit,
+            Err(DeltaError::Transaction(
+                TransactionError::MaxCommitAttempts(_)
+            ))
+        ) {
+            return exec_err!("Cannot RESTORE because the table changed concurrently");
+        }
+        commit?;
     }
-    commit?;
 
     build_metrics_batch(
         invocation,
@@ -562,6 +630,7 @@ mod tests {
         let s2 = load_latest(&log_store).await?;
         let batch = execute(
             &session,
+            None,
             s2,
             log_store.clone(),
             &make_invocation(Some(1), None),
@@ -578,6 +647,7 @@ mod tests {
         // v4: RESTORE TO VERSION AS OF 2 (restore after restore)
         let batch = execute(
             &session,
+            None,
             s3,
             log_store.clone(),
             &make_invocation(Some(2), None),
@@ -593,6 +663,7 @@ mod tests {
         // RESTORE TO CURRENT VERSION (4) -> true no-op (no new commit)
         let batch = execute(
             &session,
+            None,
             s4,
             log_store.clone(),
             &make_invocation(Some(4), None),
@@ -656,6 +727,7 @@ mod tests {
 
         let result = execute(
             &session,
+            None,
             read_snapshot,
             log_store.clone(),
             &make_invocation(Some(1), None),
@@ -720,6 +792,7 @@ mod tests {
         let s1 = load_latest(&log_store).await?;
         execute(
             &session,
+            None,
             s1,
             log_store.clone(),
             &make_invocation(Some(0), None),
@@ -797,6 +870,7 @@ mod tests {
         let s2 = load_latest(&log_store).await?;
         let batch = execute(
             &session,
+            None,
             s2,
             log_store.clone(),
             &make_invocation(None, Some(v1_ts_ms * 1000)),
@@ -946,6 +1020,7 @@ mod tests {
         let s2 = load_latest(&log_store).await?;
         let batch = execute(
             &session,
+            None,
             s2,
             log_store.clone(),
             &make_invocation(Some(1), None),
@@ -1006,6 +1081,7 @@ mod tests {
         let err = expect_err(
             execute(
                 &session,
+                None,
                 s2.clone(),
                 log_store.clone(),
                 &make_invocation(Some(-1), None),
@@ -1019,6 +1095,7 @@ mod tests {
         let err = expect_err(
             execute(
                 &session,
+                None,
                 s2.clone(),
                 log_store.clone(),
                 &make_invocation(Some(99), None),
@@ -1032,6 +1109,7 @@ mod tests {
         let err = expect_err(
             execute(
                 &session,
+                None,
                 s2.clone(),
                 log_store.clone(),
                 &make_invocation(None, None),
@@ -1049,6 +1127,7 @@ mod tests {
         let err = expect_err(
             execute(
                 &session,
+                None,
                 s2.clone(),
                 log_store.clone(),
                 &make_invocation(Some(1), Some(1_700_000_000_000_000)),
@@ -1066,6 +1145,7 @@ mod tests {
         let err = expect_err(
             execute(
                 &session,
+                None,
                 s2.clone(),
                 log_store.clone(),
                 &make_invocation(None, Some(0)),
@@ -1084,6 +1164,7 @@ mod tests {
         let err = expect_err(
             execute(
                 &session,
+                None,
                 s2.clone(),
                 log_store.clone(),
                 &make_invocation(Some(1), None),
@@ -1100,6 +1181,7 @@ mod tests {
         )]);
         let batch = execute(
             &session,
+            None,
             s2,
             log_store.clone(),
             &make_invocation(Some(1), None),
@@ -1227,6 +1309,7 @@ mod tests {
         let s3 = load_latest(&log_store).await?;
         let batch = execute(
             &session,
+            None,
             s3,
             log_store.clone(),
             &make_invocation(Some(2), None),
@@ -1365,6 +1448,7 @@ mod tests {
         // but must fail with concurrent-change error rather than returning a no-op.
         let result = execute(
             &session,
+            None,
             stale_s1,
             log_store.clone(),
             &make_invocation(None, Some(1_700_000_150_000_000)),

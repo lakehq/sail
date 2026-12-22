@@ -100,6 +100,8 @@ message ExtendedPhysicalPlanNode {
     StagedFileWriteCommitExecNode staged_file_write_commit = 83;
     StagedFileWriteExecNode staged_file_write = 84;
     AvroSinkExecNode avro_sink = 85;
+    IcebergStatisticsExecNode iceberg_statistics = 86;
+    IcebergTableStatsExecNode iceberg_table_stats = 87;
   }
 }
 
@@ -477,6 +479,8 @@ message XpathTypedUdf {
 
 message SparkToJsonUdf {
   string session_timezone = 1;
+  // Applies to `SparkToJson` only (`None` for `VariantToJson`; defaults to true when unset).
+  optional bool ignore_null_fields = 2;
 }
 
 message SparkToXmlUdf {
@@ -1476,8 +1480,7 @@ message IcebergCommitExecNode {
 }
 
 message IcebergOverwriteFilter {
-  bytes predicate = 1;
-  bytes probe_schema = 2;
+  string predicate_json = 1;
 }
 
 message IcebergRewriteDataFilesOutput {
@@ -1515,6 +1518,10 @@ message IcebergScanByDataFilesExecNode {
 }
 
 message IcebergMetadataScanExecNode {
+  bytes input = 1;
+}
+
+message IcebergStatisticsExecNode {
   bytes input = 1;
 }
 
@@ -1595,6 +1602,7 @@ message DeletionVectorRowsWriterExecNode {
   bytes adds_input = 7;
   optional string partition_value_columns_json = 8;
   DeletionVectorRowOperationMode operation_mode = 9;
+  uint32 random_prefix_length = 10;
 }
 
 message PythonDataSourceInputPartition {
@@ -1655,12 +1663,20 @@ message IcebergProcedureExecNode {
   // JSON-encoded table state for a worker-side metadata read. Empty for coordinator commits,
   // which reacquire the table immediately before execution.
   string planned_table = 2;
-  // Worker-side writer action stream for rewrite_data_files. Empty for leaf procedures.
+  // Worker-side input stream (e.g. rewrite_data_files, compute_table_stats, file_list_view).
   bytes input = 3;
   // JSON-encoded RewriteDataFilesPlan. Empty for other procedures.
   string rewrite_data_files = 4;
   // JSON-encoded Iceberg Predicate for procedure filtering. Empty when omitted.
   string predicate = 5;
+  // JSON-encoded TableStatsPlan for compute_table_stats. Empty for other procedures.
+  string table_stats = 6;
+}
+
+message IcebergTableStatsExecNode {
+  bytes input = 1;
+  // JSON-encoded Vec<TableStatsColumnSpec>.
+  string columns = 2;
 }
 
 message BarrierExecNode {

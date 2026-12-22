@@ -385,6 +385,164 @@ mod tests {
     // SPDX-SnippetEnd
 
     #[test]
+    fn test_drop_feature() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        for (name, suffix) in [
+            ("feature", ""),
+            ("'feature'", " TRUNCATE HISTORY"),
+            ("`feature`", ""),
+        ] {
+            let sql = format!("ALTER TABLE db.feature DROP FEATURE {name}{suffix}");
+            assert_eq!(
+                from_ast_statement(parse_one_statement(&sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".into(),
+                    procedure: "drop_feature".into(),
+                    target: LakehouseCommandTarget::Table(ObjectName::from(["db", "feature"])),
+                    arguments: vec![
+                        (
+                            "feature".into(),
+                            Expr::Literal(Literal::Utf8 {
+                                value: Some("feature".into())
+                            })
+                        ),
+                        (
+                            "truncate_history".into(),
+                            Expr::Literal(Literal::Boolean {
+                                value: Some(!suffix.is_empty())
+                            })
+                        ),
+                    ],
+                })),
+            );
+        }
+        for sql in [
+            "ALTER TABLE t DROP FEATURE",
+            "ALTER TABLE t DROP FEATURE deletionVectors TRUNCATE",
+            "ALTER TABLE t DROP FEATURE deletionVectors HISTORY",
+            "ALTER TABLE t DROP FEATURE a, b",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sync_identity() -> SqlResult<()> {
+        use sail_common::spec::{AlterTableOperation, CommandNode, CommandPlan, ObjectName, Plan};
+
+        use crate::statement::from_ast_statement;
+
+        for (sql, expected_table, expected_col) in [
+            (
+                "ALTER TABLE t ALTER COLUMN id SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("id"),
+            ),
+            (
+                "ALTER TABLE t ALTER id SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("id"),
+            ),
+            (
+                "ALTER TABLE db.t CHANGE COLUMN id SYNC IDENTITY",
+                ObjectName::from(["db", "t"]),
+                ObjectName::bare("id"),
+            ),
+            (
+                "ALTER TABLE db.t CHANGE id SYNC IDENTITY",
+                ObjectName::from(["db", "t"]),
+                ObjectName::bare("id"),
+            ),
+            (
+                "ALTER TABLE delta.`/tmp/tbl` ALTER COLUMN `My Id` sync identity",
+                ObjectName::from(["delta", "/tmp/tbl"]),
+                ObjectName::bare("My Id"),
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN s.a SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::from(["s", "a"]),
+            ),
+            (
+                "ALTER TABLE t ALTER `column` SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t ALTER column SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t CHANGE column SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN column SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t ALTER column.a SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::from(["column", "a"]),
+            ),
+        ] {
+            assert_eq!(
+                from_ast_statement(parse_one_statement(sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::AlterTable {
+                    table: expected_table,
+                    if_exists: false,
+                    operation: AlterTableOperation::SyncIdentity { name: expected_col },
+                })),
+                "{sql}"
+            );
+        }
+
+        // Non-SYNC ALTER COLUMN operations also work on an unquoted column literally named `column`.
+        for sql in [
+            "ALTER TABLE t ALTER column COMMENT 'hi'",
+            "ALTER TABLE t CHANGE column COMMENT 'hi'",
+            "ALTER TABLE t ALTER COLUMN column COMMENT 'hi'",
+        ] {
+            assert_eq!(
+                from_ast_statement(parse_one_statement(sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::AlterTable {
+                    table: ObjectName::bare("t"),
+                    if_exists: false,
+                    operation: AlterTableOperation::AlterColumns {
+                        changes: vec![sail_common::spec::ColumnChange::Comment {
+                            path: vec!["column".to_string()],
+                            comment: Some("hi".to_string()),
+                        }],
+                    },
+                })),
+                "{sql}"
+            );
+        }
+
+        // SYNC remains a non-reserved identifier in ordinary queries.
+        assert!(parse_one_statement("SELECT 1 AS sync").is_ok());
+        assert!(parse_one_statement("SELECT sync FROM t").is_ok());
+
+        for sql in [
+            "ALTER TABLE t ALTER COLUMN id SYNC",
+            "ALTER TABLE t ALTER COLUMN id IDENTITY",
+            "ALTER TABLE t SYNC IDENTITY",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_restore_statement() -> SqlResult<()> {
         use sail_common::spec::{
             CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,

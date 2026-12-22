@@ -334,6 +334,10 @@ pub enum CommandNode {
     ListCatalogs {
         pattern: Option<String>,
     },
+    ShowPartitions {
+        table: ObjectName,
+        partition: Vec<(Identifier, Option<Expr>)>,
+    },
     ShowTableProperties {
         table: ObjectName,
         property: Option<String>,
@@ -1481,6 +1485,9 @@ pub enum AlterTableOperation {
     AlterColumnDefault {
         name: ObjectName,
         default: Option<String>,
+    },
+    SyncIdentity {
+        name: ObjectName,
     },
     DropCheckConstraint {
         name: Identifier,

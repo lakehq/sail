@@ -13,13 +13,23 @@ pub fn prune_files(
     files: Vec<DataFile>,
     iceberg_schema: &Schema,
 ) -> (Vec<DataFile>, Option<Vec<bool>>) {
+    prune_files_with_spec(filters, limit, files, iceberg_schema, None)
+}
+
+pub fn prune_files_with_spec(
+    filters: &[Expr],
+    limit: Option<usize>,
+    files: Vec<DataFile>,
+    iceberg_schema: &Schema,
+    partition_spec: Option<&PartitionSpec>,
+) -> (Vec<DataFile>, Option<Vec<bool>>) {
     if filters.is_empty() && limit.is_none() {
         return (files, None);
     }
     let predicate = Predicate::conjunction(iceberg_schema, filters);
     let mask = files
         .iter()
-        .map(|file| predicate.file(file, None).may_match())
+        .map(|file| predicate.file(file, partition_spec).may_match())
         .collect::<Vec<_>>();
     let mut rows = 0u64;
     let kept = files

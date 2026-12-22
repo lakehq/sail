@@ -157,6 +157,24 @@
         - option.metadataAsDataRead
       parser: crate::options::parsers::parse_bool
 
+- key: identifier_fields_rely
+  description: |
+    Rely on Iceberg identifier fields as a primary key constraint for query
+    optimization. Not enforced at write time. Overridden by session setting
+    spark.sql.iceberg.identifier-fields-rely.
+  default:
+    value: "false"
+    parser: crate::options::parse_lenient_bool
+  supported: true
+  rust_type: bool
+  scopes:
+    - read
+  origins:
+    - type: table_property
+      keys: [identifier-fields.rely]
+      case_sensitive: true
+      parser: crate::options::parse_lenient_bool
+
 ### Write-Only Options ###
 
 - key: snapshot_properties
@@ -1071,17 +1089,6 @@
         - read.delete-planning-mode
       case_sensitive: true
       parser: crate::options::parsers::parse_string
-
-- key: identifier_fields_rely
-  description: Iceberg table property marking identifier fields as reliable for optimization.
-  supported: false
-  rust_type: bool
-  scopes: [read]
-  origins:
-    - type: table_property
-      keys: [identifier-fields.rely]
-      case_sensitive: true
-      parser: crate::options::parsers::parse_bool
 
 - key: write_object_storage_properties
   description: Iceberg table properties controlling object-storage write layout.

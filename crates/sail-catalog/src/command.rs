@@ -495,6 +495,17 @@ impl CatalogCommand {
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateTable { table, options } => {
+                let delta_create_or_replace = is_delta_ddl_create_or_replace(&options);
+                if delta_create_or_replace && manager.delta_table_path(&table).await?.is_some() {
+                    // A path has no catalog entry to replace. Create or verify the log only.
+                    let info = lake_source_create_table_info(&options, false, None, None)?;
+                    let metadata =
+                        materialize_lake_source_create_metadata(ctx, "delta", info).await?;
+                    if let Some(post_commit) = metadata.post_commit {
+                        post_commit.await;
+                    }
+                    return Ok(display.bools().to_record_batch(vec![true])?);
+                }
                 if options.format.eq_ignore_ascii_case("delta")
                     && options.mode.is_replace()
                     && manager.has_lakehouse_capability(
@@ -612,7 +623,7 @@ impl CatalogCommand {
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
                 }
-                let existed_before = if options.mode.ignore_if_exists() {
+                let existed_before = if options.mode.ignore_if_exists() || delta_create_or_replace {
                     match manager.get_catalog_table_or_view(&table).await {
                         Ok(_) => true,
                         Err(CatalogError::NotFound(_, _)) => false,
@@ -1070,6 +1081,7 @@ impl CatalogCommand {
                     options,
                     AlterTableOptions::SetTableProperties { .. }
                         | AlterTableOptions::UnsetTableProperties { .. }
+                        | AlterTableOptions::SyncIdentity { .. }
                 ) && let Some(path) = manager.delta_table_path(&table).await?
                 {
                     ctx.extension::<DataSourceRegistry>()?
@@ -1153,6 +1165,24 @@ impl CatalogCommand {
                     return Err(CatalogError::NotSupported(
                         "Snapshot references require an Iceberg table with a location".into(),
                     ));
+                }
+                if matches!(options, AlterTableOptions::SyncIdentity { .. }) {
+                    if !matches!(table_status.kind, TableKind::Table { .. }) {
+                        return Err(CatalogError::InvalidArgument(format!(
+                            "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'ALTER TABLE ... ALTER COLUMN' expects a table but `{}` is a view.",
+                            table.join(".")
+                        )));
+                    }
+                    if location.is_none()
+                        || !format
+                            .as_deref()
+                            .is_some_and(|format| format.eq_ignore_ascii_case("delta"))
+                    {
+                        return Err(CatalogError::NotSupported(
+                            "[DELTA_IDENTITY_COLUMNS_ALTER_NON_DELTA_FORMAT] ALTER TABLE ALTER COLUMN SYNC IDENTITY is only supported by Delta."
+                                .into(),
+                        ));
+                    }
                 }
                 if format
                     .as_deref()
@@ -1874,6 +1904,12 @@ async fn execute_empty_table_replacement(
     Ok(())
 }
 
+fn is_delta_ddl_create_or_replace(options: &CreateTableOptions) -> bool {
+    options.format.eq_ignore_ascii_case("delta")
+        && options.mode == CreateTableMode::CreateOrReplace
+        && !options.is_write_precondition
+}
+
 async fn prepare_create_table_storage_metadata(
     ctx: &TaskContext,
     manager: &CatalogManager,
@@ -1947,9 +1983,12 @@ async fn prepare_create_table_storage_metadata(
             existing_catalog_schema: None,
         }
     });
+    // Delta verifies an existing location when the name is being registered for
+    // the first time. Only a replacement of a catalog entry can truncate it.
+    let verify_location = is_delta_ddl_create_or_replace(&options) && !existed_before;
     let info = lake_source_create_table_info(
         &options,
-        options.mode.is_replace(),
+        options.mode.is_replace() && !verify_location,
         context.as_deref().cloned(),
         delta_create,
     )?;

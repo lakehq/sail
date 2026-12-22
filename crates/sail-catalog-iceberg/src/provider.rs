@@ -1311,7 +1311,13 @@ impl IcebergRestCatalogProvider {
             find_by_id_or_last(partition_specs.as_ref(), default_spec_id, |s| s.spec_id);
 
         let partition_field_ids: std::collections::HashSet<i32> = default_partition_spec
-            .map(|spec| spec.fields.iter().map(|f| f.source_id).collect())
+            .map(|spec| {
+                spec.fields
+                    .iter()
+                    .filter(|f| !f.transform.0.trim().eq_ignore_ascii_case("void"))
+                    .map(|f| f.source_id)
+                    .collect()
+            })
             .unwrap_or_default();
 
         let bucket_field_ids: std::collections::HashSet<i32> = default_partition_spec
@@ -1324,45 +1330,19 @@ impl IcebergRestCatalogProvider {
             })
             .unwrap_or_default();
 
-        let partition_by = match (current_schema, default_partition_spec) {
-            (Some(schema), Some(spec)) => spec
-                .fields
-                .iter()
-                .map(|field| {
-                    let source_column = schema
-                        .fields
-                        .iter()
-                        .find(|f| f.id == field.source_id)
-                        .ok_or_else(|| {
-                            CatalogError::External(format!(
-                                "Partition field source id {} not found in schema",
-                                field.source_id
-                            ))
-                        })?
-                        .name
-                        .clone();
-                    let transform = field.transform.0.parse().map_err(CatalogError::External)?;
-                    catalog_partition_field_from_iceberg(source_column, transform)
-                        .map_err(CatalogError::External)
-                })
-                .collect::<CatalogResult<Vec<_>>>()?,
-            _ => Vec::new(),
-        };
-
-        let columns = if let Some(schema) = current_schema {
-            let mut cols = Vec::new();
+        let (columns, id_to_name) = if let Some(schema) = current_schema {
+            let mut nested_fields = Vec::with_capacity(schema.fields.len());
+            let mut cols = Vec::with_capacity(schema.fields.len());
             for field in &schema.fields {
                 let iceberg_type =
                     sail_iceberg::spec::types::Type::try_from(field.r#type.as_ref().clone())?;
-                let arrow_field = iceberg_field_to_arrow(&NestedField::new(
-                    field.id,
-                    field.name.clone(),
-                    iceberg_type,
-                    field.required,
-                ))
-                .map_err(CatalogError::DataFusionError)?;
+                let nested_field =
+                    NestedField::new(field.id, field.name.clone(), iceberg_type, field.required);
+                let arrow_field =
+                    iceberg_field_to_arrow(&nested_field).map_err(CatalogError::DataFusionError)?;
                 let data_type = arrow_field.data_type().clone();
                 let field_id = field.id;
+                nested_fields.push(Arc::new(nested_field));
                 cols.push(TableColumnStatus {
                     metadata: arrow_field
                         .metadata()
@@ -1381,9 +1361,43 @@ impl IcebergRestCatalogProvider {
                     is_cluster: false,
                 });
             }
-            cols
+            let struct_type = StructType::new(nested_fields);
+            let (_, id_to_name) =
+                sail_iceberg::spec::SchemaBuilder::build_name_indexes(&struct_type);
+            (cols, id_to_name)
         } else {
-            Vec::new()
+            (Vec::new(), HashMap::new())
+        };
+
+        let partition_by = match (current_schema, default_partition_spec) {
+            (Some(_), Some(spec)) => spec
+                .fields
+                .iter()
+                .filter_map(|field| {
+                    let transform: sail_iceberg::Transform =
+                        match field.transform.0.trim().to_ascii_lowercase().parse() {
+                            Ok(transform) => transform,
+                            Err(e) => return Some(Err(CatalogError::External(e))),
+                        };
+                    if matches!(transform, sail_iceberg::Transform::Void) {
+                        return None;
+                    }
+                    let source_column = match id_to_name.get(&field.source_id) {
+                        Some(name) => name.clone(),
+                        None => {
+                            return Some(Err(CatalogError::External(format!(
+                                "Partition field source id {} not found in schema",
+                                field.source_id
+                            ))));
+                        }
+                    };
+                    Some(
+                        catalog_partition_field_from_iceberg(source_column, transform)
+                            .map_err(CatalogError::External),
+                    )
+                })
+                .collect::<CatalogResult<Vec<_>>>()?,
+            _ => Vec::new(),
         };
 
         let default_sort_order =
@@ -1391,58 +1405,60 @@ impl IcebergRestCatalogProvider {
                 Some(o.order_id)
             });
 
-        let sort_by: Vec<CatalogTableSort> = default_sort_order
-            .map(|order| {
-                order
-                    .fields
-                    .iter()
-                    .filter_map(|sort_field| {
-                        let field_id = sort_field.source_id;
-                        current_schema.and_then(|schema| {
-                            schema
-                                .fields
-                                .iter()
-                                .find(|f| f.id == field_id)
-                                .map(|field| {
-                                    let ascending = match *sort_field.direction {
-                                        crate::r#gen::SortDirection::Asc => true,
-                                        crate::r#gen::SortDirection::Desc => false,
-                                    };
-                                    CatalogTableSort {
-                                        column: field.name.clone(),
-                                        ascending,
-                                    }
-                                })
+        // `CatalogTableSort` represents flat top-level column names consumed by write
+        // planning (`create_sort_order`); nested struct paths would fail schema lookup or
+        // collide with dotted top-level columns. Keep only the leading top-level prefix
+        // (skipping void transforms); full Iceberg sort orders are still read directly from
+        // table metadata by `IcebergLakeSource`.
+        let sort_by: Vec<CatalogTableSort> = match (current_schema, default_sort_order) {
+            (Some(schema), Some(order)) => order
+                .fields
+                .iter()
+                .filter(|sort_field| !sort_field.transform.0.trim().eq_ignore_ascii_case("void"))
+                .map_while(|sort_field| {
+                    schema
+                        .fields
+                        .iter()
+                        .find(|f| f.id == sort_field.source_id)
+                        .map(|field| {
+                            let ascending = match *sort_field.direction {
+                                crate::r#gen::SortDirection::Asc => true,
+                                crate::r#gen::SortDirection::Desc => false,
+                            };
+                            CatalogTableSort {
+                                column: field.name.clone(),
+                                ascending,
+                            }
                         })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
 
+        // `CatalogTableConstraint::PrimaryKey` maps to top-level Arrow schema indices in
+        // DataFusion (`Constraint::PrimaryKey(Vec<usize>)`). Only emit it when every
+        // identifier field resolves to a top-level column so nested fields neither break
+        // planning nor truncate a composite key into a false subset key.
         let constraints = current_schema
             .and_then(|schema| {
                 schema.identifier_field_ids.as_ref().and_then(|ids| {
                     if ids.is_empty() {
                         None
                     } else {
-                        let pk_columns: Vec<String> = ids
+                        let pk_columns = ids
                             .iter()
-                            .filter_map(|id| {
+                            .map(|id| {
                                 schema
                                     .fields
                                     .iter()
                                     .find(|f| f.id == *id)
                                     .map(|f| f.name.clone())
                             })
-                            .collect();
-                        if pk_columns.is_empty() {
-                            None
-                        } else {
-                            Some(vec![CatalogTableConstraint::PrimaryKey {
-                                name: None,
-                                columns: pk_columns,
-                            }])
-                        }
+                            .collect::<Option<Vec<_>>>()?;
+                        Some(vec![CatalogTableConstraint::PrimaryKey {
+                            name: None,
+                            columns: pk_columns,
+                        }])
                     }
                 })
             })
@@ -5882,6 +5898,189 @@ mod tests {
     async fn test_get_table() {
         test_get_table_impl(None).await;
         test_get_table_impl(Some("test")).await;
+    }
+
+    #[tokio::test]
+    async fn test_get_table_nested_partition_sort_identifier_and_void_fields() {
+        let ctx = TestContext::new(Some("test")).await;
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+
+        ctx.mock_get_json(
+            &ctx.path("/namespaces/db1/tables/nestedtable"),
+            serde_json::json!({
+                "metadata-location": "s3://bucket/nested_table/metadata/v1.metadata.json",
+                "metadata": {
+                    "format-version": 2,
+                    "table-uuid": "nested-table-uuid",
+                    "location": "s3://bucket/nested_table",
+                    "last-updated-ms": 1700000000000_i64,
+                    "last-column-id": 6,
+                    "current-schema-id": 0,
+                    "schemas": [
+                        {
+                            "type": "struct",
+                            "schema-id": 0,
+                            "identifier-field-ids": [1, 4],
+                            "fields": [
+                                {"id": 1, "name": "id", "required": true, "type": "int"},
+                                {
+                                    "id": 2,
+                                    "name": "s",
+                                    "required": true,
+                                    "type": {
+                                        "type": "struct",
+                                        "fields": [
+                                            {
+                                                "id": 3,
+                                                "name": "inner",
+                                                "required": true,
+                                                "type": {
+                                                    "type": "struct",
+                                                    "fields": [
+                                                        {"id": 4, "name": "b", "required": true, "type": "string"},
+                                                        {"id": 5, "name": "flag", "required": false, "type": "boolean"}
+                                                    ]
+                                                }
+                                            }
+                                        ]
+                                    }
+                                },
+                                {"id": 6, "name": "s.inner.b", "required": false, "type": "string"}
+                            ]
+                        }
+                    ],
+                    "default-spec-id": 1,
+                    "partition-specs": [
+                        {
+                            "spec-id": 1,
+                            "fields": [
+                                {"source-id": 99, "field-id": 1000, "name": "dropped_col", "transform": " VOID "},
+                                {"source-id": 4, "field-id": 1001, "name": "s.inner.b", "transform": "identity"},
+                                {"source-id": 5, "field-id": 1002, "name": "s.inner.flag", "transform": "identity"}
+                            ]
+                        }
+                    ],
+                    "default-sort-order-id": 1,
+                    "sort-orders": [
+                        {
+                            "order-id": 1,
+                            "fields": [
+                                {"source-id": 4, "transform": "identity", "direction": "desc", "null-order": "nulls-last"},
+                                {"source-id": 1, "transform": "identity", "direction": "asc", "null-order": "nulls-first"}
+                            ]
+                        }
+                    ]
+                }
+            }),
+        )
+        .await;
+
+        let result = ctx
+            .catalog
+            .get_table(&namespace, "nestedtable")
+            .await
+            .unwrap();
+        match result.kind {
+            TableKind::Table {
+                columns,
+                partition_by,
+                sort_by,
+                constraints,
+                ..
+            } => {
+                // Top-level dotted column `s.inner.b` (id=6) must not be marked as a partition
+                // column when only nested `s.inner.b` (id=4) is partitioned.
+                assert!(columns.iter().all(|c| !c.is_partition));
+                assert_eq!(
+                    partition_by,
+                    vec![
+                        CatalogPartitionField {
+                            column: "s.inner.b".to_string(),
+                            transform: None,
+                        },
+                        CatalogPartitionField {
+                            column: "s.inner.flag".to_string(),
+                            transform: None,
+                        },
+                    ]
+                );
+                // Leading nested sort field stops top-level sort_by extraction rather than
+                // promoting the secondary `id` column or colliding with top-level `s.inner.b`.
+                assert!(sort_by.is_empty());
+                // Composite PK `[1, 4]` containing a nested field must not emit a false
+                // single-column PK `["id"]` or reference nested `"s.inner.b"`.
+                assert!(constraints.is_empty());
+            }
+            _ => panic!("Expected Table kind"),
+        }
+
+        // A top-level sort prefix before a nested sort key (and after a void sort field) is kept.
+        ctx.mock_get_json(
+            &ctx.path("/namespaces/db1/tables/mixedsort"),
+            serde_json::json!({
+                "metadata-location": "s3://bucket/mixedsort/metadata/v1.metadata.json",
+                "metadata": {
+                    "format-version": 2,
+                    "table-uuid": "mixed-sort-uuid",
+                    "location": "s3://bucket/mixedsort",
+                    "last-updated-ms": 1700000000000_i64,
+                    "last-column-id": 3,
+                    "current-schema-id": 0,
+                    "schemas": [
+                        {
+                            "type": "struct",
+                            "schema-id": 0,
+                            "fields": [
+                                {"id": 1, "name": "id", "required": true, "type": "int"},
+                                {
+                                    "id": 2,
+                                    "name": "s",
+                                    "required": true,
+                                    "type": {
+                                        "type": "struct",
+                                        "fields": [
+                                            {"id": 3, "name": "b", "required": true, "type": "string"}
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    ],
+                    "default-spec-id": 0,
+                    "partition-specs": [{"spec-id": 0, "fields": []}],
+                    "default-sort-order-id": 1,
+                    "sort-orders": [
+                        {
+                            "order-id": 1,
+                            "fields": [
+                                {"source-id": 99, "transform": "void", "direction": "asc", "null-order": "nulls-first"},
+                                {"source-id": 1, "transform": "identity", "direction": "desc", "null-order": "nulls-last"},
+                                {"source-id": 3, "transform": "identity", "direction": "asc", "null-order": "nulls-first"}
+                            ]
+                        }
+                    ]
+                }
+            }),
+        )
+        .await;
+
+        let mixed = ctx
+            .catalog
+            .get_table(&namespace, "mixedsort")
+            .await
+            .unwrap();
+        match mixed.kind {
+            TableKind::Table { sort_by, .. } => {
+                assert_eq!(
+                    sort_by,
+                    vec![CatalogTableSort {
+                        column: "id".to_string(),
+                        ascending: false,
+                    }]
+                );
+            }
+            _ => panic!("Expected Table kind"),
+        }
     }
 
     #[tokio::test]

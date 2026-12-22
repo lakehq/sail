@@ -91,6 +91,9 @@ pub struct PlanConfig {
     /// Whether `COUNT()` is accepted with no arguments. Spark's legacy behavior returns zero;
     /// it does not interpret the call as `COUNT(*)`.
     pub legacy_allow_parameterless_count: bool,
+    /// Whether to omit null struct fields when generating JSON objects
+    /// (`spark.sql.jsonGenerator.ignoreNullFields`, default true).
+    pub json_generator_ignore_null_fields: bool,
 }
 
 impl PlanConfig {
@@ -151,6 +154,7 @@ impl Default for PlanConfig {
             range_exchange_sample_size_per_partition: 100,
             tvf_allow_multiple_table_arguments: false,
             legacy_allow_parameterless_count: false,
+            json_generator_ignore_null_fields: true,
         }
     }
 }

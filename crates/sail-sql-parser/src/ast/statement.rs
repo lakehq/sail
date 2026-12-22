@@ -20,17 +20,17 @@ use crate::ast::keywords::{
     Catalog, Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collection, Column,
     Columns, Comment, Compute, Constraint, Convert, Cost, Create, Data, Database, Databases,
     Dbproperties, Default, Defined, Delete, Delimited, Delta, Desc, Describe, Detail, Directory,
-    Distributed, Drop, Dry, Escaped, Evolution, Exists, Explain, Extended, External, Fields,
-    Fileformat, First, For, Format, Formatted, From, Full, Function, Functions, Generated, Global,
-    History, Hours, Identity, If, In, Increment, Inpath, Inputformat, Insert, Interval, Into, Is,
-    Items, Keys, Lazy, Like, Limit, Lines, Lite, Load, Local, Location, Map, Matched, Merge, Name,
-    Namespace, Namespaces, No, Noscan, Not, Null, On, Optimize, Options, Or, Outputformat,
-    Overwrite, Partition, Partitioned, Partitions, Properties, Purge, Recover, Refresh, Rename,
-    Reorg, Replace, Reset, Restore, Restrict, Retain, Row, Run, Schema, Schemas, Serde,
-    Serdeproperties, Set, Shallow, Show, Sorted, Source, Start, Statistics, Stored, System, Table,
-    Tables, Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate, Type,
-    Uncache, Unset, Update, Use, User, Using, Vacuum, Values, Verbose, View, Views, When, With,
-    Zone, Zorder,
+    Distributed, Drop, Dry, Escaped, Evolution, Exists, Explain, Extended, External, Feature,
+    Fields, Fileformat, First, For, Format, Formatted, From, Full, Function, Functions, Generated,
+    Global, History, Hours, Identity, If, In, Increment, Inpath, Inputformat, Insert, Interval,
+    Into, Is, Items, Keys, Lazy, Like, Limit, Lines, Lite, Load, Local, Location, Map, Matched,
+    Merge, Name, Namespace, Namespaces, No, Noscan, Not, Null, On, Optimize, Options, Or,
+    Outputformat, Overwrite, Partition, Partitioned, Partitions, Properties, Purge, Recover,
+    Refresh, Rename, Reorg, Replace, Reset, Restore, Restrict, Retain, Row, Run, Schema, Schemas,
+    Serde, Serdeproperties, Set, Shallow, Show, Sorted, Source, Start, Statistics, Stored, Sync,
+    System, Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To,
+    Truncate, Type, Uncache, Unset, Update, Use, User, Using, Vacuum, Values, Verbose, View, Views,
+    When, With, Zone, Zorder,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
@@ -200,6 +200,15 @@ pub enum Statement {
         table: Table,
         name: ObjectName,
     },
+    AlterTableDropFeature {
+        alter: Alter,
+        table: Table,
+        target: ObjectName,
+        drop: Drop,
+        feature: Feature,
+        name: Either<Ident, StringLiteral>,
+        truncate_history: Option<(Truncate, History)>,
+    },
     AlterTable {
         alter: Alter,
         table: Table,
@@ -217,6 +226,13 @@ pub enum Statement {
     TruncateTable {
         truncate: Truncate,
         table: Table,
+        name: ObjectName,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        partition: Option<PartitionClause>,
+    },
+    ShowPartitions {
+        show: Show,
+        partitions: Partitions,
         name: ObjectName,
         #[parser(function = |(_, _, e, _), o| compose(e, o))]
         partition: Option<PartitionClause>,
@@ -1097,10 +1113,8 @@ pub enum AlterTableOperation {
     },
     AlterColumn {
         alter: Either<Alter, Change>,
-        column: Column,
-        name: ObjectName,
         #[parser(function = |(e, d), o| compose((e, d), o))]
-        operation: AlterColumnOperation,
+        clause: AlterColumnClause,
     },
     ReplaceColumns {
         replace: Replace,
@@ -1181,6 +1195,22 @@ pub enum AlterViewOperation {
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "(Expr, DataType)")]
+pub enum AlterColumnClause {
+    WithKeyword {
+        column: Column,
+        name: ObjectName,
+        #[parser(function = |(e, d), o| compose((e, d), o))]
+        operation: AlterColumnOperation,
+    },
+    WithoutKeyword {
+        name: ObjectName,
+        #[parser(function = |(e, d), o| compose((e, d), o))]
+        operation: AlterColumnOperation,
+    },
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "(Expr, DataType)")]
 pub enum AlterColumnOperation {
     Type(Type, #[parser(function = |(_, d), _| d)] DataType),
     Comment(Comment, StringLiteral),
@@ -1189,6 +1219,7 @@ pub enum AlterColumnOperation {
     Position(ColumnPosition),
     SetDefault(Set, Default, #[parser(function = |(e, _), _| e)] Expr),
     DropDefault(Drop, Default),
+    SyncIdentity(Sync, Identity),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]

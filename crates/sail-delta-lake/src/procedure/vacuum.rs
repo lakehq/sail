@@ -92,7 +92,7 @@ pub(super) async fn execute(
         .timestamp_millis()
         .checked_sub(retention)
         .ok_or_else(|| DeltaError::generic("VACUUM retention timestamp overflow"))?;
-    managed::verify_commit_sizes(&snapshot, &log_store).await?;
+    crate::procedure::managed::verify_commit_sizes(&snapshot, &log_store).await?;
     let mut protected = protected_files(&snapshot, cutoff)?;
     // A ratified change file can be older than the commit that introduced it.
     if !lite && let Some(catalog) = &snapshot.load_config().catalog_managed_commits {
@@ -183,12 +183,15 @@ pub(super) async fn execute(
         );
     }
 
-    if logging {
+    let commit_properties = logging
+        .then(|| CommitProperties::with_checksum_config(context.session_config()))
+        .transpose()?;
+    if let Some(properties) = &commit_properties {
         let start_metrics = HashMap::from([
             ("numFilesToDelete".to_string(), json!(count)),
             ("sizeOfDataToDelete".to_string(), json!(bytes)),
         ]);
-        let properties = CommitProperties::default().with_operation_metrics(start_metrics);
+        let properties = properties.clone().with_operation_metrics(start_metrics);
         let operation = DeltaOperation::VacuumStart {
             retention_check_enabled: safety,
             specified_retention_millis: specified,
@@ -257,7 +260,7 @@ pub(super) async fn execute(
         .map(|(managed, _)| (managed, latest.as_ref()));
     let deleted =
         delete_candidates(store.clone(), &candidates, &protected, concurrency, guard).await?;
-    if logging {
+    if let Some(properties) = commit_properties {
         let end_metrics = HashMap::from([
             ("numDeletedFiles".to_string(), json!(deleted)),
             (
@@ -265,7 +268,7 @@ pub(super) async fn execute(
                 json!(directories.len() + 1),
             ),
         ]);
-        let properties = CommitProperties::default().with_operation_metrics(end_metrics);
+        let properties = properties.with_operation_metrics(end_metrics);
         let operation = DeltaOperation::VacuumEnd {};
         if let Some((managed, lakehouse)) = catalog {
             managed
@@ -492,7 +495,7 @@ fn action_path(root: &Url, path: &str) -> Result<Option<Path>> {
     relative_path(root, &url)
 }
 
-fn relative_path(root: &Url, url: &Url) -> Result<Option<Path>> {
+pub(super) fn relative_path(root: &Url, url: &Url) -> Result<Option<Path>> {
     if root.scheme() != url.scheme()
         || root.host_str() != url.host_str()
         || root.port() != url.port()
@@ -839,7 +842,7 @@ mod tests {
         .unwrap();
         store.put(&commit_path(1), info.into()).await.unwrap();
         store.put(&staged, actions.into()).await.unwrap();
-        managed::verify_commit_sizes(&snapshot, &log_store)
+        crate::procedure::managed::verify_commit_sizes(&snapshot, &log_store)
             .await
             .unwrap();
         let mut protected = HashSet::new();
@@ -1274,6 +1277,8 @@ mod tests {
             txn_id: None,
             table_size_bytes: 0,
             num_files: 0,
+            num_deleted_records_opt: None,
+            num_deletion_vectors_opt: None,
             num_metadata: 1,
             num_protocol: 1,
             in_commit_timestamp_opt: Some(future_ict),
@@ -1282,6 +1287,7 @@ mod tests {
             metadata: ict_metadata,
             protocol: protocol.clone(),
             file_size_histogram: None,
+            deleted_record_counts_histogram_opt: None,
             all_files: None,
         };
         store
@@ -1386,6 +1392,8 @@ mod tests {
             txn_id: None,
             table_size_bytes: 0,
             num_files: 0,
+            num_deleted_records_opt: None,
+            num_deletion_vectors_opt: None,
             num_metadata: 1,
             num_protocol: 1,
             in_commit_timestamp_opt: ict,
@@ -1394,6 +1402,7 @@ mod tests {
             metadata,
             protocol: protocol.clone(),
             file_size_histogram: None,
+            deleted_record_counts_histogram_opt: None,
             all_files: None,
         };
 
@@ -1609,6 +1618,8 @@ mod tests {
             txn_id: None,
             table_size_bytes: 0,
             num_files: 0,
+            num_deleted_records_opt: None,
+            num_deletion_vectors_opt: None,
             num_metadata: 1,
             num_protocol: 1,
             in_commit_timestamp_opt: ict,
@@ -1617,6 +1628,7 @@ mod tests {
             metadata,
             protocol: protocol.clone(),
             file_size_histogram: None,
+            deleted_record_counts_histogram_opt: None,
             all_files: None,
         };
         let future_ict = Utc::now().timestamp_millis() + 3_600_000;
@@ -1731,6 +1743,8 @@ mod tests {
             txn_id: None,
             table_size_bytes: 0,
             num_files: 0,
+            num_deleted_records_opt: None,
+            num_deletion_vectors_opt: None,
             num_metadata: 1,
             num_protocol: 1,
             in_commit_timestamp_opt: ict,
@@ -1739,6 +1753,7 @@ mod tests {
             metadata,
             protocol: protocol.clone(),
             file_size_histogram: None,
+            deleted_record_counts_histogram_opt: None,
             all_files: None,
         };
         let future_ict = Utc::now().timestamp_millis() + 3_600_000;
