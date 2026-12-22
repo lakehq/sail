@@ -717,7 +717,7 @@ impl PlanResolver<'_> {
             .resolve_replace_on(&mut mode, input, &column_match, &info, state)
             .await?;
         let input = if Self::is_delta_layout_write(&builder.options) {
-            Self::align_delta_layout_columns(input, &metadata.schema, &column_match)?
+            Self::align_delta_layout_columns(input, &metadata.schema, &column_match, false)?
         } else {
             input
         };

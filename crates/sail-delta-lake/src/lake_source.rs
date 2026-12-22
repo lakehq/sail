@@ -920,6 +920,7 @@ pub(crate) async fn plan_delta_write(
     let mut staged_ignore_if_exists = false;
     let mut table_definition_replace: Option<TableDefinitionReplace> = None;
     let mut table_replacement: Option<sail_common_datafusion::catalog::TableReplacement> = None;
+    let mut replacement_case_sensitive = false;
     let mut replace = None;
     let mut predicate_columns = 0;
     let mut mode = match mode {
@@ -982,8 +983,10 @@ pub(crate) async fn plan_delta_write(
         SinkMode::ReplaceTable {
             replacement,
             replace_metadata,
+            case_sensitive,
             ..
         } => {
+            replacement_case_sensitive = case_sensitive;
             if replacement
                 .partition_by
                 .iter()
@@ -1520,10 +1523,11 @@ pub(crate) async fn plan_delta_write(
             if ColumnFeatures::from_field(field)
                 .identity()
                 .is_some_and(|identity| !identity.allow_explicit_insert)
-                && write_schema
-                    .fields()
-                    .iter()
-                    .any(|input| input.name().eq_ignore_ascii_case(field.name()))
+                && write_schema.fields().iter().any(|input| {
+                    input.name() == field.name()
+                        || (!replacement_case_sensitive
+                            && spark_case_insensitive_name_eq(input.name(), field.name()))
+                })
             {
                 return plan_err!(
                     "[DELTA_IDENTITY_COLUMNS_EXPLICIT_INSERT_NOT_SUPPORTED] Providing values for GENERATED ALWAYS AS IDENTITY column `{}` is not supported",

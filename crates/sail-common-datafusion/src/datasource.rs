@@ -209,6 +209,8 @@ pub enum SinkMode {
         mode: sail_common::spec::SaveMode,
         /// V1 saveAsTable(overwrite) can stage a missing name without redefining existing storage.
         replace_metadata: bool,
+        /// The session resolver governs matching against the prior table definition.
+        case_sensitive: bool,
     },
     /// Creates a catalog-staged table with the first commit of the write and registers
     /// it in the catalog after the commit succeeds.

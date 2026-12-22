@@ -359,6 +359,7 @@ impl PlanResolver<'_> {
         input: LogicalPlan,
         target: &Schema,
         column_match: &WriteColumnMatch,
+        fill_missing: bool,
     ) -> PlanResult<LogicalPlan> {
         let by_name = matches!(column_match, WriteColumnMatch::ByName);
         let stored = target
@@ -386,12 +387,17 @@ impl PlanResolver<'_> {
             if let Some(target) = target {
                 let normalized = layout_nested_type(field, target, by_name)?;
                 let name = if by_name { target.name() } else { field.name() };
-                if &normalized != field.data_type() {
-                    value = ScalarUDF::from(StructRename::new(normalized))
-                        .call(vec![value])
-                        .alias(name);
-                    changed = true;
-                } else if name != field.name() {
+                let rename = &normalized != field.data_type();
+                let align =
+                    fill_missing && super::write::needs_delta_nested_cast(&normalized, target);
+                if rename {
+                    value = ScalarUDF::from(StructRename::new(normalized)).call(vec![value]);
+                }
+                if align {
+                    // An explicit by-name cast fills missing nullable fields inside lists and maps.
+                    value = cast(value, target.data_type().clone());
+                }
+                if rename || align || name != field.name() {
                     value = value.alias(name);
                     changed = true;
                 }
@@ -522,9 +528,13 @@ impl PlanResolver<'_> {
                 .await;
         }
 
-        let layout_write = Self::is_delta_layout_write(&info.options);
-        let input = if layout_write {
-            Self::align_delta_layout_columns(input, &metadata.schema, &WriteColumnMatch::ByName)?
+        let input = if Self::is_delta_layout_write(&info.options) {
+            Self::align_delta_layout_columns(
+                input,
+                &metadata.schema,
+                &WriteColumnMatch::ByName,
+                false,
+            )?
         } else {
             input
         };
@@ -636,8 +646,13 @@ impl PlanResolver<'_> {
         }
         // Without schema evolution the projection casts to the stored struct type.
         // Resolve nested names first so case differences cannot turn values into NULL.
-        let input = if is_full_overwrite && !merge_schema && !layout_write {
-            Self::align_delta_layout_columns(input, &metadata.schema, &WriteColumnMatch::ByName)?
+        let input = if is_full_overwrite && !merge_schema {
+            Self::align_delta_layout_columns(
+                input,
+                &metadata.schema,
+                &WriteColumnMatch::ByName,
+                true,
+            )?
         } else {
             input
         };

@@ -965,3 +965,78 @@ def test_memory_delta_overwrite_normalizes_nested_names_before_column_expression
         assert [(row.k.a, row.k.b, row.v) for row in spark.table(table).collect()] == [(11, 13, expected)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("name", "supplied", "case_sensitive", "accepted"),
+    [("é", "É", False, False), ("id", "ID", True, True), ("id", "id", True, False)],
+)
+def test_memory_delta_overwrite_schema_identity_name_resolution(
+    spark: SparkSession, tmp_path: Path, *, name: str, supplied: str, case_sensitive: bool, accepted: bool
+) -> None:
+    table = "default.delta_overwrite_identity_names"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    setting = "spark.sql.caseSensitive"
+    previous = spark.conf.get(setting)
+    try:
+        spark.conf.set(setting, str(case_sensitive).lower())
+        spark.sql(
+            f"CREATE TABLE {table} (`{name}` BIGINT GENERATED ALWAYS AS IDENTITY, k INT) "
+            f"USING delta LOCATION '{location}'"
+        )
+        spark.sql(f"INSERT INTO {table} (k) VALUES (5)")
+        spark.sql(f"DROP TABLE {table}")
+        commits = _delta_log_commits(table_dir)
+        writer = (
+            spark.sql(f"SELECT CAST(9 AS BIGINT) AS `{supplied}`, 8 AS k")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("overwriteSchema", "true")
+        )
+        if accepted:
+            writer.saveAsTable(table)
+            assert spark.table(table).columns == [supplied, "k"]
+            assert [tuple(row) for row in spark.table(table).collect()] == [(9, 8)]
+        else:
+            with pytest.raises(PySparkException, match="DELTA_IDENTITY_COLUMNS_EXPLICIT_INSERT_NOT_SUPPORTED"):
+                writer.saveAsTable(table)
+            assert not spark.catalog.tableExists(table)
+            assert _delta_log_commits(table_dir) == commits
+            assert [tuple(row) for row in spark.read.format("delta").load(str(table_dir)).collect()] == [(1, 5)]
+    finally:
+        spark.conf.set(setting, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("data_type", "value", "key"),
+    [
+        ("ARRAY<STRUCT<a:INT,b:INT>>", "array(named_struct('B',13))", 0),
+        ("MAP<STRING,STRUCT<a:INT,b:INT>>", "map('x',named_struct('B',13))", "x"),
+    ],
+)
+def test_memory_delta_overwrite_omitted_nested_fields_in_collections(
+    spark: SparkSession, tmp_path: Path, data_type: str, value: str, key: str | int
+) -> None:
+    table = "default.delta_overwrite_collections"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (k {data_type}, v INT DEFAULT 7) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (NULL, 4)")
+        spark.sql(f"DROP TABLE {table}")
+        (
+            spark.sql(f"SELECT {value} AS k")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .saveAsTable(table)
+        )
+        assert [(row.k[key].a, row.k[key].b, row.v) for row in spark.table(table).collect()] == [(None, 13, 7)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

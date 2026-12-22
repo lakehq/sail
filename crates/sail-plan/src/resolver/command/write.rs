@@ -1802,6 +1802,7 @@ impl PlanResolver<'_> {
                     SinkMode::ReplaceTable {
                         replacement: Box::new(replacement),
                         replace_metadata: is_table_replace,
+                        case_sensitive: self.config.case_sensitive,
                         mode: match mode {
                             WriteMode::Append { .. } => spec::SaveMode::Append,
                             WriteMode::ErrorIfExists => spec::SaveMode::ErrorIfExists,
@@ -2144,7 +2145,8 @@ impl PlanResolver<'_> {
             (false, false)
         };
         if is_delta && Self::is_delta_layout_write(&sink_info.options) && !delta_overwrite_schema {
-            input = Self::align_delta_layout_columns(input, &existing.schema(), &column_match)?;
+            input =
+                Self::align_delta_layout_columns(input, &existing.schema(), &column_match, false)?;
         }
         self.validate_replace_matching(
             mode,
@@ -3043,16 +3045,7 @@ impl PlanResolver<'_> {
             // Align container-nested structs by name here without relaxing shared write casts.
             if matches!(column_match, WriteColumnMatch::ByName)
                 && !merge_schema
-                && &current_type != target_field.data_type()
-                && !is_variant_storage_field(&target_field)
-                && requires_nested_struct_cast(&current_type, target_field.data_type())
-                && nested_struct_fields_subset(&current_type, target_field.data_type())
-                && validate_data_type_compatibility(
-                    target_field.name(),
-                    &current_type,
-                    target_field.data_type(),
-                )
-                .is_ok()
+                && needs_delta_nested_cast(&current_type, &target_field)
             {
                 value = datafusion_expr::cast(value, target_field.data_type().clone());
                 col_changed = true;
@@ -4582,6 +4575,14 @@ impl TableInfo {
         };
         bucket_by_match && sort_by_match
     }
+}
+
+pub(super) fn needs_delta_nested_cast(source: &DataType, target: &Field) -> bool {
+    source != target.data_type()
+        && !is_variant_storage_field(target)
+        && requires_nested_struct_cast(source, target.data_type())
+        && nested_struct_fields_subset(source, target.data_type())
+        && validate_data_type_compatibility(target.name(), source, target.data_type()).is_ok()
 }
 
 fn nested_struct_fields_subset(source: &DataType, target: &DataType) -> bool {
