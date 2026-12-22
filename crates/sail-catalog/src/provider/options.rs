@@ -39,6 +39,16 @@ pub enum AlterDatabaseOptions {
     SetLocation { location: String },
 }
 
+/// Only these namespace properties back case-insensitive SQL fields. All other
+/// keys must retain the catalog's exact spelling.
+pub fn namespace_property_key(key: &str) -> &str {
+    match key.trim() {
+        key if key.eq_ignore_ascii_case("comment") => "comment",
+        key if key.eq_ignore_ascii_case("location") => "location",
+        _ => key,
+    }
+}
+
 impl AlterDatabaseOptions {
     pub fn validate(&self) -> CatalogResult<()> {
         let check_location = |location: &str| {
@@ -53,12 +63,13 @@ impl AlterDatabaseOptions {
             Self::SetProperties { properties } => {
                 let mut seen = HashSet::new();
                 for (key, value) in properties {
+                    let key = namespace_property_key(key);
                     if !seen.insert(key) {
                         return Err(CatalogError::InvalidArgument(format!(
                             "Duplicate database property key: {key}"
                         )));
                     }
-                    if key.eq_ignore_ascii_case("location") {
+                    if key == "location" {
                         check_location(value)?;
                     }
                 }

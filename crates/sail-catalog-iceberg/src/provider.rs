@@ -21,6 +21,7 @@ use sail_catalog::provider::{
     CreateDatabaseOptions, CreateTableColumnOptions, CreateTableOptions, CreateViewColumnOptions,
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
     PartitionTransform, RegisteredIcebergSnapshot, StageTableOptions, UnregisteredIcebergTable,
+    namespace_property_key,
 };
 use sail_catalog::utils::{get_property, quote_name_if_needed, quote_namespace_if_needed};
 use sail_common::utils::http::SAIL_USER_AGENT;
@@ -426,6 +427,26 @@ pub struct IcebergRestCatalogProvider {
     load_credentials_unsupported: AtomicBool,
     stage_create_unsupported: AtomicBool,
     table_s3_defaults: TableS3DefaultsCache,
+}
+
+fn namespace_properties(properties: Vec<(String, String)>) -> HashMap<String, String> {
+    properties
+        .into_iter()
+        .map(|(key, value)| (namespace_property_key(&key).to_owned(), value))
+        .collect()
+}
+
+fn namespace_property(properties: &HashMap<String, String>, key: &str) -> Option<String> {
+    properties
+        .get(key)
+        .or_else(|| {
+            properties
+                .iter()
+                .filter(|(name, _)| namespace_property_key(name) == key)
+                .min_by_key(|(name, _)| *name)
+                .map(|(_, value)| value)
+        })
+        .cloned()
 }
 
 impl IcebergRestCatalogProvider {
@@ -2008,7 +2029,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             properties,
         } = options;
 
-        let mut props: HashMap<String, String> = properties.into_iter().collect();
+        let mut props = namespace_properties(properties);
         if let Some(c) = comment {
             props.insert("comment".to_string(), c);
         }
@@ -2036,11 +2057,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 let comment = result
                     .properties
                     .as_ref()
-                    .and_then(|p| get_property(p, "comment"));
+                    .and_then(|p| namespace_property(p, "comment"));
                 let location = result
                     .properties
                     .as_ref()
-                    .and_then(|p| get_property(p, "location"));
+                    .and_then(|p| namespace_property(p, "location"));
                 let properties: Vec<_> =
                     result.properties.unwrap_or_default().into_iter().collect();
 
@@ -2098,11 +2119,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let comment = result
             .properties
             .as_ref()
-            .and_then(|p| get_property(p, "comment"));
+            .and_then(|p| namespace_property(p, "comment"));
         let location = result
             .properties
             .as_ref()
-            .and_then(|p| get_property(p, "location"));
+            .and_then(|p| namespace_property(p, "location"));
         let properties: Vec<_> = result.properties.unwrap_or_default().into_iter().collect();
 
         Ok(DatabaseStatus {
@@ -2318,7 +2339,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
         let (request, check_missing) = match options {
             AlterDatabaseOptions::SetProperties { properties } => {
-                let updates: HashMap<String, String> = properties.into_iter().collect();
+                let updates = namespace_properties(properties);
                 if updates.is_empty() {
                     return Ok(());
                 }
@@ -2332,26 +2353,36 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             }
             AlterDatabaseOptions::UnsetProperties { keys, if_exists } => {
                 let mut seen = HashSet::new();
-                let removals: Vec<String> = keys
+                let mut removals: Vec<String> = keys
                     .into_iter()
+                    .map(|key| namespace_property_key(&key).to_owned())
                     .filter(|key| seen.insert(key.clone()))
                     .collect();
                 if removals.is_empty() {
                     return Ok(());
                 }
-                if !if_exists {
-                    // Pre-validate that every requested key exists before issuing the
-                    // mutating POST so a mixed existing/missing UNSET PROPERTIES fails
-                    // without partially deleting existing properties on the server.
+                // Check strict UNSET before mutating. For case-insensitive fields
+                // also remove legacy spellings written by other clients.
+                if !if_exists || seen.contains("comment") || seen.contains("location") {
                     let status = self.get_database(database).await?;
-                    let existing: HashSet<&str> =
-                        status.properties.iter().map(|(k, _)| k.as_str()).collect();
-                    let missing: Vec<&str> = removals
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|key| !existing.contains(key))
+                    let mut existing: HashMap<&str, Vec<String>> = HashMap::new();
+                    for (key, _) in &status.properties {
+                        existing
+                            .entry(namespace_property_key(key))
+                            .or_default()
+                            .push(key.clone());
+                    }
+                    let mut missing = Vec::new();
+                    removals = removals
+                        .into_iter()
+                        .flat_map(|key| {
+                            existing.remove(key.as_str()).unwrap_or_else(|| {
+                                missing.push(key.clone());
+                                vec![key]
+                            })
+                        })
                         .collect();
-                    if !missing.is_empty() {
+                    if !if_exists && !missing.is_empty() {
                         return Err(CatalogError::InvalidArgument(format!(
                             "Namespace {} does not have properties: {}",
                             quote_namespace_if_needed(database),

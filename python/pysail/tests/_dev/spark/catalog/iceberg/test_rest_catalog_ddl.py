@@ -270,6 +270,45 @@ def test_namespace_properties_ddl_end_to_end(
         spark.sql(f"DROP NAMESPACE IF EXISTS {ns} CASCADE")
 
 
+def test_reserved_namespace_properties_are_case_insensitive(
+    spark: SparkSession,
+    iceberg_rest_endpoint: str,
+) -> None:
+    ns = f"{NAMESPACE}_case"
+    spark.sql(f"CREATE NAMESPACE {ns}")
+    try:
+        spark.sql(
+            f"ALTER DATABASE {ns} SET DBPROPERTIES "
+            "('COMMENT'='old', 'LOCATION'='s3://icebergdata/old', 'Tag'='upper', 'tag'='lower')"
+        )
+        props = _load_namespace_metadata(iceberg_rest_endpoint, ns)
+        assert props["comment"] == "old"
+        assert props["location"] == "s3://icebergdata/old"
+        assert "COMMENT" not in props
+        assert "LOCATION" not in props
+
+        # Legacy and external clients can write mixed-case aliases alongside the canonical keys.
+        requests.post(
+            f"{iceberg_rest_endpoint}/v1/namespaces/{ns}/properties",
+            json={"updates": {"Comment": "legacy", "LOCATION": "s3://icebergdata/legacy"}},
+            timeout=30,
+        ).raise_for_status()
+        spark.sql(f"COMMENT ON DATABASE {ns} IS 'new'")
+        spark.sql(f"ALTER DATABASE {ns} SET LOCATION 's3://icebergdata/new'")
+        described = _describe_db_map(spark, ns)
+        assert described["Comment"] == "new"
+        assert described["Location"] == "s3://icebergdata/new"
+
+        spark.sql(f"COMMENT ON DATABASE {ns} IS NULL")
+        spark.sql(f"ALTER NAMESPACE {ns} UNSET PROPERTIES ('Location')")
+        props = _load_namespace_metadata(iceberg_rest_endpoint, ns)
+        assert all(key.lower() not in ("comment", "location") for key in props)
+        assert props["Tag"] == "upper"
+        assert props["tag"] == "lower"
+    finally:
+        spark.sql(f"DROP NAMESPACE IF EXISTS {ns} CASCADE")
+
+
 def test_rename_view_same_and_cross_namespace_end_to_end(
     spark: SparkSession,
     iceberg_rest_endpoint: str,
