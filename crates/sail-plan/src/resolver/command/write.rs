@@ -1411,6 +1411,22 @@ impl PlanResolver<'_> {
                             items: vec![("path".to_string(), replacement.location.clone())],
                         });
                         if !is_table_replace {
+                            // Staged V1 writes use ReplaceTable, so the ordinary Overwrite
+                            // fallback below does not supply the session partition mode.
+                            if self.config.dynamic_partition_overwrite
+                                && Self::find_last_write_option(
+                                    &sink_info.options,
+                                    &["partitionOverwriteMode", "partition_overwrite_mode"],
+                                )
+                                .is_none()
+                            {
+                                sink_info.options.push(OptionLayer::OptionList {
+                                    items: vec![(
+                                        "partitionOverwriteMode".to_string(),
+                                        "dynamic".to_string(),
+                                    )],
+                                });
+                            }
                             // A V1 overwrite can register an existing Delta log under a new
                             // name. Its column expressions and constraints still govern the data.
                             input = self

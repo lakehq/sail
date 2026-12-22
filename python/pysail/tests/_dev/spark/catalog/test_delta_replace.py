@@ -764,3 +764,34 @@ def test_memory_delta_overwrite_unregistered_table_schema(spark: SparkSession, t
         assert [row.z for row in spark.table(table).orderBy("k").collect()] == [9, None]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("override", [None, "static"])
+def test_memory_delta_overwrite_unregistered_partition_mode(
+    spark: SparkSession, tmp_path: Path, override: str | None
+) -> None:
+    table = "default.delta_overwrite_partition_mode"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    setting = "spark.sql.sources.partitionOverwriteMode"
+    previous = spark.conf.get(setting)
+    try:
+        spark.sql(f"CREATE TABLE {table} (k INT, p INT) USING delta PARTITIONED BY (p) LOCATION '{location}'")
+        spark.sql(f"INSERT INTO {table} VALUES (1, 1), (2, 2)")
+        spark.sql(f"DROP TABLE {table}")
+        spark.conf.set(setting, "DYNAMIC")
+        writer = (
+            spark.sql("SELECT 9 AS k, 1 AS p")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .partitionBy("p")
+        )
+        if override:
+            writer = writer.option("partitionOverwriteMode", override)
+        writer.saveAsTable(table)
+        expected = [(9, 1), (2, 2)] if override is None else [(9, 1)]
+        assert [(row.k, row.p) for row in spark.table(table).orderBy("p").collect()] == expected
+    finally:
+        spark.conf.set(setting, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
