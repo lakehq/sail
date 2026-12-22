@@ -33,6 +33,14 @@ fn map_parser_input<'a, C>(
     (t, s)
 }
 
+/// Since Spark 4.0, a quote is escaped in a string literal by repeating it.
+fn spark_parser_options() -> ParserOptions {
+    ParserOptions {
+        allow_dual_quote_escape: true,
+        ..Default::default()
+    }
+}
+
 fn tokenize<'a>(
     input: &'a str,
     options: &ParserOptions,
@@ -43,7 +51,7 @@ fn tokenize<'a>(
 
 macro_rules! parse {
     ($input:ident, $parser:ident $(,)?) => {{
-        let options = ParserOptions::default();
+        let options = spark_parser_options();
         let length = $input.len();
         let tokens = tokenize($input, &options)?;
         let tokens = tokens
@@ -62,7 +70,7 @@ macro_rules! parse_simple {
 }
 
 pub fn rewrite_positional_parameter_markers(s: &str) -> SqlResult<(String, usize)> {
-    let tokens = tokenize(s, &ParserOptions::default())?;
+    let tokens = tokenize(s, &spark_parser_options())?;
 
     let mut output = String::with_capacity(s.len());
     let mut last = 0;
@@ -94,7 +102,7 @@ pub fn parse_replace_on_expression(s: &str) -> SqlResult<Expr> {
 
 /// Ignores SQL comments and decodes string literals for native configuration settings.
 pub fn parse_native_config_value(s: &str) -> SqlResult<String> {
-    let tokens = tokenize(s, &ParserOptions::default())?;
+    let tokens = tokenize(s, &spark_parser_options())?;
     let mut value = String::with_capacity(s.len());
     let mut last = 0;
     for (token, span) in tokens {

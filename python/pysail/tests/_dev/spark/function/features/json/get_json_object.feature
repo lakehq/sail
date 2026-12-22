@@ -78,11 +78,6 @@ Feature: get_json_object extracts values via a Spark JSONPath
 
   Rule: Single-quoted bracket notation
 
-    # @sail-bug: the parser handles `['key']`, but Sail's SQL parser collapses
-    # the escaped `''`, so these reach the function as `$[a]` and return NULL.
-    # They pass on Spark JVM. Remove the tag once the SQL `''` escaping is fixed.
-
-    @sail-bug
     Scenario Outline: Bracket: <case>
       When query
         """
