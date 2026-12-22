@@ -810,7 +810,8 @@ mod tests {
                 .and_then(|p| p.get("iceberg.field.id")),
             Some(&"4".to_string())
         );
-        assert_eq!(ice_cols[2].r#type(), Some("map<int,bigint>"));
+        // Only the value changed. Preserve the key spelling in the Glue descriptor.
+        assert_eq!(ice_cols[2].r#type(), Some("map<smallint,bigint>"));
         assert_eq!(
             ice_cols[2]
                 .parameters()
