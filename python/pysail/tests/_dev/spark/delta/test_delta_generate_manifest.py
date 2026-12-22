@@ -299,6 +299,42 @@ def test_generate_manifest_partitioned_and_dml_refresh(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
 
 
+def test_generate_manifest_cleanup_only_removes_manifests_and_checksums(spark, tmp_path):
+    path = tmp_path / "table"
+    target = f"delta.`{path}`"
+    spark.sql(f"CREATE TABLE {target} (id INT, p STRING) USING delta PARTITIONED BY (p)").collect()
+    spark.sql(f"INSERT INTO {target} VALUES (1, 'current')").collect()  # noqa: S608
+
+    root = path / _MANIFEST_DIR
+    # Include a previous unpartitioned layout, an obsolete partition, and Hadoop checksums.
+    for directory in [root, root / "p=old", root / "p=current"]:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "manifest").write_bytes(b"stale")
+        (directory / ".manifest.crc").write_bytes(b"stale")
+    unrelated = [root / "_SUCCESS", root / "p=current" / ".marker", root / "_archive" / "manifest"]
+    for file in unrelated:
+        file.parent.mkdir(exist_ok=True)
+        file.write_bytes(b"keep")
+
+    # A visible file would be read as another manifest. Fail before touching the existing layout.
+    conflict = root / "p=old" / "other"
+    conflict.write_bytes(b"file:/other.parquet\n")
+    before = _tree(path)
+    with pytest.raises(Exception, match="unexpected file"):
+        spark.sql(f"GENERATE symlink_format_manifest FOR TABLE {target}").collect()
+    assert _tree(path) == before
+    conflict.unlink()
+
+    spark.sql(f"GENERATE symlink_format_manifest FOR TABLE {target}").collect()
+    assert all(file.read_bytes() == b"keep" for file in unrelated)
+    assert not (root / "manifest").exists()
+    assert not (root / "p=old").exists()
+    assert not list(root.rglob(".manifest.crc"))
+    expected = _expected_manifests_from_delta_log(path)["p=current/manifest"]
+    assert (root / "p=current" / "manifest").read_text().splitlines() == expected
+    assert spark.read.text(str(root)).collect() == [Row(value=expected[0], p="current")]
+
+
 def test_generate_manifest_cleans_empty_parent_dirs_for_sibling_subpartitions(spark, tmp_path):
     # 2-level (p1, p2): deleting a parent partition with >= 2 sibling sub-partitions removes p1=a completely.
     two_level_path = tmp_path / "sibling_2level"

@@ -14,6 +14,7 @@ use object_store::path::{Path, PathPart};
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use sail_common::utils::hive_partition::{escape_path_name, get_partition_value_string};
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
+use sail_data_source::listing::utils::is_hidden_path_name;
 use url::Url;
 
 use super::optional_string;
@@ -58,8 +59,9 @@ pub(super) async fn execute(
         .max(1);
     let schema = invocation.procedure.schema();
 
+    let stale = list_stale_manifests(&store, &desired).await?;
     write_manifests(&store, &desired, concurrency).await?;
-    let deleted = cleanup_stale_manifests(&store, &desired, concurrency).await?;
+    let deleted = delete_stale_manifests(&store, stale, concurrency).await?;
     cleanup_empty_local_dirs(snapshot.table_url(), &deleted);
 
     Ok(RecordBatch::new_empty(schema))
@@ -215,10 +217,22 @@ async fn write_manifests(
     Ok(())
 }
 
-async fn cleanup_stale_manifests(
+// A previous layout may have different partition columns. Only remove files that
+// GENERATE or Hadoop writes, leaving unrelated objects under the same prefix alone.
+fn is_manifest_file(path: &Path) -> bool {
+    let mut parts = path.parts();
+    parts
+        .next()
+        .is_some_and(|part| part.as_ref() == MANIFEST_LOCATION)
+        && parts
+            .next_back()
+            .is_some_and(|part| matches!(part.as_ref(), MANIFEST_FILE_NAME | ".manifest.crc"))
+        && parts.all(|part| part.as_ref().contains('='))
+}
+
+async fn list_stale_manifests(
     store: &Arc<dyn ObjectStore>,
     desired: &BTreeMap<Path, Vec<String>>,
-    concurrency: usize,
 ) -> Result<Vec<Path>> {
     let manifest_root = Path::from(MANIFEST_LOCATION);
     let mut existing = Vec::new();
@@ -226,32 +240,45 @@ async fn cleanup_stale_manifests(
     while let Some(item) = stream.next().await {
         match item {
             Ok(meta) => {
-                if !desired.contains_key(&meta.location) {
-                    existing.push(meta.location);
+                let path = meta.location;
+                if desired.contains_key(&path) {
+                    continue;
+                }
+                if is_manifest_file(&path) {
+                    existing.push(path);
+                } else if path
+                    .prefix_match(&manifest_root)
+                    .is_some_and(|mut parts| parts.all(|part| !is_hidden_path_name(part.as_ref())))
+                {
+                    // Readers would treat an unrelated visible file as another manifest.
+                    return plan_err!("Cannot generate manifests with unexpected file: {path}");
                 }
             }
             Err(object_store::Error::NotFound { .. }) => break,
             Err(err) => return Err(DataFusionError::ObjectStore(Box::new(err))),
         }
     }
-    if existing.is_empty() {
-        return Ok(existing);
-    }
-    let to_delete = existing.clone();
-    futures::stream::iter(to_delete)
+    Ok(existing)
+}
+
+async fn delete_stale_manifests(
+    store: &Arc<dyn ObjectStore>,
+    stale: Vec<Path>,
+    concurrency: usize,
+) -> Result<Vec<Path>> {
+    futures::stream::iter(stale)
         .map(|path| {
             let store = Arc::clone(store);
             async move {
                 match store.delete(&path).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(path),
                     Err(err) => Err(DataFusionError::ObjectStore(Box::new(err))),
                 }
             }
         })
         .buffer_unordered(concurrency)
-        .try_collect::<Vec<_>>()
-        .await?;
-    Ok(existing)
+        .try_collect()
+        .await
 }
 
 /// Remove empty partition directories left behind under `_symlink_format_manifest/` on local storage.
