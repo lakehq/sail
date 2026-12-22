@@ -19,6 +19,7 @@ use sail_common_datafusion::catalog::managed::{
 };
 use sail_common_datafusion::catalog::{
     DatabaseStatus, TableColumnStatus, TableKind, TableStatus, identity_partition_fields,
+    resolve_column_index,
 };
 use sail_common_datafusion::column_features::{
     ColumnFeatureKey, ColumnFeatures, ColumnFeaturesBuilder,
@@ -455,7 +456,7 @@ pub(crate) fn alter_spark_column_type(
         .get_mut("fields")
         .and_then(serde_json::Value::as_array_mut)
         .ok_or_else(|| CatalogError::External("Spark schema JSON is missing fields".to_string()))?;
-    let is_delta = table_provider_format(table.parameters.as_ref()).as_deref() == Some("delta");
+    let is_delta = is_delta_table_parameters(table.parameters.as_ref());
     let field_index = find_spark_json_field_index(fields, column_name, case_sensitive);
     let Some(field) = field_index.map(|i| &mut fields[i]) else {
         // Delta may omit its schema from HMS; its transaction log owns these columns.
@@ -494,26 +495,16 @@ fn find_spark_json_field_index(
     target: &str,
     case_sensitive: bool,
 ) -> Option<usize> {
-    fields
-        .iter()
-        .position(|field| {
+    resolve_column_index(
+        fields.iter().map(|field| {
             field
                 .get("name")
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|name| name == target)
-        })
-        .or_else(|| {
-            (!case_sensitive)
-                .then(|| {
-                    fields.iter().position(|field| {
-                        field
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|name| name.eq_ignore_ascii_case(target))
-                    })
-                })
-                .flatten()
-        })
+                .unwrap_or_default()
+        }),
+        target,
+        case_sensitive,
+    )
 }
 
 fn spark_segment_matches(left: &str, right: &str, case_sensitive: bool) -> bool {
@@ -755,6 +746,11 @@ fn get_case_insensitive<'a>(
         .iter()
         .find(|(candidate, _)| candidate.as_str().eq_ignore_ascii_case(key))
         .map(|(_, value)| value.as_str())
+}
+
+pub(crate) fn is_delta_table_parameters(parameters: Option<&HashMap<String, String>>) -> bool {
+    !is_iceberg_table_parameters(parameters)
+        && table_provider_format(parameters).as_deref() == Some("delta")
 }
 
 pub(crate) fn is_iceberg_table_parameters(parameters: Option<&HashMap<String, String>>) -> bool {

@@ -9,7 +9,9 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
-use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext, TableKind};
+use sail_common_datafusion::catalog::{
+    CommitAuthority, LakehouseExecutionContext, TableKind, resolve_column_index,
+};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSourceAlterTableOperation;
 
@@ -1085,20 +1087,13 @@ fn update_nested_field(
     let Some((name, rest)) = path.split_first() else {
         return plan_err!("Column name must not be empty");
     };
-    let field = fields
-        .iter()
-        .position(|field| field.name == *name)
-        .or_else(|| {
-            (!case_sensitive)
-                .then(|| {
-                    fields
-                        .iter()
-                        .position(|field| field.name.eq_ignore_ascii_case(name))
-                })
-                .flatten()
-        })
-        .map(|i| &mut fields[i])
-        .ok_or_else(|| DataFusionError::Plan(format!("Column '{name}' does not exist")))?;
+    let field = resolve_column_index(
+        fields.iter().map(|field| field.name.as_str()),
+        name,
+        case_sensitive,
+    )
+    .map(|i| &mut fields[i])
+    .ok_or_else(|| DataFusionError::Plan(format!("Column '{name}' does not exist")))?;
     update_nested_field_target(
         Arc::make_mut(field),
         rest,

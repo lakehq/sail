@@ -6,6 +6,7 @@ use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_K
 use datafusion::arrow::datatypes::{DataType, Field, Fields};
 use datafusion_common::{Result, plan_err};
 use datafusion_expr::LogicalPlan;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::display::PropertyRedactor;
@@ -395,6 +396,24 @@ impl TableColumnStatus {
     }
 }
 
+/// Prefer the exact stored spelling, then use Spark's session resolver.
+pub fn resolve_column_index<'a>(
+    names: impl Iterator<Item = &'a str>,
+    target: &str,
+    case_sensitive: bool,
+) -> Option<usize> {
+    let mut fallback = None;
+    for (index, name) in names.enumerate() {
+        if name == target {
+            return Some(index);
+        }
+        if !case_sensitive && fallback.is_none() && spark_case_insensitive_name_eq(name, target) {
+            fallback = Some(index);
+        }
+    }
+    fallback
+}
+
 fn names_match(left: &str, right: &str, case_sensitive: bool) -> bool {
     left == right || (!case_sensitive && left.eq_ignore_ascii_case(right))
 }
@@ -409,18 +428,11 @@ pub fn alter_column_type(
     let Some((name, nested_path)) = path.split_first() else {
         return plan_err!("ALTER COLUMN TYPE requires a column name");
     };
-    let column_index = columns
-        .iter()
-        .position(|column| column.name == *name)
-        .or_else(|| {
-            (!case_sensitive)
-                .then(|| {
-                    columns
-                        .iter()
-                        .position(|column| column.name.eq_ignore_ascii_case(name))
-                })
-                .flatten()
-        });
+    let column_index = resolve_column_index(
+        columns.iter().map(|column| column.name.as_str()),
+        name,
+        case_sensitive,
+    );
     let Some(column) = column_index.map(|i| &mut columns[i]) else {
         return plan_err!("column '{}' does not exist", path.join("."));
     };
@@ -491,7 +503,7 @@ fn alter_type_field(
     Ok(field)
 }
 
-pub fn alter_nested_data_type(
+fn alter_nested_data_type(
     current: &DataType,
     path: &[String],
     data_type: DataType,
@@ -503,24 +515,17 @@ pub fn alter_nested_data_type(
     };
     match current {
         DataType::Struct(fields) => {
-            let target_index = fields
-                .iter()
-                .position(|field| field.name() == name)
-                .or_else(|| {
-                    (!case_sensitive)
-                        .then(|| {
-                            fields
-                                .iter()
-                                .position(|field| field.name().eq_ignore_ascii_case(name))
-                        })
-                        .flatten()
-                })
-                .ok_or_else(|| {
-                    datafusion_common::plan_datafusion_err!(
-                        "column path segment '{}' does not exist",
-                        name
-                    )
-                })?;
+            let target_index = resolve_column_index(
+                fields.iter().map(|field| field.name().as_str()),
+                name,
+                case_sensitive,
+            )
+            .ok_or_else(|| {
+                datafusion_common::plan_datafusion_err!(
+                    "column path segment '{}' does not exist",
+                    name
+                )
+            })?;
             let fields = fields
                 .iter()
                 .enumerate()

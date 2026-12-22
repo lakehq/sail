@@ -324,6 +324,31 @@ def test_column_name_uniqueness_uses_format_rules(spark, tmp_path, fmt, case_sen
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_nested_type_change_resolves_unicode_case(spark, tmp_path, fmt):
+    table = f"nested_unicode_{fmt}"
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    location = escape_sql_string_literal(str(tmp_path))
+    properties = "TBLPROPERTIES ('delta.enableTypeWidening'='true')" if fmt == "delta" else ""
+    try:
+        spark.sql(f"CREATE TABLE {table} (s STRUCT<`Ä`: INT>) USING {fmt} LOCATION '{location}' {properties}")
+        spark.sql(f"INSERT INTO {table} SELECT named_struct('Ä', 1)")
+        before = metadata_schema(tmp_path, fmt)
+        spark.conf.set(key, "true")
+        with pytest.raises(Exception, match=r"(?i)missing column|does not exist"):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.`ä` TYPE BIGINT")
+        assert metadata_schema(tmp_path, fmt) == before
+        spark.conf.set(key, "false")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.`ä` TYPE BIGINT")
+        assert spark.table(table).schema["s"].dataType.simpleString() == "struct<Ä:bigint>"
+        spark.sql(f"INSERT INTO {table} SELECT named_struct('Ä', 3000000000L)")
+        assert sorted(r.s["Ä"] for r in spark.table(table).collect()) == [1, 3000000000]
+    finally:
+        spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_nested_type_change_resolves_exact_case(spark, tmp_path):
     table = "nested_type_case"
     key = "spark.sql.caseSensitive"

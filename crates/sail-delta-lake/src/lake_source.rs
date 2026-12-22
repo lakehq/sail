@@ -2731,12 +2731,11 @@ fn resolve_operation_column_field(
         ));
     };
     let field = schema
-        .fields()
-        .find(|field| field.name() == name)
+        .field(name)
         .or_else(|| {
             schema
                 .fields()
-                .find(|field| field.name().eq_ignore_ascii_case(name))
+                .find(|field| spark_case_insensitive_name_eq(field.name(), name))
         })
         .ok_or_else(|| DeltaTableError::missing_column(column_path.join(".")))?;
     if nested_path.is_empty() {
@@ -2760,12 +2759,11 @@ fn resolve_operation_nested_field(
     match data_type {
         DeltaDataType::Struct(struct_type) => {
             let field = struct_type
-                .fields()
-                .find(|field| field.name() == name)
+                .field(name)
                 .or_else(|| {
                     struct_type
                         .fields()
-                        .find(|field| field.name().eq_ignore_ascii_case(name))
+                        .find(|field| spark_case_insensitive_name_eq(field.name(), name))
                 })
                 .ok_or_else(|| DeltaTableError::missing_column(full_path.join(".")))?;
             if nested_path.is_empty() {

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use chumsky::prelude::*;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit};
+use sail_common_datafusion::catalog::resolve_column_index;
 
 use crate::error::{CatalogError, CatalogResult};
 
@@ -12,6 +13,66 @@ use crate::error::{CatalogError, CatalogResult};
 pub enum HiveTypeDialect {
     Hive,
     Glue,
+}
+
+struct HiveType<'a> {
+    span: SimpleSpan,
+    kind: HiveTypeKind<'a>,
+}
+
+enum HiveTypeKind<'a> {
+    Primitive(DataType),
+    Array(Box<HiveType<'a>>),
+    Map(Box<(HiveType<'a>, HiveType<'a>)>),
+    Struct(Vec<(&'a str, HiveType<'a>)>),
+}
+
+impl HiveType<'_> {
+    fn into_arrow(self, dialect: HiveTypeDialect) -> DataType {
+        match self.kind {
+            HiveTypeKind::Primitive(data_type) => data_type,
+            HiveTypeKind::Array(element) => DataType::List(Arc::new(Field::new_list_field(
+                element.into_arrow(dialect),
+                true,
+            ))),
+            HiveTypeKind::Map(entries) => {
+                let (key, value) = *entries;
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(Fields::from(vec![
+                            Field::new(dialect.map_key_name(), key.into_arrow(dialect), false),
+                            Field::new(dialect.map_value_name(), value.into_arrow(dialect), true),
+                        ])),
+                        false,
+                    )),
+                    false,
+                )
+            }
+            HiveTypeKind::Struct(fields) => DataType::Struct(
+                fields
+                    .into_iter()
+                    .map(|(name, data_type)| Field::new(name, data_type.into_arrow(dialect), true))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn child(&self, name: &str, case_sensitive: bool) -> Option<&Self> {
+        let matches = |candidate: &str| {
+            candidate == name || (!case_sensitive && candidate.eq_ignore_ascii_case(name))
+        };
+        match &self.kind {
+            HiveTypeKind::Struct(fields) => {
+                resolve_column_index(fields.iter().map(|(name, _)| *name), name, case_sensitive)
+                    .map(|i| &fields[i].1)
+            }
+            HiveTypeKind::Array(element) if matches("element") => Some(element),
+            HiveTypeKind::Map(entries) if matches("key") => Some(&entries.0),
+            HiveTypeKind::Map(entries) if matches("value") => Some(&entries.1),
+            _ => None,
+        }
+    }
 }
 
 impl HiveTypeDialect {
@@ -139,6 +200,33 @@ impl HiveTypeDialect {
     }
 
     pub fn parse_arrow_type(self, raw: &str) -> CatalogResult<DataType> {
+        Ok(self.parse_type(raw)?.into_arrow(self))
+    }
+
+    /// Preserve other fields verbatim, including CHAR lengths and timestamp
+    /// variants that cannot be recovered from their Arrow representations.
+    pub fn replace_nested_type(
+        self,
+        raw: &str,
+        path: &[String],
+        replacement: &str,
+        case_sensitive: bool,
+    ) -> CatalogResult<String> {
+        let root = self.parse_type(raw)?;
+        let mut current = &root;
+        for segment in path {
+            current = current.child(segment, case_sensitive).ok_or_else(|| {
+                CatalogError::InvalidArgument(format!(
+                    "Column path segment '{segment}' does not exist"
+                ))
+            })?;
+        }
+        let mut updated = raw.to_string();
+        updated.replace_range(current.span.into_range(), replacement);
+        Ok(updated)
+    }
+
+    fn parse_type(self, raw: &str) -> CatalogResult<HiveType<'_>> {
         self.create_data_type_parser()
             .then_ignore(end())
             .parse(raw)
@@ -157,7 +245,7 @@ impl HiveTypeDialect {
 
     fn create_data_type_parser<'a>(
         self,
-    ) -> impl Parser<'a, &'a str, DataType, extra::Err<Rich<'a, char>>> {
+    ) -> impl Parser<'a, &'a str, HiveType<'a>, extra::Err<Rich<'a, char>>> {
         recursive(move |data_type| {
             let symbol = |c| just(c).padded();
             let keyword = |name: &'static str| {
@@ -247,7 +335,7 @@ impl HiveTypeDialect {
 
             let array = keyword("array")
                 .ignore_then(data_type.clone().delimited_by(symbol('<'), symbol('>')))
-                .map(|element| DataType::List(Arc::new(Field::new_list_field(element, true))));
+                .map(|element| HiveTypeKind::Array(Box::new(element)));
             let map = keyword("map")
                 .ignore_then(
                     data_type
@@ -256,19 +344,7 @@ impl HiveTypeDialect {
                         .then(data_type.clone())
                         .delimited_by(symbol('<'), symbol('>')),
                 )
-                .map(move |(key, value)| {
-                    DataType::Map(
-                        Arc::new(Field::new(
-                            "entries",
-                            DataType::Struct(Fields::from(vec![
-                                Field::new(self.map_key_name(), key, false),
-                                Field::new(self.map_value_name(), value, true),
-                            ])),
-                            false,
-                        )),
-                        false,
-                    )
-                });
+                .map(|entries| HiveTypeKind::Map(Box::new(entries)));
 
             let name = any()
                 .filter(|c: &char| !":,<>".contains(*c))
@@ -277,10 +353,7 @@ impl HiveTypeDialect {
                 .to_slice()
                 .map(str::trim)
                 .filter(|s: &&str| !s.is_empty());
-            let field = name
-                .then_ignore(symbol(':'))
-                .then(data_type)
-                .map(|(name, data_type)| Field::new(name, data_type, true));
+            let field = name.then_ignore(symbol(':')).then(data_type);
             let structure = keyword("struct")
                 .ignore_then(
                     field
@@ -288,17 +361,15 @@ impl HiveTypeDialect {
                         .collect::<Vec<_>>()
                         .delimited_by(symbol('<'), symbol('>')),
                 )
-                .map(|fields| DataType::Struct(Fields::from(fields)));
-            choice((
-                decimal,
-                character,
-                array,
-                map,
-                structure,
-                timestamp_with_local_tz,
-                primitive,
-            ))
-            .padded()
+                .map(HiveTypeKind::Struct);
+            let primitive = choice((decimal, character, timestamp_with_local_tz, primitive))
+                .map(HiveTypeKind::Primitive);
+            choice((array, map, structure, primitive))
+                .map_with(|kind, extra| HiveType {
+                    span: extra.span(),
+                    kind,
+                })
+                .padded()
         })
     }
 }

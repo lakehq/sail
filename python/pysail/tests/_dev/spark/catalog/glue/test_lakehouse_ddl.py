@@ -7,6 +7,7 @@ import pytest
 from pyiceberg.table import StaticTable
 
 from pysail.testing._dev.spark.ddl import exercise_lakehouse_alter
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.catalog.glue.test_iceberg_commit import _glue_client
 
 
@@ -140,3 +141,35 @@ def test_glue_iceberg_partition_evolution(spark, tmp_path, moto_endpoint):
         assert sorted(reference.scan().to_arrow()["id"].to_pylist()) == [1, 3, 4]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("stored_type", ["struct<n:int,label:varchar(8)>", None])
+def test_glue_delta_nested_type_sync(spark, tmp_path, moto_endpoint, stored_type):
+    table = "nested_type_sync"
+    name = f"test_db.{table}"
+    client = _glue_client(moto_endpoint)
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (s STRUCT<n: INT, label: STRING>) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+        )
+        spark.sql(f"INSERT INTO {name} SELECT named_struct('n', 1, 'label', 'old')")
+        stored = client.get_table(DatabaseName="test_db", Name=table)["Table"]
+        column = stored["StorageDescriptor"]["Columns"][0]
+        if stored_type is None:
+            del column["Type"]
+        else:
+            column["Type"] = stored_type
+        keys = ("Name", "Parameters", "StorageDescriptor", "PartitionKeys", "TableType")
+        client.update_table(DatabaseName="test_db", TableInput={k: stored[k] for k in keys if k in stored})
+
+        spark.sql(f"ALTER TABLE {name} ALTER COLUMN s.n TYPE BIGINT")
+        updated = client.get_table(DatabaseName="test_db", Name=table)["Table"]
+        expected = "struct<n:bigint,label:varchar(8)>" if stored_type else None
+        assert updated["StorageDescriptor"]["Columns"][0].get("Type") == expected
+        assert spark.table(name).schema["s"].dataType.simpleString() == "struct<n:bigint,label:string>"
+        spark.sql(f"INSERT INTO {name} SELECT named_struct('n', 3000000000L, 'label', 'new')")
+        assert sorted(tuple(row.s) for row in spark.table(name).collect()) == [(1, "old"), (3000000000, "new")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")

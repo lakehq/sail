@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 
 use aws_sdk_glue::types::TableInput;
+use sail_catalog::data_type::hive::HiveTypeDialect;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::provider::AlterTableOptions;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::iceberg::WRITE_LOCATION_PROPERTIES;
 use sail_common_datafusion::catalog::managed::{
     metadata_location_update, previous_metadata_location_update,
@@ -156,15 +158,11 @@ pub(crate) fn apply_alter_table_input(
         validate_column_type_path(name)?;
     }
     let is_iceberg = crate::iceberg::is_iceberg_parameters(input.parameters.as_ref());
-    let is_delta = input.parameters.as_ref().is_some_and(|parameters| {
-        ["spark.sql.sources.provider", "classification"]
-            .iter()
-            .any(|key| {
-                parameters
-                    .get(*key)
-                    .is_some_and(|value| value.eq_ignore_ascii_case("delta"))
-            })
-    });
+    // Use the same provider precedence as table_format. Only a preceding
+    // Delta commit makes it safe to skip a stale catalog path.
+    let is_delta = !is_iceberg
+        && crate::provider::table_provider_format(input.parameters.as_ref()).as_deref()
+            == Some("delta");
     if is_delta
         && !is_default
         && input
@@ -175,7 +173,7 @@ pub(crate) fn apply_alter_table_input(
     {
         return Ok(());
     }
-    let allow_case_insensitive_top_level = match &options {
+    let allow_case_insensitive_storage_names = match &options {
         AlterTableOptions::AlterColumnType { case_sensitive, .. } => {
             !case_sensitive || is_iceberg || is_delta
         }
@@ -191,12 +189,12 @@ pub(crate) fn apply_alter_table_input(
         .find(|column| column.name == *column_name);
     let column = match column {
         Some(column) => Some(column),
-        None if allow_case_insensitive_top_level => input
+        None if allow_case_insensitive_storage_names => input
             .storage_descriptor
             .iter_mut()
             .flat_map(|storage| storage.columns.iter_mut().flatten())
             .chain(input.partition_keys.iter_mut().flatten())
-            .find(|column| column.name.eq_ignore_ascii_case(column_name)),
+            .find(|column| spark_case_insensitive_name_eq(&column.name, column_name)),
         None => None,
     };
     let Some(column) = column else {
@@ -212,60 +210,28 @@ pub(crate) fn apply_alter_table_input(
             name,
             data_type,
             metadata,
-            case_sensitive,
+            ..
         } => {
             let nested_path = &name[1..];
-            column.r#type = Some(if nested_path.is_empty() {
-                if is_iceberg {
-                    let field = arrow::datatypes::Field::new(&column.name, data_type, true)
-                        .with_metadata(
-                            metadata.into_iter().collect::<arrow::datatypes::Metadata>(),
-                        );
-                    crate::iceberg::iceberg_arrow_field_to_glue_type(&field)
-                } else {
-                    crate::data_type::arrow_to_glue_type(&data_type)?
-                }
+            let target_type = if is_iceberg {
+                let field = arrow::datatypes::Field::new(&column.name, data_type, true)
+                    .with_metadata(metadata.into_iter().collect::<arrow::datatypes::Metadata>());
+                crate::iceberg::iceberg_arrow_field_to_glue_type(&field)
             } else {
-                let current_type_str = column.r#type.as_deref().ok_or_else(|| {
-                    CatalogError::External(format!(
-                        "Glue column '{}' on '{database}.{table}' is missing type metadata",
-                        column.name
-                    ))
-                })?;
-                let current_arrow = match crate::data_type::glue_type_to_arrow(current_type_str) {
-                    Ok(arrow_type) => arrow_type,
+                crate::data_type::arrow_to_glue_type(&data_type)?
+            };
+            column.r#type = Some(if nested_path.is_empty() {
+                target_type
+            } else {
+                match HiveTypeDialect::Glue.replace_nested_type(
+                    column.r#type.as_deref().unwrap_or_default(),
+                    nested_path,
+                    &target_type,
+                    !allow_case_insensitive_storage_names,
+                ) {
+                    Ok(updated) => updated,
                     Err(_) if is_delta => return Ok(()),
                     Err(e) => return Err(e),
-                };
-                let updated_arrow = match sail_common_datafusion::catalog::alter_nested_data_type(
-                    &current_arrow,
-                    nested_path,
-                    data_type.clone(),
-                    &metadata,
-                    case_sensitive,
-                )
-                .or_else(|err| {
-                    if (is_iceberg || is_delta) && case_sensitive {
-                        sail_common_datafusion::catalog::alter_nested_data_type(
-                            &current_arrow,
-                            nested_path,
-                            data_type,
-                            &metadata,
-                            false,
-                        )
-                    } else {
-                        Err(err)
-                    }
-                }) {
-                    Ok(updated_arrow) => updated_arrow,
-                    Err(_) if is_delta => return Ok(()),
-                    Err(e) => return Err(CatalogError::InvalidArgument(e.to_string())),
-                };
-                if is_iceberg {
-                    let field = arrow::datatypes::Field::new(&column.name, updated_arrow, true);
-                    crate::iceberg::iceberg_arrow_field_to_glue_type(&field)
-                } else {
-                    crate::data_type::arrow_to_glue_type(&updated_arrow)?
                 }
             });
         }
@@ -737,6 +703,35 @@ mod tests {
                 .unwrap()
         };
 
+        let mut missing_type = make_table(HashMap::from([(
+            "spark.sql.sources.provider".to_string(),
+            "delta".to_string(),
+        )]));
+        missing_type
+            .storage_descriptor
+            .as_mut()
+            .unwrap()
+            .columns
+            .as_mut()
+            .unwrap()[0]
+            .r#type = None;
+        super::apply_alter_table_input(
+            "default",
+            "nested",
+            &mut missing_type,
+            AlterTableOptions::AlterColumnType {
+                name: vec!["s".into(), "a".into()],
+                data_type: DataType::Int64,
+                metadata: vec![],
+                case_sensitive: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            missing_type.storage_descriptor().unwrap().columns()[0].r#type(),
+            None
+        );
+
         // Delta nested widening including map key and decimal scale increase.
         let mut delta_input = make_table(HashMap::from([(
             "spark.sql.sources.provider".to_string(),
@@ -952,14 +947,14 @@ mod tests {
                     .columns(
                         Column::builder()
                             .name("Payload")
-                            .r#type("struct<Val:int>")
+                            .r#type("struct<tag:varchar(8),Val:int>")
                             .build()
                             .unwrap(),
                     )
                     .build(),
             )
             .set_parameters(Some(HashMap::from([(
-                "classification".to_string(),
+                "spark.sql.sources.provider".to_string(),
                 "parquet".to_string(),
             )])))
             .build()
@@ -982,10 +977,16 @@ mod tests {
             assert!(matches!(err, CatalogError::InvalidArgument(_)));
             assert_eq!(
                 parquet_input.storage_descriptor().unwrap().columns()[0].r#type(),
-                Some("struct<Val:int>")
+                Some("struct<tag:varchar(8),Val:int>")
             );
         }
 
+        // A stale classifier cannot override the authoritative Spark provider.
+        parquet_input
+            .parameters
+            .as_mut()
+            .unwrap()
+            .insert("classification".into(), "delta".into());
         // Missing nested segment must still fail on non-Delta Parquet tables.
         assert!(
             super::apply_alter_table_input(
@@ -1017,7 +1018,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             parquet_input.storage_descriptor().unwrap().columns()[0].r#type(),
-            Some("struct<Val:bigint>")
+            Some("struct<tag:varchar(8),Val:bigint>")
         );
 
         // Case-insensitive lookup still works when case_sensitive = false.
@@ -1035,7 +1036,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             parquet_input.storage_descriptor().unwrap().columns()[0].r#type(),
-            Some("struct<Val:decimal(20,0)>")
+            Some("struct<tag:varchar(8),Val:decimal(20,0)>")
         );
     }
 }

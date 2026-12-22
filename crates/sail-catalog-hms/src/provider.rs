@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use futures::future::try_join_all;
+use sail_catalog::data_type::hive::HiveTypeDialect;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::HiveCatalogFormat;
 use sail_catalog::lakehouse::StagedTableReplacement;
@@ -19,7 +20,7 @@ use sail_common_datafusion::catalog::managed::{
 };
 use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseOperation, ReplacementAuthority, TableKind, TableReplacement,
-    TableStatus,
+    TableStatus, resolve_column_index,
 };
 use sail_common_hms::hms::{
     EnvironmentContext, GetTableRequest, Table, ThriftHiveMetastoreAlterTableException,
@@ -236,11 +237,7 @@ pub(crate) fn apply_alter_table_options(
                 ));
             }
             let is_iceberg = is_iceberg_table_parameters(hms_table.parameters.as_ref());
-            let is_delta = crate::convert::extract_property(
-                hms_table.parameters.as_ref(),
-                crate::convert::SPARK_DATASOURCE_PROVIDER_KEY,
-            )
-            .is_some_and(|provider| provider.eq_ignore_ascii_case("delta"));
+            let is_delta = crate::convert::is_delta_table_parameters(hms_table.parameters.as_ref());
             let has_spark_schema = crate::convert::read_large_table_prop(
                 hms_table.parameters.as_ref(),
                 crate::convert::SPARK_SCHEMA_KEY,
@@ -260,40 +257,36 @@ pub(crate) fn apply_alter_table_options(
                     "HMS table '{db_name}.{table_name}' is missing storage descriptor"
                 ))
             })?;
-            let columns = storage.cols.as_ref().ok_or_else(|| {
-                CatalogError::External(format!(
+            let Some(columns) = storage.cols.as_ref() else {
+                if is_delta {
+                    return alter_spark_column_type(hms_table, &name, &data_type, case_sensitive);
+                }
+                return Err(CatalogError::External(format!(
                     "HMS table '{db_name}.{table_name}' is missing column metadata"
-                ))
-            })?;
+                )));
+            };
             if is_delta && crate::convert::is_spark_delta_placeholder_columns(columns) {
                 return alter_spark_column_type(hms_table, &name, &data_type, case_sensitive);
             }
-            let allow_case_insensitive_top_level =
-                !case_sensitive || is_iceberg || is_delta || has_spark_schema;
+            // HMS can lowercase names even when the format or Spark schema
+            // separately enforces case-sensitive resolution.
+            let storage_case_sensitive =
+                case_sensitive && !is_iceberg && !is_delta && !has_spark_schema;
             let partition_keys = hms_table.partition_keys.as_deref().unwrap_or(&[]);
-            let find_column = |exact: bool| -> Option<(bool, usize)> {
-                let matches = |col: &sail_common_hms::hms::FieldSchema| {
-                    col.name.as_deref().is_some_and(|n| {
-                        if exact {
-                            n == column_name.as_str()
-                        } else {
-                            n.eq_ignore_ascii_case(column_name)
-                        }
-                    })
-                };
-                if let Some(index) = columns.iter().position(matches) {
-                    Some((false, index))
+            let column_pos = resolve_column_index(
+                columns
+                    .iter()
+                    .chain(partition_keys)
+                    .map(|column| column.name.as_deref().unwrap_or_default()),
+                column_name,
+                storage_case_sensitive,
+            )
+            .map(|index| {
+                if index < columns.len() {
+                    (false, index)
                 } else {
-                    partition_keys
-                        .iter()
-                        .position(matches)
-                        .map(|index| (true, index))
+                    (true, index - columns.len())
                 }
-            };
-            let column_pos = find_column(true).or_else(|| {
-                allow_case_insensitive_top_level
-                    .then(|| find_column(false))
-                    .flatten()
             });
             let staged_hive_update = match column_pos {
                 None => {
@@ -310,56 +303,17 @@ pub(crate) fn apply_alter_table_options(
                     } else {
                         &columns[index]
                     };
+                    let target_type = arrow_to_hive_type(&effective_data_type)?;
                     if nested_path.is_empty() {
-                        Some((
-                            is_partition,
-                            index,
-                            arrow_to_hive_type(&effective_data_type)?,
-                        ))
+                        Some((is_partition, index, target_type))
                     } else {
-                        let current_type_str = column.r#type.as_deref().ok_or_else(|| {
-                            CatalogError::External(format!(
-                                "HMS column '{column_name}' on '{db_name}.{table_name}' is missing type metadata"
-                            ))
-                        })?;
-                        match crate::data_type::hive_type_to_arrow(current_type_str) {
-                            Ok(current_arrow) => {
-                                match sail_common_datafusion::catalog::alter_nested_data_type(
-                                    &current_arrow,
-                                    nested_path,
-                                    effective_data_type.clone(),
-                                    &metadata,
-                                    case_sensitive,
-                                )
-                                .or_else(|err| {
-                                    // Hive Metastore may lowercase nested struct field names; when
-                                    // storage or `spark.sql.sources.schema` enforces case sensitivity,
-                                    // retry case-insensitively when exact match fails.
-                                    if (is_iceberg || is_delta || has_spark_schema)
-                                        && case_sensitive
-                                    {
-                                        sail_common_datafusion::catalog::alter_nested_data_type(
-                                            &current_arrow,
-                                            nested_path,
-                                            effective_data_type,
-                                            &metadata,
-                                            false,
-                                        )
-                                    } else {
-                                        Err(err)
-                                    }
-                                }) {
-                                    Ok(updated_arrow) => Some((
-                                        is_partition,
-                                        index,
-                                        arrow_to_hive_type(&updated_arrow)?,
-                                    )),
-                                    Err(_) if is_delta => None,
-                                    Err(e) => {
-                                        return Err(CatalogError::InvalidArgument(e.to_string()));
-                                    }
-                                }
-                            }
+                        match HiveTypeDialect::Hive.replace_nested_type(
+                            column.r#type.as_deref().unwrap_or_default(),
+                            nested_path,
+                            &target_type,
+                            storage_case_sensitive,
+                        ) {
+                            Ok(updated) => Some((is_partition, index, updated)),
                             Err(_) if is_delta => None,
                             Err(e) => return Err(e),
                         }
@@ -2311,6 +2265,42 @@ mod tests {
     }
 
     #[test]
+    fn nested_alter_preserves_hive_sibling_types() {
+        use arrow::datatypes::DataType;
+        use sail_common_hms::hms::{FieldSchema, StorageDescriptor};
+
+        let mut table = Table {
+            sd: Some(StorageDescriptor {
+                cols: Some(vec![FieldSchema {
+                    name: Some("s".into()),
+                    r#type: Some("struct<ts:timestamp with local time zone,v:unknown,items:array<struct<n:int,code:char(5)>>>".into()),
+                    comment: None,
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        super::apply_alter_table_options(
+            &mut table,
+            "default",
+            "t",
+            AlterTableOptions::AlterColumnType {
+                name: vec!["s".into(), "items".into(), "element".into(), "n".into()],
+                data_type: DataType::Int64,
+                metadata: vec![],
+                case_sensitive: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            table.sd.unwrap().cols.unwrap()[0].r#type.as_deref(),
+            Some(
+                "struct<ts:timestamp with local time zone,v:unknown,items:array<struct<n:bigint,code:char(5)>>>"
+            )
+        );
+    }
+
+    #[test]
     fn test_apply_alter_table_options_skips_spark_delta_placeholder_columns() {
         use arrow::datatypes::DataType;
         use sail_common_hms::hms::{FieldSchema, StorageDescriptor};
@@ -2460,6 +2450,31 @@ mod tests {
                 .as_deref(),
             Some("foreign_custom_type")
         );
+
+        // The storage descriptor may omit a type even when Spark stores a full schema.
+        delta_table.sd.as_mut().unwrap().cols.as_mut().unwrap()[0].r#type = None;
+        super::apply_alter_table_options(
+            &mut delta_table,
+            "default",
+            "delta_stale",
+            AlterTableOptions::AlterColumnType {
+                name: vec!["s".into(), "a".into()],
+                data_type: DataType::Int64,
+                metadata: vec![],
+                case_sensitive: false,
+            },
+        )
+        .unwrap();
+        let updated: serde_json::Value = serde_json::from_str(
+            delta_table
+                .parameters
+                .as_ref()
+                .unwrap()
+                .get("spark.sql.sources.schema")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated["fields"][0]["type"]["fields"][0]["type"], "long");
 
         // Non-Delta tables must still fail on an unparseable Hive type string.
         let mut unparseable_parquet = Table {

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use sail_common_datafusion::catalog::resolve_column_index;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -138,19 +139,12 @@ pub(crate) fn alter_column_type(
         ));
     };
 
-    let target_index = schema
-        .fields()
-        .position(|field| field.name() == name)
-        .or_else(|| {
-            (!case_sensitive)
-                .then(|| {
-                    schema
-                        .fields()
-                        .position(|field| field.name().eq_ignore_ascii_case(name))
-                })
-                .flatten()
-        })
-        .ok_or_else(|| DeltaTableError::missing_column(full_path.join(".")))?;
+    let target_index = resolve_column_index(
+        schema.fields().map(|field| field.name().as_str()),
+        name,
+        case_sensitive,
+    )
+    .ok_or_else(|| DeltaTableError::missing_column(full_path.join(".")))?;
     let schema =
         StructType::try_from_results(schema.fields().enumerate().map(|(index, field)| {
             if index == target_index {
