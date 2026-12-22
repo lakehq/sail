@@ -291,11 +291,18 @@ async fn execute(
         .with_scalar_functions(context.scalar_functions().values().cloned().collect())
         .build();
     let table_url = DeltaLakeSource::parse_table_url(&session, info.paths).await?;
-    let read_options = resolve_maintenance_read_options(
+    let mut read_options = resolve_maintenance_read_options(
         &session,
         info.options,
         optimize.as_ref().map(|plan| plan.version),
     )?;
+    if optimize
+        .as_ref()
+        .is_some_and(|plan| plan.removed.is_empty())
+    {
+        // No-op OPTIMIZE / REORG commits nothing and does not need active Add actions.
+        read_options.metadata_as_data_read = Some(true);
+    }
     if let Some(plan) = &optimize
         && table_url.as_str() != plan.table_url
     {
@@ -396,7 +403,7 @@ pub(super) fn resolve_maintenance_read_options(
     planned_version: Option<i64>,
 ) -> Result<DeltaReadOptions> {
     let mut options = DeltaReadOptions::resolve(session, options)?;
-    options.metadata_as_data_read = false;
+    options.metadata_as_data_read = Some(false);
     options.read_change_feed = false;
     options.version_as_of = planned_version;
     options.timestamp_as_of = None;
@@ -507,14 +514,14 @@ mod tests {
                 ],
             }];
             let normal = DeltaReadOptions::resolve(&session, layers.clone())?;
-            assert_eq!(normal.metadata_as_data_read, metadata);
+            assert_eq!(normal.metadata_as_data_read, Some(metadata));
             assert_eq!(normal.read_change_feed, cdf);
             assert_eq!(normal.version_as_of, Some(1));
             assert_eq!(normal.timestamp_as_of.as_deref(), Some("2020-01-01"));
             for planned_version in [None, Some(7)] {
                 let options =
                     resolve_maintenance_read_options(&session, layers.clone(), planned_version)?;
-                assert!(!options.metadata_as_data_read);
+                assert_eq!(options.metadata_as_data_read, Some(false));
                 assert!(!options.read_change_feed);
                 assert_eq!(options.version_as_of, planned_version);
                 assert!(options.timestamp_as_of.is_none());

@@ -49,7 +49,7 @@ pub(crate) async fn load_state(
         return plan_err!("time travel is not supported for DESCRIBE DETAIL or DESCRIBE HISTORY");
     }
     // Inspection needs table state rather than a data-read mode.
-    options.metadata_as_data_read = false;
+    options.metadata_as_data_read = Some(false);
     options.read_change_feed = false;
     // Try metadata-only (`.crc` fast path) for both HISTORY and DETAIL.
     // DETAIL falls back to full state replay only when validated `.crc` file totals are unavailable.

@@ -107,11 +107,14 @@ impl DeltaMetadataStatsExec {
 
     fn parse_stats_array(&self, batch: &RecordBatch) -> Result<ArrayRef> {
         // Priority 1: if the batch already has a typed `stats_parsed` struct column
-        // (e.g. read from a checkpoint that persists stats in struct form), normalize it.
-        // TODO: The log scan does not feed `stats_parsed` into this path yet. If it ever does, it
-        //   must read checkpoint INT96 timestamps as microseconds, as `checkpoint/mod.rs` does,
-        //   since INT96 read as nanoseconds overflows outside about 1677-09-21 to 2262-04-11.
-        if let Some(existing) = batch.column_by_name(FIELD_NAME_STATS_PARSED) {
+        // (e.g. read from a checkpoint that persists stats in struct form), normalize it
+        // directly and only parse `stats_json` for rows where `stats_parsed` is null
+        // (such as incremental JSON commit tail rows).
+        // After overwriteSchema, all checkpoint adds may have been removed. A batch of
+        // JSON adds still carries the old checkpoint type in an entirely null column.
+        if let Some(existing) = batch.column_by_name(FIELD_NAME_STATS_PARSED)
+            && existing.null_count() < batch.num_rows()
+        {
             let stats_struct = existing
                 .as_any()
                 .downcast_ref::<StructArray>()
@@ -126,6 +129,35 @@ impl DeltaMetadataStatsExec {
                 self.stats_schema.fields(),
                 FIELD_NAME_STATS_PARSED,
             )?;
+            if normalized.null_count() == 0 {
+                return Ok(widen_timestamp_max_values(normalized));
+            }
+            if let Some(stats_json_col) = batch.column_by_name(REPLAY_STATS_JSON_COLUMN) {
+                let stats_json_col = cast(stats_json_col, &DataType::Utf8)
+                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+                let stats_json = stats_json_col
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "metadata stats exec expects Utf8-compatible stats_json column"
+                                .to_string(),
+                        )
+                    })?;
+                let masked_json = StringArray::from_iter((0..batch.num_rows()).map(|row| {
+                    if normalized.is_null(row) && !stats_json.is_null(row) {
+                        Some(stats_json.value(row))
+                    } else {
+                        None
+                    }
+                }));
+                if masked_json.null_count() < batch.num_rows() {
+                    let parsed_fallback: ArrayRef =
+                        Arc::new(parse_stats_json_array(&masked_json, &self.stats_schema)?);
+                    let merged = coalesce_struct_arrays(&normalized, &parsed_fallback)?;
+                    return Ok(widen_timestamp_max_values(merged));
+                }
+            }
             return Ok(widen_timestamp_max_values(normalized));
         }
 
@@ -176,7 +208,9 @@ fn normalize_metadata_stats_struct(
             continue;
         };
 
-        let normalized_column = match (source_column.data_type(), target_field.data_type()) {
+        let source_type = source_column.data_type();
+        let target_type = target_field.data_type();
+        let normalized_column = match (source_type, target_type) {
             (DataType::Struct(_), DataType::Struct(nested_target_fields)) => {
                 let source_struct = source_column
                     .as_any()
@@ -189,6 +223,46 @@ fn normalize_metadata_stats_struct(
                 normalize_metadata_stats_struct(source_struct, nested_target_fields, &field_path)?
             }
             (source_type, target_type) if source_type == target_type => Arc::clone(source_column),
+            (
+                DataType::Timestamp(src_unit, None),
+                DataType::Timestamp(target_unit, Some(target_tz)),
+            ) => {
+                // Parquet INT96 timestamps coerced to Microsecond carry no Arrow timezone,
+                // whereas Delta TIMESTAMP stats expect UTC. Reinterpret the epoch value in the
+                // target unit and attach the target timezone.
+                let unit_aligned = if src_unit == target_unit {
+                    Arc::clone(source_column)
+                } else {
+                    cast(source_column, &DataType::Timestamp(*target_unit, None)).map_err(
+                        |error| {
+                            metadata_stats_schema_error(format!(
+                                "metadata stats field {field_path} cannot convert timestamp unit from {source_type} to {target_type}: {error}"
+                            ))
+                        },
+                    )?
+                };
+                retag_timestamp_timezone(unit_aligned, Some(Arc::clone(target_tz)))
+            }
+            (
+                DataType::Timestamp(_, Some(_)),
+                DataType::Timestamp(target_unit, Some(target_tz)),
+            ) => cast(
+                source_column,
+                &DataType::Timestamp(*target_unit, Some(Arc::clone(target_tz))),
+            )
+            .map_err(|error| {
+                metadata_stats_schema_error(format!(
+                    "metadata stats field {field_path} cannot convert timestamp from {source_type} to {target_type}: {error}"
+                ))
+            })?,
+            (
+                DataType::Utf8View | DataType::LargeUtf8 | DataType::Dictionary(_, _),
+                DataType::Utf8,
+            ) => cast(source_column, target_type).map_err(|error| {
+                metadata_stats_schema_error(format!(
+                    "metadata stats field {field_path} cannot be cast from {source_type} to {target_type}: {error}"
+                ))
+            })?,
             (source_type, target_type)
                 if DeltaDataType::try_from(source_type)
                     .ok()
@@ -220,6 +294,80 @@ fn normalize_metadata_stats_struct(
         source_stats.len(),
     )?;
     Ok(Arc::new(normalized))
+}
+
+fn retag_timestamp_timezone(array: ArrayRef, timezone: Option<Arc<str>>) -> ArrayRef {
+    use datafusion::arrow::array::{
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray,
+    };
+    use datafusion::arrow::datatypes::TimeUnit;
+
+    match array.data_type() {
+        DataType::Timestamp(TimeUnit::Second, _) => array
+            .as_any()
+            .downcast_ref::<TimestampSecondArray>()
+            .map(|a| Arc::new(a.clone().with_timezone_opt(timezone)) as ArrayRef)
+            .unwrap_or(array),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => array
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .map(|a| Arc::new(a.clone().with_timezone_opt(timezone)) as ArrayRef)
+            .unwrap_or(array),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => array
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .map(|a| Arc::new(a.clone().with_timezone_opt(timezone)) as ArrayRef)
+            .unwrap_or(array),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => array
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .map(|a| Arc::new(a.clone().with_timezone_opt(timezone)) as ArrayRef)
+            .unwrap_or(array),
+        _ => array,
+    }
+}
+
+/// Per-row coalesce of two identically-typed `StructArray`s: selects `fallback` where
+/// `primary` is null at the top level and `primary` otherwise.
+fn coalesce_struct_arrays(primary: &ArrayRef, fallback: &ArrayRef) -> Result<ArrayRef> {
+    use datafusion::arrow::array::BooleanArray;
+
+    let mask = BooleanArray::from_iter((0..primary.len()).map(|row| Some(primary.is_null(row))));
+    coalesce_arrays_with_mask(&mask, primary, fallback)
+}
+
+fn coalesce_arrays_with_mask(
+    take_fallback: &datafusion::arrow::array::BooleanArray,
+    primary: &ArrayRef,
+    fallback: &ArrayRef,
+) -> Result<ArrayRef> {
+    use datafusion::arrow::buffer::NullBuffer;
+    use datafusion::arrow::compute::kernels::zip::zip;
+
+    if let (Some(p_struct), Some(f_struct)) = (
+        primary.as_any().downcast_ref::<StructArray>(),
+        fallback.as_any().downcast_ref::<StructArray>(),
+    ) {
+        let mut cols = Vec::with_capacity(p_struct.num_columns());
+        for (p_col, f_col) in p_struct.columns().iter().zip(f_struct.columns()) {
+            cols.push(coalesce_arrays_with_mask(take_fallback, p_col, f_col)?);
+        }
+        let nulls = NullBuffer::from_iter((0..p_struct.len()).map(|row| {
+            if take_fallback.value(row) {
+                f_struct.is_valid(row)
+            } else {
+                p_struct.is_valid(row)
+            }
+        }));
+        return Ok(Arc::new(StructArray::try_new_with_length(
+            p_struct.fields().clone(),
+            cols,
+            Some(nulls),
+            p_struct.len(),
+        )?));
+    }
+    Ok(zip(take_fallback, fallback, primary)?)
 }
 
 fn widen_timestamp_max_values(stats: ArrayRef) -> ArrayRef {
@@ -701,6 +849,77 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_stats_parsed_coalesces_with_tail_stats_json() -> Result<()> {
+        let target_stats_schema = stats_schema();
+        let min_struct = StructArray::try_new(
+            vec![Arc::new(Field::new("value", DataType::Int16, true))].into(),
+            vec![Arc::new(Int16Array::from(vec![Some(10), None])) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false])),
+        )?;
+        let max_struct = StructArray::try_new(
+            vec![Arc::new(Field::new("value", DataType::Int16, true))].into(),
+            vec![Arc::new(Int16Array::from(vec![Some(20), None])) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false])),
+        )?;
+        let typed_stats = StructArray::try_new(
+            vec![
+                Arc::new(Field::new(STATS_FIELD_NUM_RECORDS, DataType::Int64, true)),
+                Arc::new(Field::new(
+                    STATS_FIELD_MIN_VALUES,
+                    min_struct.data_type().clone(),
+                    true,
+                )),
+                Arc::new(Field::new(
+                    STATS_FIELD_MAX_VALUES,
+                    max_struct.data_type().clone(),
+                    true,
+                )),
+            ]
+            .into(),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(5), None])) as ArrayRef,
+                Arc::new(min_struct) as ArrayRef,
+                Arc::new(max_struct) as ArrayRef,
+            ],
+            Some(NullBuffer::from(vec![true, false])),
+        )?;
+        // Row 0 comes from checkpoint stats_parsed (no JSON needed), row 1 comes from JSON commit tail.
+        let json_col: ArrayRef = Arc::new(StringArray::from(vec![
+            None,
+            Some(r#"{"numRecords":9,"minValues":{"value":30},"maxValues":{"value":40}}"#),
+        ]));
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                FIELD_NAME_STATS_PARSED,
+                typed_stats.data_type().clone(),
+                true,
+            ),
+            Field::new(REPLAY_STATS_JSON_COLUMN, DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(input_schema, vec![Arc::new(typed_stats), json_col])?;
+        let output = collect_stats_output(batch, Arc::clone(&target_stats_schema)).await?;
+        let stats = output
+            .column_by_name(FIELD_NAME_STATS_PARSED)
+            .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+            .ok_or_else(|| DataFusionError::Internal("expected stats_parsed struct".to_string()))?;
+        let nr = stats
+            .column_by_name(STATS_FIELD_NUM_RECORDS)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| DataFusionError::Internal("expected numRecords".to_string()))?;
+        assert_eq!(nr.value(0), 5);
+        assert_eq!(nr.value(1), 9);
+        let min_v = stats
+            .column_by_name(STATS_FIELD_MIN_VALUES)
+            .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+            .and_then(|s| s.column_by_name("value"))
+            .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
+            .ok_or_else(|| DataFusionError::Internal("expected minValues.value".to_string()))?;
+        assert_eq!(min_v.value(0), 10);
+        assert_eq!(min_v.value(1), 30);
         Ok(())
     }
 }

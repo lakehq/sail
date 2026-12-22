@@ -15,9 +15,10 @@ use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::prelude::SessionConfig;
 use datafusion_common::{DataFusionError, Result};
-use object_store::{ObjectMeta, ObjectStore};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use sail_catalog::lakehouse::{DeltaRatifiedCommitResponse, ResolveLakehouseTableRequest};
 use sail_catalog::manager::CatalogManager;
+use sail_common::config::DeltaAutoReplayConfig;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaCatalogState, is_unity_table_id_key,
 };
@@ -356,6 +357,21 @@ pub async fn create_delta_source(
             .await?,
         ));
     }
+    // Replay flattens partition values and internal metadata into the same schema.
+    // Keep user columns such as `stats_parsed` distinct by loading the pinned files.
+    let snapshot = if !snapshot.load_config().require_files
+        && snapshot
+            .metadata()
+            .partition_columns()
+            .iter()
+            .any(|name| crate::physical_plan::is_reserved_replay_column(name))
+    {
+        let mut config = snapshot.load_config().clone();
+        config.require_files = true;
+        require_pinned_snapshot(&log_store, config, &snapshot).await?
+    } else {
+        snapshot
+    };
     Ok(Arc::new(DeltaTableSource::try_new(
         snapshot,
         log_store,
@@ -499,7 +515,7 @@ fn delta_read_snapshot_config(
     metadata_only: bool,
     options: &DeltaReadOptions,
 ) -> DeltaSnapshotConfig {
-    if metadata_only || options.metadata_as_data_read || options.read_change_feed {
+    if metadata_only || options.metadata_as_data_read == Some(true) || options.read_change_feed {
         DeltaSnapshotConfig {
             require_files: false,
             ..Default::default()
@@ -507,6 +523,55 @@ fn delta_read_snapshot_config(
     } else {
         Default::default()
     }
+}
+
+async fn should_auto_route_to_replay(
+    ctx: &dyn Session,
+    log_store: &LogStoreRef,
+    version_as_of: Option<i64>,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+) -> bool {
+    // Skip filesystem `.crc` auto-routing for catalog-managed tables whose active commits
+    // live in the catalog coordinator rather than the published filesystem log.
+    if lakehouse_table
+        .and_then(|t| t.delta.as_ref())
+        .is_some_and(|s| s.catalog_managed == DeltaCatalogManaged::Yes)
+    {
+        return false;
+    }
+    let Some(config) = ctx.session_config().get_extension::<DeltaAutoReplayConfig>() else {
+        return false;
+    };
+    let file_threshold = config.num_files_threshold;
+    let bytes_threshold = config.table_size_bytes_threshold;
+    if file_threshold <= 0 && bytes_threshold <= 0 {
+        return false;
+    }
+    let target_version = match version_as_of {
+        Some(v) if v >= 0 => v,
+        Some(_) => return false,
+        None => match crate::checkpoint::latest_replayable_version(log_store.as_ref()).await {
+            Ok(v) => v,
+            Err(_) => return false,
+        },
+    };
+    let store = log_store.object_store(None);
+    let path = crate::spec::checksum_path(target_version);
+    let Ok(result) = store.get(&path).await else {
+        return false;
+    };
+    let Ok(bytes) = result.bytes().await else {
+        return false;
+    };
+    let Ok(checksum) = serde_json::from_slice::<crate::spec::VersionChecksum>(&bytes) else {
+        return false;
+    };
+    if !checksum.validate_invariants() {
+        return false;
+    }
+    checksum.all_files.is_none()
+        && ((file_threshold > 0 && checksum.num_files >= file_threshold)
+            || (bytes_threshold > 0 && checksum.table_size_bytes >= bytes_threshold))
 }
 
 fn effective_catalog_commit_end_version(
@@ -1398,6 +1463,23 @@ pub(crate) async fn reload_pinned_snapshot(
     }
 }
 
+async fn require_pinned_snapshot(
+    log_store: &LogStoreRef,
+    config: DeltaSnapshotConfig,
+    pinned: &DeltaSnapshot,
+) -> Result<Arc<DeltaSnapshot>> {
+    let cause = match reload_pinned_snapshot(log_store, config, pinned).await {
+        PinnedSnapshotReload::Matched(snapshot) => return Ok(snapshot),
+        PinnedSnapshotReload::Mismatched => None,
+        PinnedSnapshotReload::Unavailable(err) => Some(err),
+    };
+    Err(pinned_version_unavailable_error(
+        &log_store.config().location,
+        pinned.version(),
+        cause.as_ref(),
+    ))
+}
+
 pub(crate) fn pinned_version_unavailable_error(
     table_url: &Url,
     version: i64,
@@ -1431,6 +1513,20 @@ pub(crate) async fn load_delta_read_state(
 
     let catalog_managed = resolved_delta_catalog_context(lakehouse_table.as_ref()).is_some();
     let mut table_config = delta_read_snapshot_config(metadata_only, &options);
+    if !metadata_only
+        && !options.read_change_feed
+        && options.metadata_as_data_read.is_none()
+        && options.timestamp_as_of.is_none()
+        && should_auto_route_to_replay(
+            ctx,
+            &log_store,
+            options.version_as_of,
+            lakehouse_table.as_ref(),
+        )
+        .await
+    {
+        table_config.require_files = false;
+    }
     let require_files = table_config.require_files;
 
     // The reads of a table in a statement read the snapshot that the first of them read,
@@ -1458,23 +1554,7 @@ pub(crate) async fn load_delta_read_state(
             // pinned snapshot's catalog-managed commits without asking the catalog again.
             table_config.catalog_managed_commits =
                 pinned.load_config().catalog_managed_commits.clone();
-            let snapshot = match reload_pinned_snapshot(&log_store, table_config, &pinned).await {
-                PinnedSnapshotReload::Matched(snapshot) => snapshot,
-                PinnedSnapshotReload::Mismatched => {
-                    return Err(pinned_version_unavailable_error(
-                        &table_url,
-                        pinned.version(),
-                        None,
-                    ));
-                }
-                PinnedSnapshotReload::Unavailable(err) => {
-                    return Err(pinned_version_unavailable_error(
-                        &table_url,
-                        pinned.version(),
-                        Some(&err),
-                    ));
-                }
-            };
+            let snapshot = require_pinned_snapshot(&log_store, table_config, &pinned).await?;
             if pin_access.insert_on_miss()
                 && let (Some(pins), Some(pin_key)) = (pins, pin_key)
             {

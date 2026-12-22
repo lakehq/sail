@@ -5,6 +5,7 @@
 // SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -12,7 +13,7 @@ use datafusion::arrow::array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt64Array, new_empty_array,
 };
-use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatchOptions;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -407,9 +408,840 @@ pub(crate) fn partition_filter_mask(
         })
 }
 
+/// Select enough live rows for an unordered LIMIT after exact partition filtering,
+/// reading cached `files_batch()` counts to avoid re-parsing `Add.stats` JSON.
+pub(crate) fn select_indices_for_limit(
+    snapshot: &DeltaSnapshot,
+    indices: &[usize],
+    limit: usize,
+) -> Vec<usize> {
+    if limit == 0 || indices.is_empty() {
+        return Vec::new();
+    }
+    let Ok(batch) = snapshot.files_batch() else {
+        let adds = snapshot.adds();
+        let selected_adds: Vec<Add> = indices.iter().map(|&i| adds[i].clone()).collect();
+        let kept = select_files_for_limit(&selected_adds, limit);
+        return snapshot
+            .add_indices_for_slice(&kept)
+            .unwrap_or_else(|| indices.to_vec());
+    };
+    let stats_parsed = batch
+        .column_by_name(crate::spec::fields::FIELD_NAME_STATS_PARSED)
+        .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+    let num_records = stats_parsed
+        .and_then(|s| s.column_by_name(crate::spec::fields::STATS_FIELD_NUM_RECORDS))
+        .and_then(|c| {
+            c.as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        });
+    let dvs = batch
+        .column_by_name(crate::spec::fields::FIELD_NAME_DELETION_VECTOR)
+        .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+    let dv_cards = dvs
+        .and_then(|s| s.column_by_name(crate::spec::fields::DV_FIELD_CARDINALITY))
+        .and_then(|c| {
+            c.as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        });
+
+    let mut selected = Vec::new();
+    let mut unknown = Vec::new();
+    let mut rows = 0usize;
+    for &idx in indices {
+        if rows >= limit {
+            break;
+        }
+        let logical = num_records.and_then(|nr| {
+            if idx >= nr.len() || nr.is_null(idx) {
+                return None;
+            }
+            let physical = usize::try_from(nr.value(idx)).ok()?;
+            let has_dv = dvs.is_some_and(|d| idx < d.len() && !d.is_null(idx));
+            let deleted = if has_dv {
+                let cards = dv_cards?;
+                if idx >= cards.len() || cards.is_null(idx) {
+                    return None;
+                }
+                usize::try_from(cards.value(idx)).ok()?
+            } else {
+                0
+            };
+            physical.checked_sub(deleted)
+        });
+        match logical {
+            Some(0) => {}
+            Some(count) => {
+                rows = rows.saturating_add(count);
+                selected.push(idx);
+            }
+            None => unknown.push(idx),
+        }
+    }
+    if rows < limit {
+        selected.extend(unknown);
+    }
+    selected
+}
+
+/// Evaluate an exact partition predicate on cached `partitionValues_parsed` from `files_batch()`.
+pub(crate) fn partition_filter_mask_for_indices(
+    session: &dyn Session,
+    snapshot: &DeltaSnapshot,
+    logical_schema: &Schema,
+    indices: &[usize],
+    predicate: Expr,
+) -> Result<BooleanArray> {
+    let files_batch = snapshot
+        .files_batch_for_indices(indices)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let parsed_partitions = files_batch
+        .column_by_name(crate::spec::fields::FIELD_NAME_PARTITION_VALUES_PARSED)
+        .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+
+    let Some(parsed_partitions) = parsed_partitions else {
+        let adds: Vec<Add> = indices
+            .iter()
+            .map(|&i| snapshot.adds()[i].clone())
+            .collect();
+        return partition_filter_mask(session, snapshot, logical_schema, &adds, predicate);
+    };
+
+    let mut fields = Vec::new();
+    let mut columns = Vec::new();
+    let referenced_columns = predicate.column_refs();
+    for name in snapshot.metadata().partition_columns() {
+        if !referenced_columns.iter().any(|column| column.name == *name) {
+            continue;
+        }
+        let field = logical_schema.field_with_name(name)?;
+        let physical_name = arrow_field_physical_name(
+            snapshot.schema().field_with_name(name)?,
+            snapshot.effective_column_mapping_mode(),
+        );
+        let Some(raw_col) = parsed_partitions.column_by_name(physical_name) else {
+            let adds: Vec<Add> = indices
+                .iter()
+                .map(|&i| snapshot.adds()[i].clone())
+                .collect();
+            return partition_filter_mask(session, snapshot, logical_schema, &adds, predicate);
+        };
+        let column = if raw_col.data_type() == field.data_type() {
+            Arc::clone(raw_col)
+        } else {
+            datafusion::arrow::compute::cast(raw_col.as_ref(), field.data_type())?
+        };
+        let column = canonicalize_float_nan_array(column);
+        fields.push(field.clone().with_nullable(true));
+        columns.push(column);
+    }
+    let batch = RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields)),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(indices.len())),
+    )?;
+    let df_schema = batch.schema().to_dfschema()?;
+    let predicate =
+        crate::physical_plan::planner::metadata_predicate::canonicalize_float_comparisons(
+            predicate, &df_schema,
+        )?;
+    let predicate = session.create_physical_expr(predicate, &df_schema)?;
+    let predicate = canonicalize_physical_predicate_floats(predicate)?;
+    let values = predicate.evaluate(&batch)?.into_array(batch.num_rows())?;
+    values
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .cloned()
+        .ok_or_else(|| {
+            DataFusionError::Internal("Delta partition predicate must return Boolean".into())
+        })
+}
+
+/// Prune snapshot file indices using a logical filter expression against cached `files_batch()`.
+///
+/// Rewrites `LIKE 'prefix%'` / `starts_with(...)`, nested struct paths (`s.a`), and shredded
+/// Variant extractions (`variant_get` / `try_variant_get`) so Eager pruning matches Replay
+/// pruning capabilities while reusing cached `stats_parsed`.
+pub(crate) fn prune_snapshot_indices_by_expr(
+    session: &dyn Session,
+    snapshot: &DeltaSnapshot,
+    indices: &[usize],
+    table_schema: SchemaRef,
+    predicate: Expr,
+) -> Result<Vec<bool>> {
+    if indices.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let PreparedEagerPruning {
+        expr: prepared_expr,
+        schema: prepared_schema,
+        synthetic_columns,
+    } = prepare_eager_pruning_expr(predicate, &table_schema)?;
+    let df_schema = prepared_schema.clone().to_dfschema()?;
+    let physical =
+        crate::datasource::simplify_expr(session, &df_schema, prepared_expr).map_err(|e| {
+            DataFusionError::Plan(format!("failed to simplify scan pruning filter: {e}"))
+        })?;
+    let physical = canonicalize_physical_predicate_floats(physical)?;
+
+    let referenced_columns = crate::datasource::collect_physical_columns(&physical);
+    let files_batch = snapshot
+        .files_batch_for_indices(indices)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let stats_struct = files_batch
+        .column_by_name(crate::spec::fields::FIELD_NAME_STATS_PARSED)
+        .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+    let partition_columns = snapshot.metadata().partition_columns();
+    let mode = snapshot.effective_column_mapping_mode();
+
+    let all_columns_in_cached_stats = stats_struct.is_some_and(|stats_struct| {
+        let null_count_fields = stats_struct
+            .column_by_name(crate::spec::fields::STATS_FIELD_NULL_COUNT)
+            .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+        let min_value_fields = stats_struct
+            .column_by_name(crate::spec::fields::STATS_FIELD_MIN_VALUES)
+            .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+        referenced_columns.iter().all(|col_name| {
+            if let Some(synth) = synthetic_columns.get(col_name) {
+                match synth {
+                    SyntheticPruningColumn::StructPath { logical_path, .. } => {
+                        let Some(physical_path) =
+                            resolve_physical_path(snapshot.schema(), logical_path, mode)
+                        else {
+                            return true;
+                        };
+                        null_count_fields
+                            .and_then(|s| nested_struct_field(s, &physical_path))
+                            .is_some()
+                    }
+                    SyntheticPruningColumn::VariantPath { logical_path, .. } => {
+                        let Some(physical_path) =
+                            resolve_physical_path(snapshot.schema(), logical_path, mode)
+                        else {
+                            return true;
+                        };
+                        min_value_fields
+                            .and_then(|s| nested_struct_field(s, &physical_path))
+                            .is_some()
+                    }
+                }
+            } else {
+                if partition_columns.contains(col_name) {
+                    return true;
+                }
+                let Ok(field) = snapshot.schema().field_with_name(col_name) else {
+                    return true;
+                };
+                let physical_name = arrow_field_physical_name(field, mode);
+                null_count_fields
+                    .and_then(|s| s.column_by_name(physical_name))
+                    .is_some()
+            }
+        })
+    });
+
+    if all_columns_in_cached_stats {
+        let base_stats = crate::snapshot::SnapshotPruningStats::try_new(&files_batch, snapshot)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let pruning_predicate = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&prepared_schema))
+            .try_build(physical)?;
+        if synthetic_columns.is_empty() {
+            return pruning_predicate.prune(&base_stats);
+        }
+        let extended = ExtendedSnapshotPruningStats {
+            base: &base_stats,
+            synthetic: &synthetic_columns,
+        };
+        return pruning_predicate.prune(&extended);
+    }
+
+    let adds: Vec<Add> = indices
+        .iter()
+        .map(|&i| snapshot.adds()[i].clone())
+        .collect();
+    prune_adds_with_prepared(
+        &adds,
+        table_schema,
+        prepared_schema,
+        &synthetic_columns,
+        physical,
+        mode,
+    )
+}
+
+/// Prune an arbitrary slice of `Add` actions using a logical filter expression.
+pub(crate) fn prune_adds_by_expr(
+    session: &dyn Session,
+    adds: &[Add],
+    table_schema: SchemaRef,
+    predicate: Expr,
+    column_mapping_mode: ColumnMappingMode,
+) -> Result<Vec<bool>> {
+    if adds.is_empty() {
+        return Ok(vec![]);
+    }
+    let PreparedEagerPruning {
+        expr: prepared_expr,
+        schema: prepared_schema,
+        synthetic_columns,
+    } = prepare_eager_pruning_expr(predicate, &table_schema)?;
+    let df_schema = prepared_schema.clone().to_dfschema()?;
+    let physical =
+        crate::datasource::simplify_expr(session, &df_schema, prepared_expr).map_err(|e| {
+            DataFusionError::Plan(format!("failed to simplify scan pruning filter: {e}"))
+        })?;
+    let physical = canonicalize_physical_predicate_floats(physical)?;
+    prune_adds_with_prepared(
+        adds,
+        table_schema,
+        prepared_schema,
+        &synthetic_columns,
+        physical,
+        column_mapping_mode,
+    )
+}
+
+fn prune_adds_with_prepared(
+    adds: &[Add],
+    table_schema: SchemaRef,
+    prepared_schema: SchemaRef,
+    synthetic_columns: &HashMap<String, SyntheticPruningColumn>,
+    physical: Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+    column_mapping_mode: ColumnMappingMode,
+) -> Result<Vec<bool>> {
+    let referenced_columns = crate::datasource::collect_physical_columns(&physical);
+    let base_referenced: HashSet<String> = referenced_columns
+        .iter()
+        .filter(|name| !synthetic_columns.contains_key(*name))
+        .cloned()
+        .collect();
+    let base_stats = AddStatsPruningStatistics::try_new(
+        Arc::clone(&table_schema),
+        adds,
+        base_referenced,
+        column_mapping_mode,
+    )?;
+    let pruning_predicate = PruningPredicateBuilder::new()
+        .with_file_schema(prepared_schema)
+        .try_build(physical)?;
+    if synthetic_columns.is_empty() {
+        return pruning_predicate.prune(&base_stats);
+    }
+    let extended = ExtendedAddPruningStats {
+        base: &base_stats,
+        synthetic: synthetic_columns,
+    };
+    pruning_predicate.prune(&extended)
+}
+
+#[derive(Debug, Clone)]
+enum SyntheticPruningColumn {
+    StructPath {
+        logical_path: Vec<String>,
+        data_type: DataType,
+    },
+    VariantPath {
+        logical_path: Vec<String>,
+        normalized_path: String,
+        data_type: DataType,
+    },
+}
+
+struct PreparedEagerPruning {
+    expr: Expr,
+    schema: SchemaRef,
+    synthetic_columns: HashMap<String, SyntheticPruningColumn>,
+}
+
+fn resolve_logical_field_type(schema: &Schema, logical_path: &[String]) -> Option<DataType> {
+    let (first, rest) = logical_path.split_first()?;
+    let mut dt = schema.field_with_name(first).ok()?.data_type();
+    for segment in rest {
+        let DataType::Struct(fields) = dt else {
+            return None;
+        };
+        dt = fields.find(segment)?.1.data_type();
+    }
+    Some(dt.clone())
+}
+
+fn resolve_physical_path(
+    schema: &Schema,
+    logical_path: &[String],
+    mode: ColumnMappingMode,
+) -> Option<Vec<String>> {
+    let (first, rest) = logical_path.split_first()?;
+    let mut field = schema.field_with_name(first).ok()?;
+    let mut out = Vec::with_capacity(logical_path.len());
+    out.push(arrow_field_physical_name(field, mode).to_string());
+    for segment in rest {
+        let DataType::Struct(fields) = field.data_type() else {
+            return None;
+        };
+        field = fields.find(segment)?.1.as_ref();
+        out.push(arrow_field_physical_name(field, mode).to_string());
+    }
+    Some(out)
+}
+
+fn nested_struct_field<'a>(array: &'a StructArray, path: &[String]) -> Option<&'a ArrayRef> {
+    let (first, rest) = path.split_first()?;
+    let mut current = array.column_by_name(first)?;
+    for segment in rest {
+        current = current
+            .as_any()
+            .downcast_ref::<StructArray>()?
+            .column_by_name(segment)?;
+    }
+    Some(current)
+}
+
+/// Rewrite `LIKE` and `starts_with` into safe range comparisons only in positive (monotone)
+/// boolean contexts (`AND`/`OR`), never descending into `NOT(...)`.
+fn rewrite_positive_like_and_startswith(expr: Expr) -> Expr {
+    if let Some(range) =
+        crate::physical_plan::planner::metadata_predicate::rewrite_like_or_startswith_to_range(
+            &expr,
+        )
+    {
+        return range;
+    }
+    match expr {
+        Expr::BinaryExpr(datafusion::logical_expr::expr::BinaryExpr { left, op, right })
+            if matches!(op, Operator::And | Operator::Or) =>
+        {
+            Expr::BinaryExpr(datafusion::logical_expr::expr::BinaryExpr::new(
+                Box::new(rewrite_positive_like_and_startswith(*left)),
+                op,
+                Box::new(rewrite_positive_like_and_startswith(*right)),
+            ))
+        }
+        Expr::Alias(alias) => rewrite_positive_like_and_startswith(*alias.expr),
+        other => other,
+    }
+}
+
+fn prepare_eager_pruning_expr(
+    predicate: Expr,
+    table_schema: &SchemaRef,
+) -> Result<PreparedEagerPruning> {
+    let rewritten_like = rewrite_positive_like_and_startswith(predicate);
+    let mut synthetic_columns: HashMap<String, SyntheticPruningColumn> = HashMap::new();
+    let mut struct_key_map: HashMap<Vec<String>, String> = HashMap::new();
+    let mut variant_key_map: HashMap<(Vec<String>, String, DataType), String> = HashMap::new();
+    let mut extra_fields: Vec<Arc<Field>> = Vec::new();
+    let mut counter = 0usize;
+
+    let mut alloc_name = |synthetic_columns: &HashMap<String, SyntheticPruningColumn>| -> String {
+        loop {
+            let candidate = format!("__sail_delta_prune_{counter}");
+            counter += 1;
+            if table_schema.field_with_name(&candidate).is_err()
+                && !synthetic_columns.contains_key(&candidate)
+            {
+                return candidate;
+            }
+        }
+    };
+
+    let transformed = rewritten_like.transform_down(|expr| {
+        if let Some(variant) =
+            crate::physical_plan::planner::metadata_predicate::extract_variant_template(&expr)
+        {
+            let key = (
+                variant.column_path.clone(),
+                variant.normalized_path.clone(),
+                variant.target_type.clone(),
+            );
+            let name = if let Some(existing) = variant_key_map.get(&key) {
+                existing.clone()
+            } else {
+                let name = alloc_name(&synthetic_columns);
+                extra_fields.push(Arc::new(Field::new(
+                    name.clone(),
+                    variant.target_type.clone(),
+                    true,
+                )));
+                synthetic_columns.insert(
+                    name.clone(),
+                    SyntheticPruningColumn::VariantPath {
+                        logical_path: variant.column_path,
+                        normalized_path: variant.normalized_path,
+                        data_type: variant.target_type,
+                    },
+                );
+                variant_key_map.insert(key, name.clone());
+                name
+            };
+            return Ok(Transformed::yes(Expr::Column(Column::from_name(name))));
+        }
+
+        if let Some(path) =
+            crate::physical_plan::planner::metadata_predicate::extract_column_path(&expr)
+            && path.len() >= 2
+            && let Some(leaf_type) = resolve_logical_field_type(table_schema, &path)
+            && !matches!(leaf_type, DataType::Struct(_))
+        {
+            let name = if let Some(existing) = struct_key_map.get(&path) {
+                existing.clone()
+            } else {
+                let name = alloc_name(&synthetic_columns);
+                extra_fields.push(Arc::new(Field::new(name.clone(), leaf_type.clone(), true)));
+                synthetic_columns.insert(
+                    name.clone(),
+                    SyntheticPruningColumn::StructPath {
+                        logical_path: path.clone(),
+                        data_type: leaf_type,
+                    },
+                );
+                struct_key_map.insert(path, name.clone());
+                name
+            };
+            return Ok(Transformed::yes(Expr::Column(Column::from_name(name))));
+        }
+
+        Ok(Transformed::no(expr))
+    })?;
+
+    let schema = if extra_fields.is_empty() {
+        Arc::clone(table_schema)
+    } else {
+        let mut fields = table_schema.fields().to_vec();
+        fields.extend(extra_fields);
+        Arc::new(Schema::new(fields))
+    };
+
+    Ok(PreparedEagerPruning {
+        expr: transformed.data,
+        schema,
+        synthetic_columns,
+    })
+}
+
+struct ExtendedSnapshotPruningStats<'a> {
+    base: &'a crate::snapshot::SnapshotPruningStats<'a>,
+    synthetic: &'a HashMap<String, SyntheticPruningColumn>,
+}
+
+impl PruningStatistics for ExtendedSnapshotPruningStats<'_> {
+    fn min_values(&self, column: &Column) -> Option<ArrayRef> {
+        match self.synthetic.get(column.name()) {
+            Some(SyntheticPruningColumn::StructPath { logical_path, .. }) => self
+                .base
+                .pick_nested_stats(logical_path, crate::spec::fields::STATS_FIELD_MIN_VALUES),
+            Some(SyntheticPruningColumn::VariantPath {
+                logical_path,
+                normalized_path,
+                data_type,
+            }) => self.base.variant_stat_bounds(
+                logical_path,
+                normalized_path,
+                data_type,
+                crate::spec::fields::STATS_FIELD_MIN_VALUES,
+            ),
+            None => self.base.min_values(column),
+        }
+    }
+
+    fn max_values(&self, column: &Column) -> Option<ArrayRef> {
+        match self.synthetic.get(column.name()) {
+            Some(SyntheticPruningColumn::StructPath { logical_path, .. }) => self
+                .base
+                .pick_nested_stats(logical_path, crate::spec::fields::STATS_FIELD_MAX_VALUES),
+            Some(SyntheticPruningColumn::VariantPath {
+                logical_path,
+                normalized_path,
+                data_type,
+            }) => self.base.variant_stat_bounds(
+                logical_path,
+                normalized_path,
+                data_type,
+                crate::spec::fields::STATS_FIELD_MAX_VALUES,
+            ),
+            None => self.base.max_values(column),
+        }
+    }
+
+    fn num_containers(&self) -> usize {
+        self.base.num_containers()
+    }
+
+    fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
+        match self.synthetic.get(column.name()) {
+            Some(SyntheticPruningColumn::StructPath { logical_path, .. }) => {
+                self.base.nested_null_counts(logical_path)
+            }
+            Some(SyntheticPruningColumn::VariantPath { logical_path, .. }) => {
+                self.base.variant_all_null_counts(logical_path)
+            }
+            None => self.base.null_counts(column),
+        }
+    }
+
+    fn row_counts(&self) -> Option<ArrayRef> {
+        self.base.row_counts()
+    }
+
+    fn contained(&self, column: &Column, values: &HashSet<ScalarValue>) -> Option<BooleanArray> {
+        if self.synthetic.contains_key(column.name()) {
+            None
+        } else {
+            self.base.contained(column, values)
+        }
+    }
+}
+
+struct ExtendedAddPruningStats<'a, 'adds> {
+    base: &'a AddStatsPruningStatistics<'adds>,
+    synthetic: &'a HashMap<String, SyntheticPruningColumn>,
+}
+
+impl ExtendedAddPruningStats<'_, '_> {
+    fn nested_bound_array(
+        &self,
+        logical_path: &[String],
+        data_type: &DataType,
+        is_max: bool,
+    ) -> Option<ArrayRef> {
+        if matches!(
+            data_type,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+        ) {
+            return None;
+        }
+        let physical_path = resolve_physical_path(
+            &self.base.table_schema,
+            logical_path,
+            self.base.column_mapping_mode,
+        )?;
+        let (first, rest) = physical_path.split_first()?;
+        let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let mut has_value = false;
+        let values: Vec<Option<&crate::spec::StatValue>> = self
+            .base
+            .stats
+            .iter()
+            .map(|stats| {
+                let map = stats
+                    .as_ref()
+                    .map(|s| if is_max { &s.max_values } else { &s.min_values })?;
+                let root = map.get(first)?;
+                let leaf = if rest_refs.is_empty() {
+                    root
+                } else {
+                    root.get_path(&rest_refs)?
+                };
+                let val = leaf.as_value()?;
+                if !matches!(val, crate::spec::StatValue::Null) {
+                    has_value = true;
+                }
+                Some(val)
+            })
+            .collect();
+        if !has_value {
+            return None;
+        }
+        let arr = ScalarConverter::stat_values_to_array(&values, data_type)
+            .ok()
+            .flatten()?;
+        let arr = canonicalize_float_stat_array(arr);
+        if is_max {
+            Some(widen_timestamp_max_stat(arr))
+        } else {
+            Some(arr)
+        }
+    }
+
+    fn nested_null_count_array(&self, logical_path: &[String]) -> Option<ArrayRef> {
+        let physical_path = resolve_physical_path(
+            &self.base.table_schema,
+            logical_path,
+            self.base.column_mapping_mode,
+        )?;
+        let (first, rest) = physical_path.split_first()?;
+        let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let mut has_value = false;
+        let values: Vec<Option<u64>> = self
+            .base
+            .stats
+            .iter()
+            .map(|stats| {
+                let s = stats.as_ref()?;
+                let root = s.null_count.get(first)?;
+                let leaf = if rest_refs.is_empty() {
+                    root
+                } else {
+                    root.get_path(&rest_refs)?
+                };
+                let count = leaf.as_value()?;
+                if count < 0 {
+                    return None;
+                }
+                if s.tight_bounds || count == 0 || count == s.num_records {
+                    has_value = true;
+                    Some(count as u64)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        has_value.then(|| Arc::new(UInt64Array::from(values)) as ArrayRef)
+    }
+
+    fn variant_bound_array(
+        &self,
+        logical_path: &[String],
+        normalized_path: &str,
+        data_type: &DataType,
+        is_max: bool,
+    ) -> Option<ArrayRef> {
+        let physical_path = resolve_physical_path(
+            &self.base.table_schema,
+            logical_path,
+            self.base.column_mapping_mode,
+        )?;
+        let (first, rest) = physical_path.split_first()?;
+        let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let null_scalar = ScalarValue::try_from(data_type).ok()?;
+        let mut has_value = false;
+        let scalars: Vec<ScalarValue> = self
+            .base
+            .stats
+            .iter()
+            .map(|stats| {
+                let encoded = stats.as_ref().and_then(|s| {
+                    let map = if is_max { &s.max_values } else { &s.min_values };
+                    let root = map.get(first)?;
+                    let leaf = if rest_refs.is_empty() {
+                        root
+                    } else {
+                        root.get_path(&rest_refs)?
+                    };
+                    match leaf.as_value()? {
+                        crate::spec::StatValue::String(s) => Some(s.as_str()),
+                        _ => None,
+                    }
+                });
+                if let Some(encoded) = encoded
+                    && let Some(val) = crate::writer::stats::decode_variant_stats_bound(
+                        encoded,
+                        normalized_path,
+                        data_type,
+                    )
+                {
+                    has_value = true;
+                    val
+                } else {
+                    null_scalar.clone()
+                }
+            })
+            .collect();
+        if !has_value {
+            return None;
+        }
+        ScalarValue::iter_to_array(scalars).ok()
+    }
+
+    fn variant_all_null_array(&self, logical_path: &[String]) -> Option<ArrayRef> {
+        let physical_path = resolve_physical_path(
+            &self.base.table_schema,
+            logical_path,
+            self.base.column_mapping_mode,
+        )?;
+        let (first, rest) = physical_path.split_first()?;
+        let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let mut has_all_null = false;
+        let values: Vec<Option<u64>> = self
+            .base
+            .stats
+            .iter()
+            .map(|stats| {
+                let s = stats.as_ref()?;
+                let root = s.null_count.get(first)?;
+                let leaf = if rest_refs.is_empty() {
+                    root
+                } else {
+                    root.get_path(&rest_refs)?
+                };
+                let count = leaf.as_value()?;
+                if count >= 0 && count == s.num_records {
+                    has_all_null = true;
+                    Some(count as u64)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        has_all_null.then(|| Arc::new(UInt64Array::from(values)) as ArrayRef)
+    }
+}
+
+impl PruningStatistics for ExtendedAddPruningStats<'_, '_> {
+    fn min_values(&self, column: &Column) -> Option<ArrayRef> {
+        match self.synthetic.get(column.name()) {
+            Some(SyntheticPruningColumn::StructPath {
+                logical_path,
+                data_type,
+            }) => self.nested_bound_array(logical_path, data_type, false),
+            Some(SyntheticPruningColumn::VariantPath {
+                logical_path,
+                normalized_path,
+                data_type,
+            }) => self.variant_bound_array(logical_path, normalized_path, data_type, false),
+            None => self.base.min_values(column),
+        }
+    }
+
+    fn max_values(&self, column: &Column) -> Option<ArrayRef> {
+        match self.synthetic.get(column.name()) {
+            Some(SyntheticPruningColumn::StructPath {
+                logical_path,
+                data_type,
+            }) => self.nested_bound_array(logical_path, data_type, true),
+            Some(SyntheticPruningColumn::VariantPath {
+                logical_path,
+                normalized_path,
+                data_type,
+            }) => self.variant_bound_array(logical_path, normalized_path, data_type, true),
+            None => self.base.max_values(column),
+        }
+    }
+
+    fn num_containers(&self) -> usize {
+        self.base.num_containers()
+    }
+
+    fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
+        match self.synthetic.get(column.name()) {
+            Some(SyntheticPruningColumn::StructPath { logical_path, .. }) => {
+                self.nested_null_count_array(logical_path)
+            }
+            Some(SyntheticPruningColumn::VariantPath { logical_path, .. }) => {
+                self.variant_all_null_array(logical_path)
+            }
+            None => self.base.null_counts(column),
+        }
+    }
+
+    fn row_counts(&self) -> Option<ArrayRef> {
+        self.base.row_counts()
+    }
+
+    fn contained(&self, column: &Column, values: &HashSet<ScalarValue>) -> Option<BooleanArray> {
+        if self.synthetic.contains_key(column.name()) {
+            None
+        } else {
+            self.base.contained(column, values)
+        }
+    }
+}
+
 /// Prune a set of `Add` actions using a DataFusion physical predicate and per-file stats.
 ///
 /// Returns a boolean mask aligned with `adds` where `true` means "keep".
+#[cfg(test)]
 pub(crate) fn prune_adds_by_physical_predicate(
     adds: &[Add],
     table_schema: SchemaRef,
@@ -1488,6 +2320,167 @@ mod tests {
         assert!(timestamp("missing_time")?.is_null(0));
         assert_eq!(timestamp("latest_time")?.value(0), i64::MAX);
         assert_eq!(record_count.value(0), 7);
+        Ok(())
+    }
+
+    #[test]
+    fn eager_pruning_supports_like_startswith_nested_struct_and_variant() -> Result<()> {
+        use datafusion::functions::core::get_field;
+        use datafusion::functions::string::starts_with;
+        use datafusion::logical_expr::expr::{Like, ScalarFunction};
+        use datafusion::logical_expr::{Expr, ScalarUDF, col, lit};
+        use datafusion::prelude::SessionContext;
+        use parquet_variant::VariantBuilder;
+        use parquet_variant_compute::VariantType;
+        use sail_function::scalar::variant::variant_get::VariantGet;
+
+        use super::prune_adds_by_expr;
+
+        let encode_variant = |pairs: &[(&str, i32)]| -> Result<String> {
+            let mut builder = VariantBuilder::new();
+            {
+                let mut obj = builder.new_object();
+                for (k, v) in pairs {
+                    obj.insert(k, *v);
+                }
+                obj.finish();
+            }
+            let (meta, val) = builder.finish();
+            let mut combined = Vec::with_capacity(meta.len() + val.len());
+            combined.extend_from_slice(&meta);
+            combined.extend_from_slice(&val);
+            crate::deletion_vector::z85::z85_encode_padded(&combined)
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+        };
+
+        let v_min_0 = encode_variant(&[("$['k']", 1)])?;
+        let v_max_0 = encode_variant(&[("$['k']", 10)])?;
+        let v_min_1 = encode_variant(&[("$['k']", 50)])?;
+        let v_max_1 = encode_variant(&[("$['k']", 100)])?;
+
+        let make_add = |path: &str, stats: String| Add {
+            path: path.to_string(),
+            size: 100,
+            partition_values: Default::default(),
+            modification_time: 0,
+            data_change: true,
+            stats: Some(stats),
+            tags: None,
+            deletion_vector: None,
+            base_row_id: None,
+            default_row_commit_version: None,
+            clustering_provider: None,
+            commit_version: None,
+            commit_timestamp: None,
+        };
+
+        let adds = vec![
+            make_add(
+                "f0.parquet",
+                format!(
+                    r#"{{"numRecords":5,"minValues":{{"name":"alpha_000","s":{{"a":1}},"v":"{v_min_0}"}},"maxValues":{{"name":"alpha_999","s":{{"a":10}},"v":"{v_max_0}"}},"nullCount":{{"name":0,"s":{{"a":0}},"v":0}}}}"#
+                ),
+            ),
+            make_add(
+                "f1.parquet",
+                format!(
+                    r#"{{"numRecords":5,"minValues":{{"name":"gamma_000","s":{{"a":50}},"v":"{v_min_1}"}},"maxValues":{{"name":"gamma_999","s":{{"a":100}},"v":"{v_max_1}"}},"nullCount":{{"name":0,"s":{{"a":0}},"v":0}}}}"#
+                ),
+            ),
+        ];
+
+        let variant_field = Field::new(
+            "v",
+            DataType::Struct(
+                vec![
+                    Arc::new(Field::new("metadata", DataType::Binary, false)),
+                    Arc::new(Field::new("value", DataType::Binary, true)),
+                ]
+                .into(),
+            ),
+            true,
+        )
+        .with_extension_type(VariantType);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, true),
+            Field::new(
+                "s",
+                DataType::Struct(vec![Arc::new(Field::new("a", DataType::Int32, true))].into()),
+                true,
+            ),
+            variant_field,
+        ]));
+
+        let ctx = SessionContext::new();
+
+        // 1. LIKE 'alpha%'
+        let like_expr = Expr::Like(Like::new(
+            false,
+            Box::new(col("name")),
+            Box::new(lit("alpha%")),
+            None,
+            false,
+        ));
+        assert_eq!(
+            prune_adds_by_expr(
+                &ctx.state(),
+                &adds,
+                Arc::clone(&schema),
+                like_expr,
+                ColumnMappingMode::None,
+            )?,
+            vec![true, false]
+        );
+
+        // 2. starts_with(name, 'gamma')
+        let sw_expr = Expr::ScalarFunction(ScalarFunction::new_udf(
+            starts_with(),
+            vec![col("name"), lit("gamma")],
+        ));
+        assert_eq!(
+            prune_adds_by_expr(
+                &ctx.state(),
+                &adds,
+                Arc::clone(&schema),
+                sw_expr,
+                ColumnMappingMode::None,
+            )?,
+            vec![false, true]
+        );
+
+        // 3. Nested struct s.a = 75
+        let struct_expr = Expr::ScalarFunction(ScalarFunction::new_udf(
+            get_field(),
+            vec![col("s"), lit("a")],
+        ))
+        .eq(lit(75i32));
+        assert_eq!(
+            prune_adds_by_expr(
+                &ctx.state(),
+                &adds,
+                Arc::clone(&schema),
+                struct_expr,
+                ColumnMappingMode::None,
+            )?,
+            vec![false, true]
+        );
+
+        // 4. Shredded variant_get(v, '$.k', 'int') = 5
+        let variant_expr = Expr::ScalarFunction(ScalarFunction::new_udf(
+            Arc::new(ScalarUDF::from(VariantGet::new(false, Arc::from("UTC")))),
+            vec![col("v"), lit("$.k"), lit("int")],
+        ))
+        .eq(lit(5i32));
+        assert_eq!(
+            prune_adds_by_expr(
+                &ctx.state(),
+                &adds,
+                Arc::clone(&schema),
+                variant_expr,
+                ColumnMappingMode::None,
+            )?,
+            vec![true, false]
+        );
         Ok(())
     }
 }

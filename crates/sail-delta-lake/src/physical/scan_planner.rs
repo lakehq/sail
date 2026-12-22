@@ -18,7 +18,10 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use sail_common_datafusion::schema_evolution::SchemaEvolutionCastColumnExpr;
 
-use crate::datasource::pruning::{partition_filter_mask, select_files_for_limit};
+use crate::datasource::pruning::{
+    partition_filter_mask, partition_filter_mask_for_indices, prune_adds_by_expr,
+    prune_snapshot_indices_by_expr, select_files_for_limit, select_indices_for_limit,
+};
 use crate::datasource::scan::{
     FileScanParams, TableStatsMode, build_file_scan_config, file_scan_projection_for_schema,
     map_statistics_to_schema, projected_byte_size,
@@ -31,7 +34,8 @@ use crate::delta_log::LogStoreRef;
 use crate::logical::table_source::{DeltaMetadataAggregateSource, DeltaTableSource};
 use crate::options::r#gen::DeltaWriteOptions;
 use crate::physical_plan::planner::metadata_predicate::{
-    build_metadata_filter, predicate_requires_stats,
+    CheckpointPruningSpec, build_metadata_filter, build_metadata_stats_schema,
+    predicate_requires_stats,
 };
 use crate::physical_plan::planner::utils::LogReplayOptions;
 use crate::physical_plan::planner::{DeltaPlannerConfig, PlannerContext};
@@ -64,6 +68,43 @@ pub(crate) async fn plan_delta_scan(
     snapshot
         .ensure_data_read_supported()
         .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+
+    // A checksum with allFiles suggests a small table, but a matching header alone cannot
+    // establish membership or deletion vectors. Materialize the pinned version through the
+    // snapshot cache before bypassing distributed log replay.
+    let requested_replay = matches!(file_source, DeltaFileSource::Replay);
+    let materialized = if requested_replay
+        && config.commit_version_column_name.is_none()
+        && config.commit_timestamp_column_name.is_none()
+        && snapshot.load_config().catalog_managed_commits.is_none()
+        && snapshot
+            .load_validated_checksum(log_store.as_ref())
+            .await
+            .is_some_and(|crc| crc.all_files.is_some())
+    {
+        let mut full_config = snapshot.load_config().clone();
+        full_config.require_files = true;
+        crate::snapshot::cache::load_cached_delta_snapshot(
+            &session,
+            log_store,
+            &full_config,
+            Some(snapshot.version()),
+            true,
+            None,
+        )
+        .await
+        .ok()
+        .filter(|full| {
+            full.metadata() == snapshot.metadata() && full.protocol() == snapshot.protocol()
+        })
+    } else {
+        None
+    };
+    let (snapshot, file_source) = if let Some(full) = materialized.as_ref() {
+        (full, DeltaFileSource::Eager(full.shared_adds()))
+    } else {
+        (snapshot, file_source)
+    };
 
     let kmode = snapshot.effective_column_mapping_mode();
     let full_logical_schema = source.schema();
@@ -193,65 +234,114 @@ pub(crate) async fn plan_delta_scan(
     }
     let pruning_expr = conjunction(partition_filters.iter().chain(&stats_filters).cloned());
     let partition_predicate = conjunction(partition_filters);
-    let pruning_predicate = if let Some(expr) = conjunction(stats_filters) {
-        let df_schema = full_logical_schema.clone().to_dfschema()?;
-        Some(simplify_expr(session, &df_schema, expr).map_err(|e| {
-            datafusion::common::DataFusionError::Plan(format!(
-                "failed to simplify scan pruning filter: {e}"
-            ))
-        })?)
-    } else {
-        None
-    };
+    let stats_filter_expr = conjunction(stats_filters);
 
     let file_source = match file_source {
         DeltaFileSource::Eager(files) => {
-            let files = if let Some(predicate) = partition_predicate {
-                let values =
-                    partition_filter_mask(session, snapshot, &logical_schema, &files, predicate)?;
-                Arc::new(
-                    files
-                        .iter()
+            if let Some(mut indices) = snapshot.add_indices_for_slice(files.as_ref()) {
+                if let Some(predicate) = partition_predicate.clone() {
+                    let values = partition_filter_mask_for_indices(
+                        session,
+                        snapshot,
+                        &logical_schema,
+                        &indices,
+                        predicate,
+                    )?;
+                    indices = indices
+                        .into_iter()
                         .enumerate()
-                        .filter(|(index, _)| values.is_valid(*index) && values.value(*index))
-                        .map(|(_, add)| add.clone())
-                        .collect::<Vec<_>>(),
-                )
-            } else {
-                files
-            };
-            if let Some(predicate) = pruning_predicate.as_ref() {
-                let pruning_mask = crate::datasource::pruning::prune_adds_by_physical_predicate(
-                    files.as_ref(),
-                    Arc::clone(&full_logical_schema),
-                    Arc::clone(predicate),
-                    kmode,
-                )?;
-                let pruned_files = match Arc::try_unwrap(files) {
-                    Ok(files) => files
+                        .filter_map(|(pos, idx)| {
+                            (values.is_valid(pos) && values.value(pos)).then_some(idx)
+                        })
+                        .collect();
+                }
+                if let Some(predicate) = stats_filter_expr.as_ref() {
+                    let pruning_mask = prune_snapshot_indices_by_expr(
+                        session,
+                        snapshot,
+                        &indices,
+                        Arc::clone(&full_logical_schema),
+                        predicate.clone(),
+                    )?;
+                    indices = indices
                         .into_iter()
                         .zip(pruning_mask)
-                        .filter_map(|(add, keep)| keep.then_some(add))
-                        .collect(),
-                    Err(files) => files
-                        .iter()
-                        .zip(pruning_mask)
-                        .filter(|(_, keep)| *keep)
-                        .map(|(add, _)| add.clone())
-                        .collect(),
-                };
-                DeltaFileSource::Eager(Arc::new(pruned_files))
+                        .filter_map(|(idx, keep)| keep.then_some(idx))
+                        .collect();
+                }
+                if let Some(limit) = limit
+                    && exact_filters
+                {
+                    indices = select_indices_for_limit(snapshot, &indices, limit);
+                }
+                let all_adds = snapshot.adds();
+                if indices.len() == all_adds.len()
+                    && indices.iter().enumerate().all(|(pos, &idx)| pos == idx)
+                {
+                    DeltaFileSource::Eager(files)
+                } else {
+                    let pruned_files = indices
+                        .into_iter()
+                        .map(|idx| all_adds[idx].clone())
+                        .collect();
+                    DeltaFileSource::Eager(Arc::new(pruned_files))
+                }
             } else {
+                let files = if let Some(predicate) = partition_predicate.clone() {
+                    let values = partition_filter_mask(
+                        session,
+                        snapshot,
+                        &logical_schema,
+                        &files,
+                        predicate,
+                    )?;
+                    Arc::new(
+                        files
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| values.is_valid(*index) && values.value(*index))
+                            .map(|(_, add)| add.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    files
+                };
+                let files = if let Some(predicate) = stats_filter_expr.as_ref() {
+                    let pruning_mask = prune_adds_by_expr(
+                        session,
+                        files.as_ref(),
+                        Arc::clone(&full_logical_schema),
+                        predicate.clone(),
+                        kmode,
+                    )?;
+                    let pruned_files = match Arc::try_unwrap(files) {
+                        Ok(files) => files
+                            .into_iter()
+                            .zip(pruning_mask)
+                            .filter_map(|(add, keep)| keep.then_some(add))
+                            .collect(),
+                        Err(files) => files
+                            .iter()
+                            .zip(pruning_mask)
+                            .filter(|(_, keep)| *keep)
+                            .map(|(add, _)| add.clone())
+                            .collect(),
+                    };
+                    Arc::new(pruned_files)
+                } else {
+                    files
+                };
+                let files = if let Some(limit) = limit
+                    && exact_filters
+                {
+                    Arc::new(select_files_for_limit(&files, limit))
+                } else {
+                    files
+                };
                 DeltaFileSource::Eager(files)
             }
         }
         DeltaFileSource::Replay => DeltaFileSource::Replay,
-    };
-    let file_source = match (file_source, limit) {
-        (DeltaFileSource::Eager(files), Some(limit)) if exact_filters => {
-            DeltaFileSource::Eager(Arc::new(select_files_for_limit(&files, limit)))
-        }
-        (source, _) => source,
     };
 
     // Build physical file schema (non-partition columns)
@@ -300,6 +390,7 @@ pub(crate) async fn plan_delta_scan(
         .is_some_and(|name| logical_schema.field_with_name(name).is_ok());
     let has_row_filter = pushdown_filter.is_some();
     if let DeltaFileSource::Eager(files) = &file_source
+        && !requested_replay
         && !row_index_projected
         && config.row_tracking_columns.is_none()
         // The adds reader materializes block descriptors after file splitting.
@@ -368,7 +459,8 @@ pub(crate) async fn plan_delta_scan(
                 .as_ref()
                 .is_some_and(|expr| predicate_requires_stats(expr, &table_partition_cols));
             let has_pruning_expr = pruning_expr.is_some();
-            if let Some(crc) = snapshot.load_validated_checksum(log_store.as_ref()).await {
+            let crc = snapshot.load_validated_checksum(log_store.as_ref()).await;
+            if let Some(crc) = crc.as_deref() {
                 log::debug!(
                     "Delta replay estimates for version {}: files={}, allFiles={}, DVs={:?}, deleted rows={:?}, largest file size bin (bytes, count)={:?}, deletion counts by bin={:?}",
                     snapshot.version(),
@@ -387,8 +479,23 @@ pub(crate) async fn plan_delta_scan(
                         .map(|hist| &hist.deleted_record_counts),
                 );
             }
-            let output_statistics = snapshot
-                .datafusion_table_statistics()
+            let base_statistics = if let Some(summary) =
+                crate::snapshot::cache::load_checkpoint_partition_summary(
+                    &session, log_store, snapshot,
+                )
+                .await
+            {
+                snapshot
+                    .datafusion_table_statistics_from_checkpoint_summary(
+                        session,
+                        &summary,
+                        partition_predicate.as_ref(),
+                    )
+                    .or_else(|| snapshot.datafusion_table_statistics())
+            } else {
+                snapshot.datafusion_table_statistics()
+            };
+            let output_statistics = base_statistics
                 .map(|statistics| {
                     map_statistics_to_schema(&statistics, &stats_source_schema, &logical_schema)
                 })
@@ -521,8 +628,25 @@ async fn build_replayed_adds_input(
             true,
         ),
     );
+    let logical_schema = config
+        .schema
+        .clone()
+        .unwrap_or_else(|| Arc::new(snapshot.schema().clone()));
+    let stats_parsed_schema = if include_stats_json
+        && config.metadata_aggregate.is_none()
+        && let Some(expr) = pruning_expr.as_ref()
+    {
+        Some(build_metadata_stats_schema(snapshot, expr)?)
+    } else {
+        None
+    };
+    let checkpoint_pruning = pruning_expr.as_ref().map(|expr| {
+        CheckpointPruningSpec::from_snapshot(snapshot, Arc::clone(&logical_schema), expr.clone())
+    });
     let options = LogReplayOptions {
         include_stats_json,
+        stats_parsed_schema,
+        checkpoint_pruning,
         ..Default::default()
     };
     let meta_scan = crate::physical_plan::planner::utils::build_log_replay_pipeline_with_options(

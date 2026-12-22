@@ -159,6 +159,7 @@ impl ServerSessionFactory {
                     .with_single_writer_task(!cluster),
             ))
             .with_extension(Arc::new(self.create_system_table_service(info)?))
+            .with_extension(Arc::new(self.config.execution.delta_auto_replay))
             .with_extension(Arc::new(DeltaTableCache::default()));
         self.apply_execution_config(&mut config)?;
         super::apply_parquet_config(

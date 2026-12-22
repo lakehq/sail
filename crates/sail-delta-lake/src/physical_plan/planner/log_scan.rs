@@ -35,6 +35,7 @@ use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema::{clear_metadata, mark_partially_present_fields_nullable};
 
 use super::context::PlannerContext;
+use super::metadata_predicate::{CheckpointPruningSpec, build_checkpoint_parquet_predicate};
 use crate::checkpoint::legacy_int96_stats_paths;
 use crate::datasource::create_object_store_url;
 use crate::physical_plan::COL_LOG_VERSION;
@@ -121,6 +122,9 @@ pub struct LogScanOptions {
     pub projection: Option<Vec<String>>,
     /// Optional pushdown predicate for checkpoint parquet scans.
     pub parquet_predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// Optional logical pruning specification that is compiled into a checkpoint Parquet
+    /// pushdown predicate once the checkpoint schema is inferred.
+    pub checkpoint_pruning: Option<CheckpointPruningSpec>,
     /// Whether the caller needs stats JSON and therefore may require `add.stats_parsed` fallback
     /// inspection on Parquet checkpoint and sidecar footers.
     pub inspect_stats_parsed: bool,
@@ -291,7 +295,7 @@ async fn infer_parquet_checkpoint_schema(
                 let (needs_fallback, legacy_paths) = if inspect_stats_parsed {
                     let needs_fallback =
                         parquet_file_needs_stats_parsed_fallback(metadata.as_ref());
-                    let legacy_paths = if needs_fallback {
+                    let legacy_paths = if schema_has_add_stats_parsed(metadata.as_ref()) {
                         legacy_int96_stats_paths(metadata.as_ref())
                     } else {
                         Vec::new()
@@ -641,10 +645,9 @@ pub(super) async fn build_delta_log_datasource_scans_with_options(
         .execution
         .parquet
         .metadata_size_hint;
-    let page_index_policy = options
-        .parquet_predicate
-        .is_none()
-        .then_some(PageIndexPolicy::Skip);
+    let page_index_policy = (options.parquet_predicate.is_none()
+        && options.checkpoint_pruning.is_none())
+    .then_some(PageIndexPolicy::Skip);
     let (
         parquet_schema,
         ParquetCheckpointStatsInfo {
@@ -720,6 +723,20 @@ pub(super) async fn build_delta_log_datasource_scans_with_options(
         ))])
         .build();
 
+    let parquet_predicate = match options.parquet_predicate {
+        Some(predicate) => Some(predicate),
+        None => match options.checkpoint_pruning.as_ref() {
+            Some(spec) if !all_parquet_metas.is_empty() => build_checkpoint_parquet_predicate(
+                ctx.session(),
+                spec,
+                table_schema.table_schema().as_ref(),
+                &legacy_int96_stats_paths,
+                !commit_metas.is_empty(),
+            )?,
+            _ => None,
+        },
+    };
+
     let parquet_checkpoint_scan: Option<Arc<dyn ExecutionPlan>> = {
         // Keep the hint and INT96 coercion in the options so that they survive encoding for
         // workers. Spark writes checkpoint stats timestamps as INT96 by default; reading them as
@@ -727,6 +744,10 @@ pub(super) async fn build_delta_log_datasource_scans_with_options(
         let mut parquet_options = TableParquetOptions::default();
         parquet_options.global.metadata_size_hint = metadata_size_hint;
         parquet_options.global.coerce_int96 = Some(DFTimeUnit::Microsecond);
+        if parquet_predicate.is_some() {
+            parquet_options.global.pushdown_filters = true;
+            parquet_options.global.reorder_filters = true;
+        }
         let mut source =
             with_parquet_options(ParquetSource::new(table_schema.clone()), parquet_options)
                 .with_parquet_file_reader_factory(Arc::new(ScopedParquetFileReaderFactory::new(
@@ -735,7 +756,7 @@ pub(super) async fn build_delta_log_datasource_scans_with_options(
                     ctx.session(),
                     metadata_cache,
                 )));
-        if let Some(predicate) = &options.parquet_predicate {
+        if let Some(predicate) = &parquet_predicate {
             source = source.with_predicate(Arc::clone(predicate));
         }
         let source: Arc<dyn datafusion::datasource::physical_plan::FileSource> = Arc::new(source);

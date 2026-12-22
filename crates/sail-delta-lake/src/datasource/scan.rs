@@ -28,7 +28,9 @@ use object_store::path::Path;
 use parquet::arrow::RowNumber;
 use sail_cache::scope::{ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher};
 use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
-use sail_common_datafusion::scan::{load_parquet_scan_metadata, with_parquet_options};
+use sail_common_datafusion::scan::{
+    ParquetMetadataFetcher, load_parquet_scan_metadata, with_parquet_options,
+};
 use sail_common_datafusion::schema_evolution::{
     FIELD_ALIASES_METADATA_KEY, SchemaEvolutionPhysicalExprAdapterFactoryWithMatching,
     StructFieldMatching,
@@ -287,7 +289,19 @@ pub async fn build_file_scan_config(
     let mut per_file_stats: Vec<Arc<Statistics>> = Vec::new();
 
     let object_store_url = create_object_store_url(&log_store.config().location)?;
-    for action in files.iter() {
+    let cached_indices = snapshot.add_indices_for_slice(files);
+    let cached_stats_parsed = cached_indices
+        .as_ref()
+        .and_then(|_| snapshot.files_batch().ok())
+        .and_then(|batch| {
+            batch
+                .column_by_name(crate::spec::fields::FIELD_NAME_STATS_PARSED)
+                .and_then(|c| {
+                    c.as_any()
+                        .downcast_ref::<datafusion::arrow::array::StructArray>()
+                })
+        });
+    for (pos, action) in files.iter().enumerate() {
         let location = rewrite_data_file_location(&log_store.config().location, &action.path)?;
         let mut part = partitioned_file_from_action(
             action,
@@ -295,7 +309,12 @@ pub async fn build_file_scan_config(
             &partition_columns_mapped,
             &complete_schema,
         )?;
-        let action_stats = stats_for_add(action, &file_schema)?;
+        let action_stats = match (cached_stats_parsed, cached_indices.as_ref()) {
+            (Some(stats_parsed), Some(indices)) => {
+                stats_for_parsed_row(stats_parsed, indices[pos], &file_schema)
+            }
+            _ => stats_for_add(action, &file_schema)?,
+        };
         if let Some(stats) = action_stats {
             per_file_stats.push(Arc::clone(&stats));
             part.statistics = Some(stats);
@@ -479,8 +498,11 @@ pub async fn build_file_scan_config(
     let mut stats = match params.table_stats_mode {
         TableStatsMode::Snapshot => {
             let snapshot_schema = Arc::new(snapshot.schema().clone());
-            snapshot
-                .datafusion_table_statistics_for_adds(files)
+            let table_stats = match cached_indices.as_deref() {
+                Some(indices) => snapshot.datafusion_table_statistics_for_indices(indices),
+                None => snapshot.datafusion_table_statistics_for_adds(files),
+            };
+            table_stats
                 .map(|stats| {
                     map_statistics_to_schema_with_name_mapping(
                         &stats,
@@ -613,6 +635,55 @@ pub async fn build_file_scan_config(
             .into(),
     )
     .await?;
+
+    let single_file_meta = if files.len() == 1
+        && stats
+            .column_statistics
+            .iter()
+            .any(|col| matches!(col.distinct_count, Precision::Absent))
+    {
+        file_groups
+            .iter()
+            .flat_map(FileGroup::iter)
+            .next()
+            .map(|f| (f.object_meta.clone(), f.metadata_size_hint))
+    } else {
+        None
+    };
+    if let Some((object_meta, size_hint)) = single_file_meta
+        && let Ok(parquet_meta) = metadata_fetcher
+            .fetch_metadata(&store, &object_meta, size_hint.or(metadata_size_hint), None)
+            .await
+        && parquet_meta.num_row_groups() == 1
+    {
+        let rg = parquet_meta.row_group(0);
+        let schema_descr = parquet_meta.file_metadata().schema_descr();
+        let file_fields = file_schema.fields();
+        for (col_idx, col_chunk) in rg.columns().iter().enumerate() {
+            let Some(dc) = col_chunk
+                .statistics()
+                .and_then(|s| s.distinct_count_opt())
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                continue;
+            };
+            let col_descr = schema_descr.column(col_idx);
+            let parts = col_descr.path().parts();
+            if parts.len() != 1 {
+                continue;
+            }
+            if let Some(field_idx) = file_fields.iter().position(|f| f.name() == &parts[0])
+                && let Some(col_stats) = stats.column_statistics.get_mut(field_idx)
+                && matches!(col_stats.distinct_count, Precision::Absent)
+            {
+                let clamped = match stats.num_rows.get_value() {
+                    Some(&rows) => dc.min(rows),
+                    None => dc,
+                };
+                col_stats.distinct_count = Precision::Inexact(clamped);
+            }
+        }
+    }
 
     let file_scan_config = FileScanConfigBuilder::new(object_store_url, file_source)
         .with_file_groups(file_groups)
@@ -855,6 +926,143 @@ fn arrow_type_has_inexact_delta_bounds(data_type: &ArrowDataType) -> bool {
         }
         dt => dt.is_nested(),
     }
+}
+
+fn stats_for_parsed_row(
+    stats_parsed: &datafusion::arrow::array::StructArray,
+    row: usize,
+    file_schema: &SchemaRef,
+) -> Option<Arc<Statistics>> {
+    use datafusion::arrow::array::{Array, BooleanArray, Int64Array, StructArray};
+
+    use crate::spec::fields::{
+        STATS_FIELD_MAX_VALUES, STATS_FIELD_MIN_VALUES, STATS_FIELD_NULL_COUNT,
+        STATS_FIELD_NUM_RECORDS, STATS_FIELD_TIGHT_BOUNDS,
+    };
+
+    if row >= stats_parsed.len() || stats_parsed.is_null(row) {
+        return None;
+    }
+    let num_records_arr = stats_parsed
+        .column_by_name(STATS_FIELD_NUM_RECORDS)
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())?;
+    if row >= num_records_arr.len() || num_records_arr.is_null(row) {
+        return None;
+    }
+    let num_records_i64 = num_records_arr.value(row);
+    let tight_bounds = stats_parsed
+        .column_by_name(STATS_FIELD_TIGHT_BOUNDS)
+        .and_then(|c| c.as_any().downcast_ref::<BooleanArray>())
+        .filter(|arr| row < arr.len() && !arr.is_null(row))
+        .is_none_or(|arr| arr.value(row));
+
+    let min_values = stats_parsed
+        .column_by_name(STATS_FIELD_MIN_VALUES)
+        .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+    let max_values = stats_parsed
+        .column_by_name(STATS_FIELD_MAX_VALUES)
+        .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+    let null_counts = stats_parsed
+        .column_by_name(STATS_FIELD_NULL_COUNT)
+        .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+
+    let mut column_statistics = Vec::with_capacity(file_schema.fields().len());
+    for field in file_schema.fields() {
+        let field_name = field.name();
+        let exact_bounds = tight_bounds && !arrow_type_has_inexact_delta_bounds(field.data_type());
+        let bound = |value| {
+            if exact_bounds {
+                Precision::Exact(value)
+            } else {
+                Precision::Inexact(value)
+            }
+        };
+        let extract_bound = |struct_opt: Option<&StructArray>| -> Precision<ScalarValue> {
+            let Some(struct_arr) = struct_opt else {
+                return Precision::Absent;
+            };
+            if struct_arr.is_null(row) {
+                return Precision::Absent;
+            }
+            let Some(col) = struct_arr.column_by_name(field_name) else {
+                return Precision::Absent;
+            };
+            if col.is_null(row) {
+                return Precision::Absent;
+            }
+            let Ok(mut val) = ScalarValue::try_from_array(col.as_ref(), row) else {
+                return Precision::Absent;
+            };
+            if val.is_null() {
+                return Precision::Absent;
+            }
+            if val.data_type() != *field.data_type() {
+                match val.cast_to(field.data_type()) {
+                    Ok(casted) if !casted.is_null() => val = casted,
+                    _ => return Precision::Absent,
+                }
+            }
+            bound(canonicalize_float_nan_scalar(val))
+        };
+
+        let mut min_value = extract_bound(min_values);
+        let mut max_value = extract_bound(max_values);
+        let null_count = null_counts
+            .filter(|s| !s.is_null(row))
+            .and_then(|s| s.column_by_name(field_name))
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .filter(|arr| row < arr.len() && !arr.is_null(row))
+            .map(|arr| arr.value(row))
+            .and_then(|value| {
+                if value < 0 {
+                    return None;
+                }
+                if tight_bounds {
+                    Some(Precision::Exact(value as usize))
+                } else if value == 0 || value == num_records_i64 {
+                    Some(Precision::Inexact(value as usize))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(Precision::Absent);
+
+        if field.data_type().is_floating() {
+            let non_null_count = match &null_count {
+                Precision::Exact(null_count) if num_records_i64 >= 0 => {
+                    (num_records_i64 as usize).checked_sub(*null_count)
+                }
+                _ => None,
+            };
+            (min_value, max_value) =
+                float_file_statistics_bounds(min_value, max_value, non_null_count);
+        }
+        if arrow_type_contains_timestamp(field.data_type()) {
+            min_value = min_value.to_inexact();
+            max_value = max_value.map(widen_timestamp_max_scalar).to_inexact();
+        }
+
+        column_statistics.push(ColumnStatistics {
+            null_count,
+            max_value,
+            min_value,
+            sum_value: Precision::Absent,
+            distinct_count: Precision::Absent,
+            byte_size: Precision::Absent,
+        });
+    }
+
+    let num_rows = if num_records_i64 >= 0 {
+        Precision::Exact(num_records_i64 as usize)
+    } else {
+        Precision::Absent
+    };
+
+    Some(Arc::new(Statistics {
+        num_rows,
+        total_byte_size: Precision::Absent,
+        column_statistics,
+    }))
 }
 
 fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Statistics>>> {

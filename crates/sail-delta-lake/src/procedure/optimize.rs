@@ -226,8 +226,20 @@ pub(crate) async fn plan(
         "spark.databricks.delta.optimize.maxFileSize",
         1 << 30,
     )?;
-    let candidates = select_files(&snapshot, filter.as_ref())?;
-    let considered = candidates.len();
+    // Header-matched checksums can be stale. Check the active files before skipping
+    // ordinary compaction. PURGE must also inspect footers for dropped columns.
+    let (candidates, considered) = if !purge
+        && !is_clustered
+        && resolved_zorder.is_empty()
+        && filter.is_none()
+        && can_skip_compaction(snapshot.adds(), min_size)
+    {
+        (vec![], snapshot.adds().len())
+    } else {
+        let candidates = select_files(&snapshot, filter.as_ref())?;
+        let considered = candidates.len();
+        (candidates, considered)
+    };
     let candidates = if let Some(drop) = &drop {
         let candidates = drop
             .rewrite_candidates(session, &snapshot, &log_store, candidates)
@@ -892,6 +904,17 @@ fn extract_clustering_string_boundaries(
         }
     }
     per_col
+}
+
+fn can_skip_compaction(files: &[Add], min_size: i64) -> bool {
+    let mut has_small_file = false;
+    for file in files {
+        if file.deletion_vector.is_some() || (file.size < min_size && has_small_file) {
+            return false;
+        }
+        has_small_file |= file.size < min_size;
+    }
+    true
 }
 
 fn retain_bin(bins: &mut Vec<Vec<Add>>, bin: Vec<Add>, purge: bool) {

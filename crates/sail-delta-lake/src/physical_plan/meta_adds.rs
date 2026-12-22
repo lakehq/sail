@@ -42,6 +42,10 @@ const RESERVED_META_COLUMNS: [&str; 13] = [
     COL_DELETION_VECTOR,
 ];
 
+pub(crate) fn is_reserved_replay_column(name: &str) -> bool {
+    RESERVED_META_COLUMNS.contains(&name) || super::log_replay_exec::is_internal_replay_column(name)
+}
+
 /// Infer partition column names from a metadata batch schema by excluding known reserved columns.
 pub fn infer_partition_columns_from_schema(schema: &SchemaRef) -> Vec<String> {
     let reserved: HashSet<&str> = RESERVED_META_COLUMNS.into_iter().collect();

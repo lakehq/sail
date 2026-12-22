@@ -364,13 +364,17 @@ pub fn stats_schema(
     table_properties: &TableProperties,
     column_mapping_mode: ColumnMappingMode,
     required_physical_columns: &[ColumnName],
+    include_variant_json: bool,
 ) -> DeltaResult<Schema> {
-    build_stats_schema_from_base(base_stats_schema(
-        schema,
-        table_properties,
-        column_mapping_mode,
-        required_physical_columns,
-    ))
+    build_stats_schema_from_base(
+        base_stats_schema(
+            schema,
+            table_properties,
+            column_mapping_mode,
+            required_physical_columns,
+        ),
+        include_variant_json && table_properties.enable_variant_shredding(),
+    )
 }
 // SPDX-SnippetEnd
 
@@ -396,7 +400,7 @@ pub fn all_columns_stats_schema(
     let base = (!fields.is_empty())
         .then(|| StructType::try_new(fields).ok())
         .flatten();
-    build_stats_schema_from_base(base)
+    build_stats_schema_from_base(base, true)
 }
 
 /// Computes the physical columns selected for Delta file statistics collection from a
@@ -451,7 +455,10 @@ fn collect_selected_stats_columns(
     }
 }
 
-fn build_stats_schema_from_base(base_schema: Option<StructType>) -> DeltaResult<Schema> {
+fn build_stats_schema_from_base(
+    base_schema: Option<StructType>,
+    include_variant: bool,
+) -> DeltaResult<Schema> {
     let mut fields = Vec::with_capacity(5);
     fields.push(StructField::nullable(
         STATS_FIELD_NUM_RECORDS,
@@ -469,7 +476,7 @@ fn build_stats_schema_from_base(base_schema: Option<StructType>) -> DeltaResult<
                 null_count_schema,
             ));
         }
-        if let Some(min_max_schema) = min_max_stats_schema(&base_schema) {
+        if let Some(min_max_schema) = min_max_stats_schema(&base_schema, include_variant) {
             fields.push(StructField::nullable(
                 STATS_FIELD_MIN_VALUES,
                 min_max_schema.clone(),
@@ -738,15 +745,16 @@ fn base_stats_schema(
     }
 }
 
-fn min_max_stats_schema(schema: &StructType) -> Option<StructType> {
+fn min_max_stats_schema(schema: &StructType, include_variant: bool) -> Option<StructType> {
     let fields: Vec<StructField> = schema
         .fields()
         .filter_map(|field| {
             let data_type = match &field.data_type {
                 DataType::Struct(inner) => {
-                    let inner_schema = min_max_stats_schema(inner)?;
+                    let inner_schema = min_max_stats_schema(inner, include_variant)?;
                     DataType::from(inner_schema)
                 }
+                DataType::Variant(_) if include_variant => DataType::STRING,
                 other if is_skipping_eligible_datatype(other, false) => other.clone(),
                 _ => return None,
             };

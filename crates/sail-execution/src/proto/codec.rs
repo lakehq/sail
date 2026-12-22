@@ -150,8 +150,8 @@ use sail_delta_lake::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
     DeltaCommitContext, DeltaCommitExec, DeltaDecodePath, DeltaDiscoveryExec, DeltaLogReplayExec,
     DeltaLogReplayMode, DeltaMetadataStatsExec, DeltaPathKey, DeltaRemoveActionsExec,
-    DeltaScanByAddsExec, DeltaSnapshotContext, DeltaStagedCreate, DeltaWriteContext,
-    DeltaWriterExec,
+    DeltaScanByAddsExec, DeltaSnapshotContext, DeltaStagedCreate, DeltaVariantStatBound,
+    DeltaWriteContext, DeltaWriterExec,
 };
 use sail_delta_lake::schema::PhysicalPartitionColumn;
 use sail_delta_lake::spec::{
@@ -5250,6 +5250,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "url_encode" => Ok(Arc::new(ScalarUDF::from(UrlEncode::new()))),
             "delta_decode_path" => Ok(Arc::new(ScalarUDF::from(DeltaDecodePath::default()))),
             "delta_path_key" => Ok(Arc::new(ScalarUDF::from(DeltaPathKey::default()))),
+            "delta_variant_stat_bound" => {
+                Ok(Arc::new(ScalarUDF::from(DeltaVariantStatBound::default())))
+            }
             _ => plan_err!("could not find scalar function: {name}"),
         }
     }
@@ -5264,6 +5267,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<MapExplodeEntry>()
             || node_inner.is::<DeltaDecodePath>()
             || node_inner.is::<DeltaPathKey>()
+            || node_inner.is::<DeltaVariantStatBound>()
             || node_inner.is::<MapExtract>()
             || node_inner.is::<ArrayItemWithPosition>()
             || node_inner.is::<ArrayStructField>()
@@ -10990,6 +10994,14 @@ mod tests {
             ScalarValue::try_from_array(result.as_ref(), 0)?,
             ScalarValue::Utf8(Some("café/%C3%A9/%252f".to_string())),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_delta_variant_stat_bound_udf() -> Result<()> {
+        let decoded = round_trip_udf(ScalarUDF::from(DeltaVariantStatBound::default()))?;
+        downcast_udf::<DeltaVariantStatBound>(&decoded, "DeltaVariantStatBound")?;
+        assert_eq!(decoded.name(), "delta_variant_stat_bound");
         Ok(())
     }
 

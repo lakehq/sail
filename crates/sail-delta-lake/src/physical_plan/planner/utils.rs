@@ -29,6 +29,7 @@ use super::log_scan::{
     DeltaLogDatasourceScans, LogScanOptions, build_delta_log_datasource_scans_with_options,
 };
 use super::log_segment::{LogSegmentFiles, LogSegmentResolveOptions, resolve_log_segment_files};
+use super::metadata_predicate::CheckpointPruningSpec;
 use crate::datasource::{
     COMMIT_TIMESTAMP_COLUMN, COMMIT_VERSION_COLUMN, PATH_COLUMN, simplify_expr,
 };
@@ -61,6 +62,12 @@ pub struct LogReplayOptions {
     pub log_filter: Option<LogReplayFilter>,
     /// Optional predicate pushed down to checkpoint parquet scan.
     pub parquet_predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// Optional target `stats_parsed` schema for direct checkpoint `add.stats_parsed`
+    /// sub-column projection and passthrough (avoiding Struct -> JSON -> Struct roundtrips).
+    pub stats_parsed_schema: Option<SchemaRef>,
+    /// Optional logical pruning specification compiled into a checkpoint Parquet pushdown
+    /// predicate once the checkpoint schema is inferred.
+    pub checkpoint_pruning: Option<CheckpointPruningSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +85,46 @@ fn struct_field_expr(struct_expr: Expr, field_name: &str) -> Expr {
         datafusion::functions::core::get_field(),
         vec![struct_expr, utf8_literal(field_name)],
     ))
+}
+
+/// Build a `named_struct(...)` expression that extracts only the fields required by
+/// `target_fields` from a wider checkpoint `add.stats_parsed` struct.
+fn build_pruned_stats_parsed_expr(
+    source_expr: Expr,
+    source_fields: &Fields,
+    target_fields: &Fields,
+) -> Option<Expr> {
+    let mut args = Vec::with_capacity(target_fields.len() * 2);
+    for target_field in target_fields {
+        let Some((_, source_field)) = source_fields.find(target_field.name()) else {
+            continue;
+        };
+        let child_expr = struct_field_expr(source_expr.clone(), target_field.name());
+        let projected_child = match (source_field.data_type(), target_field.data_type()) {
+            (DataType::Struct(src_children), DataType::Struct(tgt_children)) => {
+                let Some(nested) =
+                    build_pruned_stats_parsed_expr(child_expr.clone(), src_children, tgt_children)
+                else {
+                    continue;
+                };
+                Expr::Case(Case::new(
+                    None,
+                    vec![(Box::new(child_expr.is_not_null()), Box::new(nested))],
+                    None,
+                ))
+            }
+            // Parquet Variant bounds are structs. The JSON pruning schema expects
+            // Z85 strings, so treat the binary bounds as unknown.
+            (DataType::Struct(_), DataType::Utf8) => continue,
+            _ => child_expr,
+        };
+        args.push(utf8_literal(target_field.name()));
+        args.push(projected_child);
+    }
+    if args.is_empty() {
+        return None;
+    }
+    Some(datafusion::functions::core::expr_fn::named_struct(args))
 }
 
 fn concat_utf8(args: Vec<Expr>) -> Expr {
@@ -231,6 +278,8 @@ impl Default for LogReplayOptions {
             commit_version_range: None,
             log_filter: None,
             parquet_predicate: None,
+            stats_parsed_schema: None,
+            checkpoint_pruning: None,
         }
     }
 }
@@ -501,7 +550,8 @@ async fn build_log_replay_pipeline_with_files(
     let log_scan_options = LogScanOptions {
         projection: Some(vec!["add".to_string(), "remove".to_string()]),
         parquet_predicate: options.parquet_predicate,
-        inspect_stats_parsed: options.include_stats_json,
+        checkpoint_pruning: options.checkpoint_pruning,
+        inspect_stats_parsed: options.include_stats_json || options.stats_parsed_schema.is_some(),
     };
     let DeltaLogDatasourceScans {
         checkpoint_scan: checkpoint_scan_opt,
@@ -693,8 +743,39 @@ async fn build_log_replay_pipeline_with_files(
         vec![mod_time_expr_i64, lit_i64(0)],
     )))?;
 
+    let direct_stats_parsed_expr = if let Some(target_stats_schema) = &options.stats_parsed_schema
+        && let Some((_, stats_parsed_field)) = add_struct_fields.find(FIELD_NAME_STATS_PARSED)
+        && let DataType::Struct(source_stats_fields) = stats_parsed_field.data_type()
+    {
+        let raw_stats_parsed = get_add_field(FIELD_NAME_STATS_PARSED);
+        build_pruned_stats_parsed_expr(
+            raw_stats_parsed.clone(),
+            source_stats_fields,
+            target_stats_schema.fields(),
+        )
+        .map(|pruned| {
+            simplify(guard_with(
+                add_is_not_null.clone().and(raw_stats_parsed.is_not_null()),
+                pruned,
+            ))
+        })
+        .transpose()?
+    } else {
+        None
+    };
+
     let stats_expr = if options.include_stats_json {
         let raw_stats = match stats_field {
+            Some(field) if direct_stats_parsed_expr.is_some() => {
+                // Only carry JSON stats for rows where checkpoint `stats_parsed` is null
+                // (e.g. incremental JSON commit tail rows).
+                guard_with(
+                    add_is_not_null
+                        .clone()
+                        .and(get_add_field(FIELD_NAME_STATS_PARSED).is_null()),
+                    get_add_field(field),
+                )
+            }
             Some(field) => guard_add(get_add_field(field)),
             None => lit_utf8_null(),
         };
@@ -705,11 +786,11 @@ async fn build_log_replay_pipeline_with_files(
     } else {
         None
     };
-    let (stats_parsed_expr, relative_legacy_int96_paths) = if options.include_stats_json
-        && needs_stats_parsed_fallback
+    let relative_legacy_int96_paths: Vec<Vec<String>> = if (direct_stats_parsed_expr.is_some()
+        || (options.include_stats_json && needs_stats_parsed_fallback))
         && has_add_field(FIELD_NAME_STATS_PARSED)
     {
-        let relative_paths: Vec<Vec<String>> = legacy_int96_stats_paths
+        legacy_int96_stats_paths
             .into_iter()
             .filter_map(|path| match path.as_slice() {
                 [add, stats, rest @ ..]
@@ -719,13 +800,18 @@ async fn build_log_replay_pipeline_with_files(
                 }
                 _ => None,
             })
-            .collect();
-        (
-            Some(simplify(guard_add(get_add_field(FIELD_NAME_STATS_PARSED)))?),
-            relative_paths,
-        )
+            .collect()
     } else {
-        (None, Vec::new())
+        Vec::new()
+    };
+    let stats_parsed_fallback_expr = if direct_stats_parsed_expr.is_none()
+        && options.include_stats_json
+        && needs_stats_parsed_fallback
+        && has_add_field(FIELD_NAME_STATS_PARSED)
+    {
+        Some(simplify(guard_add(get_add_field(FIELD_NAME_STATS_PARSED)))?)
+    } else {
+        None
     };
 
     let part_values = guard_add(get_add_field(part_values_field));
@@ -767,6 +853,12 @@ async fn build_log_replay_pipeline_with_files(
     }
     if let Some(stats_expr) = stats_expr {
         final_proj.push((stats_expr, "stats_json".to_string()));
+    }
+    if let Some(direct_stats_parsed_expr) = direct_stats_parsed_expr {
+        final_proj.push((
+            direct_stats_parsed_expr,
+            FIELD_NAME_STATS_PARSED.to_string(),
+        ));
     }
 
     if options.include_extended_add_metadata
@@ -825,7 +917,7 @@ async fn build_log_replay_pipeline_with_files(
     }
 
     // Replay key and internal columns (consumed by replay; stripped from replay output schema).
-    if let Some(stats_parsed_expr) = stats_parsed_expr {
+    if let Some(stats_parsed_expr) = stats_parsed_fallback_expr {
         final_proj.push((stats_parsed_expr, COL_LOG_STATS_PARSED.to_string()));
     }
     final_proj.push((Arc::clone(&replay_path), COL_REPLAY_PATH.to_string()));

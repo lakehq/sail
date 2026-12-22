@@ -762,11 +762,10 @@ impl GraphBuilder {
                 // thus TDom) remains pre-filter.
                 let peeled = self.peel_filter_chain_and_estimate_selectivity(plan.clone())?;
                 let pre_stats = overall_statistics(peeled.pre_filter_plan.as_ref())?;
-                let base = match pre_stats.num_rows {
-                    Precision::Exact(count) => count as f64,
-                    Precision::Inexact(count) => count as f64,
-                    Precision::Absent => 1000.0,
-                };
+                let base = estimate_cardinality_from_stats(
+                    &pre_stats,
+                    peeled.pre_filter_plan.schema().as_ref(),
+                );
 
                 let mut adjusted = pre_stats.to_inexact();
                 adjusted.num_rows = adjusted
@@ -846,19 +845,13 @@ impl GraphBuilder {
                             .collect();
                     }
                 }
-                let initial_cardinality = match stats.num_rows {
-                    Precision::Exact(count) => count as f64,
-                    Precision::Inexact(count) => count as f64,
-                    Precision::Absent => 1000.0, // Default estimation
-                };
+                let initial_cardinality =
+                    estimate_cardinality_from_stats(&stats, plan.schema().as_ref());
                 (stats, initial_cardinality, initial_cardinality)
             } else {
                 let stats = overall_statistics(plan.as_ref())?;
-                let initial_cardinality = match stats.num_rows {
-                    Precision::Exact(count) => count as f64,
-                    Precision::Inexact(count) => count as f64,
-                    Precision::Absent => 1000.0, // Default estimation
-                };
+                let initial_cardinality =
+                    estimate_cardinality_from_stats(&stats, plan.schema().as_ref());
                 (stats, initial_cardinality, initial_cardinality)
             };
 
@@ -1875,6 +1868,84 @@ fn overall_statistics(plan: &dyn ExecutionPlan) -> Result<datafusion::common::St
     let stats = StatisticsContext::new_with_registry(crate::sail_statistics_registry())
         .compute(plan, &StatisticsArgs::new())?;
     Ok(Arc::unwrap_or_clone(stats))
+}
+
+fn estimate_datatype_row_bytes(data_type: &datafusion::arrow::datatypes::DataType) -> usize {
+    use datafusion::arrow::datatypes::DataType;
+    match data_type {
+        DataType::Null => 0,
+        DataType::Boolean | DataType::Int8 | DataType::UInt8 => 1,
+        DataType::Int16 | DataType::UInt16 | DataType::Float16 => 2,
+        DataType::Int32
+        | DataType::UInt32
+        | DataType::Float32
+        | DataType::Date32
+        | DataType::Time32(_)
+        | DataType::Decimal32(_, _) => 4,
+        DataType::Int64
+        | DataType::UInt64
+        | DataType::Float64
+        | DataType::Date64
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Duration(_)
+        | DataType::Interval(_)
+        | DataType::Decimal64(_, _) => 8,
+        DataType::Decimal128(_, _) => 16,
+        DataType::Decimal256(_, _) => 32,
+        DataType::FixedSizeBinary(width) => usize::try_from(*width).unwrap_or(8).max(1),
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => 20,
+        DataType::Dictionary(_, value_type) => estimate_datatype_row_bytes(value_type),
+        DataType::RunEndEncoded(_, values) => estimate_datatype_row_bytes(values.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|f| estimate_datatype_row_bytes(f.data_type()))
+            .fold(0usize, usize::saturating_add)
+            .max(8),
+        DataType::List(elem)
+        | DataType::LargeList(elem)
+        | DataType::ListView(elem)
+        | DataType::LargeListView(elem) => estimate_datatype_row_bytes(elem.data_type())
+            .saturating_mul(2)
+            .max(16),
+        DataType::FixedSizeList(elem, len) => {
+            let count = usize::try_from(*len).unwrap_or(1).max(1);
+            estimate_datatype_row_bytes(elem.data_type())
+                .saturating_mul(count)
+                .max(8)
+        }
+        DataType::Map(entries, _) => estimate_datatype_row_bytes(entries.data_type())
+            .saturating_mul(2)
+            .max(16),
+        DataType::Union(_, _) => 16,
+    }
+}
+
+fn estimate_cardinality_from_stats(
+    stats: &datafusion::common::Statistics,
+    schema: &datafusion::arrow::datatypes::Schema,
+) -> f64 {
+    match stats.num_rows {
+        Precision::Exact(count) | Precision::Inexact(count) => count as f64,
+        Precision::Absent => match stats.total_byte_size {
+            Precision::Exact(0) | Precision::Inexact(0) => 0.0,
+            Precision::Exact(bytes) | Precision::Inexact(bytes) => {
+                let row_bytes = schema
+                    .fields()
+                    .iter()
+                    .map(|f| estimate_datatype_row_bytes(f.data_type()))
+                    .fold(0usize, usize::saturating_add)
+                    .max(1);
+                (bytes as f64 / row_bytes as f64).max(1.0)
+            }
+            Precision::Absent => 1000.0,
+        },
+    }
 }
 
 impl Default for GraphBuilder {
@@ -3708,5 +3779,23 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn test_cardinality_fallback_uses_total_byte_size_when_num_rows_absent() {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("amount", DataType::Float64, false),
+        ]);
+        let mut stats = datafusion::common::Statistics::new_unknown(&schema);
+        stats.total_byte_size = Precision::Inexact(160_000_000);
+        let card = estimate_cardinality_from_stats(&stats, &schema);
+        assert!(
+            card > 1_000_000.0,
+            "expected large byte-derived cardinality instead of 1000.0 default, got {card}"
+        );
+
+        let unknown = datafusion::common::Statistics::new_unknown(&schema);
+        assert_eq!(estimate_cardinality_from_stats(&unknown, &schema), 1000.0);
     }
 }

@@ -63,6 +63,7 @@ pub(crate) fn stats_arrow_schema(
     table_properties: &TableProperties,
     column_mapping_mode: ColumnMappingMode,
     required_physical_columns: &[ColumnName],
+    include_variant_json: bool,
 ) -> DeltaResult<ArrowSchemaRef> {
     let non_partition_fields: Vec<StructField> = table_schema
         .fields()
@@ -75,6 +76,7 @@ pub(crate) fn stats_arrow_schema(
         table_properties,
         column_mapping_mode,
         required_physical_columns,
+        include_variant_json,
     )?;
     Ok(Arc::new(ArrowSchema::try_from(&stats_struct)?))
 }
@@ -122,6 +124,7 @@ fn parse_scan_row_columns(raw: RecordBatch, snapshot: &DeltaSnapshot) -> DeltaRe
             snapshot.table_properties(),
             mode,
             &clustering_columns,
+            true,
         )?;
         let stats_batch = raw.project(&[stats_idx])?;
         let stats_json = stats_batch

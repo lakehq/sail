@@ -555,8 +555,16 @@ pub struct ExecutionConfig {
     pub use_row_number_estimates_to_optimize_partitioning: bool,
     pub file_listing_cache: FileListingCacheConfig,
     pub delta_snapshot_cache: DeltaSnapshotCacheConfig,
+    pub delta_auto_replay: DeltaAutoReplayConfig,
     pub iceberg_metadata_cache: IcebergMetadataCacheConfig,
     pub checkpoint: CheckpointConfig,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeltaAutoReplayConfig {
+    pub num_files_threshold: i64,
+    pub table_size_bytes_threshold: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -18,28 +18,47 @@
 //!   or compaction file fingerprint is unchanged, and rechecks the vended route policy after
 //!   listing.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use datafusion::arrow::array::{Array, Int64Array, MapArray, StringArray, StructArray};
+use datafusion::arrow::datatypes::DataType as ArrowDataType;
+use datafusion::common::ScalarValue;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use futures::TryStreamExt;
 use log::debug;
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
-use object_store::{ObjectMeta, ObjectStore};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use sail_cache::scope::{
     RouteCachePolicy, SessionExtensionCacheScope, can_cache_after_policy_check,
     try_scoped_table_path_with_policy, vended_table_cache_scope_with_version,
 };
 use sail_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
+use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use url::Url;
 
+use crate::conversion::parse_optional_partition_value;
+use crate::datasource::pruning::canonicalize_float_scalar;
+use crate::delta_log::segment_files::list_log_segment_files;
 use crate::delta_log::{
-    LogStoreRef, complete_checkpoint_file_sets, list_delta_log_entries_from,
+    LogStoreRef, complete_checkpoint_file_sets, get_actions, list_delta_log_entries_from,
     parse_checkpoint_version_from_location, parse_commit_version_from_location,
     parse_compacted_json_versions_from_location, read_last_checkpoint_hint_from_store,
 };
 use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshot, DeltaSnapshotConfig};
-use crate::spec::DeltaResult;
+use crate::spec::fields::{
+    DV_FIELD_CARDINALITY, FIELD_NAME_DELETION_VECTOR, FIELD_NAME_PARTITION_VALUES,
+    FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_SIZE, FIELD_NAME_STATS, FIELD_NAME_STATS_PARSED,
+    STATS_FIELD_NUM_RECORDS,
+};
+use crate::spec::{
+    Action, DeltaResult, delta_log_file_path, is_json_checkpoint_filename, parse_commit_version,
+    parse_version_prefix,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DeltaSnapshotCacheKey {
@@ -102,9 +121,32 @@ struct CachedDeltaSnapshot {
     validator: SnapshotValidator,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CheckpointSummaryCacheKey {
+    scoped_path: String,
+    table_id: String,
+    checkpoint_version: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PartitionRowSummary {
+    /// Parsed partition values in `snapshot.physical_partition_columns()` order.
+    pub partition_values: Vec<ScalarValue>,
+    pub num_files: usize,
+    pub num_rows: usize,
+    pub total_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CheckpointPartitionSummary {
+    pub checkpoint_version: i64,
+    pub partitions: Vec<PartitionRowSummary>,
+}
+
 #[derive(Debug)]
 pub struct DeltaSnapshotCache {
     cache: Cache<DeltaSnapshotCacheKey, CachedDeltaSnapshot>,
+    checkpoint_summaries: Cache<CheckpointSummaryCacheKey, Arc<CheckpointPartitionSummary>>,
 }
 
 impl std::fmt::Debug for CachedDeltaSnapshot {
@@ -143,8 +185,15 @@ impl DeltaSnapshotCache {
             debug!("No maximum number of entries set for {}", Self::NAME);
         }
 
+        let mut summary_builder = Cache::builder().eviction_policy(EvictionPolicy::lru());
+        if let Some(ttl) = ttl.map(Duration::from_secs) {
+            summary_builder = summary_builder.time_to_live(ttl);
+        }
+        summary_builder = summary_builder.max_capacity(max_entries.unwrap_or(256).min(1024));
+
         Self {
             cache: builder.build(),
+            checkpoint_summaries: summary_builder.build(),
         }
     }
 }
@@ -598,6 +647,566 @@ where
     }
 
     Ok(snapshot)
+}
+
+const MAX_SUMMARY_PARTITIONS: usize = 65_536;
+const MAX_SUMMARY_TAIL_COMMITS: usize = 50;
+
+#[derive(Default, Clone, Copy)]
+struct PartitionAcc {
+    num_files: usize,
+    num_rows: usize,
+    total_bytes: usize,
+}
+
+/// Lazily loads and caches a narrow-projection partition row/byte summary from the latest
+/// Parquet checkpoint (plus V2 sidecars) at or below `snapshot.version()`, then overlays any
+/// bounded tail JSON commits.
+///
+/// Only reads `add.size`, `add.stats_parsed.numRecords`, `add.deletionVector.cardinality`, and
+/// `add.partitionValues_parsed` (falling back to `add.stats`/`add.partitionValues` only if
+/// parsed columns are absent from the checkpoint Parquet schema).
+pub(crate) async fn load_checkpoint_partition_summary<C>(
+    ctx: &C,
+    log_store: &LogStoreRef,
+    snapshot: &DeltaSnapshot,
+) -> Option<Arc<CheckpointPartitionSummary>>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    if snapshot.load_config().catalog_managed_commits.is_some() {
+        return None;
+    }
+    let metadata_size_hint = ctx
+        .session_config()
+        .options()
+        .execution
+        .parquet
+        .metadata_size_hint;
+    let segment = list_log_segment_files(log_store, snapshot.version(), metadata_size_hint)
+        .await
+        .ok()?;
+
+    let checkpoint_version = segment
+        .checkpoint_files
+        .iter()
+        .filter_map(|f| parse_version_prefix(f))
+        .max()?;
+    let parquet_files: Vec<String> = segment
+        .checkpoint_files
+        .iter()
+        .filter(|f| !is_json_checkpoint_filename(f))
+        .chain(segment.sidecar_files.iter())
+        .cloned()
+        .collect();
+    if parquet_files.is_empty() {
+        return None;
+    }
+
+    let mut tail_versions: Vec<i64> = segment
+        .commit_files
+        .iter()
+        .filter_map(|f| parse_commit_version(f))
+        .filter(|&v| v > checkpoint_version && v <= snapshot.version())
+        .collect();
+    tail_versions.sort_unstable();
+    tail_versions.dedup();
+    if tail_versions.len() > MAX_SUMMARY_TAIL_COMMITS
+        || i64::try_from(tail_versions.len()).ok()? != snapshot.version() - checkpoint_version
+    {
+        return None;
+    }
+
+    let table_url = &log_store.config().location;
+    let table_id = snapshot.metadata().id().to_string();
+    let cache = ctx.session_config().get_extension::<DeltaSnapshotCache>();
+    let cache_key = if !table_url.scheme().eq_ignore_ascii_case("memory") {
+        object_store_url_for_table(table_url).and_then(|object_store_url| {
+            let scope_ctx = SessionExtensionCacheScope(ctx);
+            let (_, _, scoped_path) =
+                try_scoped_table_path_with_policy(&object_store_url, &scope_ctx, table_url);
+            scoped_path.map(|scoped_path| CheckpointSummaryCacheKey {
+                scoped_path: scoped_path.to_string(),
+                table_id: table_id.clone(),
+                checkpoint_version,
+            })
+        })
+    } else {
+        None
+    };
+
+    let (base_summary, cache_miss) = if let (Some(cache), Some(key)) = (&cache, &cache_key)
+        && let Some(hit) = cache.checkpoint_summaries.get(key)
+    {
+        debug!(
+            "Delta checkpoint partition summary cache HIT for {} at checkpoint {}",
+            table_url, checkpoint_version
+        );
+        (hit, false)
+    } else {
+        let computed = compute_checkpoint_partition_summary(
+            log_store,
+            snapshot,
+            checkpoint_version,
+            &parquet_files,
+            metadata_size_hint,
+        )
+        .await?;
+        (Arc::new(computed), true)
+    };
+
+    let summary = if tail_versions.is_empty() {
+        Arc::clone(&base_summary)
+    } else {
+        Arc::new(
+            overlay_tail_commits_on_summary(
+                log_store,
+                snapshot,
+                base_summary.as_ref(),
+                &tail_versions,
+            )
+            .await?,
+        )
+    };
+    // Only publish a summary after confirming the snapshot still uses the checkpoint schema.
+    if cache_miss && let (Some(cache), Some(key)) = (&cache, cache_key) {
+        cache.checkpoint_summaries.insert(key, base_summary);
+    }
+    Some(summary)
+}
+
+async fn compute_checkpoint_partition_summary(
+    log_store: &LogStoreRef,
+    snapshot: &DeltaSnapshot,
+    checkpoint_version: i64,
+    parquet_files: &[String],
+    metadata_size_hint: Option<usize>,
+) -> Option<CheckpointPartitionSummary> {
+    let store = log_store.root_object_store(None);
+    let table_root =
+        object_store::path::Path::from_url_path(log_store.config().location.path()).ok()?;
+    let partition_cols = snapshot.physical_partition_columns();
+    let partition_types: Vec<ArrowDataType> = partition_cols
+        .iter()
+        .map(|col| {
+            snapshot
+                .schema()
+                .field_with_name(&col.logical_name)
+                .ok()
+                .map(|f| f.data_type().clone())
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    let mut acc_map: HashMap<Vec<ScalarValue>, PartitionAcc> = HashMap::new();
+
+    for filename in parquet_files {
+        let path = delta_log_file_path(&table_root, filename);
+        let meta = store.head(&path).await.ok()?;
+        let reader =
+            ObjectStoreParquetReader::new(Arc::clone(&store), path, meta.size, metadata_size_hint);
+        let builder = ParquetRecordBatchStreamBuilder::new(reader).await.ok()?;
+        let schema_descr = builder.parquet_schema();
+
+        let mut leaf_indices: Vec<usize> = Vec::new();
+        let mut has_stats_parsed_num_records = false;
+        let mut has_partition_parsed = false;
+        for col in schema_descr.columns() {
+            let parts = col.path().parts();
+            if parts == ["add", FIELD_NAME_STATS_PARSED, STATS_FIELD_NUM_RECORDS] {
+                has_stats_parsed_num_records = true;
+            }
+            if parts.len() >= 2
+                && parts[0] == "add"
+                && parts[1] == FIELD_NAME_PARTITION_VALUES_PARSED
+            {
+                has_partition_parsed = true;
+            }
+        }
+
+        for (idx, col) in schema_descr.columns().iter().enumerate() {
+            let parts = col.path().parts();
+            if parts.first().map(String::as_str) != Some("add") {
+                continue;
+            }
+            let keep = match parts {
+                [_, f] if f == FIELD_NAME_SIZE => true,
+                [_, f, sub] if f == FIELD_NAME_STATS_PARSED && sub == STATS_FIELD_NUM_RECORDS => {
+                    true
+                }
+                [_, f] if !has_stats_parsed_num_records && f == FIELD_NAME_STATS => true,
+                [_, f, sub] if f == FIELD_NAME_DELETION_VECTOR && sub == DV_FIELD_CARDINALITY => {
+                    true
+                }
+                [_, f, sub]
+                    if !partition_cols.is_empty()
+                        && has_partition_parsed
+                        && f == FIELD_NAME_PARTITION_VALUES_PARSED
+                        && partition_cols.iter().any(|p| p.physical_name == *sub) =>
+                {
+                    true
+                }
+                [_, f, ..]
+                    if !partition_cols.is_empty()
+                        && !has_partition_parsed
+                        && f == FIELD_NAME_PARTITION_VALUES =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if keep {
+                leaf_indices.push(idx);
+            }
+        }
+
+        if leaf_indices.is_empty() {
+            continue;
+        }
+        let mask = ProjectionMask::leaves(schema_descr, leaf_indices);
+        let mut stream = builder.with_projection(mask).build().ok()?;
+
+        while let Some(batch) = stream.try_next().await.ok()? {
+            let Some(add_col) = batch
+                .column_by_name("add")
+                .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+            else {
+                continue;
+            };
+            let sizes = add_col
+                .column_by_name(FIELD_NAME_SIZE)
+                .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
+            let parsed_num_records = add_col
+                .column_by_name(FIELD_NAME_STATS_PARSED)
+                .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+                .and_then(|s| s.column_by_name(STATS_FIELD_NUM_RECORDS))
+                .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
+            let stats_json = add_col
+                .column_by_name(FIELD_NAME_STATS)
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let dv_struct = add_col
+                .column_by_name(FIELD_NAME_DELETION_VECTOR)
+                .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+            let dv_card = dv_struct
+                .and_then(|s| s.column_by_name(DV_FIELD_CARDINALITY))
+                .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
+            let pv_parsed = add_col
+                .column_by_name(FIELD_NAME_PARTITION_VALUES_PARSED)
+                .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+            let pv_map = add_col
+                .column_by_name(FIELD_NAME_PARTITION_VALUES)
+                .and_then(|c| c.as_any().downcast_ref::<MapArray>());
+
+            for row in 0..add_col.len() {
+                if add_col.is_null(row) {
+                    continue;
+                }
+                let size_bytes = sizes
+                    .filter(|arr| !arr.is_null(row))
+                    .and_then(|arr| usize::try_from(arr.value(row)).ok())
+                    .unwrap_or(0);
+                let physical_rows = parsed_num_records
+                    .filter(|arr| !arr.is_null(row))
+                    .and_then(|arr| usize::try_from(arr.value(row)).ok())
+                    .or_else(|| {
+                        stats_json
+                            .filter(|arr| !arr.is_null(row))
+                            .and_then(|arr| {
+                                crate::spec::Stats::from_json_opt(Some(arr.value(row)))
+                                    .ok()
+                                    .flatten()
+                            })
+                            .and_then(|s| usize::try_from(s.num_records).ok())
+                    });
+                let deleted = if dv_struct.is_some_and(|dv| !dv.is_null(row)) {
+                    dv_card
+                        .filter(|arr| !arr.is_null(row))
+                        .and_then(|arr| usize::try_from(arr.value(row)).ok())
+                } else {
+                    Some(0)
+                };
+                let (logical_rows, live_bytes) = match (physical_rows, deleted) {
+                    (Some(phys), Some(del)) if del <= phys => {
+                        let logical = phys - del;
+                        let live = if logical == 0 {
+                            0
+                        } else if logical == phys {
+                            size_bytes
+                        } else {
+                            ((size_bytes as u128 * logical as u128).div_ceil(phys as u128)) as usize
+                        };
+                        (logical, live)
+                    }
+                    _ => return None,
+                };
+
+                let key = extract_partition_key_for_row(
+                    row,
+                    &partition_cols,
+                    &partition_types,
+                    pv_parsed,
+                    pv_map,
+                )?;
+                let entry = acc_map.entry(key).or_default();
+                entry.num_files = entry.num_files.saturating_add(1);
+                entry.num_rows = entry.num_rows.saturating_add(logical_rows);
+                entry.total_bytes = entry.total_bytes.saturating_add(live_bytes);
+                if acc_map.len() > MAX_SUMMARY_PARTITIONS {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let mut partitions = Vec::with_capacity(acc_map.len());
+    for (partition_values, acc) in acc_map {
+        partitions.push(PartitionRowSummary {
+            partition_values,
+            num_files: acc.num_files,
+            num_rows: acc.num_rows,
+            total_bytes: acc.total_bytes,
+        });
+    }
+    Some(CheckpointPartitionSummary {
+        checkpoint_version,
+        partitions,
+    })
+}
+
+fn extract_partition_key_for_row(
+    row: usize,
+    partition_cols: &[crate::schema::PhysicalPartitionColumn],
+    partition_types: &[ArrowDataType],
+    pv_parsed: Option<&StructArray>,
+    pv_map: Option<&MapArray>,
+) -> Option<Vec<ScalarValue>> {
+    if partition_cols.is_empty() {
+        return Some(Vec::new());
+    }
+    if let Some(pv_parsed) = pv_parsed {
+        let mut key = Vec::with_capacity(partition_cols.len());
+        for (col, expected_dt) in partition_cols.iter().zip(partition_types) {
+            let sv = if pv_parsed.is_null(row) {
+                ScalarValue::try_new_null(expected_dt).ok()?
+            } else if let Some(arr) = pv_parsed.column_by_name(&col.physical_name) {
+                if arr.is_null(row) {
+                    ScalarValue::try_new_null(expected_dt).ok()?
+                } else {
+                    let raw = ScalarValue::try_from_array(arr.as_ref(), row).ok()?;
+                    let casted = if raw.data_type() == *expected_dt {
+                        raw
+                    } else {
+                        raw.cast_to(expected_dt).ok()?
+                    };
+                    canonicalize_float_scalar(casted)
+                }
+            } else {
+                ScalarValue::try_new_null(expected_dt).ok()?
+            };
+            key.push(sv);
+        }
+        return Some(key);
+    }
+    if let Some(pv_map) = pv_map {
+        let mut raw_map: HashMap<String, Option<String>> = HashMap::new();
+        if !pv_map.is_null(row) {
+            let entry = pv_map.value(row);
+            let keys = entry.column(0).as_any().downcast_ref::<StringArray>()?;
+            let vals = entry.column(1).as_any().downcast_ref::<StringArray>()?;
+            for i in 0..keys.len() {
+                if !keys.is_null(i) {
+                    let val = (!vals.is_null(i)).then(|| vals.value(i).to_string());
+                    raw_map.insert(keys.value(i).to_string(), val);
+                }
+            }
+        }
+        let mut key = Vec::with_capacity(partition_cols.len());
+        for (col, expected_dt) in partition_cols.iter().zip(partition_types) {
+            let raw = raw_map.get(&col.physical_name).and_then(Option::as_deref);
+            let sv = parse_optional_partition_value(raw, expected_dt).ok()?;
+            key.push(canonicalize_float_scalar(sv));
+        }
+        return Some(key);
+    }
+    None
+}
+
+async fn overlay_tail_commits_on_summary(
+    log_store: &LogStoreRef,
+    snapshot: &DeltaSnapshot,
+    base: &CheckpointPartitionSummary,
+    tail_versions: &[i64],
+) -> Option<CheckpointPartitionSummary> {
+    let partition_cols = snapshot.physical_partition_columns();
+    let partition_types: Vec<ArrowDataType> = partition_cols
+        .iter()
+        .map(|col| {
+            snapshot
+                .schema()
+                .field_with_name(&col.logical_name)
+                .ok()
+                .map(|f| f.data_type().clone())
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    let mut acc_map: HashMap<Vec<ScalarValue>, PartitionAcc> = base
+        .partitions
+        .iter()
+        .map(|p| {
+            (
+                p.partition_values.clone(),
+                PartitionAcc {
+                    num_files: p.num_files,
+                    num_rows: p.num_rows,
+                    total_bytes: p.total_bytes,
+                },
+            )
+        })
+        .collect();
+
+    for &ver in tail_versions {
+        let bytes = log_store.read_commit_entry(ver).await.ok()??;
+        let actions = get_actions(ver, &bytes).ok()?;
+        // Delta actions within a commit are unordered. Remove old files before counting
+        // replacements so a full partition overwrite needs no per-file removal statistics.
+        let mut unknown_removals = HashSet::new();
+        let mut has_removals = false;
+        for action in &actions {
+            // An overwrite can change partition keys without changing the table ID.
+            if matches!(action, Action::Metadata(_)) {
+                return None;
+            }
+            let Action::Remove(remove) = action else {
+                continue;
+            };
+            has_removals = true;
+            let key = if partition_cols.is_empty() {
+                Vec::new()
+            } else {
+                partition_key_from_map(
+                    remove.partition_values.as_ref()?,
+                    &partition_cols,
+                    &partition_types,
+                )?
+            };
+            let entry = acc_map.get_mut(&key)?;
+            entry.num_files = entry.num_files.checked_sub(1)?;
+            if entry.num_files == 0 {
+                acc_map.remove(&key);
+                unknown_removals.remove(&key);
+                continue;
+            }
+            let removed_rows = remove
+                .stats
+                .as_deref()
+                .and_then(|s| crate::spec::Stats::from_json_opt(Some(s)).ok().flatten())
+                .and_then(|stats| {
+                    let phys = usize::try_from(stats.num_records).ok()?;
+                    let del = remove
+                        .deletion_vector
+                        .as_ref()
+                        .map(|dv| usize::try_from(dv.cardinality).ok())
+                        .unwrap_or(Some(0))?;
+                    phys.checked_sub(del)
+                });
+            if let Some(rows) = removed_rows {
+                entry.num_rows = entry.num_rows.checked_sub(rows)?;
+            } else {
+                unknown_removals.insert(key);
+            }
+            if let Some(size) = remove.size.and_then(|s| usize::try_from(s).ok()) {
+                entry.total_bytes = entry.total_bytes.saturating_sub(size);
+            }
+        }
+        if !unknown_removals.is_empty() {
+            return None;
+        }
+        // A re-added logical file can carry dataChange=true. Without paths or a
+        // file-count check, only blind appends and new partitions are unambiguous.
+        if snapshot.validated_version_checksum().is_none()
+            && !acc_map.is_empty()
+            && !actions.iter().any(|action| {
+                matches!(action, Action::CommitInfo(info) if info.is_blind_append == Some(true))
+            })
+        {
+            for action in &actions {
+                if let Action::Add(add) = action
+                    && (has_removals || add.data_change)
+                    && acc_map.contains_key(&partition_key_from_map(
+                        &add.partition_values,
+                        &partition_cols,
+                        &partition_types,
+                    )?)
+                {
+                    return None;
+                }
+            }
+        }
+        for action in actions {
+            let Action::Add(add) = action else {
+                continue;
+            };
+            // Without removals, a dataChange=false Add only refreshes file metadata.
+            if !has_removals && !add.data_change {
+                continue;
+            }
+            let key =
+                partition_key_from_map(&add.partition_values, &partition_cols, &partition_types)?;
+            let logical_rows = add.num_logical_records()?;
+            let size_bytes = usize::try_from(add.size).unwrap_or(0);
+            let live_bytes = if let Some(dv) = &add.deletion_vector
+                && let Ok(del) = usize::try_from(dv.cardinality)
+                && let Some(phys) = logical_rows.checked_add(del)
+                && phys > 0
+            {
+                ((size_bytes as u128 * logical_rows as u128).div_ceil(phys as u128)) as usize
+            } else {
+                size_bytes
+            };
+            let entry = acc_map.entry(key).or_default();
+            entry.num_files = entry.num_files.saturating_add(1);
+            entry.num_rows = entry.num_rows.saturating_add(logical_rows);
+            entry.total_bytes = entry.total_bytes.saturating_add(live_bytes);
+            if acc_map.len() > MAX_SUMMARY_PARTITIONS {
+                return None;
+            }
+        }
+    }
+
+    // A commit can replace an existing logical file. The narrow summary omits paths,
+    // so discard estimates that disagree with the snapshot's file count.
+    if let Some(checksum) = snapshot.validated_version_checksum()
+        && acc_map.values().map(|p| p.num_files).sum::<usize>()
+            != usize::try_from(checksum.num_files).ok()?
+    {
+        return None;
+    }
+    let mut partitions = Vec::with_capacity(acc_map.len());
+    for (partition_values, acc) in acc_map {
+        partitions.push(PartitionRowSummary {
+            partition_values,
+            num_files: acc.num_files,
+            num_rows: acc.num_rows,
+            total_bytes: acc.total_bytes,
+        });
+    }
+    Some(CheckpointPartitionSummary {
+        checkpoint_version: base.checkpoint_version,
+        partitions,
+    })
+}
+
+fn partition_key_from_map(
+    map: &HashMap<String, Option<String>>,
+    partition_cols: &[crate::schema::PhysicalPartitionColumn],
+    partition_types: &[ArrowDataType],
+) -> Option<Vec<ScalarValue>> {
+    let mut key = Vec::with_capacity(partition_cols.len());
+    for (col, expected_dt) in partition_cols.iter().zip(partition_types) {
+        let raw = map.get(&col.physical_name).and_then(Option::as_deref);
+        let sv = parse_optional_partition_value(raw, expected_dt).ok()?;
+        key.push(canonicalize_float_scalar(sv));
+    }
+    Some(key)
 }
 
 #[cfg(test)]
