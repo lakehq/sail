@@ -69,7 +69,7 @@ mod checks;
 pub(super) enum DeltaColumnAlignment {
     Layout,
     Assignment,
-    Check,
+    Expression,
 }
 
 const DELTA_FORMAT: &str = "delta";
@@ -605,6 +605,20 @@ impl PlanResolver<'_> {
             properties: metadata.properties,
             write_options: vec![],
         };
+        // Delta resolves supplied names against the stored spelling even in a
+        // case-sensitive session. Keep the original field set during expression
+        // validation so missing dependencies and subscripts remain detectable.
+        let check_input = is_full_overwrite && !constraints.is_empty();
+        let input = if is_full_overwrite && (has_column_expressions || !constraints.is_empty()) {
+            Self::align_delta_columns(
+                input,
+                &metadata.schema,
+                &WriteColumnMatch::ByName,
+                DeltaColumnAlignment::Expression,
+            )?
+        } else {
+            input
+        };
         if is_full_overwrite {
             Self::validate_delta_writer_columns(input.schema(), &table_info, mode)?;
             self.validate_delta_overwrite_input(
@@ -645,20 +659,6 @@ impl PlanResolver<'_> {
             info.sql_insert,
             merge_schema,
         )?;
-        // Delta binds CHECK references to stored names regardless of the session
-        // resolver. Keep the supplied nested fields until after the check so an
-        // omitted child cannot be read through a subscript as a padded NULL.
-        let check_input = is_full_overwrite && !constraints.is_empty();
-        let input = if check_input {
-            Self::align_delta_columns(
-                input,
-                &metadata.schema,
-                &WriteColumnMatch::ByName,
-                DeltaColumnAlignment::Check,
-            )?
-        } else {
-            input
-        };
         if (merge_schema || is_full_overwrite)
             && !has_column_expressions
             && !Self::plan_has_default_column_value(&input)?
@@ -674,8 +674,8 @@ impl PlanResolver<'_> {
                 )
                 .await;
         }
-        // Without schema evolution the projection casts to the stored struct type.
-        // Resolve nested names first so case differences cannot turn values into NULL.
+        // Fill missing nullable fields only after validating the incoming shape.
+        // CHECK expressions still need to distinguish absent subscript targets.
         let input = if is_full_overwrite && !merge_schema && !check_input {
             Self::align_delta_columns(
                 input,
@@ -1985,7 +1985,7 @@ fn layout_nested_type(
                     dst.get(i)
                 };
                 let Some(t) = t else {
-                    if alignment == DeltaColumnAlignment::Check {
+                    if alignment == DeltaColumnAlignment::Expression {
                         fields.push(Arc::clone(s));
                         continue;
                     }

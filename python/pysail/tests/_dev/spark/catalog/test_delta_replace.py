@@ -1669,3 +1669,35 @@ def test_memory_delta_overwrite_binds_check_to_supplied_case_variant(
     finally:
         spark.conf.set("spark.sql.caseSensitive", previous)
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("merge_schema", [False, True])
+def test_memory_delta_overwrite_binds_nested_generation_in_strict_session(
+    spark: SparkSession, tmp_path: Path, *, merge_schema: bool
+) -> None:
+    table = "default.delta_overwrite_nested_generation"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    previous = spark.conf.get("spark.sql.caseSensitive")
+    try:
+        spark.conf.set("spark.sql.caseSensitive", True)
+        spark.sql(
+            f"CREATE TABLE {table} (K STRUCT<X:INT,Y:INT>, b INT GENERATED ALWAYS AS (K.X + 1)) "
+            f"USING delta LOCATION '{location}'"
+        )
+        spark.sql(f"DROP TABLE {table}")
+        fields = "'x', 1, 'y', 2, 'z', 3" if merge_schema else "'x', 1, 'y', 2"
+        (
+            spark.sql(f"SELECT named_struct({fields}) k")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("mergeSchema", merge_schema)
+            .saveAsTable(table)
+        )
+        (row,) = spark.table(table).collect()
+        assert row.K.asDict() == ({"X": 1, "Y": 2, "z": 3} if merge_schema else {"X": 1, "Y": 2})
+        assert row.b == 2
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
