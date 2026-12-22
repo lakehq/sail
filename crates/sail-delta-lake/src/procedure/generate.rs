@@ -12,6 +12,7 @@ use datafusion::execution::SessionState;
 use futures::{StreamExt, stream::FuturesUnordered};
 use object_store::path::{Path, PathPart};
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use sail_common::runtime::HandleExt;
 use sail_common::utils::hive_partition::{escape_path_name, get_partition_value_string};
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
 use sail_data_source::listing::utils::is_hidden_path_name;
@@ -78,7 +79,7 @@ pub(super) async fn execute(
                 .is_some_and(|parent| desired.contains_key(&parent.join(MANIFEST_FILE_NAME)))
     });
     delete_stale_manifests(&store, checksums, concurrency).await?;
-    write_manifests(&store, &desired, concurrency, local_dir.is_some()).await?;
+    write_manifests(&store, &desired, concurrency, local_dir.as_deref()).await?;
     let deleted = delete_stale_manifests(&store, stale, concurrency).await?;
     if let Some(table_dir) = local_dir {
         empty_dirs.extend(deleted.iter().filter_map(Path::parent));
@@ -233,11 +234,56 @@ async fn run_manifest_operations<T>(
     Ok(completed)
 }
 
+// A local PUT may finish on a blocking thread after the command is cancelled.
+// Keep the staged file owned until publication, including inside the task's result.
+struct StagedManifest {
+    path: std::path::PathBuf,
+    published: bool,
+}
+
+impl Drop for StagedManifest {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+async fn write_local_manifest(
+    store: Arc<dyn ObjectStore>,
+    table_dir: &std::path::Path,
+    path: Path,
+    payload: PutPayload,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| internal_datafusion_err!("missing manifest parent directory"))?;
+    // LocalFileSystem stages PUTs as <name>#<number>. Keep both names hidden.
+    let upload = parent.join(format!(".manifest-{}", uuid::Uuid::new_v4()));
+    let staged = StagedManifest {
+        path: table_dir.join(upload.as_ref()),
+        published: false,
+    };
+    let mut staged = tokio::runtime::Handle::current()
+        .spawn_detached(async move {
+            store.put(&upload, payload).await?;
+            Ok::<_, DataFusionError>(staged)
+        })
+        .await
+        .map_err(|err| DataFusionError::External(Box::new(err)))??;
+
+    // Only the live caller publishes. A detached async rename could otherwise
+    // replace a newer manifest after cancellation and retry.
+    std::fs::rename(&staged.path, table_dir.join(path.as_ref()))?;
+    staged.published = true;
+    Ok(())
+}
+
 async fn write_manifests(
     store: &Arc<dyn ObjectStore>,
     desired: &BTreeMap<Path, Vec<String>>,
     concurrency: usize,
-    local: bool,
+    local_dir: Option<&std::path::Path>,
 ) -> Result<()> {
     let writes: Vec<(Path, PutPayload)> = desired
         .iter()
@@ -255,18 +301,8 @@ async fn write_manifests(
     let operations = writes.into_iter().map(|(path, payload)| {
         let store = Arc::clone(store);
         async move {
-            if local {
-                // LocalFileSystem stages PUTs as <name>#<number>. Keep both the upload
-                // and the staged object hidden from readers until the atomic rename.
-                let parent = path
-                    .parent()
-                    .ok_or_else(|| internal_datafusion_err!("missing manifest parent directory"))?;
-                let staged = parent.join(format!(".manifest-{}", uuid::Uuid::new_v4()));
-                store.put(&staged, payload).await?;
-                if let Err(err) = store.rename(&staged, &path).await {
-                    let _ = store.delete(&staged).await;
-                    return Err(err.into());
-                }
+            if let Some(table_dir) = local_dir {
+                write_local_manifest(store, table_dir, path, payload).await?;
             } else {
                 store.put(&path, payload).await?;
             }
@@ -479,6 +515,39 @@ mod tests {
             ],
             procedure,
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_local_write_cleans_staging_without_publishing() -> Result<()> {
+        let table = std::env::temp_dir().join(format!("sail-cancel-{}", Uuid::new_v4()));
+        let dir = table.join(MANIFEST_LOCATION);
+        std::fs::create_dir_all(&dir)?;
+        let target = dir.join(MANIFEST_FILE_NAME);
+        let store = Arc::new(LocalFileSystem::new_with_prefix(&table)?);
+        let mut write = Box::pin(write_local_manifest(
+            store.clone(),
+            &table,
+            Path::from(MANIFEST_LOCATION).join(MANIFEST_FILE_NAME),
+            PutPayload::from_bytes(Bytes::from_static(b"cancelled")),
+        ));
+
+        // On the current-thread runtime, the first poll schedules the staging
+        // task but cannot run it yet. Cancel and publish a newer generation.
+        assert!(futures::poll!(&mut write).is_pending());
+        drop(write);
+        std::fs::write(&target, b"newer")?;
+        assert_eq!(Arc::strong_count(&store), 2);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while Arc::strong_count(&store) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|err| DataFusionError::External(Box::new(err)))?;
+        assert_eq!(std::fs::read(&target)?, b"newer");
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        std::fs::remove_dir_all(table)?;
+        Ok(())
     }
 
     #[tokio::test]
